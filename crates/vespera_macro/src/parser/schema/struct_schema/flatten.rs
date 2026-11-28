@@ -77,7 +77,7 @@ use super::{
         enum_schema::{parse_enum_to_schema, without_other_map, without_single_key_bounds},
         request_view::{self, FlatRead},
         schema_attrs::{SchemaConstraints, extract_schema_constraints},
-        serde_attrs::SerdeSide,
+        serde_attrs::{SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
         type_schema::{generic_instances, parse_type_to_schema_ref},
         wire_override::codec_applies,
     },
@@ -118,7 +118,12 @@ pub(super) enum FlatPart {
         leaves: bool,
     },
     /// A member whose keys cannot be known.
-    Opaque { schema: SchemaRef, leaves: bool },
+    Opaque {
+        schema: SchemaRef,
+        leaves: bool,
+        /// An externally tagged enum (see [`externally_tagged`]).
+        variant_keyed: bool,
+    },
 }
 
 /// Classify a `#[serde(flatten)]` field on `side`; an `omittable` member
@@ -140,6 +145,7 @@ pub(super) fn flatten_part(
     let custom = constraints.any_decides()
         || (constraints.value_type.is_none() && codec_applies(&field.attrs, side));
     let leaves = !custom && leaves_keys(ty, struct_definitions, WRAPPER_DEPTH);
+    let variant_keyed = !custom && externally_tagged(ty, struct_definitions, WRAPPER_DEPTH);
     let schema = if custom {
         SchemaRef::Inline(Box::default())
     } else {
@@ -174,7 +180,8 @@ pub(super) fn flatten_part(
     }
     // A newtype / transparent wrapper around an enum is flattened like that
     // enum. An externally tagged enum's variant key sits among the other
-    // keys and its unit variants are keys when flattened (`keyed`).
+    // keys and its unit variants are keys when flattened (`flattened_unit_
+    // variants`). Its branches' combinator is chosen by `assemble`.
     let schema = resolved
         .map(|resolved| unwrap_wrappers(resolved, known_schemas, struct_definitions))
         .and_then(|resolved| {
@@ -185,18 +192,7 @@ pub(super) fn flatten_part(
             let open = step(None, without_single_key_bounds);
             let flattened = step(open, flattened_unit_variants);
             // serde never hands an unknown key to a flattened `other`.
-            let keyed = flattened.is_some();
-            let mut flattened = step(flattened, without_other_map);
-            // serde reads the FIRST buffered key naming a variant and leaves
-            // any other one to the outer struct, so on input several keyed
-            // branches may match at once (`{"A": 1, "B": 2}`): `anyOf`.
-            if keyed
-                && side == SerdeSide::Deserialize
-                && let Some(schema) = flattened.as_mut()
-                && schema.any_of.is_none()
-            {
-                schema.any_of = schema.one_of.take();
-            }
+            let flattened = step(flattened, without_other_map);
             // A member that cannot be merged only sees the keys the outer
             // struct does not know: no object inside it (a closed struct, a
             // map, a nested enum's single-key branch) may reject them.
@@ -211,7 +207,11 @@ pub(super) fn flatten_part(
         .map_or(schema, |flattened| SchemaRef::Inline(Box::new(flattened)));
     // serde turns any failure of an optional member into `None`.
     let schema = if optional { lenient(schema) } else { schema };
-    FlatPart::Opaque { schema, leaves }
+    FlatPart::Opaque {
+        schema,
+        leaves,
+        variant_keyed,
+    }
 }
 
 /// How many newtype / transparent wrappers [`leaves_keys`] looks through
@@ -238,6 +238,40 @@ fn leaves_keys(
             FlatRead::Through(inner) => {
                 depth > 0 && leaves_keys(inner, struct_definitions, depth - 1)
             }
+        })
+}
+
+/// Whether `ty` is an externally tagged enum (seen through `depth` newtype /
+/// transparent wrappers, as [`leaves_keys`] sees them): serde takes the
+/// buffered key naming one of its variants, and [`assemble`] then chooses
+/// the combinator of its branches.
+fn externally_tagged(
+    ty: &syn::Type,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+    depth: usize,
+) -> bool {
+    let syn::Type::Path(type_path) = peel(ty) else {
+        return false;
+    };
+    super::super::definition_key(&type_path.path, |key| struct_definitions.contains_key(key))
+        .and_then(|key| struct_definitions.get(key.as_str()))
+        .and_then(|definition| syn::parse_str::<syn::Item>(definition.as_ref()).ok())
+        .is_some_and(|item| match &item {
+            syn::Item::Enum(item) => {
+                matches!(
+                    extract_enum_repr(&item.attrs),
+                    SerdeEnumRepr::ExternallyTagged
+                ) && !item
+                    .variants
+                    .iter()
+                    .any(|variant| extract_untagged(&variant.attrs))
+            }
+            _ => match request_view::flat_read(&item) {
+                FlatRead::Through(inner) => {
+                    depth > 0 && externally_tagged(inner, struct_definitions, depth - 1)
+                }
+                FlatRead::Takes | FlatRead::Leaves { .. } => false,
+            },
         })
 }
 
@@ -559,6 +593,16 @@ fn either(first: SchemaRef, second: SchemaRef) -> SchemaRef {
     }))
 }
 
+/// Turns the `oneOf` branches of an inline `schema` into `anyOf` ones (a
+/// schema without `oneOf` is left as it is).
+fn any_of_branches(schema: &mut SchemaRef) {
+    if let SchemaRef::Inline(inline) = schema
+        && inline.any_of.is_none()
+    {
+        inline.any_of = inline.one_of.take();
+    }
+}
+
 /// `anyOf: [schema, {}]` — documents `schema` without rejecting anything
 /// (a flattened `Option` is `None` when its value fails).
 fn lenient(schema: SchemaRef) -> SchemaRef {
@@ -663,7 +707,19 @@ pub(super) fn assemble(
     let mut earlier_maps: Option<SchemaRef> = None;
     for (part, later) in flattened.into_iter().zip(later_maps.into_iter().rev()) {
         match part {
-            FlatPart::Opaque { schema, leaves } => {
+            FlatPart::Opaque {
+                mut schema,
+                leaves,
+                variant_keyed,
+            } => {
+                // serde takes the FIRST buffered key naming a variant and
+                // leaves any other one to the outer struct, so without the
+                // outer `deny_unknown_fields` several branches may match
+                // (`{"A": 1, "B": 2}`): `anyOf`. With it, the other key is
+                // rejected, so exactly one branch may match: `oneOf`.
+                if request && variant_keyed && !deny_unknown_fields {
+                    any_of_branches(&mut schema);
+                }
                 open |= !(request && deny_unknown_fields && leaves);
                 own.opaque.push(schema);
             }
@@ -721,241 +777,4 @@ pub(super) fn assemble(
 }
 
 #[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::*;
-
-    /// `resolve_type` sees through the wrappers serde sees through, and
-    /// gives up on anything that is not a plain struct / enum definition.
-    #[rstest]
-    #[case::paren("(Page)", true)]
-    #[case::cow_with_lifetime("Cow<'static, Page>", true)]
-    #[case::bare_box("Box", false)]
-    #[case::type_alias("Alias", false)]
-    #[case::tuple("(Page, Page)", false)]
-    fn resolve_type_peels_wrappers(#[case] ty: &str, #[case] resolved: bool) {
-        let known = HashSet::from(["Page".to_string(), "Alias".to_string()]);
-        let definitions = HashMap::from([
-            ("Page".to_string(), "struct Page { page: u32 }".to_string()),
-            ("Alias".to_string(), "type Alias = Page;".to_string()),
-        ]);
-        let ty: syn::Type = syn::parse_str(ty).unwrap();
-        assert_eq!(resolve_type(&ty, &known, &definitions).is_some(), resolved);
-    }
-
-    /// A flattened unit struct reads and writes no keys: it contributes
-    /// nothing (never an `allOf` member `$ref` to its `null` component).
-    #[test]
-    fn flattened_unit_struct_contributes_nothing() {
-        let known = HashSet::from(["Marker".to_string()]);
-        let definitions = HashMap::from([("Marker".to_string(), "struct Marker;".to_string())]);
-        let item: syn::ItemStruct =
-            syn::parse_str("struct S { id: u8, #[serde(flatten)] marker: Marker }").unwrap();
-        let schema = parse_struct_to_schema(&item, &known, &definitions);
-        insta::assert_snapshot!(
-            "flatten_unit_struct",
-            serde_json::to_string(&schema).unwrap()
-        );
-    }
-
-    /// A flattened member serde may leave out of the output
-    /// (`skip_serializing_if`) requires none of its keys in the response view
-    /// (an opaque member becomes lenient); one it never writes
-    /// (`skip_serializing`) adds no keys there at all. The request view still
-    /// requires them.
-    #[rstest]
-    #[case::skip_serializing_if("if", r#"skip_serializing_if = "Meta::is_empty""#, "Meta")]
-    #[case::skip_serializing("always", "skip_serializing", "Meta")]
-    #[case::opaque_member("opaque", r#"skip_serializing_if = "Kind::is_none""#, "Kind")]
-    fn omittable_flattened_member_requires_nothing_on_output(
-        #[case] name: &str,
-        #[case] skip: &str,
-        #[case] member: &str,
-    ) {
-        let known = HashSet::from(["Meta".to_string(), "Kind".to_string()]);
-        let definitions = HashMap::from([
-            ("Meta".to_string(), "struct Meta { by: String }".to_string()),
-            (
-                "Kind".to_string(),
-                "#[serde(untagged)] enum Kind { A { a: u8 } }".to_string(),
-            ),
-        ]);
-        let item: syn::ItemStruct = syn::parse_str(&format!(
-            "struct Resp {{ id: u32, #[serde(flatten, {skip})] meta: {member} }}"
-        ))
-        .unwrap();
-        let schema = parse_struct_to_schema(&item, &known, &definitions);
-        let request =
-            request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
-        insta::assert_snapshot!(
-            format!("flatten_omittable_{name}"),
-            format!(
-                "response: {}\nrequest: {}",
-                serde_json::to_string(&schema).unwrap(),
-                serde_json::to_string(&request).unwrap()
-            )
-        );
-    }
-
-    /// serde writes a flattened externally tagged unit variant as the key
-    /// `{"A": null}` (`FlatMapSerializer::serialize_unit_variant`), never
-    /// as the string `"A"`.
-    #[rstest]
-    #[case::mixed("mixed", "struct S { id: u8, #[serde(flatten)] kind: Kind }")]
-    #[case::unit_only("unit_only", "struct S { #[serde(flatten)] mode: Option<Mode> }")]
-    fn flattened_unit_variants_are_keys(#[case] name: &str, #[case] src: &str) {
-        let known = HashSet::from(["Kind".to_string(), "Mode".to_string()]);
-        let definitions = HashMap::from([
-            (
-                "Kind".to_string(),
-                "enum Kind { A, #[serde(alias = \"bee\")] B { x: u8 } }".to_string(),
-            ),
-            (
-                "Mode".to_string(),
-                "enum Mode { On, #[serde(rename = \"off\")] Off }".to_string(),
-            ),
-        ]);
-        let item: syn::ItemStruct = syn::parse_str(src).unwrap();
-        let schema = parse_struct_to_schema(&item, &known, &definitions);
-        insta::assert_snapshot!(
-            format!("flatten_unit_variants_{name}"),
-            serde_json::to_string_pretty(&schema).unwrap()
-        );
-    }
-
-    /// Only a `{key: null}` object with that one required key is a unit
-    /// variant's map form.
-    #[test]
-    fn null_key_branches_are_single_null_keys() {
-        let branch = |value: serde_json::Value| -> SchemaRef {
-            serde_json::from_value(value).expect("hand-built branch deserializes")
-        };
-        let keyed = |key: &str, value: serde_json::Value| {
-            branch(serde_json::json!({
-                "type": "object", "properties": {key: value}, "required": [key]
-            }))
-        };
-        assert_eq!(
-            null_key_branch(&keyed("A", serde_json::json!({"type": "null"}))),
-            Some("A")
-        );
-        let not_null_keys = [
-            branch(serde_json::json!({"$ref": "#/components/schemas/Payload"})),
-            branch(serde_json::json!({"type": "string", "enum": ["A"]})),
-            keyed(
-                "A",
-                serde_json::json!({"$ref": "#/components/schemas/Payload"}),
-            ),
-            keyed("A", serde_json::json!({"type": "integer"})),
-            branch(serde_json::json!({
-                "type": "object",
-                "properties": {"A": {"type": "null"}, "B": {"type": "null"}},
-                "required": ["A"]
-            })),
-            branch(serde_json::json!({"type": "object", "properties": {"A": {"type": "null"}}})),
-            branch(serde_json::json!({"type": "object", "properties": {}})),
-        ];
-        for branch in &not_null_keys {
-            assert_eq!(null_key_branch(branch), None, "{branch:?}");
-        }
-    }
-
-    /// A `$ref` branch (a newtype variant over a component) is kept as is
-    /// next to the converted unit names.
-    #[test]
-    fn flattened_unit_variants_keep_ref_branches() {
-        let schema = Schema {
-            one_of: Some(vec![
-                SchemaRef::Ref(vespera_core::schema::Reference::schema("Payload")),
-                SchemaRef::Inline(Box::new(Schema {
-                    r#enum: Some(vec![serde_json::json!("A")]),
-                    ..Schema::string()
-                })),
-            ]),
-            ..Schema::default()
-        };
-        let flattened = flattened_unit_variants(&schema).unwrap();
-        assert_eq!(
-            serde_json::to_value(&flattened).unwrap()["oneOf"],
-            serde_json::json!([
-                {"$ref": "#/components/schemas/Payload"},
-                {
-                    "type": "object",
-                    "properties": {"A": {"type": "null"}},
-                    "required": ["A"],
-                    "maxProperties": 1
-                }
-            ])
-        );
-    }
-
-    /// Only a path naming a known definition that serde reads without
-    /// taking its keys leaves them behind.
-    #[rstest]
-    #[case::tuple("(Meta, u8)", false)]
-    #[case::unknown("Ghost", false)]
-    #[case::alias("Alias", false)]
-    #[case::leaving("Meta", true)]
-    #[case::newtype("Wrapped", true)]
-    fn leaves_keys_needs_a_known_leaving_definition(#[case] ty: &str, #[case] leaves: bool) {
-        let definitions = HashMap::from([
-            (
-                "Audit".to_string(),
-                "struct Audit { by: String }".to_string(),
-            ),
-            (
-                "Meta".to_string(),
-                "struct Meta { #[serde(flatten)] audit: Audit }".to_string(),
-            ),
-            ("Wrapped".to_string(), "struct Wrapped(Meta);".to_string()),
-            ("Alias".to_string(), "type Alias = Meta;".to_string()),
-        ]);
-        let ty: syn::Type = syn::parse_str(ty).unwrap();
-        assert_eq!(leaves_keys(&ty, &definitions, WRAPPER_DEPTH), leaves);
-    }
-
-    /// A macro-expanded `$ty` arrives as an invisible group.
-    #[test]
-    fn resolve_type_peels_invisible_groups() {
-        let known = HashSet::from(["Page".to_string()]);
-        let definitions =
-            HashMap::from([("Page".to_string(), "struct Page { page: u32 }".to_string())]);
-        let ty = syn::Type::Group(syn::TypeGroup {
-            attrs: Vec::new(),
-            group_token: syn::token::Group::default(),
-            elem: Box::new(syn::parse_str("Page").unwrap()),
-        });
-        assert!(resolve_type(&ty, &known, &definitions).is_some());
-    }
-
-    /// An `allOf` that does not start with an inline object (a described
-    /// `$ref`) has no mergeable keys; an inline non-`$ref` member after the
-    /// object stays an opaque member.
-    #[test]
-    fn decompose_all_of_members() {
-        let known = HashSet::<String>::new();
-        let definitions = HashMap::<String, String>::new();
-        let reference = SchemaRef::Ref(vespera_core::schema::Reference::schema("Page"));
-        let described_ref = Schema {
-            all_of: Some(vec![reference]),
-            ..Schema::default()
-        };
-        assert!(decompose(&described_ref, &known, &definitions).is_none());
-
-        let member = SchemaRef::Inline(Box::new(Schema::string()));
-        let object_then_inline = Schema {
-            all_of: Some(vec![
-                SchemaRef::Inline(Box::new(Schema::object())),
-                member.clone(),
-            ]),
-            ..Schema::default()
-        };
-        let parts = decompose(&object_then_inline, &known, &definitions).unwrap();
-        assert_eq!(parts.opaque.len(), 1);
-        assert!(matches!(
-            &parts.opaque[0],
-            SchemaRef::Inline(schema) if schema.schema_type == Some(SchemaType::String)
-        ));
-    }
-}
+mod tests;

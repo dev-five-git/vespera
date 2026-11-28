@@ -16,7 +16,7 @@ parser/
 │                                   #   + parameters/{tests_groups,tests_shapes}.rs
 ├── operation.rs + operation/       # Function → OpenAPI Operation
 │                                   #   operation/{tests,tests_extractor_wrappers,tests_form_query,
-│                                   #   tests_request_shapes,tests_status,tests_validated}.rs
+│                                   #   tests_path_extractors,tests_request_shapes,tests_status,tests_validated}.rs
 ├── request_body.rs                 # Json<T> / Form<T> / TypedMultipart<T> / raw bodies → requestBody
 ├── response.rs + response/         # Return type → responses (response/{tests,tests_names,tests_parts}.rs)
 ├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{expansion,imports}.rs + tests_*.rs)
@@ -36,7 +36,7 @@ parser/schema/
 │                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
 │                                   #   tests_instances,tests_path_keyword,time_schemas,tuple_schema}.rs, generic_instances.rs, nullable.rs}
 ├── struct_schema.rs + struct_schema/ # Struct → JSON Schema
-│                                   #   struct_schema/{flatten,tests,tests_option_output,tests_ref_escape,tests_serde_fidelity,
+│                                   #   struct_schema/{flatten.rs + flatten/tests.rs, tests, tests_option_output, tests_ref_escape, tests_serde_fidelity,
 │                                   #   tests_transparent,tests_wire_names,tests_wire_override}.rs
 ├── enum_schema.rs + enum_schema/   # Enum → JSON Schema
 │                                   #   enum_schema/{representations.rs + representations/

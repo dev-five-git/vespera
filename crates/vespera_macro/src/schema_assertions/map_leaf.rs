@@ -5,6 +5,7 @@ use std::cell::LazyCell;
 use std::path::Path;
 
 use syn::Type;
+use syn::visit::Visit;
 
 use crate::schema_macro::file_cache;
 
@@ -54,39 +55,111 @@ fn call_site_imports_serde_json_map() -> bool {
 /// file is known, as in a unit test, so nothing is imported).
 pub(super) fn imports_serde_json_map_at(path: Option<&Path>) -> bool {
     path.and_then(file_cache::get_parsed_file)
-        .is_some_and(|file| items_import_serde_json_map(&file.items))
+        .is_some_and(|file| file_imports_serde_json_map(&file))
 }
 
-/// Whether `items` (a file's items, the inline modules' included) contain a
-/// `use` that binds the name `Map` to serde_json's. A glob (`use
-/// serde_json::*;`) and a renamed import (`use serde_json::Map as Json;`) do
-/// not: the glob's `Map` is shadowed by any local one, and the renamed spelling
-/// is not the bare `Map` leaf.
-fn items_import_serde_json_map(items: &[syn::Item]) -> bool {
-    items.iter().any(|item| match item {
-        syn::Item::Use(item_use) => use_tree_imports_serde_json_map(&item_use.tree, false),
-        syn::Item::Mod(module) => module
-            .content
-            .as_ref()
-            .is_some_and(|(_, inner)| items_import_serde_json_map(inner)),
-        _ => false,
-    })
+/// Whether the file may bind the name `Map` to serde_json's, in any `use` or
+/// `extern crate` item at any depth (inline modules, fn and block bodies
+/// included).
+///
+/// A glob (`use x::*;`) counts: a prelude re-exports `Map` through one that
+/// the scanner cannot follow, so globs stay lenient. A renamed import
+/// (`use serde_json::Map as Json;`) does not count: that spelling is not the
+/// bare `Map` leaf. A crate alias (`use serde_json as sj;`, `extern crate
+/// serde_json as sj;`) makes a `sj::Map` import a serde_json one.
+fn file_imports_serde_json_map(file: &syn::File) -> bool {
+    let mut collector = UseCollector::default();
+    collector.visit_file(file);
+    collector.imports_serde_json_map()
 }
 
-/// Whether `tree` binds `Map` from a path with a `serde_json` segment.
-/// `through_serde_json` says whether a segment above `tree` is `serde_json`.
-fn use_tree_imports_serde_json_map(tree: &syn::UseTree, through_serde_json: bool) -> bool {
+/// What one `use` / `extern crate` binding brings into scope.
+enum Binding {
+    /// `a::b` binds `b`.
+    Name(String),
+    /// `a::b as c` binds `c`; `name` is the original last segment.
+    Rename { name: String, alias: String },
+    /// `a::*`.
+    Glob,
+}
+
+/// Every binding of a file, with the path segments above it.
+#[derive(Default)]
+struct UseCollector {
+    bindings: Vec<(Vec<String>, Binding)>,
+}
+
+impl UseCollector {
+    fn imports_serde_json_map(&self) -> bool {
+        let mut serde_json_names = vec!["serde_json"];
+        serde_json_names.extend(
+            self.bindings
+                .iter()
+                .filter_map(|(_, binding)| match binding {
+                    Binding::Rename { name, alias } if name == "serde_json" => Some(alias.as_str()),
+                    _ => None,
+                }),
+        );
+        self.bindings.iter().any(|(path, binding)| match binding {
+            Binding::Glob => true,
+            Binding::Name(name) => {
+                name == "Map"
+                    && path
+                        .iter()
+                        .any(|segment| serde_json_names.contains(&segment.as_str()))
+            }
+            Binding::Rename { .. } => false,
+        })
+    }
+}
+
+impl<'ast> Visit<'ast> for UseCollector {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        flatten_use_tree(&item.tree, &mut Vec::new(), &mut self.bindings);
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        if let Some((_, alias)) = &item.rename {
+            self.bindings.push((
+                Vec::new(),
+                Binding::Rename {
+                    name: item.ident.to_string(),
+                    alias: alias.to_string(),
+                },
+            ));
+        }
+    }
+}
+
+/// Appends every binding of `tree` to `out`, each with the segments above it
+/// (`prefix` is the segments above `tree` and is restored on return).
+fn flatten_use_tree(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, Binding)>,
+) {
     match tree {
-        syn::UseTree::Path(path) => use_tree_imports_serde_json_map(
-            &path.tree,
-            through_serde_json || path.ident == "serde_json",
-        ),
-        syn::UseTree::Name(name) => through_serde_json && name.ident == "Map",
-        syn::UseTree::Group(group) => group
-            .items
-            .iter()
-            .any(|tree| use_tree_imports_serde_json_map(tree, through_serde_json)),
-        syn::UseTree::Rename(_) | syn::UseTree::Glob(_) => false,
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            flatten_use_tree(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            out.push((prefix.clone(), Binding::Name(name.ident.to_string())));
+        }
+        syn::UseTree::Rename(rename) => out.push((
+            prefix.clone(),
+            Binding::Rename {
+                name: rename.ident.to_string(),
+                alias: rename.rename.to_string(),
+            },
+        )),
+        syn::UseTree::Glob(_) => out.push((prefix.clone(), Binding::Glob)),
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                flatten_use_tree(tree, prefix, out);
+            }
+        }
     }
 }
 
@@ -166,12 +239,23 @@ mod tests {
     #[case::user_map("use crate::game::Map;", false)]
     #[case::other_name_from_serde_json("use serde_json::Value;", false)]
     #[case::renamed("use serde_json::Map as Json;", false)]
-    #[case::glob("use serde_json::*;", false)]
+    #[case::renamed_value_as_map("use serde_json::Value as Map;", false)]
+    #[case::glob("use serde_json::*;", true)]
+    #[case::glob_of_user_prelude("use crate::prelude::*;", true)]
+    #[case::prelude_re_export("mod prelude { pub use serde_json::Map; }", true)]
+    #[case::crate_alias("use serde_json as sj; use sj::Map;", true)]
+    #[case::re_exported_crate_alias("use vespera::serde_json as sj; use sj::Map;", true)]
+    #[case::extern_crate_alias("extern crate serde_json as sj; use sj::Map;", true)]
+    #[case::crate_alias_of_other_name("use serde_json as sj; use sj::Value;", false)]
+    #[case::unknown_alias("use sj::Map;", false)]
+    #[case::extern_crate_without_alias("extern crate serde_json;", false)]
+    #[case::fn_body("fn build() { use serde_json::Map; }", true)]
+    #[case::block_body("fn build() { { use serde_json::Map; } }", true)]
     #[case::declared_out_of_line("mod models;", false)]
     #[case::not_a_use("struct Map;", false)]
     fn import_of_map_from_serde_json(#[case] src: &str, #[case] imports: bool) {
         let file: syn::File = syn::parse_str(src).expect("valid file");
-        assert_eq!(items_import_serde_json_map(&file.items), imports, "{src}");
+        assert_eq!(file_imports_serde_json_map(&file), imports, "{src}");
     }
 
     #[test]

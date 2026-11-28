@@ -61,4 +61,6 @@ pub(in crate::parser) use type_schema::is_external_crate_root;
 // is reached directly via the `type_schema` submodule path where needed.
 pub use type_schema::generic_instances;
 pub use type_schema::nullable::nullable as nullable_schema_ref;
-pub use type_schema::{is_builtin_openapi_type, is_primitive_type, parse_type_to_schema_ref};
+pub use type_schema::{
+    is_builtin_openapi_type, is_chrono_time_delta_path, is_primitive_type, parse_type_to_schema_ref,
+};

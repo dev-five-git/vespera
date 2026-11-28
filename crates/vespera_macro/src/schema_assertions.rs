@@ -48,7 +48,8 @@ use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::schema::{
     SerdeSide, extract_field_codec, extract_skip, is_builtin_openapi_type,
-    schema_attrs::SchemaConstraints, wire_override::container_override_type,
+    is_chrono_time_delta_path, schema_attrs::SchemaConstraints,
+    wire_override::container_override_type,
 };
 use crate::schema_macro::is_extern_crate;
 
@@ -114,7 +115,8 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 /// - Leaf is `serde_json::Value` (bare `Value`, SeaORM's `JsonValue`, OR
 ///   any path containing a `serde_json` segment ending in `Value`).
 /// - Leaf is `serde_json::Map<String, V>` (see [`is_serde_json_map_leaf`]:
-///   a bare `Map` only when the call-site file imports it from serde_json):
+///   a bare `Map` only when the call-site file imports it from serde_json, or
+///   through a glob or a crate alias):
 ///   the map itself is exempt, and its value type `V` is asserted like a
 ///   field type of its own.
 /// - Leaf type's path references any generic parameter of the parent
@@ -232,9 +234,15 @@ fn push_leaf_assertions(
         // as a unit (`null`): it is exempt here, not in the conversion builtin
         // list (`is_builtin_openapi_type`), whose leaf arms must stay in sync.
         let phantom = last_ident == "PhantomData" && !is_user_module_path(&leaf);
+        // `chrono::TimeDelta` is documented as its tuple by the conversion (a
+        // path rooted at `chrono`, see `is_chrono_time_delta_path`), so it has
+        // no `Schema` impl to assert; a bare `TimeDelta` is a user type.
+        let chrono_time_delta = matches!(&leaf, Type::Path(path) if is_chrono_time_delta_path(&path.path))
+            && !is_user_module_path(&leaf);
         if type_contains_generic(&leaf, generic_idents)
             || builtin
             || phantom
+            || chrono_time_delta
             || is_serde_json_value_leaf(&leaf)
         {
             continue;

@@ -302,7 +302,7 @@ fn find_path_field(
 }
 
 /// An inline `{type: string, ..}` schema (a string field, `Uuid`, ...).
-fn is_string_schema(schema: &SchemaRef) -> bool {
+pub(in crate::parser) fn is_string_schema(schema: &SchemaRef) -> bool {
     matches!(schema, SchemaRef::Inline(schema) if schema.schema_type == Some(vespera_core::schema::SchemaType::String))
 }
 

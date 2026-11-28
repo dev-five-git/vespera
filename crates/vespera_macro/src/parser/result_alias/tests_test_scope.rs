@@ -35,3 +35,30 @@ fn test_only_files_do_not_shadow_the_alias(#[case] declaration: &str, #[case] ex
     ];
     assert_eq!(expands_in_crate(&files, "ApiResponse<u8>"), expanded);
 }
+
+/// Round 46: a `#[cfg(test)] use` is absent from a non-test build, so it does
+/// not shadow the crate's glob-imported `Result` alias there: the handler's
+/// `Result` expands like a handler without the test-only import (the
+/// import lookups skip test-only `use` items, as `declares_mod` does).
+#[rstest]
+#[case::test_only_import_does_not_shadow_the_glob("#[cfg(test)] use axum::response::Result;", true)]
+#[case::plain_import_shadows_the_glob("use axum::response::Result;", false)]
+fn test_only_use_items_do_not_shadow_a_glob_import(#[case] import: &str, #[case] expanded: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(src.join("lib.rs"), "mod error;").unwrap();
+    std::fs::write(
+        src.join("error.rs"),
+        "pub struct AppError; pub type Result<T> = std::result::Result<T, AppError>;",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let handler = format!("use crate::error::*; {import} pub async fn h() {{}}");
+    let file: syn::File = syn::parse_str(&handler).unwrap();
+    let mut sig: syn::Signature = syn::parse_str("fn h() -> Result<Json<u8>>").unwrap();
+    assert_eq!(
+        expand_return_type_alias(&mut sig, None, Some(&file), Some(src)),
+        expanded,
+        "{import}"
+    );
+}

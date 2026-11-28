@@ -10,7 +10,8 @@ use crate::schema_macro::type_utils::option_inner;
 use super::{
     extractors::{is_validated_type, request_extractor},
     parameters::{
-        parse_function_parameter, path_extractor_parameters, path_parameter, string_path_schema,
+        is_string_schema, parse_function_parameter, path_extractor_parameters, path_parameter,
+        string_path_schema,
     },
     path::extract_path_parameters,
     request_body::parse_request_body,
@@ -87,7 +88,6 @@ pub fn build_operation_from_function(
     let path_params = extract_path_parameters(path);
     let mut parameters = Vec::new();
     let mut request_body = None;
-    let mut path_extractor_type: Option<Type> = None;
     // Any `Validated<_>` / `ValidatedWith<_, _>` argument — wherever it sits in
     // the signature — documents the `422` validation-error response.
     let has_validated_extractor = sig
@@ -95,8 +95,11 @@ pub fn build_operation_from_function(
         .iter()
         .any(|input| matches!(input, FnArg::Typed(PatType { ty, .. }) if is_validated_type(ty)));
 
-    // First pass: find the first Path<T> extractor (`Option<Path<T>>` too —
-    // axum 0.8's `OptionalFromRequestParts`) and extract its type
+    // First pass: every Path<T> extractor (`Option<Path<T>>` too — axum 0.8's
+    // `OptionalFromRequestParts`) and its type. axum deserializes each one
+    // from the same route parameters, so each documents them; duplicates are
+    // dropped by `deduplicate_parameters` (the first one wins).
+    let mut path_extractor_types: Vec<Type> = Vec::new();
     for input in &sig.inputs {
         if let FnArg::Typed(PatType { ty, .. }) = input
             && let Type::Path(type_path) = path_candidate(ty)
@@ -106,20 +109,14 @@ pub fn build_operation_from_function(
             && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
             && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
         {
-            path_extractor_type = Some(inner_ty.clone());
-            break;
+            path_extractor_types.push(inner_ty.clone());
         }
     }
 
     // Generate path parameters from path string (not from function signature)
     // This is the primary source of truth for path parameters
     let mut placeholder_path_params = 0;
-    if let Some(ty) = &path_extractor_type {
-        // Parameters are deserialized: they document the request view.
-        parameters.extend(with_request_view(|| {
-            path_extractor_parameters(ty, &path_params, known_schemas, struct_definitions)
-        }));
-    } else {
+    if path_extractor_types.is_empty() {
         // No Path extractor found, but path has parameters - use String as
         // default (placeholders a bare `name: T` argument below may type).
         parameters.extend(
@@ -129,6 +126,13 @@ pub fn build_operation_from_function(
         );
         placeholder_path_params = path_params.len();
     }
+    // Parameters are deserialized: they document the request view.
+    let extracted = path_extractor_types.iter().map(|ty| {
+        with_request_view(|| {
+            path_extractor_parameters(ty, &path_params, known_schemas, struct_definitions)
+        })
+    });
+    parameters.extend(merge_path_extractor_parameters(extracted));
 
     // Build HashSet once for O(1) path-param membership tests in parse_function_parameter
     let path_param_set: HashSet<&str> = path_params.iter().map(String::as_str).collect();
@@ -394,6 +398,29 @@ fn response_description_for_status(status_code: u16) -> String {
     }
 }
 
+/// The path parameters of every `Path<T>` extractor, one per segment name. The
+/// first extractor's parameter wins, unless it is only the string placeholder
+/// a struct / tuple that does not type the segment leaves behind, and a later
+/// extractor types it (axum deserializes each extractor from the same route
+/// segments, so the typed one is the segment's real type).
+fn merge_path_extractor_parameters(
+    extracted: impl IntoIterator<Item = Vec<Parameter>>,
+) -> Vec<Parameter> {
+    let placeholder =
+        |parameter: &Parameter| parameter.schema.as_ref().is_some_and(is_string_schema);
+    let mut merged: Vec<Parameter> = Vec::new();
+    for parameter in extracted.into_iter().flatten() {
+        match merged.iter().position(|seen| seen.name == parameter.name) {
+            Some(slot) if placeholder(&merged[slot]) && !placeholder(&parameter) => {
+                merged[slot] = parameter;
+            }
+            Some(_) => {}
+            None => merged.push(parameter),
+        }
+    }
+    merged
+}
+
 /// Header parameters can be declared from both typed extractors and route-site
 /// `headers = [...]`. Keep the first occurrence (signature-derived parameters
 /// are appended before route-site headers and usually carry the richer schema)
@@ -561,6 +588,8 @@ mod tests;
 mod tests_extractor_wrappers;
 #[cfg(test)]
 mod tests_form_query;
+#[cfg(test)]
+mod tests_path_extractors;
 #[cfg(test)]
 mod tests_request_shapes;
 #[cfg(test)]

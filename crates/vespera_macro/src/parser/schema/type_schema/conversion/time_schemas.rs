@@ -1,6 +1,6 @@
 //! Leaf schemas whose serde wire shape depends on how the type is spelled:
-//! the `time` crate's date / time values, `rust_decimal::Decimal` and
-//! `Duration`. Sidecar of `conversion`.
+//! the `time` crate's date / time values, `rust_decimal::Decimal`, `Duration`
+//! and chrono's `Duration` / `TimeDelta`. Sidecar of `conversion`.
 
 use syn::ext::IdentExt;
 use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
@@ -64,15 +64,20 @@ pub fn is_std_duration_path(path: &syn::Path) -> bool {
 ///   serialize differently, so it is any value (`{}`) with a description.
 /// - any other qualified `Duration` (`time::Duration`, `chrono::Duration`, …)
 ///   has no single wire shape (the `time` crate emits a `"secs.nanos"` string
-///   or a `[secs, nanos]` tuple depending on its features; chrono needs a
-///   `serde_with` adapter), so it is documented as any value (`{}`). Annotate
-///   the field with `#[schema(...)]` / a newtype to document the exact shape.
+///   or a `[secs, nanos]` tuple depending on its features), so it is
+///   documented as any value (`{}`). Annotate the field with `#[schema(...)]`
+///   / a newtype to document the exact shape.
+/// - chrono's `Duration` / `TimeDelta` (see [`is_chrono_time_delta_path`]):
+///   the tuple of [`chrono_time_delta_schema`].
 pub(super) fn duration_schema(path: &syn::Path) -> SchemaRef {
     if path.segments.len() == 1 {
         return SchemaRef::Inline(Box::new(Schema {
             description: Some(AMBIGUOUS_DURATION_DESCRIPTION.to_string()),
             ..Schema::default()
         }));
+    }
+    if is_chrono_time_delta_path(path) {
+        return chrono_time_delta_schema();
     }
     if !is_std_duration_path(path) {
         return SchemaRef::Inline(Box::default());
@@ -121,4 +126,81 @@ pub(super) fn duration_schema(path: &syn::Path) -> SchemaRef {
         ]),
         ..Schema::default()
     }))
+}
+
+/// `chrono::Duration` / `chrono::TimeDelta` spelled through the `chrono`
+/// crate (`chrono::TimeDelta`, `chrono::time_delta::TimeDelta`). A bare
+/// `TimeDelta` may be any type of that name, so it is not one.
+pub fn is_chrono_time_delta_path(path: &syn::Path) -> bool {
+    let segments = &path.segments;
+    segments.len() > 1
+        && segments[0].ident == "chrono"
+        && segments
+            .last()
+            .is_some_and(|last| last.ident == "Duration" || last.ident == "TimeDelta")
+}
+
+/// chrono 0.4's `TimeDelta` serde impl writes the tuple `(secs, nanos)` with
+/// `secs: i64` and `0 <= nanos < 1e9` (`nanos: i32`), and reads the same tuple
+/// back, in both views.
+pub(super) fn chrono_time_delta_schema() -> SchemaRef {
+    let secs = Schema {
+        format: Some("int64".to_string()),
+        ..Schema::integer()
+    };
+    let nanos = Schema {
+        format: Some("int32".to_string()),
+        minimum: Some(0.0),
+        maximum: Some(999_999_999.0),
+        ..Schema::integer()
+    };
+    SchemaRef::Inline(Box::new(Schema {
+        prefix_items: Some(vec![
+            SchemaRef::Inline(Box::new(secs)),
+            SchemaRef::Inline(Box::new(nanos)),
+        ]),
+        min_items: Some(2),
+        max_items: Some(2),
+        ..Schema::new(SchemaType::Array)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn path(src: &str) -> syn::Path {
+        syn::parse_str(src).expect("valid path")
+    }
+
+    #[rstest]
+    #[case::chrono_duration("chrono::Duration", true)]
+    #[case::chrono_time_delta("chrono::TimeDelta", true)]
+    #[case::chrono_nested("chrono::time_delta::TimeDelta", true)]
+    #[case::bare_time_delta("TimeDelta", false)]
+    #[case::user_time_delta("crate::TimeDelta", false)]
+    #[case::time_crate_duration("time::Duration", false)]
+    #[case::std_duration("std::time::Duration", false)]
+    fn only_chrono_spellings_are_chrono_time_deltas(#[case] src: &str, #[case] chrono: bool) {
+        assert_eq!(is_chrono_time_delta_path(&path(src)), chrono, "{src}");
+    }
+
+    #[test]
+    fn chrono_duration_is_the_secs_nanos_tuple() {
+        let schema = serde_json::to_value(duration_schema(&path("chrono::Duration"))).unwrap();
+        assert_eq!(schema["type"], "array", "{schema}");
+        assert_eq!(schema["prefixItems"][0]["format"], "int64", "{schema}");
+        assert_eq!(schema["prefixItems"][1]["format"], "int32", "{schema}");
+        assert_eq!(schema["prefixItems"][1]["maximum"], 999_999_999, "{schema}");
+        assert_eq!(schema["minItems"], 2, "{schema}");
+        assert_eq!(schema["maxItems"], 2, "{schema}");
+    }
+
+    #[test]
+    fn time_crate_duration_stays_any_value() {
+        let schema = serde_json::to_value(duration_schema(&path("time::Duration"))).unwrap();
+        assert_eq!(schema, serde_json::json!({}), "{schema}");
+    }
 }
