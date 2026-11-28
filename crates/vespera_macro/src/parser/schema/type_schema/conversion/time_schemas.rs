@@ -62,7 +62,7 @@ pub fn is_std_duration_path(path: &syn::Path) -> bool {
 ///   them), so the request view is `anyOf: [<object>, <array>]`.
 /// - a bare `Duration` may be std's or `time`'s (`use time::Duration`), which
 ///   serialize differently, so it is any value (`{}`) with a description.
-/// - any other qualified `Duration` (`time::Duration`, `chrono::Duration`, …)
+/// - any other qualified `Duration` (`time::Duration`, `…::Duration`, …)
 ///   has no single wire shape (the `time` crate emits a `"secs.nanos"` string
 ///   or a `[secs, nanos]` tuple depending on its features), so it is
 ///   documented as any value (`{}`). Annotate the field with `#[schema(...)]`

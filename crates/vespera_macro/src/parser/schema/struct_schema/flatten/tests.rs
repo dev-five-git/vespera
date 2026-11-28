@@ -242,11 +242,92 @@ fn decompose_all_of_members() {
 /// flatten needs a struct or a map; the request view just does not treat it
 /// as one).
 #[test]
-fn externally_tagged_is_false_for_a_non_path_type() {
+fn flat_enum_is_none_for_a_non_path_type() {
     let ty: syn::Type = syn::parse_str("(u8, u8)").unwrap();
-    assert!(!externally_tagged(
-        &ty,
-        &HashMap::<String, String>::new(),
-        WRAPPER_DEPTH
-    ));
+    assert!(flat_enum(&ty, &HashMap::<String, String>::new(), WRAPPER_DEPTH).is_none());
+}
+
+/// Request view of a `deny_unknown_fields` struct flattening an enum: the
+/// closed object lists the enum's keys and rejects any other key (serde takes
+/// one variant key and rejects the rest).
+#[test]
+fn deny_request_view_lists_the_variant_keys_and_closes() {
+    let known = HashSet::from(["DataOnly".to_string()]);
+    let definitions = HashMap::from([(
+        "DataOnly".to_string(),
+        "enum DataOnly { Text(String), Bytes(String) }".to_string(),
+    )]);
+    let item: syn::ItemStruct = syn::parse_str(
+        "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] data: DataOnly }",
+    )
+    .unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    // The object (first `allOf` member) is closed and lists the variant keys.
+    let object = &json["allOf"][0];
+    assert_eq!(
+        object["additionalProperties"],
+        serde_json::json!(false),
+        "{json}"
+    );
+    assert_eq!(object["properties"]["id"]["type"], "integer", "{json}");
+    assert_eq!(object["properties"]["Text"]["type"], "string", "{json}");
+    assert_eq!(object["properties"]["Bytes"]["type"], "string", "{json}");
+    assert!(object["properties"].get("junk").is_none(), "{json}");
+    // Exactly one variant key may be present: the branches are `oneOf`.
+    assert!(json["allOf"][1]["oneOf"].is_array(), "{json}");
+}
+
+/// A struct that flattens an enum, flattened into a `deny_unknown_fields`
+/// struct: its variant keys are listed too, and its branches are exclusive
+/// (serde takes one key of the enum, the outer struct rejects the others).
+#[test]
+fn deny_request_view_lists_a_nested_enums_keys_exclusively() {
+    let known = HashSet::from(["Nested".to_string(), "DataOnly".to_string()]);
+    let definitions = HashMap::from([
+        (
+            "DataOnly".to_string(),
+            "enum DataOnly { Text(String), Bytes(String) }".to_string(),
+        ),
+        (
+            "Nested".to_string(),
+            "struct Nested { id2: u8, #[serde(flatten)] data: DataOnly }".to_string(),
+        ),
+    ]);
+    let item: syn::ItemStruct = syn::parse_str(
+        "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] n: Nested }",
+    )
+    .unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    let object = &json["allOf"][0];
+    assert_eq!(
+        object["additionalProperties"],
+        serde_json::json!(false),
+        "{json}"
+    );
+    assert_eq!(object["properties"]["Text"]["type"], "string", "{json}");
+    assert_eq!(object["properties"]["Bytes"]["type"], "string", "{json}");
+    assert!(json["allOf"][1]["oneOf"].is_array(), "{json}");
+}
+
+/// The same struct without `deny_unknown_fields` keeps the object open: serde
+/// ignores the variant keys it does not take.
+#[test]
+fn open_request_view_keeps_the_object_open_for_variant_keys() {
+    let known = HashSet::from(["DataOnly".to_string()]);
+    let definitions = HashMap::from([(
+        "DataOnly".to_string(),
+        "enum DataOnly { Text(String), Bytes(String) }".to_string(),
+    )]);
+    let item: syn::ItemStruct =
+        syn::parse_str("struct Req { id: i32, #[serde(flatten)] data: DataOnly }").unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    let object = &json["allOf"][0];
+    assert!(object.get("additionalProperties").is_none(), "{json}");
+    assert!(object["properties"].get("Text").is_none(), "{json}");
 }
