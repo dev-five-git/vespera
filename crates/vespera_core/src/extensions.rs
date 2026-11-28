@@ -24,7 +24,6 @@
 use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serializer};
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -67,16 +66,9 @@ impl<'de> Visitor<'de> for ExtensionsVisitor {
         while let Some(key) = map.next_key::<String>()? {
             if is_extension(&key) {
                 let value = map.next_value::<serde_json::Value>()?;
-                match extensions.entry(key) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(value);
-                    }
-                    Entry::Occupied(slot) => {
-                        return Err(A::Error::custom(format_args!(
-                            "duplicate field `{}`",
-                            slot.key()
-                        )));
-                    }
+                let name = key.clone();
+                if extensions.insert(key, value).is_some() {
+                    return Err(A::Error::custom(format_args!("duplicate field `{name}`")));
                 }
             } else {
                 map.next_value::<IgnoredAny>()?;
