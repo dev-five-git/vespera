@@ -237,3 +237,16 @@ fn decompose_all_of_members() {
         SchemaRef::Inline(schema) if schema.schema_type == Some(SchemaType::String)
     ));
 }
+
+/// A flattened tuple is no path to an externally tagged enum (serde's
+/// flatten needs a struct or a map; the request view just does not treat it
+/// as one).
+#[test]
+fn externally_tagged_is_false_for_a_non_path_type() {
+    let ty: syn::Type = syn::parse_str("(u8, u8)").unwrap();
+    assert!(!externally_tagged(
+        &ty,
+        &HashMap::<String, String>::new(),
+        WRAPPER_DEPTH
+    ));
+}
