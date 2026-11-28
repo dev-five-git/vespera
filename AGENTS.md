@@ -688,8 +688,9 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 # uploaded as the `release-attestation-subjects` artifact. Only the separate `attest` job
 # (needs: changepacks; no checkout) has `id-token: write` + `attestations: write` —
 # the release job runs the unpinned changepacks CLI + build code and must not mint
-# OIDC tokens. The `attest` job runs two shell steps besides GitHub's attest
-# actions: a manifest read that validates every row first (paths must be the
+# OIDC tokens. The `attest` job runs two shell steps besides GitHub's own actions
+# (`actions/download-artifact` fetching `release-attestation-subjects`, and the
+# attest actions): a manifest read that validates every row first (paths must be the
 # names this script writes under artifacts/ and sbom/, no `..`, no absolute path,
 # a missing file fails the job) and a best-effort SBOM upload to the releases. It runs
 # actions/attest-build-provenance (all files) + one actions/attest SBOM
