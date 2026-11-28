@@ -485,17 +485,17 @@ final class VesperaWireCodec {
     /**
      * Internal: serialise the wire request header JSON
      * <strong>byte-direct</strong> into the per-thread {@link #HEADER_BUF}
-     * — no Jackson generator (and its per-call object + scratch buffer)
-     * is allocated.  Emits {@code v}, {@code method}, {@code path} (with the
+     * — no intermediate object tree or generator buffer is allocated.
+     * Emits {@code v}, {@code method}, {@code path} (with the
      * query string appended as {@code ?query} — no separate {@code query}
      * field is written), then the optional {@code headers} and {@code app}
      * fields (the {@link HeaderSource} overload adds {@code remote_addr},
-     * {@code scheme} and {@code principal} before {@code app}).  String values are escaped + UTF-8
-     * encoded by {@link #writeJsonString} using exactly the escape set
-     * Jackson's {@code UTF8JsonGenerator} produced (the quote, the
-     * backslash, and the C0 controls; {@code /} and non-ASCII pass
-     * through), so the bytes stay valid JSON the Rust {@code serde_json}
-     * side parses identically.
+     * {@code scheme} and {@code principal} before {@code app}).  String
+     * values are escaped + UTF-8 encoded by {@link #writeJsonString} using
+     * the same escape set as {@code serde_json} (the quote, the backslash,
+     * and the C0 controls; {@code /} and non-ASCII pass through), so the
+     * bytes stay valid JSON the Rust {@code serde_json} side parses
+     * identically (byte parity is pinned by the wire contract tests).
      */
     static ExposedByteArrayOutputStream fillHeaderJson(String appName, String method,
             String path, String query, Map<String, String> headers) {
@@ -736,8 +736,8 @@ final class VesperaWireCodec {
      * Append {@code s} as a quoted JSON string straight into {@code out}
      * as UTF-8, escaping only the JSON-mandatory characters — the quote,
      * the backslash, and the C0 controls (short {@code \b \t \n \f \r}
-     * forms, four-hex escapes otherwise) — exactly the set the prior
-     * Jackson {@code UTF8JsonGenerator} emitted (it does not escape
+     * forms, four-hex escapes otherwise) — exactly the set
+     * {@code serde_json} emits on the Rust side (it does not escape
      * {@code /} or non-ASCII).  Single pass, no per-string {@code byte[]}:
      * printable ASCII is written verbatim, the rest UTF-8 encoded inline
      * (surrogate pairs become 4-byte sequences, an unpaired surrogate
@@ -888,9 +888,9 @@ final class VesperaWireCodec {
     static DecodedResponse decodeResponse(byte[] wire) {
         int headerLen = readHeaderLength(wire);
         // Manual decode via the allocation-lean WireHeaderReader tokenizer
-        // (the same parser the DIRECT / streaming header callbacks use)
-        // instead of a Jackson JsonParser — drops the per-response parser +
-        // IOContext allocation.  Output is shape-identical: status (default
+        // (the same parser the DIRECT / streaming header callbacks use),
+        // which reads the buffer in place and allocates no per-response
+        // parser state.  Output is shape-identical: status (default
         // 500), headers (String | List<String>), metadata (pre-sized),
         // validation_errors, and unknown fields (incl. "v") skipped.
         WireHeaderReader.Decoded d = WireHeaderReader.decode(wire, 4, headerLen);

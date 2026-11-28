@@ -40,6 +40,20 @@ class ReactiveUndeclaredBodyBoundTest {
     }
 
     @Test
+    void aDeclaredBodyLongerThanTheFrameBoundIsRefusedUnderALargerCap() {
+        // The declared length (5) fits the cap (100) but not the frame bound (4): the
+        // read is clamped to the frame bound, so the body is refused at the bound.
+        ResponseStatusException e = assertThrows(
+                ResponseStatusException.class,
+                () -> VesperaReactiveProxyHandler.readBody(
+                                MockServerHttpRequest.post("/x").body("12345"), 5, 100, 4)
+                        .block());
+
+        assertEquals(413, e.getStatusCode().value());
+        assertTrue(e.getReason().contains("built-in 4-byte bound"), e.getReason());
+    }
+
+    @Test
     void aCapBelowTheFrameBoundStillNamesTheCap() {
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,

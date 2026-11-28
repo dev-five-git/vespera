@@ -76,6 +76,10 @@ final class ReactiveFormBodySupport {
      * shorter than the declared {@code contentLength}; {@code -1} = unknown,
      * {@code 0} = declared empty, never recovered) — the body rebuilt
      * from {@link ServerWebExchange#getFormData()} when that is longer.
+     * When no longer form can be rebuilt, a short body with a declared
+     * {@code contentLength > 0} fails with a proxy {@code 500} (the body
+     * was consumed server-side, {@link #FORM_CONSUMED_MSG}); an unknown or
+     * zero length is forwarded as it came.
      */
     static Mono<byte[]> recoverConsumedBody(ServerWebExchange exchange, byte[] body, long contentLength) {
         boolean shortRead = contentLength != 0

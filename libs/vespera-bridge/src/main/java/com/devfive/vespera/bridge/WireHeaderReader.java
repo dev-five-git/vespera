@@ -16,8 +16,8 @@ import java.util.function.BiConsumer;
  * the servlet API itself requires.
  *
  * <p>Reads bytes via absolute {@link ByteBuffer#get(int)} so a
- * direct buffer (no backing array, which {@code Jackson.createParser}
- * cannot consume without a copy) is parsed in place.
+ * direct buffer (no backing array, which a copy-free array-based parser
+ * could not consume) is parsed in place.
  *
  * <p>Not a general JSON validator: it assumes the well-formed,
  * fixed-schema header produced by the Rust {@code serde_json} side. Only
@@ -223,11 +223,10 @@ final class WireHeaderReader {
      * {@link VesperaBridge#decodeResponse(byte[])} — {@code status},
      * {@code headers} ({@link String} or {@link List}&lt;String&gt; for
      * multi-valued names), {@code metadata}, and {@code validation_errors}
-     * — reusing this reader's tested tokenizer instead of allocating a
-     * Jackson {@code JsonParser} + {@code IOContext} per response.
+     * — reusing this reader's tested tokenizer (hand-rolled, no per-response
+     * parser or {@code IOContext} allocation).
      *
-     * <p>Output is shape-identical to the prior Jackson path for the
-     * well-formed, fixed-schema header the Rust {@code serde_json} side
+     * <p>Produces the well-formed, fixed-schema header the Rust {@code serde_json} side
      * emits: status defaults to {@code 500} when absent; {@code headers}
      * stays {@code null} when no header field is present; {@code metadata}
      * is always a (possibly empty) map; {@code validationErrors} is

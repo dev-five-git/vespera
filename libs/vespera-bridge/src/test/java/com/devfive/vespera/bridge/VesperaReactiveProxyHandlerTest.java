@@ -276,7 +276,7 @@ class VesperaReactiveProxyHandlerTest {
                 VesperaReactiveProxyHandler.bodyTooLargeMessage(1024, 1024));
         // A cap above the single-array bound was clamped: the bound applied,
         // the reason names it and the cap as configured.
-        long bound = Integer.MAX_VALUE - 8L;
+        long bound = VesperaWireCodec.MAX_FRAME_BODY;
         String clamped = VesperaReactiveProxyHandler.bodyTooLargeMessage(4294967296L, bound);
         assertEquals("buffered request body exceeds the built-in " + bound
                 + "-byte bound (vespera.bridge.max-buffered-request-bytes=4294967296)", clamped);
