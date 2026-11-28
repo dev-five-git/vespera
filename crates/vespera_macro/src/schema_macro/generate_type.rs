@@ -36,10 +36,7 @@ use super::transformation::{
     extract_doc_attrs, extract_form_data_attrs, field_form_name, field_serde_attrs,
     renamed_field_serde_rename, reroot_serde_paths, should_skip_field, should_wrap_in_option,
 };
-use super::type_utils::{
-    extract_module_path, extract_type_name, is_option_type, is_seaorm_model,
-    is_seaorm_relation_type,
-};
+use super::type_utils::{extract_module_path, extract_type_name, is_option_type, is_seaorm_model};
 use super::validation::{
     SpannedSource, extract_source_field_names, resolve_filter_names, validate_add_field_idents,
     validate_included, validate_partial_fields, validate_relation_adapters, validate_rename_fields,
@@ -317,7 +314,7 @@ pub fn generate_schema_type_code(
             }
 
             // Check if this is a SeaORM relation type
-            let is_relation = is_seaorm_relation_type(&field.ty);
+            let is_relation = field_sets::is_live_relation(field);
 
             // In multipart mode, skip ALL relation fields (multipart forms can't represent nested objects)
             if input.multipart && is_relation {
@@ -526,7 +523,8 @@ pub fn generate_schema_type_code(
             if should_wrap_option {
                 carried = carried.for_option_wrap(&|name| wrapped_fields.contains(name));
             }
-            if carried.garde {
+            // A `#[cfg]`-removed field's peer rules are never checked.
+            if carried.garde && !super::cfg_eval::compiled_out(&field.attrs) {
                 let peers = carried.rename_garde_peers(&rename_map).into_iter();
                 garde_peer_refs.extend(peers.map(|(peer, matches)| PeerRef {
                     field: rust_field_name.clone(),
@@ -984,3 +982,5 @@ mod tests_round18;
 mod tests_round21;
 #[cfg(test)]
 mod tests_round46;
+#[cfg(test)]
+mod tests_round47;

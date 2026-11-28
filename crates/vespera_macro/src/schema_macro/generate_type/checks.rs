@@ -163,10 +163,12 @@ pub(super) fn check_serde_paths(
 ) -> syn::Result<()> {
     let call_site = super::super::file_lookup::call_site_module();
     for field in fields {
-        let emitted_field = field
-            .ident
-            .as_ref()
-            .is_some_and(|ident| emitted.contains(&strip_raw_prefix_owned(ident.to_string())));
+        // A `#[cfg]`-removed twin is never read: its serde paths are not checked.
+        let emitted_field = !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
+            && field
+                .ident
+                .as_ref()
+                .is_some_and(|ident| emitted.contains(&strip_raw_prefix_owned(ident.to_string())));
         if emitted_field
             && let Some(error) =
                 unreadable_serde_path(&field.attrs, source_module, call_site.as_deref())
