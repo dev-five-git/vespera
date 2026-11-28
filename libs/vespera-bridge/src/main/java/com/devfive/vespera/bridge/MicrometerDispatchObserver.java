@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit;
  * <p>Tag cardinality is bounded: the {@code app} tag is the
  * {@link DispatchEvent#app()} the proxy reports, which is a known app or
  * {@code UNKNOWN} — never the raw client-selected name — and {@code status}
- * is clamped to {@code 100..599} ({@code OTHER} outside). Timers are cached per
+ * is the numeric code for {@code 100..599} and {@code OTHER} for any other
+ * value. Timers are cached per
  * tag combination instead of being looked up through a builder per request.
  */
 public class MicrometerDispatchObserver implements DispatchObserver {

@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.Configuration;
@@ -68,20 +69,65 @@ class PreflightRoutingTest {
         }
     }
 
+    /** A proxy subclass that adds its own {@code @CrossOrigin} handler method next to the inherited catch-all. */
+    static class SpecialProxy extends VesperaProxyController {
+        SpecialProxy(AppNameResolver appResolver, DispatchModeResolver modeResolver, Executor executor,
+                boolean directRetry, long maxRequest, long maxResponse, String requestIdHeader,
+                List<DispatchObserver> observers) {
+            super(appResolver, modeResolver, executor, directRetry, maxRequest, maxResponse,
+                    requestIdHeader, observers);
+        }
+
+        @CrossOrigin(origins = "https://special.example")
+        @GetMapping("/special/x")
+        String special() {
+            return "special";
+        }
+    }
+
     private MockMvc mvc(ProxyPathPatterns patterns) {
+        return mvc(patterns, false);
+    }
+
+    private MockMvc mvc(ProxyPathPatterns patterns, boolean subclassWithOwnMethod) {
         ctx = new GenericWebApplicationContext();
         AnnotationConfigUtils.registerAnnotationConfigProcessors(ctx);
         ctx.setServletContext(new MockServletContext());
         ctx.registerBean(MvcConfig.class);
         ctx.registerBean(JavaController.class);
-        VesperaProxyController proxy = new VesperaProxyController(
-                request -> AppNameResolver.DEFAULT_APP, request -> DispatchMode.SYNC,
-                Runnable::run, true, 1024, 1024, null, List.of(events::add));
-        ctx.registerBean(VesperaProxyController.class, () -> proxy);
+        AppNameResolver app = request -> AppNameResolver.DEFAULT_APP;
+        DispatchModeResolver mode = request -> DispatchMode.SYNC;
+        List<DispatchObserver> observers = List.of(events::add);
+        VesperaProxyController proxy = subclassWithOwnMethod
+                ? new SpecialProxy(app, mode, Runnable::run, true, 1024, 1024, null, observers)
+                : new VesperaProxyController(app, mode, Runnable::run, true, 1024, 1024, null, observers);
+        if (subclassWithOwnMethod) {
+            ctx.registerBean(SpecialProxy.class, () -> (SpecialProxy) proxy);
+        } else {
+            ctx.registerBean(VesperaProxyController.class, () -> proxy);
+        }
         ctx.registerBean(VesperaPreflightHandlerMapping.class,
                 () -> new VesperaPreflightHandlerMapping(proxy, patterns));
         ctx.refresh();
         return MockMvcBuilders.webAppContextSetup(ctx).build();
+    }
+
+    /**
+     * A subclass of the proxy controller that declares its own {@code @CrossOrigin} method
+     * is not the proxy's catch-all: its preflight is Spring's, not Rust's. The proxy method
+     * is recognised by name and signature, not by the bean's type alone.
+     */
+    @Test
+    void preflightForAMethodOnAProxySubclassIsAnsweredBySpring() throws Exception {
+        MockMvc mvc = mvc(ProxyPathPatterns.defaults(), true);
+        MockHttpServletResponse special = preflight(mvc, "/special/x", "https://special.example", "GET");
+        assertEquals(200, special.getStatus());
+        assertEquals("https://special.example", special.getHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+        assertTrue(events.isEmpty(), "the proxy never ran");
+
+        // The inherited catch-all on the same subclass bean still goes to Rust.
+        assertEquals(503, preflight(mvc, "/rust/x", "https://a.example", "GET").getStatus());
+        assertEquals(1, events.size());
     }
 
     /**

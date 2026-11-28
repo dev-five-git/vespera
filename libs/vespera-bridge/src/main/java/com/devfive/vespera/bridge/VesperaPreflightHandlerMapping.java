@@ -172,8 +172,7 @@ public final class VesperaPreflightHandlerMapping implements HandlerMapping, Ord
     }
 
     private static boolean isProxy(Object handler) {
-        return handler instanceof HandlerMethod method
-                && VesperaProxyController.class.isAssignableFrom(method.getBeanType());
+        return handler instanceof HandlerMethod method && VesperaProxyPathMappings.isProxyMethod(method);
     }
 
     private List<HandlerMapping> otherMappings() {

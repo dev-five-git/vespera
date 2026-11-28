@@ -33,14 +33,33 @@ import java.util.jar.JarFile;
 final class BundledNativeIndex {
 
     /**
-     * Platforms probed by exact resource name, for jars built without
-     * directory entries (which {@link ClassLoader#getResources} cannot list).
+     * The JVM {@code os.arch} values the bridge loader looks up; the same set
+     * the Gradle plugin accepts for {@code targets} keys
+     * ({@code NativePlatform.LOADER_ARCHES}). Keep the two in step.
      */
-    static final List<String> KNOWN_PLATFORMS = List.of(
-            "linux-x86_64", "linux-aarch64", "linux-x86_64-musl", "linux-aarch64-musl",
-            "linux-arm", "linux-riscv64", "linux-ppc64le", "linux-s390x",
-            "macos-x86_64", "macos-aarch64",
-            "windows-x86_64", "windows-aarch64", "windows-x86");
+    private static final List<String> LOADER_ARCHES = List.of(
+            "x86_64", "aarch64", "x86", "arm", "riscv64", "ppc64le", "ppc64", "s390x",
+            "loongarch64", "sparc", "sparcv9", "mips64el", "mips64", "mipsel", "mips");
+
+    /**
+     * Platforms probed by exact resource name, for jars built without
+     * directory entries (which {@link ClassLoader#getResources} cannot list):
+     * every {@code <os>-<arch>} the plugin accepts ({@code linux}, {@code macos},
+     * {@code windows} times {@link #LOADER_ARCHES}) plus the {@code -musl}
+     * Linux variants.
+     */
+    static final List<String> KNOWN_PLATFORMS = knownPlatforms();
+
+    private static List<String> knownPlatforms() {
+        List<String> platforms = new ArrayList<>();
+        for (String arch : LOADER_ARCHES) {
+            platforms.add("linux-" + arch);
+            platforms.add("linux-" + arch + "-musl");
+            platforms.add("macos-" + arch);
+            platforms.add("windows-" + arch);
+        }
+        return List.copyOf(platforms);
+    }
 
     private BundledNativeIndex() {}
 

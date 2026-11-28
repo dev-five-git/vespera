@@ -9,14 +9,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.TreeMap;
@@ -97,6 +102,40 @@ class BundledNativeIndexTest {
             }
         };
         assertTrue(BundledNativeIndex.scan(broken, "libdemo.so").isEmpty());
+    }
+
+    /**
+     * A jar without directory entries is seen only through the exact-name probes, so every
+     * platform the Gradle plugin accepts must be probed, not just the common ones.
+     */
+    @Test
+    void knownPlatformProbesCoverEveryArchTheGradlePluginAccepts() {
+        Set<String> served = Set.of(
+                "native/linux-loongarch64/libdemo.so", "native/linux-arm-musl/libdemo.so",
+                "native/linux-x86/libdemo.so", "native/linux-ppc64/libdemo.so",
+                "native/linux-sparc/libdemo.so", "native/macos-x86_64/libdemo.so");
+        ClassLoader probesOnly = new ClassLoader(null) {
+            @Override
+            public Enumeration<URL> getResources(String name) {
+                return Collections.emptyEnumeration();
+            }
+
+            @Override
+            public URL getResource(String name) {
+                return served.contains(name) ? fileUrl(name) : null;
+            }
+        };
+        assertEquals(List.of("linux-arm-musl", "linux-loongarch64", "linux-ppc64", "linux-sparc", "linux-x86",
+                        "macos-x86_64"),
+                List.copyOf(BundledNativeIndex.scan(probesOnly, "libdemo.so").keySet()));
+    }
+
+    private static URL fileUrl(String resource) {
+        try {
+            return new URI("file", null, "/" + resource, null).toURL();
+        } catch (URISyntaxException | MalformedURLException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @Test

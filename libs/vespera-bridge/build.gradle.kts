@@ -121,6 +121,10 @@ dependencies {
     // ships springdoc-openapi (webmvc-api or -ui); its swagger-core / Jackson 2
     // types come with it.
     compileOnly("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
+    // VesperaOpenApiMerger calls Jackson directly (ObjectMapper / JsonNode) next to
+    // swagger Json31; it loads only with springdoc. Declared so compileJava does not
+    // rely on springdoc pulling Jackson in transitively. compileOnly keeps it out of the POM.
+    compileOnly("com.fasterxml.jackson.core:jackson-databind:2.23.0")
     // Optional: the `vespera` Actuator health indicator. Boot 4 moved the health
     // API to spring-boot-health (org.springframework.boot.health.contributor);
     // Boot 3.5 keeps it in spring-boot-actuator (org.springframework.boot.actuate
