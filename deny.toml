@@ -11,7 +11,8 @@ all-features = true
 
 [advisories]
 # RustSec advisory DB. Vulnerabilities always fail; unmaintained /
-# unsound / yanked crates are reported for the whole dependency graph.
+# unsound crates are reported for the whole dependency graph; yanked crates
+# fail the check (`yanked = "deny"` below).
 version = 2
 yanked = "deny"
 ignore = [

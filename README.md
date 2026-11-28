@@ -139,7 +139,7 @@ src/routes/
 
 `snake_case` file and folder names become `kebab-case` URL segments
 (`user_groups.rs` → `/user-groups`). An explicit `#[route(path = "...")]`
-suffix is used verbatim — `path = "/my_route"` serves `/my_route`. axum
+suffix is appended verbatim (not kebab-cased) to the file-derived base: in `users.rs`, `path = "/my_route"` serves `/users/my_route`, and only a root `mod.rs` (empty base) serves `/my_route`. axum
 catch-all segments (`path = "/files/{*rest}"`) are documented as
 `/files/{rest}` with a `rest` path parameter. The axum 0.7 notation is
 accepted and normalized at compile time (`:id` → `{id}`, `*rest` →
@@ -1520,11 +1520,13 @@ int main(void) {
 | Symbol | Purpose |
 |---|---|
 | `vespera_init()` | register the app(s) + start the shared runtime; idempotent (emitted by `ffi_app!` / `ffi_apps!`) |
-| `vespera_dispatch(req, len, &out, &out_len)` | wire in → Rust-allocated wire out; release with `vespera_free(out, out_len)` |
+| `vespera_dispatch(req, len, &out, &out_len)` | wire in → Rust-allocated wire out; buffered, so it waits for the whole response body; release with `vespera_free(out, out_len)` |
 | `vespera_dispatch_into(req, len, buf, cap, &written)` | wire out written into your buffer; `VESPERA_OVERFLOW` sets `written` to the size that run needed (a retry runs the handler again: send non-idempotent requests through `vespera_dispatch`); a `cap` below `VESPERA_MIN_OUT_BYTES` (1024) answers `VESPERA_OVERFLOW` with `written = 1024` without running the handler |
 | `vespera_dispatch_async(req, len, callback, user_data)` | returns without waiting for the handler; `callback(user_data, resp, resp_len)` runs once, possibly on another thread and possibly before the call returns (never hold a lock across the call that the callback takes), and owns `resp`; early rejections arrive inline on the calling thread: over the in-flight cap (default 4096) `503`, NULL request `400`, too large `413`, shut down `503` |
 | `vespera_shutdown(timeout_ms)` | drain in-flight work, stop the runtime for good (later dispatches answer `503`); pending async callbacks get a `503` on a runtime worker, possibly after it returns |
 | `vespera_configure_*(value)` | set runtime / limit knobs before `vespera_init`: `worker_threads`, `max_blocking_threads`, `max_request_bytes`, `max_buffered_response_bytes`, `dispatch_timeout_ms`, `async_max_in_flight`, `default_json_content_type` (`0` = an untyped request body is not given `application/json`, recommended for browser-facing apps; default on); `VESPERA_ERR_TOO_LATE` once already fixed |
+
+The C ABI has no streaming entry point: `vespera_dispatch`, `vespera_dispatch_into` and `vespera_dispatch_async` all wait for the whole response body. An endless `text/event-stream` therefore never returns until the buffered-response cap or the dispatch timeout (`vespera_configure_dispatch_timeout_ms`, off by default) ends it; `vespera_dispatch_async` holds one shared in-flight permit meanwhile, and `vespera_dispatch_into` answers `500` for a `text/event-stream` response without draining it. Stream SSE from a JVM host through a streaming dispatch mode instead.
 
 Request and response use the [binary wire format](./AGENTS.md#binary-wire-format); every HTTP-expressible
 failure (malformed wire `400`, unknown app `404`, too large `413`, handler panic `500`, shut down `503`)
