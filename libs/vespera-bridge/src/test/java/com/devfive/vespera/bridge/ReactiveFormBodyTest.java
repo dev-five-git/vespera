@@ -188,6 +188,21 @@ class ReactiveFormBodyTest {
         assertEquals(0, transport.requests.size(), "never forwarded to Rust");
     }
 
+    /**
+     * An empty form body with no framing (no Content-Length, no Transfer-Encoding)
+     * is a legitimate empty body: a filter that drains it without caching the form
+     * data must not turn the proxy's failed second read into a 500. The empty body
+     * is forwarded as it came, like the unconsumed case.
+     */
+    @Test
+    void unknownLengthEmptyFormDrainedByAFilterIsForwardedEmpty() throws Exception {
+        start((exchange, chain) -> exchange.getRequest().getBody().then(chain.filter(exchange)));
+        String raw = rawPostWithoutFraming("/form?q=1", "application/x-www-form-urlencoded");
+        assertTrue(raw.startsWith("HTTP/1.1 200 "), raw);
+        assertEquals(1, transport.requests.size(), "forwarded to Rust");
+        assertEquals("", transport.lastBody());
+    }
+
     @Test
     void otherBodiesAreNeverRebuilt() throws Exception {
         start(true);

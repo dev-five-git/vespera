@@ -54,6 +54,11 @@ import org.springdoc.core.customizers.OpenApiCustomizer;
  *       top-level requirement (public Rust routes stay public); its tags are
  *       added when missing.</li>
  * </ul>
+ *
+ * <p>Springdoc-only: this class is loaded only when springdoc-openapi is on the
+ * classpath. It is Jackson-backed through swagger's {@code Json31} and
+ * {@code ObjectMapper}/{@code JsonNode} (Jackson comes with springdoc; the
+ * bridge compiles against it with {@code compileOnly}).
  */
 final class VesperaOpenApiMerger implements OpenApiCustomizer {
 

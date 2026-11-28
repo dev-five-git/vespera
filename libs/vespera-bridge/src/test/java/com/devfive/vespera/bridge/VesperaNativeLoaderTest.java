@@ -394,7 +394,10 @@ class VesperaNativeLoaderTest {
         try {
             Path base = root.resolve("nested").resolve("base");
             Path lib = extractLib(base);
-            assertTrue(inside(lib, base), "a private base dir is used directly");
+            // The loader always extracts into base/vespera-native-<sha256 prefix>/; the base dir
+            // itself is only created private.
+            String hex = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(LIB));
+            assertEquals(base.toRealPath().resolve("vespera-native-" + hex.substring(0, 16)), lib.getParent());
             assertEquals("rwx------", PosixFilePermissions.toString(
                     Files.getPosixFilePermissions(base)));
             assertEquals("rwx------", PosixFilePermissions.toString(

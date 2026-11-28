@@ -102,7 +102,7 @@ final class ReactiveFormBodySupport {
                 // Any other failure is a real read or parse error and propagates instead of
                 // forwarding a truncated body.
                 .onErrorResume(ReactiveFormBodySupport::isSecondReadRejection,
-                        noCachedForm -> formConsumed(exchange));
+                        noCachedForm -> contentLength > 0 ? formConsumed(exchange) : Mono.just(body));
     }
 
     private static Mono<byte[]> formConsumed(ServerWebExchange exchange) {
