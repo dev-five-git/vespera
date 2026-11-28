@@ -10,5 +10,5 @@ pub struct TestStruct {
 }
 
 // Export the app for merging by other vespera apps
-// dir defaults to "routes" when omitted
+// dir defaults to `routes` (or `VESPERA_DIR` when set)
 vespera::export_app!(ThirdApp);

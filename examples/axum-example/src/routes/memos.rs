@@ -149,7 +149,8 @@ pub async fn get_memo_rel(
     State(app_state): State<Arc<AppState>>,
 ) -> Result<Json<MemoResponseRel>, (StatusCode, String)> {
     // In real app, this would be a DB query returning Model
-    // schema_type! generates From<Model> for MemoResponse, so .into() works
+    // The relations are loaded by `MemoResponseRel::from_model` (a DB query),
+    // so the handler below maps its failure to a `500`
     let now: vespera::chrono::DateTime<vespera::chrono::FixedOffset> =
         vespera::chrono::Utc::now().fixed_offset();
     let model = crate::models::memo::Model {

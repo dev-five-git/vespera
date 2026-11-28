@@ -34,8 +34,9 @@ jobs in its `needs:` list pass: `lint`, `msrv`, `deny`, `sbom`, `test`, `test-os
 `attest` job of the same workflow run then records
 [GitHub artifact attestations](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)
 (signed with Sigstore) for exactly the files that were published. Only that job
-can request the signing token. Besides GitHub's own attest actions it runs two
-shell steps and nothing else: it reads the release job's manifest and rejects any
+can request the signing token. Besides GitHub's own actions (`actions/download-artifact`,
+which fetches the release job's `release-attestation-subjects` artifact, and the attest
+actions) it runs two shell steps and nothing else: it reads the release job's manifest and rejects any
 row whose paths are not the file names `scripts/release-artifacts.sh` writes (no
 `..`, no absolute path; a missing file fails the job before anything is attested),
 and it uploads the SBOMs to the GitHub releases on a best-effort basis

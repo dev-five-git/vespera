@@ -1,8 +1,7 @@
 //! Admin-only routes — registered under the `"admin"` app name.
 //! Reachable from Java only when the request carries the
 //! `X-Vespera-App: admin` header (or the user has installed a custom
-//! [`AppNameResolver`](com.devfive.vespera.bridge.AppNameResolver)
-//! that resolves to `"admin"`).
+//! `com.devfive.vespera.bridge.AppNameResolver` that resolves to `"admin"`).
 
 use serde::Serialize;
 use vespera::Schema;

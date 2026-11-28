@@ -262,7 +262,8 @@ pub async fn reindex() {}
 | field `#[schema(value_type = T)]` | `T`'s schema | Use with `#[serde(with = ..)]` etc. |
 | field `#[serde(with / serialize_with / deserialize_with)]` without `value_type` | responses: `{}` + description note; requests: the Rust type | Response shape unknown (`with` / `serialize_with`); request views document the field's type |
 | container `#[serde(into = "T")]` / `from` / `try_from` | `T` for responses / requests | Other direction keeps the fields (`{Name}Input`); container `#[schema(value_type = T)]` = both |
-| `std::time::Duration` | `object` `{secs, nanos}` | serde's std shape; bare `Duration` (no crate path) and other qualified `Duration`s → `{}` (bare one with a description) |
+| `std::time::Duration` | `object` `{secs, nanos}` | serde's std shape; request views are `anyOf` that object or a `[secs, nanos]` array; bare `Duration` (no crate path) and other qualified `Duration`s (`time::`) → `{}` (bare one with a description) |
+| `chrono::Duration` / `chrono::TimeDelta` (qualified) | `array` `[secs: int64, nanos: int32]` | chrono's serde tuple, `0 <= nanos < 1e9` |
 | `()` | empty response | `200` without `content` (use `status = 204` for No Content) |
 | Custom struct | `$ref` | Must derive Schema |
 
@@ -653,7 +654,7 @@ vespera::schema_type!(Schema from Model, name = "MemoSchema");
 
 **Circular Reference Handling:** Automatically detected and handled by inlining fields.
 
-**Database Defaults in OpenAPI:** Fields with `#[sea_orm(default_value = "...")]` or `#[sea_orm(primary_key)]` automatically get `default` values in the generated OpenAPI schema. SQL functions like `NOW()` and `gen_random_uuid()` are mapped to type-appropriate defaults.
+**Database Defaults in OpenAPI:** Fields with `#[sea_orm(default_value = "...")]` or `#[sea_orm(default_expr = "...")]`, and an auto-increment primary key (the single primary key of a non-`String` / non-`Uuid` type, or one marked `auto_increment = true`; a `String` / `Uuid` or composite key gets none), automatically get `default` values in the generated OpenAPI schema. SQL functions like `NOW()` and `gen_random_uuid()` are mapped to type-appropriate defaults.
 
 **Required Logic:** the response view requires every field serde writes (`Option<T>` included — it is written as `null`, with a nullable type); `skip_serializing_if` fields are not required (with `Option::is_none` / `#[skip_serializing_none]` the type is also not nullable — `null` is never written) and `skip_serializing` fields are absent. Request views make `Option<T>` and `#[serde(default)]` fields optional.
 

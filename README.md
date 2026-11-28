@@ -1386,9 +1386,10 @@ the overlap panics when the merged router is built (a documented limit).
 | `IpAddr`, `SocketAddr` (`V4` / `V6`), `PathBuf` | `string` |
 | `url::Url` | `string` with `format: uri` |
 | `serde_json::Value` | `{}` (any JSON value) |
-| `std::time::Duration` / `core::time::Duration` | `object` `{secs, nanos}` (serde's std shape) |
+| `std::time::Duration` / `core::time::Duration` | `object` `{secs, nanos}` (serde's std shape); request views are `anyOf` that object or a `[secs, nanos]` array (serde reads both) |
 | bare `Duration` (no crate path; could be std's or `time`'s) | `{}` with a description — write the full path or add `#[schema(value_type = T)]` |
-| other qualified `Duration` (`time::`, `chrono::`) | `{}` — no single serde shape; annotate explicitly |
+| qualified `chrono::Duration` / `chrono::TimeDelta` | `array` `[secs: int64, nanos: int32]` with `0 <= nanos < 1e9` (chrono's serde tuple) |
+| other qualified `Duration` (`time::`) | `{}` — no single serde shape; annotate explicitly |
 | Custom struct | `$ref` to components/schemas |
 
 Request / response bodies follow what axum actually sends:
