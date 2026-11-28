@@ -444,6 +444,13 @@ pub fn dispatch_from_bytes(input: Vec<u8>, runtime: &tokio::runtime::Runtime) ->
 /// (handler + body drain) races it and an expired deadline yields a `504`
 /// wire response.  A body larger than [`crate::max_buffered_response_bytes`]
 /// yields a `500` wire response naming the limit.
+///
+/// Buffered: the whole response body is drained before this returns, so an
+/// endless `text/event-stream` body is never finished here. It is bounded
+/// only by [`crate::max_buffered_response_bytes`] (a `500` once it is over
+/// the cap) and by the dispatch timeout (off by default). Use a streaming
+/// entry point (`dispatch_streaming_*`, `dispatch_bidirectional_streaming*`)
+/// to deliver an event stream.
 pub async fn dispatch_from_bytes_async(input: Vec<u8>) -> Vec<u8> {
     traced!(crate::obs::buffered_mode(), {
         Deadline::start()

@@ -21,10 +21,11 @@
 //! add a public field to literal-constructible structs (a breaking change for
 //! a Patch release), so the limit is kept until the next breaking release.
 
-use crate::route::{Callback, PathItem};
-use serde::de::{DeserializeOwned, Error};
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serializer};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 
 /// Specification extensions of one object: `x-*` key → any JSON value.
 pub type Extensions = BTreeMap<String, serde_json::Value>;
@@ -52,57 +53,128 @@ where
 /// `deserialize_with` for a Paths / Responses / Callback map: the `x-*`
 /// keys are dropped before the rest is read as `V` (an extension value is
 /// never parsed as a Path Item / Response).
+///
+/// The map is streamed, not buffered through a `Value`: each value is read by
+/// its own `Deserialize` (so a repeated key inside a Path Item or Operation
+/// is refused by that type's derive), and a repeated map key is refused here.
 pub fn skip_extension_keys<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
 where
     D: Deserializer<'de>,
-    V: DeserializeOwned,
+    V: Deserialize<'de>,
 {
-    without_extensions(Extensions::deserialize(deserializer)?)
-}
-
-fn without_extensions<V: DeserializeOwned, E: Error>(
-    raw: Extensions,
-) -> Result<BTreeMap<String, V>, E> {
-    raw.into_iter()
-        .filter(|(key, _)| !is_extension(key))
-        .map(|(key, value)| match V::deserialize(value) {
-            Ok(value) => Ok((key, value)),
-            // The map was buffered, so the error carries no position: name
-            // the entry (nested maps prefix theirs, e.g. `/users: 200: ...`).
-            Err(err) => Err(E::custom(format_args!("{key}: {err}"))),
-        })
-        .collect()
+    deserializer.deserialize_map(ObjectMap::<V> {
+        refuse_reference: false,
+        value: PhantomData,
+    })
 }
 
 /// `deserialize_with` for an optional `callbacks` map (callback name ->
-/// Callback Object): every Callback's `x-*` keys are skipped.
+/// Callback Object): every Callback's `x-*` extension keys are skipped, and
+/// a Callback that is a Reference Object (`$ref`) is refused.
 pub fn skip_callback_extension_keys<'de, D>(
     deserializer: D,
-) -> Result<Option<BTreeMap<String, Callback>>, D::Error>
+) -> Result<Option<BTreeMap<String, crate::route::Callback>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let Some(callbacks) = Option::<BTreeMap<String, Extensions>>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    callbacks
-        .into_iter()
-        .map(|(name, callback)| {
-            // A Callback takes no Reference Object (route docs): a `$ref`
-            // key is refused here, bare or with siblings, instead of being
-            // read as a runtime expression (`{"$ref": {}}` would load as an
-            // empty Path Item).
-            if callback.contains_key("$ref") {
-                return Err(D::Error::custom(format_args!(
-                    "{name}: a Reference Object (`$ref`) is not supported as a Callback Object; inline the referenced Callback"
-                )));
+    Option::<Callbacks>::deserialize(deserializer).map(|callbacks| callbacks.map(|c| c.0))
+}
+
+/// The `callbacks` object: callback name (any string) → Callback Object.
+struct Callbacks(BTreeMap<String, crate::route::Callback>);
+
+impl<'de> Deserialize<'de> for Callbacks {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(CallbacksVisitor).map(Self)
+    }
+}
+
+/// One Callback Object: a runtime expression → Path Item map. A Callback
+/// takes no Reference Object (route docs), so a `$ref` key is refused
+/// (bare or with siblings) instead of being read as a runtime expression
+/// (`{"$ref": {}}` would load as an empty Path Item).
+struct CallbackObject(crate::route::Callback);
+
+impl<'de> Deserialize<'de> for CallbackObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(ObjectMap::<crate::route::PathItem> {
+                refuse_reference: true,
+                value: PhantomData,
+            })
+            .map(Self)
+    }
+}
+
+struct CallbacksVisitor;
+
+impl<'de> Visitor<'de> for CallbacksVisitor {
+    type Value = BTreeMap<String, crate::route::Callback>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut callbacks = BTreeMap::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if callbacks.contains_key(&name) {
+                return Err(A::Error::custom(format_args!("duplicate field `{name}`")));
             }
-            // Name the callback as well as the runtime expression that
-            // without_extensions prefixes: `onEvent: {$url}: ...`.
-            without_extensions::<PathItem, D::Error>(callback)
-                .map_err(|err| D::Error::custom(format_args!("{name}: {err}")))
-                .map(|callback| (name, callback))
-        })
-        .collect::<Result<_, _>>()
-        .map(Some)
+            // Name the callback as well as the runtime expression (the
+            // inner Path Item error carries it): `onEvent: {$url}: ...`.
+            let callback = map
+                .next_value::<CallbackObject>()
+                .map_err(|err| A::Error::custom(format_args!("{name}: {err}")))?;
+            callbacks.insert(name, callback.0);
+        }
+        Ok(callbacks)
+    }
+}
+
+/// A JSON object read entry by entry into `BTreeMap<String, V>`: `x-*` keys
+/// are read and dropped, every other value is read as `V` straight from the
+/// input. A repeated key is refused (`duplicate field`), `x-*` keys
+/// included, as the derived reads refuse one.
+struct ObjectMap<V> {
+    refuse_reference: bool,
+    value: PhantomData<V>,
+}
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for ObjectMap<V> {
+    type Value = BTreeMap<String, V>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        // `None` marks an `x-*` key: kept only to refuse its repetition.
+        let mut entries: BTreeMap<String, Option<V>> = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if entries.contains_key(&key) {
+                return Err(A::Error::custom(format_args!("duplicate field `{key}`")));
+            }
+            if self.refuse_reference && key == "$ref" {
+                return Err(A::Error::custom(
+                    "a Reference Object (`$ref`) is not supported as a Callback Object; inline the referenced Callback",
+                ));
+            }
+            let value = if is_extension(&key) {
+                map.next_value::<IgnoredAny>()?;
+                None
+            } else {
+                // Prefix the key, as a buffered read did: `/users: 200: ...`.
+                Some(
+                    map.next_value::<V>()
+                        .map_err(|err| A::Error::custom(format_args!("{key}: {err}")))?,
+                )
+            };
+            entries.insert(key, value);
+        }
+        Ok(entries
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect())
+    }
 }

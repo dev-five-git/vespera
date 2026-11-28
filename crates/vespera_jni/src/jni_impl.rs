@@ -411,6 +411,12 @@ use support::{AbortReason, setup_full_stream, setup_stream, throw_streaming_abor
 /// is the final `byte_array_from_slice` that hands the bytes back, itself
 /// covered by the `with_env`/`resolve` FFI boundary — so a panic can never
 /// unwind across the `extern "system"` boundary into the JVM.
+///
+/// The response body is buffered whole, so an endless `text/event-stream`
+/// is never finished by this call: it is bounded only by the buffered
+/// response cap (`500` once over it) and the dispatch timeout (off by
+/// default). Event streams belong on `dispatchStreaming` /
+/// `dispatchStreamingWithHeader`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchBytes<'local>(
     mut unowned_env: EnvUnowned<'local>,

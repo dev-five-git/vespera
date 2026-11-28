@@ -395,12 +395,16 @@ fn complete_async_future(
     future: &jni::refs::Global<JObject<'static>>,
     response: &[u8],
 ) {
-    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_cached_daemon_env(jvm, |env| -> jni::errors::Result<CompleteAttempt> {
-            Ok(complete_future(env, future, response))
+    // Recorded right after `complete_future` returns, so a panic raised
+    // later in the attach wrapper (after `complete()` ran) is not retried.
+    let invoked = std::cell::Cell::new(false);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_cached_daemon_env(jvm, |env| -> jni::errors::Result<()> {
+            invoked.set(complete_future(env, future, response) == CompleteAttempt::Invoked);
+            Ok(())
         })
     }));
-    if !matches!(attempt, Ok(Ok(CompleteAttempt::Invoked))) {
+    if !invoked.get() {
         let _ = with_cached_daemon_env(jvm, |env| -> jni::errors::Result<()> {
             let _ = complete_future(
                 env,
