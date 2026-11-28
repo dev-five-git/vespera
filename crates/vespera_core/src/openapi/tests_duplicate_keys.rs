@@ -1,0 +1,107 @@
+//! Round 46 (CJ2-M1): the `paths` / `callbacks` maps stream their entries,
+//! so a repeated key is refused at every depth the way the derived reads
+//! refuse one (`duplicate field`), instead of loading the last duplicate
+//! silently through a buffered `serde_json::Value`. Accepted input with no
+//! repeated key is unchanged.
+
+use super::*;
+use crate::schema::Components;
+use rstest::rstest;
+
+const OPERATION_REPEATED_SUMMARY: &str =
+    r#"{"summary":"a","summary":"b","responses":{"200":{"description":"ok"}}}"#;
+const PATH_ITEM_REPEATED_GET: &str = r#"{"get":{"responses":{"200":{"description":"a"}}},"get":{"responses":{"200":{"description":"b"}}}}"#;
+
+fn document_with_paths(paths: &str) -> String {
+    format!(r#"{{"openapi":"3.1.0","info":{{"title":"t","version":"1"}},"paths":{paths}}}"#)
+}
+
+fn load_document(json: &str) -> Result<OpenApi, String> {
+    serde_json::from_str::<OpenApi>(json).map_err(|error| error.to_string())
+}
+
+fn load_components(json: &str) -> Result<Components, String> {
+    serde_json::from_str::<Components>(json).map_err(|error| error.to_string())
+}
+
+#[rstest]
+#[case::operation_summary(format!(r#"{{"/x":{{"get":{OPERATION_REPEATED_SUMMARY}}}}}"#), "summary")]
+#[case::path_item_method(format!(r#"{{"/x":{PATH_ITEM_REPEATED_GET}}}"#), "get")]
+#[case::path_key(
+    r#"{"/x":{"get":{"responses":{"200":{"description":"a"}}}},"/x":{}}"#.to_owned(),
+    "/x"
+)]
+#[case::extension_key(
+    r#"{"/x":{},"x-a":1,"x-a":2}"#.to_owned(),
+    "x-a"
+)]
+fn paths_refuse_a_repeated_key(#[case] paths: String, #[case] key: &str) {
+    let error =
+        load_document(&document_with_paths(&paths)).expect_err("a repeated key must be refused");
+    assert!(
+        error.contains(&format!("duplicate field `{key}`")),
+        "{error}"
+    );
+}
+
+/// A repeated key inside a callback's Path Item is refused by its derive.
+#[test]
+fn callback_path_item_refuses_a_repeated_method() {
+    let json = format!(
+        r#"{{"/users":{{"post":{{"responses":{{"200":{{"description":"ok"}}}},"callbacks":{{"cb":{{"{{$url}}":{PATH_ITEM_REPEATED_GET}}}}}}}}}"#
+    );
+    let error =
+        load_document(&document_with_paths(&json)).expect_err("a repeated key must be refused");
+    assert!(error.contains("duplicate field `get`"), "{error}");
+}
+
+/// A repeated callback name is refused, and so is a repeated key inside a
+/// Callback Object of the document's `components`.
+#[rstest]
+#[case::callback_name(r#"{"cb":{"{$url}":{}},"cb":{"{$url}":{}}}"#, "duplicate field `cb`")]
+#[case::callback_path_item_method(
+    r#"{"cb":{"{$url}":{"post":{"responses":{"200":{"description":"a"}}},"post":{"responses":{"200":{"description":"b"}}}}}}"#,
+    "duplicate field `post`"
+)]
+#[case::callback_expression(r#"{"cb":{"{$url}":{},"{$url}":{}}}"#, "duplicate field `{$url}`")]
+fn components_callbacks_refuse_a_repeated_key(#[case] callbacks: &str, #[case] message: &str) {
+    let error = load_components(&format!(r#"{{"callbacks":{callbacks}}}"#))
+        .expect_err("a repeated key must be refused");
+    assert!(error.contains(message), "{error}");
+}
+
+/// The same refusal reaches a `paths` document through its Operation's own
+/// `callbacks` (the nested read is the callback map, not a buffered one).
+#[test]
+fn operation_callbacks_refuse_a_repeated_callback_name() {
+    let json = document_with_paths(
+        r#"{"/x":{"post":{"responses":{"200":{"description":"ok"}},"callbacks":{"cb":{},"cb":{}}}}}"#,
+    );
+    let error = load_document(&json).expect_err("a repeated callback name must be refused");
+    assert!(error.contains("duplicate field `cb`"), "{error}");
+}
+
+/// Accepted input is unchanged: `x-*` keys are dropped from `paths` and from
+/// a Callback Object, a `null` callbacks object loads as absent, and an
+/// empty `paths` object stays empty.
+#[test]
+fn accepted_input_loads_as_before() {
+    let json = document_with_paths(
+        r#"{"x-paths":{"not":"a path"},"/x":{"x-item":[1],"get":{"responses":{"200":{"description":"ok"}},"callbacks":{"x-cb":{},"cb":{"{$url}":{"x-y":true,"post":{"responses":{"200":{"description":"cb"}}}}}}}}}"#,
+    );
+    let document = load_document(&json).expect("a document without repeated keys loads");
+    assert_eq!(document.paths.keys().collect::<Vec<_>>(), ["/x"]);
+    let get = document.paths["/x"].get.as_ref().expect("get");
+    let callbacks = get.callbacks.as_ref().expect("callbacks");
+    // Callback names are arbitrary strings: `x-cb` is a name, not an extension.
+    assert_eq!(callbacks.keys().collect::<Vec<_>>(), ["cb", "x-cb"]);
+    let cb = &callbacks["cb"];
+    assert_eq!(cb.keys().collect::<Vec<_>>(), ["{$url}"]);
+    assert!(cb["{$url}"].post.is_some());
+
+    let empty = load_document(&document_with_paths("{}")).expect("empty paths load");
+    assert!(empty.paths.is_empty());
+
+    let components = load_components(r#"{"callbacks":null}"#).expect("null callbacks load");
+    assert!(components.callbacks.is_none());
+}

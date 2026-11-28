@@ -323,6 +323,9 @@ fn resumable_dispatch_never_reruns_a_handler() {
     const CHILD_ENV: &str = "VESPERA_JNI_STASH_RESUMABLE_CHILD";
     const APP: &str = "stash_resumable_test";
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Runs of `/big` only: the redeem check must show the stash served the
+    // response without re-running that handler (its own counter).
+    static BIG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if std::env::var_os(CHILD_ENV).is_none() {
         let output = std::process::Command::new(
             std::env::current_exe().expect("current unit-test executable"),
@@ -352,7 +355,13 @@ fn resumable_dispatch_never_reruns_a_handler() {
                     panic!("handler panic under test");
                 }),
             )
-            .route("/big", axum::routing::get(|| async { "x".repeat(4096) }))
+            .route(
+                "/big",
+                axum::routing::get(|| async {
+                    BIG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "x".repeat(4096)
+                }),
+            )
     });
     let request_for = |path: &str| {
         let header = format!(r#"{{"v":1,"method":"GET","path":"{path}","app":"{APP}"}}"#);
@@ -395,6 +404,7 @@ fn resumable_dispatch_never_reruns_a_handler() {
     let code = dispatch_resumable(&request_for("/big"), &mut small).expect("runtime");
     let required = usize::try_from(-code).expect("an overflow");
     assert!(required > small.len(), "{code}");
+    assert_eq!(BIG_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     let token = u64::from_be_bytes(small[..8].try_into().unwrap());
     assert_ne!(token, 0, "the overflow left a stash handle");
     let mut big = vec![0u8; required];
@@ -402,7 +412,7 @@ fn resumable_dispatch_never_reruns_a_handler() {
     assert_eq!(usize::try_from(written).unwrap(), required);
     let header = wire_status(&big);
     assert!(header.contains(r#""status":200"#), "{header}");
-    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(BIG_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     reset_stash();
 
     // An error wire that overflows `out` without a handle: `-(len)`

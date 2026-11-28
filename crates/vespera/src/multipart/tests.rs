@@ -415,6 +415,7 @@ fn test_typed_multipart_deref_mut() {
 #[case::word_joiner_and_invisible_plus("a\u{2060}b\u{2064}", "a\\u{2060}b\\u{2064}")]
 #[case::byte_order_mark_and_interlinear_anchor("\u{FEFF}a\u{FFF9}", "\\u{feff}a\\u{fff9}")]
 #[case::soft_hyphen_and_tag_character("a\u{00AD}b\u{E0041}", "a\\u{ad}b\\u{e0041}")]
+#[case::egyptian_format_control("a\u{13430}b", "a\\u{13430}b")]
 fn reflected_field_name_is_bounded_and_printable(#[case] name: &str, #[case] shown: &str) {
     let err = TypedMultipartError::UnknownField {
         field_name: name.to_owned(),

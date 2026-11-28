@@ -29,8 +29,10 @@
  * than 1024 request headers 431, handler panic 500 with metadata
  * "panicked":"true", shared runtime could not be built 500, response over
  * the buffered response cap or not allocatable 500, response body stream
- * error 500, response header too large 500, async in-flight cap 503, async dispatch dropped by shutdown 503, runtime shut down 503,
- * deadline 504) is returned as a normal wire response with
+ * error 500, response header too large 500, text/event-stream answered by
+ * vespera_dispatch_into 500, async in-flight cap 503, async dispatch dropped
+ * by shutdown 503, runtime shut down 503, deadline 504) is returned as a
+ * normal wire response with
  * VESPERA_OK.  Negative return codes are reserved for API misuse and
  * conditions where no response can be produced.
  *
@@ -115,6 +117,10 @@ int vespera_init(void);
  * `request_len`, or `request_len` above PTRDIFF_MAX, is answered with a 400
  * wire response; a shut-down runtime with 503 and a runtime that could not
  * be built with 500 — the dispatch never runs).
+ * The whole response body is buffered before the call returns, so an endless
+ * text/event-stream body never finishes here: it is bounded by the buffered
+ * response cap (500 once over it) and the dispatch timeout (off by default).
+ * The C ABI has no streaming entry point; see vespera_dispatch_into.
  * VESPERA_ERR_INVALID_ARGUMENT when `response` or `response_len` is NULL
  * (nothing is written).
  */
@@ -147,8 +153,12 @@ int vespera_dispatch(const uint8_t *request, size_t request_len, uint8_t **respo
  * runtime that could not be built a 500 one.
  * A text/event-stream response (any status) is never drained, because it
  * may never end: the call answers a 500 wire response whose error names the
- * streaming mode, and the body is not read.  Deliver such a response with
- * vespera_dispatch_async or the streaming dispatch modes instead.
+ * streaming mode, and the body is not read.  The C ABI has no streaming
+ * entry point, so it cannot deliver such a response: the other C calls
+ * (vespera_dispatch, vespera_dispatch_async) wait for the whole body and are
+ * bounded by the buffered response cap and the dispatch timeout (see
+ * vespera_dispatch).  A host that needs an event stream uses the JNI
+ * streaming dispatch modes (vespera_bridge) instead.
  */
 int vespera_dispatch_into(const uint8_t *request, size_t request_len, uint8_t *out, size_t out_capacity, size_t *written);
 
@@ -167,6 +177,9 @@ int vespera_dispatch_into(const uint8_t *request, size_t request_len, uint8_t *o
  * ready before calling.  `user_data` is passed through untouched and must
  * be usable from any thread.  VESPERA_ERR_INVALID_ARGUMENT (callback never
  * called) when `callback` is NULL.
+ * Buffered like vespera_dispatch: the callback waits for the whole body, so
+ * an endless text/event-stream is bounded only by the buffered response cap
+ * and the dispatch timeout, and holds its in-flight permit until then.
  */
 int vespera_dispatch_async(const uint8_t *request, size_t request_len, vespera_callback callback, void *user_data);
 

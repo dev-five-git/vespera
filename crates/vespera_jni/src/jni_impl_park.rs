@@ -5,7 +5,7 @@
 //! virtual thread.  It used to go through `dispatchAsync` + `join()` for every
 //! request, paying two cross-thread wake-ups (Java → Tokio worker → Java
 //! carrier) even for a handler that finishes without ever waiting — measured
-//! at ~10x the latency and ~1/4 the throughput of a pinned call
+//! at ~11x the p50 latency and ~1/5 the throughput of a pinned call
 //! (`libs/vespera-bridge/docs/virtual-thread-park.md`).
 //!
 //! `AsyncDispatch.dispatchPollFirst0` polls the dispatch future **once** on

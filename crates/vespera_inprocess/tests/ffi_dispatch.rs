@@ -35,6 +35,20 @@ async fn boom() -> &'static str {
     panic!("ffi test handler panic")
 }
 
+/// An event stream that never ends (round 46, IP3-L2): the legacy
+/// direct-write call must refuse it without reading the body.
+async fn events() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use futures_util::StreamExt;
+    let ticks = futures_util::stream::repeat(bytes::Bytes::from_static(b"data: tick\n\n"))
+        .map(Ok::<_, std::convert::Infallible>);
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        axum::body::Body::from_stream(ticks),
+    )
+        .into_response()
+}
+
 /// Runs of `/count` (only `dispatch_into_never_dispatches_into_an_undersized_out`
 /// calls it).
 static COUNTED: AtomicUsize = AtomicUsize::new(0);
@@ -57,6 +71,7 @@ fn app() -> Router {
         .route("/big", get(big))
         .route("/boom", get(boom))
         .route("/count", get(count))
+        .route("/events", get(events))
 }
 
 fn admin_app() -> Router {
@@ -343,4 +358,28 @@ fn init_reports_registration_failure_and_panics() {
     assert_eq!(outer, Ok(true));
     assert_eq!(__init(|| false), VESPERA_ERR_REGISTRATION);
     assert_eq!(__init(|| panic!("factory panic")), VESPERA_ERR_PANIC);
+}
+
+/// Round 46 (IP3-L2): `vespera_dispatch_into` refuses an endless
+/// `text/event-stream` with a `500` wire response, without reading the body,
+/// so the call returns promptly. The body text is the legacy direct-write
+/// message (`EVENT_STREAM_LEGACY_MSG`, not re-exported).
+#[test]
+fn dispatch_into_refuses_an_endless_event_stream_promptly() {
+    init();
+    let req = request("/events", None);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(dispatch_into(&req, 4096));
+    });
+    let (code, written, buf) = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("an endless event stream must not block the call");
+    assert_eq!(code, VESPERA_OK);
+    let (status, _, body) = parse(&buf[..written]);
+    assert_eq!(status, 500);
+    assert_eq!(
+        body,
+        b"text/event-stream needs a streaming dispatch mode (the direct-write API cannot deliver it)"
+    );
 }

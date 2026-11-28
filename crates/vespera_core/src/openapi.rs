@@ -725,6 +725,8 @@ impl OpenApi {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_duplicate_keys;
+#[cfg(test)]
 mod tests_merge_scope;
 #[cfg(test)]
 mod tests_spec_fields;

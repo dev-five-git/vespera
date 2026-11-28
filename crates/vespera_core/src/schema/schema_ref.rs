@@ -77,8 +77,22 @@ impl<'de> serde::de::Visitor<'de> for SchemaRefVisitor {
         let mut has_inline_fields = false;
         let mut ref_path = None;
         let mut pending = PendingFlags::default();
+        // Round 46 (CJ2-L1): a repeated keyword is refused as the derived
+        // reads refuse one, instead of keeping the last value silently.
+        // `$ref` is exempt (keep-latest, see below); unknown and `x-*` keys
+        // are ignored whether repeated or not.
+        let mut seen: Vec<SchemaField> = Vec::new();
 
         while let Some(key) = access.next_key::<SchemaField>()? {
+            if !matches!(
+                key,
+                SchemaField::RefPath | SchemaField::Extension | SchemaField::Unknown
+            ) {
+                if seen.contains(&key) {
+                    return Err(DeError::custom("duplicate field"));
+                }
+                seen.push(key);
+            }
             match key {
                 // Only the FIRST `$ref`, seen before any inline field, can still
                 // make this a pure reference.  A repeated `$ref` (or one that

@@ -338,3 +338,40 @@ fn bad_type_keyword_names_the_expected_shape_and_value(
         "unexpected error: {err}"
     );
 }
+
+/// Round 46 (CJ2-L1): a repeated keyword is refused (`duplicate field`) in a
+/// `Schema` and in an inline `SchemaRef`, where it used to keep the last value.
+#[rstest]
+#[case::type_keyword(r#"{"type":"string","type":"integer"}"#)]
+#[case::description_after_inline(r#"{"description":"a","type":"string","description":"b"}"#)]
+#[case::nullable(r#"{"nullable":true,"nullable":false}"#)]
+#[case::exclusive_minimum(r#"{"exclusiveMinimum":true,"exclusiveMinimum":false}"#)]
+fn repeated_schema_keyword_is_refused(#[case] json: &str) {
+    let schema_error = serde_json::from_str::<Schema>(json)
+        .expect_err("a repeated keyword must be refused")
+        .to_string();
+    assert!(schema_error.contains("duplicate field"), "{schema_error}");
+
+    let ref_error = serde_json::from_str::<SchemaRef>(json)
+        .expect_err("a repeated keyword must be refused")
+        .to_string();
+    assert!(ref_error.contains("duplicate field"), "{ref_error}");
+}
+
+/// The keywords the refusal does not cover keep their reads: an `x-*` key or
+/// an unknown key may repeat, and a repeated `$ref` keeps the latest path.
+#[test]
+fn repeatable_schema_keys_still_load() {
+    let schema: Schema =
+        serde_json::from_str(r#"{"x-a":1,"x-a":2,"unknown":1,"unknown":2,"type":"string"}"#)
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&schema).unwrap(),
+        json!({"type":"string"})
+    );
+
+    let reference: SchemaRef = serde_json::from_str(r##"{"$ref":"#/a","$ref":"#/b"}"##).unwrap();
+    assert!(
+        matches!(reference, SchemaRef::Inline(schema) if schema.ref_path.as_deref() == Some("#/b"))
+    );
+}
