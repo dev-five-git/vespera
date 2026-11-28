@@ -491,4 +491,24 @@ mod tests {
         assert_eq!(s.nullable, Some(true));
         assert_eq!(s.schema_type, None);
     }
+
+    #[test]
+    fn value_type_generic_arguments_substitute_up_to_the_next_key() {
+        // The `,` inside `HashMap<String, T>` is nested; the one after it ends the type.
+        let defs = HashMap::from([(
+            "Paged",
+            "pub struct Paged<T> { #[schema(value_type = HashMap<String, T>, any)] pub page: String }",
+        )]);
+        let ty: Type = syn::parse_str("Paged<u64>").unwrap();
+        let (_, item) = struct_definition_keyed(&ty, &defs).unwrap();
+        let field = item.fields.iter().next().unwrap();
+        let value_type = extract_schema_constraints(&field.attrs)
+            .value_type
+            .unwrap()
+            .0;
+        assert_eq!(
+            quote::quote!(#value_type).to_string(),
+            quote::quote!(HashMap<String, u64>).to_string()
+        );
+    }
 }
