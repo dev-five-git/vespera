@@ -452,10 +452,24 @@ fn parse_header_values(input: syn::parse::ParseStream) -> syn::Result<Vec<Header
 
     let content;
     let _ = bracketed!(content in input);
-    let mut headers = Vec::new();
+    let mut headers: Vec<HeaderParam> = Vec::new();
 
     while !content.is_empty() {
-        headers.push(parse_header_struct(&content)?);
+        let entry = content.span();
+        let header = parse_header_struct(&content)?;
+        // Header names are case-insensitive, so a repeated name would be
+        // merged silently (the first entry wins and drops the later
+        // `required` / `description`): reject it at the repeated entry.
+        if headers
+            .iter()
+            .any(|seen| seen.name.eq_ignore_ascii_case(&header.name))
+        {
+            return Err(syn::Error::new(
+                entry,
+                format!("duplicate header `{}`", header.name),
+            ));
+        }
+        headers.push(header);
 
         if content.peek(syn::Token![,]) {
             content.parse::<syn::Token![,]>()?;

@@ -461,21 +461,62 @@ fn contains_ident(text: &str, name: &str) -> bool {
 /// unraw `name` (cron jobs store `r#match` as `match`) also matches its raw
 /// spelling `fn r#match`.
 fn declares_fn(content: &str, name: &str) -> bool {
-    count_fn_declarations(content, name) > 0
+    count_fn_in_text(content, name) > 0
 }
 
-/// How many times `content` declares `fn <name>` (same matching as
-/// [`declares_fn`]).
+/// How many times `content` declares `fn <name>` in its code: a comment or a
+/// string literal that spells the declaration is not one (so a doc comment
+/// mentioning `fn ide_list` does not count as a second copy of `ide_list`).
 fn count_fn_declarations(content: &str, name: &str) -> usize {
+    count_fn_in_text(&code_only(content), name)
+}
+
+/// `content` as code: each line through [`strip_string_literals`] (a `//`
+/// comment cut off, string and char literal bodies removed), then the
+/// `/* .. */` block comments (nested, as rustc reads them) removed.
+fn code_only(content: &str) -> String {
+    let lines = content
+        .lines()
+        .map(strip_string_literals)
+        .collect::<Vec<_>>()
+        .join("\n");
+    strip_block_comments(&lines)
+}
+
+/// `text` without its `/* .. */` block comments, nesting included.
+fn strip_block_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some(&'*')) => {
+                chars.next();
+                depth += 1;
+            }
+            ('*', Some(&'/')) if depth > 0 => {
+                chars.next();
+                depth -= 1;
+            }
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// How many times `text` spells `fn <name>` as a declaration: the matching
+/// of [`declares_fn`] (the name as a whole identifier, an unraw `name` also
+/// matching its raw spelling).
+fn count_fn_in_text(text: &str, name: &str) -> usize {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    content
-        .match_indices(name)
+    text.match_indices(name)
         .filter(|&(at, _)| {
-            let ends_ident = content[at + name.len()..]
+            let ends_ident = text[at + name.len()..]
                 .chars()
                 .next()
                 .is_none_or(|c| !is_ident(c));
-            let before = &content[..at];
+            let before = &text[..at];
             let before = before.strip_suffix("r#").unwrap_or(before);
             let keyword = before.trim_end();
             ends_ident
@@ -486,6 +527,9 @@ fn count_fn_declarations(content: &str, name: &str) -> usize {
         })
         .count()
 }
+
+#[cfg(test)]
+mod tests_count;
 
 #[cfg(test)]
 mod tests {

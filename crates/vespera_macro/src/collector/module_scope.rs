@@ -198,6 +198,14 @@ pub(super) fn stored_routes_inline_module(
     file: &Path,
     stored_routes: &[&crate::route_impl::StoredRouteInfo],
 ) -> Option<(String, String)> {
+    stored_inline_module(file, stored_routes).or_else(|| own_cfg_inline_module(file))
+}
+
+/// [`stored_routes_inline_module`] over the stored entries alone.
+fn stored_inline_module(
+    file: &Path,
+    stored_routes: &[&crate::route_impl::StoredRouteInfo],
+) -> Option<(String, String)> {
     let in_ide = crate::macro_storage::in_long_lived_server();
     if !in_ide
         && let Some(found) = stored_routes.iter().find_map(|stored| {
@@ -273,6 +281,51 @@ struct FileRoutes {
     /// `(module, handler)` of every handler inside an inline module, in
     /// [`inline_mod_route_where`]'s search order.
     inline: Vec<(String, String)>,
+    /// The first handler [`own_cfg_inline`] finds.
+    own_cfg: Option<(String, String)>,
+}
+
+/// The first handler inside an ungated inline module that carries its own
+/// `#[cfg(..)]` / `cfg_attr`, from the source shape alone. Such a handler is
+/// rejected in every build (see the module docs), whether or not this build
+/// compiled it, so the fast path (which only sees stored entries) checks it
+/// too. A gated module is skipped, as [`inline_mod_route_where`] skips it.
+fn own_cfg_inline(items: &[Item]) -> Option<(String, String)> {
+    items.iter().find_map(|item| {
+        let Item::Mod(module) = item else {
+            return None;
+        };
+        let (_, content) = module.content.as_ref()?;
+        if is_cfg_gated(&module.attrs) {
+            return None;
+        }
+        content
+            .iter()
+            .find_map(|inner| match inner {
+                Item::Fn(handler)
+                    if extract_route_info(&handler.attrs).is_some()
+                        && is_cfg_gated(&handler.attrs) =>
+                {
+                    Some((
+                        syn::ext::IdentExt::unraw(&module.ident).to_string(),
+                        handler.sig.ident.to_string(),
+                    ))
+                }
+                _ => None,
+            })
+            .or_else(|| own_cfg_inline(content))
+    })
+}
+
+/// [`own_cfg_inline`] of a fast-path `file`, read off the cached parse; the
+/// same source-text guard as [`stored_inline_mod_route`] skips the parse for a
+/// file with no inline module.
+fn own_cfg_inline_module(file: &Path) -> Option<(String, String)> {
+    let content = file_cache::get_file_content(file)?;
+    if !content.contains("mod ") || !content.contains("#[") {
+        return None;
+    }
+    file_routes(file)?.own_cfg.clone()
 }
 
 /// The cached [`FileRoutes`]: `None` when the file does not parse.
@@ -316,6 +369,7 @@ fn file_routes(file: &Path) -> Option<std::rc::Rc<FileRoutes>> {
                     })
                     .collect(),
                 inline: Vec::new(),
+                own_cfg: own_cfg_inline(&ast.items),
             };
             inline(&ast.items, &mut routes.inline);
             std::rc::Rc::new(routes)

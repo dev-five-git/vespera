@@ -480,10 +480,10 @@ impl ModuleTree {
     }
 
     fn visit(&mut self, module: &ModuleSummary, scope: &Scope<'_>) {
-        let foreign = module
-            .imports
-            .foreign(scope.parent.foreign, scope.root.foreign);
+        // The effective imports decide the bare `cron`: an explicit `use
+        // super::job as cron;` depends on the parent's aliases.
         let imports = module.imports.inheriting(scope.parent, scope.root);
+        let foreign = imports.foreign(scope.parent.foreign, scope.root.foreign);
         let own = Inherited {
             foreign,
             imports: &imports,

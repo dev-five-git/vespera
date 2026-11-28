@@ -325,3 +325,29 @@ fn renamed_parent_import_as_cron_beats_a_glob(
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }
+
+/// `use super::job as cron;` binds the parent's `job` under `cron`: when that
+/// `job` is another crate's cron, the child's bare `#[cron]` is not vespera's,
+/// so the scan schedules nothing (the rooted rename used to claim it).
+#[rstest]
+#[case::foreign_parent_alias_renamed_to_cron(
+    r#"use other::cron as job; mod jobs { use super::job as cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+#[case::foreign_crate_root_alias_renamed_to_cron(
+    r#"use other::cron as job; mod jobs { use crate::job as cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+#[case::foreign_parent_alias_renamed_beside_a_vespera_glob(
+    r#"use other::cron as job; mod jobs { use super::job as cron; use vespera::*; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+fn renamed_parent_import_of_a_foreign_cron_is_not_vespera(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}

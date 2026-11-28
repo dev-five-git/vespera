@@ -300,6 +300,10 @@ fn test_route_args_parse_headers(#[case] input: &str, #[case] expected_headers: 
 // A missing comma between entries or fields must not drop the rest silently.
 #[case(r#"headers = [{ name = "A" } { name = "B" }]"#)]
 #[case(r#"headers = [{ name = "A" required = true }]"#)]
+// A repeated name (header names are case-insensitive) would drop the later
+// entry's fields.
+#[case(r#"headers = [{ name = "X-Api-Key" }, { name = "X-Api-Key", required = true }]"#)]
+#[case(r#"headers = [{ name = "X-Api-Key" }, { name = "x-api-key", required = true, description = ".." }]"#)]
 fn test_route_args_parse_headers_invalid(#[case] input: &str) {
     assert!(syn::parse_str::<RouteArgs>(input).is_err());
 }
@@ -307,6 +311,11 @@ fn test_route_args_parse_headers_invalid(#[case] input: &str) {
 /// Header errors point at the offending entry / name, not the call site.
 #[rstest]
 #[case(r"get, headers = [{ required = true }]", "missing required `name`", 16)]
+#[case(
+    r#"get, headers = [{ name = "X-Api-Key" }, { name = "x-api-key", required = true }]"#,
+    "duplicate header `x-api-key`",
+    40
+)]
 #[case(
     r#"get, headers = [{ name = "x y" }]"#,
     "invalid header name \"x y\"",
