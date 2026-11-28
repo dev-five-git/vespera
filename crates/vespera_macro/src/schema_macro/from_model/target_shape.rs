@@ -135,7 +135,7 @@ fn compute_target_shape(
             // A relation `generate_type` cannot convert is dropped, so it is
             // no relation the DTO loads (R25-SM2-02): only a converted one
             // makes the shape `FromModel`.
-            Some(_) => {
+            Some(_) if !crate::schema_macro::cfg_eval::compiled_out(&field.attrs) => {
                 if let Some(ident) = field.ident.clone()
                     && let Some((_, rel)) = convert_relation_type_to_schema_with_info(
                         &field.ty,
@@ -149,8 +149,9 @@ fn compute_target_shape(
                     relations.push(rel);
                 }
             }
-            None => {
-                // A field the build's `#[cfg]` removes is never read.
+            // A field the build's `#[cfg]` removes is never read (a removed
+            // relation is no relation either).
+            _ => {
                 all_readable &= crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
                     || readable_from(&field.vis, &source_module, Some(module));
             }
@@ -294,6 +295,13 @@ mod tests {
     // private one (unreadable here) leaves the shape alone.
     #[case::cfg_removed_private_field(
         "pub struct Model { pub id: i32, #[cfg(any())] secret: String }",
+        "crate::legacy::Model",
+        TargetShape::From
+    )]
+    // R47-B2-01: a relation the build's `#[cfg]` removes is no relation, so a
+    // SeaORM source with only that relation left is `From`, not `from_model`.
+    #[case::cfg_removed_relation_is_no_relation(
+        "#[sea_orm(table_name = \"memos\")]\npub struct Model {\n    pub id: i32,\n    pub owner_id: i32,\n    #[cfg(any())]\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"owner_id\", to = \"id\", relation_enum = \"Owner\")]\n    pub owner: BelongsTo<super::user::Entity>,\n}",
         "crate::legacy::Model",
         TargetShape::From
     )]
