@@ -46,6 +46,37 @@ fn test_route_storage_populated_by_process_route_attribute() {
     assert!(stored.fn_sig_str.contains("get_user_test_storage"));
 }
 
+/// The handler's own `#[cfg(test)]` reaches `process_route_attribute` on the
+/// item (the attribute macro sees the cfg it kept), so the stored entry records
+/// it as `own_test_only`; a handler without one is recorded as production
+/// (round-45 MR1-M1).
+#[test]
+fn test_route_storage_records_the_own_cfg_test_of_the_handler() {
+    let test_stub = quote!(
+        #[cfg(test)]
+        pub async fn own_cfg_test_stub_route() -> String {
+            "stub".to_string()
+        }
+    );
+    assert!(process_route_attribute(quote!(get, path = "/stub"), test_stub).is_ok());
+    let production = quote!(
+        pub async fn own_cfg_production_route() -> String {
+            "production".to_string()
+        }
+    );
+    assert!(process_route_attribute(quote!(get), production).is_ok());
+
+    let storage = current_crate_routes();
+    let own_test_only = |name: &str| {
+        storage
+            .iter()
+            .find(|entry| entry.fn_name == name)
+            .map(|entry| entry.own_test_only)
+    };
+    assert_eq!(own_test_only("own_cfg_test_stub_route"), Some(true));
+    assert_eq!(own_test_only("own_cfg_production_route"), Some(false));
+}
+
 #[test]
 fn test_route_storage_no_optional_fields() {
     let attr = quote!();
@@ -75,6 +106,7 @@ fn test_register_route_replaces_same_file_and_function() {
     let file_path = Some("/tmp/vespera/routes/replaced.rs".to_string());
     let fn_name = "__test_replace_route".to_string();
     let base = StoredRouteInfo {
+        own_test_only: false,
         fn_name: fn_name.clone(),
         method: Some("get".to_string()),
         custom_path: Some("/before".to_string()),
@@ -96,6 +128,7 @@ fn test_register_route_replaces_same_file_and_function() {
     };
     register_route(base);
     register_route(StoredRouteInfo {
+        own_test_only: false,
         method: Some("post".to_string()),
         custom_path: Some("/after".to_string()),
         file_path,
@@ -127,6 +160,7 @@ fn test_register_route_keys_by_inline_module() {
     let fn_name = "__test_scoped_route".to_string();
     for scope in ["", "v2"] {
         register_route(StoredRouteInfo {
+            own_test_only: false,
             fn_name: fn_name.clone(),
             file_path: file_path.clone(),
             inline_module: Some(scope.to_string()),
