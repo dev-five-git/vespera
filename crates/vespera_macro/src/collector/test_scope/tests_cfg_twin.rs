@@ -314,3 +314,22 @@ fn feature_gated_production_alternatives_document_no_twin() {
     let (metadata, _) = crate::collector::collect_metadata(&src, "routes", &test_build).unwrap();
     assert!(metadata.documented_twins.is_empty());
 }
+
+/// A production twin left in the metadata without a test-only entry is still
+/// documented: `documented_view` must not return early past it (R46-MR1-L1).
+#[test]
+fn documented_view_appends_a_twin_without_test_only_routes() {
+    let mut metadata = CollectedMetadata::new();
+    metadata.documented_twins = vec![
+        serde_json::from_value(serde_json::json!({
+            "method": "get", "path": "/twin-health", "function_name": "health",
+            "module_path": "routes::x", "file_path": "health.rs",
+        }))
+        .unwrap(),
+    ];
+    let view = documented_view(&metadata);
+    assert!(matches!(view, Cow::Owned(_)));
+    let paths: Vec<&str> = view.routes.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["/twin-health"]);
+    assert!(view.documented_twins.is_empty());
+}
