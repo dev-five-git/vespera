@@ -299,3 +299,29 @@ fn parent_crate_alias_imported_by_name_reaches_the_child() {
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(&[("jobs", "tick", "1 * * * * *")]));
 }
+
+/// A renamed `use super::job as cron;` / `use crate::job as cron;` is an
+/// explicit `cron` import, so it shadows a foreign glob beside it (R46-MR5-M1,
+/// a round-45 regression: the rooted rename arm swallowed the vespera state).
+#[rstest]
+#[case::super_rename_beats_a_foreign_glob(
+    r#"use vespera::cron as job; mod jobs { use super::job as cron; use other::*; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::crate_rename_beats_a_foreign_glob(
+    r#"use vespera::cron as job; mod jobs { use crate::job as cron; use other::*; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::super_rename_beside_a_crate_glob(
+    r#"use vespera::cron as job; mod jobs { use super::job as cron; use crate::*; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+fn renamed_parent_import_as_cron_beats_a_glob(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}

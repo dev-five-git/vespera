@@ -142,6 +142,9 @@ pub(super) struct ResolvedExport {
     pub(super) app: String,
     /// The spec sidecar (may not exist — the caller reports that).
     pub(super) spec_file: PathBuf,
+    /// The merge path named this crate explicitly (an extern crate's name), so
+    /// a missing export is that crate's, not an ambiguity (R46-MR5-L1).
+    pub(super) named_crate: bool,
 }
 
 /// The `use` aliases of one source file.
@@ -257,6 +260,7 @@ fn export_in(vespera_dir: &Path, krate: String, app: &str) -> Option<ResolvedExp
         krate,
         app: app.to_owned(),
         spec_file,
+        named_crate: false,
     })
 }
 
@@ -304,6 +308,7 @@ pub(super) fn resolve_export(
                 spec_file: export_spec_path(vespera_dir, &krate, &app),
                 krate,
                 app,
+                named_crate: true,
             });
         return Some(resolved);
     }
@@ -325,6 +330,7 @@ pub(super) fn resolve_export(
         spec_file: export_spec_path(vespera_dir, &krate, &app),
         krate,
         app,
+        named_crate: false,
     })
 }
 
@@ -392,20 +398,33 @@ pub(super) fn ambiguous_export_error(
         return None;
     }
     let exporters = exporters_of(vespera_dir, &resolved.app);
+    let candidates = exporters
+        .iter()
+        .map(|krate| format!("`{krate}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let path = super::openapi_io::display_merge_path(merge_path);
+    let (app, root) = (
+        &resolved.app,
+        export_root(vespera_dir).display().to_string(),
+    );
     (exporters.len() > 1).then(|| {
-        format!(
-            "vespera! merge: `{}` does not name the crate that exports `{app}`, and several \
-             crates did: {} (under '{}') — spell the merge path as `<crate>::...::{app}`, or \
-             delete the stale directories",
-            super::openapi_io::display_merge_path(merge_path),
-            exporters
-                .iter()
-                .map(|krate| format!("`{krate}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            export_root(vespera_dir).display(),
-            app = resolved.app,
-        )
+        if resolved.named_crate {
+            // The path names an extern crate that did not publish the app: that
+            // is the missing export to report, not an ambiguity (R46-MR5-L1).
+            format!(
+                "vespera! merge: `{path}` names crate `{krate}`, which did not export \
+                 `{app}`; the crates that did: {candidates} (under '{root}') — spell the merge \
+                 path as `<crate>::...::{app}`, or delete the stale directories",
+                krate = resolved.krate,
+            )
+        } else {
+            format!(
+                "vespera! merge: `{path}` does not name the crate that exports `{app}`, and \
+                 several crates did: {candidates} (under '{root}') — spell the merge path as \
+                 `<crate>::...::{app}`, or delete the stale directories"
+            )
+        }
     })
 }
 

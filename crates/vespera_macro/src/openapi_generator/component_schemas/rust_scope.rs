@@ -19,7 +19,10 @@ use crate::schema_macro::cfg_eval::compiled_out;
 /// nearest ancestor directory holding `lib.rs` or `main.rs` and named `src`
 /// or holding `Cargo.toml`, see `is_crate_root_dir`), followed by the
 /// inline `mod`s around that line. Empty for a crate-root type. `None` for an
-/// unparseable identity or a file outside any crate root.
+/// unparseable identity, a file outside any crate root, or a file whose inline
+/// `mod` chain cannot be read (unreadable or unparseable): the type is then not
+/// placed under its file's module path either, a deliberate trade-off (a type
+/// placed under a module it may not be in is worse than an unqualified ident).
 pub(super) fn crate_path(source_identity: &str) -> Option<(Vec<String>, String)> {
     let (base, position) = source_identity.rsplit_once('@')?;
     let (file, ident) = base.rsplit_once("::")?;
@@ -141,12 +144,17 @@ pub(super) fn inline_chain(source_identity: &str) -> Option<Vec<String>> {
 /// The file a struct's `#[serde(default = "fn")]` functions resolve in: the
 /// file itself for a top-level struct, or just the functions of the inline
 /// module the struct sits in (a same-named top-level fn belongs to another
-/// module). `None` when that module cannot be found in `file`.
+/// module). `None` when that module cannot be found in `file`, and when the
+/// identity names no line (the token-hash form): its inline module is unknown,
+/// so the file-level functions are not its scope either (R46-MR2-L1).
 pub(super) fn default_scope<'a>(
     file: &'a syn::File,
     source_identity: Option<&str>,
 ) -> Option<Cow<'a, syn::File>> {
-    let chain = source_identity.and_then(inline_chain).unwrap_or_default();
+    let chain = match source_identity {
+        Some(identity) => inline_chain(identity)?,
+        None => Vec::new(),
+    };
     if chain.is_empty() {
         return Some(Cow::Borrowed(file));
     }
@@ -450,5 +458,22 @@ fn broken( {
         for malformed in ["no-position", "Foo@1:2", "f.rs::Foo@x", "f.rs::Foo@x:1"] {
             assert_eq!(crate_path(malformed), None, "{malformed}");
         }
+    }
+
+    /// A struct whose identity names no line (the token-hash form) may sit in
+    /// an inline module, so the file's top-level `serde(default)` functions are
+    /// not its scope either: no scope at all (R46-MR2-L1). Only a struct with no
+    /// identity at all keeps the whole file.
+    #[test]
+    fn default_scope_without_a_line_is_no_scope() {
+        let file =
+            syn::parse_file("fn limit() -> u32 { 10 }\nmod v2 { fn limit() -> u32 { 50 } }\n")
+                .unwrap();
+        assert!(default_scope(&file, Some("items.rs::Query@tokens:1a2b")).is_none());
+        assert!(default_scope(&file, Some("no-position")).is_none());
+        assert_eq!(
+            default_scope(&file, None).unwrap().items.len(),
+            file.items.len()
+        );
     }
 }

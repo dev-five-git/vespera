@@ -187,6 +187,11 @@ pub fn apply_export_prefix(metadata: &mut CollectedMetadata, prefix: &str) {
     for route in &mut metadata.cfg_routes {
         route.path = prefixed(&route.path);
     }
+    // Production twins of test-only routes are documented under the same prefix
+    // (R46-MR4-M1): `documented_view` appends them to the documented routes.
+    for route in &mut metadata.documented_twins {
+        route.path = prefixed(&route.path);
+    }
 }
 
 /// Namespace generated component names and their references for one exported
@@ -613,6 +618,27 @@ mod tests {
             .map(|r| r.path.as_str())
             .collect();
         assert_eq!(paths, ["/api", "/api/admin"]);
+    }
+
+    /// Production twins of test-only routes are documented in place of them
+    /// (`documented_view`), so they take the prefix like the routes they replace
+    /// (R46-MR4-M1).
+    #[test]
+    fn prefix_applies_to_documented_twins() {
+        let mut metadata = CollectedMetadata::new();
+        metadata.documented_twins.push(route_metadata("/"));
+        metadata
+            .documented_twins
+            .push(route_metadata("/twin-health"));
+
+        apply_export_prefix(&mut metadata, "/api");
+
+        let paths: Vec<&str> = metadata
+            .documented_twins
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/api", "/api/twin-health"]);
     }
 
     #[test]

@@ -182,6 +182,13 @@ dep=/t/librenamed_pkg-0a1b2c3d.rlib",
             .replace(&export_root(dir).display().to_string(), "<EXPORT>")
     );
     assert_eq!(ambiguous("child::ChildApp"), None);
+    // A bare name that no crate of the current one exports is an ambiguity
+    // (not a missing export of a named crate, R46-MR5-L1).
+    assert!(
+        ambiguous("ChildApp")
+            .unwrap()
+            .contains("does not name the crate that exports `ChildApp`")
+    );
     assert_eq!(ambiguous("dep::OnlyApp"), None);
     assert_eq!(ambiguous("dep::Missing"), None);
     assert_eq!(

@@ -346,8 +346,15 @@ fn schema_default_value(
 ) -> serde_json::Value {
     use vespera_core::schema::{SchemaRef, SchemaType};
     match property {
+        // A nullable string (`Option<String>`) takes `null` as the JSON null
+        // it denotes, as the other nullable types do (R46-MR3-L1); a
+        // non-nullable string keeps the literal text.
         Some(SchemaRef::Inline(schema)) if schema.schema_type == Some(SchemaType::String) => {
-            serde_json::Value::String(literal)
+            if schema.nullable == Some(true) && literal == "null" {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(literal)
+            }
         }
         Some(SchemaRef::Ref(_)) => untyped_default_value(literal),
         Some(SchemaRef::Inline(schema)) if schema.schema_type.is_none() => {
@@ -767,3 +774,5 @@ pub(super) fn extract_value_from_expr(expr: &syn::Expr) -> Option<serde_json::Va
 mod tests;
 #[cfg(test)]
 mod tests_integer;
+#[cfg(test)]
+mod tests_nullable;

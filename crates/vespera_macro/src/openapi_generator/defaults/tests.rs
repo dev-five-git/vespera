@@ -300,7 +300,7 @@ fn extract_default_value_from_function_no_value() {
 #[case::early_return_in_match("fn d() -> u32 { match 0 { 0 => return 1, _ => {} } 3 }")]
 #[case::try_operator("fn d() -> u32 { maybe()?; 3 }")]
 #[case::branch_in_let("fn d() -> u32 { let _x = if true { 1 } else { 2 }; 3 }")]
-#[case::literal_before_tail("fn d() -> u32 { 9; compute() }")]
+#[case::literal_statement_before_a_non_literal_tail("fn d() -> u32 { 9; compute() }")]
 #[case::macro_statement_may_return("fn d() -> u32 { bail_early!(flag); 3 }")]
 #[case::macro_expression_may_return("fn d() -> u32 { let _x = early!(flag); 3 }")]
 fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str) {
@@ -311,6 +311,7 @@ fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str
 #[rstest]
 #[case::tail("fn d() -> u32 { let _x = 1; 3 }", Value::Number(3.into()))]
 #[case::semicolon_tail("fn d() -> u32 { 3; }", Value::Number(3.into()))]
+#[case::literal_statement_before_tail("fn d() -> u32 { 9; 3 }", Value::Number(3.into()))]
 #[case::tail_return("fn d() -> u32 { return 3; }", Value::Number(3.into()))]
 #[case::u64_beyond_i64(
     "fn d() -> u64 { 12345678901234567890 }",

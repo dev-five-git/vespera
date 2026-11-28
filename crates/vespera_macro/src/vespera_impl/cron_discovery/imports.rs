@@ -205,6 +205,11 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
             {
                 if rename.ident == "cron" {
                     out.inherited_cron = from_parent_or_root;
+                } else {
+                    // `use super::job as cron;` / `use crate::job as cron;` is
+                    // still an explicit `cron` import, which shadows the globs
+                    // (R46-MR5-M1): vespera's, as the rooted name is not foreign.
+                    out.explicit_vespera |= !foreign;
                 }
             }
             syn::UseTree::Name(name) if from_parent_or_root.is_some() => {

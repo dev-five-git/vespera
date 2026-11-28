@@ -65,8 +65,8 @@ fn kebab_case_path(path: &str) -> String {
 ///
 /// Only the file/module-derived `base_path` is kebab-cased (the file-based
 /// routing convention: `user_groups.rs` → `/user-groups`). An explicit
-/// `path = "..."` is the author's literal URL and is joined verbatim —
-/// `#[route(path = "/my_route")]` serves `/my_route`.
+/// `path = "..."` is appended verbatim to that base (not kebab-cased) —
+/// `#[route(path = "/my_route")]` in `users.rs` serves `/users/my_route`.
 ///
 /// Both collection paths (the `ROUTE_STORAGE` fast path and the `syn` slow
 /// path) MUST produce byte-identical route paths for the same route — a
@@ -151,8 +151,8 @@ fn stored_test_only_routes(
 /// The test-only side of one file's stored routes: compiled routes behind a
 /// test-only `#[cfg(..)]` (a test build registered them) are mounted but never
 /// documented, so they are recorded in `test_only_routes`, and the production
-/// twin of an identical-signature one is documented in its place
-/// (`documented_twins`, see [`production_twin_routes`]).
+/// twin of one (the same fn name, whatever its method or signature) is
+/// documented in its place (`documented_twins`, see [`production_twin_routes`]).
 fn record_test_only_routes(
     metadata: &mut CollectedMetadata,
     file: &Path,

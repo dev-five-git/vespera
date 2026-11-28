@@ -919,7 +919,10 @@ pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadat
                     .is_some_and(|identity| scope.schema_test_only(identity, &mut items))
         })
         .collect();
-    if metadata.test_only_routes.is_empty() && !test_structs.contains(&true) {
+    if metadata.test_only_routes.is_empty()
+        && metadata.documented_twins.is_empty()
+        && !test_structs.contains(&true)
+    {
         return Cow::Borrowed(metadata);
     }
     let mut view = metadata.clone();

@@ -78,8 +78,11 @@ fn lit_value(lit: Option<&syn::LitStr>) -> Option<String> {
 
 /// Convert a parsed [`RouteArgs`] into the simpler [`RouteInfo`] used by
 /// the collector / OpenAPI emitter. The slow path runs the same strict
-/// validators `#[route]` expansion runs (`route_impl`): an argument the
-/// expansion rejects makes the route `None`, so the route is not documented.
+/// argument parsers `#[route]` expansion runs (`route_impl`) for the error
+/// status, tags, responses and security arguments: an argument they reject
+/// makes the route `None`, so the route is not documented. The generic-handler
+/// responses check (`typed_response_assertions`) is expansion-only; the slow
+/// path does not run it (R46-MR3-L2).
 /// Documenting it with that argument dropped would write a spec weaker than
 /// the source (the expansion's compile error is the diagnostic).
 fn build_route_info_from_args(route_args: &RouteArgs) -> Option<RouteInfo> {
