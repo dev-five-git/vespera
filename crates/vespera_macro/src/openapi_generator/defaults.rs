@@ -333,9 +333,10 @@ pub(super) fn extract_schema_default_attr(attrs: &[syn::Attribute]) -> Option<St
 /// (`property`) it documents.
 ///
 /// A string-typed property keeps the literal VERBATIM so its lexical form
-/// survives (a leading-zero id `"00123"` must NOT normalise to `"123"`). A
-/// `$ref` or an allOf wrapper (a doc-commented field) does not record its wire
-/// type here, so see [`untyped_default_value`].
+/// survives (a leading-zero id `"00123"` must NOT normalise to `"123"`), except
+/// that a nullable string (`Option<String>`) takes the literal `null` as JSON
+/// null. A `$ref` (wrapped in allOf when the field has a doc comment) does not
+/// record its wire type here, so see [`untyped_default_value`].
 ///
 /// An integer-typed property takes the literal as an integer when it denotes
 /// one exactly (`+5` → `5`, `1e3` → `1000`, `5.0` → `5`); a literal that does

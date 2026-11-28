@@ -30,7 +30,7 @@ vespera_macro/
 │   ├── route/                    # Route info extraction
 │   ├── route_impl.rs + route_impl/ # #[route] attribute macro implementation
 │   ├── router_codegen.rs + router_codegen/ # Macro input parsing + Router codegen
-│   ├── schema_assertions.rs      # Marker impl + compile-time asserts from #[derive(Schema)]
+│   ├── schema_assertions.rs + schema_assertions/ # Marker impl + compile-time asserts from #[derive(Schema)]
 │   ├── schema_impl.rs + schema_impl/ # #[derive(Schema)] implementation
 │   ├── schema_macro/             # schema!/schema_type! macros, SeaORM, file_cache
 │   ├── security.rs + security/   # Route security requirements vs declared schemes / OAuth2 scopes

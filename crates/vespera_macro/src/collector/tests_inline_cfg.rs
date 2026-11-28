@@ -66,3 +66,81 @@ fn inline_module_handler_with_its_own_cfg_is_rejected_when_the_cfg_is_off() {
         "{error}"
     );
 }
+
+/// The fast path (a file with a stored `#[route]`) rejects an inline-module
+/// handler that carries its own `#[cfg(..)]` even when this build did not
+/// compile it: only the stored top-level `list` is known, `create` is
+/// compiled out (a `beta` feature the build does not enable).
+#[test]
+fn stored_file_rejects_an_inline_handler_with_its_own_cfg_when_it_is_not_stored() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = create_temp_file(
+        &temp_dir,
+        "users.rs",
+        "#[route(get)] pub async fn list() {}\nmod v2 { #[cfg(feature = \"beta\")] #[route(post)] pub async fn create() {} }\n",
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = crate::route_impl::StoredRouteInfo {
+        fn_name: "list".to_string(),
+        file_path: Some(file.display().to_string()),
+        ..Default::default()
+    };
+
+    let error = collect_metadata(temp_dir.path(), "routes", &[stored]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`create` is declared inside the inline module `mod v2 { .. }`"),
+        "{error}"
+    );
+}
+
+/// The same stored file, but the cfg-gated handler sits in a cfg-gated inline
+/// module: that block is skipped (not rejected), as the slow path skips it.
+#[test]
+fn stored_file_skips_a_cfg_gated_inline_module_handler() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = create_temp_file(
+        &temp_dir,
+        "users.rs",
+        "#[route(get)] pub async fn list() {}\n#[cfg(feature = \"beta\")] mod v2 { #[cfg(feature = \"beta\")] #[route(post)] pub async fn create() {} }\n",
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = crate::route_impl::StoredRouteInfo {
+        fn_name: "list".to_string(),
+        file_path: Some(file.display().to_string()),
+        ..Default::default()
+    };
+
+    let (metadata, _) = collect_metadata(temp_dir.path(), "routes", &[stored])
+        .expect("a gated inline module is skipped, not rejected");
+    assert_eq!(metadata.routes.len(), 1);
+}
+
+/// A nested inline module: the cfg-gated handler two blocks down is still an
+/// inline-module handler, so the stored file rejects it like a direct child.
+#[test]
+fn stored_file_rejects_a_nested_inline_handler_with_its_own_cfg() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = create_temp_file(
+        &temp_dir,
+        "users.rs",
+        "#[route(get)] pub async fn list() {}
+mod v2 { mod inner { #[cfg(feature = \"beta\")] #[route(post)] pub async fn create() {} } }
+",
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = crate::route_impl::StoredRouteInfo {
+        fn_name: "list".to_string(),
+        file_path: Some(file.display().to_string()),
+        ..Default::default()
+    };
+
+    let error = collect_metadata(temp_dir.path(), "routes", &[stored]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`create` is declared inside the inline module `mod inner { .. }`"),
+        "{error}"
+    );
+}

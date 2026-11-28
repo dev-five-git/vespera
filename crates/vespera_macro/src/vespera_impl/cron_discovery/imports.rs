@@ -114,6 +114,15 @@ impl CronImports {
                 if !source.foreign && name.local != "cron" {
                     push_unique(&mut effective.cron_aliases, &name.local);
                 }
+            } else if name.local == "cron" {
+                // `use super::job as cron;` is an explicit `cron` import of
+                // the parent's `job`: vespera's when that is a vespera alias,
+                // else not (another crate's, or no cron macro at all).
+                if source.imports.cron_aliases.contains(&name.source) {
+                    effective.explicit_vespera = true;
+                } else {
+                    effective.explicit_foreign = true;
+                }
             } else {
                 if source.imports.cron_aliases.contains(&name.source) {
                     push_unique(&mut effective.cron_aliases, &name.local);
@@ -208,8 +217,13 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
                 } else {
                     // `use super::job as cron;` / `use crate::job as cron;` is
                     // still an explicit `cron` import, which shadows the globs
-                    // (R46-MR5-M1): vespera's, as the rooted name is not foreign.
-                    out.explicit_vespera |= !foreign;
+                    // (R46-MR5-M1). Which macro it binds is the parent's or the
+                    // root's `job`, so it is resolved in `inheriting`.
+                    out.inherited_names.push(InheritedName {
+                        source: rename.ident.to_string(),
+                        local: "cron".to_owned(),
+                        from_root: from_parent_or_root == Some(true),
+                    });
                 }
             }
             syn::UseTree::Name(name) if from_parent_or_root.is_some() => {
