@@ -19,11 +19,14 @@ import reactor.core.Disposable;
 
 /**
  * Client disconnects on the WebFlux proxy and the app tag they leave behind:
- * a request whose wire response reached the proxy keeps the app the client
- * selected; one cancelled before any response (buffered, still computing, or
- * queued) reports {@link AppTags#UNKNOWN} unless its app name is one the
- * tags know without a Rust answer (the default app or an allowlisted name,
- * reported as itself) (see {@link VesperaReactiveProxyHandlerTest}
+ * a request whose wire response shows the app lookup ran (the handler answered,
+ * e.g. a Rust {@code 500}, or a streamed body cancelled mid-way) keeps the app
+ * the client selected; one cancelled before any response (buffered, still
+ * computing, or queued), or answered by Rust before the lookup (400 / 404 /
+ * 408 / 413 / 431 / 503, see {@link AppTags#answeredByHandler}), reports
+ * {@link AppTags#UNKNOWN} unless its app name is one the tags know without a
+ * Rust answer (the default app or an allowlisted name, reported as itself)
+ * (see {@link VesperaReactiveProxyHandlerTest}
  * for the rest of the handler's behaviour).
  */
 class VesperaReactiveProxyHandlerCancelTest {

@@ -734,7 +734,10 @@ public class VesperaBridge {
      *   <li>The wire request is read from absolute offsets
      *       {@code in[0..inLen]}.</li>
      *   <li>Return {@code >= 0}: a complete wire response occupies
-     *       {@code out[0..n]}.</li>
+     *       {@code out[0..n]}.  A {@code text/event-stream} gets a {@code 500}
+     *       naming the streaming mode, body unread (use STREAMING for SSE);
+     *       {@code dispatchBytes} / {@code VesperaClient.send} wait for the
+     *       whole body (bounded by the buffered cap and dispatch timeout).</li>
      *   <li>Return {@code < 0}: {@code -(requiredSize)} — the response
      *       did not fit.  {@code out} contents are <em>undefined</em>
      *       (the response streams directly into the buffer, so a
@@ -743,10 +746,8 @@ public class VesperaBridge {
      *       {@link BufferTooSmallException}).</li>
      *   <li>An {@code out} smaller than {@link #MIN_DIRECT_OUT_BYTES}
      *       (1 KiB) returns {@code -(MIN_DIRECT_OUT_BYTES)} <em>without
-     *       running the handler</em>: such a buffer could not hold a
-     *       synthesized panic / timeout response, and growing it and
-     *       retrying would re-run a failing handler.  Retrying with at
-     *       least that capacity dispatches normally.  Overlapping
+     *       running the handler</em> (too small for a synthesized panic /
+     *       timeout wire; a retry would re-run a failing handler).  Overlapping
      *       {@code in} / {@code out} buffers are checked first.</li>
      *   <li>{@code Integer.MIN_VALUE}: response exceeds 2 GiB and is
      *       unrepresentable in this protocol.</li>

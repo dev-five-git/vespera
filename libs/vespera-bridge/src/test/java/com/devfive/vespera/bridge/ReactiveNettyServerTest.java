@@ -157,6 +157,10 @@ class ReactiveNettyServerTest {
             while (transport.requests.isEmpty() && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
+            // The dispatch is genuinely in flight: the proxy has handed it to the native
+            // transport and the future is still pending when the response is written.
+            assertEquals(1, transport.requests.size());
+            assertFalse(nativeFuture.isDone(), "the dispatch must still be pending");
             nativeFuture.complete(responseWire(200, "{}", "late"));
             InputStream in = socket.getInputStream();
             socket.setSoTimeout(5000);

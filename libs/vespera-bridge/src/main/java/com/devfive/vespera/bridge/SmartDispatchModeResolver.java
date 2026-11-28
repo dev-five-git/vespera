@@ -18,7 +18,8 @@ import jakarta.servlet.http.HttpServletRequest;
  *   <li>{@link DispatchMode#DIRECT} — safe requests
  *       (GET / HEAD / OPTIONS per RFC 9110) up to the DIRECT gate
  *       ({@link #DEFAULT_MAX_DIRECT_BYTES}, 1 MiB), or provably
- *       bodyless ones of any declared length, on a platform thread.  A
+ *       bodyless ones with no declared {@code Content-Length} (or
+ *       {@code Content-Length: 0}), on a platform thread.  A
  *       response that overflows the pooled buffer is kept in the native
  *       stash and fetched into a grown buffer, or — beyond the pool cap,
  *       or a {@code text/event-stream} — streamed from the stash; the

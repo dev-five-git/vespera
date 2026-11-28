@@ -174,7 +174,7 @@ public class VesperaSpringdocProperties {
     String specPathFor(String app) {
         String path = specPaths.get(app);
         if (path == null && app != null) {
-            // Spring Boot's map binding drops characters other than [a-z0-9-.]
+            // Spring Boot's map binding drops characters other than [a-z0-9-]
             // from an unbracketed key and lower-cases it (`spec-paths._default`
             // binds as "default", `spec-paths.my_app` as "myapp"); the
             // bracketed form (`spec-paths.[my_app]`) keeps the name verbatim.
