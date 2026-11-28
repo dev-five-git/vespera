@@ -213,6 +213,50 @@ fn unimported_dependency_path_is_external(#[case] args: &str, #[case] external: 
     assert_eq!(matches!(err, LookupError::NotFound { .. }), !external);
 }
 
+/// R46-SM2-L1: written in a non-root module that neither defines nor imports
+/// `entity`, `entity::user::Model` is the linked crate (rustc's extern
+/// prelude), so the local `src/entity/user.rs` a same-named module would read
+/// is not the one meant.
+#[test]
+fn unimported_extern_crate_beats_a_same_named_local_module() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let entity = dir.path().join("src/entity");
+    std::fs::create_dir_all(&entity).unwrap();
+    std::fs::write(entity.join("user.rs"), "pub struct Model { pub id: i32 }").unwrap();
+    let call_site = dir.path().join("src/routes.rs");
+    std::fs::write(&call_site, "pub struct Routes;").unwrap();
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp\n--extern\nentity=/deps/libentity.rlib",
+    );
+    bump_epoch();
+    let err = lookup("entity::user::Model", Some(&call_site)).unwrap_err();
+    assert!(
+        matches!(&err, LookupError::ExternalCrate { path } if path == "entity::user"),
+        "{err:?}"
+    );
+}
+
+/// R46-SM2-L1 (control): the crate root that declares `mod entity;` itself
+/// resolves `entity::user::Model` to that local module, extern or not.
+#[test]
+fn crate_root_declared_module_beats_the_extern_crate() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let entity = dir.path().join("src/entity");
+    std::fs::create_dir_all(&entity).unwrap();
+    std::fs::write(entity.join("user.rs"), "pub struct Model { pub id: i32 }").unwrap();
+    let root = dir.path().join("src/lib.rs");
+    std::fs::write(&root, "pub mod entity;").unwrap();
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp\n--extern\nentity=/deps/libentity.rlib",
+    );
+    bump_epoch();
+    let (found, path) = lookup("entity::user::Model", Some(&root)).unwrap();
+    assert_eq!(found.name, "Model");
+    assert_eq!(path, ["crate", "entity", "user"]);
+}
+
 /// L17: in an integration test, `crate::` is the test crate (`tests/`), not
 /// the library's `src/`.
 #[test]

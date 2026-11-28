@@ -245,8 +245,10 @@ pub fn is_extern_crate(name: &str) -> bool {
 /// module (when known), a first segment the call-site module imports or
 /// defines (`use crate::models::memo;` → `memo::Model`) through that
 /// import, anything else relative to the crate root.  A first segment
-/// imported from ANOTHER crate (`use entity::user;` -> `user::Model`) is
-/// [`LookupError::ExternalCrate`]: its source is not in this crate.
+/// imported from ANOTHER crate (`use entity::user;` -> `user::Model`), or a
+/// linked crate the module neither defines nor imports (`entity::user::Model`
+/// with `--extern entity`), is [`LookupError::ExternalCrate`]: its source is
+/// not in this crate.
 fn absolute_module_path(
     module_part: &[String],
     call_site_module: Option<&[String]>,
@@ -254,19 +256,29 @@ fn absolute_module_path(
     let first = module_part[0].as_str();
     if !matches!(first, "crate" | "self" | "super")
         && let Some(module) = call_site_module
-        && let crate::schema_macro::module_scope::Resolved::Path(path) =
-            crate::schema_macro::module_scope::resolve_name(&module_part[..1], module)
     {
-        let full: Vec<String> = path
-            .into_iter()
-            .chain(module_part[1..].iter().cloned())
-            .collect();
-        if full[0] != "crate" {
+        if let crate::schema_macro::module_scope::Resolved::Path(path) =
+            crate::schema_macro::module_scope::resolve_name(&module_part[..1], module)
+        {
+            let full: Vec<String> = path
+                .into_iter()
+                .chain(module_part[1..].iter().cloned())
+                .collect();
+            if full[0] != "crate" {
+                return Err(LookupError::ExternalCrate {
+                    path: full.join("::"),
+                });
+            }
+            return Ok(full);
+        }
+        // Neither defined nor imported by the call-site module: rustc resolves
+        // the first segment to the linked crate of that name (the extern
+        // prelude), not to a local module of the same name in `src/`.
+        if is_extern_crate(first) {
             return Err(LookupError::ExternalCrate {
-                path: full.join("::"),
+                path: module_part.join("::"),
             });
         }
-        return Ok(full);
     }
     Ok(match (first, call_site_module) {
         ("crate", _) => module_part.to_vec(),

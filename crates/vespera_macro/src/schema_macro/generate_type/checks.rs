@@ -179,7 +179,8 @@ pub(super) fn check_serde_paths(
 
 /// `#[serde(transparent)]` (copied from the source) is serde's newtype form:
 /// it needs exactly one field in the DTO, which `add` / `omit` can change
-/// (SM4-02, round 40). `emitted` counts the source fields the DTO keeps.
+/// (SM4-02, round 40). `emitted` counts the source fields the DTO keeps in the
+/// build (a `#[cfg]`-removed twin is not one).
 pub(super) fn check_transparent(
     attrs: &[syn::Attribute],
     input: &SchemaTypeInput,

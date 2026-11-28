@@ -229,6 +229,8 @@ pub fn generate_schema_type_code(
     let mut field_tokens = Vec::with_capacity(field_capacity);
     // The source field behind every emitted field (`From`, `from_model`).
     let mut field_mappings: Vec<FieldMapping> = Vec::with_capacity(field_capacity);
+    // The mapped fields the build keeps (a `#[cfg]`-removed twin is not one).
+    let mut live_fields = 0_usize;
     // Track relation field info for from_model generation
     let mut relation_fields: Vec<RelationFieldInfo> = Vec::new();
     // Track inline types that need to be generated for circular relations
@@ -271,32 +273,11 @@ pub fn generate_schema_type_code(
     // The sibling fields the carried garde rules name (checked once every
     // emitted field is known).
     let mut garde_peer_refs: Vec<PeerRef> = Vec::new();
-    // `#[cfg]` twins (one name, several fields): their generated helpers
-    // are named by field index, the names would collide otherwise.
-    let twin_names: HashSet<String> = {
-        let mut seen = HashSet::new();
-        parsed_struct
-            .fields
-            .iter()
-            .filter_map(|field| field.ident.as_ref())
-            .map(|ident| strip_raw_prefix_owned(ident.to_string()))
-            .filter(|name| !seen.insert(name.clone()))
-            .collect()
-    };
-    // The source fields `partial` wraps in `Option` (a wrapped field's garde
-    // `matches(other)` then compares two `Option`s).
-    let wrapped_fields: HashSet<String> = (parsed_struct.fields.iter())
-        .filter_map(|field| field.ident.as_ref().map(|ident| (field, ident)))
-        .map(|(field, ident)| (field, strip_raw_prefix_owned(ident.to_string())))
-        .filter(|(field, name)| {
-            let (option, relation) = (
-                is_option_type(&field.ty),
-                is_seaorm_relation_type(&field.ty),
-            );
-            should_wrap_in_option(name, partial_all, &partial_set, option, relation)
-        })
-        .map(|(_, name)| name)
-        .collect();
+    // `#[cfg]` twins (their helpers are named by field index) and the fields
+    // `partial` wraps in `Option`.
+    let twin_names = field_sets::twin_names(&parsed_struct.fields);
+    let wrapped_fields =
+        field_sets::wrapped_fields(&parsed_struct.fields, partial_all, &partial_set);
     // The module the DTO is emitted in (`None` unknown): a `From` reading a
     // field it cannot see is not emitted.
     let call_site = call_site_module();
@@ -527,7 +508,9 @@ pub fn generate_schema_type_code(
             relation_fields.extend(relation_info);
             // `pub(super)` / `pub(in ..)` name source-relative modules.
             let vis = assignments::dto_visibility(&field.vis);
+            // A field the build's `#[cfg]` removes is never read, so it blocks nothing.
             all_readable &= relation.is_some()
+                || super::cfg_eval::compiled_out(&field.attrs)
                 || readable_from(&field.vis, &source_module_path, call_site.as_deref());
             let source_field_ident: syn::Ident = field.ident.clone().unwrap();
             // A `rename`d field gets the new name; the wire name stays.
@@ -689,6 +672,7 @@ pub fn generate_schema_type_code(
                     #vis #dto_field_ident: #field_ty
                 });
             }
+            live_fields += usize::from(!super::cfg_eval::compiled_out(&field.attrs));
             field_mappings.push(FieldMapping {
                 new_ident: dto_field_ident,
                 source_ident: source_field_ident,
@@ -720,7 +704,7 @@ pub fn generate_schema_type_code(
     )?;
     let emitted = checks::emitted_source_names(&field_mappings);
     checks::check_serde_paths(&parsed_struct.fields, &emitted, &source_module_path)?;
-    checks::check_transparent(&parsed_struct.attrs, input, field_mappings.len())?;
+    checks::check_transparent(&parsed_struct.attrs, input, live_fields)?;
     let peer_context = PeerContext {
         source_fields: &source_field_names,
         emitted: &emitted,
@@ -981,6 +965,7 @@ pub fn generate_schema_type_code(
 pub(super) mod assignments;
 
 mod checks;
+mod field_sets;
 mod helper_key;
 mod multipart_carry;
 mod resolve;
@@ -997,3 +982,5 @@ mod tests_round13;
 mod tests_round18;
 #[cfg(test)]
 mod tests_round21;
+#[cfg(test)]
+mod tests_round46;

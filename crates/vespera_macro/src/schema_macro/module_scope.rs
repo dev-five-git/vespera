@@ -592,6 +592,12 @@ impl ModuleScope {
                 if private && !scope.imports.contains_key(&key) {
                     scope.private.insert(key.clone());
                 }
+                // A private import is not nameable from outside its module
+                // either (`crate::models::Status` through `use enums::Status;`).
+                scope
+                    .read_scopes
+                    .entry(key.clone())
+                    .or_insert_with(|| visibility::read_scope(&item_use.vis, module_path));
                 scope.imports.insert(key, path);
             }
         }

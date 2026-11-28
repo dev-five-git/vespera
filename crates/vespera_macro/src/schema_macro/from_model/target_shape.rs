@@ -150,7 +150,9 @@ fn compute_target_shape(
                 }
             }
             None => {
-                all_readable &= readable_from(&field.vis, &source_module, Some(module));
+                // A field the build's `#[cfg]` removes is never read.
+                all_readable &= crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
+                    || readable_from(&field.vis, &source_module, Some(module));
             }
         }
     }
@@ -285,6 +287,13 @@ mod tests {
     // target) is dropped with no `from_model` load, so the shape is `From`.
     #[case::unconvertible_relation_is_dropped(
         "#[sea_orm(table_name = \"memos\")]\npub struct Model { pub id: i32, pub profile: HasOne<&'static str> }",
+        "crate::legacy::Model",
+        TargetShape::From
+    )]
+    // R46-SM2-M1: a field the build's `#[cfg]` removes is never read, so a
+    // private one (unreadable here) leaves the shape alone.
+    #[case::cfg_removed_private_field(
+        "pub struct Model { pub id: i32, #[cfg(any())] secret: String }",
         "crate::legacy::Model",
         TargetShape::From
     )]
