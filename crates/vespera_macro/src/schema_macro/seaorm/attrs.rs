@@ -6,8 +6,10 @@ struct SeaOrmEntry {
 
 /// Every entry of the field's `#[sea_orm(...)]` attributes, parsed as
 /// proper meta items: values may be any expression (`"x"`, `false`, `-1`,
-/// `0.5`, a string containing commas), list entries (`key(..)`) are skipped.
-/// A malformed attribute contributes the entries parsed before the error.
+/// `0.5`, a string containing commas). A list entry (`key(..)`) is recorded
+/// by its key with no value, so it reads as present (`primary_key(..)` is a
+/// primary key); its arguments are not parsed. A malformed attribute
+/// contributes the entries parsed before the error.
 fn sea_orm_entries(attrs: &[syn::Attribute]) -> Vec<SeaOrmEntry> {
     let mut entries = Vec::new();
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("sea_orm")) {
@@ -397,6 +399,19 @@ mod tests {
     #[test]
     fn test_extract_belongs_to_from_field_empty_attrs() {
         assert_eq!(extract_belongs_to_from_field(&[], &syn::Fields::Unit), None);
+    }
+
+    /// R46-SM4-L1: a list entry is recorded by its key with no value (its
+    /// arguments are not read), so it reads as present: `primary_key(..)` is
+    /// still a primary key.
+    #[test]
+    fn list_entry_is_recorded_by_key_without_value() {
+        let attrs: Vec<syn::Attribute> =
+            vec![syn::parse_quote!(#[sea_orm(primary_key(auto_increment = false))])];
+        let entries = sea_orm_entries(&attrs);
+        let key = entry(&entries, "primary_key").expect("a list entry is recorded");
+        assert!(key.value.is_none());
+        assert!(is_primary_key_entry(&entries));
     }
 
     #[test]

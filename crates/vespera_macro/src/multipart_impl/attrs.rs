@@ -30,12 +30,18 @@ fn skip_value(meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
 }
 
 /// A flag key's value, as `axum_typed_multipart` reads it: a bare `key` /
-/// `key = true` is `true`, `key = false` is `false`.
+/// `key = true` is `true`, `key = false` is `false`. A list form (`key(..)`)
+/// is no flag value: a spanned error, not a `true`.
 fn flag_value(meta: &ParseNestedMeta<'_>) -> syn::Result<bool> {
     if meta.input.peek(syn::Token![=]) {
         return Ok(meta.value()?.parse::<syn::LitBool>()?.value);
     }
-    skip_value(meta)?;
+    if meta.input.peek(syn::token::Paren) {
+        return Err(syn::Error::new_spanned(
+            &meta.path,
+            "expected a bare flag or `= true` / `= false`, not a list",
+        ));
+    }
     Ok(true)
 }
 
@@ -408,6 +414,30 @@ mod tests {
     fn non_bool_form_data_default_is_an_error() {
         let attrs = parse_attrs("#[form_data(default = 1)] pub x: i32");
         assert!(parse_form_data(&attrs).is_err());
+    }
+
+    /// R46-SM-MP1-L1: a list form is no flag value (it used to read as `true`).
+    #[rstest]
+    #[case::form_data_default_list(r#"#[form_data(default("0"))] pub x: i32"#)]
+    #[case::form_data_default_bare_list("#[form_data(default(true))] pub x: i32")]
+    #[case::form_data_default_after_key(r#"#[form_data(limit = "1MiB", default("x"))] pub x: i32"#)]
+    fn list_form_form_data_flag_is_an_error(#[case] code: &str) {
+        let attrs = parse_attrs(code);
+        let err = parse_form_data(&attrs)
+            .err()
+            .expect("a list form is an error");
+        assert!(err.to_string().contains("not a list"), "{err}");
+    }
+
+    #[rstest]
+    #[case::strict_list("#[try_from_multipart(strict(true))] struct T { }")]
+    #[case::strict_list_false(
+        "#[try_from_multipart(rename_all = \"camelCase\", strict(false))] struct T { }"
+    )]
+    fn list_form_strict_flag_is_an_error(#[case] code: &str) {
+        let attrs = parse_struct_attrs(code);
+        let err = extract_strict(&attrs).expect_err("a list form is an error");
+        assert!(err.to_string().contains("not a list"), "{err}");
     }
 
     #[test]

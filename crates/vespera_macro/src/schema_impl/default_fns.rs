@@ -285,9 +285,10 @@ impl<'a, T: HasAttrs + 'a> Found<&'a T> {
 }
 
 /// The one candidate of `candidates` that is not statically inactive, or
-/// `None` when there is not exactly one. The top-level, inline-module,
-/// `crate::` and associated lookups all select through this, so a platform
-/// twin pair resolves the same way (to nothing) wherever the default is read
+/// `None` when there is not exactly one. The inline-module lookup selects
+/// through this; the top-level, `crate::` and associated lookups call
+/// `active_candidate` directly (they also tell "missing" from "a twin pair").
+/// A platform twin pair resolves the same way (to nothing) wherever the default is read
 /// (R23-SM3: the top level took the last twin, an inline module the first).
 pub(super) fn unique_active<'a, T: HasAttrs + 'a>(
     candidates: impl Iterator<Item = &'a T>,

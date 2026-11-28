@@ -219,7 +219,8 @@ struct FileCache {
     // --- Epoch caching ---
     /// Monotonically increasing counter. Bumped once at the start of each
     /// file-cache-reaching top-level macro invocation (`#[derive(Schema)]`,
-    /// `schema!`, `schema_type!`, `vespera!`, `export_app!`).
+    /// `schema!`, `schema_type!`, `vespera!`, `export_app!`, `#[route]`,
+    /// `#[cron]`).
     epoch: u64,
     /// Per-epoch fingerprint cache: path → (epoch_when_checked, fingerprint_result).
     ///

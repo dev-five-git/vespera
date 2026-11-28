@@ -45,11 +45,11 @@ fn memo_dto_tokens(owner_id_vis: &str) -> String {
     )
 }
 
-/// R22-SM2-M1: an adapter relation is loaded from the source the same way, so
-/// its private FK stops `from_model` too (E0616 in the call-site module).
-#[test]
-fn omitted_private_fk_of_an_adapter_relation_stops_from_model() {
-    let dir = memo_crate("");
+/// The `MemoSchema` DTO of the memo crate (`owner_id` of visibility
+/// `owner_id_vis`, omitted) with its `owner` relation read through the
+/// `OwnerCard` adapter, as a call site in `crate::routes`.
+fn adapter_dto_tokens(owner_id_vis: &str) -> String {
+    let dir = memo_crate(owner_id_vis);
     let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
     crate::schema_macro::file_cache::bump_epoch();
     let _call_site = set_test_call_site_module("crate::routes");
@@ -66,8 +66,23 @@ fn omitted_private_fk_of_an_adapter_relation_stops_from_model() {
     )
     .unwrap();
     let (tokens, _) = generate_schema_type_code(&input, &storage).unwrap();
-    let output = tokens.to_string();
+    tokens.to_string()
+}
+
+/// R22-SM2-M1: an adapter relation is loaded from the source the same way, so
+/// its private FK stops `from_model` too (E0616 in the call-site module).
+#[test]
+fn omitted_private_fk_of_an_adapter_relation_stops_from_model() {
+    let output = adapter_dto_tokens("");
     assert!(!output.contains("from_model"), "{output}");
+}
+
+/// R46-SM3-L1: the same DTO with a public `owner_id` keeps `from_model`, so
+/// the assertion above is the private FK's doing, not the adapter's.
+#[test]
+fn public_fk_of_an_adapter_relation_keeps_from_model() {
+    let output = adapter_dto_tokens("pub ");
+    assert!(output.contains("from_model"), "{output}");
 }
 
 /// A `user` whose `memo` back-reference is circular, so `UserSchema_Memo`
