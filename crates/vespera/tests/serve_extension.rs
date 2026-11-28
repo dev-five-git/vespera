@@ -14,7 +14,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::HeaderValue;
+use axum::middleware::{Next, from_fn};
+use axum::response::Response;
 use axum::routing::get;
 use vespera::{Serve, VesperaRouter};
 
@@ -65,19 +68,46 @@ async fn serve_listener_handles_requests() {
     let _ = handle.await;
 }
 
+/// A merged child router: its route must be reachable after finalization.
+fn child_router() -> Router<()> {
+    Router::new().route("/child", get(|| async { "child" }))
+}
+
+/// Deferred layer: tags every response, child routes included.
+async fn tag_response(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert("x-finalized", HeaderValue::from_static("yes"));
+    response
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merged_stateless_serve_listener_finalizes_before_serving() {
     let (listener, addr) = bind().await;
+    // The child merge and the layer replay both run during finalization,
+    // before the listener serves its first connection.
     let app = VesperaRouter::new(
         Router::<()>::new().route("/merged", get(|| async { "finalized" })),
-        Vec::new(),
-    );
+        vec![child_router as fn() -> Router<()>],
+    )
+    .layer(from_fn(tag_response));
     let handle = tokio::spawn(app.serve_listener(listener));
 
     let response = get_async(addr, "/merged").await;
     assert!(
         response.starts_with("HTTP/1.1 200") && response.ends_with("finalized"),
         "merged router serves its routes: {response:?}"
+    );
+
+    let child = get_async(addr, "/child").await;
+    assert!(
+        child.starts_with("HTTP/1.1 200") && child.ends_with("child"),
+        "merged child router is served: {child:?}"
+    );
+    assert!(
+        child.to_ascii_lowercase().contains("x-finalized: yes"),
+        "deferred layer wraps the merged child route: {child:?}"
     );
 
     handle.abort();

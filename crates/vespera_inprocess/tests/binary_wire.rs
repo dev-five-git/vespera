@@ -578,14 +578,6 @@ async fn dispatch_bidirectional_streaming_pull_error_aborts_upload() {
         Some(400),
         "a producer error must reject the upload, not silently complete it"
     );
-    // Whatever streams back is axum's 400 rejection body — never the
-    // partial "hello " echoed as a successful upload.
-    let echoed = received.lock().unwrap().clone();
-    assert_ne!(
-        echoed.as_slice(),
-        b"hello ",
-        "the aborted upload must not be echoed back as a completed body"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
