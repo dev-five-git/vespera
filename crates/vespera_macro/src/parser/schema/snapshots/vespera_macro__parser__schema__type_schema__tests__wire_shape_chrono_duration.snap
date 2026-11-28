@@ -1,6 +1,5 @@
 ---
 source: crates/vespera_macro/src/parser/schema/type_schema.rs
-assertion_line: 521
 expression: "format!(\"{ty_src} => {}\", serde_json::to_string(&schema_ref).unwrap())"
 ---
-chrono::Duration => {}
+chrono::Duration => {"type":"array","prefixItems":[{"type":"integer","format":"int64"},{"type":"integer","format":"int32","minimum":0,"maximum":999999999}],"minItems":2,"maxItems":2}

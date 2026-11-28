@@ -53,6 +53,8 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ),
     ("Tree", "struct Tree<T> { v: T, kids: Vec<Tree<T>> }"),
     ("Shape", "enum Shape { Square(u8), Point }"),
+    ("DataOnly", "enum DataOnly { Text(String), Bytes(String) }"),
+    ("UnitKind", "enum UnitKind { A, B }"),
     ("Wrapper", "struct Wrapper(Strict);"),
     ("Attrs", "struct Attrs(HashMap<String, u8>);"),
     ("Open", "enum Open { Square(u8), #[serde(other)] Unknown }"),
@@ -343,6 +345,26 @@ fn both_views(src: &str) -> String {
 #[case::flatten_external_enum(
     "flatten_external_enum",
     "struct Req { id: i32, #[serde(flatten)] shape: Shape }"
+)]
+// R46-P3-L1: serde takes the FIRST variant key of a flattened externally
+// tagged enum. Without the outer `deny_unknown_fields` the other variant keys
+// stay for the outer struct (`anyOf`); with it they are rejected (`oneOf`),
+// for a data-only enum and a unit-only one alike.
+#[case::flatten_data_enum(
+    "flatten_data_enum",
+    "struct Req { id: i32, #[serde(flatten)] data: DataOnly }"
+)]
+#[case::flatten_data_enum_outer_deny(
+    "flatten_data_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] data: DataOnly }"
+)]
+#[case::flatten_unit_enum(
+    "flatten_unit_enum",
+    "struct Req { id: i32, #[serde(flatten)] kind: UnitKind }"
+)]
+#[case::flatten_unit_enum_outer_deny(
+    "flatten_unit_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] kind: UnitKind }"
 )]
 // M4: `transparent` after another key.
 #[case::transparent_after_crate(

@@ -248,7 +248,9 @@ pub(super) fn renamed_import(
         }
     }
     items.iter().find_map(|item| match item {
-        syn::Item::Use(item_use) => walk(&item_use.tree, None, false, name),
+        syn::Item::Use(item_use) if !attrs_test_only(&item_use.attrs) => {
+            walk(&item_use.tree, None, false, name)
+        }
         _ => None,
     })
 }
@@ -302,7 +304,8 @@ fn declares_alias(
 fn named_use_is_public(items: &[syn::Item], name: &str) -> bool {
     items.iter().any(|item| {
         matches!(item, syn::Item::Use(item_use)
-            if !matches!(item_use.vis, syn::Visibility::Inherited)
+            if !attrs_test_only(&item_use.attrs)
+                && !matches!(item_use.vis, syn::Visibility::Inherited)
                 && use_binds(&item_use.tree, name))
     })
 }

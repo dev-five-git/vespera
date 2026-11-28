@@ -704,7 +704,9 @@ fn glob_parent_entries(items: &[syn::Item]) -> Vec<(Qualifier, bool)> {
     }
     let mut out = Vec::new();
     for item in items {
-        if let syn::Item::Use(item_use) = item {
+        if let syn::Item::Use(item_use) = item
+            && !attrs_test_only(&item_use.attrs)
+        {
             let mut parents = Vec::new();
             walk(&item_use.tree, None, None, false, items, &mut parents);
             let public = !matches!(item_use.vis, syn::Visibility::Inherited);
@@ -746,7 +748,9 @@ fn import_parent(items: &[syn::Item], name: &str) -> Option<Qualifier> {
     items
         .iter()
         .find_map(|item| match item {
-            syn::Item::Use(item_use) => walk(&item_use.tree, None, false, name),
+            syn::Item::Use(item_use) if !attrs_test_only(&item_use.attrs) => {
+                walk(&item_use.tree, None, false, name)
+            }
             _ => None,
         })
         .flatten()
@@ -765,7 +769,7 @@ fn renames_to(items: &[syn::Item], name: &str) -> bool {
         }
     }
     items.iter().any(|item| match item {
-        syn::Item::Use(item_use) => walk(&item_use.tree, name),
+        syn::Item::Use(item_use) if !attrs_test_only(&item_use.attrs) => walk(&item_use.tree, name),
         _ => false,
     })
 }
@@ -818,7 +822,9 @@ enum Import {
 fn import_kind(items: &[syn::Item], name: &str) -> Option<Import> {
     let mut imports = Vec::new();
     for item in items {
-        if let syn::Item::Use(item_use) = item {
+        if let syn::Item::Use(item_use) = item
+            && !attrs_test_only(&item_use.attrs)
+        {
             let root = item_use.leading_colon.is_some().then_some(None);
             let local_module = |ident: &syn::Ident| declares_mod(items, &ident.to_string());
             use_tree_imports(&item_use.tree, root, &local_module, &mut imports);

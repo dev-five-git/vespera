@@ -10,7 +10,9 @@ mod path;
 mod query;
 mod shared;
 
-pub(super) use path::{path_extractor_parameters, path_parameter, string_path_schema};
+pub(super) use path::{
+    is_string_schema, path_extractor_parameters, path_parameter, string_path_schema,
+};
 
 /// Analyze function parameter and convert to OpenAPI parameter(s).
 pub fn parse_function_parameter(

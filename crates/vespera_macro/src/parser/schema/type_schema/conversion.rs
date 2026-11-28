@@ -38,8 +38,8 @@ mod json_paths;
 use json_paths::{is_json_value_path, is_serde_json_map_path};
 mod time_schemas;
 mod tuple_schema;
-pub use time_schemas::is_std_duration_path;
 use time_schemas::{decimal_schema, duration_schema, is_time_crate_path, time_crate_schema};
+pub use time_schemas::{is_chrono_time_delta_path, is_std_duration_path};
 use tuple_schema::tuple_array_schema;
 
 /// Whether `ident` names a type that this crate already knows how to map to
@@ -493,6 +493,9 @@ fn parse_type_impl(
                 }));
             }
             let primitive_result: Option<SchemaRef> = match ident_str.as_str() {
+                _ if is_chrono_time_delta_path(path) => {
+                    Some(time_schemas::chrono_time_delta_schema())
+                }
                 _ if user_shadowed => None,
                 // Signed integers: use OpenAPI format registry
                 // https://spec.openapis.org/registry/format/index.html
