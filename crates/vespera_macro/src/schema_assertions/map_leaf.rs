@@ -7,7 +7,7 @@ use std::path::Path;
 use syn::Type;
 use syn::visit::Visit;
 
-use crate::schema_macro::file_cache;
+use crate::schema_macro::{file_cache, is_extern_crate};
 
 /// Whether the call-site file imports `Map` from serde_json, read on first use
 /// (a derive without a bare `Map` leaf reads no file).
@@ -16,6 +16,46 @@ pub(super) type BareMapImport = LazyCell<bool, fn() -> bool>;
 /// The lazy [`BareMapImport`] of one derive.
 pub(super) fn bare_map_import() -> BareMapImport {
     LazyCell::new(call_site_imports_serde_json_map)
+}
+
+/// The call-site file's crate aliases: `(alias, crate)` for every
+/// `use x::crate_name as alias;` / `extern crate crate_name as alias;` that
+/// binds a serde_json or an `--extern` crate (read on first use, like
+/// [`BareMapImport`]).
+pub(super) type CrateAliasImport = LazyCell<Vec<(String, String)>, AliasReader>;
+
+/// How a [`CrateAliasImport`] reads the call-site file (boxed: the tests hand it a captured list).
+type AliasReader = Box<dyn FnOnce() -> Vec<(String, String)>>;
+
+/// The lazy [`CrateAliasImport`] of one derive.
+pub(super) fn crate_alias_import() -> CrateAliasImport {
+    LazyCell::new(Box::new(call_site_crate_aliases) as AliasReader)
+}
+
+/// `leaf` with its root segment replaced by the crate it aliases in the
+/// call-site file (`sj::Map` with `use vespera::serde_json as sj;` becomes
+/// `serde_json::Map`), so the leaf classifiers see the crate. A single
+/// segment, an unaliased root and a non-path type come back unchanged.
+pub(super) fn through_crate_alias(leaf: &Type, aliases: &CrateAliasImport) -> Type {
+    let Type::Path(type_path) = leaf else {
+        return leaf.clone();
+    };
+    let segments = &type_path.path.segments;
+    let target = segments
+        .first()
+        .filter(|_| segments.len() >= 2)
+        .and_then(|root| {
+            aliases
+                .iter()
+                .find(|(alias, _)| root.ident == alias.as_str())
+        });
+    let Some((_, target)) = target else {
+        return leaf.clone();
+    };
+    let mut resolved = type_path.clone();
+    let root = &mut resolved.path.segments[0];
+    root.ident = syn::Ident::new(target, root.ident.span());
+    Type::Path(resolved)
 }
 
 /// `serde_json::Map` (any path through a `serde_json` segment, `vespera`
@@ -43,6 +83,23 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> boo
             .skip(1)
             .any(|segment| segment.ident == "serde_json")
     }
+}
+
+/// The call-site file's crate aliases (see [`CrateAliasImport`]).
+fn call_site_crate_aliases() -> Vec<(String, String)> {
+    let file = proc_macro2::Span::call_site().local_file();
+    crate_aliases_at(file.as_deref())
+}
+
+/// [`call_site_crate_aliases`] for the file at `path` (`None`: no file is known).
+pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
+    path.and_then(file_cache::get_parsed_file)
+        .map(|file| {
+            let mut collector = UseCollector::default();
+            collector.visit_file(&file);
+            collector.crate_aliases()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether the file the derive is expanded in imports `Map` from serde_json.
@@ -90,6 +147,26 @@ struct UseCollector {
 }
 
 impl UseCollector {
+    /// The `(alias, crate)` pairs of the renames that bind a serde_json or an
+    /// `--extern` crate. A path rooted at `crate` / `self` / `super` names a
+    /// module of this crate, never an external one.
+    fn crate_aliases(&self) -> Vec<(String, String)> {
+        self.bindings
+            .iter()
+            .filter_map(|(path, binding)| match binding {
+                Binding::Rename { name, alias }
+                    if (name == "serde_json" || is_extern_crate(name))
+                        && path.first().is_none_or(|root| {
+                            !matches!(root.as_str(), "crate" | "self" | "super")
+                        }) =>
+                {
+                    Some((alias.clone(), name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn imports_serde_json_map(&self) -> bool {
         let mut serde_json_names = vec!["serde_json"];
         serde_json_names.extend(
@@ -191,6 +268,66 @@ mod tests {
         LazyCell::new(|| false)
     }
 
+    /// A crate-alias import that already holds `aliases`.
+    fn aliased(aliases: &[(&str, &str)]) -> CrateAliasImport {
+        let owned: Vec<(String, String)> = aliases
+            .iter()
+            .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
+            .collect();
+        LazyCell::new(Box::new(move || owned.clone()) as AliasReader)
+    }
+
+    fn crate_aliases_of(src: &str) -> Vec<(String, String)> {
+        let file: syn::File = syn::parse_str(src).expect("valid file");
+        let mut collector = UseCollector::default();
+        collector.visit_file(&file);
+        collector.crate_aliases()
+    }
+
+    #[rstest]
+    #[case::crate_alias("use vespera::serde_json as sj;", &[("sj", "serde_json")])]
+    #[case::self_alias_in_group("use vespera::serde_json::{self as sj};", &[("sj", "serde_json")])]
+    #[case::crate_root_alias("use serde_json as sj;", &[("sj", "serde_json")])]
+    #[case::extern_crate_alias("extern crate serde_json as sj;", &[("sj", "serde_json")])]
+    #[case::crate_rooted_alias("use crate::serde_json as sj;", &[])]
+    #[case::user_module_alias("use vespera::models as m;", &[])]
+    #[case::plain_import("use serde_json::Map;", &[])]
+    fn crate_aliases_bind_serde_json_and_extern_crates(
+        #[case] src: &str,
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
+            .collect();
+        assert_eq!(crate_aliases_of(src), expected, "{src}");
+    }
+
+    #[rstest]
+    #[case::value_through_alias("sj::Value", "serde_json::Value")]
+    #[case::map_through_alias("sj::Map<String, u8>", "serde_json::Map<String,u8>")]
+    #[case::unaliased_root("chrono::Utc", "chrono::Utc")]
+    #[case::bare_alias_name("sj", "sj")]
+    fn through_crate_alias_renames_the_root(#[case] src: &str, #[case] expected: &str) {
+        let aliases = aliased(&[("sj", "serde_json")]);
+        let resolved = through_crate_alias(&parse_ty(src), &aliases);
+        assert_eq!(
+            quote::quote!(#resolved).to_string().replace(' ', ""),
+            expected
+        );
+    }
+
+    #[test]
+    fn through_crate_alias_leaves_a_non_path_type_alone() {
+        let aliases = aliased(&[("sj", "serde_json")]);
+        let tuple = parse_ty("(sj::Value, u8)");
+        let resolved = through_crate_alias(&tuple, &aliases);
+        assert_eq!(
+            quote::quote!(#resolved).to_string(),
+            quote::quote!(#tuple).to_string()
+        );
+    }
+
     #[test]
     fn serde_json_map_is_exempt_through_any_serde_json_path() {
         let unread = unread();
@@ -235,6 +372,12 @@ mod tests {
         assert!(!*bare_map_import());
     }
 
+    #[test]
+    fn crate_alias_import_reads_no_file_without_a_call_site() {
+        // Unit tests have no call-site file, so no alias is found.
+        assert!(crate_alias_import().is_empty());
+    }
+
     #[rstest]
     #[case::plain("use serde_json::Map;", true)]
     #[case::group("use serde_json::{Map, Value};", true)]
@@ -263,6 +406,26 @@ mod tests {
     fn import_of_map_from_serde_json(#[case] src: &str, #[case] imports: bool) {
         let file: syn::File = syn::parse_str(src).expect("valid file");
         assert_eq!(file_imports_serde_json_map(&file), imports, "{src}");
+    }
+
+    /// The call-site file's crate aliases are read from the same file (the
+    /// `use vespera::serde_json as sj;` line is found; no file gives none).
+    #[test]
+    fn call_site_file_crate_aliases_are_read() {
+        let file =
+            std::env::temp_dir().join(format!("vespera-crate-alias-{}.rs", std::process::id()));
+        std::fs::write(
+            &file,
+            "use vespera::serde_json as sj;
+",
+        )
+        .unwrap();
+        assert_eq!(
+            crate_aliases_at(Some(&file)),
+            vec![("sj".to_string(), "serde_json".to_string())]
+        );
+        assert_eq!(crate_aliases_at(None), Vec::new());
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

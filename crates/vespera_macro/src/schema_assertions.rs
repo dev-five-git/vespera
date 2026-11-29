@@ -54,7 +54,10 @@ use crate::parser::schema::{
 use crate::schema_macro::is_extern_crate;
 
 mod map_leaf;
-use map_leaf::{BareMapImport, bare_map_import, is_serde_json_map_leaf};
+use map_leaf::{
+    BareMapImport, CrateAliasImport, bare_map_import, crate_alias_import, is_serde_json_map_leaf,
+    through_crate_alias,
+};
 
 /// Emit BOTH the marker-trait impl AND the per-field leaf-type
 /// assertions for `input` — the single entry point called from
@@ -157,10 +160,19 @@ fn emit_field_assertions(
     let mut blocks: Vec<TokenStream> = Vec::new();
     // Read at most once, and only when a bare `Map` leaf needs it.
     let bare_map = bare_map_import();
+    // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
+    let aliases = crate_alias_import();
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| container_override_type(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        push_leaf_assertions(ty, ty.span(), &generic_idents, &bare_map, &mut blocks);
+        push_leaf_assertions(
+            ty,
+            ty.span(),
+            &generic_idents,
+            &bare_map,
+            &aliases,
+            &mut blocks,
+        );
     }
     let fields_documented = overrides.iter().any(Option::is_none);
     if fields_documented
@@ -197,6 +209,7 @@ fn emit_field_assertions(
                 field.span(),
                 &generic_idents,
                 &bare_map,
+                &aliases,
                 &mut blocks,
             );
         }
@@ -211,39 +224,44 @@ fn push_leaf_assertions(
     span: proc_macro2::Span,
     generic_idents: &HashSet<String>,
     bare_map: &BareMapImport,
+    aliases: &CrateAliasImport,
     blocks: &mut Vec<TokenStream>,
 ) {
     for (leaf, last_ident) in collect_leaf_custom_types(ty) {
+        // Every classifier below reads the leaf through the call-site crate
+        // aliases (`sj::Value` with `use vespera::serde_json as sj;` is
+        // serde_json's `Value`); the assertion itself names the leaf as written.
+        let resolved = through_crate_alias(&leaf, aliases);
         // A `serde_json::Map<String, V>` is a JSON object whose members are
         // `V` (the conversion documents that), so `V`'s leaves are asserted
         // instead of the map itself.
-        if is_serde_json_map_leaf(&leaf, bare_map) {
+        if is_serde_json_map_leaf(&resolved, bare_map) {
             if let Type::Path(type_path) = &leaf
                 && let Some(segment) = type_path.path.segments.last()
                 && let Some(value) = second_generic_type_arg(segment)
             {
-                push_leaf_assertions(value, span, generic_idents, bare_map, blocks);
+                push_leaf_assertions(value, span, generic_idents, bare_map, aliases, blocks);
             }
             continue;
         }
         // A builtin-named leaf is the builtin only when it is bare or an
         // external crate's path; a user module's `api::Header` is a type of
         // its own, so it is checked like any other custom leaf.
-        let builtin = is_builtin_openapi_type(&last_ident) && !is_user_module_path(&leaf);
+        let builtin = is_builtin_openapi_type(&last_ident) && !is_user_module_path(&resolved);
         // `PhantomData<T>` has no `Schema` impl (std type), and serde writes it
         // as a unit (`null`): it is exempt here, not in the conversion builtin
         // list (`is_builtin_openapi_type`), whose leaf arms must stay in sync.
-        let phantom = last_ident == "PhantomData" && !is_user_module_path(&leaf);
+        let phantom = last_ident == "PhantomData" && !is_user_module_path(&resolved);
         // `chrono::TimeDelta` is documented as its tuple by the conversion (a
         // path rooted at `chrono`, see `is_chrono_time_delta_path`), so it has
         // no `Schema` impl to assert; a bare `TimeDelta` is a user type.
-        let chrono_time_delta = matches!(&leaf, Type::Path(path) if is_chrono_time_delta_path(&path.path))
-            && !is_user_module_path(&leaf);
+        let chrono_time_delta = matches!(&resolved, Type::Path(path) if is_chrono_time_delta_path(&path.path))
+            && !is_user_module_path(&resolved);
         if type_contains_generic(&leaf, generic_idents)
             || builtin
             || phantom
             || chrono_time_delta
-            || is_serde_json_value_leaf(&leaf)
+            || is_serde_json_value_leaf(&resolved)
         {
             continue;
         }

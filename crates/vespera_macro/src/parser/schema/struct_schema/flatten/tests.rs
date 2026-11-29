@@ -331,3 +331,109 @@ fn open_request_view_keeps_the_object_open_for_variant_keys() {
     assert!(object.get("additionalProperties").is_none(), "{json}");
     assert!(object["properties"].get("Text").is_none(), "{json}");
 }
+
+/// R48-P3-M1: an OPTIONAL flattened enum under the outer `deny_unknown_fields`
+/// takes exactly one variant key (serde leaves a second one to the outer
+/// struct, which rejects it), so its request view is a `oneOf` over the keys
+/// plus the no-key object, never a lenient `anyOf` with `{}`. Payloads stay
+/// lenient (a failing payload makes the `Option` `None`).
+#[test]
+fn deny_optional_enum_takes_exactly_one_key() {
+    let known = HashSet::from(["DataOnly".to_string()]);
+    let definitions = HashMap::from([(
+        "DataOnly".to_string(),
+        "enum DataOnly { Text(String), Bytes(String) }".to_string(),
+    )]);
+    let item: syn::ItemStruct = syn::parse_str(
+        "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] data: Option<DataOnly> }",
+    )
+    .unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    assert_eq!(
+        json["allOf"][0]["additionalProperties"],
+        serde_json::json!(false),
+        "{json}"
+    );
+    let exclusive = &json["allOf"][1];
+    assert!(exclusive.get("anyOf").is_none(), "{json}");
+    let branches = exclusive["oneOf"]
+        .as_array()
+        .expect("a oneOf over the keys");
+    assert_eq!(branches.len(), 3, "{json}");
+    assert_eq!(
+        branches[0]["required"],
+        serde_json::json!(["Text"]),
+        "{json}"
+    );
+    assert_eq!(
+        branches[1]["required"],
+        serde_json::json!(["Bytes"]),
+        "{json}"
+    );
+    assert_eq!(
+        branches[0]["properties"]["Text"]["anyOf"][1],
+        serde_json::json!({}),
+        "{json}"
+    );
+    assert_eq!(
+        branches[2]["not"]["anyOf"].as_array().map(Vec::len),
+        Some(2),
+        "{json}"
+    );
+}
+
+/// The same for `Option<S>` where `S` flattens the enum: the keys `S` lists
+/// are exclusive as a group (`S`'s own plain keys stay separate), and the
+/// `Option` keeps them lenient.
+#[test]
+fn deny_optional_struct_over_an_enum_takes_exactly_one_key() {
+    let known = HashSet::from(["Nested".to_string(), "DataOnly".to_string()]);
+    let definitions = HashMap::from([
+        (
+            "DataOnly".to_string(),
+            "enum DataOnly { Text(String), Bytes(String) }".to_string(),
+        ),
+        (
+            "Nested".to_string(),
+            "struct Nested { id2: u8, #[serde(flatten)] data: DataOnly }".to_string(),
+        ),
+    ]);
+    let item: syn::ItemStruct = syn::parse_str(
+        "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] n: Option<Nested> }",
+    )
+    .unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    assert_eq!(
+        json["allOf"][0]["additionalProperties"],
+        serde_json::json!(false),
+        "{json}"
+    );
+    assert!(
+        json["allOf"][0]["properties"].get("id2").is_some(),
+        "{json}"
+    );
+    let exclusive = json["allOf"]
+        .as_array()
+        .expect("allOf members")
+        .iter()
+        .skip(1)
+        .find(|member| member.get("oneOf").is_some())
+        .unwrap_or_else(|| panic!("a oneOf over the enum keys: {json}"));
+    assert!(exclusive.get("anyOf").is_none(), "{json}");
+    let branches = exclusive["oneOf"].as_array().expect("branches");
+    assert_eq!(branches.len(), 3, "{json}");
+    assert_eq!(
+        branches[0]["required"],
+        serde_json::json!(["Text"]),
+        "{json}"
+    );
+    assert_eq!(
+        branches[1]["required"],
+        serde_json::json!(["Bytes"]),
+        "{json}"
+    );
+}

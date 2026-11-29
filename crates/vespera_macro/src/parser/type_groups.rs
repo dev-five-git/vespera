@@ -17,6 +17,17 @@ pub(super) fn strip_type_groups(mut ty: &Type) -> &Type {
     ty
 }
 
+/// `expr` with the [`syn::Expr::Group`] / [`syn::Expr::Paren`] wrappers
+/// removed: an array length written as a `$n:expr` fragment or `(4)`.
+pub(super) fn strip_expr_groups(mut expr: &syn::Expr) -> &syn::Expr {
+    while let syn::Expr::Group(syn::ExprGroup { expr: inner, .. })
+    | syn::Expr::Paren(syn::ExprParen { expr: inner, .. }) = expr
+    {
+        expr = inner.as_ref();
+    }
+    expr
+}
+
 /// `ty` with the [`Type::Group`] / [`Type::Paren`] wrappers removed at every
 /// depth (`Result<$t, E>` with `$t` a group is `Result<T, E>`): the shape a
 /// parser classifies by, whatever macro_rules fragment or parentheses wrote it.
@@ -53,7 +64,7 @@ mod tests {
     use rstest::rstest;
     use syn::Type;
 
-    use super::{strip_type_groups, unwrap_option};
+    use super::{strip_expr_groups, strip_type_groups, unwrap_option};
 
     #[rstest]
     #[case::plain("Option<String>", "Option < String >")]
@@ -63,6 +74,28 @@ mod tests {
         let ty: Type = syn::parse_str(written).unwrap();
         let stripped = strip_type_groups(&ty);
         assert_eq!(quote::quote!(#stripped).to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::plain("4", "4")]
+    #[case::paren("(4)", "4")]
+    #[case::nested("((N))", "N")]
+    fn strips_expr_parens_and_groups(#[case] written: &str, #[case] expected: &str) {
+        let expr: syn::Expr = syn::parse_str(written).unwrap();
+        let stripped = strip_expr_groups(&expr);
+        assert_eq!(quote::quote!(#stripped).to_string(), expected);
+    }
+
+    #[test]
+    fn strips_an_expr_group_wrapper() {
+        let inner: syn::Expr = syn::parse_str("N").unwrap();
+        let grouped = syn::Expr::Group(syn::ExprGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            expr: Box::new(inner),
+        });
+        let stripped = strip_expr_groups(&grouped);
+        assert_eq!(quote::quote!(#stripped).to_string(), "N");
     }
 
     #[test]

@@ -111,7 +111,7 @@ not from their defining submodule.
 | Axum Extractor | OpenAPI Location |
 |----------------|------------------|
 | `Path<T>` / `Option<Path<T>>` | path parameters (one per `{name}` of the route path) |
-| `Query<T>` / `OptionalQuery<T>` | query parameters (`OptionalQuery`: every parameter optional) |
+| `Query<T>` / `OptionalQuery<T>` | query parameters (`OptionalQuery`: every parameter optional). Named after the binding: a non-struct `T` or a non-primitive `Header<T>` on an unnamed `_` binding documents nothing (no name to give it; not a compile error) |
 | `Form<T>` | requestBody `application/x-www-form-urlencoded` (query parameters with `form_in_query`, e.g. GET) |
 | `Json<T>` | requestBody `application/json` |
 | `TypedMultipart<T>` / `TypedMultipartWithLimits<T, ..>` / `Multipart` | requestBody `multipart/form-data` |

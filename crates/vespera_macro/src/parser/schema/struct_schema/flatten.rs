@@ -92,6 +92,11 @@ use super::{
 };
 use crate::schema_macro::type_utils::option_inner;
 
+mod combinators;
+use combinators::{any_of_branches, both, either, lenient};
+mod keyed;
+use keyed::{exclusive_enum, exclusive_enums, optional_enum_keys};
+
 thread_local! {
     /// Rust idents whose definitions are being resolved (cycle guard: a
     /// struct flattening itself through `Option<Box<Self>>`).
@@ -135,6 +140,8 @@ pub(super) enum FlatPart {
         /// Keys a deny-closed request view lists (see `list_keys`): the
         /// variant keys, or the tag and content of an adjacently tagged enum.
         listed: Vec<(String, SchemaRef)>,
+        /// A flattened `Option` (`schema` is then `lenient`).
+        optional: bool,
     },
 }
 
@@ -264,6 +271,7 @@ fn classify_member(
         leaves,
         variant_keyed,
         listed: lenient_keys(listed, optional),
+        optional,
     }
 }
 
@@ -745,63 +753,6 @@ fn merge(target: &mut ObjectParts, parts: ObjectParts, optional: bool) -> bool {
     open
 }
 
-/// `allOf: [first, second]` — a value both schemas accept.
-fn both(first: SchemaRef, second: SchemaRef) -> SchemaRef {
-    SchemaRef::Inline(Box::new(Schema {
-        all_of: Some(vec![first, second]),
-        ..Schema::default()
-    }))
-}
-
-/// `anyOf: [first, second]` — a value one of the schemas accepts.
-fn either(first: SchemaRef, second: SchemaRef) -> SchemaRef {
-    SchemaRef::Inline(Box::new(Schema {
-        any_of: Some(vec![first, second]),
-        ..Schema::default()
-    }))
-}
-
-/// Turns the `oneOf` branches of an inline `schema` into `anyOf` ones (a
-/// schema without `oneOf` is left as it is).
-fn any_of_branches(schema: &mut SchemaRef) {
-    if let SchemaRef::Inline(inline) = schema
-        && inline.any_of.is_none()
-    {
-        inline.any_of = inline.one_of.take();
-    }
-}
-
-/// Turns the `anyOf` branches of an inline `schema` into `oneOf` ones, unless
-/// one of them is the empty schema `{}` (the lenient branch of a flattened
-/// `Option`, see [`lenient`]).
-fn exclusive_branches(schema: &mut SchemaRef) {
-    if let SchemaRef::Inline(inline) = schema
-        && inline.one_of.is_none()
-        && inline
-            .any_of
-            .as_ref()
-            .is_some_and(|branches| branches.iter().all(|branch| !is_empty_schema(branch)))
-    {
-        inline.one_of = inline.any_of.take();
-    }
-}
-
-/// Whether `schema` is the empty schema `{}` (it accepts every value).
-fn is_empty_schema(schema: &SchemaRef) -> bool {
-    matches!(schema, SchemaRef::Inline(inline)
-        if serde_json::to_value(inline)
-            .is_ok_and(|value| value.as_object().is_some_and(serde_json::Map::is_empty)))
-}
-
-/// `anyOf: [schema, {}]` — documents `schema` without rejecting anything
-/// (a flattened `Option` is `None` when its value fails).
-fn lenient(schema: SchemaRef) -> SchemaRef {
-    SchemaRef::Inline(Box::new(Schema {
-        any_of: Some(vec![schema, SchemaRef::Inline(Box::default())]),
-        ..Schema::default()
-    }))
-}
-
 /// The request-view adjustments of one merged member, in declaration order:
 /// - an optional member (a flattened `Option`) is `None` whenever any of its
 ///   keys fail, so its properties (and map values) reject nothing;
@@ -902,7 +853,11 @@ pub(super) fn assemble(
                 leaves,
                 variant_keyed,
                 listed,
+                optional,
             } => {
+                // An optional enum takes exactly one key (see `keyed`).
+                let enforce = request && deny_unknown_fields && optional && variant_keyed;
+                schema = exclusive_enum(schema, &listed, enforce);
                 // serde takes the FIRST buffered key naming a variant and
                 // leaves any other one to the outer struct, so without the
                 // outer `deny_unknown_fields` several branches may match
@@ -943,12 +898,11 @@ pub(super) fn assemble(
                 }
                 if request && deny_unknown_fields {
                     // A nested enum's variant keys are exclusive too (serde
-                    // takes one of them), as in the `Opaque` arm.
-                    if !listed.is_empty() {
-                        for schema in &mut parts.opaque {
-                            exclusive_branches(schema);
-                        }
-                    }
+                    // takes one of them); an optional one's `parts` are dropped
+                    // by `merge`, so its exclusive keys are kept as a member.
+                    exclusive_enums(&mut parts.opaque, &listed);
+                    own.opaque
+                        .extend(optional_enum_keys(optional, &parts.opaque, &listed));
                     list_keys(&mut own, listed);
                 }
                 open |= merge(&mut own, parts, optional) && !rejected;

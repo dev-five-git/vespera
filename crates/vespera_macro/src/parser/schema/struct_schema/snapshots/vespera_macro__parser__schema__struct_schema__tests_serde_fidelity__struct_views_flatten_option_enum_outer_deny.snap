@@ -1,6 +1,6 @@
 ---
 source: crates/vespera_macro/src/parser/schema/struct_schema/tests_serde_fidelity.rs
-assertion_line: 398
+assertion_line: 413
 expression: both_views(src)
 ---
 #[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] data: Option<DataOnly> }
@@ -83,34 +83,56 @@ request: {
       "additionalProperties": false
     },
     {
-      "anyOf": [
+      "oneOf": [
         {
-          "oneOf": [
-            {
-              "type": "object",
-              "properties": {
-                "Text": {
+          "type": "object",
+          "properties": {
+            "Text": {
+              "anyOf": [
+                {
                   "type": "string"
-                }
-              },
-              "required": [
-                "Text"
-              ]
-            },
-            {
-              "type": "object",
-              "properties": {
-                "Bytes": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "Bytes"
+                },
+                {}
               ]
             }
+          },
+          "required": [
+            "Text"
           ]
         },
-        {}
+        {
+          "type": "object",
+          "properties": {
+            "Bytes": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {}
+              ]
+            }
+          },
+          "required": [
+            "Bytes"
+          ]
+        },
+        {
+          "type": "object",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "Text"
+                ]
+              },
+              {
+                "required": [
+                  "Bytes"
+                ]
+              }
+            ]
+          }
+        }
       ]
     }
   ]
