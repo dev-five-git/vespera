@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -399,19 +400,32 @@ public final class VesperaRequest {
     }
 
     /**
-     * A dependent stage does not cancel its source: once {@code decoded} (the
-     * caller's future) completes exceptionally, cancel {@code raw} as well so
-     * the native dispatch behind it is aborted. A no-op when {@code raw} is
-     * already done (the response arrived, or the failure came from it).
+     * The caller's future: a fresh stage that completes with {@code decoded}'s
+     * value, or exceptionally with the bare cause (a dependent stage would
+     * wrap it in a {@link CompletionException}). Once it completes
+     * exceptionally (cancelled, timed out, or failed) both sources are
+     * cancelled, so the native dispatch behind it is aborted. A no-op when
+     * {@code raw} is already done (the response arrived, or the failure came
+     * from it).
      */
     static <T> CompletableFuture<T> propagateCancellation(
             CompletableFuture<byte[]> raw, CompletableFuture<T> decoded) {
-        decoded.whenComplete((ignored, failure) -> {
-            if (failure != null) {
-                raw.cancel(false);
+        CompletableFuture<T> out = new CompletableFuture<>();
+        decoded.whenComplete((value, failure) -> {
+            if (failure == null) {
+                out.complete(value);
+            } else {
+                out.completeExceptionally(failure instanceof CompletionException
+                        && failure.getCause() != null ? failure.getCause() : failure);
             }
         });
-        return decoded;
+        out.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                raw.cancel(false);
+                decoded.cancel(false);
+            }
+        });
+        return out;
     }
 
     private CompletableFuture<byte[]> dispatchAsync() {

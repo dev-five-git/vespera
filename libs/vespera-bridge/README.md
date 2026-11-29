@@ -262,7 +262,8 @@ A response beyond the pool cap (`vespera.direct.maxBufferBytes`) or a
 `text/event-stream` response is streamed to the client from the stash instead.
 `vespera.bridge.direct-retry-on-overflow` (default `true`) now only matters when
 the stash cannot be used (a re-dispatch); when `false` that case raises the
-`BufferTooSmallException` path in the proxy (HTTP 500 with the required size).
+`BufferTooSmallException` path in the proxy (HTTP 500 with the generic body
+`vespera dispatch failed`; the required size is logged at WARN).
 
 `vespera.bridge.max-buffered-request-bytes` defaults to 64 MiB (`0` removes
 the configured cap, but a body of unknown length is still bounded at 64 MiB
