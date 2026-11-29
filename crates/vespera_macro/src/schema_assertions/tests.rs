@@ -118,17 +118,52 @@ fn import_no() -> bool {
 /// The `const _` assertion blocks `push_leaf_assertions` emits for `src`
 /// (`import` says whether the file imports a bare `Map` from serde_json).
 fn pushed_assertions(src: &str, import: bool) -> String {
+    pushed_with_aliases(src, import, &[])
+}
+
+/// [`pushed_assertions`] with the call-site file's crate aliases `aliases`
+/// (`(alias, crate)` pairs, as `use vespera::serde_json as sj;` reads).
+fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> String {
     let bare_map: BareMapImport =
         std::cell::LazyCell::new(if import { import_yes } else { import_no });
+    let owned: Vec<(String, String)> = aliases
+        .iter()
+        .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
+        .collect();
+    let crate_aliases: CrateAliasImport = std::cell::LazyCell::new(
+        Box::new(move || owned) as Box<dyn FnOnce() -> Vec<(String, String)>>
+    );
     let mut blocks = Vec::new();
     push_leaf_assertions(
         &parse_ty(src),
         proc_macro2::Span::call_site(),
         &HashSet::new(),
         &bare_map,
+        &crate_aliases,
         &mut blocks,
     );
     blocks.iter().map(ToString::to_string).collect()
+}
+
+/// MR4-M1: a leaf through a crate alias (`use vespera::serde_json as sj;`,
+/// `use uuid as u;`) is classified as the crate it names, so serde_json's
+/// `Value` / `Map` and a builtin like `Uuid` are exempt, and their value
+/// types are still asserted. Without the alias the same spelling is a user path.
+#[test]
+fn crate_alias_leaves_are_classified_as_the_crate_they_name() {
+    assert_eq!(
+        pushed_with_aliases("sj::Value", false, &[("sj", "serde_json")]),
+        ""
+    );
+    assert_eq!(
+        pushed_with_aliases("sj::Map<String, u8>", false, &[("sj", "serde_json")]),
+        ""
+    );
+    let wire = pushed_with_aliases("sj::Map<String, Wire>", false, &[("sj", "serde_json")]);
+    assert!(wire.contains("< Wire >"), "{wire}");
+    assert!(!wire.contains("sj"), "{wire}");
+    let unaliased = pushed_with_aliases("sj::Map<String, u8>", false, &[]);
+    assert!(unaliased.contains("sj :: Map"), "{unaliased}");
 }
 
 /// Round 45: a bare `Map` is the serde_json object only when the file imports

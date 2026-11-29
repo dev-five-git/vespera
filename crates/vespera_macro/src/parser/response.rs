@@ -528,8 +528,9 @@ fn insert_error_response(
     known_schemas: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
 ) {
-    // `Result<T, Infallible>` / `Result<T, !>` / `Result<T, ()>` never takes the
-    // error side.
+    // `Result<T, Infallible>` / `Result<T, !>` never take the error side. The
+    // unit error `Result<T, ()>` is skipped here too: its `Err(())` answers an
+    // empty `200` (see `is_infallible`), which no error response documents.
     if is_infallible(err_ty) {
         return;
     }

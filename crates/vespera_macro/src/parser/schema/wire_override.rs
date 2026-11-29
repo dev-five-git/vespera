@@ -304,7 +304,7 @@ fn parse_wire_type(text: &str) -> syn::Type {
 /// A string type: `String`, `str` (behind `&`), or `Cow` / `Box` / `Arc` /
 /// `Option` of one (any path ending in those idents).
 fn is_string_type(ty: &syn::Type) -> bool {
-    match ty {
+    match crate::parser::type_groups::strip_type_groups(ty) {
         syn::Type::Reference(reference) => is_string_type(&reference.elem),
         syn::Type::Path(path) => path.path.segments.last().is_some_and(string_segment),
         _ => false,
@@ -315,7 +315,7 @@ fn is_string_type(ty: &syn::Type) -> bool {
 /// (`Option<String>`, `Box<Option<String>>`, `&Option<str>`): the codec may then
 /// write `null`, so the documented string is nullable.
 fn optional_string(ty: &syn::Type) -> bool {
-    match ty {
+    match crate::parser::type_groups::strip_type_groups(ty) {
         syn::Type::Reference(reference) => optional_string(&reference.elem),
         syn::Type::Path(path) => path.path.segments.last().is_some_and(|segment| {
             match segment.ident.to_string().as_str() {
@@ -668,9 +668,30 @@ mod tests {
     #[case::boxed_string("Box<String>", false)]
     #[case::argument_less_wrapper("Box", false)]
     #[case::tuple_is_not_a_path("(Option<u8>, u8)", false)]
+    #[case::paren_option("(Option<String>)", true)]
     fn optional_string_follows_the_string_walk(#[case] ty: &str, #[case] expected: bool) {
         let ty: syn::Type = syn::parse_str(ty).unwrap();
         assert_eq!(optional_string(&ty), expected);
+    }
+
+    /// A `macro_rules!` `$t:ty` fragment arrives as an invisible `Type::Group`
+    /// and documents exactly like the bare type (`$t` = `String`, `Option<String>`).
+    #[rstest]
+    #[case::group_string("String", "String")]
+    #[case::group_option("Option<String>", "Option < String >")]
+    #[case::group_reference("&(Option<str>)", "Option < String >")]
+    fn grouped_string_types_document_a_string(#[case] ty: &str, #[case] expected: &str) {
+        let mut grouped = field("#[serde(with = \"hex_bytes\")] x: u8");
+        let inner: syn::Type = syn::parse_str(ty).unwrap();
+        grouped.ty = syn::Type::Group(syn::TypeGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            elem: Box::new(inner),
+        });
+        assert_eq!(
+            documented_tokens(&grouped, SerdeSide::Serialize).as_deref(),
+            Some(expected)
+        );
     }
 
     #[rstest]

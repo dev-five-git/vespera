@@ -37,6 +37,9 @@ use schema_def::{
 mod json_paths;
 use json_paths::{is_json_value_path, is_serde_json_map_path};
 mod time_schemas;
+mod unsigned_int;
+use crate::parser::type_groups::strip_expr_groups;
+use unsigned_int::is_unsigned_int_type;
 mod tuple_schema;
 use time_schemas::{decimal_schema, duration_schema, is_time_crate_path, time_crate_schema};
 pub use time_schemas::{is_chrono_time_delta_path, is_std_duration_path};
@@ -274,7 +277,8 @@ fn parse_type_impl(
 ) -> SchemaRef {
     match ty {
         Type::Path(type_path) => {
-            let path = &type_path.path;
+            let path_cow = crate::schema_assertions::call_site_path(&type_path.path);
+            let path = &*path_cow;
             // Get the last segment as the type name (handles paths like crate::TestStruct).
             // A segment-less path falls back to any value (`{}`) instead of
             // panicking the proc macro.
@@ -851,7 +855,7 @@ fn parse_type_impl(
         // [T; N] → array of T; a literal N pins minItems/maxItems.
         Type::Array(array) => {
             let items = parse_type_to_schema_ref(&array.elem, known_schemas, struct_definitions);
-            let len = match &array.len {
+            let len = match strip_expr_groups(&array.len) {
                 syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Int(int),
                     ..
@@ -956,14 +960,6 @@ fn is_json_value_type(ty: &Type, known_schemas: &HashSet<impl Borrow<str> + Eq +
     }
 }
 
-/// `true` for the bare unsigned primitive integer idents (`u8`..`u128`, `usize`).
-fn is_unsigned_int_type(ty: &Type) -> bool {
-    matches!(ty, Type::Path(type_path)
-    if type_path.path.segments.last().is_some_and(|seg| {
-        matches!(seg.ident.to_string().as_str(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize")
-    }))
-}
-
 // String schema of a std / `url` type whose serde impl writes a JSON string:
 /// `Ipv4Addr` / `Ipv6Addr` carry the `ipv4` / `ipv6` formats and `Url` the
 /// `uri` format. `IpAddr` (either family), the `SocketAddr` set
@@ -994,6 +990,8 @@ mod tests;
 mod tests_arms;
 #[cfg(test)]
 mod tests_const;
+#[cfg(test)]
+mod tests_groups;
 #[cfg(test)]
 mod tests_instances;
 #[cfg(test)]

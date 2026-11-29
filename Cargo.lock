@@ -3603,6 +3603,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "trybuild",
+ "uuid",
  "vespera_core",
  "vespera_inprocess",
  "vespera_jni",

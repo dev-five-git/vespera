@@ -39,6 +39,10 @@ pub(super) fn parse_typed_header(ty: &Type) -> Option<Vec<Parameter>> {
     typed_header_parameter(inner_segment, false).map(|param| vec![param])
 }
 
+/// `Header<T>` for a non-primitive `T`, named after the binding (see
+/// [`parse_header`]). An unnamed binding (`_: Header<T>`) has no name to give
+/// the header, so it documents nothing; the same holds for the non-struct
+/// `Query<T>` form (see [`query::parse_query_extractor`]).
 pub(super) fn parse_header_extractor(
     param_name: &str,
     ty: &Type,

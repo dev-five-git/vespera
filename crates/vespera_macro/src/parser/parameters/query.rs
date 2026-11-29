@@ -97,6 +97,10 @@ fn query_inner(ty: &Type) -> Option<(&Type, bool)> {
 /// non-struct, non-primitive type (e.g. an enum). A plain newtype is read
 /// through its field (see [`parse_query_struct_to_parameters`]); a newtype
 /// over a non-struct, like a primitive source, documents nothing.
+///
+/// The parameter is named after the binding, so a non-struct `T` needs a named
+/// binding: `_: Query<NonStructEnum>` documents nothing (no name to give it;
+/// the `_` pattern is not a compile error).
 pub(super) fn parse_query_extractor(
     param_name: &str,
     ty: &Type,
