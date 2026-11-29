@@ -57,16 +57,21 @@ Two kinds of attestation exist for each package:
 
 Verify with the [GitHub CLI](https://cli.github.com/) (`gh attestation verify`
 checks the Sigstore signature, the certificate identity and the artifact digest).
-The commands below name `CI.yml` as the signer, which is right for a release whose
-`attest` job completed. A version re-attested by `reattest.yml` (0.6.0 is one; see
-the **Re-attested releases** paragraph below) must be verified with the
-`reattest.yml` signer shown there instead, or the crate command fails with a
-signer mismatch:
+The commands below use `V=<version>` for the release you depend on. Two signer
+rules apply, and the crate command depends on which one matches that version:
+
+- A release whose `attest` job completed is verified with
+  `--signer-workflow dev-five-git/vespera/.github/workflows/CI.yml` (the crate
+  command below).
+- A re-attested release (see the **Re-attested releases** paragraph below) is
+  verified with `--signer-workflow dev-five-git/vespera/.github/workflows/reattest.yml`
+  instead. Using the `CI.yml` signer on such a version fails with a signer mismatch.
 
 ```bash
-V=0.6.0   # the version you depend on (re-attested: use the reattest.yml signer below)
+V=<version>   # the version you depend on
 
-# A crate, exactly as crates.io serves it
+# A crate, exactly as crates.io serves it (CI.yml signer; a re-attested release
+# uses the reattest.yml signer block below instead)
 curl -fsSLO "https://static.crates.io/crates/vespera/vespera-$V.crate"
 gh attestation verify "vespera-$V.crate" --repo dev-five-git/vespera \
   --signer-workflow dev-five-git/vespera/.github/workflows/CI.yml \
