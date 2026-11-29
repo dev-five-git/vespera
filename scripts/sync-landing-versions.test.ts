@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -200,6 +201,74 @@ describe('rewritableFile', () => {
       )
     },
   )
+
+  afterAll(() => {
+    rmSync(sandbox, { recursive: true, force: true })
+  })
+})
+
+describe('sync-landing-versions run', () => {
+  // The run plans every rewrite before writing anything, so a refused symlink
+  // among the targets leaves the regular files it would have rewritten alone.
+  const sandbox = mkdtempSync(join(tmpdir(), 'sync-landing-run-'))
+  const root = join(sandbox, 'root')
+  const outside = join(sandbox, 'outside')
+  const constants = join(
+    root,
+    'apps',
+    'landing',
+    'src',
+    'constants',
+    'index.ts',
+  )
+  const docs = join(
+    root,
+    'apps',
+    'landing',
+    'src',
+    'app',
+    'documentation',
+    '[...name]',
+  )
+  const constantsSource =
+    "export const VESPERA_VERSION = '0.7'\n" +
+    "export const VESPERA_BRIDGE_VERSION = '0.7.0'\n" +
+    "export const VESPERA_BRIDGE_PLUGIN_VERSION = '0.7.0'\n"
+  const pageSource = 'vespera = "0.7"\n'
+  mkdirSync(join(root, 'apps', 'landing', 'src', 'constants'), {
+    recursive: true,
+  })
+  mkdirSync(docs, { recursive: true })
+  mkdirSync(outside)
+  writeFileSync(
+    join(root, 'Cargo.toml'),
+    '[workspace.package]\nversion = "0.8.0"\n',
+  )
+  writeFileSync(constants, constantsSource)
+  // `a.mdx` sorts before the link, so a rewrite-as-you-go run would change it
+  // before refusing `b.mdx`.
+  writeFileSync(join(docs, 'a.mdx'), pageSource)
+  // A directory junction needs no privilege on Windows, so the refusal is
+  // exercised there too; the case is skipped only where even that is refused.
+  const linked = (() => {
+    try {
+      symlinkSync(outside, join(docs, 'b.mdx'), 'junction')
+      return true
+    } catch {
+      return false
+    }
+  })()
+
+  it.skipIf(!linked)('writes nothing when one target is a refused link', () => {
+    const run = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, 'sync-landing-versions.ts')],
+      { cwd: sandbox, env: { ...process.env, VERSION_SYNC_ROOT: root } },
+    )
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr.toString()).toContain('refusing to rewrite it')
+    expect(readFileSync(constants, 'utf8')).toBe(constantsSource)
+    expect(readFileSync(join(docs, 'a.mdx'), 'utf8')).toBe(pageSource)
+  })
 
   afterAll(() => {
     rmSync(sandbox, { recursive: true, force: true })

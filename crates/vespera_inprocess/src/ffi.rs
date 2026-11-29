@@ -209,9 +209,10 @@ pub unsafe extern "C" fn vespera_dispatch(
 /// (a NULL pointer is rejected with `VESPERA_ERR_INVALID_ARGUMENT`).
 /// The request and output buffers must not overlap (checked: overlapping
 /// ranges are rejected).  An `out_capacity` below [`MIN_DIRECT_OUT_BYTES`]
-/// (including the NULL / 0 size probe) is answered with
-/// [`VESPERA_OVERFLOW`] and `*written = MIN_DIRECT_OUT_BYTES` without
-/// dispatching.  A `text/event-stream` response is answered with a `500`
+/// is answered with [`VESPERA_OVERFLOW`] and `*written = MIN_DIRECT_OUT_BYTES`
+/// without dispatching; a NULL `out` with `out_capacity == 0` (the size probe)
+/// takes that path too, while a NULL `out` with a non-zero capacity is
+/// rejected first with [`VESPERA_ERR_INVALID_ARGUMENT`].  A `text/event-stream` response is answered with a `500`
 /// wire response (naming the streaming mode) without its body being read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vespera_dispatch_into(
