@@ -33,8 +33,10 @@
 //!   sink that stopped accepting the body (the client disconnected) records
 //!   `status = 499` with a DEBUG event only ([`stream_outcome`]).  Both are
 //!   emitted inside the span, before it closes.
-//! * An ERROR event (parented to the span) when a panic unwinds out of the
-//!   dispatch future, which also sets `panicked = true` and `status = 500`.
+//! * An ERROR event when a panic unwinds out of the dispatch future, which
+//!   also sets `panicked = true` and `status = 500` on the span.  The event
+//!   is parented to the span; when the span is disabled (no interested
+//!   subscriber, e.g. a warn-level filter) it is emitted without a parent.
 //!
 //! Cost with the feature on but no interested subscriber: the span macro's
 //! cached callsite-interest check, after which the future is awaited
@@ -78,17 +80,23 @@ pub async fn instrument<F: Future>(mode: &'static str, fut: F) -> F::Output {
         duration_ms = Empty,
         panicked = false,
     );
+    let mut fut = std::pin::pin!(fut);
     if span.is_disabled() {
-        return fut.await;
+        // Nothing to enter or record, but a panic still gets its ERROR event
+        // (see the module docs), parentless.
+        return std::future::poll_fn(|cx| {
+            let _panic = PanicGuard(None);
+            fut.as_mut().poll(cx)
+        })
+        .await;
     }
     let _timer = Timer {
         span: &span,
         start: Instant::now(),
     };
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(|cx| {
         let _entered = span.enter();
-        let _panic = PanicGuard(&span);
+        let _panic = PanicGuard(Some(&span));
         fut.as_mut().poll(cx)
     })
     .await
@@ -113,14 +121,21 @@ impl Drop for Timer<'_> {
 /// the poll itself (not on the future's drop) because an executor such as
 /// `tokio::spawn` catches the panic first and drops the future afterwards,
 /// when `std::thread::panicking()` is already `false` again.
-struct PanicGuard<'a>(&'a Span);
+///
+/// `None` when the span is disabled (no interested subscriber): there is
+/// nothing to record on, so the event is emitted without a parent.
+struct PanicGuard<'a>(Option<&'a Span>);
 
 impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.record("panicked", true);
-            self.0.record("status", 500u16);
-            tracing::error!(parent: self.0, "vespera dispatch panicked");
+            if let Some(span) = self.0 {
+                span.record("panicked", true);
+                span.record("status", 500u16);
+                tracing::error!(parent: span, "vespera dispatch panicked");
+            } else {
+                tracing::error!("vespera dispatch panicked");
+            }
         }
     }
 }

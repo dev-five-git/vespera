@@ -86,6 +86,15 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPol
     request_bytes: JByteArray<'local>,
 ) -> jbyteArray {
     guard_byte_array_symbol(&mut unowned_env, |env| {
+        // Same contract as `dispatch0`: a null future is rejected before any
+        // permit or dispatch, so a spawned remainder never holds a null ref.
+        if future_obj.is_null() {
+            let _ = env.throw_new(
+                jni::jni_str!("java/lang/IllegalArgumentException"),
+                jni::jni_str!("future must not be null"),
+            );
+            return Ok(JObject::null());
+        }
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
             poll_first(env, &future_obj, &request_bytes)
         }))

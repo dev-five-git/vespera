@@ -654,8 +654,14 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
         {
             let mut error = serializer.serialize_struct("ValidationError", 2)?;
             // Keep field order byte-identical to the snapshot-locked envelope.
-            error.serialize_field("message", &DisplayValue(self.err.message()))?;
-            error.serialize_field("path", &DisplayValue(self.path))?;
+            // Bounded like the serde side: a long `#[schema(dive)]` map key
+            // reaches the garde path verbatim and would otherwise push the
+            // 422 body past the wire hoist cap.
+            error.serialize_field(
+                "message",
+                &DisplayValue(bounded_text(self.err.message().to_owned())),
+            )?;
+            error.serialize_field("path", &DisplayValue(bounded_text(self.path.to_string())))?;
             error.end()
         }
     }
@@ -764,5 +770,33 @@ mod tests {
         let entry = serde_error_entry(&wrapped, String::new());
         assert!(entry.path.len() < 512, "path is {} bytes", entry.path.len());
         assert!(entry.path.ends_with("... (truncated)"));
+    }
+
+    /// The garde side of the envelope is bounded like the serde side: a long
+    /// `#[schema(dive)]` map key reaches the garde path verbatim, and an
+    /// oversized message is cut too, so the 422 body stays small.
+    #[test]
+    fn garde_envelope_bounds_an_oversized_path_and_message() {
+        let key = "k".repeat(70_000);
+        let mut report = garde::Report::new();
+        report.append(
+            garde::Path::new(key.clone()),
+            garde::Error::new(format!("too long: {key}")),
+        );
+        let body = super::validation_error_body(&report);
+        assert!(body.len() < 1024, "body is {} bytes", body.len());
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).expect("the 422 body must be valid JSON");
+        let entry = &parsed["errors"][0];
+        assert!(
+            entry["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("... (truncated)"))
+        );
+        assert!(
+            entry["message"]
+                .as_str()
+                .is_some_and(|m| m.ends_with("... (truncated)"))
+        );
     }
 }

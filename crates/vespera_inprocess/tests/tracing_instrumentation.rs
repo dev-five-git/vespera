@@ -15,6 +15,7 @@ use axum::routing::get;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use vespera_inprocess::{
@@ -309,6 +310,25 @@ fn panic_marks_span_and_emits_error_event() {
             "vespera dispatch panicked".to_owned(),
             Some("vespera.dispatch")
         )]
+    );
+}
+
+/// With a warn-level filter the dispatch span is disabled (nothing is
+/// recorded on it), yet a handler panic must still emit the ERROR event the
+/// module docs promise, without a parent span.
+#[test]
+fn panic_under_a_disabled_span_still_emits_error_event() {
+    setup();
+    let capture = Capture::default();
+    let subscriber =
+        tracing_subscriber::registry().with(capture.clone().with_filter(LevelFilter::WARN));
+    let caught = tracing::subscriber::with_default(subscriber, || {
+        std::panic::catch_unwind(|| dispatch_from_bytes(get_wire("/panic"), &runtime()))
+    });
+    assert!(caught.is_err(), "the handler panic propagates to the host");
+    assert_eq!(
+        capture.events(),
+        [(Level::ERROR, "vespera dispatch panicked".to_owned(), None)]
     );
 }
 

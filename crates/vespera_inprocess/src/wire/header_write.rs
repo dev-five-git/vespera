@@ -168,7 +168,7 @@ const METADATA_SEGMENT_CURRENT: &[u8] = concat!(
 /// Metadata segment of a caught-panic error response: the current version
 /// plus `"panicked":"true"`.  The flag is a JSON **string** (not a boolean)
 /// so it stays inside the documented `metadata` `string -> string` shape that
-/// every existing decoder (e.g. the Java `WireHeaderReader.readStringMap`)
+/// every existing decoder (e.g. the Java `WireHeaderDecoder.readStringMap`)
 /// already accepts — an older decoder simply sees one more metadata entry.
 const METADATA_SEGMENT_PANICKED: &[u8] = concat!(
     ",\"metadata\":{\"version\":\"",
