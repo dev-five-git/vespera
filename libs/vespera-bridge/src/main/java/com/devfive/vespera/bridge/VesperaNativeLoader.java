@@ -871,14 +871,26 @@ final class VesperaNativeLoader {
         if ("false".equalsIgnoreCase(System.getProperty("vespera.native.cleanupLegacy"))) {
             return 0;
         }
+        try {
+            return cleanupLegacyExtractions(tmpDir, nowMillis, lister, currentUser());
+        } catch (IOException | SecurityException noCurrentUser) {
+            return 0;
+        }
+    }
+
+    /**
+     * {@link #cleanupLegacyExtractions(Path, long, NativeExtractionSweep.DirectoryLister)} for the
+     * owner {@code me}: only regular files {@code me} owns are candidates; a link is never followed
+     * and never deleted as a legacy file, and another user's file is left alone.
+     */
+    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis,
+            NativeExtractionSweep.DirectoryLister lister, UserPrincipal me) {
         int deleted = 0;
         try (DirectoryStream<Path> files = lister.list(tmpDir)) {
             for (Path file : files) {
                 try {
                     if (LEGACY_EXTRACTION.matcher(file.getFileName().toString()).matches()
-                            && Files.isRegularFile(file)
-                            && nowMillis - Files.getLastModifiedTime(file).toMillis()
-                                    >= LEGACY_MIN_AGE_MILLIS
+                            && ownedOldRegularFile(file, me, nowMillis)
                             && Files.deleteIfExists(file)) {
                         deleted++;
                     }
@@ -890,6 +902,14 @@ final class VesperaNativeLoader {
             // Cleanup is purely opportunistic.
         }
         return deleted;
+    }
+
+    /** A regular file, not a link, owned by {@code me} and older than {@link #LEGACY_MIN_AGE_MILLIS}. */
+    private static boolean ownedOldRegularFile(Path file, UserPrincipal me, long nowMillis) throws IOException {
+        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        return attrs.isRegularFile()
+                && nowMillis - attrs.lastModifiedTime().toMillis() >= LEGACY_MIN_AGE_MILLIS
+                && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
     }
 
     static MessageDigest messageDigest(String algorithm) {
