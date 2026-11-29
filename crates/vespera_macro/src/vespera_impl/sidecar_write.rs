@@ -384,6 +384,25 @@ mod tests {
         assert!(other.exists());
     }
 
+    /// A dot-file of this stem that is neither a sidecar temp nor a marker
+    /// temp (no `-<hash>` and no `.selected.` after the stem) is not a
+    /// leftover.
+    #[test]
+    fn other_dot_files_of_the_stem_are_not_temp_leftovers() {
+        assert!(!is_temp_leftover(
+            ".vespera_spec-app.lock",
+            "vespera_spec-app"
+        ));
+        assert!(!is_temp_leftover(
+            ".vespera_spec-app.selected",
+            "vespera_spec-app"
+        ));
+        assert!(is_temp_leftover(
+            ".vespera_spec-app.selected.1-2.tmp",
+            "vespera_spec-app"
+        ));
+    }
+
     fn set_age(path: &Path, ago: Duration) {
         fs::File::options()
             .write(true)
