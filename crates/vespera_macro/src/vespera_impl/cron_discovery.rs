@@ -45,7 +45,8 @@ use crate::schema_macro::cfg_eval::{Predicate, compiled_out, statically_active, 
 use crate::schema_macro::field_attrs::field_cfgs;
 use crate::schema_macro::file_cache;
 
-use imports::{CronImports, Inherited, cron_imports};
+use imports::{CronImports, Inherited, ModuleImports, cron_imports};
+use module_index::ModuleIndex;
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
 /// Only a pre-filter: `#[cron ("..")]` is valid Rust too, so the marker is the
@@ -408,6 +409,12 @@ struct ModuleTree {
     /// The files on the current walk, outermost first: a module cycle is a
     /// file already on it (`files` keeps every file seen, for lookups).
     stack: Vec<String>,
+    /// The `use` state of every walked module, for globs that name one (see
+    /// `module_index`). Filled by the first walk of [`ModuleTree::from_root`].
+    index: ModuleIndex,
+    /// Whether the current walk only fills `index` (no jobs, no globs
+    /// resolved yet).
+    indexing: bool,
 }
 
 /// Where [`ModuleTree::visit`] currently is.
@@ -438,12 +445,18 @@ impl ModuleTree {
             foreign: false,
             imports: &empty,
         };
+        // The first walk indexes every module's own `use` state; the second
+        // emits the jobs with each glob resolved against the complete index, so
+        // a glob may name a module declared anywhere in the tree.
+        tree.indexing = true;
+        tree.walk(root, src_dir, "", &CfgGate::default(), none, none);
+        tree.indexing = false;
         tree.walk(root, src_dir, "", &CfgGate::default(), none, none);
         tree
     }
 
     /// Record `file` (module `module_path`, child modules resolved under
-    /// `mod_dir`) and descend into its items.  Files without `mod` or a cron
+    /// `mod_dir`) and descend into its items.  Files without `mod`, `use` or a cron
     /// attribute cannot contribute anything, so they are never parsed.
     fn walk(
         &mut self,
@@ -480,9 +493,22 @@ impl ModuleTree {
     }
 
     fn visit(&mut self, module: &ModuleSummary, scope: &Scope<'_>) {
+        if self.indexing && !scope.gate.dead {
+            self.index.record(scope.module_path, &module.imports);
+        }
         // The effective imports decide the bare `cron`: an explicit `use
-        // super::job as cron;` depends on the parent's aliases.
-        let imports = module.imports.inheriting(scope.parent, scope.root);
+        // super::job as cron;` depends on the parent's aliases, and a glob
+        // brings in the state of the module it names (`module_index`).
+        let globs = if self.indexing {
+            Vec::new()
+        } else {
+            self.index
+                .resolve_globs(scope.module_path, module.imports.all.path_globs())
+        };
+        let imports = module
+            .imports
+            .all
+            .inheriting(scope.parent, scope.root, &globs);
         let foreign = imports.foreign(scope.parent.foreign, scope.root.foreign);
         let own = Inherited {
             foreign,
@@ -550,6 +576,9 @@ impl ModuleTree {
                     }
                 }
                 ItemSummary::Cron { name, gate, attrs } => {
+                    if self.indexing {
+                        continue;
+                    }
                     // The attributes this module's imports (its own, and the
                     // aliases its globs inherit) name vespera's `cron`. The job
                     // is the first of them, skipping a foreign bare `#[cron]`;
@@ -626,7 +655,7 @@ struct FileSummary {
 
 /// The items of one module (a file or an inline `mod`) and its `use` decisions.
 struct ModuleSummary {
-    imports: CronImports,
+    imports: ModuleImports,
     items: Vec<ItemSummary>,
     /// The file's own inner `#![cfg(..)]` gate (empty for an inline `mod`,
     /// whose gate is on its declaration).
@@ -643,7 +672,7 @@ enum ItemSummary {
         /// Its `#[path = "…"]`.
         path: Option<String>,
         /// The items of an inline `mod m { .. }`.
-        inline: Option<ModuleSummary>,
+        inline: Option<Box<ModuleSummary>>,
     },
     Cron {
         /// Unraw name.
@@ -674,7 +703,7 @@ impl CronAttr {
     }
 }
 
-/// The cached [`FileSummary`]: `None` for a file without `mod` or a cron
+/// The cached [`FileSummary`]: `None` for a file with no `mod`, `use` or cron
 /// attribute (nothing to contribute, never parsed) or one that does not
 /// parse.
 struct CachedSummary(Option<std::rc::Rc<FileSummary>>);
@@ -686,7 +715,7 @@ fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
                 .iter()
                 .any(|marker| content.contains(marker));
         CachedSummary(
-            (content.contains("mod") || collect_jobs)
+            (content.contains("mod") || content.contains("use ") || collect_jobs)
                 .then(|| syn::parse_file(content).ok())
                 .flatten()
                 .map(|ast| {
@@ -714,7 +743,7 @@ fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
                 inline: module
                     .content
                     .as_ref()
-                    .map(|(_, inner)| summarize(inner, collect_jobs)),
+                    .map(|(_, inner)| Box::new(summarize(inner, collect_jobs))),
             }),
             syn::Item::Fn(function)
                 if collect_jobs
@@ -911,10 +940,13 @@ fn cron_module_path(relative: &str) -> String {
 
 mod imports;
 mod index;
+mod module_index;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_alias;
+#[cfg(test)]
+mod tests_extern;
 #[cfg(test)]
 mod tests_gate;
 #[cfg(test)]

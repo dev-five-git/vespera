@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn test_struct_metadata_serde_without_include_in_openapi() {
-        // This triggers the default_include_in_openapi() function (lines 45-46)
+        // This triggers the default_include_in_openapi() function
         let json = r#"{"name":"User","definition":"struct User {}"}"#;
         let meta: StructMetadata = serde_json::from_str(json).unwrap();
         assert_eq!(meta.name, "User");

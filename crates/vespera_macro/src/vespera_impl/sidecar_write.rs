@@ -83,8 +83,10 @@ pub(super) fn content_addressed(dir: &Path, stem: &str, hash: u64) -> PathBuf {
     dir.join(format!("{stem}-{hash:016x}.json"))
 }
 
-/// Remove `<stem>-<16 hex>.json` siblings of `keep` older than
-/// [`PRUNE_AFTER`].  Best-effort: failures only leave a stale file behind.
+/// Remove `<stem>-<16 hex>.json` siblings of `keep` that have been superseded
+/// for at least [`PRUNE_AFTER`] (the age runs from the supersession time in the
+/// marker, not from the file's creation). Best-effort: failures only leave a
+/// stale file behind.
 pub(super) fn prune_superseded(keep: &Path, stem: &str) {
     prune_superseded_older_than(keep, stem, PRUNE_AFTER);
 }
@@ -133,14 +135,16 @@ fn parse_record(line: &str) -> Option<(String, u64)> {
     Some((file.to_owned(), secs.parse().ok()?))
 }
 
-/// When each file in the marker's supersession log was superseded.
+/// When each file in the marker's supersession log was superseded. A record
+/// whose time the clock cannot represent (a hand-edited or corrupt marker) is
+/// left out, so its file is dated like one the log does not name (R50-MR6-L1).
 fn supersession_times(marker: &Path) -> HashMap<String, SystemTime> {
     std::fs::read_to_string(marker)
         .unwrap_or_default()
         .lines()
         .skip(1)
         .filter_map(parse_record)
-        .map(|(file, secs)| (file, UNIX_EPOCH + Duration::from_secs(secs)))
+        .filter_map(|(file, secs)| Some((file, UNIX_EPOCH.checked_add(Duration::from_secs(secs))?)))
         .collect()
 }
 
@@ -514,6 +518,28 @@ mod tests {
         let text = fs::read_to_string(&marker).unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("stale "), "{text}");
+    }
+
+    /// A hand-edited or corrupt marker record whose time the clock cannot hold
+    /// does not panic the prune (R50-MR6-L1): the file it names is dated like one
+    /// the log does not name, so a zero grace still prunes it.
+    #[test]
+    fn overflowing_supersession_record_does_not_panic() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let stem = "vespera_spec-app";
+        let keep = content_addressed(dir, stem, 1);
+        let old = content_addressed(dir, stem, 2);
+        let marker = dir.join("vespera_spec-app.selected");
+        fs::write(&keep, "{}").unwrap();
+        fs::write(&old, "{}").unwrap();
+        let keep_name = keep.file_name().unwrap().to_string_lossy().into_owned();
+        let old_name = old.file_name().unwrap().to_string_lossy().into_owned();
+        fs::write(&marker, format!("{keep_name}\n{old_name} {}\n", u64::MAX)).unwrap();
+
+        prune_superseded_older_than(&keep, stem, Duration::ZERO);
+        assert!(keep.exists());
+        assert!(!old.exists());
     }
 
     /// A prune in a directory that has no marker yet creates it, naming `keep`.

@@ -338,7 +338,7 @@ pub(super) fn resolve_export(
 /// `noprelude:name=path` form, or a bare `name`), so the first segment of a
 /// merge path can be told apart from a local module of the same name. Read
 /// from [`crate::env_access::compiler_args`]; empty when no extern is passed.
-fn extern_crates() -> HashMap<String, String> {
+pub(super) fn extern_crates() -> HashMap<String, String> {
     let args = crate::env_access::compiler_args();
     let mut rest = args.iter();
     let mut crates = HashMap::new();
