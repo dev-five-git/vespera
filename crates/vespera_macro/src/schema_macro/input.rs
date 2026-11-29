@@ -208,6 +208,18 @@ impl ParamSpans {
             .push((param, source_field_name(lit), lit.span()));
     }
 
+    /// [`record`](Self::record) for an `omit` / `pick` name: kept under the
+    /// spelling written (`r#type`, a serde name) and, when that differs, under
+    /// the unraw identifier (`type`) the garde peer checks look names up by
+    /// (R56-SM-L1).
+    fn record_name(&mut self, param: &'static str, lit: &LitStr) {
+        self.record(param, lit);
+        let unraw = source_field_name(lit);
+        if unraw != lit.value() {
+            self.fields.push((param, unraw, lit.span()));
+        }
+    }
+
     /// The span of `name` as written in `param` (`None` when it was not).
     pub fn field(&self, param: &str, name: &str) -> Option<proc_macro2::Span> {
         self.occurrence(param, name, 0)
@@ -365,9 +377,9 @@ impl Parse for SchemaTypeInput {
                     // name `r#type` (`rename = "r#type"`) differs from the Rust
                     // identifier `type` (R55-SM5-L1), and `resolve_name` already
                     // reads a `r#` prefix for the Rust identifiers. Their span is
-                    // looked up by that spelling too.
+                    // looked up by either spelling (R56-SM-L1).
                     for lit in &fields {
-                        spans.record(param, lit);
+                        spans.record_name(param, lit);
                     }
                     let names: Vec<String> = fields.iter().map(LitStr::value).collect();
                     if param == "omit" {

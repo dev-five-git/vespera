@@ -370,6 +370,12 @@ fn storage_module_path_reads_identity_file() {
 #[case::nested_inline("lib.rs", "DeepModel@9:19", "crate::inline::deeper")]
 #[case::unknown_ident("lib.rs", "Missing@1:1", "crate")]
 #[case::unparseable_line("lib.rs", "InlineModel@x:1", "crate::inline")]
+// R56-SM2B-M1: a `schema_type!` DTO has no declaration in the file, only its
+// invocation line (line 9 is inside `deeper`), with or without a same-named
+// declaration elsewhere (`RootModel`, line 2).
+#[case::dto_invoked_in_inline_mod("lib.rs", "Dto@9:5", "crate::inline::deeper")]
+#[case::dto_named_like_a_declaration_elsewhere("lib.rs", "RootModel@9:5", "crate::inline::deeper")]
+#[case::declaration_at_its_own_line("lib.rs", "RootModel@2:1", "crate")]
 fn storage_module_path_follows_inline_modules(
     #[case] file: &str,
     #[case] at: &str,

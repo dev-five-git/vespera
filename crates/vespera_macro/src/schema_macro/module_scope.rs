@@ -251,21 +251,25 @@ pub fn struct_in_items(items: &[syn::Item], name: &str) -> Option<String> {
     })
 }
 
-/// The inline `mod` chain of the struct / enum `name` in `items`: the only
-/// one of that name, or the one whose ident starts at `line`; empty (the
-/// file's top level) when it is not found — a `schema_type!` DTO is not
-/// written in the file at all.
+/// The inline `mod` chain of the struct / enum `name` in `items`: the one
+/// whose ident starts at `line`, or the only one of that name when
+/// `line` is `0`; empty (the file's top level) otherwise. `items` alone
+/// cannot place a `schema_type!` DTO (its identity line is an invocation,
+/// see [`item_module_chain_cached`]).
 #[cfg(test)]
 pub fn item_module_chain(items: &[syn::Item], name: &str, line: usize) -> Vec<String> {
-    pick_chain(chain_candidates(items, name), line)
+    pick_chain(chain_candidates(items, name), line).unwrap_or_default()
 }
 
 /// [`item_module_chain`] for `file`, read off its cached line index: a
 /// repeated name is told apart by line, which only a parse with
 /// proc-macro2's fallback forced reports (inside the compiler every token of
 /// re-parsed text carries the call site's span).  Items inside fn bodies
-/// count (SM0-L3), with the inline modules around the fn. `None` when `file`
-/// cannot be read or parsed.
+/// count (SM0-L3), with the inline modules around the fn. A `schema_type!`
+/// DTO has no declaration in the file, only its invocation line: when no
+/// declaration starts at `line`, the chain is the inline `mod`s enclosing
+/// `line` ([`inline_chain_at`]), whatever same-named declarations exist
+/// elsewhere. `None` when `file` cannot be read or parsed.
 pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<Vec<String>> {
     let lines = file_lines(file)?;
     let found = lines
@@ -274,7 +278,7 @@ pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<
         .filter(|(item, ..)| item == name)
         .map(|(_, at, chain)| (*at, chain.clone()))
         .collect();
-    Some(pick_chain(found, line))
+    Some(pick_chain(found, line).unwrap_or_else(|| inline_chain_at(file, line)))
 }
 
 /// The lines the struct / enum `name` is declared on in the inline module
@@ -368,15 +372,15 @@ pub fn inline_chain_at(file: &Path, line: usize) -> Vec<String> {
     chain
 }
 
-/// The only candidate's chain, or (several) the one whose ident is at `line`;
-/// empty (the file's top level) when no candidate is left.
-fn pick_chain(mut found: Vec<(usize, Vec<String>)>, line: usize) -> Vec<String> {
-    if found.len() > 1 {
+/// The chain of the candidate whose ident is at `line`; with `line` `0` (no
+/// line known) the only candidate. `None` when no candidate is left to pick.
+fn pick_chain(mut found: Vec<(usize, Vec<String>)>, line: usize) -> Option<Vec<String>> {
+    if line != 0 || found.len() > 1 {
         found.retain(|(found_line, _)| *found_line == line);
     }
     match found.as_mut_slice() {
-        [(_, chain)] => std::mem::take(chain),
-        _ => Vec::new(),
+        [(_, chain)] => Some(std::mem::take(chain)),
+        _ => None,
     }
 }
 

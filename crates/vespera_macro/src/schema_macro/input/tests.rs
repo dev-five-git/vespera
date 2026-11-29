@@ -288,19 +288,24 @@ fn test_parse_schema_type_input_pick_span_of_a_raw_name_is_as_written() {
     let input: SchemaTypeInput = syn::parse2(tokens).unwrap();
     assert_eq!(input.pick.unwrap(), vec!["r#id", "name"]);
     assert!(input.spans.field("pick", "r#id").is_some());
-    assert!(input.spans.field("pick", "id").is_none());
+    // R56-SM-L1: the unraw identifier finds the same literal (the garde
+    // peer checks look names up by it).
+    assert!(input.spans.field("pick", "id").is_some());
 }
 
-/// L42-3-1 (round 42), revised R55-SM5-L1: a raw `omit` name is stored as
-/// written too (`r#type` may be a JSON name, not the Rust identifier `type`),
-/// and its span is found by that spelling.
+/// L42-3-1 (round 42), revised R55-SM5-L1 and R56-SM-L1: a raw `omit` name is
+/// stored as written too (`r#type` may be a JSON name, not the Rust identifier
+/// `type`), and its span is found by the written spelling and by the unraw
+/// identifier the garde peer checks look names up by.
 #[test]
 fn test_parse_schema_type_input_omit_span_of_a_raw_name_is_as_written() {
     let tokens = quote::quote!(PublicUser from User, omit = ["r#type", "password"]);
     let input: SchemaTypeInput = syn::parse2(tokens).unwrap();
     assert_eq!(input.omit.unwrap(), vec!["r#type", "password"]);
     assert!(input.spans.field("omit", "r#type").is_some());
-    assert!(input.spans.field("omit", "type").is_none());
+    assert!(input.spans.field("omit", "type").is_some());
+    assert!(input.spans.field("omit", "password").is_some());
+    assert!(input.spans.field("omit", "r#password").is_none());
 }
 
 #[test]

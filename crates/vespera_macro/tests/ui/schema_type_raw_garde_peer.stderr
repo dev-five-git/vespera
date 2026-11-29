@@ -1,0 +1,5 @@
+error: `#[garde(matches(type))]` on field `confirm` names field `type`, which this type does not include (`omit` drops it): keep `type` or omit `confirm`
+  --> tests/ui/schema_type_raw_garde_peer.rs:19:51
+   |
+19 | schema_type!(SignupDto from form::Signup, omit = ["r#type"], ignore);
+   |                                                   ^^^^^^^^
