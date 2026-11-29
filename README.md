@@ -1117,7 +1117,7 @@ When `multipart` is enabled:
 |-----------|-------------|
 | `pick` | Include only specified fields |
 | `omit` | Exclude specified fields |
-| `rename` | Rename fields: `rename = [("old", "new")]` |
+| `rename` | Rename fields: `rename = [("old", "new")]`; the JSON key stays the old one (the renamed field keeps the source's serde key: explicit `#[serde(rename)]`, else the DTO's `rename_all`) |
 | `add` | Add new fields (disables auto `From` impl) |
 | `clone` | Control Clone derive (default: true) |
 | `partial` | Make fields optional: `partial` or `partial = ["field1"]` |
@@ -1476,7 +1476,9 @@ responses emit an event — WARN for malformed wire (`400`), size limits
 deadline (`504`) and other `4xx`; ERROR for engine `5xx` and for a panic that
 unwinds out of a dispatch. Install any subscriber (e.g.
 `tracing_subscriber::fmt().init()`) in your library's init code. Without the
-feature there is no `tracing` dependency and no instrumentation code.
+feature there is no `tracing` dependency and no instrumentation code. Multipart
+temp-file I/O failures (a full disk, for example) are an ERROR event on target
+`vespera::multipart`.
 
 See [`libs/vespera-bridge`](./libs/vespera-bridge/) for the Java library docs and [`examples/rust-jni-demo`](./examples/rust-jni-demo/) for a complete end-to-end demo.
 

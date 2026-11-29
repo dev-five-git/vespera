@@ -493,7 +493,7 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 // Add new fields (NOTE: no From impl generated when using add)
 schema_type!(UpdateUserRequest from crate::models::user::Model, pick = ["name"], add = [("id": i32)]);
 
-// Rename fields
+// Rename Rust fields; the JSON key stays `id`
 schema_type!(UserDTO from crate::models::user::Model, rename = [("id", "user_id")]);
 
 // Partial updates (all fields become Option<T>)
