@@ -30,6 +30,20 @@ import * as landing from '../apps/landing/src/constants'
 
 export const LEVELS = ['none', 'Patch', 'Minor', 'Major'] as const
 
+export const CRATES = [
+  'crates/vespera/Cargo.toml',
+  'crates/vespera_core/Cargo.toml',
+  'crates/vespera_macro/Cargo.toml',
+  'crates/vespera_inprocess/Cargo.toml',
+  'crates/vespera_jni/Cargo.toml',
+]
+export const GRADLE = [
+  'libs/vespera-bridge/build.gradle.kts',
+  'libs/vespera-bridge-gradle-plugin/build.gradle.kts',
+]
+/** Every package that ships under the one workspace version. */
+export const PACKAGES = [...CRATES, ...GRADLE]
+
 type DocConstant = (typeof landing.DOC_VERSION_PATTERNS)[number][1]
 
 /**
@@ -138,8 +152,17 @@ export function checkDocumentedVersions(
  * Errors for a changepack log the changepacks CLI cannot parse: it requires a
  * `changes` object and string `note` / `date` fields, and a log it rejects
  * fails the main-only release job, not the PR.
+ *
+ * With `packages`, the log's `changes` must also give every package exactly
+ * one entry at the same level (AGENTS.md: "list all seven packages with the
+ * same level"). The cross-log check below only compares the highest level per
+ * package, so a log that skips a package or mixes levels would pass it.
  */
-export function checkChangepackLog(file: string, log: unknown): string[] {
+export function checkChangepackLog(
+  file: string,
+  log: unknown,
+  packages?: readonly string[],
+): string[] {
   if (typeof log !== 'object' || log === null || Array.isArray(log)) {
     return [`${file}: not a JSON object`]
   }
@@ -152,6 +175,8 @@ export function checkChangepackLog(file: string, log: unknown): string[] {
     Array.isArray(changes)
   ) {
     errors.push(`${file}: missing or invalid "changes" object`)
+  } else if (packages !== undefined) {
+    errors.push(...checkUniformLevels(file, changes, packages))
   }
   for (const key of ['note', 'date']) {
     if (typeof fields[key] !== 'string') {
@@ -163,6 +188,36 @@ export function checkChangepackLog(file: string, log: unknown): string[] {
     Number.isNaN(Date.parse(fields.date))
   ) {
     errors.push(`${file}: "date" is not a date: ${fields.date}`)
+  }
+  return errors
+}
+
+/**
+ * Errors when `changes` does not name exactly `packages` (none missing, none
+ * unknown) or gives them more than one level between them.
+ */
+function checkUniformLevels(
+  file: string,
+  changes: object,
+  packages: readonly string[],
+): string[] {
+  const listed = Object.keys(changes)
+  const missing = packages.filter((p) => !listed.includes(p))
+  const unknown = listed.filter((p) => !packages.includes(p))
+  const errors: string[] = []
+  if (missing.length > 0 || unknown.length > 0) {
+    errors.push(
+      `${file}: "changes" must list exactly the ${packages.length} packages` +
+        (missing.length > 0 ? `; missing ${missing.join(', ')}` : '') +
+        (unknown.length > 0 ? `; unknown ${unknown.join(', ')}` : ''),
+    )
+  }
+  const levels = new Set(Object.values(changes))
+  if (levels.size > 1) {
+    errors.push(
+      `${file}: packages bump by different levels (${[...levels].join(', ')}); ` +
+        'every package needs the same level',
+    )
   }
   return errors
 }
@@ -185,19 +240,6 @@ export function parseChangepackLog(
 function main(): number {
   const root = join(import.meta.dir, '..')
   const read = (path: string) => readFileSync(join(root, path), 'utf8')
-
-  const CRATES = [
-    'crates/vespera/Cargo.toml',
-    'crates/vespera_core/Cargo.toml',
-    'crates/vespera_macro/Cargo.toml',
-    'crates/vespera_inprocess/Cargo.toml',
-    'crates/vespera_jni/Cargo.toml',
-  ]
-  const GRADLE = [
-    'libs/vespera-bridge/build.gradle.kts',
-    'libs/vespera-bridge-gradle-plugin/build.gradle.kts',
-  ]
-  const PACKAGES = [...CRATES, ...GRADLE]
 
   const errors: string[] = []
 
@@ -250,7 +292,7 @@ function main(): number {
       continue
     }
     const { log } = parsed
-    errors.push(...checkChangepackLog(file, log))
+    errors.push(...checkChangepackLog(file, log, PACKAGES))
     const changes: Record<string, string> =
       (log as { changes?: Record<string, string> } | null)?.changes ?? {}
     for (const [path, level] of Object.entries(changes)) {

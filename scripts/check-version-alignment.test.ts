@@ -45,6 +45,80 @@ describe('checkChangepackLog', () => {
   })
 })
 
+describe('checkChangepackLog with packages', () => {
+  const packages = ['crates/a/Cargo.toml', 'libs/b/build.gradle.kts']
+  const log = (changes: unknown) => ({
+    changes,
+    note: 'fix',
+    date: '2026-11-20T00:00:00.000Z',
+  })
+
+  it('accepts every package at one level', () => {
+    const changes = {
+      'crates/a/Cargo.toml': 'Patch',
+      'libs/b/build.gradle.kts': 'Patch',
+    }
+    expect(checkChangepackLog('a.json', log(changes), packages)).toEqual([])
+  })
+
+  it('rejects a log that skips a package', () => {
+    expect(
+      checkChangepackLog(
+        'a.json',
+        log({ 'crates/a/Cargo.toml': 'Patch' }),
+        packages,
+      ),
+    ).toEqual([
+      'a.json: "changes" must list exactly the 2 packages; ' +
+        'missing libs/b/build.gradle.kts',
+    ])
+  })
+
+  it('rejects a package that is not in the workspace', () => {
+    const changes = {
+      'crates/a/Cargo.toml': 'Patch',
+      'libs/b/build.gradle.kts': 'Patch',
+      'crates/z/Cargo.toml': 'Patch',
+    }
+    expect(checkChangepackLog('a.json', log(changes), packages)).toEqual([
+      'a.json: "changes" must list exactly the 2 packages; ' +
+        'unknown crates/z/Cargo.toml',
+    ])
+  })
+
+  it('rejects packages bumped by different levels', () => {
+    const changes = {
+      'crates/a/Cargo.toml': 'Patch',
+      'libs/b/build.gradle.kts': 'Minor',
+    }
+    expect(checkChangepackLog('a.json', log(changes), packages)).toEqual([
+      'a.json: packages bump by different levels (Patch, Minor); ' +
+        'every package needs the same level',
+    ])
+  })
+
+  it('reports an empty changes object once', () => {
+    expect(checkChangepackLog('a.json', log({}), packages)).toEqual([
+      'a.json: "changes" must list exactly the 2 packages; ' +
+        'missing crates/a/Cargo.toml, libs/b/build.gradle.kts',
+    ])
+  })
+
+  it('does not repeat the uniformity check when changes is not an object', () => {
+    expect(checkChangepackLog('a.json', log([]), packages)).toEqual([
+      'a.json: missing or invalid "changes" object',
+    ])
+  })
+
+  it('skips the uniformity check without a package list', () => {
+    const changes = {
+      'crates/a/Cargo.toml': 'Patch',
+      'libs/b/build.gradle.kts': 'Minor',
+    }
+    expect(checkChangepackLog('a.json', log(changes))).toEqual([])
+  })
+})
+
 describe('minorOf', () => {
   it.each([
     ['0.6', '0.6'],

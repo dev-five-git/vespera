@@ -8,7 +8,8 @@
 #
 # Bun reads `bunfig.toml` only from the current working directory, so this file
 # is mirrored in `apps/landing/bunfig.toml` to keep BOTH entry points working:
-# `bun test` here and `cd apps/landing && bun test`. The devup plugin resolves
-# `devup.json` relative to the CWD too — the root `devup.json` re-exports the
-# landing theme via `extends`, so both runs extract identical classes.
+# `bun test` here and `cd apps/landing && bun test`. The `preload` setting must
+# match that copy. The devup plugin resolves `devup.json` relative to the CWD
+# too — the root `devup.json` re-exports the landing theme via `extends`, so
+# both runs extract identical classes.
 preload = ["@devup-ui/bun-plugin", "bun-test-env-dom"]
