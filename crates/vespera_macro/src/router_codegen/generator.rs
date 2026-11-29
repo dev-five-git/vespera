@@ -237,7 +237,10 @@ fn generate_cron_scheduler_code(cron_jobs: &[CronMetadata]) -> proc_macro2::Toke
             let job = cron_job_expr(cron);
             quote!(#[cfg(all(#(#predicates),*))] __vespera_cron_jobs.push(#job);)
         });
+        // `mut` is needed only by the gated pushes: when every predicate is
+        // false the list is never mutated, which `unused_mut` would report.
         quote! {
+            #[allow(unused_mut)]
             let mut __vespera_cron_jobs: ::std::vec::Vec<vespera::cron::CronJob> =
                 ::std::vec![#(#jobs),*];
             #(#pushes)*

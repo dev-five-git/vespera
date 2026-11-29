@@ -372,6 +372,19 @@ pub fn validate_route_fn(item_fn: &RouteFnHead) -> Result<(), syn::Error> {
             "#[route] attribute: function must be async. Add `async` before `fn`.",
         ));
     }
+    // R49-MR1-M1: a test harness fn is compiled only under `--test`, where
+    // `#[tokio::test]` turns it into a sync wrapper that is no axum handler,
+    // and a non-test build drops it while the router would still name it.
+    if let Some(harness) = item_fn
+        .attrs
+        .iter()
+        .find(|attr| crate::collector::test_scope::attrs_test_harness(std::slice::from_ref(attr)))
+    {
+        return Err(syn::Error::new_spanned(
+            harness,
+            "#[route] attribute: a test harness (`#[test]` / `#[tokio::test]`) cannot be a route handler. Move the route out of the test fn, or drop `#[route]`.",
+        ));
+    }
     Ok(())
 }
 

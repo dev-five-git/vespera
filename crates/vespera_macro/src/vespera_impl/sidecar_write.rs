@@ -42,9 +42,9 @@ use std::{
 const PRUNE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Most supersession records a `<stem>.selected` marker keeps. The oldest go
-/// first; a file without a record is dated by the marker's mtime (the latest
-/// move), which is never too early, so the log stays bounded without a
-/// premature prune.
+/// first; a file without a record is dated by the marker's mtime from before
+/// the current move (the latest earlier move), which is never too early, so the
+/// log stays bounded without a premature prune.
 const SUPERSESSION_LOG_LIMIT: usize = 64;
 
 /// Replace `path` with `content` atomically, skipping the write when it
@@ -151,6 +151,17 @@ fn unix_secs(time: SystemTime) -> u64 {
 }
 
 pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration) {
+    // The marker's mtime BEFORE this selection rewrites it (R49-MR6-L1): the
+    // latest move that ran before this call. With no marker yet, this call is
+    // the first move, so it is the supersession time of what it replaces.
+    let previous_move = keep
+        .parent()
+        .and_then(|dir| {
+            std::fs::metadata(dir.join(format!("{stem}.selected")))
+                .and_then(|meta| meta.modified())
+                .ok()
+        })
+        .unwrap_or_else(SystemTime::now);
     let Some((marker, entries)) = keep.parent().and_then(|dir| {
         Some((
             record_selection(dir, stem, keep)?,
@@ -163,11 +174,10 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     let now = SystemTime::now();
     let times = supersession_times(&marker);
     // A file the log does not name (an old marker, or a record dropped past
-    // the limit) is dated by the marker's mtime, the latest move, or by its
-    // own mtime when that is later: never too early.
-    let last_move = std::fs::metadata(&marker)
-        .and_then(|meta| meta.modified())
-        .ok();
+    // the limit) was superseded no later than the latest move before this
+    // call, `previous_move`: it is dated by that move, or by its own mtime when
+    // that is later, so never too early. Dating it by this call's own rewrite
+    // of the marker would keep it forever.
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -184,8 +194,11 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
                     hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
                 });
             is_sibling && {
-                let superseded_at = times.get(&name).copied().or(last_move.max(modified));
-                superseded_at.is_some_and(|at| now.duration_since(at).unwrap_or_default() >= age)
+                let superseded_at = times
+                    .get(&name)
+                    .copied()
+                    .unwrap_or_else(|| modified.map_or(previous_move, |at| previous_move.max(at)));
+                now.duration_since(superseded_at).unwrap_or_default() >= age
             }
         };
         if stale && path != keep {
@@ -515,5 +528,45 @@ mod tests {
             text,
             format!("{}\n", keep.file_name().unwrap().to_string_lossy())
         );
+    }
+
+    /// R49-MR6-L1: a superseded file whose record the capped log dropped is
+    /// dated by the marker's mtime from BEFORE the move that prunes it. Dating
+    /// it by that move's own rewrite kept it, and every later one, forever.
+    #[test]
+    fn capped_out_supersession_is_pruned_after_the_grace_period() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let stem = "vespera_spec-app";
+        let marker = dir.join("vespera_spec-app.selected");
+        let grace = Duration::from_secs(10 * 60);
+        let last = u64::try_from(SUPERSESSION_LOG_LIMIT + 2).unwrap();
+        for hash in 1..=last {
+            let file = content_addressed(dir, stem, hash);
+            fs::write(&file, "{}").unwrap();
+            prune_superseded_older_than(&file, stem, Duration::MAX);
+        }
+        // File 1's record is the one the cap dropped; it was written and
+        // superseded long ago, and the latest move before the next one is an
+        // hour old.
+        let oldest = content_addressed(dir, stem, 1);
+        let second = content_addressed(dir, stem, 2);
+        set_age(&oldest, Duration::from_secs(2 * 60 * 60));
+        set_age(&marker, Duration::from_secs(60 * 60));
+        let text = fs::read_to_string(&marker).unwrap();
+        assert!(!text.contains(oldest.file_name().unwrap().to_string_lossy().as_ref()));
+
+        let next = content_addressed(dir, stem, last + 1);
+        fs::write(&next, "{}").unwrap();
+        prune_superseded_older_than(&next, stem, grace);
+        assert!(
+            !oldest.exists(),
+            "superseded an hour ago, past the grace period"
+        );
+        assert!(
+            second.exists(),
+            "its record is in the log, superseded just now"
+        );
+        assert!(next.exists());
     }
 }

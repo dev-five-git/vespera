@@ -272,6 +272,12 @@ fn push_parsed_routes(
     let mut route_entries: Vec<(&syn::ItemFn, crate::route::RouteInfo)> = Vec::new();
     for item in &file_ast.items {
         let Item::Fn(fn_item) = item else { continue };
+        // A test harness fn is never a handler: `#[route]` refuses it (see
+        // `route_impl::validate_route_fn`), so it is not mounted either. Under
+        // `--test` `#[tokio::test]` leaves a sync wrapper that axum rejects.
+        if test_scope::attrs_test_harness(&fn_item.attrs) {
+            continue;
+        }
         let Some(route_info) = extract_route_info(&fn_item.attrs) else {
             continue;
         };
@@ -652,3 +658,6 @@ mod tests_inline_cfg;
 mod tests_inner_cfg;
 #[cfg(test)]
 mod tests_twins;
+
+#[cfg(test)]
+mod tests_harness_mount;

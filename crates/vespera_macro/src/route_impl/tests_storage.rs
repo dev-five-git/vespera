@@ -189,3 +189,31 @@ fn test_route_attribute_bumps_the_file_cache_epoch() {
     .unwrap();
     assert_ne!(crate::schema_macro::file_cache::current_epoch(), before);
 }
+
+/// R49-MR1-M1: a test harness handler is refused (a spanned error) and never
+/// reaches ROUTE_STORAGE, so the router cannot name the fn a non-test build
+/// drops; a `#[test]` form is refused the same way.
+#[test]
+fn test_route_refuses_a_test_harness_handler() {
+    for harness in [
+        quote!(
+            #[tokio::test]
+            pub async fn refused_tokio_harness_route() {}
+        ),
+        quote!(
+            #[test]
+            pub async fn refused_plain_harness_route() {}
+        ),
+    ] {
+        let error = process_route_attribute(quote!(get), harness)
+            .expect_err("a test harness cannot be a route handler");
+        assert!(error.to_string().contains("test harness"), "{error}");
+    }
+    let storage = current_crate_routes();
+    assert!(
+        !storage
+            .iter()
+            .any(|entry| entry.fn_name.starts_with("refused_")),
+        "a refused harness is not stored"
+    );
+}
