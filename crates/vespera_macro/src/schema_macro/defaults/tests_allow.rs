@@ -26,7 +26,7 @@ fn cfg_gated_serde_default_fn_may_be_unused(#[case] field: &str, #[case] allowed
         .unwrap()
         .0
         .to_string();
-    assert!(output.contains("fn default_Dto_n"), "{output}");
+    assert!(output.contains("fn default_3_Dto_n"), "{output}");
     assert_eq!(
         output.contains("# [allow (dead_code)]"),
         allowed,

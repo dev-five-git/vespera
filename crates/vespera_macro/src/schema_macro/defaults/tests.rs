@@ -269,7 +269,7 @@ fn test_sea_orm_default_attrs_full_generation() {
         "should have serde attr: {serde_str}"
     );
     assert!(
-        serde_str.contains("default_Test_count"),
+        serde_str.contains("default_4_Test_count"),
         "should reference generated fn: {serde_str}"
     );
     let schema_str = schema.to_string();
@@ -281,7 +281,7 @@ fn test_sea_orm_default_attrs_full_generation() {
     assert_eq!(fns.len(), 1, "should generate one default function");
     let fn_str = fns[0].to_string();
     assert!(
-        fn_str.contains("default_Test_count"),
+        fn_str.contains("default_4_Test_count"),
         "fn name should match: {fn_str}"
     );
 }
@@ -865,7 +865,7 @@ fn natural_and_composite_keys_have_no_implicit_default(
 #[case::cfg_serde_default(
     "#[sea_orm(default_value = 5)] #[cfg_attr(feature = \"x\", serde(default))] pub n: i32",
     &[
-        "# [cfg_attr (not (any (feature = \"x\")) , serde (default = \"default_Dto_n\"))]",
+        "# [cfg_attr (not (any (feature = \"x\")) , serde (default = \"default_3_Dto_n\"))]",
         "# [cfg_attr (not (any (feature = \"x\")) , schema (default = \"5\"))]",
         "# [cfg_attr (any (feature = \"x\") , schema (default))]",
     ]
@@ -873,14 +873,14 @@ fn natural_and_composite_keys_have_no_implicit_default(
 #[case::cfg_schema_default(
     "#[sea_orm(default_value = 5)] #[cfg_attr(feature = \"x\", schema(default = 7))] pub n: i32",
     &[
-        "# [serde (default = \"default_Dto_n\")]",
+        "# [serde (default = \"default_3_Dto_n\")]",
         "# [cfg_attr (not (any (feature = \"x\")) , schema (default = \"5\"))]",
     ]
 )]
 #[case::both(
     "#[sea_orm(default_value = 5)] #[cfg_attr(a, serde(default))] #[cfg_attr(b, schema(default = 7))] pub n: i32",
     &[
-        "# [cfg_attr (not (any (a)) , serde (default = \"default_Dto_n\"))]",
+        "# [cfg_attr (not (any (a)) , serde (default = \"default_3_Dto_n\"))]",
         "# [cfg_attr (not (any (b)) , cfg_attr (not (any (a)) , schema (default = \"5\")))]",
         "# [cfg_attr (not (any (b)) , cfg_attr (any (a) , schema (default)))]",
     ]
@@ -990,6 +990,9 @@ fn unspaced_parenthesised_text_default_is_a_literal() {
         &mut fns,
     );
     assert_eq!(schema.to_string(), "# [schema (default = \"Draft(WIP)\")]");
-    assert!(serde.to_string().contains("default_Test_status"), "{serde}");
+    assert!(
+        serde.to_string().contains("default_4_Test_status"),
+        "{serde}"
+    );
     assert_eq!(fns.len(), 1);
 }

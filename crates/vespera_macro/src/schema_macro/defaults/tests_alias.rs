@@ -111,6 +111,6 @@ fn decimal_default_needs_an_external_decimal_type() {
         &module,
         &mut fns,
     );
-    assert!(serde.to_string().contains("default_Test_price"));
+    assert!(serde.to_string().contains("default_4_Test_price"));
     assert_eq!(fns.len(), 1);
 }

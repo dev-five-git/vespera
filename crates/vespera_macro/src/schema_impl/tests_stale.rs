@@ -416,3 +416,48 @@ fn sibling_module_invocation_on_the_same_line_does_not_keep_a_variant() {
     bump_epoch();
     assert!(!super::stale::left_its_module(&stored));
 }
+
+/// A `#[derive(Schema)]` that a user `macro_rules!` produces (`User`, line 4).
+const MACRO_MADE: &str = "macro_rules! make {\n    () => {\n        #[derive(vespera::Schema)]\n        pub struct User { id: i32 }\n    };\n}\nmake!();\n";
+
+/// R48-SM0-L1: a derive a user macro produces has no textual declaration, but
+/// the macro that names it still declares it. While the macro is in the file
+/// an edit does not make it "left" (cargo reports the same-named item as a
+/// duplicate); once the macro is gone it has left the file.
+#[rstest::rstest]
+#[case::macro_still_names_it(
+    "// edited\nmacro_rules! make {\n    () => {\n        #[derive(vespera::Schema)]\n        pub struct User { id: i32 }\n    };\n}\nmake!();\n",
+    false
+)]
+#[case::macro_gone("pub struct Other {}\n", true)]
+fn derive_produced_by_a_user_macro_is_left_only_once_its_macro_is_gone(
+    #[case] after: &str,
+    #[case] accepted: bool,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let macro_made = dir.path().join("macro_made.rs");
+    let other = dir.path().join("other.rs");
+    std::fs::write(&macro_made, MACRO_MADE).unwrap();
+    std::fs::write(&other, "pub struct User { name: String }\n").unwrap();
+    let key = format!("__r48_macro_made_{accepted}__");
+    remove(&key);
+    bump_epoch();
+    assert!(
+        register_schema(
+            key.clone(),
+            StructMetadata::new(key.clone(), "struct User { id: i32 }".to_string())
+                .with_source_identity(identity(&macro_made, 4)),
+        )
+        .is_ok()
+    );
+
+    std::fs::write(&macro_made, after).unwrap();
+    bump_epoch();
+    let result = register_schema(
+        key.clone(),
+        StructMetadata::new(key.clone(), "struct User { name: String }".to_string())
+            .with_source_identity(identity(&other, 1)),
+    );
+    remove(&key);
+    assert_eq!(result.is_ok(), accepted);
+}

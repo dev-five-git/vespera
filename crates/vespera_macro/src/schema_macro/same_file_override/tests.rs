@@ -499,9 +499,11 @@ fn container_cfg_attr_serde_is_judged_only_while_active() {
     assert_eq!(unresolved::unresolved_at_call_site(&malformed, None), None);
 }
 
-/// R36-SM4-L1: a nested `cfg_attr(q, serde(..))` is read under `all(p, q)`,
-/// the predicate the proxy copy gets: judged when both are statically active,
-/// dropped when either is false.
+/// R36-SM4-L1: a nested `cfg_attr(q, serde(..))` is read under `all(p, q)`:
+/// judged when both are statically active, dropped when either is false. This
+/// scan is one reader of that rule; the proxy copy, the conversion keys, the
+/// derive check and the schema name all apply it too (R48-SM3-L1, see
+/// `tests_round48.rs`).
 #[test]
 fn nested_cfg_attr_serde_items_are_read_under_the_combined_predicate() {
     let _call_site = set_test_call_site_module("crate");

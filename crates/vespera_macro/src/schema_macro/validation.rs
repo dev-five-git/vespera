@@ -904,7 +904,7 @@ mod tests {
     #[case::rename_onto_kept(&[("name", "name"), ("name", "id")], &[("id", "name")], &[], Some("`rename` target `name`"))]
     #[case::two_renames_one_target(&[("x", "a"), ("x", "b")], &[("a", "x"), ("b", "x")], &[], Some("`rename` target `x`"))]
     #[case::add_onto_kept(&[("id", "id"), ("name", "name")], &[], &["id"], Some("`add` field `id`"))]
-    #[case::raw_add_onto_kept(&[("r#type", "r#type")], &[], &["type"], Some("`add` field `type`"))]
+    #[case::raw_add_onto_kept(&[("r#type", "r#type")], &[], &["r#type"], Some("`add` field `type`"))]
     #[case::cfg_twins(&[("id", "id"), ("id", "id")], &[], &[], None)]
     // Renamed `#[cfg]` twins map to one target from one source name: they
     // used to be rejected as a duplicate.

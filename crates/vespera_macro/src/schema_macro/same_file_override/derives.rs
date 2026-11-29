@@ -3,10 +3,9 @@
 //! `cfg_attr`-gated derive is taken as active, the conservative side for the
 //! refusal of an adapter that does not derive `Schema`.
 
-use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 
-use crate::schema_macro::cfg_eval::{Predicate, statically_false};
+use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
 use crate::schema_macro::file_cache;
 
 type DerivePaths = Punctuated<syn::Path, syn::Token![,]>;
@@ -21,50 +20,24 @@ pub(super) fn derives_schema(definition: &str) -> bool {
         .any(|path| path.segments.last().is_some_and(|s| s.ident == "Schema"))
 }
 
-/// The paths of every `derive(..)` among `attrs`, plain or under an active
-/// `cfg_attr`.
+/// The paths of every `derive(..)` among `attrs`, plain or under a `cfg_attr`
+/// whose predicate (a nested one combined with its outer one, R48-SM3-L1) is
+/// not known false.
 fn derive_paths(attrs: &[syn::Attribute]) -> Vec<syn::Path> {
-    attrs
+    let plain = attrs
         .iter()
-        .flat_map(|attr| {
-            if attr.path().is_ident("derive") {
-                paths(attr.parse_args_with(DerivePaths::parse_terminated))
-            } else if attr.path().is_ident("cfg_attr") {
-                cfg_attr_derive_paths(attr)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect()
-}
-
-/// The `derive(..)` items of `cfg_attr(p, ..)` when `p` is not known false.
-fn cfg_attr_derive_paths(attr: &syn::Attribute) -> Vec<syn::Path> {
-    let Ok((predicate, metas)) = attr.parse_args_with(cfg_attr_parts) else {
-        return Vec::new();
-    };
-    if statically_false(&predicate) {
-        return Vec::new();
-    }
-    metas
-        .iter()
-        .filter(|meta| meta.path().is_ident("derive"))
-        .flat_map(|meta| {
+        .filter(|attr| attr.path().is_ident("derive"))
+        .flat_map(|attr| paths(attr.parse_args_with(DerivePaths::parse_terminated)));
+    let under_cfg_attr = cfg_attr_metas(attrs)
+        .into_iter()
+        .filter(|(predicate, meta)| meta.path().is_ident("derive") && !statically_false(predicate))
+        .flat_map(|(_, meta)| {
             meta.require_list().map_or_else(
                 |_| Vec::new(),
                 |list| paths(list.parse_args_with(DerivePaths::parse_terminated)),
             )
-        })
-        .collect()
-}
-
-/// The predicate and the items of `cfg_attr(predicate, items..)`.
-fn cfg_attr_parts(
-    input: ParseStream<'_>,
-) -> syn::Result<(Predicate, Punctuated<syn::Meta, syn::Token![,]>)> {
-    let predicate: Predicate = input.parse()?;
-    input.parse::<syn::Token![,]>()?;
-    Ok((predicate, Punctuated::parse_terminated(input)?))
+        });
+    plain.chain(under_cfg_attr).collect()
 }
 
 /// The paths of a parsed derive list (an unparseable one derives nothing).
