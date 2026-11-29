@@ -790,45 +790,16 @@ public class VesperaProxyController {
             ProxyServletResponse response, ProxyExchange exchange) {
         byte[] wireReq = VesperaBridge.encodeRequest(
                 appName, method, path, query, headers, body);
-        DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.newAsyncResult(response);
-        final String requestId = exchange.requestId;
         final long cap = javaResponseCap(maxBufferedResponseBytes);
         CompletableFuture<byte[]> nativeResult = VesperaBridge.dispatch(wireReq);
-        // An async timeout answers the ProxyErrors 503 (newAsyncResult).
-        // Every end of the async request first closes the response to the
-        // executor-side entity build (it may still be running, and must not
-        // touch a response the container is completing or has recycled).
-        result.onTimeout(() -> {
-            response.closeAsync();
-            nativeResult.cancel(false);
-            exchange.complete(HttpStatus.SERVICE_UNAVAILABLE.value(), response.panicked());
-        });
-        result.onError(failure -> {
-            response.closeAsync();
-            nativeResult.cancel(false);
-            AsyncProxyResponses.reportAsyncError(exchange, failure, response.panicked());
-        });
-        // Any other end of the async request (a no-op once the result is in).
-        result.onCompletion(() -> {
-            response.closeAsync();
-            nativeResult.cancel(false);
-        });
-        nativeResult
-                .thenApplyAsync(
-                        wireResp -> ProxyExchange.withMdc(requestId,
-                                () -> AsyncProxyResponses.buildCappedAsyncResponseEntity(wireResp, method, cap, response)),
-                        asyncResponseExecutor)
-                // The async executor uses AbortPolicy (NOT CallerRunsPolicy):
-                // under saturation the heavy wire response build must NOT run on
-                // the thread that completed the native future — that is a Rust
-                // Tokio worker, and stealing it degrades native dispatch
-                // throughput (the documented "no heavy continuations on Tokio
-                // workers" contract). A rejected submission surfaces here as a
-                // RejectedExecutionException; translate it to a clean 503
-                // backpressure signal instead of an opaque 500.
-                .whenComplete((resp, ex) -> AsyncProxyResponses.settle(
-                        result, exchange, response, resp, ex));
-        return result;
+        // The response entity is built on the ASYNC executor (AbortPolicy, NOT
+        // CallerRunsPolicy: under saturation the heavy wire build must NOT run on
+        // the thread that completed the native future — a Rust Tokio worker, and
+        // stealing it degrades native dispatch throughput, the documented "no
+        // heavy continuations on Tokio workers" contract). A rejected submission
+        // surfaces as RejectedExecutionException and maps to a clean 503.
+        return AsyncProxyResponses.awaitNative(nativeResult, asyncResponseExecutor,
+                response, exchange, method, cap);
     }
 
     /**

@@ -79,7 +79,7 @@ class NativeExtractionSweepTest {
     }
 
     @Test
-    void byPathRemovalTakesOnlyOwnedOldFilesThenTheDirectory() throws IOException {
+    void byPathRemovalDeletesOwnedFilesOfAnOldDirectoryThenTheDirectory() throws IOException {
         Path fresh = Files.createTempDirectory("vespera-native-sweep-path-");
         try {
             Path copy = Files.writeString(fresh.resolve("demo.dll"), "x");

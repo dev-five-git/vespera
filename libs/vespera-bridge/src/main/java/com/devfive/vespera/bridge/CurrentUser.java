@@ -27,8 +27,8 @@ import java.util.Locale;
  *       — the kernel's answer (the process's effective uid), no file
  *       created;</li>
  *   <li>the owner of a probe file created in {@code java.io.tmpdir} (sticky
- *       {@code /tmp}, or a per-user temp directory on macOS / Windows: no
- *       other user can replace it);</li>
+ *       {@code /tmp}, a per-user temp directory on macOS, or on Windows one
+ *       whose ACL keeps other users out: see {@link #trustedTmpdir});</li>
  *   <li>{@code user.name} looked up by the file system's principal lookup
  *       service;</li>
  * </ol>
@@ -166,12 +166,14 @@ final class CurrentUser {
      * {@code self} (the process's identity, {@code null} when unknown: then
      * untrusted) and not group/other-writable unless sticky. A directory
      * another user owns is never trusted, even when it is 0755: its owner can
-     * rename the probe before it is read. Non-POSIX file systems keep the
-     * per-user temp directory default.
+     * rename the probe before it is read. Non-POSIX file systems trust it only
+     * when {@code self} owns it and its ACL passes the extraction-directory
+     * rule ({@link VesperaNativeLoader#aclTrustedFor}): an overridden
+     * {@code java.io.tmpdir} that another user can write to is refused.
      */
     static boolean trustedTmpdir(Path dir, UserPrincipal self) throws IOException {
         if (!VesperaNativeLoader.posixSupported(dir)) {
-            return true;
+            return aclTrustedTmpdir(dir, self);
         }
         PosixFileAttributes attrs = Files.readAttributes(dir, PosixFileAttributes.class);
         if (!attrs.isDirectory()) {
@@ -184,6 +186,19 @@ final class CurrentUser {
         boolean shared = attrs.permissions().contains(PosixFilePermission.GROUP_WRITE)
                 || attrs.permissions().contains(PosixFilePermission.OTHERS_WRITE);
         return self != null && self.equals(attrs.owner()) && (!shared || sticky);
+    }
+
+    /**
+     * Non-POSIX {@link #trustedTmpdir}: a real directory owned by {@code self}
+     * whose ACL grants no write-like right to anyone else (SYSTEM and
+     * Administrators aside). Unknown {@code self} is untrusted.
+     */
+    private static boolean aclTrustedTmpdir(Path dir, UserPrincipal self) throws IOException {
+        if (self == null || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        return self.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
+                && VesperaNativeLoader.aclTrustedFor(dir, self, self);
     }
 
     /** The sticky bit, read through the {@code unix} view (absent on some file systems: not sticky). */

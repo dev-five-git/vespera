@@ -509,6 +509,23 @@ final class VesperaNativeLoader {
     }
 
     /**
+     * Whether the ACL of {@code dir} (owned by {@code owner}) grants write-like
+     * rights to no principal but the owner, {@code me}, {@code SYSTEM} and
+     * {@code Administrators}: the {@link #requireOwnedAclDirectory} rule as a
+     * predicate, for {@link CurrentUser} to judge a non-POSIX temp directory.
+     */
+    static boolean aclTrustedFor(Path dir, UserPrincipal owner, UserPrincipal me) throws IOException {
+        AclFileAttributeView acl =
+                Files.getFileAttributeView(dir, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (acl == null) {
+            return false;
+        }
+        Set<UserPrincipal> trusted = trustedPrincipals(dir, owner, me);
+        return aclProblem(acl.getAcl(), p -> trusted.contains(p) || isWellKnownAdmin(p),
+                parentAcl(dir)) == null;
+    }
+
+    /**
      * The ACL of {@code dir}'s parent, against which {@link #aclProblem} tells
      * an inherited entry from an explicit one. An unreadable parent yields no
      * entries, so every entry then counts as explicit (the strict reading).

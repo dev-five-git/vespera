@@ -505,7 +505,7 @@ curl -H "X-Vespera-App: admin" http://localhost:8080/dashboard
 curl -H "X-Vespera-App: public" http://localhost:8080/info
 ```
 
-Each app's URLs are independent — the same `/users` path can mean different things in `admin` vs `public` apps.  Unknown app names return `404`; invalid app names (special characters, > 64 bytes) return `400`.
+Each app's URLs are independent — the same `/users` path can mean different things in `admin` vs `public` apps.  Unknown app names return `404`. Invalid app names (special characters, > 64 bytes) return `400` only when app selection is unrestricted; with `vespera.bridge.exposed-apps` set, any name outside the allowlist (invalid ones included) is answered `404` by the proxy before dispatch.
 
 ### Security: the app header is client-controlled
 
@@ -541,6 +541,8 @@ Spring MVC answers every CORS **preflight** (`OPTIONS` with `Origin` and `Access
 | `spring` | Answered by Spring MVC (`WebMvcConfigurer#addCorsMappings`, `@CrossOrigin`) or Spring Security `http.cors()` — the pre-0.6 behaviour. On WebFlux: `WebFluxConfigurer#addCorsMappings` (applied by `VesperaReactiveHandlerMapping`; a disallowed origin gets `403`) or a `CorsWebFilter` | A Rust header is dropped when Spring already set it |
 
 **Java endpoints keep their own CORS.** With `rust`, a preflight is routed to Rust only when Rust would also serve the actual request. The bridge asks the application's other handler mappings which handler `Access-Control-Request-Method` + the same path would reach. When that handler is a Java one (a `@RestController` with `@CrossOrigin` at `/java/x`, a router function, an actuator endpoint), or a Java mapping rejects the request (for example `405`), Spring answers the preflight with that handler's CORS configuration. Rust paths are unchanged. The same rule applies to the servlet `VesperaPreflightHandlerMapping` and the WebFlux `VesperaReactivePreflightFilter`. It holds only when they are context beans (the autoconfigured ones are). Built by hand outside a context, they route every owned preflight to Rust.
+
+**Interceptors do not run on a Rust preflight.** A preflight routed to Rust is answered by the proxy handler alone, so `HandlerInterceptor`s registered through `WebMvcConfigurer#addInterceptors` run for the actual request but not for its preflight. Preflights carry no credentials, so keep authentication in the Spring Security filter chain (which does see `OPTIONS`) or in the Rust handler. A preflight that Spring answers keeps its interceptors.
 
 With `rust`, do not also configure Spring CORS for proxied paths, and do not enable Spring Security's `http.cors()` (its `CorsFilter` answers preflights before they reach Spring MVC). Without a CORS layer in Rust, a preflight gets whatever the router answers for `OPTIONS` (axum: `405` for a route without an `OPTIONS` handler).
 
@@ -734,10 +736,12 @@ a grown pooled buffer — **the handler is not re-run**, whatever
 (hard ceilings); an entry lives 30 s unless it is redeemed, and a live
 entry is never evicted early.  A fresh overflow past a ceiling is answered
 with a retryable `503` wire (the handler already ran for it, so the caller
-retries the whole request).  Only a
-response beyond the pool cap or a `text/event-stream` response throws
-`BufferTooSmallException(requiredSize)` (the stash entry is released);
-the Spring proxy streams those from the stash instead.
+retries the whole request).  A response beyond the pool cap or a
+`text/event-stream` response is kept in the stash: the Spring proxy path
+(`keepStash`) throws `StashedOverflowException` (a `BufferTooSmallException`
+subclass, carrying `requiredSize`) and streams it from the stash.  Only the
+non-keeping variant releases the stash entry and throws a plain
+`BufferTooSmallException(requiredSize)`.
 
 The fastest variant skips the intermediate wire `byte[]` entirely —
 `dispatchDirectPooled(appName, method, path, query, headers, body,

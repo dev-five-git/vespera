@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
@@ -695,7 +696,7 @@ class VesperaNativeLoaderTest {
     }
 
     @Test
-    void freshDirectoriesAreSweptWhenOldAndTheirFilesAreUnlocked() throws Exception {
+    void freshDirectoriesAreSweptWhenOldAndHoldOnlyFilesTheSweepOwns() throws Exception {
         Path tmp = Files.createTempDirectory("vespera-native-sweep-");
         try {
             long now = System.currentTimeMillis();
@@ -703,22 +704,48 @@ class VesperaNativeLoaderTest {
             // An old fresh directory with one copy inside (a JVM that exited).
             Path stale = Files.createDirectories(tmp.resolve("vespera-native-4711"));
             Path staleDll = Files.writeString(stale.resolve("demo.dll"), "x");
-            // A copy that cannot be deleted (Windows: loaded by a live JVM) stands in as a file
-            // inside a subdirectory: the delete is refused, so the directory must stay.
-            Path locked = Files.createDirectories(tmp.resolve("vespera-native-4712"));
-            Files.writeString(Files.createDirectories(locked.resolve("still-in-use")).resolve("held"), "x");
+            // A subdirectory inside is never a copy the sweep deletes (only regular files it
+            // owns are), so the directory that holds it stays.
+            Path nested = Files.createDirectories(tmp.resolve("vespera-native-4712"));
+            Files.writeString(Files.createDirectories(nested.resolve("still-in-use")).resolve("held"), "x");
             Path young = Files.createDirectories(tmp.resolve("vespera-native-4713"));
             Path foreign = Files.createDirectories(tmp.resolve("vespera-native-notes"));
-            for (Path p : new Path[] {stale, staleDll, locked, foreign}) {
+            for (Path p : new Path[] {stale, staleDll, nested, foreign}) {
                 Files.setLastModifiedTime(p, old);
             }
 
             assertEquals(1, NativeExtractionSweep.sweep(tmp, now));
             assertTrue(Files.notExists(stale), "the old fresh directory and its copy are removed");
-            assertTrue(Files.isDirectory(locked), "a directory that still holds something stays");
+            assertTrue(Files.isDirectory(nested), "a directory that still holds a subdirectory stays");
             assertTrue(Files.isDirectory(young), "a young directory is left to its JVM");
             assertTrue(Files.isDirectory(foreign), "a name that is not a fresh extraction is left");
             assertEquals(0, NativeExtractionSweep.sweep(tmp.resolve("missing"), now));
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
+    @Test
+    void aRefusedFileDeleteKeepsItsFreshDirectoryPosix() throws Exception {
+        assumeTrue(posix(), "POSIX file permissions required");
+        Path tmp = Files.createTempDirectory("vespera-native-refused-");
+        try {
+            long now = System.currentTimeMillis();
+            FileTime old = FileTime.fromMillis(now - VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS - 1000);
+            Path stale = Files.createDirectories(tmp.resolve("vespera-native-4721"));
+            Path dll = Files.writeString(stale.resolve("demo.dll"), "x");
+            Files.setLastModifiedTime(stale, old);
+            // Without write permission on the directory no file in it can be deleted.
+            Files.setPosixFilePermissions(stale, PosixFilePermissions.fromString("r-xr-xr-x"));
+            try {
+                assumeFalse(Files.isWritable(stale), "root can delete anything: nothing is refused");
+                assertEquals(0, NativeExtractionSweep.sweep(tmp, now),
+                        "the directory is not removed while its file is held");
+                assertTrue(Files.exists(dll), "a refused file delete leaves the file in place");
+                assertTrue(Files.isDirectory(stale), "the directory survives with its file");
+            } finally {
+                Files.setPosixFilePermissions(stale, PosixFilePermissions.fromString("rwx------"));
+            }
         } finally {
             deleteTree(tmp);
         }
