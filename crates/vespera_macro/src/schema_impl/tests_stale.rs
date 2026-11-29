@@ -595,3 +595,97 @@ fn generator_outside_the_module_keeps_the_variant(
     bump_epoch();
     assert_eq!(super::stale::left_its_module(&stored), left);
 }
+
+/// R55-SM0-3 (a) / R55-SM0-1: an item moved from `mod a` into `mod b`, beside a
+/// same-named twin in `mod c`. `mod a` no longer declares the name, so its
+/// variant has left and resolves to nothing; the twin and the moved item
+/// still resolve. Dropping `a`'s record on the move made `a`'s stale variant
+/// resolve (the stale definition was documented).
+#[test]
+fn item_moved_to_another_module_leaves_its_variant_beside_a_twin() {
+    const DEFINITION: &str = "pub struct Moved { x: u8 }";
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod pair;\n").unwrap();
+    let pair = src.join("pair.rs");
+    std::fs::write(
+        &pair,
+        "pub mod a {\n    pub struct Moved { x: u8 }\n}\npub mod c {\n    pub struct Moved { x: u8 }\n}\n",
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    bump_epoch();
+
+    let metadata = |line: usize| {
+        StructMetadata::new("Moved".to_string(), DEFINITION.to_string())
+            .with_source_identity(format!("{}::Moved@{line}:16", pair.display()))
+    };
+    let module = |name: &str| ["crate", "pair", name].map(String::from);
+    assert!(register_schema("Moved".to_string(), metadata(2)).is_ok());
+    assert!(register_schema("Moved".to_string(), metadata(5)).is_ok());
+
+    std::fs::write(
+        &pair,
+        "pub mod a {}\npub mod b {\n    pub struct Moved { x: u8 }\n}\npub mod c {\n    pub struct Moved { x: u8 }\n}\n",
+    )
+    .unwrap();
+    bump_epoch();
+    assert!(register_schema("Moved".to_string(), metadata(3)).is_ok());
+
+    assert!(variants::in_module("Moved", &module("a")).is_none());
+    assert!(variants::in_module("Moved", &module("b")).is_some());
+    assert!(variants::in_module("Moved", &module("c")).is_some());
+}
+
+/// R55-SM0-3 (b) / R55-SM0-1: a `schema_type!` DTO in `mod a` is removed while
+/// `mod b` derives the same name. The DTO has left `mod a` (its invocation is
+/// gone), and `left_its_module` says so for its record. Dropping `a`'s
+/// generated record on `b`'s registration made that answer "not left", so the
+/// removed DTO's variant kept resolving.
+#[test]
+fn schema_type_removed_beside_a_same_named_derive_has_left_its_module() {
+    const DEFINITION: &str = "struct User { id: i32 }";
+    // `mod c` declares a plain `User` too: with one textual declaration the
+    // second registration reads as the first item moved (`is_same_item_moved`).
+    const TWIN: &str = "pub mod c {\n    pub struct User { id: i32 }\n}\n";
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod pair;\n").unwrap();
+    let pair = src.join("pair.rs");
+    std::fs::write(
+        &pair,
+        format!(
+            "pub mod a {{\n    schema_type!(User from Model);\n}}\npub mod b {{\n    pub struct User {{ id: i32 }}\n}}\n{TWIN}"
+        ),
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    bump_epoch();
+
+    let metadata = |line: usize| {
+        StructMetadata::new("User".to_string(), DEFINITION.to_string())
+            .with_source_identity(format!("{}::User@{line}:15", pair.display()))
+    };
+    let dto = StructMetadata {
+        source_identity: Some(format!("{}::User@2:15", pair.display())),
+        ..StructMetadata::new("User".to_string(), String::new())
+    };
+    assert!(register_schema("User".to_string(), metadata(2)).is_ok());
+    assert!(register_schema("User".to_string(), metadata(5)).is_ok());
+    assert!(!super::stale::left_its_module(&dto));
+
+    // The same lines: `mod a` keeps its braces and loses the invocation.
+    std::fs::write(
+        &pair,
+        format!(
+            "pub mod a {{\n    // User was removed\n}}\npub mod b {{\n    pub struct User {{ id: i32 }}\n}}\n{TWIN}"
+        ),
+    )
+    .unwrap();
+    bump_epoch();
+    assert!(register_schema("User".to_string(), metadata(5)).is_ok());
+
+    assert!(super::stale::left_its_module(&dto));
+}

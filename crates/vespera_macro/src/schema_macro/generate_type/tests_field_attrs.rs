@@ -131,3 +131,25 @@ fn ignored_metadata_is_an_explicit_name(#[case] input: &str, #[case] rust_ident:
     assert!(metadata.explicit_schema_name);
     assert_eq!(metadata.rust_ident.as_deref(), rust_ident);
 }
+
+/// R55-SM5-L1 (B): `pick = ["r#type"]` names the field whose serde JSON name is
+/// `r#type` (`rename = "r#type"`), as the listing spells it. The written
+/// spelling reaches `select`, which reads the `r#` for Rust identifiers only,
+/// so the name selects its field instead of being refused as unknown.
+#[test]
+fn pick_of_a_raw_json_name_selects_its_field() {
+    let storage = HashMap::from([(
+        "Raw".to_string(),
+        StructMetadata::new(
+            "Raw".to_string(),
+            "pub struct Raw { #[serde(rename = \"r#type\")] pub kind: i32, pub id: i32 }"
+                .to_string(),
+        ),
+    )]);
+    let input: SchemaTypeInput = syn::parse_str(r#"Dto from Raw, pick = ["r#type"]"#).unwrap();
+    let (tokens, _) = generate_schema_type_code(&input, &storage).unwrap();
+    let file: syn::File = syn::parse2(tokens).unwrap();
+    let code = prettyplease::unparse(&file);
+    assert!(code.contains("kind: i32"), "{code}");
+    assert!(!code.contains("id: i32"), "{code}");
+}
