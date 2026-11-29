@@ -247,9 +247,13 @@ pub fn extract_schema_ref_override(attrs: &[syn::Attribute]) -> Option<(String, 
         }
         if meta.path.is_ident("nullable") {
             // Bare `nullable` is true; `nullable = <bool>` takes its value, so
-            // `nullable = false` is not nullable.
+            // `nullable = false` is not nullable. Any other value is ignored,
+            // as the main `#[schema]` parser ignores it, and the walk goes on.
             let value = match meta.value() {
-                Ok(value) => value.parse::<syn::LitBool>()?.value,
+                Ok(value) => matches!(
+                    value.parse::<syn::Expr>()?,
+                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(lit), .. }) if lit.value
+                ),
                 Err(_) => true,
             };
             nullable |= value;
@@ -457,6 +461,14 @@ mod tests {
         Some(("User", false))
     )]
     #[case::nullable_true_value(r#"#[schema(nullable = true, ref = "User")]"#, Some(("User", true)))]
+    #[case::malformed_nullable_keeps_the_ref(
+        r#"#[schema(nullable = "yes", ref = "User")]"#,
+        Some(("User", false))
+    )]
+    #[case::malformed_nullable_then_bare(
+        r#"#[schema(nullable = 1, ref = "User")] #[schema(nullable)]"#,
+        Some(("User", true))
+    )]
     #[case::nullable_false_then_bare(
         r#"#[schema(ref = "User", nullable = false)] #[schema(nullable)]"#,
         Some(("User", true))

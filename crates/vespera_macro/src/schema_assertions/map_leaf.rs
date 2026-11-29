@@ -150,7 +150,12 @@ fn flatten_use_tree(
         syn::UseTree::Rename(rename) => out.push((
             prefix.clone(),
             Binding::Rename {
-                name: rename.ident.to_string(),
+                // `a::{self as b}` renames the module `a` itself.
+                name: if rename.ident == "self" {
+                    prefix.last().cloned().unwrap_or_else(|| "self".to_string())
+                } else {
+                    rename.ident.to_string()
+                },
                 alias: rename.rename.to_string(),
             },
         )),
@@ -244,6 +249,8 @@ mod tests {
     #[case::glob_of_user_prelude("use crate::prelude::*;", true)]
     #[case::prelude_re_export("mod prelude { pub use serde_json::Map; }", true)]
     #[case::crate_alias("use serde_json as sj; use sj::Map;", true)]
+    #[case::self_alias_in_group("use serde_json::{self as sj}; use sj::Map;", true)]
+    #[case::self_alias_of_re_export("use vespera::serde_json::{self as sj}; use sj::Map;", true)]
     #[case::re_exported_crate_alias("use vespera::serde_json as sj; use sj::Map;", true)]
     #[case::extern_crate_alias("extern crate serde_json as sj; use sj::Map;", true)]
     #[case::crate_alias_of_other_name("use serde_json as sj; use sj::Value;", false)]

@@ -420,6 +420,11 @@ enum FlatKind {
     /// Reads only its own keys but leaves them in the buffer (see
     /// [`FlatRead::Leaves`]); `known_keys` as there.
     Leaves { known_keys: bool },
+    /// Takes ONE of its keys (an externally tagged enum's variant key, or the
+    /// tag and content of an adjacently tagged one) and leaves the rest of
+    /// the buffer: under `deny_unknown_fields` the request view lists those
+    /// keys (see `struct_schema::flatten`).
+    Variant,
 }
 
 /// The [`FlatKind`] of every documented item whose flattened form reads every
@@ -549,7 +554,7 @@ impl FlatKinds {
             return Some(FlatKind::Map);
         }
         match flat_read(item) {
-            FlatRead::Takes => None,
+            FlatRead::Takes => matches!(item, syn::Item::Enum(_)).then_some(FlatKind::Variant),
             FlatRead::Leaves { known_keys } => Some(FlatKind::Leaves { known_keys }),
             FlatRead::Through(ty) => self.type_kind(ty),
         }

@@ -130,10 +130,90 @@ pub(super) fn struct_definition_keyed(
         concrete.push(ty);
     }
     let concrete: Vec<&Type> = concrete.iter().collect();
+    let substitute = |ty: &Type| substitute_type(ty, &names, &concrete);
     for field in &mut struct_item.fields {
-        field.ty = substitute_type(&field.ty, &names, &concrete);
+        field.ty = substitute(&field.ty);
+        substitute_attr_types(&mut field.attrs, &substitute);
     }
+    substitute_attr_types(&mut struct_item.attrs, &substitute);
     Some((key, struct_item))
+}
+
+/// Substitutes the type parameters inside the `#[schema(value_type = T)]` and
+/// container `#[serde(from = "T" | try_from = "T" | into = "T")]` attributes of
+/// a generic definition, so the instance a walk reads documents its concrete
+/// types (`Key<u64>` with `from = "(T, String)"` reads `(u64, String)`).
+/// Other attribute keys are left as they are.
+fn substitute_attr_types(attrs: &mut [syn::Attribute], substitute: &impl Fn(&Type) -> Type) {
+    for attr in attrs {
+        if let syn::Meta::List(list) = &mut attr.meta
+            && (list.path.is_ident("schema") || list.path.is_ident("serde"))
+        {
+            list.tokens = substitute_attr_tokens(list.tokens.clone(), substitute);
+        }
+    }
+}
+
+/// [`substitute_attr_types`] over one attribute's token list.
+fn substitute_attr_tokens(
+    tokens: proc_macro2::TokenStream,
+    substitute: &impl Fn(&Type) -> Type,
+) -> proc_macro2::TokenStream {
+    use proc_macro2::{Literal, TokenTree};
+    use quote::ToTokens;
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out = proc_macro2::TokenStream::new();
+    let mut index = 0;
+    while index < trees.len() {
+        let key = match &trees[index] {
+            TokenTree::Ident(key) if key == "value_type" => Some(key),
+            TokenTree::Ident(key) if key == "from" || key == "try_from" || key == "into" => {
+                Some(key)
+            }
+            _ => None,
+        };
+        let is_assign =
+            matches!(trees.get(index + 1), Some(TokenTree::Punct(eq)) if eq.as_char() == '=');
+        if let (Some(key), true) = (key, is_assign) {
+            let value = index + 2;
+            if key == "value_type" {
+                // A type runs to the next comma outside its angle brackets.
+                let mut end = value;
+                let mut depth = 0_usize;
+                while let Some(tree) = trees.get(end) {
+                    match tree {
+                        TokenTree::Punct(punct) if punct.as_char() == '<' => depth += 1,
+                        TokenTree::Punct(punct) if punct.as_char() == '>' => {
+                            depth = depth.saturating_sub(1);
+                        }
+                        TokenTree::Punct(punct) if punct.as_char() == ',' && depth == 0 => break,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let ty_tokens: proc_macro2::TokenStream =
+                    trees[value..end].iter().cloned().collect();
+                if let Ok(ty) = syn::parse2::<Type>(ty_tokens) {
+                    out.extend([trees[index].clone(), trees[index + 1].clone()]);
+                    out.extend(quote::ToTokens::to_token_stream(&substitute(&ty)));
+                    index = end;
+                    continue;
+                }
+            } else if let Some(TokenTree::Literal(literal)) = trees.get(value)
+                && let Ok(text) = syn::parse2::<syn::LitStr>(literal.to_token_stream())
+                && let Ok(ty) = text.parse::<Type>()
+            {
+                out.extend([trees[index].clone(), trees[index + 1].clone()]);
+                let rewritten = quote::ToTokens::to_token_stream(&substitute(&ty)).to_string();
+                out.extend([TokenTree::Literal(Literal::string(&rewritten))]);
+                index = value + 1;
+                continue;
+            }
+        }
+        out.extend([trees[index].clone()]);
+        index += 1;
+    }
+    out
 }
 
 /// The use-site argument of each type parameter of `generics`, in declaration
@@ -410,5 +490,25 @@ mod tests {
         assert_eq!(s.ref_path, Some("#/components/schemas/User".to_string()));
         assert_eq!(s.nullable, Some(true));
         assert_eq!(s.schema_type, None);
+    }
+
+    #[test]
+    fn value_type_generic_arguments_substitute_up_to_the_next_key() {
+        // The `,` inside `HashMap<String, T>` is nested; the one after it ends the type.
+        let defs = HashMap::from([(
+            "Paged",
+            "pub struct Paged<T> { #[schema(value_type = HashMap<String, T>, any)] pub page: String }",
+        )]);
+        let ty: Type = syn::parse_str("Paged<u64>").unwrap();
+        let (_, item) = struct_definition_keyed(&ty, &defs).unwrap();
+        let field = item.fields.iter().next().unwrap();
+        let value_type = extract_schema_constraints(&field.attrs)
+            .value_type
+            .unwrap()
+            .0;
+        assert_eq!(
+            quote::quote!(#value_type).to_string(),
+            quote::quote!(HashMap<String, u64>).to_string()
+        );
     }
 }

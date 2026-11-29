@@ -5,7 +5,7 @@
 //! names: a `Schema` type of the same name in another module must not hide a
 //! non-`Schema` type that a handler actually uses.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use syn::{Meta, Token, punctuated::Punctuated};
 
@@ -47,15 +47,23 @@ fn derive_names_schema(list: &syn::MetaList) -> bool {
 }
 
 /// The names of the structs and enums `ast` declares that do not derive
-/// `Schema` in their own declaration.
+/// `Schema`. A name counts only when EVERY same-named top-level declaration
+/// lacks `Schema`: without cfg evaluation, a `#[cfg]` twin that derives
+/// `Schema` (the other side of `#[cfg(feature)] struct Body` / `#[cfg(not(..))]
+/// struct Body`) may be the one the handler uses, so it must not be rejected.
 pub(super) fn non_schema_type_names(ast: &syn::File) -> HashSet<String> {
-    ast.items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Struct(s) if !declares_schema(&s.attrs) => Some(s.ident.to_string()),
-            syn::Item::Enum(e) if !declares_schema(&e.attrs) => Some(e.ident.to_string()),
-            _ => None,
-        })
+    let mut has_schema: HashMap<String, bool> = HashMap::new();
+    for item in &ast.items {
+        let (ident, attrs) = match item {
+            syn::Item::Struct(s) => (&s.ident, &s.attrs),
+            syn::Item::Enum(e) => (&e.ident, &e.attrs),
+            _ => continue,
+        };
+        *has_schema.entry(ident.to_string()).or_insert(false) |= declares_schema(attrs);
+    }
+    has_schema
+        .into_iter()
+        .filter_map(|(name, schema)| (!schema).then_some(name))
         .collect()
 }
 
@@ -77,6 +85,22 @@ mod tests {
     fn schema_derive_is_read_from_the_declaration(#[case] src: &str, #[case] schema: bool) {
         let item: syn::ItemStruct = syn::parse_str(src).expect("struct parses");
         assert_eq!(declares_schema(&item.attrs), schema, "{src}");
+    }
+
+    #[test]
+    fn non_schema_name_needs_every_same_named_declaration_to_lack_schema() {
+        let ast: syn::File = syn::parse_quote! {
+            #[cfg(feature = "v2")] #[derive(Schema)] pub struct Body { pub a: i32 }
+            #[cfg(not(feature = "v2"))] #[derive(Deserialize)] pub struct Body { pub a: i32 }
+            #[derive(Deserialize)] pub struct Plain { pub a: i32 }
+            #[derive(Deserialize)] pub struct Twin { pub a: i32 }
+            #[derive(Schema)] pub struct Twin2 { pub a: i32 }
+            #[derive(Deserialize)] pub enum Twin { A }
+        };
+        assert_eq!(
+            non_schema_type_names(&ast),
+            HashSet::from(["Plain".to_string(), "Twin".to_string()])
+        );
     }
 
     #[test]

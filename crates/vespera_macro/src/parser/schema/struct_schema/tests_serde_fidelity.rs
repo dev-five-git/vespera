@@ -54,6 +54,17 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("Tree", "struct Tree<T> { v: T, kids: Vec<Tree<T>> }"),
     ("Shape", "enum Shape { Square(u8), Point }"),
     ("DataOnly", "enum DataOnly { Text(String), Bytes(String) }"),
+    (
+        "Adjacent",
+        r#"#[serde(tag = "t", content = "c")] enum Adjacent { A(u8), B(String) }"#,
+    ),
+    (
+        "Nested",
+        "struct Nested { id2: u8, #[serde(flatten)] data: DataOnly }",
+    ),
+    ("WrapData", "struct WrapData(DataOnly);"),
+    ("WrapNested", "struct WrapNested(Nested);"),
+    ("GenKind", "enum GenKind<T> { A(T), B(String) }"),
     ("UnitKind", "enum UnitKind { A, B }"),
     ("Wrapper", "struct Wrapper(Strict);"),
     ("Attrs", "struct Attrs(HashMap<String, u8>);"),
@@ -157,6 +168,33 @@ fn both_views(src: &str) -> String {
 #[case::flatten_closed_struct(
     "flatten_closed_struct",
     "struct Req { id: i32, #[serde(flatten)] strict: Strict }"
+)]
+// Round 47: a deny-closed request view lists the keys serde takes from a
+// flattened enum (one variant key, the tag and content of an adjacently tagged
+// one, or the variant keys of a struct flattening an enum).
+#[case::flatten_option_enum_outer_deny(
+    "flatten_option_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] data: Option<DataOnly> }"
+)]
+#[case::flatten_adjacent_enum_outer_deny(
+    "flatten_adjacent_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] adj: Adjacent }"
+)]
+#[case::flatten_nested_enum_outer_deny(
+    "flatten_nested_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] nested: Nested }"
+)]
+#[case::flatten_newtype_enum_outer_deny(
+    "flatten_newtype_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] w: WrapData }"
+)]
+#[case::flatten_newtype_nested_outer_deny(
+    "flatten_newtype_nested_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] w: WrapNested }"
+)]
+#[case::flatten_generic_enum_outer_deny(
+    "flatten_generic_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] g: GenKind<u8> }"
 )]
 #[case::flatten_closed_struct_outer_deny(
     "flatten_closed_struct_outer_deny",

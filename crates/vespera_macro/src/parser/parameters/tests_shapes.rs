@@ -223,3 +223,60 @@ fn parameter_shapes(#[case] name: &str, #[case] func_src: &str, #[case] path_par
         render(func_src, path_params)
     );
 }
+
+/// The JSON schema of every parameter `func_src` declares, by name.
+fn schemas_by_name(
+    func_src: &str,
+    path_params: &[&str],
+    definitions: &HashMap<&str, &str>,
+) -> HashMap<String, String> {
+    let func: syn::ItemFn = syn::parse_str(func_src).unwrap();
+    let known: HashSet<&str> = definitions.keys().copied().collect();
+    let path_params: Vec<String> = path_params.iter().map(|name| (*name).to_string()).collect();
+    let path_param_set: HashSet<&str> = path_params.iter().map(String::as_str).collect();
+    func.sig
+        .inputs
+        .iter()
+        .filter_map(|arg| {
+            parse_function_parameter(arg, &path_params, &path_param_set, &known, definitions)
+        })
+        .flatten()
+        .map(|param| {
+            (
+                param.name.clone(),
+                serde_json::to_string(&param.schema).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn generic_container_and_value_type_read_the_instance_arguments() {
+    // `from` names the instance's own arguments: `Key<u64>` reads `(u64, String)`.
+    let path_defs = HashMap::from([(
+        "Key",
+        r#"#[serde(from = "(T, String)")] pub struct Key<T> { pub unused: T }"#,
+    )]);
+    let path = schemas_by_name("fn f(p: Path<Key<u64>>) {}", &["id", "slug"], &path_defs);
+    assert!(path["id"].contains("\"integer\""), "{path:?}");
+    assert!(path["slug"].contains("\"string\""), "{path:?}");
+
+    // A field's `value_type = T` documents the instance's argument.
+    let query_defs = HashMap::from([(
+        "Paged",
+        "pub struct Paged<T> { #[schema(value_type = T)] pub page: String, pub size: u32 }",
+    )]);
+    let query = schemas_by_name("fn f(q: Query<Paged<u64>>) {}", &[], &query_defs);
+    assert!(query["page"].contains("\"integer\""), "{query:?}");
+
+    // A container `from = "Wire<T>"` on a query struct reads the instance's `Wire`.
+    let from_defs = HashMap::from([
+        (
+            "Filter",
+            r#"#[serde(from = "Wire<T>")] pub struct Filter<T> { pub unused: T }"#,
+        ),
+        ("Wire", "pub struct Wire<T> { pub limit: T }"),
+    ]);
+    let wired = schemas_by_name("fn f(q: Query<Filter<u32>>) {}", &[], &from_defs);
+    assert!(wired["limit"].contains("\"integer\""), "{wired:?}");
+}

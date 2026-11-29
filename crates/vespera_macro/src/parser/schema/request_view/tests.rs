@@ -456,8 +456,10 @@ fn flat_kinds_are_transitive() {
     assert_eq!(
         kinds_by_ident(&items),
         BTreeMap::from([
+            ("Adjacent".to_string(), FlatKind::Variant),
             ("Boxed".to_string(), FlatKind::Map),
             ("Clear".to_string(), FlatKind::Map),
+            ("E".to_string(), FlatKind::Variant),
             ("Flat".to_string(), leaves(true)),
             ("HasMap".to_string(), FlatKind::Map),
             ("Internal".to_string(), leaves(false)),
