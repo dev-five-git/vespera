@@ -749,8 +749,10 @@ fn float_some(kind: &str, v: f64, bound: Bound, key: &str) -> Result<TokenStream
     let nearest = v as f32;
     // A bound past `f32::MAX` (or below `f32::MIN`) casts to an infinity: the
     // validator would then reject every finite value, so it is refused with
-    // the integer path's "does not fit" wording.
-    if !nearest.is_finite() {
+    // the integer path's "does not fit" wording. The written bound is checked
+    // too: one just past `f32::MAX` still rounds to a finite `f32::MAX`, and
+    // the inward step would overshoot it to infinity.
+    if !nearest.is_finite() || !(f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(&v) {
         return Err(format!(
             "`{key} = {v}` does not fit the field type `f32` (range {}..={})",
             f32::MIN,

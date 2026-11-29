@@ -779,9 +779,19 @@ fn parse_servers_values(input: ParseStream) -> syn::Result<Vec<ServerConfig>> {
                 syn::parenthesized!(tuple_content in content);
                 let url: LitStr = tuple_content.parse()?;
                 let url_value = validate_server_url(&url)?;
+                // A trailing comma is allowed after the URL and after the
+                // description, as in the struct and array forms (R55-MR4-L1).
                 let description = if tuple_content.peek(syn::Token![,]) {
                     tuple_content.parse::<syn::Token![,]>()?;
-                    Some(tuple_content.parse::<LitStr>()?.value())
+                    if tuple_content.is_empty() {
+                        None
+                    } else {
+                        let description = tuple_content.parse::<LitStr>()?.value();
+                        if tuple_content.peek(syn::Token![,]) {
+                            tuple_content.parse::<syn::Token![,]>()?;
+                        }
+                        Some(description)
+                    }
                 } else {
                     None
                 };

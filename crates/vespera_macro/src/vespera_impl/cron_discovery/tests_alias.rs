@@ -236,6 +236,9 @@ fn parent_alias_imported_by_name_reaches_the_child(
 #[case::by_name("use super::job;", "job")]
 #[case::renamed("use super::job as j;", "j")]
 #[case::from_the_crate_root("use crate::job;", "job")]
+// Whitespace other than a space after the `use` keyword (R55-MR5-L1).
+#[case::after_a_newline("use\nsuper::job;", "job")]
+#[case::after_a_tab("use\tcrate::job;", "job")]
 fn parent_alias_imported_by_name_reaches_a_file_module(#[case] import: &str, #[case] attr: &str) {
     let krate = crate_with(&[
         ("lib.rs", "use vespera::cron as job;\nmod jobs;\n"),

@@ -154,6 +154,10 @@ fn float_bound_at_the_integer_edge_is_max_only(
 #[rstest]
 #[case::minimum_beyond_f32_max(1e300, Bound::Min, "minimum")]
 #[case::maximum_below_f32_min(-1e300, Bound::Max, "maximum")]
+// Just past the range: the nearest `f32` is still `f32::MAX`, so only the
+// written bound is out of range (R55-MR2-L1).
+#[case::minimum_just_past_f32_max(3.402_823_48e38, Bound::Min, "minimum")]
+#[case::maximum_just_past_f32_min(-3.402_823_48e38, Bound::Max, "maximum")]
 fn f32_bound_beyond_its_range_does_not_fit(
     #[case] value: f64,
     #[case] bound: Bound,

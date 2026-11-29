@@ -382,6 +382,24 @@ fn test_parse_servers_tuple_url_only() {
     assert!(servers[0].description.is_none());
 }
 
+/// R55-MR4-L1: a tuple server takes a trailing comma after the URL and after
+/// its description, as the struct and array forms do.
+#[rstest]
+#[case::url_only_trailing_comma("[(\"http://localhost:3000\",)]", None)]
+#[case::description_trailing_comma("[(\"http://localhost:3000\", \"dev\",)]", Some("dev"))]
+#[case::description_no_trailing_comma("[(\"http://localhost:3000\", \"dev\")]", Some("dev"))]
+fn test_parse_servers_tuple_trailing_comma(
+    #[case] servers: &str,
+    #[case] description: Option<&str>,
+) {
+    let tokens: proc_macro2::TokenStream = format!("servers = {servers}").parse().unwrap();
+    let input: AutoRouterInput = syn::parse2(tokens).unwrap();
+    let servers = input.servers.unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].url, "http://localhost:3000");
+    assert_eq!(servers[0].description.as_deref(), description);
+}
+
 #[test]
 fn test_parse_servers_invalid_url() {
     let tokens = quote::quote!(servers = "invalid-url");

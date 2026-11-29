@@ -15,7 +15,9 @@
 //! an enclosing scope (inline module, fn / impl / trait / const / static
 //! body, item or statement macro, or a `#[test]` / `#[tokio::test]` fn, which
 //! only `rustc --test` compiles), or a `mod` declaration on the module chain
-//! from the crate root (`src/lib.rs` / `src/main.rs`) to its file.
+//! from the crate root (`src/lib.rs` / `src/main.rs`) to its file, or a
+//! file's own inner `#![cfg(..)]` (it gates the whole file, and every `mod`
+//! a file declares under an inner `#![cfg(..)]` is gated as well).
 //! Predicates over features etc. are not interpreted: every build of one
 //! cargo invocation agrees on them.
 
@@ -207,6 +209,10 @@ impl TestScope {
         }) else {
             return false;
         };
+        // The file's own inner `#![cfg(test)]` gates it in every declaration.
+        if self.gated_mods_of(file).inner_test_only {
+            return true;
+        }
         let mut parent = src_dir.clone();
         for (depth, segment) in segments.iter().enumerate() {
             let declarers = declarers_at(&src_dir, &parent, depth);
@@ -366,10 +372,14 @@ impl TestScope {
             // Every declarer's `mod`s load their files in some build (ungated
             // ones in every build), whatever cfg text the file holds, so each
             // file that declares any `mod` is read.
-            if content.contains("mod")
+            if (content.contains("mod") || content.contains("cfg"))
                 && let Ok(ast) = syn::parse_file(content)
             {
-                gated_mod_paths(&ast.items, "", false, &mut gated);
+                // The inner `#![cfg(..)]` gates every `mod` the file declares,
+                // as an outer `cfg` on each would (`module_tree::declared_mods`).
+                let inner = attrs_test_only(&ast.attrs);
+                gated.inner_test_only = inner;
+                gated_mod_paths(&ast.items, "", inner, &mut gated);
             }
             gated
         })
@@ -389,6 +399,8 @@ struct GatedMods {
     chains: HashSet<String>,
     /// The ungated `mod`s loaded by their own name (`::`-joined as `chains`).
     open_chains: HashSet<String>,
+    /// The file's own inner `#![cfg(..)]` is test-only (the whole file is).
+    inner_test_only: bool,
 }
 
 /// The `#[path = ".."]` value of `attrs`.
@@ -970,3 +982,6 @@ mod tests_alias_twin;
 
 #[cfg(test)]
 mod tests_harness;
+
+#[cfg(test)]
+mod tests_inner_attr;
