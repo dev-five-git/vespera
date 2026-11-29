@@ -40,7 +40,9 @@ pub struct CreateUser {
 
 // 2. Route handlers — MUST be `pub async fn`.
 #[vespera::route(get, path = "/{id}", tags = ["users"])]
-pub async fn get_user(Path(id): Path<u32>) -> Json<CreateUser> { /* ... */ }
+pub async fn get_user(Path(id): Path<u32>) -> Json<CreateUser> {
+    Json(CreateUser { name: format!("user{id}"), email: format!("user{id}@example.com") })
+}
 
 // 3. Validated extractor → automatic 422 on bad input.
 #[vespera::route(post, tags = ["users"])]
@@ -756,9 +758,19 @@ pub async fn get_user(Path(id): Path<i32>, State(db): State<DbPool>) -> Json<Use
 #[vespera::route(patch, path = "/{id}")]
 pub async fn patch_user(
     Path(id): Path<i32>,
+    State(db): State<DbPool>,
     Json(patch): Json<UserPatch>,  // All fields are Option<T>
 ) -> Json<UserResponse> {
-    // Apply partial update...
+    let user = User::find_by_id(id).one(&db).await.unwrap().unwrap();
+    let mut active = user.into_active_model();
+    if let Some(name) = patch.name {
+        active.name = Set(name);
+    }
+    if let Some(email) = patch.email {
+        active.email = Set(email);
+    }
+    let updated = active.update(&db).await.unwrap();
+    Json(updated.into())  // From impl handles conversion
 }
 ```
 
