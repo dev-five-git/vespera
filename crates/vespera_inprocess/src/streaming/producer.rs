@@ -172,12 +172,13 @@ type RequestFrame = Result<Bytes, StreamAbort>;
 /// response header has not been committed yet.
 pub struct ChannelBody {
     pub(super) rx: Option<tokio::sync::mpsc::Receiver<RequestFrame>>,
-    /// One-shot producer slot: `Some` until the first `poll_frame` lazily
-    /// spawns the producer task, then permanently `None`. `Option::take`
-    /// on this field is the same atomic transition that the prior
-    /// `Option<RequestProducer>` provided, so the lazy-start semantics
-    /// (channel + producer NOT created until the handler polls the body)
-    /// are preserved.
+    /// One-shot producer slot: `Some` until the producer is started or given
+    /// up, then `None` for good. The first `poll_frame` that gets as far as
+    /// the channel lazily spawns the producer task and takes the slot. An
+    /// inline pull (`inline_pull.rs`) that reports `End` or `Error`, an inline
+    /// chunk that trips the request cap, and `abandon()` clear it too.
+    /// `Option::take` is that one-shot transition, so the lazy-start semantics
+    /// (channel + producer NOT created until the handler polls the body) hold.
     pub(super) pull_chunk: Option<PullChunk>,
     /// Product-capped channel capacity (chunk_bytes * slots <= 64 MiB)
     /// so a large configured chunk size can't multiply with the channel

@@ -77,7 +77,11 @@ pub enum TypedMultipartError {
         /// The configured maximum number of fields.
         limit_fields: usize,
     },
-    /// A catch-all for other errors during multipart processing.
+    /// A catch-all for other errors during multipart processing (temp-file
+    /// create / reopen / write / flush). Its response is the generic `500`
+    /// without the source; with the `tracing` feature the source is reported
+    /// as an ERROR event on target `vespera::multipart` when the error becomes
+    /// a response, without the feature it is not reported at all.
     Other {
         /// Description of the error.
         source: String,
@@ -366,6 +370,28 @@ impl TypedMultipartError {
 /// (axum's `MultipartError` text never carries the body's contents).
 const MULTIPART_INTERNAL_ERROR_MSG: &str = "internal error while processing multipart request";
 
+/// Server-side report of an `Other` failure (temp-file create / reopen /
+/// write / flush, e.g. a full disk): with the `tracing` feature an ERROR event
+/// on target `vespera::multipart` carries the source text, which the generic
+/// 500 body never does. Without the feature this is silent; the source then
+/// only reaches the caller through `Display`.
+#[cfg(feature = "tracing")]
+fn report_other(source: &str) {
+    #[cfg(test)]
+    OTHER_REPORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(source.to_owned());
+    ::tracing::error!(target: "vespera::multipart", "multipart internal error: {source}");
+}
+
+#[cfg(not(feature = "tracing"))]
+fn report_other(_source: &str) {}
+
+/// Unit-test capture of [`report_other`] (tracing builds only).
+#[cfg(all(test, feature = "tracing"))]
+pub(super) static OTHER_REPORTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Streams a multipart error's public message straight into the serializer
 /// with NO intermediate `String`: `Other` becomes [`MULTIPART_INTERNAL_ERROR_MSG`];
 /// every other (client-caused) variant streams its own `Display` via
@@ -404,6 +430,9 @@ struct MultipartErrorEnvelope<'a> {
 
 impl IntoResponse for TypedMultipartError {
     fn into_response(self) -> Response {
+        if let Self::Other { source } = &self {
+            report_other(source);
+        }
         let status = match &self {
             // Preserve the SOURCE rejection / stream status so an over-limit
             // multipart body surfaces as `413 Payload Too Large` (axum's body
