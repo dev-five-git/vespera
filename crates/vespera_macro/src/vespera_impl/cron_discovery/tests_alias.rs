@@ -473,3 +473,53 @@ fn renamed_cron_import_through_a_local_module_is_vespera(#[case] import: &str) {
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(&[("", "tick", "1 * * * * *")]));
 }
+
+/// R54-MR5-L1: a crate alias of another crate (`use other as v;`,
+/// `use other::{self as v};`, `use other::sub as v;`) is foreign, so
+/// `use v::cron as job;` through it names that crate's `cron` and is not a
+/// job. These run with the compiler's `--extern` list (the real build), so
+/// the foreign test is the extern one rather than the empty-list fallback.
+#[rstest]
+#[case::crate_alias_of_another_crate(
+    r#"use other as v; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::grouped_self_alias_of_another_crate(
+    r#"use other::{self as o}; use o::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::module_alias_of_another_crate(
+    r#"use other::sub as v; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::foreign_crate_alias_inherited_by_name(
+    r#"use other as v; mod jobs { use super::v; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+#[case::self_rename_of_a_foreign_crate_is_not_vespera(
+    r#"use other::{self as o}; #[o::cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+fn foreign_crate_alias_rename_is_not_vespera_cron(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}
+
+/// R54-MR5-L1 (real-build twin of `unknown_root_is_not_the_crate`): under the
+/// `--extern` list a first segment that no extern names and the module
+/// declares (`mod w;`) is this crate's, so its re-exported `cron` is vespera's.
+#[test]
+fn local_module_root_under_the_extern_list_is_the_crate() {
+    let _externs = with_other_extern();
+    let lib = "mod w;\nuse w::cron as job;\n#[job(\"1 * * * * *\")]\npub async fn tick() {}\n";
+    let krate = crate_with(&[("lib.rs", lib), ("w.rs", "pub use vespera::cron;\n")]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[("", "tick", "1 * * * * *")]));
+}
