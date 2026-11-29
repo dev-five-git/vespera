@@ -60,9 +60,10 @@ enum Scope {
 /// a record: a `struct User` in each of two fn bodies (SM0-L2), or two sibling
 /// modules (R34-SM-L1), keep their own. An item moved under the same identity
 /// into another module replaces its record instead of leaving a second one
-/// (SM0-L1). A moved item's record at its old position is dropped by [`record`]
-/// (R27-SM0-L3), so the map is bounded by the items the session has seen, not
-/// by the edits it has made.
+/// (SM0-L1). A moved item's record at its old position within its module is
+/// dropped by [`record`] (R27-SM0-L3); a record in another module stays for
+/// its variant (R55-SM0-1), so the map is bounded by the items the session has
+/// seen plus its cross-module moves, not by the edits it has made.
 pub(super) static FINGERPRINTS: LazyLock<Mutex<HashMap<String, Recorded>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -226,6 +227,12 @@ fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: 
 /// no declaration to check, so its older generated records are dropped only
 /// once the invocation that named them at that position is gone (SM0-L2); a
 /// deleted derive keeps its record, since it was never generated.
+///
+/// A record of the same name in ANOTHER inline module is kept, whatever that
+/// module declares now (R55-SM0-1): it is the variant of that module, and
+/// [`left_its_module`] needs the record to tell the variant left (a moved item
+/// with a same-named twin, a `schema_type!` removed while a sibling derives
+/// the name). Such records are not pruned, so each cross-module move adds one.
 pub(super) fn record(identity: Option<&str>) {
     let Some(identity) = identity else {
         return;
@@ -252,19 +259,13 @@ pub(super) fn record(identity: Option<&str>) {
         .as_ref()
         .is_some_and(|invoked| invoked.contains(&line));
     match lines {
+        // Another module's record of the name is kept whatever the file says
+        // now: the variant it belongs to asks [`left_its_module`] whether its
+        // item left that module, and that answer needs the record (R55-SM0-1).
         Some(lines) => records.retain(|old, recorded| {
-            if file_and_ident(old) != Some((file, ident)) {
-                return true;
-            }
-            if recorded.chain == chain {
-                return lines.contains(&line_of(old));
-            }
-            // Another module's record of the name: kept only while that module
-            // still declares it at the recorded line. An item moved to another
-            // inline module leaves no dead record behind (R54-SM0-L1); a
-            // same-named sibling still declared where it was keeps its own.
-            crate::schema_macro::module_scope::item_lines_in_chain(path, ident, &recorded.chain)
-                .is_some_and(|old_lines| old_lines.contains(&line_of(old)))
+            file_and_ident(old) != Some((file, ident))
+                || recorded.chain != chain
+                || lines.contains(&line_of(old))
         }),
         None => {
             if let Some(invoked) = invoked {
@@ -501,12 +502,13 @@ pub struct Top {}
             .collect()
     }
 
-    /// R54-SM0-L1: an item moved from one inline module to another at a new
-    /// line leaves one record, its new one; the old record's module no longer
-    /// declares the name at that line, so it is dropped. Without the fix the
-    /// `mod a` record survived beside the `mod b` one.
+    /// R54-SM0-L1 / R55-SM0-1: an item moved from one inline module to another
+    /// keeps the old record beside the new one. The `mod a` record is the
+    /// variant of `a`, which [`left_its_module`] must still be able to judge
+    /// (it reports the variant left); dropping it made `a`'s stale variant
+    /// resolve.
     #[test]
-    fn item_moved_to_another_module_drops_its_old_record() {
+    fn item_moved_to_another_module_keeps_the_old_record_for_its_variant() {
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("cross.rs");
         std::fs::write(&file, "pub mod a {\n    pub struct Moved {}\n}\n").unwrap();
@@ -519,9 +521,14 @@ pub struct Top {}
         .unwrap();
         crate::schema_macro::file_cache::bump_epoch();
         record(Some(&format!("{}::Moved@4:15", file.display())));
+        let mut records = records_of(&file, "Moved");
+        records.sort();
         assert_eq!(
-            records_of(&file, "Moved"),
-            [format!("{}::Moved@4:15", file.display())]
+            records,
+            [
+                format!("{}::Moved@2:15", file.display()),
+                format!("{}::Moved@4:15", file.display()),
+            ]
         );
     }
 

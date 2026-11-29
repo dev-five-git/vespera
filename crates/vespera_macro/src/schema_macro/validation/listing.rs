@@ -38,9 +38,13 @@ pub(super) fn listed_source_field_names(parsed_struct: &syn::ItemStruct) -> Hash
                 .iter()
                 .filter(|other| other.index != field.index && other.rust != field.rust)
                 .collect();
+            // `field_selection::select` drops the `r#` of a name before it
+            // compares Rust identifiers (R54-SM5-L1), so the same spelling is
+            // compared here: a JSON name `r#type` is the identifier `type`.
+            let as_rust = field.json.strip_prefix("r#").unwrap_or(&field.json);
             let json = others
                 .iter()
-                .find(|other| other.rust == field.json)
+                .find(|other| other.rust == as_rust)
                 .map(|shadow| {
                     format!(
                         "{} (JSON name of `{}`, shadowed by field `{}`)",
@@ -50,7 +54,7 @@ pub(super) fn listed_source_field_names(parsed_struct: &syn::ItemStruct) -> Hash
                 .or_else(|| {
                     // A name a serialized field's Rust identifier holds (the
                     // field itself, or another) resolves to that field first.
-                    let rust_held = serialized.iter().any(|other| other.rust == field.json);
+                    let rust_held = serialized.iter().any(|other| other.rust == as_rust);
                     (!rust_held)
                         .then(|| others.iter().find(|other| other.json == field.json))
                         .flatten()

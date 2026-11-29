@@ -154,3 +154,47 @@ fn listing_does_not_mark_a_json_name_a_rust_identifier_holds() {
         ])
     );
 }
+
+/// R55-SM5-L1 (A): a JSON name `r#type` is the Rust identifier `type` to
+/// `field_selection::select` (it drops the `r#`), so the listing marks it as
+/// shadowed by the `type` field rather than listing it as a plain spelling.
+/// `pick` of the same name selects that `type` field.
+#[test]
+fn raw_json_name_shadowed_by_a_rust_type_field_is_marked() {
+    let struct_def: syn::ItemStruct = syn::parse_str(
+        "#[derive(serde::Serialize)] pub struct S { #[serde(rename = \"r#type\")] kind: i32, r#type: i32, id: i32 }",
+    )
+    .unwrap();
+    let ty: syn::Type = syn::parse2(quote!(S)).unwrap();
+    let omit = Some(vec!["nope".to_string()]);
+    let err = resolve_filter_names("omit", omit.as_ref(), &struct_def, "S", &ty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("\"r#type (JSON name of `kind`, shadowed by field `type`)\""),
+        "{err}"
+    );
+    assert!(!err.contains("\"r#type\""), "{err}");
+    let picked = Some(vec!["r#type".to_string()]);
+    let rust = resolve_filter_names("pick", picked.as_ref(), &struct_def, "S", &ty).unwrap();
+    assert_eq!(rust, HashSet::from(["type".to_string()]));
+}
+
+/// R55-SM5-L1 (A, control): a raw JSON name with no Rust `type` field beside
+/// it is no shadow, so it is listed plainly, as its own field's spelling.
+#[test]
+fn raw_json_name_without_a_rust_type_field_is_listed_plainly() {
+    let struct_def: syn::ItemStruct = syn::parse_str(
+        "#[derive(serde::Serialize)] pub struct S { #[serde(rename = \"r#type\")] kind: i32, id: i32 }",
+    )
+    .unwrap();
+    let ty: syn::Type = syn::parse2(quote!(S)).unwrap();
+    let omit = Some(vec!["nope".to_string()]);
+    let err = resolve_filter_names("omit", omit.as_ref(), &struct_def, "S", &ty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Available fields: [\"id\", \"kind\", \"r#type\"]"),
+        "{err}"
+    );
+}

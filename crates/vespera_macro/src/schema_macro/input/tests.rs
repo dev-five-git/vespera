@@ -278,27 +278,29 @@ fn test_parse_schema_type_input_strips_raw_prefix_from_source_names() {
     assert!(input.spans.field("rename", "type").is_some());
 }
 
-/// SM3-L1 (round 40): a raw `pick` name is compared unraw (`r#id` is `id`), so
-/// its span is found by that spelling, not only by the written one.
+/// SM3-L1 (round 40), revised R55-SM5-L1: a raw `pick` name is stored as
+/// written. `resolve_name` reads the `r#` for the Rust identifiers (`r#id` is
+/// `id`) and keeps it for a serde JSON name (`rename = "r#type"`), so the name
+/// is found by its written spelling, and its span is keyed by that spelling.
 #[test]
-fn test_parse_schema_type_input_pick_span_of_a_raw_name_is_unraw() {
+fn test_parse_schema_type_input_pick_span_of_a_raw_name_is_as_written() {
     let tokens = quote::quote!(UpdateUser from User, pick = ["r#id", "name"]);
     let input: SchemaTypeInput = syn::parse2(tokens).unwrap();
-    assert_eq!(input.pick.unwrap(), vec!["id", "name"]);
-    assert!(input.spans.field("pick", "id").is_some());
-    assert!(input.spans.field("pick", "r#id").is_none());
+    assert_eq!(input.pick.unwrap(), vec!["r#id", "name"]);
+    assert!(input.spans.field("pick", "r#id").is_some());
+    assert!(input.spans.field("pick", "id").is_none());
 }
 
-/// L42-3-1 (round 42): a raw `omit` name is stored unraw like `pick` and
-/// `schema!`'s `omit` (`r#type` is `type`), so its span is found by that
-/// spelling.
+/// L42-3-1 (round 42), revised R55-SM5-L1: a raw `omit` name is stored as
+/// written too (`r#type` may be a JSON name, not the Rust identifier `type`),
+/// and its span is found by that spelling.
 #[test]
-fn test_parse_schema_type_input_omit_span_of_a_raw_name_is_unraw() {
+fn test_parse_schema_type_input_omit_span_of_a_raw_name_is_as_written() {
     let tokens = quote::quote!(PublicUser from User, omit = ["r#type", "password"]);
     let input: SchemaTypeInput = syn::parse2(tokens).unwrap();
-    assert_eq!(input.omit.unwrap(), vec!["type", "password"]);
-    assert!(input.spans.field("omit", "type").is_some());
-    assert!(input.spans.field("omit", "r#type").is_none());
+    assert_eq!(input.omit.unwrap(), vec!["r#type", "password"]);
+    assert!(input.spans.field("omit", "r#type").is_some());
+    assert!(input.spans.field("omit", "type").is_none());
 }
 
 #[test]

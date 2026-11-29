@@ -361,13 +361,15 @@ impl Parse for SchemaTypeInput {
                     if param == "pick" && fields.is_empty() {
                         return Err(empty_pick_error(ident.span()));
                     }
-                    // `omit` / `pick` names are unraw (`r#id` is `id`) wherever
-                    // they are compared, as in `schema!` (L42-3-1), so their span
-                    // is looked up by that spelling too.
+                    // `omit` / `pick` names keep the spelling written: a serde JSON
+                    // name `r#type` (`rename = "r#type"`) differs from the Rust
+                    // identifier `type` (R55-SM5-L1), and `resolve_name` already
+                    // reads a `r#` prefix for the Rust identifiers. Their span is
+                    // looked up by that spelling too.
                     for lit in &fields {
-                        spans.record_source(param, lit);
+                        spans.record(param, lit);
                     }
-                    let names: Vec<String> = fields.iter().map(source_field_name).collect();
+                    let names: Vec<String> = fields.iter().map(LitStr::value).collect();
                     if param == "omit" {
                         omit = Some(names);
                     } else {

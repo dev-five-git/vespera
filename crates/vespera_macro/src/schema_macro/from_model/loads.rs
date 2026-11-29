@@ -17,6 +17,27 @@ use super::super::{
 };
 use super::{DB, MODEL, build_entity_path_from_schema_path};
 
+/// Refuse the first composite (`(a, b)`) key among `keys` (`from` / `to` with
+/// the value written): `from_model` cannot load one, whichever branch reads
+/// the foreign key.
+fn reject_composite_keys(
+    source_type: &Type,
+    field_name: &syn::Ident,
+    keys: [(&str, Option<&String>); 2],
+) -> syn::Result<()> {
+    for (key, columns) in keys {
+        if let Some(columns) = columns.filter(|c| is_composite_columns(c)) {
+            return Err(syn::Error::new_spanned(
+                source_type,
+                format!(
+                    "schema_type!: relation field `{field_name}` has a composite key `#[sea_orm({key} = \"{columns}\")]`, which `from_model` cannot load; `omit` the field"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The `let <field> = ...;` statement loading one relation of the model.
 ///
 /// # Errors
@@ -46,16 +67,11 @@ pub(super) fn relation_load(
     if single && let Some(fk_col) = &rel.fk_column {
         // The FK lives on the source model: select the target by the
         // referenced column (`find_by_id` when it is the primary key).
-        for (key, columns) in [("from", Some(fk_col)), ("to", rel.fk_to.as_ref())] {
-            if let Some(columns) = columns.filter(|c| is_composite_columns(c)) {
-                return Err(syn::Error::new_spanned(
-                    source_type,
-                    format!(
-                        "schema_type!: relation field `{field_name}` has a composite key `#[sea_orm({key} = \"{columns}\")]`, which `from_model` cannot load; `omit` the field"
-                    ),
-                ));
-            }
-        }
+        reject_composite_keys(
+            source_type,
+            field_name,
+            [("from", Some(fk_col)), ("to", rel.fk_to.as_ref())],
+        )?;
         let fk_ident = ident("from", fk_col)?;
         let select = match rel.fk_to.as_deref() {
             Some(to) if !is_target_primary_key(&schema_path_str, to) => {
@@ -113,6 +129,12 @@ pub(super) fn relation_load(
             ),
         ));
     };
+    // A composite key is its own diagnostic, not an invalid identifier.
+    reject_composite_keys(
+        source_type,
+        field_name,
+        [("from", Some(&from)), ("to", to.as_ref())],
+    )?;
     let from_ident = ident("from", &from)
         .and_then(|_| ident("from", &column_variant(&from)))
         .map_err(|_| {

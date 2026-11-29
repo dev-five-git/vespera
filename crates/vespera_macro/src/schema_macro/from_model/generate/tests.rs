@@ -95,6 +95,9 @@ const NOTIFICATION_PLAIN: &str =
     "pub struct Model {\n    pub id: i32,\n    pub message: String,\n}";
 const COMMENT_AUTHOR_ENUM: &str = "pub struct Model {\n    pub id: i32,\n    pub content: String,\n    pub author_id: i32,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"author_id\", to = \"id\", relation_enum = \"AuthorComments\")]\n    pub author: BelongsTo<super::user::Entity>,\n}";
 const POST_PLAIN: &str = "pub struct Model {\n    pub id: i32,\n    pub title: String,\n}";
+/// Composite keys reached through a `via_rel` (R55-SM2B-L1).
+const NOTIFICATION_COMPOSITE_FROM: &str = "pub struct Model {\n    pub id: i32,\n    pub target_user_id: i32,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"(target_user_id, tenant_id)\", to = \"id\", relation_enum = \"TargetUser\")]\n    pub target_user: BelongsTo<super::user::Entity>,\n}";
+const NOTIFICATION_COMPOSITE_TO: &str = "pub struct Model {\n    pub id: i32,\n    pub target_user_id: i32,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"target_user_id\", to = \"(id, tenant_id)\", relation_enum = \"TargetUser\")]\n    pub target_user: BelongsTo<super::user::Entity>,\n}";
 const NOTIFICATION_BAD_TO: &str = "pub struct Model {\n    pub id: i32,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"target_user_id\", to = \"user id\", relation_enum = \"TargetUser\")]\n    pub target_user: BelongsTo<super::user::Entity>,\n}";
 /// FK referencing a non-`id` source column.
 const ACCOUNT_BY_CODE: &str = "pub struct Model {\n    pub id: i32,\n    pub owner_code: String,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"owner_code\", to = \"code\", relation_enum = \"Owner\")]\n    pub owner: BelongsTo<super::user::Entity>,\n}";
@@ -175,6 +178,18 @@ const NOTIFICATION_BAD_FROM: &str = "pub struct Model {\n    pub id: i32,\n    #
     "notifications", &[("notification.rs", NOTIFICATION_BAD_TO)],
     with_enum(rel("notifications", "HasMany", quote! { crate::models::notification::Schema }, false), None, None, Some("TargetUser")),
     "schema_type!: relation field `notifications` has `#[sea_orm(to = \"user id\")]`, but `user id` is not a valid Rust identifier"
+)]
+// R55-SM2B-L1: a composite key reached through `via_rel` gets the composite
+// diagnostic, as the single-FK branch gives, not an identifier error.
+#[case::via_rel_composite_from(
+    "notifications", &[("notification.rs", NOTIFICATION_COMPOSITE_FROM)],
+    with_enum(rel("notifications", "HasMany", quote! { crate::models::notification::Schema }, false), None, None, Some("TargetUser")),
+    "schema_type!: relation field `notifications` has a composite key `#[sea_orm(from = \"(target_user_id, tenant_id)\")]`, which `from_model` cannot load; `omit` the field"
+)]
+#[case::via_rel_composite_to(
+    "notifications", &[("notification.rs", NOTIFICATION_COMPOSITE_TO)],
+    with_enum(rel("notifications", "HasMany", quote! { crate::models::notification::Schema }, false), None, None, Some("TargetUser")),
+    "schema_type!: relation field `notifications` has a composite key `#[sea_orm(to = \"(id, tenant_id)\")]`, which `from_model` cannot load; `omit` the field"
 )]
 // A named relation whose foreign key cannot be found used to load an empty
 // `vec![]` (HasMany) or emit an uncompilable `Relation::X` query (HasOne /
