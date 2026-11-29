@@ -23,6 +23,8 @@ use super::*;
 #[case::unpaired_quote_in_block_comment("/* \"unpaired */ pub async fn ide_list() {}", 1)]
 #[case::quote_in_nested_block_comment("/* a /* \" */ \" */ pub async fn ide_list() {}", 1)]
 #[case::block_comment_opener_in_string("let s = \"/*\"; pub fn ide_list() {}", 1)]
+// A char literal holding a quote opens no string (the char branch of `code_only`).
+#[case::char_literal_quote("let q = '\"'; pub fn ide_list() {}", 1)]
 #[case::url_in_string_then_block_comment(
     "let u = \"http://x\"; /* fn ide_list */ pub fn ide_list() {}",
     1
