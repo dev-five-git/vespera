@@ -411,6 +411,9 @@ class NativePlatformTest {
         "linux-x86, i686-unknown-linux-gnu, linux-x86",
         "linux-riscv64, riscv64gc-unknown-linux-gnu, linux-riscv64",
         "linux-ppc64le, powerpc64le-unknown-linux-gnu, linux-ppc64le",
+        "linux-ppc64, powerpc64-unknown-linux-gnu, linux-ppc64",
+        "linux-arm, thumbv7neon-unknown-linux-gnueabihf, linux-arm",
+        "linux-arm, armv7-unknown-linux-gnueabihf, linux-arm",
     )
     fun aTripleSpellingTheSameJvmArchIsAccepted(key: String, triple: String, platform: String) {
         val builds = NativePlatform.plannedBuilds(

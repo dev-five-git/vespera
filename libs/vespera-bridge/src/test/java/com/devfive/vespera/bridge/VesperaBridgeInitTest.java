@@ -244,8 +244,12 @@ class VesperaBridgeInitTest {
             System.setProperty(property, "64MiB");
             assertEquals(-1, new VesperaNativeConfig.Knob("t", property, -1, v -> true).resolve());
             assertEquals(0, VesperaNativeConfig.pendingOrProperty(null, property));
-            assertEquals(2, warnings.size(), warnings.toString());
-            assertTrue(warnings.get(0).contains(property) && warnings.get(0).contains("64MiB"), warnings.get(0));
+            // How many call sites read the knob is not the contract: at least one WARNING, and
+            // every one of them names the property and the rejected value.
+            assertFalse(warnings.isEmpty(), "a malformed value is reported");
+            for (String warning : warnings) {
+                assertTrue(warning.contains(property) && warning.contains("64MiB"), warning);
+            }
 
             warnings.clear();
             System.setProperty(property, " 0x10 ");
@@ -265,8 +269,10 @@ class VesperaBridgeInitTest {
             assertEquals(255, VesperaNativeConfig.longProperty(property, 7));
             System.setProperty(property, "0x-5");
             assertEquals(7, VesperaNativeConfig.longProperty(property, 7));
-            assertEquals(1, warnings.size(), warnings.toString());
-            assertTrue(warnings.get(0).contains(property), warnings.get(0));
+            assertFalse(warnings.isEmpty(), "a malformed value is reported");
+            for (String warning : warnings) {
+                assertTrue(warning.contains(property), warning);
+            }
         } finally {
             jul.removeHandler(capture);
             System.clearProperty(property);

@@ -784,6 +784,17 @@ class VesperaNativeLoaderTest {
         }
     }
 
+    /**
+     * A listing that fails while it is read ends the post-load cleanup with a zero count:
+     * the exception must not escape the library load (loadBundled runs it after System.load).
+     */
+    @Test
+    void legacyCleanupAbandonsAListingThatFailsWhileReadWithoutThrowing() {
+        Path tmp = Path.of(System.getProperty("java.io.tmpdir"));
+        assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(
+                tmp, System.currentTimeMillis(), dir -> NativeExtractionSweepTest.failingListing()));
+    }
+
     private static long countEntries(Path dir) throws IOException {
         try (var entries = Files.list(dir)) {
             return entries.count();

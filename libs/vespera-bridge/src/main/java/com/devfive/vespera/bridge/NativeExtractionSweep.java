@@ -1,6 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -55,6 +56,12 @@ final class NativeExtractionSweep {
     private NativeExtractionSweep() {
     }
 
+    /** Opens the listing of a directory: the file system's own, or a test double. */
+    @FunctionalInterface
+    interface DirectoryLister {
+        DirectoryStream<Path> list(Path dir) throws IOException;
+    }
+
     /**
      * Whether {@code name} may be a fresh per-JVM directory and never a
      * content-addressed cache directory ({@code vespera-native-} followed by
@@ -86,7 +93,17 @@ final class NativeExtractionSweep {
 
     /** {@link #sweep(Path, long)} for the given owner: directories and files must belong to {@code me}. */
     static int sweep(Path tmpDir, long nowMillis, UserPrincipal me) {
-        try (DirectoryStream<Path> listing = Files.newDirectoryStream(tmpDir)) {
+        return sweep(tmpDir, nowMillis, me, Files::newDirectoryStream);
+    }
+
+    /**
+     * {@link #sweep(Path, long, UserPrincipal)} over the listing {@code lister} opens. A listing
+     * that fails while it is read ({@link DirectoryIteratorException}) is abandoned like an
+     * unreadable one, and so is a single entry whose contents cannot be read: the sweep is
+     * opportunistic and must never fail the library load.
+     */
+    static int sweep(Path tmpDir, long nowMillis, UserPrincipal me, DirectoryLister lister) {
+        try (DirectoryStream<Path> listing = lister.list(tmpDir)) {
             List<Path> names = namesIn(listing);
             int removed = 0;
             for (Path name : names) {
@@ -100,12 +117,12 @@ final class NativeExtractionSweep {
                     if (done) {
                         removed++;
                     }
-                } catch (IOException | SecurityException inUseOrNotOurs) {
-                    // Still loaded (Windows), not ours, a link, or not empty: leave it.
+                } catch (IOException | SecurityException | DirectoryIteratorException inUseOrNotOurs) {
+                    // Still loaded (Windows), not ours, a link, not empty, or unreadable: leave it.
                 }
             }
             return removed;
-        } catch (IOException | SecurityException unreadableDir) {
+        } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
             // Cleanup is purely opportunistic.
             return 0;
         }

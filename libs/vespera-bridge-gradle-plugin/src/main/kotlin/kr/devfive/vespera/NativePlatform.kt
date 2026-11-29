@@ -248,19 +248,21 @@ internal object NativePlatform {
         else -> TRIPLE_ARCH_ALIASES[arch] ?: detectArch(arch)
     }
 
-    private val ARM32_ALIAS = Regex("armv[0-9][a-z0-9_]*|armhf|armel")
+    private val ARM32_ALIAS = Regex("armv[0-9][a-z0-9_]*|armhf|armel|thumbv7[a-z0-9_]*")
 
     /**
      * Rust triple arch segments that name the same JVM `os.arch` under another
      * spelling: the 32-bit x86 triples (`i686-pc-windows-msvc`,
      * `i686-unknown-linux-gnu`) build the `x86` JVM arch the bridge probes,
-     * `riscv64gc` is the `riscv64` JVM arch, `powerpc64le` the `ppc64le` one.
+     * `riscv64gc` is the `riscv64` JVM arch, `powerpc64le` the `ppc64le` one,
+     * and the big-endian `powerpc64` triple the `ppc64` one.
      */
     private val TRIPLE_ARCH_ALIASES = mapOf(
         "i386" to "x86",
         "i586" to "x86",
         "i686" to "x86",
         "riscv64gc" to "riscv64",
+        "powerpc64" to "ppc64",
         "powerpc64le" to "ppc64le",
     )
 
