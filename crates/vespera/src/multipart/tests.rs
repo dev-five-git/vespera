@@ -448,21 +448,18 @@ fn reflected_field_name_is_bounded_and_printable(#[case] name: &str, #[case] sho
     assert_eq!(body["errors"][0]["path"], shown);
 }
 
+/// Every variant whose name is client-chosen (taken from the request part) is
+/// bounded. `MissingField` / `DuplicateField` carry the server-declared form
+/// name and are not bounded (see `declared_field_name_is_never_truncated`).
 #[test]
 fn every_named_variant_bounds_its_field_name() {
     let long = "x".repeat(1000);
     let shown = format!("{}…", "x".repeat(64));
     let errors = [
-        TypedMultipartError::MissingField {
-            field_name: long.clone(),
-        },
         TypedMultipartError::WrongFieldType {
             field_name: long.clone(),
             wanted: Cow::Borrowed("i32"),
             source: "err".to_owned(),
-        },
-        TypedMultipartError::DuplicateField {
-            field_name: long.clone(),
         },
         TypedMultipartError::invalid_enum_value(long.clone(), "bad"),
         TypedMultipartError::FieldTooLarge {
