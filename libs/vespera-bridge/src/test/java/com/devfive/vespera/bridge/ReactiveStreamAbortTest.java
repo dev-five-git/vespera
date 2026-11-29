@@ -323,6 +323,10 @@ class ReactiveStreamAbortTest {
             }
             assertFalse(rest.contains("0\r\n\r\n"), rest);
             assertFalse(rest.contains("HTTP/1.1"), rest);
+        } finally {
+            // Releases the streaming worker that parks until the first event is read, also when an
+            // assertion above failed first (close() does not interrupt it).
+            firstEventRead.countDown();
         }
 
         DispatchEvent event = awaitEvent();

@@ -129,6 +129,16 @@ class NativeImageMetadataTest {
 
     // ── Rust sources ────────────────────────────────────────────────────
 
+    /**
+     * A Rust test-only source by file name: {@code *_tests.rs}, {@code tests.rs}, or a
+     * {@code tests_<topic>.rs} sidecar (AGENTS.md: a sidecar module next to the module it tests).
+     */
+    private static final Pattern TEST_SOURCE_NAME = Pattern.compile("(?:.*_tests|tests(?:_.*)?)\\.rs");
+
+    static boolean isTestSourceName(String fileName) {
+        return TEST_SOURCE_NAME.matcher(fileName).matches();
+    }
+
     /** Non-test sources of {@code crates/vespera_jni/src}, line comments stripped. */
     private static Map<Path, String> rustSources() throws IOException {
         assertTrue(Files.isDirectory(JNI_SOURCES), "missing " + JNI_SOURCES.toAbsolutePath());
@@ -136,7 +146,7 @@ class NativeImageMetadataTest {
         try (Stream<Path> files = Files.walk(JNI_SOURCES)) {
             for (Path file : (Iterable<Path>) files::iterator) {
                 String name = file.getFileName().toString();
-                if (!name.endsWith(".rs") || name.endsWith("_tests.rs") || name.equals("tests.rs")) {
+                if (!name.endsWith(".rs") || isTestSourceName(name)) {
                     continue;
                 }
                 sources.put(file, stripComments(Files.readString(file, StandardCharsets.UTF_8)));
@@ -441,6 +451,17 @@ class NativeImageMetadataTest {
         assertEquals(List.of(), parameterTypes("()V"));
         assertEquals(List.of("java.lang.String[][]", "long"), parameterTypes("([[Ljava/lang/String;J)V"));
         assertEquals("let x = \"a//b\"; \n", stripComments("let x = \"a//b\"; // c\n"));
+    }
+
+    @Test
+    void testSidecarsAreNotProductionSources() {
+        assertTrue(isTestSourceName("tests.rs"));
+        assertTrue(isTestSourceName("jni_impl_direct_stash_tests.rs"));
+        assertTrue(isTestSourceName("tests_topic.rs"));
+        assertTrue(isTestSourceName("tests_jni_lookups.rs"));
+        assertFalse(isTestSourceName("jni_impl.rs"));
+        assertFalse(isTestSourceName("tests_helpers.txt"));
+        assertFalse(isTestSourceName("latests.rs"));
     }
 
     @Test

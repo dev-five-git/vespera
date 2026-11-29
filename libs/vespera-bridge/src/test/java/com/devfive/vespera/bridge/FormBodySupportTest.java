@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
@@ -16,8 +18,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.DelegatingServletInputStream;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Form-urlencoded bodies consumed by Spring's {@code FormContentFilter}
@@ -217,5 +221,106 @@ class FormBodySupportTest {
         req.addParameter("reason", "100% sure & done");
         byte[] body = VesperaProxyController.readBody(consumed(req, 30), 0);
         assertArrayEquals("reason=100%25+sure+%26+done".getBytes(StandardCharsets.US_ASCII), body);
+    }
+
+    /** A request with the declared length whose body stream is the given one. */
+    private static HttpServletRequest withStream(MockHttpServletRequest req, long declaredLength,
+            ServletInputStream stream) {
+        return new HttpServletRequestWrapper(req) {
+            @Override
+            public long getContentLengthLong() {
+                return declaredLength;
+            }
+
+            @Override
+            public int getContentLength() {
+                return (int) declaredLength;
+            }
+
+            @Override
+            public ServletInputStream getInputStream() {
+                return stream;
+            }
+        };
+    }
+
+    /** A servlet stream with no bytes whose end-of-stream state is {@code finished}. */
+    private static ServletInputStream emptyStream(boolean finished) {
+        return new ServletInputStream() {
+            @Override
+            public boolean isFinished() {
+                return finished;
+            }
+
+            @Override
+            public boolean isReady() {
+                return true;
+            }
+
+            @Override
+            public void setReadListener(ReadListener listener) {
+                // not read asynchronously in these tests
+            }
+
+            @Override
+            public int read() {
+                return -1;
+            }
+        };
+    }
+
+    @Test
+    void aFormBodyDrainedByAFilterWithNoParametersIsAServerSideFailure() {
+        // Nothing to rebuild from and the stream was already at its end: the server consumed the
+        // body, so the proxy answers 500 (FORM_CONSUMED_MSG) instead of blaming the client's 400.
+        HttpServletRequest request = withStream(form("POST"), 3, emptyStream(true));
+
+        ResponseStatusException thrown = assertThrows(ResponseStatusException.class,
+                () -> VesperaProxyController.readBody(request, 0));
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, thrown.getStatusCode());
+        assertEquals(FormBodySupport.CONSUMED_MSG, thrown.getReason());
+    }
+
+    @Test
+    void aFormBodyTruncatedByTheClientStaysABadRequest() {
+        // The stream is not finished before the read: the client sent fewer bytes than declared.
+        HttpServletRequest request = withStream(form("POST"), 3, emptyStream(false));
+
+        ResponseStatusException thrown = assertThrows(ResponseStatusException.class,
+                () -> VesperaProxyController.readBody(request, 0));
+
+        assertEquals(HttpStatus.BAD_REQUEST, thrown.getStatusCode());
+        assertEquals("request body ended after 0 of the declared 3 bytes", thrown.getReason());
+    }
+
+    @Test
+    void drainedBeforeReadNeedsAServletStreamThatReportsItsEnd() throws IOException {
+        assertTrue(FormBodySupport.drainedBeforeRead(emptyStream(true)));
+        assertFalse(FormBodySupport.drainedBeforeRead(emptyStream(false)));
+        // Not a servlet stream: cannot tell, so the short body keeps the client-side 400.
+        assertFalse(FormBodySupport.drainedBeforeRead(new ByteArrayInputStream(new byte[0])));
+        ServletInputStream unsupported = new ServletInputStream() {
+            @Override
+            public boolean isFinished() {
+                throw new UnsupportedOperationException("no isFinished");
+            }
+
+            @Override
+            public boolean isReady() {
+                return true;
+            }
+
+            @Override
+            public void setReadListener(ReadListener listener) {
+                // not read asynchronously in these tests
+            }
+
+            @Override
+            public int read() {
+                return -1;
+            }
+        };
+        assertFalse(FormBodySupport.drainedBeforeRead(unsupported));
     }
 }

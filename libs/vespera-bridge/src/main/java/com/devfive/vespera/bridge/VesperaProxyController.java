@@ -552,7 +552,9 @@ public class VesperaProxyController {
             throw declaredAboveSingleArrayBound(contentLength, cap);
         }
         byte[] raw;
+        boolean drainedBeforeRead;
         try (InputStream in = request.getInputStream()) {
+            drainedBeforeRead = FormBodySupport.drainedBeforeRead(in);
             raw = readBufferedBody(in, contentLength, cap);
         }
         // Spring's FormContentFilter / an earlier getParameter() call may have
@@ -565,6 +567,11 @@ public class VesperaProxyController {
         // the short size, so Rust would see a complete-looking request: refuse it.
         // A rebuilt form body (a different array) is the legitimate short case.
         if (body == raw && contentLength > 0 && raw.length < contentLength) {
+            // Drained before the proxy read it: the server consumed a form with no parameters to
+            // rebuild from, so it is a 500 with a WARN, not a 400 blaming the client's short body.
+            if (drainedBeforeRead && FormBodySupport.isFormUrlEncoded(request)) {
+                throw FormBodySupport.consumed(request);
+            }
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "request body ended after " + raw.length + " of the declared "
                             + contentLength + " bytes");
