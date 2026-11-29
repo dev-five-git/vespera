@@ -637,8 +637,16 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,        // → chrono::DateTime<FixedOffset>
 }
 
-#[derive(EnumIter, DeriveActiveEnum, Serialize, Deserialize, Schema)]
-pub enum MemoStatus { Draft, Published, Archived }
+#[derive(EnumIter, DeriveActiveEnum, Serialize, Deserialize, vespera::Schema)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "memo_status")]
+pub enum MemoStatus {
+    #[sea_orm(string_value = "draft")]
+    Draft,
+    #[sea_orm(string_value = "published")]
+    Published,
+    #[sea_orm(string_value = "archived")]
+    Archived,
+}
 
 // Generates Schema with proper types - no imports needed!
 vespera::schema_type!(Schema from Model, name = "MemoSchema");
@@ -741,7 +749,10 @@ vespera::schema_type!(Schema from Model, name = "UserSchema");
 // ============================================
 // src/routes/users.rs (Route handlers)
 // ============================================
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, IntoActiveModel, Set};
+use vespera::axum::{extract::{Path, State}, http::StatusCode, Json};
 use vespera::schema_type;
+use crate::models::user::Entity as User;
 
 // ✅ Cross-file: use descriptive struct names + pick/omit
 // NO `name` parameter needed - struct name = OpenAPI schema name
@@ -750,18 +761,29 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 schema_type!(UserPatch from crate::models::user::Model, omit = ["password_hash", "id"], partial);
 
 #[vespera::route(get, path = "/{id}")]
-pub async fn get_user(Path(id): Path<i32>, State(db): State<DbPool>) -> Json<UserResponse> {
-    let user = User::find_by_id(id).one(&db).await.unwrap().unwrap();
-    Json(user.into())  // From impl handles conversion
+pub async fn get_user(
+    Path(id): Path<i32>,
+    State(db): State<DatabaseConnection>,
+) -> Result<Json<UserResponse>, StatusCode> {
+    let user = User::find_by_id(id)
+        .one(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;  // Missing row -> 404
+    Ok(Json(user.into()))  // From impl handles conversion
 }
 
 #[vespera::route(patch, path = "/{id}")]
 pub async fn patch_user(
     Path(id): Path<i32>,
-    State(db): State<DbPool>,
+    State(db): State<DatabaseConnection>,
     Json(patch): Json<UserPatch>,  // All fields are Option<T>
-) -> Json<UserResponse> {
-    let user = User::find_by_id(id).one(&db).await.unwrap().unwrap();
+) -> Result<Json<UserResponse>, StatusCode> {
+    let user = User::find_by_id(id)
+        .one(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;  // Missing row -> 404
     let mut active = user.into_active_model();
     if let Some(name) = patch.name {
         active.name = Set(name);
@@ -769,8 +791,11 @@ pub async fn patch_user(
     if let Some(email) = patch.email {
         active.email = Set(email);
     }
-    let updated = active.update(&db).await.unwrap();
-    Json(updated.into())  // From impl handles conversion
+    let updated = active
+        .update(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(updated.into()))  // From impl handles conversion
 }
 ```
 
