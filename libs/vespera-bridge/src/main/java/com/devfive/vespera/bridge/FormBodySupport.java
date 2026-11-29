@@ -1,13 +1,20 @@
 package com.devfive.vespera.bridge;
 
+import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
+import java.io.InputStream;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Recovers {@code application/x-www-form-urlencoded} request bodies that the
@@ -33,7 +40,15 @@ import java.util.Map;
  */
 final class FormBodySupport {
 
+    private static final Logger log = LoggerFactory.getLogger(FormBodySupport.class);
+
     private static final String FORM_URLENCODED = "application/x-www-form-urlencoded";
+
+    /** Body of the proxy's {@code 500} for a form body a servlet filter drained before the proxy read it. */
+    static final String CONSUMED_MSG = "vespera: the form request body was consumed before the proxy could "
+            + "forward it (a servlet Filter drained it without calling getParameter())";
+
+    private static final AtomicBoolean WARNED = new AtomicBoolean();
 
     private FormBodySupport() {}
 
@@ -42,6 +57,40 @@ final class FormBodySupport {
         String contentType = request.getContentType();
         return contentType != null
                 && contentType.strip().regionMatches(true, 0, FORM_URLENCODED, 0, FORM_URLENCODED.length());
+    }
+
+    /**
+     * Whether the servlet stream was already at its end before the proxy read a byte
+     * ({@link ServletInputStream#isFinished()}, no blocking read), i.e. a servlet filter drained the
+     * body. False when the stream is not a servlet stream or cannot tell, so a short body then keeps
+     * the client-side {@code 400}.
+     */
+    static boolean drainedBeforeRead(InputStream in) {
+        if (!(in instanceof ServletInputStream servlet)) {
+            return false;
+        }
+        try {
+            return servlet.isFinished();
+        } catch (RuntimeException unsupported) {
+            return false;
+        }
+    }
+
+    /**
+     * The proxy's {@code 500} for a form body a servlet filter drained with no parameters to rebuild
+     * it from, with a one-time WARN (DEBUG afterwards) naming the fix. The server consumed the body,
+     * so the client must not be blamed for it.
+     */
+    static ResponseStatusException consumed(HttpServletRequest request) {
+        String hint = "{} {}: form body was already consumed (drained by a servlet Filter) before the vespera "
+                + "proxy ran, so it cannot be forwarded to Rust; answering 500. Check for a Filter reading the "
+                + "request body without calling getParameter(), and exclude the proxied paths from it.";
+        if (WARNED.compareAndSet(false, true)) {
+            log.warn(hint, request.getMethod(), request.getRequestURI());
+        } else if (log.isDebugEnabled()) {
+            log.debug(hint, request.getMethod(), request.getRequestURI());
+        }
+        return new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, CONSUMED_MSG);
     }
 
     /**

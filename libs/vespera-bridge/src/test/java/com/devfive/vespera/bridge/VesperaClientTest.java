@@ -710,12 +710,18 @@ class VesperaClientTest {
                         // swallowed natively
                     }
                 });
+                producer.setDaemon(true);
                 producer.start();
                 try {
                     assertTrue(parked.await(10, TimeUnit.SECONDS));
-                    // The handler answered and the response drained: Rust
-                    // closes the request source to unblock the producer.
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                } finally {
+                    // The handler answered and the response drained: Rust closes the request source
+                    // to unblock the producer. Also when the await failed, so the parked read ends.
                     in.close();
+                }
+                try {
                     producer.join(10_000);
                 } catch (InterruptedException e) {
                     throw new AssertionError(e);

@@ -221,8 +221,10 @@ class DirectStashTest {
         handle.putLong(0, TOKEN).put(8, (byte) 0xFF);
         assertEquals(TOKEN, DirectStash.token(handle));
         assertEquals(0xFF, DirectStash.flags(handle));
-        assertThrows(IllegalArgumentException.class,
+        // A heap input buffer is refused by the direct-buffer guard, not by the handle rules.
+        IllegalArgumentException heap = assertThrows(IllegalArgumentException.class,
                 () -> DirectStash.dispatchResumable(ByteBuffer.allocate(1), 1, handle));
+        assertTrue(heap.getMessage().contains("direct ByteBuffers"), heap.getMessage());
         assertThrows(UnsatisfiedLinkError.class,
                 () -> DirectStash.NATIVE.fetch(TOKEN, handle));
         assertThrows(UnsatisfiedLinkError.class,
