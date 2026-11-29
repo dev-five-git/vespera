@@ -412,16 +412,45 @@ async fn stopped_controller_never_runs_a_job() {
 #[tokio::test]
 async fn launch_after_shutdown_backs_out_and_stays_idle() {
     let controller = controller();
+    let active = Arc::new(AtomicUsize::new(0));
     controller.shutdown();
     assert!(
         controller
-            .launch(CronJob::new("* * * * * *", stopped_tick))
+            .launch(CronJob::new("* * * * * *", stopped_tick), &active)
             .is_none()
     );
     assert_eq!(controller.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
     assert!(controller.wait_idle(Duration::from_millis(10)).await);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(STOPPED_TICKS.load(Ordering::SeqCst), 0);
+}
+
+static QUICK_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+fn quick_tick() -> JobFuture {
+    Box::pin(async {
+        QUICK_RUNS.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+/// A launched run is counted from the moment it is spawned until its future
+/// completes; the overlap check reads this count.  The window between the
+/// run completing and its supervisor finishing (the case the count exists
+/// for) cannot be forced deterministically from a test, so this pins the
+/// count's start and end instead.
+#[tokio::test]
+async fn launched_run_is_counted_until_it_completes() {
+    let controller = controller();
+    let active = Arc::new(AtomicUsize::new(0));
+    let supervisor = controller
+        .launch(CronJob::new("* * * * * *", quick_tick), &active)
+        .expect("launch starts a run");
+    // Spawned but not yet polled: still counted.
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    supervisor.await.expect("supervisor does not panic");
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert!(QUICK_RUNS.load(Ordering::SeqCst) >= 1, "run never ran");
 }
 
 /// Outside any runtime (plain `#[test]`, JNI `JNI_OnLoad`) `start` must

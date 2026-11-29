@@ -57,31 +57,44 @@ fn status_and_body(wire: &[u8]) -> (u16, String) {
 const WITH_CONN: &str = r#","remote_addr":"[2001:db8::1]:51000","scheme":"HTTPS""#;
 const EXPECTED: &str = "[2001:db8::1]:51000|https";
 
+/// The body of axum's rejection when the `ConnectInfo<SocketAddr>` extension
+/// is missing (`ExtensionRejection::MissingExtension`).  A handler panic or
+/// any other 500 has a different body, so this pins the missing-extension
+/// path itself.
+const MISSING_CONNECT_INFO: &str = "Missing request extension";
+
+/// `status`: 200 checks the whole body; 500 checks the axum rejection, which
+/// names the `SocketAddr` extension it could not find.
 #[rstest]
-#[case::with_fields(WITH_CONN, 200, Some(EXPECTED))]
-#[case::address_only(r#","remote_addr":"203.0.113.9:80""#, 200, Some("203.0.113.9:80|-"))]
+#[case::with_fields(WITH_CONN, 200, EXPECTED)]
+#[case::address_only(r#","remote_addr":"203.0.113.9:80""#, 200, "203.0.113.9:80|-")]
 #[case::unparseable_address_is_ignored(
     r#","remote_addr":"not-an-addr","scheme":"https""#,
     500,
-    None
+    MISSING_CONNECT_INFO
 )]
 #[case::unsupported_scheme_is_ignored(
     r#","remote_addr":"203.0.113.9:80","scheme":"gopher""#,
     200,
-    Some("203.0.113.9:80|-")
+    "203.0.113.9:80|-"
 )]
-#[case::absent(r"", 500, None)]
+#[case::absent(r"", 500, MISSING_CONNECT_INFO)]
 #[tokio::test]
 async fn buffered_dispatch_inserts_connect_info(
     #[case] extra: &str,
     #[case] status: u16,
-    #[case] body: Option<&str>,
+    #[case] body: &str,
 ) {
     register();
     let (got_status, got_body) = status_and_body(&dispatch_from_bytes_async(wire(extra)).await);
     assert_eq!(got_status, status, "{got_body}");
-    if let Some(body) = body {
+    if status == 200 {
         assert_eq!(got_body, body);
+    } else {
+        assert!(
+            got_body.starts_with(body) && got_body.contains("SocketAddr"),
+            "not axum's missing ConnectInfo rejection: {got_body}"
+        );
     }
 }
 
