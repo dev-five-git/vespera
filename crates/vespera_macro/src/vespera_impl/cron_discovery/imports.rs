@@ -7,6 +7,19 @@
 //! is skipped (R48-MR5-L1). One whose gate is undecided may or may not be
 //! compiled: a foreign `cron` under such a gate decides only when no vespera
 //! `cron` import is in effect.
+//!
+//! Known limit (R49-M5-L1, documented, behaviour kept): the decision is a
+//! single bool per module, while an undecided gate makes it depend on the
+//! predicate. Three shapes are decided as if the gate held in every build:
+//! `#[cfg(p)] use other::cron; use vespera::*;` (foreign in every build, though
+//! the glob's vespera `cron` is in effect when `p` is off), `#[cfg(p)] use
+//! vespera::cron; use other::*;` (vespera in every build, though the foreign
+//! glob's `cron` is in effect when `p` is off), and two undecided `cron`
+//! imports of both crates (vespera wins in every build). A job so decided
+//! carries no predicate of the deciding import into `CronMetadata::cfg`, so a
+//! scan-only job can be dropped or registered in a build where the other
+//! import is the effective one. Carrying the predicate needs a predicate-valued
+//! verdict per module; left to the owner.
 
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 

@@ -419,9 +419,10 @@ fn string_literal_span(chars: &[char], start: usize) -> Option<(usize, usize, us
 }
 
 /// Whether the `r` at `start` opens a raw string: it is not glued to a
-/// preceding identifier, and a `b` prefix (`br"…"`) must not be either.
+/// preceding identifier, and a `b` (`br"…"`) or `c` (`cr"…"`, C string) prefix
+/// must not be either.
 fn raw_prefix_starts_at(chars: &[char], start: usize) -> bool {
-    let prefix_start = if start > 0 && chars[start - 1] == 'b' {
+    let prefix_start = if start > 0 && matches!(chars[start - 1], 'b' | 'c') {
         start - 1
     } else {
         start

@@ -117,7 +117,7 @@ fn derive_names_schema(list: Option<&syn::MetaList>) -> bool {
 /// Whether `attrs` mark a test harness fn (`#[test]`, `#[tokio::test]`, any
 /// `<path>::test`): rustc compiles one only under `--test`, so its body is as
 /// test-only as a `#[cfg(test)]` one.
-fn attrs_test_harness(attrs: &[syn::Attribute]) -> bool {
+pub fn attrs_test_harness(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path()
             .segments
@@ -967,3 +967,6 @@ mod tests_cfg_twin;
 
 #[cfg(test)]
 mod tests_alias_twin;
+
+#[cfg(test)]
+mod tests_harness;

@@ -921,6 +921,8 @@ fn cron_scheduler_code_gates_an_undecided_job_on_its_predicate() {
     let file: syn::File = syn::parse2(quote!(fn create_app() { #body })).expect("valid fn");
     let text = prettyplease::unparse(&file);
     assert!(text.contains("#[cfg(all(unix))]"), "{text}");
+    // R49-MR4-L1: with every predicate false the `mut` list is never mutated.
+    assert!(text.contains("#[allow(unused_mut)]"), "{text}");
     assert_eq!(text.matches(".push(").count(), 1, "{text}");
     assert!(text.contains("::std::vec!["), "{text}");
     assert!(text.contains("\"2 * * * * *\""), "{text}");
