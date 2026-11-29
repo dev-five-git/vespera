@@ -332,6 +332,27 @@ fn panic_under_a_disabled_span_still_emits_error_event() {
     );
 }
 
+/// The same disabled-span panic, but inside an enabled host span (a `WARN`
+/// request span the host opened around the dispatch): the event must still
+/// have no parent, not attach to the host's span.
+#[test]
+fn panic_under_a_disabled_span_inside_a_host_span_has_no_parent() {
+    setup();
+    let capture = Capture::default();
+    let subscriber =
+        tracing_subscriber::registry().with(capture.clone().with_filter(LevelFilter::WARN));
+    let caught = tracing::subscriber::with_default(subscriber, || {
+        let host = tracing::warn_span!("request");
+        let _entered = host.enter();
+        std::panic::catch_unwind(|| dispatch_from_bytes(get_wire("/panic"), &runtime()))
+    });
+    assert!(caught.is_err(), "the handler panic propagates to the host");
+    assert_eq!(
+        capture.events(),
+        [(Level::ERROR, "vespera dispatch panicked".to_owned(), None)]
+    );
+}
+
 #[test]
 fn oversized_request_is_413_with_warn_event() {
     setup();

@@ -760,7 +760,9 @@ fn a_refused_host_hand_off_reports_each_job() {
         false
     }));
     for name in ["tests::refused_a", "tests::refused_b"] {
-        let expected = format!("cron job `{name}` not scheduled: the host runtime is shut down");
+        let expected = format!(
+            "cron job `{name}` not scheduled: the host runtime is unavailable (shut down or failed to build)"
+        );
         assert!(
             capture::reports().contains(&expected),
             "no report `{expected}`, got {:?}",
