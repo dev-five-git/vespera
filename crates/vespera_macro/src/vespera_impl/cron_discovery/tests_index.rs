@@ -126,3 +126,62 @@ fn unscoped_twins_of_one_file_are_reported_as_ambiguous() {
         "{error}"
     );
 }
+
+/// A stored entry for `fn_name` in `file` that recorded the inline module it
+/// was expanded in (what `cron_inline_module_of` records for a macro-generated
+/// function, see the `cron_impl` tests).
+fn stored_in_module(
+    fn_name: &str,
+    file: &std::path::Path,
+    expression: &str,
+    module: &str,
+) -> StoredCronInfo {
+    StoredCronInfo {
+        inline_module: Some(module.to_owned()),
+        ..stored_at(fn_name, file, expression)
+    }
+}
+
+/// R52-MR5-M1: `job!(sweep)` in `pub mod a` is a `macro_rules!`-generated
+/// function with no literal declaration. Its stored entry records `a`, so the
+/// job is placed there, not at the crate root where `crate::sweep` does not
+/// exist.
+#[test]
+fn macro_generated_job_is_placed_in_the_module_its_invocation_is_in() {
+    let krate = crate_with(&[(
+        "lib.rs",
+        "macro_rules! job { ($n:ident) => { #[cron(\"0 * * * * *\")] pub async fn $n() {} } }\n\
+         pub mod a { job!(sweep); }\n\
+         pub fn create_app() {}\n",
+    )]);
+    let src = krate.path().join("src");
+    let lib = src.join("lib.rs");
+    let storage = [stored_in_module("sweep", &lib, "0 * * * * *", "a")];
+    let jobs = discover(&storage, Some(&src), Some(&lib));
+    assert_eq!(placed(&jobs), expected(&[("a", "sweep", "0 * * * * *")]));
+}
+
+/// R52-MR5-M1 collision: a macro-generated `a::sweep` beside a literal
+/// `b::sweep` keeps both jobs, each in its own module (the stored entry of the
+/// macro-generated one names `a`, so it is not taken for `b`'s declaration).
+#[test]
+fn macro_generated_job_does_not_collide_with_a_same_named_literal_job() {
+    let krate = crate_with(&[(
+        "lib.rs",
+        "macro_rules! job { ($n:ident) => { #[cron(\"0 * * * * *\")] pub async fn $n() {} } }\n\
+         pub mod a { job!(sweep); }\n\
+         pub mod b { #[cron(\"2 * * * * *\")] pub async fn sweep() {} }\n\
+         pub fn create_app() {}\n",
+    )]);
+    let src = krate.path().join("src");
+    let lib = src.join("lib.rs");
+    let storage = [
+        stored_in_module("sweep", &lib, "0 * * * * *", "a"),
+        stored_in_module("sweep", &lib, "2 * * * * *", "b"),
+    ];
+    let jobs = discover(&storage, Some(&src), Some(&lib));
+    assert_eq!(
+        placed(&jobs),
+        expected(&[("a", "sweep", "0 * * * * *"), ("b", "sweep", "2 * * * * *")])
+    );
+}

@@ -1,6 +1,8 @@
 //! Security schemes + operation metadata (`routes/secured.rs`), server-sent
 //! events (`routes/events.rs`) and `Serve::serve_with_graceful_shutdown`.
 
+use std::io::{Read, Write};
+
 use axum_example::create_app;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -177,16 +179,41 @@ async fn sse_route_streams_events() {
     );
 }
 
-/// `serve_with_graceful_shutdown` returns `Ok` once the signal resolves.
+/// `serve_listener_with_graceful_shutdown` keeps serving until the signal
+/// resolves, then returns `Ok`. The server is proven to be serving (one real
+/// request answered `200`, and still running) before the stop is sent, so an
+/// early return cannot pass (R52-MR7-L1). The `addr` variant is covered by
+/// `crates/vespera/tests/serve_extension.rs`.
 #[tokio::test]
 async fn serve_with_graceful_shutdown_stops_on_signal() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(create_app().await.serve_with_graceful_shutdown(
-        "127.0.0.1:0",
+    let server = tokio::spawn(create_app().await.serve_listener_with_graceful_shutdown(
+        listener,
         async {
             let _ = stopped.await;
         },
     ));
+    let response = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(
+                b"GET /openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    })
+    .await
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !server.is_finished(),
+        "the server stopped before the signal"
+    );
+
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

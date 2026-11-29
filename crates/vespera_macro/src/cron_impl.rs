@@ -194,6 +194,11 @@ struct FnIndex {
     /// Module-level functions (the file's items and its inline modules',
     /// depth-first): unraw name, name position, inline-module path.
     module_fns: Vec<(String, LineColumn, String)>,
+    /// `(unraw name, position, inline-module path)` of every identifier a
+    /// module-level macro invocation passes (`job!(sweep);` in `mod a`): a
+    /// `#[cron]` function that a `macro_rules!` expands takes its name from one
+    /// of them, at the invocation's position (see [`collect_macro_idents`]).
+    macro_idents: Vec<(String, LineColumn, String)>,
     /// `(unraw name, name position)` of every function declared anywhere other
     /// than at module level (see [`nested_fns`]).
     nested: HashSet<(String, LineColumn)>,
@@ -206,6 +211,26 @@ impl FnIndex {
             .find(|(name, found_at, _)| name == fn_name && *found_at == at)
             .map(|(_, _, module)| module.clone())
     }
+
+    /// The module a macro invocation passed `fn_name` in, at `at`.
+    fn macro_module_of(&self, fn_name: &str, at: LineColumn) -> Option<String> {
+        self.macro_idents
+            .iter()
+            .find(|(name, found_at, _)| name == fn_name && *found_at == at)
+            .map(|(_, _, module)| module.clone())
+    }
+}
+
+/// The inline-module path of a `#[cron]` function (see
+/// [`StoredCronInfo::inline_module`]). A function a module-level
+/// `macro_rules!` invocation generates (`mod a { job!(sweep); }`) has no
+/// declaration to find, so its module is the one the invocation sits in: the
+/// stored job would otherwise be placed at the file's module path (R52-MR5-M1).
+pub fn cron_inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) -> Option<String> {
+    inline_module_of(file, fn_name, at).or_else(|| {
+        let fn_name = fn_name.strip_prefix("r#").unwrap_or(fn_name);
+        fn_index(std::path::Path::new(file?))?.macro_module_of(fn_name, at)
+    })
 }
 
 /// The cached [`FnIndex`] of a file: `None` when it does not parse.
@@ -223,8 +248,11 @@ fn fn_index(file: &std::path::Path) -> Option<Rc<FnIndex>> {
 fn build_fn_index(ast: &syn::File) -> FnIndex {
     let mut module_fns = Vec::new();
     collect_module_fns(&ast.items, "", &mut module_fns);
+    let mut macro_idents = Vec::new();
+    collect_macro_idents(&ast.items, "", &mut macro_idents);
     FnIndex {
         module_fns,
+        macro_idents,
         nested: nested_fns(&mut ast.items.iter()),
     }
 }
@@ -331,17 +359,64 @@ fn collect_module_fns(
                 ident,
                 content: Some((_, inner)),
                 ..
-            }) => {
-                let name = syn::ext::IdentExt::unraw(ident).to_string();
-                let child = if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}::{name}")
-                };
-                collect_module_fns(inner, &child, out);
-            }
+            }) => collect_module_fns(inner, &child_module(prefix, ident), out),
             _ => {}
         }
+    }
+}
+
+/// Depth-first collection of the identifiers each module-level macro
+/// invocation passes in its tokens (`job!(sweep);` in `mod a` gives `sweep`
+/// in `a`), with the inline path they sit in. A `macro_rules!` definition is
+/// not an invocation, so its own tokens are skipped.
+fn collect_macro_idents(
+    items: &[syn::Item],
+    prefix: &str,
+    out: &mut Vec<(String, LineColumn, String)>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
+                push_ident_tokens(item.mac.tokens.clone(), prefix, out);
+            }
+            syn::Item::Mod(syn::ItemMod {
+                ident,
+                content: Some((_, inner)),
+                ..
+            }) => collect_macro_idents(inner, &child_module(prefix, ident), out),
+            _ => {}
+        }
+    }
+}
+
+/// Every identifier of `tokens` (inside its groups too), with its position.
+fn push_ident_tokens(
+    tokens: proc_macro2::TokenStream,
+    prefix: &str,
+    out: &mut Vec<(String, LineColumn, String)>,
+) {
+    for token in tokens {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => out.push((
+                syn::ext::IdentExt::unraw(&ident).to_string(),
+                ident.span().start(),
+                prefix.to_owned(),
+            )),
+            proc_macro2::TokenTree::Group(group) => {
+                push_ident_tokens(group.stream(), prefix, out);
+            }
+            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+/// The inline path of the module `ident` declared in the module at `prefix`.
+fn child_module(prefix: &str, ident: &syn::Ident) -> String {
+    let name = syn::ext::IdentExt::unraw(ident).to_string();
+    if prefix.is_empty() {
+        name
+    } else {
+        format!("{prefix}::{name}")
     }
 }
 
@@ -472,7 +547,7 @@ pub fn process_cron_attribute(
     let at = item_fn.sig.ident.span().start();
     check_free_function(file_path.as_deref(), &item_fn, at)?;
     let stored = StoredCronInfo {
-        inline_module: inline_module_of(file_path.as_deref(), &fn_name, at),
+        inline_module: cron_inline_module_of(file_path.as_deref(), &fn_name, at),
         fn_name,
         expression: args.expression.value(),
         file_path,
