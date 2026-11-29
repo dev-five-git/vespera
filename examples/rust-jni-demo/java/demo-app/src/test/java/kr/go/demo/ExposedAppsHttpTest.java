@@ -2,9 +2,12 @@ package kr.go.demo;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
+import com.devfive.vespera.bridge.DispatchEvent;
 import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.http.HttpHeaders;
@@ -19,10 +22,13 @@ import org.springframework.http.ResponseEntity;
  * request never reaches Rust (whose own unknown-app 404 names the app).
  */
 @SpringBootTest(
-        classes = VesperaHttpTestApplication.class,
+        classes = {VesperaHttpTestApplication.class, DispatchRecorder.Config.class},
         webEnvironment = WebEnvironment.RANDOM_PORT,
         properties = "vespera.bridge.exposed-apps=admin")
 class ExposedAppsHttpTest extends AbstractVesperaHttpIntegrationTest {
+
+    @Autowired
+    private DispatchRecorder recorder;
 
     private ResponseEntity<byte[]> getWithApp(String path, String app) {
         HttpHeaders headers = new HttpHeaders();
@@ -48,5 +54,11 @@ class ExposedAppsHttpTest extends AbstractVesperaHttpIntegrationTest {
         // Rust's own unknown-app 404 names the app; the proxy's does not.
         assertFalse(body.contains("no app"), body);
         assertFalse(body.contains("missing"), body);
+        // No dispatch: the proxy's own rejection is recorded with no mode and the
+        // bounded "UNKNOWN" tag. A request forwarded to Rust would carry a dispatch mode.
+        DispatchEvent event = recorder.eventFor(response);
+        assertNull(event.mode(), "a request for an unexposed app must not reach Rust");
+        assertEquals("UNKNOWN", event.app());
+        assertEquals(404, event.status());
     }
 }

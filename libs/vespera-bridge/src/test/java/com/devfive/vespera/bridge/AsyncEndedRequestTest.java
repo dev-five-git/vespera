@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.mock.web.MockAsyncContext;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -146,7 +147,8 @@ class AsyncEndedRequestTest {
             fire(request, false, new IOException("Broken pipe"));
 
             assertTrue(harness.nativeResult().isCancelled(), "the disconnected dispatch is cancelled");
-            assertFalse(result.getResult() instanceof ResponseEntity<?>,
+            // The only result is the container's own disconnect error: no ResponseEntity was built.
+            assertInstanceOf(AsyncRequestNotUsableException.class, result.getResult(),
                     "no proxy answer is produced for a gone client");
             assertEquals(1, harness.events().size(), "the request is recorded once");
             assertEquals(499, harness.events().get(0).status());

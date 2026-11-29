@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -784,6 +785,54 @@ class VesperaNativeLoaderTest {
         }
     }
 
+    /** Another user's old legacy-named file is never deleted (the owner check is on). */
+    @Test
+    void legacyCleanupKeepsAnotherOwnersOldLegacyFile() throws Exception {
+        Path tmp = Files.createTempDirectory("vespera-native-legacy-owner-");
+        try {
+            long now = System.currentTimeMillis();
+            Path foreign = Files.writeString(tmp.resolve("vespera-77.dll"), "x");
+            Files.setLastModifiedTime(foreign,
+                    FileTime.fromMillis(now - VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS - 1000));
+            UserPrincipal someoneElse = new UserPrincipal() {
+                @Override
+                public String getName() {
+                    return "someone-else";
+                }
+            };
+
+            assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(tmp, now,
+                    dir -> Files.newDirectoryStream(dir, "vespera-*"), someoneElse));
+            assertTrue(Files.exists(foreign), "a file of another owner is not ours to delete");
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
+    /** A link named like a legacy file is neither followed nor deleted; its target survives. */
+    @Test
+    void legacyCleanupNeverFollowsOrDeletesALegacyNamedLink() throws Exception {
+        assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"),
+                "symbolic links: POSIX only");
+        Path tmp = Files.createTempDirectory("vespera-native-legacy-link-");
+        Path victimDir = Files.createTempDirectory("vespera-native-legacy-victim-");
+        try {
+            long now = System.currentTimeMillis();
+            FileTime old = FileTime.fromMillis(now - VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS - 1000);
+            Path victim = Files.writeString(victimDir.resolve("victim.dll"), "keep me");
+            Files.setLastModifiedTime(victim, old);
+            Path link = Files.createSymbolicLink(tmp.resolve("vespera-77.dll"), victim);
+            Files.setLastModifiedTime(link, old);
+
+            assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(tmp, now,
+                    dir -> Files.newDirectoryStream(dir, "vespera-*"), VesperaNativeLoader.currentUser()));
+            assertTrue(Files.isSymbolicLink(link), "the link is kept");
+            assertEquals("keep me", Files.readString(victim));
+        } finally {
+            deleteTree(tmp);
+            deleteTree(victimDir);
+        }
+    }
     /**
      * A listing that fails while it is read ends the post-load cleanup with a zero count:
      * the exception must not escape the library load (loadBundled runs it after System.load).
