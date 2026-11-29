@@ -6,6 +6,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -153,6 +154,15 @@ class VesperaKotlinTest {
             runBlocking { client.get("/x").sendAwait() }
         }
         assertSame(failure, thrown)
+    }
+
+    @Test
+    fun `sendAsync completes exceptionally when the transport throws synchronously`() {
+        val failure = VesperaClientException("vespera native library is not initialized")
+        transport.failure = failure
+        val future = client.get("/x").sendAsync()
+        assertTrue(future.isCompletedExceptionally)
+        assertSame(failure, assertThrows<ExecutionException> { future.get() }.cause)
     }
 
     @Test
