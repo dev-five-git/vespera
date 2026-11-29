@@ -28,9 +28,9 @@ internal object NativeJars {
         }
 
     /**
-     * Fail fast (with the plain-value [dir] / [libFile] captured at
-     * configuration) when the platform folder of a native jar is missing or
-     * lacks the expected library.
+     * Fail fast when the platform folder of a native jar is missing or lacks
+     * the expected library. [dir] / [libFile] are read when the task runs (the
+     * doFirst action in `register`), not at configuration.
      */
     fun requireLibrary(platform: String, dir: File?, libFile: String?) {
         requireNotNull(dir) {
