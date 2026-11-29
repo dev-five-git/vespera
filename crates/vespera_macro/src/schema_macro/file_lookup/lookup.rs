@@ -175,6 +175,13 @@ pub(super) fn find_struct_with_call_site(
     // The last segment is the struct name
     let (struct_name, module_part) = segments.split_last().ok_or(LookupError::InvalidTypePath)?;
     let struct_name = struct_name.clone();
+    // `::shared::user::Model` names the linked crate `shared`, never a local
+    // module of that name (R49-SM2-L1).
+    if type_path.path.leading_colon.is_some() && !module_part.is_empty() {
+        return Err(LookupError::ExternalCrate {
+            path: segments.join("::"),
+        });
+    }
 
     // A bare name (`Model`) resolves in the macro call-site file (inline
     // modules included), or through a `use` import of that file
@@ -697,6 +704,15 @@ fn requested_module_path_in(
         .map(|s| crate::parser::strip_raw_prefix_owned(s.ident.to_string()))
         .collect();
     match segments.split_last() {
+        // `::shared::user::Model` names the linked crate, never a local module
+        // of that name (R49-SM2-L1).
+        Some((_, module_part))
+            if !module_part.is_empty() && type_path.path.leading_colon.is_some() =>
+        {
+            Err(LookupError::ExternalCrate {
+                path: segments.join("::"),
+            })
+        }
         Some((_, module_part)) if !module_part.is_empty() => {
             absolute_module_path(module_part, call_site_module).map(Some)
         }
