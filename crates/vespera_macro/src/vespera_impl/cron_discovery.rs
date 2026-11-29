@@ -916,6 +916,8 @@ mod tests;
 #[cfg(test)]
 mod tests_alias;
 #[cfg(test)]
+mod tests_extern;
+#[cfg(test)]
 mod tests_gate;
 #[cfg(test)]
 mod tests_index;

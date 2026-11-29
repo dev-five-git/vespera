@@ -5,7 +5,7 @@
 
 use rstest::rstest;
 
-use super::tests::{crate_with, discover};
+use super::tests::{crate_with, discover, with_other_extern};
 use crate::metadata::CronMetadata;
 
 /// `(module, function, expression)` of each job, sorted.
@@ -70,6 +70,7 @@ fn aliased_cron_attributes_are_claimed(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -108,6 +109,7 @@ fn inherited_cron_aliases_reach_inline_child_modules(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -171,6 +173,7 @@ fn crate_glob_inherits_the_crate_root_imports(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -221,6 +224,7 @@ fn parent_alias_imported_by_name_reaches_the_child(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -281,6 +285,7 @@ fn inherited_bare_cron_keeps_the_parents_foreign_state(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -320,6 +325,7 @@ fn renamed_parent_import_as_cron_beats_a_glob(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -346,6 +352,7 @@ fn renamed_parent_import_of_a_foreign_cron_is_not_vespera(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
@@ -388,6 +395,7 @@ fn cfg_gated_use_items_decide_the_bare_cron_by_their_gate(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);

@@ -20,8 +20,17 @@
 //! scan-only job can be dropped or registered in a build where the other
 //! import is the effective one. Carrying the predicate needs a predicate-valued
 //! verdict per module; left to the owner.
+//!
+//! What counts as another crate's path is decided by the compiler's `--extern`
+//! list (R50-MR5-M1): a first segment is foreign only when the compiler was
+//! given it as an extern crate other than vespera. A local module (`use
+//! macros::cron;`, `use prelude::*;`) is this crate's, so a re-export there is
+//! read as vespera's.
+
+use std::collections::HashMap;
 
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
+use crate::vespera_impl::merge_lookup::extern_crates;
 
 /// The `use` items of one module that decide what a bare `#[cron]` in it
 /// names (see [`CronImports::foreign`]), and the local names vespera's `cron`
@@ -215,6 +224,16 @@ fn parent_or_root(root: Option<&syn::Ident>, depth: usize) -> Option<bool> {
     }
 }
 
+/// Whether the first segment `root` of a use path names another crate: one the
+/// compiler was given as an `--extern` crate other than vespera. A local module,
+/// `crate` / `self` / `super`, or a name that is no extern is this crate's
+/// (R50-MR5-M1: the walk cannot follow a local re-export, so it is not foreign).
+fn names_foreign_crate(root: &syn::Ident, externs: &HashMap<String, String>) -> bool {
+    externs
+        .get(&root.to_string())
+        .is_some_and(|krate| krate != "vespera")
+}
+
 // `depth` counts the path segments above `tree`: 1 is a direct child of
 // the first segment (`vespera::cron as job` or `vespera::{cron as job}`).
 fn collect(
@@ -222,14 +241,10 @@ fn collect(
     root: Option<&syn::Ident>,
     depth: usize,
     conditional: bool,
+    externs: &HashMap<String, String>,
     out: &mut CronImports,
 ) {
-    let foreign = root.is_some_and(|root| {
-        !matches!(
-            root.to_string().as_str(),
-            "vespera" | "crate" | "self" | "super"
-        )
-    });
+    let foreign = root.is_some_and(|root| names_foreign_crate(root, externs));
     let bound = match tree {
         syn::UseTree::Name(name) => Some(name.ident.to_string()),
         syn::UseTree::Rename(rename) => Some(rename.rename.to_string()),
@@ -246,6 +261,7 @@ fn collect(
                 root.or(Some(&path.ident)),
                 depth + 1,
                 conditional,
+                externs,
                 out,
             );
         }
@@ -303,17 +319,23 @@ fn collect(
         }
         syn::UseTree::Group(group) => {
             for tree in &group.items {
-                collect(tree, root, depth, conditional, out);
+                collect(tree, root, depth, conditional, externs, out);
             }
         }
-        // A glob may bring in another crate's `cron`; only vespera's (or
-        // this crate's own) globs leave the bare form vespera's. A
-        // `super` / `crate` glob also brings in the names of the enclosing
-        // module / of the crate root.
+        // A glob may bring in another crate's `cron`; only vespera's, a local
+        // module's or this crate's own globs leave the bare form vespera's
+        // (R50-MR5-M1). A one-segment `super::*` / `crate::*` brings in the
+        // names of the enclosing module / of the crate root. A deeper
+        // `super::super::*` or `crate::a::*` names a module this walk does not
+        // follow, so it is conservatively foreign (R50-MR5-L1): it must never
+        // inherit the wrong module's aliases, and a bare `cron` it may bring in
+        // is not claimed.
         syn::UseTree::Glob(_) => {
-            out.foreign_glob |= foreign;
-            out.super_glob |= root.is_some_and(|root| root == "super");
-            out.crate_glob |= root.is_some_and(|root| root == "crate");
+            let parent_or_root = root.is_some_and(|root| root == "super" || root == "crate");
+            let direct = depth == 1;
+            out.foreign_glob |= foreign || (parent_or_root && !direct);
+            out.super_glob |= direct && root.is_some_and(|root| root == "super");
+            out.crate_glob |= direct && root.is_some_and(|root| root == "crate");
         }
         _ => {}
     }
@@ -321,6 +343,7 @@ fn collect(
 
 /// The [`CronImports`] of `items` (the `use` items of one module).
 pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
+    let externs = extern_crates();
     let mut imports = CronImports::default();
     for item in items {
         // A `use` compiled out by a statically false gate binds nothing.
@@ -332,6 +355,7 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
                 None,
                 0,
                 undecided_cfg(&item.attrs),
+                &externs,
                 &mut imports,
             );
         }

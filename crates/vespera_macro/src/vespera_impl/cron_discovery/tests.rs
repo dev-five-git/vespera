@@ -15,6 +15,17 @@ pub(super) fn discover(
     discover_cron_jobs(storage, src_dir, call_site).unwrap()
 }
 
+/// Registers `other` and `vespera` as `--extern` crates of the compilation under
+/// test: the scan reads a `use other::…` as another crate's only when the
+/// compiler was given `other` as an extern (R50-MR5-M1). A unit-test binary
+/// links none, so the compiler-args seam supplies them.
+pub(super) fn with_other_extern() -> crate::env_access::test_env::EnvGuard {
+    crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--extern\nother=/deps/libother.rlib\n--extern\nvespera=/deps/libvespera.rlib",
+    )
+}
+
 /// `vespera!` in an example / integration test (outside `src/`): the
 /// call-site file is the crate root, its `mod`s resolve next to it, and
 /// jobs there — stored or not — get real module paths.
@@ -514,6 +525,7 @@ fn inline_less_stored_job_of_same_named_sibling_modules_is_rejected_honestly() {
 /// under its gate (see `tests_gate.rs`).
 #[test]
 fn scan_recovers_unexpanded_jobs_from_the_module_tree() {
+    let _externs = with_other_extern();
     let krate = crate_with(&[
         (
             "lib.rs",
@@ -696,12 +708,15 @@ fn crate_without_a_root_file_contributes_nothing() {
 #[case::vespera_cron_import_beats_foreign_glob("use other::*; use vespera::cron;", &[("", "bare", "1 * * * * *"), ("", "spelled", "2 * * * * *")])]
 #[case::foreign_cron_import_beats_vespera_glob("use vespera::*; use other::cron;", &[("", "spelled", "2 * * * * *")])]
 #[case::vespera_glob("use vespera::*;", &[("", "bare", "1 * * * * *"), ("", "spelled", "2 * * * * *")])]
-#[case::crate_glob("use crate::prelude::*;", &[("", "bare", "1 * * * * *"), ("", "spelled", "2 * * * * *")])]
+#[case::deep_crate_glob_is_conservatively_foreign("use crate::prelude::*;", &[("", "spelled", "2 * * * * *")])]
+#[case::local_module_glob_is_this_crates("use prelude::*;", &[("", "bare", "1 * * * * *"), ("", "spelled", "2 * * * * *")])]
+#[case::local_module_import_is_this_crates("use macros::cron;", &[("", "bare", "1 * * * * *"), ("", "spelled", "2 * * * * *")])]
 #[case::other_cron_name("use other::cron as tick;", &[("", "bare", "1 * * * * *"), ("", "spelled", "2 * * * * *")])]
 fn foreign_cron_attributes_are_not_claimed(
     #[case] import: &str,
     #[case] expected: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let source = format!(
         r#"{import} #[cron("1 * * * * *")] pub async fn bare() {{}} #[vespera::cron("2 * * * * *")] pub async fn spelled() {{}}"#
     );
@@ -723,6 +738,7 @@ fn inherited_foreign_cron_through_a_glob_is_not_claimed(
     #[case] source: &str,
     #[case] expected: &[(&str, &str, &str)],
 ) {
+    let _externs = with_other_extern();
     let source = format!("{source} #[vespera::cron(\"1 * * * * *\")] pub async fn root() {{}}");
     let krate = crate_with(&[("lib.rs", &source)]);
     let src = krate.path().join("src");
@@ -733,6 +749,7 @@ fn inherited_foreign_cron_through_a_glob_is_not_claimed(
 /// The same inheritance across a file module (`mod jobs;` with `use super::*;`).
 #[test]
 fn inherited_foreign_cron_reaches_a_file_module() {
+    let _externs = with_other_extern();
     let krate = crate_with(&[
         (
             "lib.rs",
