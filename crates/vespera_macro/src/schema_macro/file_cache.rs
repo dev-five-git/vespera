@@ -430,10 +430,12 @@ pub fn get_file_content(path: &Path) -> Option<Arc<String>> {
     FILE_CACHE.with(|cache| get_file_content_inner(&mut cache.borrow_mut(), path))
 }
 
-/// **Single call site for `syn::parse_file`.**
+/// **Reads a file's content through the cache, then parses it in full.**
 ///
 /// Reads file content from the mtime-validated content cache (avoids redundant
-/// disk I/O), then calls `syn::parse_file`. The resulting `syn::File` is NOT
+/// disk I/O), then calls `syn::parse_file`. Not the only parse of a file in
+/// this crate: [`shallow::parse_shallow`] skips top-level fn bodies, and
+/// other readers parse their own files (R51-SMB1-L2). The resulting `syn::File` is NOT
 /// cached — it must be used and dropped within the current proc-macro invocation.
 fn parse_file_cached(cache: &mut FileCache, path: &Path) -> Option<syn::File> {
     let content = get_file_content_inner(cache, path)?;

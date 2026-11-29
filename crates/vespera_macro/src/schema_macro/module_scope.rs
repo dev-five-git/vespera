@@ -28,6 +28,7 @@ use super::file_cache;
 
 mod declared;
 mod module_items;
+mod reroot;
 pub use declared::declared_module_of;
 use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
@@ -580,41 +581,6 @@ impl ModuleScope {
         }
         scope.reroot_chained_imports();
         scope
-    }
-
-    /// `use super::enums; use enums::Status;`: an import whose first segment
-    /// names another import of this module goes through that import's path
-    /// (repeated for chains; a self-referencing or cyclic chain stops).
-    fn reroot_chained_imports(&mut self) {
-        for _ in 0..=self.imports.len() {
-            let mut changed = false;
-            // Sorted: a cyclic chain resolves to a value that depends on the
-            // order its keys are rerooted in, and `HashMap` order is random.
-            let mut keys: Vec<String> = self.imports.keys().cloned().collect();
-            keys.sort_unstable();
-            for key in keys {
-                let path = &self.imports[&key];
-                // A head that is itself an import (not the name, not a root,
-                // not an import of its own name) is replaced by its path.
-                let Some(base) = path
-                    .first()
-                    .filter(|first| **first != key && !is_path_root(first))
-                    .and_then(|first| {
-                        self.imports
-                            .get(first)
-                            .filter(|base| base.first() != Some(first))
-                    })
-                else {
-                    continue;
-                };
-                let rerooted: Vec<String> = base.iter().chain(&path[1..]).cloned().collect();
-                self.imports.insert(key, rerooted);
-                changed = true;
-            }
-            if !changed {
-                break;
-            }
-        }
     }
 
     fn collect_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, module: &[String]) {

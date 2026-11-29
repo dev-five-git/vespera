@@ -97,10 +97,12 @@ pub(super) fn relation_load(
         });
     };
     let Some((from, to)) = get_fk_column(&schema_path_str, fk_rel) else {
-        // A `::` path names a crate the compiler links, whose source is never
-        // read here (R42-SM2-L2): say so rather than blame a missing field.
+        // A path naming a crate the compiler links (a leading `::`, or a first
+        // segment linked by name: a bare name imported from it too) has its
+        // source never read here (R42-SM2-L2): say so rather than blame a
+        // missing field.
         let extern_note = if names_other_crate(&schema_path_str) {
-            " (a `::` path names another crate: its source is not read)"
+            " (the path names another crate, by a leading `::` or a linked crate's name: its source is not read)"
         } else {
             ""
         };

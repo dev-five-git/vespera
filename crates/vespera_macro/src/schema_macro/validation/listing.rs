@@ -21,8 +21,9 @@ use crate::schema_macro::field_selection::{SourceField, source_fields};
 /// the other field's spelling (R33-SM5-V1). A JSON name that another field
 /// with a different Rust identifier shares is refused as ambiguous
 /// (`field_selection::resolve_name`), so it is marked as ambiguous too
-/// (R50-SM5-V1). Only the listing; validation uses
-/// [`super::extract_source_field_names`].
+/// (R50-SM5-V1), unless a serialized field's Rust identifier is that name: it
+/// resolves Rust-first to that field, so it is listed plainly (R51-SM5-L1).
+/// Only the listing; validation uses [`super::extract_source_field_names`].
 pub(super) fn listed_source_field_names(parsed_struct: &syn::ItemStruct) -> HashSet<String> {
     let serialized: Vec<SourceField> = source_fields(parsed_struct)
         .into_iter()
@@ -47,9 +48,12 @@ pub(super) fn listed_source_field_names(parsed_struct: &syn::ItemStruct) -> Hash
                     )
                 })
                 .or_else(|| {
-                    others
-                        .iter()
-                        .find(|other| other.json == field.json)
+                    // A name a serialized field's Rust identifier holds (the
+                    // field itself, or another) resolves to that field first.
+                    let rust_held = serialized.iter().any(|other| other.rust == field.json);
+                    (!rust_held)
+                        .then(|| others.iter().find(|other| other.json == field.json))
+                        .flatten()
                         .map(|twin| {
                             format!(
                                 "{} (JSON name of `{}`, also of `{}`: ambiguous)",

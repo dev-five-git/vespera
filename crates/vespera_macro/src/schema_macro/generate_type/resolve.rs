@@ -190,24 +190,25 @@ fn ensure_bare_name_in_scope(
             ))
         }
         Resolved::Unknown => {
-            // An external glob (`use entity::*;`) may bring the name in from
-            // another crate (R50-SM2-L2): that is the diagnostic to give.
-            if let Some(glob) = scope
+            // An external glob (`use entity::*;`) may also supply the name
+            // from another crate (R50-SM2-L2): the note says so, while the
+            // not-imported diagnostic stays (the glob need not supply it).
+            let path = defined_in.join("::");
+            let note = scope
                 .globs
                 .iter()
                 .find(|glob| glob.first().is_some_and(|root| root != "crate"))
-            {
-                let path = glob.iter().cloned().chain([name.to_string()]);
-                return Err(LookupError::ExternalCrate {
-                    path: path.collect::<Vec<_>>().join("::"),
-                }
-                .to_syn_error(source_type));
-            }
-            let path = defined_in.join("::");
+                .map(|glob| {
+                    format!(
+                        " (an external glob, `{}::*`, may also supply `{name}`)",
+                        glob.join("::")
+                    )
+                })
+                .unwrap_or_default();
             Err(syn::Error::new_spanned(
                 source_type,
                 format!(
-                    "schema_type!: `{name}` is defined in `{path}`, which this module does not import; name it with its full path (`{path}::{name}`) or import it"
+                    "schema_type!: `{name}` is defined in `{path}`, which this module does not import; name it with its full path (`{path}::{name}`) or import it{note}"
                 ),
             ))
         }
@@ -355,11 +356,11 @@ pub mod routes;",
         );
     }
 
-    /// R50-SM2-L2: `use entity::*;` may bring the bare `Model` in from another
-    /// crate, so the call site gets that crate's diagnostic rather than "does
-    /// not import" for a module of this crate.
+    /// R50-SM2-L2 / R51-SM2-L2: `use entity::*;` may also supply the bare
+    /// `Model` from another crate, but the glob need not supply it: the
+    /// not-imported diagnostic stays, with a note that the glob may.
     #[test]
-    fn bare_name_under_an_extern_glob_is_reported_as_another_crate() {
+    fn bare_name_under_an_extern_glob_keeps_the_not_imported_diagnostic() {
         let dir = crate_with(&[(
             "src/lib.rs",
             "pub mod models { pub mod memo { pub struct Model; } }\nuse entity::*;\n",
@@ -375,9 +376,13 @@ pub mod routes;",
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("entity::Model"), "{error}");
-        assert!(error.contains("in another crate"), "{error}");
-        assert!(!error.contains("does not import"), "{error}");
+        assert!(error.contains("does not import"), "{error}");
+        assert!(error.contains("`crate::models::memo::Model`"), "{error}");
+        assert!(
+            error.contains("an external glob, `entity::*`, may also supply `Model`"),
+            "{error}"
+        );
+        assert!(!error.contains("in another crate"), "{error}");
     }
 
     #[test]

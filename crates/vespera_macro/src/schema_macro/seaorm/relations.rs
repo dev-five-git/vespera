@@ -6,6 +6,7 @@ use super::attrs::{
     extract_belongs_to_from_field, extract_belongs_to_to_field, extract_relation_enum,
     extract_via_rel, is_composite_columns,
 };
+use crate::schema_macro::file_lookup::is_extern_crate;
 use crate::schema_macro::module_scope::{Resolved, path_tokens, resolve_name};
 use crate::schema_macro::type_utils::{is_option_type, option_inner, seaorm_relation_inner_type};
 
@@ -222,6 +223,11 @@ fn absolute_entity_path(segments: &[String], source_module_path: &[String]) -> V
         _ if segments.len() == 1 => in_module(source_module_path, segments),
         _ => match resolve_name(segments, source_module_path) {
             Resolved::Path(path) => path,
+            // A linked crate the module neither defines nor imports
+            // (`entity::user::Entity` with `--extern entity`) is kept as
+            // written: read as a sibling module it would name another
+            // entity's local file (R51-SM2-M1). The lookup refuses it.
+            Resolved::Unknown if is_extern_crate(&segments[0]) => segments.to_vec(),
             Resolved::Unknown => {
                 let parent_path_len = source_module_path.len().saturating_sub(1);
                 in_module(&source_module_path[..parent_path_len], segments)
@@ -755,6 +761,34 @@ mod tests {
         assert_eq!(
             absolute_schema_segments(&segs(path), &module).join("::"),
             expected
+        );
+    }
+
+    /// R51-SM2-M1: a multi-segment path whose first segment is a linked crate
+    /// the module neither defines nor imports (`entity::user::Entity` with
+    /// `--extern entity`) is kept as written, not re-rooted as the sibling
+    /// module `crate::models::entity::user` (a local file of another entity).
+    /// A non-extern first segment keeps the sibling reading.
+    #[test]
+    fn unimported_extern_crate_relation_path_is_kept_as_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("src/models/memo.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "pub struct Model;\n").unwrap();
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        let _args = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            "rustc\n--extern\nentity=/deps/libentity.rlib",
+        );
+        crate::schema_macro::file_cache::bump_epoch();
+        let module = segs("crate::models::memo");
+        assert_eq!(
+            absolute_schema_segments(&segs("entity::user::Entity"), &module).join("::"),
+            "entity::user::Schema"
+        );
+        assert_eq!(
+            absolute_schema_segments(&segs("user::Entity"), &module).join("::"),
+            "crate::models::user::Schema"
         );
     }
 

@@ -198,7 +198,7 @@ const NOTIFICATION_BAD_FROM: &str = "pub struct Model {\n    pub id: i32,\n    #
 #[case::extern_path_relation_not_read(
     "authored_posts", &[("post.rs", POST_PLAIN)],
     with_enum(rel("authored_posts", "HasMany", quote! { ::models::post::Schema }, false), Some("NonExistentRelation"), None, None),
-    "schema_type!: cannot load relation field `authored_posts`: no field of the `Model` behind `::models::post::Schema` has `#[sea_orm(relation_enum = \"NonExistentRelation\", from = \"..\")]`; add it there, or `omit` the field (a `::` path names another crate: its source is not read)"
+    "schema_type!: cannot load relation field `authored_posts`: no field of the `Model` behind `::models::post::Schema` has `#[sea_orm(relation_enum = \"NonExistentRelation\", from = \"..\")]`; add it there, or `omit` the field (the path names another crate, by a leading `::` or a linked crate's name: its source is not read)"
 )]
 #[case::has_many_enum_fk_not_found(
     "authored_posts", &[("post.rs", POST_PLAIN)],
