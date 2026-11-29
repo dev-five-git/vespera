@@ -591,12 +591,12 @@ mod tests {
         assert!(result.is_ok());
         let (tokens, _metadata) = result.unwrap();
         let output = tokens.to_string();
-        assert!(output.contains("pub user : __VesperaArticleResponseUserRelation"));
-        assert!(output.contains("pub category : __VesperaArticleResponseCategoryRelation"));
+        assert!(output.contains("pub user : __Vespera15_ArticleResponse_user_Relation"));
+        assert!(output.contains("pub category : __Vespera15_ArticleResponse_category_Relation"));
         assert!(output.contains("impl From < Option <"));
-        assert!(output.contains("for __VesperaArticleResponseUserRelation"));
-        assert!(output.contains("for __VesperaArticleResponseCategoryRelation"));
-        assert!(output.contains("impl Clone for __VesperaArticleResponseUserRelation"));
+        assert!(output.contains("for __Vespera15_ArticleResponse_user_Relation"));
+        assert!(output.contains("for __Vespera15_ArticleResponse_category_Relation"));
+        assert!(output.contains("impl Clone for __Vespera15_ArticleResponse_user_Relation"));
         assert!(!output.contains("impl Clone for UserInArticle"));
         assert!(!output.contains("impl Clone for CategoryInArticle"));
     }
@@ -641,7 +641,7 @@ mod tests {
 
         assert_eq!(
             override_field_ty.to_string(),
-            "__VesperaArticleResponseUserRelation"
+            "__Vespera15_ArticleResponse_user_Relation"
         );
         let file: syn::File = syn::parse2(helper_tokens).unwrap();
         insta::assert_snapshot!("same_file_override_helpers", prettyplease::unparse(&file));

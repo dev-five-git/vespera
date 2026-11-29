@@ -556,3 +556,42 @@ fn statement_macro_declaring_the_item_keeps_its_entry(#[case] after: &str, #[cas
     remove(&key);
     assert_eq!(result.is_ok(), accepted);
 }
+
+/// The file of [`generator_outside_the_module_keeps_the_variant`]: the generator
+/// is defined at the top of the file and invoked as `invocation` in `mod first`;
+/// `second` declares its own `Page`.
+fn generator_outside_module_file(prefix: &str, invocation: &str) -> String {
+    format!(
+        "{prefix}macro_rules! make_dto {{\n    ($name:ident) => {{\n        #[derive(vespera::Schema)]\n        pub struct $name {{ id: i32 }}\n    }};\n}}\npub mod first {{\n    {invocation}\n}}\npub mod second {{\n    pub struct Page {{ id: i32 }}\n}}\n"
+    )
+}
+
+/// R52-SM0-L1: a `#[derive(Schema)]` that a file-local generator defined at the
+/// top of the file produces inside `mod first` has no textual declaration. The
+/// generator is visible inside the module, so the invocation naming `Page`
+/// still declares `first::Page` after an edit; one naming another item does
+/// not, and the variant has left its module.
+#[rstest::rstest]
+#[case::invocation_still_names_it("// edited\n", "make_dto!(Page);", false)]
+#[case::invocation_names_another("", "make_dto!(Other);", true)]
+fn generator_outside_the_module_keeps_the_variant(
+    #[case] prefix: &str,
+    #[case] invocation: &str,
+    #[case] left: bool,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("generator_outside.rs");
+    std::fs::write(&file, generator_outside_module_file("", "make_dto!(Page);")).unwrap();
+    bump_epoch();
+    // The invocation sits on line 8 of the file as first written.
+    let identity = format!("{}::Page@8:11", file.display());
+    super::stale::record(Some(&identity));
+    let stored = StructMetadata {
+        source_identity: Some(identity),
+        ..StructMetadata::new("Page".to_string(), String::new())
+    };
+
+    std::fs::write(&file, generator_outside_module_file(prefix, invocation)).unwrap();
+    bump_epoch();
+    assert_eq!(super::stale::left_its_module(&stored), left);
+}

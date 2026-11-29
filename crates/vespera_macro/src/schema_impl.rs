@@ -264,12 +264,20 @@ fn count_items_named(items: &[syn::Item], ident: &str) -> usize {
 /// are kept apart because `stale` reads a `schema_type!` invocation naming the
 /// DTO as "still declared", which a macro item is not for a move.
 fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
+    count_named_with(items, ident, &generator_names(items))
+}
+
+/// [`count_named`] with the file-local generators given: a module's invocation
+/// may name a generator defined outside the module (a top-level `macro_rules!`
+/// is textually visible inside `mod first`, R52-SM0-L1), so the caller passes
+/// the generators of the whole file.
+fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> (usize, usize) {
     use crate::schema_macro::cfg_eval::compiled_out;
     struct Counter<'a> {
         ident: &'a str,
         count: usize,
         macros: usize,
-        generators: Vec<String>,
+        generators: &'a [String],
     }
     impl<'ast> syn::visit::Visit<'ast> for Counter<'_> {
         fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
@@ -323,12 +331,12 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
         // position invocations inside fn bodies count the same way (R44-SM0-L1).
         fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
             if !compiled_out(&item.attrs) {
-                self.macros += usize::from(macro_counts(&item.mac, self.ident, &self.generators));
+                self.macros += usize::from(macro_counts(&item.mac, self.ident, self.generators));
             }
         }
         fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
             if !compiled_out(&stmt.attrs) {
-                self.macros += usize::from(macro_counts(&stmt.mac, self.ident, &self.generators));
+                self.macros += usize::from(macro_counts(&stmt.mac, self.ident, self.generators));
             }
         }
         // The associated items of an impl / trait block (R21-SM0-1, round 21):
@@ -359,7 +367,7 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
         ident,
         count: 0,
         macros: 0,
-        generators: generator_names(items),
+        generators,
     };
     for item in items {
         syn::visit::Visit::visit_item(&mut counter, item);
