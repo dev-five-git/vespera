@@ -10,7 +10,9 @@ pub fn extract_path_parameters(path: &str) -> Vec<String> {
     // Iterate the split lazily — no intermediate `Vec<&str>` allocation.
     for segment in path.split('/') {
         if let Some(param) = segment.strip_prefix(':') {
-            params.push(param.to_string());
+            if check_v07_name(path, ':', param).is_ok() {
+                params.push(param.to_string());
+            }
         } else {
             let found = brace_params(path, segment).unwrap_or_default();
             params.extend(found.into_iter().map(|(name, _)| name));
@@ -276,6 +278,11 @@ mod tests {
     #[case("/lit/{{x}}/{id}", vec!["id"])]
     #[case("/a/{{{id}", vec!["id"])]
     #[case("/bad/{id", vec![])]
+    // A malformed axum 0.7 `:` segment is no parameter either (the same rules
+    // `normalize_route_path` applies: a name, no `{}:*`).
+    #[case("/a/:", vec![])]
+    #[case("/a/:{id}", vec![])]
+    #[case("/a/:id/:x*y", vec!["id"])]
     fn test_extract_path_parameters(#[case] path: &str, #[case] expected: Vec<&str>) {
         assert_eq!(extract_path_parameters(path), expected);
     }

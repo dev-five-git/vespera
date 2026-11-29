@@ -152,26 +152,7 @@ fn parse_struct_body(
             if !request && let Some(tag) = extract_tag(&struct_item.attrs) {
                 let serde_name = extract_field_rename_for(&struct_item.attrs, SerdeSide::Serialize)
                     .unwrap_or_else(|| strip_raw_prefix_owned(struct_item.ident.to_string()));
-                // A field already named like the tag keeps its own schema
-                // and its single `required` entry (serde writes the key
-                // twice, so the field's value is the one a reader keeps). A
-                // flattened member that carries the key itself (its own
-                // `kind`) replaces the placeholder the same way: serde writes
-                // the flattened value after the tag, and a reader keeps it.
-                let flattened_has_tag = fields.flattened.iter().any(|part| {
-                    matches!(part, FlatPart::Known { parts, .. } if parts.properties.contains_key(&tag))
-                });
-                if !flattened_has_tag {
-                    fields.properties.entry(tag.clone()).or_insert_with(|| {
-                        SchemaRef::Inline(Box::new(Schema {
-                            r#enum: Some(vec![serde_json::Value::String(serde_name)]),
-                            ..Schema::string()
-                        }))
-                    });
-                }
-                if !fields.required.contains(&tag) {
-                    fields.required.insert(0, tag);
-                }
+                insert_tag_key(&mut fields, tag, &serde_name);
             }
 
             // `deny_unknown_fields` (or a strict Multipart derive) → closed
@@ -325,6 +306,61 @@ pub fn single_emitted_field<'a>(
     });
     let first = emitted.next()?;
     emitted.next().is_none().then_some(first)
+}
+
+/// The response view's `#[serde(tag)]` key, documented in `fields`.
+///
+/// A field already named like the tag keeps its own schema and its single
+/// `required` entry (serde writes the key twice, so the field's value is the
+/// one a reader keeps). A flattened member that carries the key itself (its own
+/// `kind`) replaces the placeholder the same way: serde writes the flattened
+/// value after the tag, and a reader keeps it. An OPTIONAL member (a flattened
+/// `Option`, or one skipped when it serializes nothing) may be absent, leaving
+/// the tag alone: the placeholder stays, and the member's own schema joins it
+/// (`anyOf`) for the `Some` case.
+fn insert_tag_key(fields: &mut NamedFields, tag: String, serde_name: &str) {
+    let placeholder = || {
+        SchemaRef::Inline(Box::new(Schema {
+            r#enum: Some(vec![serde_json::Value::String(serde_name.to_string())]),
+            ..Schema::string()
+        }))
+    };
+    match (
+        flattened_key_schema(&fields.flattened, &tag, false),
+        flattened_key_schema(&fields.flattened, &tag, true),
+    ) {
+        (Some(_), _) => {}
+        (None, Some(member)) => {
+            fields.properties.entry(tag.clone()).or_insert_with(|| {
+                SchemaRef::Inline(Box::new(Schema {
+                    any_of: Some(vec![placeholder(), member]),
+                    ..Schema::default()
+                }))
+            });
+        }
+        (None, None) => {
+            fields
+                .properties
+                .entry(tag.clone())
+                .or_insert_with(placeholder);
+        }
+    }
+    if !fields.required.contains(&tag) {
+        fields.required.insert(0, tag);
+    }
+}
+
+/// The schema of `key` in the first flattened member with known keys whose
+/// optionality is `optional` (see [`insert_tag_key`]).
+fn flattened_key_schema(flattened: &[FlatPart], key: &str, optional: bool) -> Option<SchemaRef> {
+    flattened.iter().find_map(|part| match part {
+        FlatPart::Known {
+            parts,
+            optional: member_optional,
+            ..
+        } if *member_optional == optional => parts.properties.get(key).cloned(),
+        _ => None,
+    })
 }
 
 /// `PhantomData<..>` by its last path segment (serde's own test).

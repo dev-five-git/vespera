@@ -93,15 +93,54 @@ fn invisible_type_groups_are_classified_by_their_contents() {
         );
         ty
     };
-    assert!(is_unambiguous_non_object(&group(syn::parse_quote!(String))));
-    assert!(!is_unambiguous_non_object(&group(syn::parse_quote!(
-        Payload
-    ))));
+    let none = HashSet::new();
+    assert!(is_unambiguous_non_object(
+        &group(syn::parse_quote!(String)),
+        &none
+    ));
+    assert!(!is_unambiguous_non_object(
+        &group(syn::parse_quote!(Payload)),
+        &none
+    ));
     let option_of_group: syn::Type = {
         let inner = group(syn::parse_quote!(u32));
         syn::parse_quote!(Option<#inner>)
     };
-    assert!(is_unambiguous_non_object(&option_of_group));
+    assert!(is_unambiguous_non_object(&option_of_group, &none));
+}
+
+/// A bare payload name the source file rebinds (`use graph::LinkedList;`, a
+/// local `struct Vec`, an inline module's `use`) is that user type, which
+/// serde may serialize as an object: it is not rejected. A std item imported
+/// under its own name, or a qualified std path, keeps the std classification.
+#[rstest]
+#[case::user_use("use graph::LinkedList;", "LinkedList", false)]
+#[case::user_use_vec("use graph::Vec;", "Vec<i32>", false)]
+#[case::user_use_option("use graph::Option;", "Option<bool>", false)]
+#[case::local_struct("struct VecDeque;", "VecDeque<u8>", false)]
+#[case::inline_module("mod inner { use graph::Box; }", "Box<String>", false)]
+#[case::renamed_std_item("use std::collections::HashMap as LinkedList;", "LinkedList", false)]
+#[case::std_import_kept("use std::collections::LinkedList;", "LinkedList", true)]
+#[case::std_import_group(
+    "use std::{collections::BinaryHeap, vec::Vec};",
+    "BinaryHeap<u8>",
+    true
+)]
+#[case::qualified_std_not_shadowed("use graph::Vec;", "std::vec::Vec<i32>", true)]
+#[case::unrelated_use("use graph::Other;", "Vec<i32>", true)]
+#[case::no_file("", "Vec<i32>", true)]
+fn payload_names_rebound_by_the_source_file(
+    #[case] file_src: &str,
+    #[case] payload: &str,
+    #[case] is_error: bool,
+) {
+    let file: syn::File = syn::parse_str(file_src).unwrap();
+    let enum_item: syn::ItemEnum = syn::parse_str(&format!(
+        r#"#[serde(tag = "type")] enum Event {{ Ping, Data({payload}) }}"#
+    ))
+    .unwrap();
+    let result = validate_enum_with_file(&enum_item, || file_shadows::shadowed_names(&file.items));
+    assert_eq!(result.is_err(), is_error, "{file_src} / {payload}");
 }
 
 /// A variant only one direction skips is still validated: its payload reaches

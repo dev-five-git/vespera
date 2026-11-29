@@ -17,8 +17,11 @@
 //! Polymorphic recursion (`struct Nested<T> { a: Vec<Nested<Vec<T>>>, .. }`)
 //! never repeats an instance, so it cannot be cut by the `$ref` above. Its
 //! expansion would fan out with every level, so the instances built for one
-//! top-level type are capped at [`MAX_INSTANCES_PER_ROOT`]; past the cap an
-//! instance is documented as any value (`{}`), like an unknown type.
+//! OUTERMOST generic instance are capped at [`MAX_INSTANCES_PER_ROOT`]: the
+//! counter resets whenever an instance is entered while none is being inlined
+//! (typically each field's type), so the total grows linearly with the number
+//! of fields and stays bounded. Past the cap an instance is documented as any
+//! value (`{}`), like an unknown type.
 //!
 //! The state is thread-local. `parallel_filter_map` workers hand their
 //! materialised components back to the calling thread

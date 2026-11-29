@@ -41,7 +41,7 @@ parser/schema/
 ├── enum_schema.rs + enum_schema/   # Enum → JSON Schema
 │                                   #   enum_schema/{representations.rs + representations/
 │                                   #   {tests,tests_closed,tests_fidelity}.rs, unit.rs, variant.rs,
-│                                   #   tests_validate.rs}
+│                                   #   tests_validate.rs, file_shadows.rs (bare std names the file rebinds)}
 ├── serde_attrs.rs + serde_attrs/   # Serde attribute extraction
 │                                   #   serde_attrs/{codec,common,enum_repr,extract,fallback,rename_case}.rs (fallback/tests.rs)
 ├── garde_rules.rs + garde_rules/   # #[garde(..)] rules → JSON Schema keywords (garde_rules/tests.rs)

@@ -41,6 +41,11 @@ fn render(src: &str, request: bool) -> String {
     "flatten",
     r#"#[serde(tag = "type")] struct Created { id: u32, #[serde(flatten)] meta: Meta }"#
 )]
+// A flattened member whose keys are unknown cannot clash with the tag.
+#[case::flatten_unknown(
+    "flatten_unknown",
+    r#"#[serde(tag = "type")] struct Created { id: u32, #[serde(flatten)] extra: Unknown }"#
+)]
 #[case::no_fields("no_fields", r#"#[serde(tag = "type")] struct Ping {}"#)]
 // A field already named like the tag keeps its own schema and appears once
 // in `required`; the tag is not inserted a second time.
@@ -126,5 +131,92 @@ fn multipart_field_names(#[case] name: &str, #[case] src: &str) {
             render(src, false),
             render(src, true)
         )
+    );
+}
+
+/// `render` with a `Meta` whose own key is `kind: u8` (it clashes with the
+/// tag).
+fn render_clashing_meta(src: &str, request: bool) -> String {
+    let known = HashSet::from(["Meta".to_string()]);
+    let defs = HashMap::from([("Meta".to_string(), "struct Meta { kind: u8 }".to_string())]);
+    let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+    let build = || parse_struct_to_schema(&item, &known, &defs);
+    let schema = if request {
+        with_request_view(build)
+    } else {
+        build()
+    };
+    serde_json::to_string_pretty(&schema).unwrap()
+}
+
+/// An OPTIONAL flattened member (a flattened `Option`, or one a
+/// `skip_serializing_if` may omit) that carries the tag key: serde writes the
+/// tag alone when the member is absent, so the `"Ev"` placeholder must stay
+/// and the member's own schema joins it as an `anyOf` branch.
+#[rstest]
+#[case::flatten_option(
+    "flatten_option",
+    r#"#[serde(tag = "kind")] struct Ev { id: u32, #[serde(flatten)] meta: Option<Meta> }"#
+)]
+#[case::skip_serializing_if(
+    "skip_serializing_if",
+    r#"#[serde(tag = "kind")] struct Ev { id: u32, #[serde(flatten, skip_serializing_if = "Meta::is_absent")] meta: Meta }"#
+)]
+fn struct_tag_optional_member_named_like_tag(#[case] name: &str, #[case] src: &str) {
+    insta::assert_snapshot!(
+        format!("struct_tag_optional_member_{name}"),
+        format!(
+            "response:\n{}\nrequest:\n{}",
+            render_clashing_meta(src, false),
+            render_clashing_meta(src, true)
+        )
+    );
+}
+
+/// Serde-pinned: the documented `kind` accepts both bodies serde writes for
+/// `Option<Meta>`. `None` writes the tag alone; `Some` writes the tag and then
+/// the member's own key (a duplicate key a reader resolves to the last one).
+#[test]
+fn optional_flattened_member_documents_the_tag_serde_writes() {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "kind")]
+    struct Ev {
+        id: u32,
+        #[serde(flatten)]
+        meta: Option<Meta>,
+    }
+    #[derive(serde::Serialize)]
+    struct Meta {
+        kind: u8,
+    }
+
+    assert_eq!(
+        serde_json::to_string(&Ev { id: 1, meta: None }).unwrap(),
+        r#"{"kind":"Ev","id":1}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Ev {
+            id: 1,
+            meta: Some(Meta { kind: 5 }),
+        })
+        .unwrap(),
+        r#"{"kind":"Ev","id":1,"kind":5}"#
+    );
+
+    let item: syn::ItemStruct = syn::parse_str(
+        r#"#[serde(tag = "kind")] struct Ev { id: u32, #[serde(flatten)] meta: Option<Meta> }"#,
+    )
+    .unwrap();
+    let known = HashSet::from(["Meta".to_string()]);
+    let defs = HashMap::from([("Meta".to_string(), "struct Meta { kind: u8 }".to_string())]);
+    let schema = serde_json::to_value(parse_struct_to_schema(&item, &known, &defs)).unwrap();
+    assert_eq!(schema["required"], serde_json::json!(["kind", "id"]));
+    assert_eq!(
+        schema["properties"]["kind"]["anyOf"][0]["enum"],
+        serde_json::json!(["Ev"])
+    );
+    assert_eq!(
+        schema["properties"]["kind"]["anyOf"][1]["type"],
+        serde_json::json!("integer")
     );
 }
