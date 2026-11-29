@@ -423,13 +423,16 @@ const MACRO_MADE: &str = "macro_rules! make {\n    () => {\n        #[derive(ves
 /// R48-SM0-L1: a derive a user macro produces has no textual declaration, but
 /// the macro that names it still declares it. While the macro is in the file
 /// an edit does not make it "left" (cargo reports the same-named item as a
-/// duplicate); once the macro is gone it has left the file.
+/// duplicate); once the macro is gone it has left the file. R49-SM0-L1: a macro
+/// that only names the type (`impl_json!(User);`) declares nothing, so the
+/// derive it used to produce has left the file too.
 #[rstest::rstest]
 #[case::macro_still_names_it(
     "// edited\nmacro_rules! make {\n    () => {\n        #[derive(vespera::Schema)]\n        pub struct User { id: i32 }\n    };\n}\nmake!();\n",
     false
 )]
 #[case::macro_gone("pub struct Other {}\n", true)]
+#[case::macro_only_names_it("// edited\nimpl_json!(User);\n", true)]
 fn derive_produced_by_a_user_macro_is_left_only_once_its_macro_is_gone(
     #[case] after: &str,
     #[case] accepted: bool,
@@ -439,7 +442,8 @@ fn derive_produced_by_a_user_macro_is_left_only_once_its_macro_is_gone(
     let other = dir.path().join("other.rs");
     std::fs::write(&macro_made, MACRO_MADE).unwrap();
     std::fs::write(&other, "pub struct User { name: String }\n").unwrap();
-    let key = format!("__r48_macro_made_{accepted}__");
+    // Per case (the length is unique), so parallel cases never share an entry.
+    let key = format!("__r49_macro_made_{}__", after.len());
     remove(&key);
     bump_epoch();
     assert!(

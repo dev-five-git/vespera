@@ -202,9 +202,10 @@ fn still_declared(
 }
 
 /// Whether a macro item of `scope` (a `macro_rules!` body or a macro
-/// invocation, never a `schema_type!`) names `ident`: the macro is what still
-/// declares a `#[derive(Schema)]` it produces, which has no textual
-/// declaration (R48-SM0-L1).
+/// invocation, never a `schema_type!`) declares `ident`: the macro is what
+/// still declares a `#[derive(Schema)]` it produces, which has no textual
+/// declaration (R48-SM0-L1). A macro that only names the type (`impl_json!(User);`)
+/// declares nothing, the same rule as `macro_declares` (R49-SM0-L1).
 fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: Scope) -> bool {
     let scoped = match scope {
         Scope::File => items.to_vec(),
@@ -223,9 +224,7 @@ fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: 
         {
             return false;
         }
-        let mut lines = Vec::new();
-        ident_lines(item.mac.tokens.clone(), ident, &mut lines);
-        !lines.is_empty()
+        super::macro_declares(&item.mac, ident)
     })
 }
 

@@ -155,14 +155,38 @@ pub fn extract_via_rel(attrs: &[syn::Attribute]) -> Option<String> {
 }
 
 /// Extract `default_value` from a `sea_orm` attribute: a string literal's
-/// contents, any other literal (number, bool, negative number) as written.
+/// contents, a number / bool / char literal's value (`1_000` -> `1000`), a
+/// negative number as written.
 pub fn extract_sea_orm_default_value(attrs: &[syn::Attribute]) -> Option<String> {
     let entries = sea_orm_entries(attrs);
     let expr = entry(&entries, "default_value")?.value.as_ref()?;
-    string_value(expr).or_else(|| {
-        let tokens = quote::ToTokens::to_token_stream(expr).to_string();
-        Some(tokens.replace(' ', ""))
-    })
+    string_value(expr)
+        .or_else(|| literal_value(expr))
+        .or_else(|| {
+            let tokens = quote::ToTokens::to_token_stream(expr).to_string();
+            Some(tokens.replace(' ', ""))
+        })
+}
+
+/// The value of a number, bool or char literal, the text the database default
+/// stands for (R49-SM4-L1): `1_000u32` -> `1000`, `0x10` -> `16`, `-2` -> `-2`,
+/// `'x'` -> `x`. Other expressions (a byte literal, a path) are `None`.
+fn literal_value(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
+            syn::Lit::Int(int) => Some(int.base10_digits().to_string()),
+            syn::Lit::Float(float) => Some(float.base10_digits().to_string()),
+            syn::Lit::Bool(boolean) => Some(boolean.value.to_string()),
+            syn::Lit::Char(ch) => Some(ch.value().to_string()),
+            _ => None,
+        },
+        syn::Expr::Unary(syn::ExprUnary {
+            op: syn::UnOp::Neg(_),
+            expr,
+            ..
+        }) => literal_value(expr).map(|digits| format!("-{digits}")),
+        _ => None,
+    }
 }
 
 /// The SQL function of SeaORM's `default_expr = "Expr::cust(\"NOW()\")"`, the
@@ -597,6 +621,30 @@ mod tests {
     #[test]
     fn test_extract_sea_orm_default_value_empty_attrs() {
         assert_eq!(extract_sea_orm_default_value(&[]), None);
+    }
+
+    /// R49-SM4-L1: a number / char literal reads as its value, not its source
+    /// text (`1_000` used to read as "1_000", which `i32` rejects); anything
+    /// else keeps the source text.
+    #[rstest]
+    #[case::underscored_int("1_000", "1000")]
+    #[case::suffixed_int("10u8", "10")]
+    #[case::hex_int("0x10", "16")]
+    #[case::negative_int("-2", "-2")]
+    #[case::negative_hex("-0x10", "-16")]
+    #[case::float_literal("1_0.5", "10.5")]
+    #[case::bool_literal("true", "true")]
+    #[case::char_literal("'x'", "x")]
+    #[case::byte_literal("b'x'", "b'x'")]
+    #[case::path("SOME_DEFAULT", "SOME_DEFAULT")]
+    #[case::negated_path("-SOME_DEFAULT", "-SOME_DEFAULT")]
+    fn default_value_literal_reads_its_value(#[case] literal: &str, #[case] expected: &str) {
+        let expr: syn::Expr = syn::parse_str(literal).unwrap();
+        let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[sea_orm(default_value = #expr)])];
+        assert_eq!(
+            extract_sea_orm_default_value(&attrs),
+            Some(expected.to_string())
+        );
     }
 
     #[test]

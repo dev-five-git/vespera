@@ -422,6 +422,37 @@ fn requested_module_path_through_external_import_is_an_error() {
     );
 }
 
+/// R49-SM2-L1: `::shared::user::Model` names the linked crate `shared` even
+/// with a local `src/shared/user.rs` next to it and an unrelated call site, so
+/// the local struct is never read (rustc would fail on the generated `From`).
+#[test]
+fn leading_colon_module_path_never_reads_a_same_named_local_module() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let shared = dir.path().join("src/shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("user.rs"), "pub struct Model { pub id: i32 }").unwrap();
+    let call_site = dir.path().join("src/routes.rs");
+    std::fs::write(&call_site, "pub struct Routes;").unwrap();
+    bump_epoch();
+    let Err(err) = lookup("::shared::user::Model", Some(&call_site)) else {
+        panic!("a leading-colon path must not read the local module");
+    };
+    assert!(
+        matches!(&err, LookupError::ExternalCrate { path } if path == "shared::user::Model"),
+        "{err:?}"
+    );
+    let ty: syn::Type = syn::parse_str("::shared::user::Model").unwrap();
+    let module = ["crate", "routes"].map(String::from);
+    assert!(matches!(
+        requested_module_path_in(&ty, Some(&module)),
+        Err(LookupError::ExternalCrate { path }) if path == "shared::user::Model"
+    ));
+    // The `crate::` spelling of the same module is still the local one.
+    let (found, path) = lookup("crate::shared::user::Model", Some(&call_site)).unwrap();
+    assert_eq!(found.name, "Model");
+    assert_eq!(path, ["crate", "shared", "user"]);
+}
+
 /// Storage keyed by bare name must not answer a qualified path into another
 /// module: the file lookup wins.
 #[rstest]
