@@ -253,9 +253,18 @@ pub(super) fn record(identity: Option<&str>) {
         .is_some_and(|invoked| invoked.contains(&line));
     match lines {
         Some(lines) => records.retain(|old, recorded| {
-            file_and_ident(old) != Some((file, ident))
-                || recorded.chain != chain
-                || lines.contains(&line_of(old))
+            if file_and_ident(old) != Some((file, ident)) {
+                return true;
+            }
+            if recorded.chain == chain {
+                return lines.contains(&line_of(old));
+            }
+            // Another module's record of the name: kept only while that module
+            // still declares it at the recorded line. An item moved to another
+            // inline module leaves no dead record behind (R54-SM0-L1); a
+            // same-named sibling still declared where it was keeps its own.
+            crate::schema_macro::module_scope::item_lines_in_chain(path, ident, &recorded.chain)
+                .is_some_and(|old_lines| old_lines.contains(&line_of(old)))
         }),
         None => {
             if let Some(invoked) = invoked {
@@ -479,5 +488,57 @@ pub struct Top {}
         };
         assert!(left_its_file(&stored(&first)));
         assert!(left_its_file(&stored(&second)));
+    }
+
+    fn records_of(file: &Path, ident: &str) -> Vec<String> {
+        let prefix = format!("{}::{ident}@", file.display());
+        FINGERPRINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
+    /// R54-SM0-L1: an item moved from one inline module to another at a new
+    /// line leaves one record, its new one; the old record's module no longer
+    /// declares the name at that line, so it is dropped. Without the fix the
+    /// `mod a` record survived beside the `mod b` one.
+    #[test]
+    fn item_moved_to_another_module_drops_its_old_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("cross.rs");
+        std::fs::write(&file, "pub mod a {\n    pub struct Moved {}\n}\n").unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        record(Some(&format!("{}::Moved@2:15", file.display())));
+        std::fs::write(
+            &file,
+            "pub mod a {}\npub mod b {\n\n    pub struct Moved {}\n}\n",
+        )
+        .unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        record(Some(&format!("{}::Moved@4:15", file.display())));
+        assert_eq!(
+            records_of(&file, "Moved"),
+            [format!("{}::Moved@4:15", file.display())]
+        );
+    }
+
+    /// R54-SM0-L1: a same-named item of a sibling module that is still declared
+    /// at its recorded line keeps its own record next to the new one.
+    #[test]
+    fn same_named_sibling_module_item_keeps_its_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("siblings.rs");
+        std::fs::write(
+            &file,
+            "pub mod a {\n    pub struct Twin {}\n}\npub mod b {\n    pub struct Twin {}\n}\n",
+        )
+        .unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        record(Some(&format!("{}::Twin@2:15", file.display())));
+        record(Some(&format!("{}::Twin@5:15", file.display())));
+        assert_eq!(records_of(&file, "Twin").len(), 2);
     }
 }

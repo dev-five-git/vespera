@@ -151,8 +151,12 @@ fn serde_item_attr(item: &syn::Meta) -> Option<syn::Attribute> {
 
 /// The fields of `fields` that `name` selects: every field whose Rust
 /// identifier it is; only when there is none, every field whose JSON name it is.
+/// The `r#` prefix is dropped for the Rust identifiers only: a JSON name is
+/// compared as written, so `r#type` never selects a field renamed `type` and
+/// `type` never selects a field renamed `r#type` (R54-SM5-L1).
 pub fn select<'a>(fields: &'a [SourceField], name: &str) -> Vec<&'a SourceField> {
-    let by_rust: Vec<&SourceField> = fields.iter().filter(|field| field.rust == name).collect();
+    let unraw = name.strip_prefix("r#").unwrap_or(name);
+    let by_rust: Vec<&SourceField> = fields.iter().filter(|field| field.rust == unraw).collect();
     if by_rust.is_empty() {
         fields.iter().filter(|field| field.json == name).collect()
     } else {
@@ -173,8 +177,6 @@ pub enum Refusal {
 /// The Rust identifier `name` selects among the schema fields of
 /// `struct_item` (the serialized, `cfg`-active ones), or why it is refused.
 pub fn resolve_name(struct_item: &syn::ItemStruct, name: &str) -> Result<String, Refusal> {
-    // `r#type` names the field `type`: the fields are compared unraw.
-    let name = name.strip_prefix("r#").unwrap_or(name);
     let (serialized, skipped): (Vec<SourceField>, Vec<SourceField>) = source_fields(struct_item)
         .into_iter()
         .partition(|field| field.serialized);
@@ -232,6 +234,23 @@ mod tests {
         "struct S { #[serde(rename = \"b\")] a: i32, c: i32 }",
         "b",
         Ok("a")
+    )]
+    // R54-SM5-L1: a JSON name keeps its `r#` (the listing shows `r#type`), and
+    // the `r#` prefix is dropped only for the Rust identifiers.
+    #[case::raw_json_name_selects_its_field(
+        "struct S { #[serde(rename = \"r#type\")] kind: i32, id: i32 }",
+        "r#type",
+        Ok("kind")
+    )]
+    #[case::unprefixed_name_is_not_a_raw_json_name(
+        "struct S { #[serde(rename = \"r#type\")] kind: i32, id: i32 }",
+        "type",
+        Err(Refusal::Missing { skipped: None })
+    )]
+    #[case::raw_name_is_not_a_plain_json_name(
+        "struct S { #[serde(rename = \"type\")] kind: i32, id: i32 }",
+        "r#type",
+        Err(Refusal::Missing { skipped: None })
     )]
     #[case::shared_json_name_is_ambiguous(
         "struct S { #[serde(rename = \"v\")] x: i32, #[serde(rename = \"v\")] y: i32 }",

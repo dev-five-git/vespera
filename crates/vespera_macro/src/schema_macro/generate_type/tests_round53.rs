@@ -35,21 +35,39 @@ fn generate_with(args: &str, dsl: &str) -> Result<String, String> {
 
 /// R53-SM5-L1: with the feature off `legacy` names no field of the DTO, so a
 /// `rename` onto it or an `add` of it is accepted; with the feature on the
-/// field is emitted and the same entries still collide.
+/// field is emitted and the same entries still collide. R54-SM3-L1: a refused
+/// row must fail with the collision diagnostic, not any other error.
 #[rstest::rstest]
 #[case::rename_onto_removed_field(
     FEATURE_OFF,
     r#"Dto from Src, rename = [("id", "legacy")]"#,
-    true
+    true,
+    ""
 )]
-#[case::add_onto_removed_field(FEATURE_OFF, r#"Dto from Src, add = [("legacy": i64)]"#, true)]
-#[case::rename_onto_kept_field(FEATURE_ON, r#"Dto from Src, rename = [("id", "legacy")]"#, false)]
-#[case::add_onto_kept_field(FEATURE_ON, r#"Dto from Src, add = [("legacy": i64)]"#, false)]
+#[case::add_onto_removed_field(FEATURE_OFF, r#"Dto from Src, add = [("legacy": i64)]"#, true, "")]
+#[case::rename_onto_kept_field(
+    FEATURE_ON,
+    r#"Dto from Src, rename = [("id", "legacy")]"#,
+    false,
+    "`rename` target `legacy` is also the name of another field of the generated type"
+)]
+#[case::add_onto_kept_field(
+    FEATURE_ON,
+    r#"Dto from Src, add = [("legacy": i64)]"#,
+    false,
+    "`add` field `legacy` is already a field of the generated type"
+)]
 fn removed_field_name_is_no_collision(
     #[case] args: &str,
     #[case] dsl: &str,
     #[case] accepted: bool,
+    #[case] diagnostic: &str,
 ) {
     let result = generate_with(args, dsl);
-    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    if accepted {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        let err = result.expect_err("a kept field collides");
+        assert!(err.contains(diagnostic), "{err}");
+    }
 }

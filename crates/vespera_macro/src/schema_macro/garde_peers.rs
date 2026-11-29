@@ -37,16 +37,19 @@ pub fn rename_garde_peers(
     let syn::Meta::List(list) = meta else {
         return meta.clone();
     };
-    let tokens = rename_tokens(list.tokens.clone(), rename_map, refs);
+    let tokens = rename_tokens(list.tokens.clone(), rename_map, refs, true);
     let path = &list.path;
     syn::parse_quote!(#path(#tokens))
 }
 
-/// [`rename_garde_peers`] over a token stream (groups walked).
+/// [`rename_garde_peers`] over a token stream (groups walked). `rules` is
+/// false inside a `custom(..)` expression, where `matches` is an ordinary
+/// call (R54-SM2-L1); `self.peer` is renamed there all the same.
 fn rename_tokens(
     tokens: TokenStream,
     rename_map: &HashMap<String, String>,
     refs: &mut Vec<(String, bool)>,
+    rules: bool,
 ) -> TokenStream {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let renamed = |ident: &syn::Ident| {
@@ -59,7 +62,10 @@ fn rename_tokens(
     while index < tokens.len() {
         match (&tokens[index], tokens.get(index + 1), tokens.get(index + 2)) {
             (TokenTree::Ident(rule), Some(TokenTree::Group(args)), _)
-                if rule == "matches" && args.delimiter() == Delimiter::Parenthesis =>
+                if rules
+                    && rule == "matches"
+                    && args.delimiter() == Delimiter::Parenthesis
+                    && !follows_path_separator(&tokens, index) =>
             {
                 if let Ok(peer) = syn::parse2::<syn::Ident>(args.stream()) {
                     refs.push((peer.unraw().to_string(), true));
@@ -88,9 +94,11 @@ fn rename_tokens(
                 continue;
             }
             (TokenTree::Group(group), _, _) => {
+                let in_expression = index > 0
+                    && matches!(&tokens[index - 1], TokenTree::Ident(name) if name == "custom");
                 let mut rewritten = Group::new(
                     group.delimiter(),
-                    rename_tokens(group.stream(), rename_map, refs),
+                    rename_tokens(group.stream(), rename_map, refs, rules && !in_expression),
                 );
                 rewritten.set_span(group.span());
                 out.push(rewritten.into());
@@ -103,6 +111,13 @@ fn rename_tokens(
         index += 1;
     }
     out.into_iter().collect()
+}
+
+/// Whether the token before `index` is `.` or `:`: `matches` is then a method
+/// or path segment (`v.matches(p)`, `Re::matches(p)`), not a garde rule.
+fn follows_path_separator(tokens: &[TokenTree], index: usize) -> bool {
+    index > 0
+        && matches!(&tokens[index - 1], TokenTree::Punct(punct) if matches!(punct.as_char(), '.' | ':'))
 }
 
 /// What decides whether a named peer still fits the generated type.
@@ -200,6 +215,24 @@ mod tests {
     #[case::not_a_peer(
         quote!(garde(matches(a, b), custom(self::check), length(max = MAX))),
         "garde (matches (a , b) , custom (self :: check) , length (max = MAX))",
+        &[]
+    )]
+    // R54-SM2-L1: a method or path call inside a `custom` expression is not a
+    // rule, so its argument keeps its name; `self.peer` there is still renamed,
+    // and a rule list after `custom(..)` is still rewritten.
+    #[case::method_call_in_custom_is_not_a_rule(
+        quote!(garde(custom(|v: &str, _| v.matches(pattern).count() > 0))),
+        "garde (custom (| v : & str , _ | v . matches (pattern) . count () > 0))",
+        &[]
+    )]
+    #[case::free_call_in_custom_is_not_a_rule(
+        quote!(garde(custom(|v: &str, _| matches(pattern)), matches(password))),
+        "garde (custom (| v : & str , _ | matches (pattern)) , matches (pw))",
+        &[("password", true)]
+    )]
+    #[case::path_call_is_not_a_rule(
+        quote!(garde(custom(|v: &str, _| Re::matches(pattern)))),
+        "garde (custom (| v : & str , _ | Re :: matches (pattern)))",
         &[]
     )]
     fn rewrites_renamed_peers(
