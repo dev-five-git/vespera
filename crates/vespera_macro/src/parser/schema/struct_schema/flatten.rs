@@ -237,8 +237,6 @@ pub(super) fn flatten_part(
         ],
         None => Vec::new(),
     };
-    // serde turns any failure of an optional member into `None`.
-    let schema = if optional { lenient(schema) } else { schema };
     FlatPart::Opaque {
         schema,
         leaves,
@@ -780,15 +778,20 @@ pub(super) fn assemble(
             } => {
                 // An optional enum takes exactly one key (see `keyed`).
                 let enforce = request && deny_unknown_fields && optional && variant_keyed;
-                schema = exclusive_enum(schema, &listed, enforce);
                 // serde takes the FIRST buffered key naming a variant and
                 // leaves any other one to the outer struct, so without the
                 // outer `deny_unknown_fields` several branches may match
                 // (`{"A": 1, "B": 2}`): `anyOf`. With it, the other key is
-                // rejected, so exactly one branch may match: `oneOf`.
+                // rejected, so exactly one branch may match: `oneOf`. This runs
+                // before the lenient wrap below, which would hide the `oneOf`.
                 if request && variant_keyed && !deny_unknown_fields {
                     any_of_branches(&mut schema);
                 }
+                // serde turns any failure of an optional member into `None`.
+                if optional {
+                    schema = lenient(schema);
+                }
+                schema = exclusive_enum(schema, &listed, enforce);
                 // serde takes ONE of the keys it lists (or the tag and content of
                 // an adjacently tagged enum) and leaves the others for the
                 // outer `deny_unknown_fields`: the closed request view lists

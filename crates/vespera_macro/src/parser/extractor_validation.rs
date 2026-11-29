@@ -30,8 +30,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use proc_macro2::Span;
-use syn::{Type, punctuated::Punctuated};
+use proc_macro2::{Span, TokenTree};
+use syn::Type;
 
 use super::extractors::request_extractor;
 use crate::collector::test_scope::attrs_test_only;
@@ -334,17 +334,27 @@ fn route_attr_method(attr: &syn::Attribute) -> String {
     attr.meta
         .require_list()
         .ok()
-        .and_then(|list| {
-            list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-                .ok()
-        })
-        .into_iter()
-        .flatten()
-        .find_map(|meta| {
-            let method = meta.path().get_ident()?.to_string().to_ascii_lowercase();
-            crate::http::is_http_method(&method).then_some(method)
-        })
+        .and_then(|list| first_method_entry(list.tokens.clone()))
         .unwrap_or_else(|| "get".to_owned())
+}
+
+/// The first comma-separated entry of a `#[route(..)]` argument list that is
+/// a lone HTTP method ident. The split happens at top-level commas only: a
+/// bracket or brace group (`headers = [{ name = "X", required = true }]`) is
+/// one token tree, so its inner commas do not split it. The argument list
+/// need not parse as `Meta`s, so a documented brace-form argument cannot make
+/// the method unreadable.
+fn first_method_entry(tokens: proc_macro2::TokenStream) -> Option<String> {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    tokens
+        .split(|tree| matches!(tree, TokenTree::Punct(punct) if punct.as_char() == ','))
+        .find_map(|entry| match entry {
+            [TokenTree::Ident(ident)] => {
+                let method = ident.to_string().to_ascii_lowercase();
+                crate::http::is_http_method(&method).then_some(method)
+            }
+            _ => None,
+        })
 }
 
 /// If `ty` is one of the request/query extractors, return its name and the

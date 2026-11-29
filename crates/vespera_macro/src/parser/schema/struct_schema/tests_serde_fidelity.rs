@@ -66,6 +66,7 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("WrapNested", "struct WrapNested(Nested);"),
     ("GenKind", "enum GenKind<T> { A(T), B(String) }"),
     ("UnitKind", "enum UnitKind { A, B }"),
+    ("Mode", r#"enum Mode { On, #[serde(rename = "off")] Off }"#),
     ("Wrapper", "struct Wrapper(Strict);"),
     ("Attrs", "struct Attrs(HashMap<String, u8>);"),
     ("Open", "enum Open { Square(u8), #[serde(other)] Unknown }"),
@@ -403,6 +404,22 @@ fn both_views(src: &str) -> String {
 #[case::flatten_unit_enum_outer_deny(
     "flatten_unit_enum_outer_deny",
     "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] kind: UnitKind }"
+)]
+// R55-P3-L1: a flattened `Option` of an externally tagged enum without the
+// outer `deny_unknown_fields` keeps the `anyOf` of the branches (the lenient
+// `{}` wrap must not turn it into `anyOf [oneOf [..], {}]`); with the outer
+// deny the `oneOf` stays exclusive.
+#[case::flatten_option_unit_enum(
+    "flatten_option_unit_enum",
+    "struct Req { id: u8, #[serde(flatten)] mode: Option<Mode> }"
+)]
+#[case::flatten_option_data_enum(
+    "flatten_option_data_enum",
+    "struct Req { id: u8, #[serde(flatten)] data: Option<DataOnly> }"
+)]
+#[case::flatten_option_unit_enum_outer_deny(
+    "flatten_option_unit_enum_outer_deny",
+    "#[serde(deny_unknown_fields)] struct Req { id: u8, #[serde(flatten)] mode: Option<Mode> }"
 )]
 // M4: `transparent` after another key.
 #[case::transparent_after_crate(
