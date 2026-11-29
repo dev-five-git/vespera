@@ -118,7 +118,7 @@ pub(super) fn generate_sea_orm_default_attrs_in(
                 return (quote! {}, quote! {});
             }
 
-            let fn_name = format!("default_{}_{field_name}", unraw(struct_name));
+            let fn_name = default_fn_name(struct_name, field_name);
             let fn_ident = syn::Ident::new(&fn_name, proc_macro2::Span::call_site());
 
             // Validate the literal against the field's type at macro-expansion
@@ -166,7 +166,7 @@ pub(super) fn generate_sea_orm_default_attrs_in(
                 |value| quote! { #[schema(default = #value)] },
             );
 
-            let fn_name = format!("default_{}_{field_name}", unraw(struct_name));
+            let fn_name = default_fn_name(struct_name, field_name);
             let fn_ident = syn::Ident::new(&fn_name, proc_macro2::Span::call_site());
 
             default_functions.push(quote! {
@@ -242,6 +242,16 @@ fn gate_attrs(attrs: TokenStream, predicates: &[Predicate]) -> TokenStream {
             quote! { #[cfg_attr(not(any(#(#predicates),*)), #meta)] }
         })
         .collect()
+}
+
+/// The name of the serde default fn of `field_name` in the DTO `struct_name`.
+/// The DTO name's length leads it, so the name decodes uniquely:
+/// `Order_item` + `id` and `Order` + `item_id` both gave
+/// `default_Order_item_id`, which two DTOs of one module declare twice
+/// (E0428; R48-SM1-L1).
+fn default_fn_name(struct_name: &syn::Ident, field_name: &str) -> String {
+    let dto = unraw(struct_name);
+    format!("default_{}_{dto}_{field_name}", dto.len())
 }
 
 /// `ident` without a raw `r#` prefix (it goes into generated fn names).

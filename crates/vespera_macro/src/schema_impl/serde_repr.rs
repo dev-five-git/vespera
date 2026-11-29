@@ -7,6 +7,13 @@
 //! enum's derive attributes are looked up in its source file and the
 //! `serde_repr` ones are copied into the stored definition, where the schema
 //! parser reads them (`enum_schema::unit::derives_serde_repr`).
+//!
+//! Known limit (R48-SM0-L2): the declarations index reads only the file's
+//! syntactic items. A declaration written only inside a `macro_rules!` body
+//! (`#[derive(Serialize_repr, Deserialize_repr, Schema)]` produced by a macro)
+//! has no entry, so its `serde_repr` derives and `Multipart` bare `Vec`
+//! defaults are not seen: the stored schema then documents the variant names
+//! and a required part. Write such a declaration out in the source file.
 
 use std::path::Path;
 
@@ -141,6 +148,8 @@ pub(super) fn ambiguous_declaration(
         })
 }
 
+/// A declaration produced by a `macro_rules!` body is not in the index and
+/// yields `None` here (the known limit in the module docs, R48-SM0-L2).
 /// The derives among `names` of THE source declaration of the enum (or,
 /// with `is_struct`, the struct) `ident`.
 ///

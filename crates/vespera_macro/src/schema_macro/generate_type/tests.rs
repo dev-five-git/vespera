@@ -272,13 +272,13 @@ fn raw_type_name_in_generated_fn_names() {
         .unwrap()
         .0
         .to_string();
-    assert!(output.contains("fn default_Foo_count"), "{output}");
+    assert!(output.contains("fn default_3_Foo_count"), "{output}");
     let input: SchemaTypeInput = syn::parse_str("r#Foo from Model, partial").unwrap();
     let output = generate_schema_type_code(&input, &storage)
         .unwrap()
         .0
         .to_string();
-    assert!(output.contains("fn __vespera_Foo_at_ser"), "{output}");
+    assert!(output.contains("fn __vespera_3_Foo_at_ser"), "{output}");
 }
 
 /// M22: `rename` / `partial` / `pick` naming a field `omit` / `pick` keep

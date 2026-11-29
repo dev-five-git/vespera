@@ -68,6 +68,55 @@ pub fn compiled_out(attrs: &[syn::Attribute]) -> bool {
     statically_inactive(&field_cfgs(attrs))
 }
 
+/// The `(predicate, meta)` pairs of the `cfg_attr(p, m, ..)` attributes of
+/// `attrs`. A nested `cfg_attr(q, m, ..)` among them is flattened under
+/// `all(p, q)`, the predicate rustc gives its items (R48-SM3-L1); an attribute
+/// that does not parse contributes nothing.
+pub fn cfg_attr_metas(attrs: &[syn::Attribute]) -> Vec<(Predicate, syn::Meta)> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg_attr"))
+        .flat_map(|attr| {
+            attr.parse_args_with(cfg_attr_args).map_or_else(
+                |_| Vec::new(),
+                |(predicate, metas)| flatten_cfg_attr(&predicate, metas),
+            )
+        })
+        .collect()
+}
+
+/// [`cfg_attr_metas`] of one `cfg_attr` body: `metas` under `predicate`.
+fn flatten_cfg_attr(
+    predicate: &Predicate,
+    metas: Punctuated<syn::Meta, syn::Token![,]>,
+) -> Vec<(Predicate, syn::Meta)> {
+    metas
+        .into_iter()
+        .flat_map(|meta| {
+            if !meta.path().is_ident("cfg_attr") {
+                return vec![(predicate.clone(), meta)];
+            }
+            let nested = meta
+                .require_list()
+                .ok()
+                .and_then(|list| list.parse_args_with(cfg_attr_args).ok());
+            nested.map_or_else(Vec::new, |(inner, nested)| {
+                let combined: Predicate = syn::parse_quote!(all(#predicate, #inner));
+                flatten_cfg_attr(&combined, nested)
+            })
+        })
+        .collect()
+}
+
+/// The predicate and the items of `cfg_attr(predicate, items..)`.
+fn cfg_attr_args(
+    input: ParseStream<'_>,
+) -> syn::Result<(Predicate, Punctuated<syn::Meta, syn::Token![,]>)> {
+    let predicate: Predicate = input.parse()?;
+    input.parse::<syn::Token![,]>()?;
+    Ok((predicate, Punctuated::parse_terminated(input)?))
+}
+
 /// Whether `predicate` is known to hold (`all()`, `true`, an enabled
 /// `feature = ".."` inside rustc); unknown counts as not active.
 pub fn statically_active(predicate: &Predicate) -> bool {

@@ -309,8 +309,14 @@ fn generate_inline_type_core(
 /// characters (non-ASCII ones such as `메모` too) are kept and every other
 /// one becomes `_u{hex}_`, so distinct names stay distinct (`"메모"` /
 /// `"회원"` and `"memo-detail"` / `"memo.detail"` all used to collapse into
-/// one ident: E0428).
+/// one ident: E0428). Intentionally, every `_` before a `u` is escaped too
+/// (`get_users` gives `get_u5f_users`): changing that would rename public
+/// OpenAPI components (R48-SM3-L2).
 fn ident_safe(name: &str) -> String {
+    // Intentional (R48-SM3-L2, kept so public component names do not change):
+    // every `_` followed by `u` is escaped too, so `get_users` becomes
+    // `get_u5f_users`. The escape is injective, so the extra `_u5f` is only a
+    // cosmetic cost of the rule, not a collision.
     // `_u<hex>_` escapes one character, so the escape is injective only if a
     // literal `_u` is escaped too (`memo-detail` and `memo_u2d_detail` both
     // became `memo_u2d_detail`), as is a leading `_` and a leading digit

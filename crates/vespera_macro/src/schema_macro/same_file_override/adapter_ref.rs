@@ -11,7 +11,9 @@ use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 
 use crate::metadata::StructMetadata;
-use crate::schema_macro::cfg_eval::{Predicate, statically_active, statically_false};
+use crate::schema_macro::cfg_eval::{
+    Predicate, cfg_attr_metas, statically_active, statically_false,
+};
 use crate::schema_macro::transformation::serde_key;
 
 /// The serde keys a wrapper honours from a container: the conversions and the
@@ -43,28 +45,15 @@ pub(super) fn schema_ref_name(
 }
 
 /// The `schema(name = ..)` a `cfg_attr(p, schema(..))` of `attrs` sets, when
-/// `p` is statically active. An undecided or false predicate sets nothing: the
-/// Rust name then stands, the same as a plain call-site struct (R34-SM3-L1).
+/// `p` is statically active (a nested `cfg_attr(q, ..)` under `p` is active
+/// only when `all(p, q)` is; R48-SM3-L1). An undecided or false predicate sets
+/// nothing: the Rust name then stands, the same as a plain call-site struct
+/// (R34-SM3-L1).
 fn active_cfg_attr_schema_name(attrs: &[syn::Attribute]) -> Option<String> {
-    let schema: Vec<syn::Attribute> = attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("cfg_attr"))
-        .filter_map(|attr| {
-            let (predicate, metas) = attr
-                .parse_args_with(|input: syn::parse::ParseStream| {
-                    let predicate: Predicate = input.parse()?;
-                    input.parse::<syn::Token![,]>()?;
-                    Ok((
-                        predicate,
-                        Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?,
-                    ))
-                })
-                .ok()?;
-            statically_active(&predicate).then_some(metas)
-        })
-        .flatten()
-        .filter(|meta| meta.path().is_ident("schema"))
-        .map(|meta| syn::parse_quote!(#[#meta]))
+    let schema: Vec<syn::Attribute> = cfg_attr_metas(attrs)
+        .into_iter()
+        .filter(|(predicate, meta)| statically_active(predicate) && meta.path().is_ident("schema"))
+        .map(|(_, meta)| syn::parse_quote!(#[#meta]))
         .collect();
     crate::schema_impl::extract_schema_name_attr(&schema)
 }
@@ -80,16 +69,15 @@ pub(super) fn reject_undecided_cfg_attr(
     adapter_name: &syn::Ident,
     dto_struct: &syn::ItemStruct,
 ) -> syn::Result<()> {
-    let undecided_sets_name_or_conversion = dto_struct
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("cfg_attr"))
-        .filter_map(|attr| attr.parse_args_with(cfg_attr_items).ok())
-        .any(|(predicate, metas)| {
-            !statically_active(&predicate)
-                && !statically_false(&predicate)
-                && metas.iter().any(sets_name_or_conversion)
-        });
+    // Nested `cfg_attr`s count under their combined predicate (R48-SM3-L1).
+    let undecided_sets_name_or_conversion =
+        cfg_attr_metas(&dto_struct.attrs)
+            .iter()
+            .any(|(predicate, meta)| {
+                !statically_active(predicate)
+                    && !statically_false(predicate)
+                    && sets_name_or_conversion(meta)
+            });
     if !undecided_sets_name_or_conversion {
         return Ok(());
     }

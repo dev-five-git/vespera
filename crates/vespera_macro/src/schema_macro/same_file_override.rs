@@ -165,40 +165,41 @@ fn proxy_fields(fields: &[&syn::Field]) -> Vec<TokenStream> {
 
 /// `#[cfg_attr(pred, serde(..), ..)]` of `attrs` reduced to the `serde`
 /// items `keep` accepts (`rename_all` / `rename` must reach the proxy: it
-/// otherwise reads other names than the DTO writes).
+/// otherwise reads other names than the DTO writes). A nested
+/// `cfg_attr(q, serde(..))` is judged under `all(pred, q)` (R48-SM3-L1); the
+/// kept items of one predicate share one `cfg_attr`.
 fn cfg_attr_serde(
     attrs: &[syn::Attribute],
     mut keep: impl FnMut(&super::cfg_eval::Predicate, &syn::Meta) -> bool,
 ) -> Vec<TokenStream> {
+    use super::cfg_eval::{Predicate, cfg_attr_metas};
     use syn::punctuated::Punctuated;
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("cfg_attr"))
-        .filter_map(|attr| {
-            let (predicate, metas) = attr
-                .parse_args_with(|input: syn::parse::ParseStream| {
-                    let predicate: super::cfg_eval::Predicate = input.parse()?;
-                    input.parse::<syn::Token![,]>()?;
-                    Ok((
-                        predicate,
-                        Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?,
-                    ))
-                })
-                .ok()?;
-            let items: Vec<syn::Meta> = metas
-                .iter()
-                .filter(|meta| meta.path().is_ident("serde"))
-                .filter_map(|meta| {
-                    meta.require_list()
-                        .ok()?
-                        .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-                        .ok()
-                })
-                .flatten()
-                .filter(|item| keep(&predicate, item))
-                .collect();
-            (!items.is_empty()).then(|| quote! { #[cfg_attr(#predicate, serde(#(#items),*))] })
-        })
+    // `(predicate text, predicate, items)` per distinct predicate, first seen first.
+    let mut groups: Vec<(String, Predicate, Vec<syn::Meta>)> = Vec::new();
+    for (predicate, meta) in cfg_attr_metas(attrs) {
+        if !meta.path().is_ident("serde") {
+            continue;
+        }
+        let Ok(items) = meta.require_list().and_then(|list| {
+            list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        }) else {
+            continue;
+        };
+        let kept: Vec<syn::Meta> = items
+            .into_iter()
+            .filter(|item| keep(&predicate, item))
+            .collect();
+        let key = quote!(#predicate).to_string();
+        if let Some(group) = groups.iter_mut().find(|group| group.0 == key) {
+            group.2.extend(kept);
+        } else {
+            groups.push((key, predicate, kept));
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, _, items)| !items.is_empty())
+        .map(|(_, predicate, items)| quote! { #[cfg_attr(#predicate, serde(#(#items),*))] })
         .collect()
 }
 
@@ -525,3 +526,5 @@ pub(super) fn maybe_generate_same_file_relation_override(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_round48;

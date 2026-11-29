@@ -3,11 +3,11 @@ source: crates/vespera_macro/src/schema_macro/generate_type/tests_field_attrs.rs
 expression: "format!(\"{code}\\n// ---- metadata ----\\n{}\", metadata.unwrap_or_default())"
 ---
 #[allow(non_snake_case)]
-fn default_Dto_seeded() -> i32 {
+fn default_3_Dto_seeded() -> i32 {
     "5".parse().unwrap()
 }
 #[allow(non_snake_case)]
-fn default_Dto_overridden() -> i32 {
+fn default_3_Dto_overridden() -> i32 {
     "7".parse().unwrap()
 }
 #[allow(deprecated)]
@@ -22,10 +22,10 @@ pub struct Dto {
     #[deprecated]
     pub title: String,
     #[garde(skip)]
-    #[serde(default = "default_Dto_seeded")]
+    #[serde(default = "default_3_Dto_seeded")]
     pub seeded: i32,
     #[garde(skip)]
-    #[serde(default = "default_Dto_overridden")]
+    #[serde(default = "default_3_Dto_overridden")]
     pub overridden: i32,
     #[garde(skip)]
     pub plain: bool,
@@ -56,11 +56,11 @@ pub struct Dto {
     pub title: String,
     #[schema(default = "5")]
     #[garde(skip)]
-    #[serde(default = "default_Dto_seeded")]
+    #[serde(default = "default_3_Dto_seeded")]
     pub seeded: i32,
     #[schema(default = 9)]
     #[garde(skip)]
-    #[serde(default = "default_Dto_overridden")]
+    #[serde(default = "default_3_Dto_overridden")]
     pub overridden: i32,
     #[garde(skip)]
     pub plain: bool,

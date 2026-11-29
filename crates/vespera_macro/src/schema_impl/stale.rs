@@ -187,10 +187,46 @@ fn still_declared(
         Scope::File => super::count_items_named(items, ident),
         Scope::Module => declared_in_module(items, chain, ident),
     };
+    if textual > 0 {
+        return true;
+    }
     // Only a generated DTO has no textual declaration to check: a derived item
     // that left its position is not kept by a `schema_type!` naming it there
-    // (SM0-L1, round 40).
-    textual > 0 || (generated && invoked_lines(items, chain, ident, scope).contains(&line))
+    // (SM0-L1, round 40). A derive a user macro produced is still declared
+    // while that macro names it (R48-SM0-L1).
+    if generated {
+        invoked_lines(items, chain, ident, scope).contains(&line)
+    } else {
+        macro_may_declare(items, chain, ident, scope)
+    }
+}
+
+/// Whether a macro item of `scope` (a `macro_rules!` body or a macro
+/// invocation, never a `schema_type!`) names `ident`: the macro is what still
+/// declares a `#[derive(Schema)]` it produces, which has no textual
+/// declaration (R48-SM0-L1).
+fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: Scope) -> bool {
+    let scoped = match scope {
+        Scope::File => items.to_vec(),
+        Scope::Module => module_own_items(items, chain),
+    };
+    scoped.iter().any(|item| {
+        let syn::Item::Macro(item) = item else {
+            return false;
+        };
+        if item
+            .mac
+            .path
+            .segments
+            .last()
+            .is_none_or(|segment| segment.ident == "schema_type")
+        {
+            return false;
+        }
+        let mut lines = Vec::new();
+        ident_lines(item.mac.tokens.clone(), ident, &mut lines);
+        !lines.is_empty()
+    })
 }
 
 /// Remember the current fingerprint of `identity`'s file and item module.
@@ -217,7 +253,16 @@ pub(super) fn record(identity: Option<&str>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let lines = crate::schema_macro::module_scope::item_lines_in_chain(path, ident, &chain)
         .filter(|lines| !lines.is_empty());
-    let generated = lines.is_none();
+    // Generated only when a `schema_type!` naming it sits on its line: a derive
+    // that a user macro produced has no textual declaration either, but no
+    // invocation vouches for its position (R48-SM0-L1).
+    let invoked = lines
+        .is_none()
+        .then(|| schema_type_lines_of(path, ident, &chain))
+        .flatten();
+    let generated = invoked
+        .as_ref()
+        .is_some_and(|invoked| invoked.contains(&line));
     match lines {
         Some(lines) => records.retain(|old, recorded| {
             file_and_ident(old) != Some((file, ident))
@@ -225,7 +270,7 @@ pub(super) fn record(identity: Option<&str>) {
                 || lines.contains(&line_of(old))
         }),
         None => {
-            if let Some(invoked) = schema_type_lines_of(path, ident, &chain) {
+            if let Some(invoked) = invoked {
                 records.retain(|old, recorded| {
                     file_and_ident(old) != Some((file, ident))
                         || !recorded.generated

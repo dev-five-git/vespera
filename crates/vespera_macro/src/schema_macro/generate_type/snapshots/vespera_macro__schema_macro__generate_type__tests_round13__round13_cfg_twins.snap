@@ -5,23 +5,23 @@ expression: code
 ---
 #[cfg(feature = "pg")]
 #[allow(non_snake_case)]
-fn default_Dto_id_0() -> i64 {
+fn default_3_Dto_id_0() -> i64 {
     Default::default()
 }
 #[cfg(not(feature = "pg"))]
 #[allow(non_snake_case)]
-fn default_Dto_id_1() -> i32 {
+fn default_3_Dto_id_1() -> i32 {
     Default::default()
 }
 #[cfg(feature = "x")]
 #[allow(non_snake_case)]
-fn default_Dto_seeded() -> i32 {
+fn default_3_Dto_seeded() -> i32 {
     "5".parse().unwrap()
 }
 #[cfg(feature = "pg")]
 #[doc(hidden)]
 #[allow(non_snake_case, clippy::ref_option)]
-fn __vespera_Dto_at_3_ser<__S: serde::Serializer>(
+fn __vespera_3_Dto_at_3_ser<__S: serde::Serializer>(
     value: &Option<String>,
     serializer: __S,
 ) -> Result<__S::Ok, __S::Error> {
@@ -33,7 +33,7 @@ fn __vespera_Dto_at_3_ser<__S: serde::Serializer>(
 #[cfg(feature = "pg")]
 #[doc(hidden)]
 #[allow(non_snake_case)]
-fn __vespera_Dto_at_3_de<'de, __D: serde::Deserializer<'de>>(
+fn __vespera_3_Dto_at_3_de<'de, __D: serde::Deserializer<'de>>(
     deserializer: __D,
 ) -> Result<Option<String>, __D::Error> {
     codec::deserialize(deserializer).map(Some)
@@ -41,7 +41,7 @@ fn __vespera_Dto_at_3_de<'de, __D: serde::Deserializer<'de>>(
 #[cfg(not(feature = "pg"))]
 #[doc(hidden)]
 #[allow(non_snake_case, clippy::ref_option)]
-fn __vespera_Dto_at_4_ser<__S: serde::Serializer>(
+fn __vespera_3_Dto_at_4_ser<__S: serde::Serializer>(
     value: &Option<String>,
     serializer: __S,
 ) -> Result<__S::Ok, __S::Error> {
@@ -53,7 +53,7 @@ fn __vespera_Dto_at_4_ser<__S: serde::Serializer>(
 #[cfg(not(feature = "pg"))]
 #[doc(hidden)]
 #[allow(non_snake_case)]
-fn __vespera_Dto_at_4_de<'de, __D: serde::Deserializer<'de>>(
+fn __vespera_3_Dto_at_4_de<'de, __D: serde::Deserializer<'de>>(
     deserializer: __D,
 ) -> Result<Option<String>, __D::Error> {
     codec::deserialize(deserializer).map(Some)
@@ -62,30 +62,30 @@ fn __vespera_Dto_at_4_de<'de, __D: serde::Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 pub struct Dto {
     #[cfg(feature = "pg")]
-    #[serde(default = "default_Dto_id_0")]
+    #[serde(default = "default_3_Dto_id_0")]
     #[schema(default = "0")]
     pub id: i64,
     #[cfg(not(feature = "pg"))]
-    #[serde(default = "default_Dto_id_1")]
+    #[serde(default = "default_3_Dto_id_1")]
     #[schema(default = "0")]
     pub id: i32,
     #[cfg(feature = "x")]
-    #[serde(default = "default_Dto_seeded")]
+    #[serde(default = "default_3_Dto_seeded")]
     #[schema(default = "5")]
     pub seeded: i32,
     #[cfg(feature = "pg")]
     #[serde(
         default,
-        serialize_with = "__vespera_Dto_at_3_ser",
-        deserialize_with = "__vespera_Dto_at_3_de",
+        serialize_with = "__vespera_3_Dto_at_3_ser",
+        deserialize_with = "__vespera_3_Dto_at_3_de",
         skip_serializing_if = "Option::is_none"
     )]
     pub at: Option<String>,
     #[cfg(not(feature = "pg"))]
     #[serde(
         default,
-        serialize_with = "__vespera_Dto_at_4_ser",
-        deserialize_with = "__vespera_Dto_at_4_de",
+        serialize_with = "__vespera_3_Dto_at_4_ser",
+        deserialize_with = "__vespera_3_Dto_at_4_de",
         skip_serializing_if = "Option::is_none"
     )]
     pub at: Option<String>,

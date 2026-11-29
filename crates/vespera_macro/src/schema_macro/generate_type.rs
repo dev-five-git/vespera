@@ -241,7 +241,8 @@ pub fn generate_schema_type_code(
     // The same fields as `field_tokens`, but always with their `#[schema]`
     // attributes: the registered metadata feeds the OpenAPI document even
     // when `ignore` leaves the emitted struct without a `Schema` derive.
-    let mut metadata_field_tokens: Vec<TokenStream> = Vec::with_capacity(field_capacity);
+    // (`None` for a field the build's `#[cfg]` removes.)
+    let mut metadata_field_tokens: Vec<Option<TokenStream>> = Vec::with_capacity(field_capacity);
     let schema_derived = !input.ignore_schema;
     // A source field with `#[garde(..)]` makes the DTO derive
     // `garde::Validate`; every other field then needs `#[garde(skip)]`.
@@ -286,7 +287,7 @@ pub fn generate_schema_type_code(
     // `#[form_data(default)]` twin (emitted, metadata), used when the DTO
     // cannot carry the container default (`add`, relations, unreadable
     // fields) and the parts would otherwise read as required.
-    let mut container_vec_fields: Vec<(usize, TokenStream, TokenStream)> = Vec::new();
+    let mut container_vec_fields: Vec<(usize, TokenStream, Option<TokenStream>)> = Vec::new();
 
     if let syn::Fields::Named(fields_named) = &parsed_struct.fields {
         let pk_count = primary_key_count(&parsed_struct.fields);
@@ -605,10 +606,11 @@ pub fn generate_schema_type_code(
                 // Normal (serde) mode: keep serde and doc attributes, drop
                 // sea_orm and others (a model of another file may carry
                 // ORM-specific attributes the DTO must not).
-                let adapter_prefix = format!(
-                    "__vespera_{}_{helper_key}",
-                    strip_raw_prefix_owned(new_type_name.to_string())
-                );
+                // The DTO name's length leads the helper name (R48-SM1-L1):
+                // `Order_item` + `id` and `Order` + `item_id` must not share one.
+                let dto_name = strip_raw_prefix_owned(new_type_name.to_string());
+                let adapter_prefix =
+                    format!("__vespera_{}_{dto_name}_{helper_key}", dto_name.len());
                 let wrap = wrapped_inner_ty.as_ref().map(|inner_ty| OptionWrap {
                     adapter_prefix: &adapter_prefix,
                     inner_ty,
@@ -679,10 +681,13 @@ pub fn generate_schema_type_code(
                 cfg: field_cfg,
                 cfg_undecided: super::cfg_eval::undecided_cfg(&field.attrs),
             });
+            // A field the build's `#[cfg]` removes is absent from the
+            // registered metadata too: nothing downstream reads field cfgs.
+            let live = !super::cfg_eval::compiled_out(&field.attrs);
             let emitted = field_tokens.last().cloned().unwrap_or_default();
-            metadata_field_tokens.push(quote! { #metadata_only #emitted });
+            metadata_field_tokens.push(live.then(|| quote! { #metadata_only #emitted }));
             if let Some(twin) = container_vec_twin {
-                let metadata = quote! { #metadata_only #twin };
+                let metadata = live.then(|| quote! { #metadata_only #twin });
                 container_vec_fields.push((field_tokens.len() - 1, twin, metadata));
             }
         }
@@ -725,7 +730,7 @@ pub fn generate_schema_type_code(
             pub #field_ident: #field_ty
         };
         field_tokens.push(field.clone());
-        metadata_field_tokens.push(field);
+        metadata_field_tokens.push(Some(field));
     }
 
     // Build derive list
@@ -947,11 +952,12 @@ pub fn generate_schema_type_code(
     // The definition is the emitted struct without its derives: the docs
     // (schema description) and the same container attributes.
     let metadata = input.schema_name.as_ref().map(|custom_name| {
+        let metadata_fields = metadata_field_tokens.iter().flatten();
         let struct_def = quote! {
             #(#struct_doc_attrs)*
             #container_attrs
             pub struct #new_type_name {
-                #(#metadata_field_tokens),*
+                #(#metadata_fields),*
             }
         };
         crate::schema_impl::named_type_metadata(custom_name, new_type_name, struct_def.to_string())
@@ -984,3 +990,5 @@ mod tests_round21;
 mod tests_round46;
 #[cfg(test)]
 mod tests_round47;
+#[cfg(test)]
+mod tests_round48;
