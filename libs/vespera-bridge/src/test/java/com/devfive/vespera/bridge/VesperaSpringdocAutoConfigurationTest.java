@@ -192,13 +192,16 @@ class VesperaSpringdocAutoConfigurationTest {
     void disabledIntegrationRegistersNothing() throws Exception {
         try (ConfigurableApplicationContext ctx = start("--vespera.bridge.springdoc.enabled=false")) {
             assertEquals(0, ctx.getBeanNamesForType(VesperaOpenApiDocsController.class).length);
-            // springdoc's own /v3/api-docs still serves the Java controllers; only the Vespera
-            // integration is off, so the Rust paths are absent and nothing is proxied.
+            // springdoc's own /v3/api-docs still serves the Java controllers. The springdoc flag
+            // only turns off the Vespera documentation integration: the Rust paths are absent
+            // from the document, but the proxy is gated on vespera.bridge.controller-enabled
+            // alone, so the Rust route is still proxied (503 here: no native library in the test).
             HttpResponse<String> docs = get(ctx, "/v3/api-docs");
             assertEquals(200, docs.statusCode(), docs.body());
             assertTrue(docs.body().contains("/java/hello"), docs.body());
             assertFalse(docs.body().contains("/rust/items"), docs.body());
             assertFalse(docs.body().contains("/**"), docs.body());
+            assertEquals(503, get(ctx, "/rust/items").statusCode(), "still proxied to Rust");
         }
     }
 }
