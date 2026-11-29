@@ -46,7 +46,7 @@ use std::{
     future::{Future, poll_fn},
     pin::{Pin, pin},
     sync::{
-        Mutex, Once, PoisonError,
+        Arc, Mutex, Once, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::RecvTimeoutError,
     },
@@ -468,7 +468,10 @@ impl Controller {
     /// concurrent [`shutdown_and_wait`] (stores the flag, then reads the
     /// count — both `SeqCst`) either sees this run in flight or this check
     /// sees the flag, so it can never report idle while a run starts.
-    fn launch(&'static self, job: CronJob) -> Option<JoinHandle<()>> {
+    ///
+    /// `active` is the job's own count of runs still going (see [`Running`]),
+    /// which the run itself releases when it completes.
+    fn launch(&'static self, job: CronJob, active: &Arc<AtomicUsize>) -> Option<JoinHandle<()>> {
         let in_flight = InFlight::enter(self);
         if self.stopped.load(Ordering::SeqCst) {
             // Dropping the guard wakes `idle` waiters when this was the last.
@@ -478,7 +481,11 @@ impl Controller {
         // fn may panic before it returns its future, and that panic must
         // reach the supervisor too instead of ending this job's scheduler.
         let run_fn = job.run;
-        let run = tokio::spawn(async move { run_fn().await });
+        let running = Running::enter(active);
+        let run = tokio::spawn(async move {
+            let _running = running;
+            run_fn().await;
+        });
         let supervisor = tokio::spawn(async move {
             let _in_flight = in_flight;
             if let Err(error) = run.await
@@ -513,6 +520,26 @@ impl Drop for InFlight {
         if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.idle.notify_waiters();
         }
+    }
+}
+
+/// Counts one run of a job that is still going.  Taken when the run is
+/// spawned and released by the run itself when its future completes (or is
+/// dropped with its runtime), so an overlap check never sees a finished run
+/// as running.  The supervisor's `JoinHandle` finishes one poll later, which
+/// a busy runtime can delay for much longer.
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn enter(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(active))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -651,7 +678,11 @@ async fn run_job(job: CronJob, controller: &'static Controller) -> JobEnd {
         }
     };
     let mut after = Utc::now();
+    // Supervisors of the runs this scheduler started: kept so the scheduler
+    // outlives them (see the end of this function).
     let mut running: Vec<JoinHandle<()>> = Vec::new();
+    // Runs of this job still going, released by each run as it completes.
+    let active = Arc::new(AtomicUsize::new(0));
     let mut end = JobEnd::Exhausted;
     while let Some(next) = schedule.next_after(after) {
         if controller
@@ -663,13 +694,13 @@ async fn run_job(job: CronJob, controller: &'static Controller) -> JobEnd {
             break;
         }
         running.retain(|run| !run.is_finished());
-        if job.overlap == Overlap::Skip && !running.is_empty() {
+        if job.overlap == Overlap::Skip && active.load(Ordering::SeqCst) > 0 {
             cron_diag!(
                 warn,
                 "cron job `{}` skipped its {next} run: the previous run is still in progress",
                 job.name
             );
-        } else if let Some(run) = controller.launch(job) {
+        } else if let Some(run) = controller.launch(job, &active) {
             running.push(run);
         }
         // A shutdown that raced the wake-up made `launch` back out; the next

@@ -467,8 +467,9 @@ pub fn try_on_shared_runtime(hook: RuntimeHook) -> bool {
     accepted
 }
 
-/// Build the runtime now when hooks wait for it.  Returns whether it runs
-/// (`false` as well when the build has already failed).
+/// Build the runtime now when hooks wait for it.  Returns `true` only when
+/// hooks were waiting and the runtime now runs; `false` when none were
+/// waiting, even if the runtime is already built, and when the build failed.
 pub fn start_runtime_for_hooks() -> bool {
     HOOKS_PENDING.load(Ordering::SeqCst) && runtime().is_some()
 }
