@@ -779,9 +779,10 @@ mod tests {
         let wire = vespera_inprocess::error_wire(400, "invalid input byte array (null)");
         let (header, body) = split_local_wire(&wire);
         assert_eq!(body, b"invalid input byte array (null)");
-        assert_eq!(header.len() + body.len(), wire.len());
-        // The header is the length-prefixed JSON only: it ends where the body starts.
-        assert_eq!(&wire[..header.len()], header);
+        // The header is the 4-byte length prefix plus the JSON it announces:
+        // the split must land exactly there, not merely add up to the wire.
+        let json_len = u32::from_be_bytes(wire[..4].try_into().expect("4-byte prefix"));
+        assert_eq!(header.len(), 4 + json_len as usize);
     }
 
     #[test]

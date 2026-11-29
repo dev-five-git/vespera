@@ -105,3 +105,49 @@ fn accepted_input_loads_as_before() {
     let components = load_components(r#"{"callbacks":null}"#).expect("null callbacks load");
     assert!(components.callbacks.is_none());
 }
+
+/// Round 47 (R47-CJ1-L2): a flattened `x-*` map refuses a repeated key at
+/// the top level and in every object that carries one (Info, Operation,
+/// Path Item), instead of loading the last duplicate silently.
+#[rstest]
+#[case::top_level(
+    r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"x-a":1,"x-a":2}"#.to_owned()
+)]
+#[case::info(r#"{"openapi":"3.1.0","info":{"title":"t","version":"1","x-a":1,"x-a":2}}"#.to_owned())]
+#[case::operation(document_with_paths(
+    r#"{"/x":{"get":{"responses":{"200":{"description":"ok"}},"x-a":1,"x-a":2}}}"#
+))]
+#[case::path_item(document_with_paths(r#"{"/x":{"x-a":1,"x-a":2}}"#))]
+fn flattened_extensions_refuse_a_repeated_key(#[case] json: String) {
+    let error = load_document(&json).expect_err("a repeated x-* key must be refused");
+    assert!(error.contains("duplicate field `x-a`"), "{error}");
+}
+
+/// Accepted input is unchanged for the flattened map: `x-*` values are kept
+/// as JSON, and unknown non-`x-*` keys are still ignored.
+#[test]
+fn flattened_extensions_keep_x_keys_and_ignore_the_rest() {
+    let json = r#"{"openapi":"3.1.0","info":{"title":"t","version":"1","x-logo":{"url":"u"},"unknown":1},"x-a":1,"x-b":[true],"other":2}"#;
+    let document = load_document(json).expect("a document without repeated keys loads");
+    assert_eq!(
+        document.extensions.keys().collect::<Vec<_>>(),
+        ["x-a", "x-b"]
+    );
+    assert_eq!(document.extensions["x-a"], serde_json::json!(1));
+    assert_eq!(document.extensions["x-b"], serde_json::json!([true]));
+    assert_eq!(
+        document.info.extensions.keys().collect::<Vec<_>>(),
+        ["x-logo"]
+    );
+}
+
+/// The flattened map reads only a map: any other input is refused by the
+/// visitor's `expecting` message, never read as an empty extension set.
+#[test]
+fn flattened_extensions_refuse_a_non_map() {
+    let mut de = serde_json::Deserializer::from_str("1");
+    let error = crate::extensions::deserialize(&mut de)
+        .expect_err("a non-map must be refused")
+        .to_string();
+    assert!(error.contains("expected a map"), "{error}");
+}

@@ -41,13 +41,41 @@ where
     serializer.collect_map(extensions.iter().filter(|(key, _)| is_extension(key)))
 }
 
+/// Reads the flattened entries: `x-*` keys are kept, every other key is
+/// skipped. A repeated `x-*` key is refused (`duplicate field`), as the
+/// Paths / Callback maps refuse one; the flattened input still carries every
+/// entry (serde's flatten buffer keeps repeats), so the check is exact.
 pub fn deserialize<'de, D>(deserializer: D) -> Result<Extensions, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let mut extensions = Extensions::deserialize(deserializer)?;
-    extensions.retain(|key, _| is_extension(key));
-    Ok(extensions)
+    deserializer.deserialize_map(ExtensionsVisitor)
+}
+
+struct ExtensionsVisitor;
+
+impl<'de> Visitor<'de> for ExtensionsVisitor {
+    type Value = Extensions;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Extensions, A::Error> {
+        let mut extensions = Extensions::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if is_extension(&key) {
+                let value = map.next_value::<serde_json::Value>()?;
+                let name = key.clone();
+                if extensions.insert(key, value).is_some() {
+                    return Err(A::Error::custom(format_args!("duplicate field `{name}`")));
+                }
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(extensions)
+    }
 }
 
 /// `deserialize_with` for a Paths / Responses / Callback map: the `x-*`

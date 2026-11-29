@@ -64,6 +64,23 @@ async fn count() -> &'static str {
 static APP_BUILDS: AtomicUsize = AtomicUsize::new(0);
 static ADMIN_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
+/// The same endless stream at a non-200 status (round 47, IP3-L2): the
+/// legacy direct-write refusal applies to every status, so these must answer
+/// the same bounded `500` without the body being read.
+async fn events_with_status(status: axum::http::StatusCode) -> axum::response::Response {
+    let mut response = events().await;
+    *response.status_mut() = status;
+    response
+}
+
+async fn events_422() -> axum::response::Response {
+    events_with_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY).await
+}
+
+async fn events_500() -> axum::response::Response {
+    events_with_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await
+}
+
 fn app() -> Router {
     APP_BUILDS.fetch_add(1, Ordering::SeqCst);
     Router::new()
@@ -72,6 +89,8 @@ fn app() -> Router {
         .route("/boom", get(boom))
         .route("/count", get(count))
         .route("/events", get(events))
+        .route("/events-422", get(events_422))
+        .route("/events-500", get(events_500))
 }
 
 fn admin_app() -> Router {
@@ -364,10 +383,8 @@ fn init_reports_registration_failure_and_panics() {
 /// `text/event-stream` with a `500` wire response, without reading the body,
 /// so the call returns promptly. The body text is the legacy direct-write
 /// message (`EVENT_STREAM_LEGACY_MSG`, not re-exported).
-#[test]
-fn dispatch_into_refuses_an_endless_event_stream_promptly() {
-    init();
-    let req = request("/events", None);
+fn assert_event_stream_refused(path: &str) {
+    let req = request(path, None);
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(dispatch_into(&req, 4096));
@@ -375,11 +392,26 @@ fn dispatch_into_refuses_an_endless_event_stream_promptly() {
     let (code, written, buf) = receiver
         .recv_timeout(Duration::from_secs(10))
         .expect("an endless event stream must not block the call");
-    assert_eq!(code, VESPERA_OK);
+    assert_eq!(code, VESPERA_OK, "{path}");
     let (status, _, body) = parse(&buf[..written]);
-    assert_eq!(status, 500);
+    assert_eq!(status, 500, "{path}");
     assert_eq!(
         body,
-        b"text/event-stream needs a streaming dispatch mode (the direct-write API cannot deliver it)"
+        b"text/event-stream needs a streaming dispatch mode (the direct-write API cannot deliver it)",
+        "{path}"
     );
+}
+
+#[test]
+fn dispatch_into_refuses_an_endless_event_stream_promptly() {
+    init();
+    assert_event_stream_refused("/events");
+}
+
+/// Round 47 (IP3-L2): the refusal holds at any status, not only 200.
+#[test]
+fn dispatch_into_refuses_an_endless_event_stream_at_any_status() {
+    init();
+    assert_event_stream_refused("/events-422");
+    assert_event_stream_refused("/events-500");
 }
