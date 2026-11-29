@@ -24,7 +24,9 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
@@ -425,6 +427,26 @@ class VesperaClientTest {
         assertTrue(VesperaClient.create().get("/x").sendAsync().isCompletedExceptionally());
         assertThrows(VesperaClientException.class, () -> VesperaClient.create().post("/x")
                 .body(new ByteArrayInputStream(new byte[1]), null).send());
+    }
+
+    /** The failure reaches exceptionally() as the bare cause, not a CompletionException around it. */
+    @Test
+    void asyncFailuresReachExceptionallyUnwrapped() {
+        for (Executor executor : List.<Executor>of(Runnable::run, ForkJoinPool.commonPool())) {
+            transport.failure = new VesperaClientException("not initialized");
+            Throwable transportFailure = client.get("/x").sendAsync(executor)
+                    .handle((response, failure) -> failure).join();
+            assertInstanceOf(VesperaClientException.class, transportFailure);
+
+            transport.failure = null;
+            transport.response = new byte[] {0, 0, 0, 99, '{'};
+            Throwable malformed = client.get("/x").sendAsync(executor)
+                    .handle((response, failure) -> failure).join();
+            assertInstanceOf(VesperaClientException.class, malformed);
+        }
+        Throwable encodeFailure = client.get("/x").header("x-big", "x".repeat(65 * 1024 * 1024))
+                .sendAsync().handle((response, failure) -> failure).join();
+        assertInstanceOf(IllegalArgumentException.class, encodeFailure);
     }
 
     @Test
