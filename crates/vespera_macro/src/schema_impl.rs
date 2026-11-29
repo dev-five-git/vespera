@@ -40,7 +40,7 @@ use crate::metadata::StructMetadata;
 use crate::parser::{extract_default, strip_raw_prefix_owned};
 use crate::schema_macro::file_cache::{FileFingerprint, get_file_fingerprint};
 
-use macro_items::{generator_names, macro_declares};
+use macro_items::{generator_names, macro_counts};
 
 /// Per-crate registry of `#[derive(Schema)]` metadata.
 ///
@@ -323,12 +323,12 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
         // position invocations inside fn bodies count the same way (R44-SM0-L1).
         fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
             if !compiled_out(&item.attrs) {
-                self.macros += usize::from(macro_declares(&item.mac, self.ident, &self.generators));
+                self.macros += usize::from(macro_counts(&item.mac, self.ident, &self.generators));
             }
         }
         fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
             if !compiled_out(&stmt.attrs) {
-                self.macros += usize::from(macro_declares(&stmt.mac, self.ident, &self.generators));
+                self.macros += usize::from(macro_counts(&stmt.mac, self.ident, &self.generators));
             }
         }
         // The associated items of an impl / trait block (R21-SM0-1, round 21):

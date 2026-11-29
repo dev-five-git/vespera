@@ -201,32 +201,18 @@ fn still_declared(
     }
 }
 
-/// Whether a macro item of `scope` (a `macro_rules!` body or a macro
-/// invocation, never a `schema_type!`) declares `ident`: the macro is what
-/// still declares a `#[derive(Schema)]` it produces, which has no textual
-/// declaration (R48-SM0-L1). A macro that only names the type (`impl_json!(User);`)
-/// declares nothing, the same rule as `macro_declares` (R49-SM0-L1).
+/// Whether a macro of `scope` (a `macro_rules!` body, an item-position or a
+/// statement-position invocation, never a `schema_type!`) declares `ident`:
+/// the macro is what still declares a `#[derive(Schema)]` it produces, which
+/// has no textual declaration (R48-SM0-L1). A macro that only names the type
+/// (`impl_json!(User);`) declares nothing (R49-SM0-L1). The count is the one
+/// `count_named` makes, so a fn-body statement macro declares too (R51-SM0-L1).
 fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: Scope) -> bool {
     let scoped = match scope {
         Scope::File => items.to_vec(),
         Scope::Module => module_own_items(items, chain),
     };
-    let generators = super::macro_items::generator_names(&scoped);
-    scoped.iter().any(|item| {
-        let syn::Item::Macro(item) = item else {
-            return false;
-        };
-        if item
-            .mac
-            .path
-            .segments
-            .last()
-            .is_none_or(|segment| segment.ident == "schema_type")
-        {
-            return false;
-        }
-        super::macro_items::macro_declares(&item.mac, ident, &generators)
-    })
+    super::count_named(&scoped, ident).1 > 0
 }
 
 /// Remember the current fingerprint of `identity`'s file and item module.

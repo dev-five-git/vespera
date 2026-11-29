@@ -60,7 +60,9 @@ fn shallow_item(input: ParseStream<'_>) -> syn::Result<syn::Item> {
 /// `content` parsed with top-level function bodies skipped (see the module
 /// docs), or in full by `syn::parse_file` when the shallow parse fails (a
 /// shebang / frontmatter, which only `parse_file` strips, or a real syntax
-/// error); `None` when neither parses.
+/// error); `None` when neither parses. A top-level fn body is never parsed, so
+/// a syntax error inside one is not reported: `None` comes only from a prefix
+/// or a non-fn item that fails to parse (R51-SMB1-L1).
 pub fn parse_shallow(content: &str) -> Option<syn::File> {
     syn::parse_str::<ShallowFile>(content)
         .map(|file| file.0)
@@ -106,6 +108,9 @@ mod tests {
     #[case::inner_attr_is_no_shebang("#![allow(x)] fn a() {}", Some(1))]
     #[case::broken("fn a() {", None)]
     #[case::broken_item("struct {", None)]
+    // R51-SMB1-L1: a top-level fn body is skipped, so a syntax error in it is
+    // not reported (the item still parses).
+    #[case::broken_fn_body("fn a() { let x = ; }", Some(1))]
     fn handles_prefixes_and_errors(#[case] source: &str, #[case] items: Option<usize>) {
         assert_eq!(parse_shallow(source).map(|file| file.items.len()), items);
     }

@@ -133,3 +133,24 @@ fn listing_marks_a_json_name_shared_by_two_fields() {
         "{err}"
     );
 }
+
+/// R51-SM5-L1: a JSON name that a serialized field's Rust identifier holds
+/// resolves to that field first (`field_selection::select`), so the listing
+/// lists it plainly; the other field's spelling is the one marked as shadowed,
+/// not both as ambiguous.
+#[test]
+fn listing_does_not_mark_a_json_name_a_rust_identifier_holds() {
+    let parsed: syn::ItemStruct = syn::parse_str(
+        "#[derive(serde::Serialize)] pub struct S { name: i32, #[serde(rename = \"name\")] label: i32, id: i32 }",
+    )
+    .unwrap();
+    assert_eq!(
+        listed_source_field_names(&parsed),
+        HashSet::from([
+            "id".to_string(),
+            "label".to_string(),
+            "name".to_string(),
+            "name (JSON name of `label`, shadowed by field `name`)".to_string(),
+        ])
+    );
+}

@@ -146,7 +146,8 @@ pub fn validate_filter_names(
 /// no filtering is requested (both sets empty → keep every field).
 ///
 /// A name selects a field by its Rust identifier, or else by its serde-renamed
-/// JSON name (see [`selected_fields`]); only the emitted fields are selectable.
+/// JSON name (see [`super::field_selection::resolve_name`]); only the emitted
+/// fields are selectable.
 /// A `#[serde(flatten)]` field is kept or dropped as a whole. Filtering the
 /// struct BEFORE the schema is built keeps the schema exactly what the
 /// filtered struct documents, whatever shape the flatten composition takes

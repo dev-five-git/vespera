@@ -519,3 +519,40 @@ fn derive_produced_by_a_file_local_generator_is_left_only_when_not_named(
 /// The file-local generator of
 /// [`derive_produced_by_a_file_local_generator_is_left_only_when_not_named`].
 const MACRO_MADE_BY_GENERATOR: &str = "macro_rules! make_dto {\n    ($name:ident) => {\n        #[derive(vespera::Schema)]\n        pub struct $name { id: i32 }\n    };\n}\nmake_dto!(User);\n";
+
+/// R51-SM0-L1: a statement-position macro in a fn body that declares the item
+/// (`fn f() { gen!(struct User); }`) still declares it, as an item-position
+/// one does (R44-SM0-L1), so the stored entry has not left the file. A
+/// statement macro that only names the type declares nothing.
+#[rstest::rstest]
+#[case::statement_macro_still_declares_it("// edited\nfn f() { gen!(struct User); }\n", false)]
+#[case::statement_macro_only_names_it("// edited\nfn f() { impl_json!(User); }\n", true)]
+fn statement_macro_declaring_the_item_keeps_its_entry(#[case] after: &str, #[case] accepted: bool) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let stmt_made = dir.path().join("stmt_made.rs");
+    let other = dir.path().join("other.rs");
+    std::fs::write(&stmt_made, "fn f() { gen!(struct User); }\n").unwrap();
+    std::fs::write(&other, "pub struct User { name: String }\n").unwrap();
+    // Per case (the length is unique), so parallel cases never share an entry.
+    let key = format!("__r51_stmt_made_{}__", after.len());
+    remove(&key);
+    bump_epoch();
+    assert!(
+        register_schema(
+            key.clone(),
+            StructMetadata::new(key.clone(), "struct User { id: i32 }".to_string())
+                .with_source_identity(identity(&stmt_made, 1)),
+        )
+        .is_ok()
+    );
+
+    std::fs::write(&stmt_made, after).unwrap();
+    bump_epoch();
+    let result = register_schema(
+        key.clone(),
+        StructMetadata::new(key.clone(), "struct User { name: String }".to_string())
+            .with_source_identity(identity(&other, 1)),
+    );
+    remove(&key);
+    assert_eq!(result.is_ok(), accepted);
+}

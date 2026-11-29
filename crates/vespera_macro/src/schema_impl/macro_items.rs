@@ -12,10 +12,14 @@ use proc_macro2::{Ident, TokenStream, TokenTree};
 /// Whether a macro (`mac`) may declare an item named `ident`: its tokens (at any
 /// group depth) contain a `struct` / `enum` / `type` / `union` keyword directly
 /// followed by `ident`, or it invokes one of the `generators` with `ident`.
-/// A macro that only names the type (`schema_type!(Dto from User)`) declares
-/// nothing and is not counted (R44-SM0-L1).
-pub(super) fn macro_declares(mac: &syn::Macro, ident: &str, generators: &[String]) -> bool {
-    declares_in_tokens(mac.tokens.clone(), ident) || generated_by(mac, ident, generators)
+/// A `schema_type!` never counts as declaring anything: it only names its
+/// source, so it is excluded before the token scan (R44-SM0-L1, R51-SM0-L1).
+pub(super) fn macro_counts(mac: &syn::Macro, ident: &str, generators: &[String]) -> bool {
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident != "schema_type")
+        && (declares_in_tokens(mac.tokens.clone(), ident) || generated_by(mac, ident, generators))
 }
 
 /// The file-local `macro_rules!` names (in `items`, at any depth) whose body

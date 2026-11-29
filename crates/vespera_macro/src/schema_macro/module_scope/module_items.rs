@@ -22,7 +22,9 @@ pub(super) fn item_ident(item: &syn::Item) -> Option<(&syn::Ident, &syn::Visibil
     })
 }
 
-/// The attributes of an item (empty for the kinds scopes ignore).
+/// The attributes of an item (empty for the kinds scopes ignore). An
+/// `extern crate` item counts too: a `#[cfg]`-disabled alias must not shadow
+/// an import of the same name (R51-SM3-01).
 pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     match item {
         syn::Item::Struct(i) => &i.attrs,
@@ -35,6 +37,7 @@ pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
         syn::Item::Static(i) => &i.attrs,
         syn::Item::Mod(i) => &i.attrs,
         syn::Item::Use(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
         _ => &[],
     }
 }
