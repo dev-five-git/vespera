@@ -1062,12 +1062,14 @@ schema_type!(
     add = [("article_review_users": Vec<ArticleReviewUserInArticle>)]
 );
 
-// Existing handler code stays valid. The remaining ArticleResponse fields are
-// set exactly as the handler already sets them; this example omits them.
+// Partial excerpt: the handler's existing `.into()` conversions for `user` and
+// `category` keep working unchanged. The remaining ArticleResponse fields are
+// set exactly as the handler already sets them and are elided here.
 Ok(ArticleResponse {
     user: user.into(),
     category: category.into(),
     article_review_users,
+    /* other fields */
 })
 ```
 
