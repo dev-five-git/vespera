@@ -680,6 +680,7 @@ pub fn generate_schema_type_code(
                 relation,
                 cfg: field_cfg,
                 cfg_undecided: super::cfg_eval::undecided_cfg(&field.attrs),
+                removed: super::cfg_eval::compiled_out(&field.attrs),
             });
             // A field the build's `#[cfg]` removes is absent from the
             // registered metadata too: nothing downstream reads field cfgs.
@@ -992,3 +993,6 @@ mod tests_round46;
 mod tests_round47;
 #[cfg(test)]
 mod tests_round48;
+
+#[cfg(test)]
+mod tests_round53;

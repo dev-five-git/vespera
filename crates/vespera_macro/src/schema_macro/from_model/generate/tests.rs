@@ -35,6 +35,7 @@ fn mappings(rows: &[MappingRow], relations: &[RelationFieldInfo]) -> Vec<FieldMa
             }),
             cfg: TokenStream::new(),
             cfg_undecided: false,
+            removed: false,
         })
         .collect()
 }
@@ -589,6 +590,7 @@ fn cfg_twin_relations_and_via_rel_to_column() {
         relation,
         cfg,
         cfg_undecided: false,
+        removed: false,
     };
     let mappings = [
         mapping("id", None, TokenStream::new()),

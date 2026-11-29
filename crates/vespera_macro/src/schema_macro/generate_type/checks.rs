@@ -124,13 +124,17 @@ pub(super) fn check_emitted(
         ));
     }
     validate_unique_field_names(
-        emitted.field_mappings.iter().map(|mapping| {
-            (
-                mapping.new_ident.to_string(),
-                mapping.source_ident.to_string(),
-                mapping.cfg_undecided,
-            )
-        }),
+        emitted
+            .field_mappings
+            .iter()
+            .filter(|mapping| !mapping.removed)
+            .map(|mapping| {
+                (
+                    mapping.new_ident.to_string(),
+                    mapping.source_ident.to_string(),
+                    mapping.cfg_undecided,
+                )
+            }),
         input.rename.as_ref(),
         input.add.as_ref(),
         at,

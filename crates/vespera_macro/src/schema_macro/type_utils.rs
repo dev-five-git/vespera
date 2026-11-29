@@ -785,7 +785,8 @@ fn unreadable(ident: &syn::Ident, owner: &[String]) -> TokenStream {
     .to_compile_error()
 }
 
-/// Re-roots every path of an array length expression ([`TypeResolver::len_path`]).
+/// Re-roots every path of an array length expression ([`TypeResolver::len_path`]),
+/// and every type a path inside it names (`size_of::<Hash>()`, R53-SM4-L2).
 struct LenPaths<'r, 'a>(&'r TypeResolver<'a>);
 
 impl syn::visit_mut::VisitMut for LenPaths<'_, '_> {
@@ -797,6 +798,12 @@ impl syn::visit_mut::VisitMut for LenPaths<'_, '_> {
             return;
         }
         syn::visit_mut::visit_expr_mut(self, expr);
+    }
+
+    /// A type in the length (a generic argument of a call or path) is re-rooted
+    /// whole by [`TypeResolver::ty`], which walks its own nested paths.
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        *ty = syn::Type::Verbatim(self.0.ty(ty));
     }
 }
 
