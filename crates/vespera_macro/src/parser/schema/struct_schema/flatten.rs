@@ -35,9 +35,10 @@
 //!   other variant key to the outer struct, so its request-view branches are
 //!   an `anyOf` (several may match), never a `oneOf`. Under the outer
 //!   `deny_unknown_fields` the request view lists the keys it takes (the
-//!   variant keys, or the tag and content of an adjacently tagged enum; a
-//!   struct flattening one lists its own) and its branches are a `oneOf`
-//!   (exactly one may match, see `list_keys`);
+//!   variant keys, or the tag and content of an adjacently tagged enum) and
+//!   its branches are a `oneOf` (exactly one may match, see `list_keys`). A
+//!   struct flattening one takes none of them (it leaves them in the buffer,
+//!   see the next bullet), so none are listed (R49-P3-M1);
 //! - the OUTER `deny_unknown_fields` rejects any key no member consumed
 //!   (a map borrows, never consumes, so with it the map stays empty);
 //! - a flattened newtype (`deserialize_newtype_struct` passes the buffer
@@ -81,10 +82,7 @@ use super::{
         enum_schema::{parse_enum_to_schema, without_other_map, without_single_key_bounds},
         request_view::{self, FlatRead},
         schema_attrs::{SchemaConstraints, extract_schema_constraints},
-        serde_attrs::{
-            SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_flatten, extract_serde_skip_flags,
-            extract_untagged,
-        },
+        serde_attrs::{SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
         type_schema::{generic_instances, parse_type_to_schema_ref},
         wire_override::codec_applies,
     },
@@ -95,7 +93,7 @@ use crate::schema_macro::type_utils::option_inner;
 mod combinators;
 use combinators::{any_of_branches, both, either, lenient};
 mod keyed;
-use keyed::{exclusive_enum, exclusive_enums, optional_enum_keys};
+use keyed::exclusive_enum;
 
 thread_local! {
     /// Rust idents whose definitions are being resolved (cycle guard: a
@@ -128,8 +126,6 @@ pub(super) enum FlatPart {
         parts: ObjectParts,
         optional: bool,
         leaves: bool,
-        /// Keys a deny-closed request view lists (see `list_keys`).
-        listed: Vec<(String, SchemaRef)>,
     },
     /// A member whose keys cannot be known.
     Opaque {
@@ -154,26 +150,6 @@ pub(super) fn flatten_part(
     omittable: bool,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> FlatPart {
-    classify_member(
-        field,
-        side,
-        omittable,
-        known_schemas,
-        struct_definitions,
-        WRAPPER_DEPTH,
-    )
-}
-
-/// [`flatten_part`] with `depth` bounding how many flattened members are
-/// followed to list their keys (`nested_keys`).
-fn classify_member(
-    field: &syn::Field,
-    side: SerdeSide,
-    omittable: bool,
-    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
-    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-    depth: usize,
 ) -> FlatPart {
     let constraints = extract_schema_constraints(&field.attrs);
     // serde sees through `Box` / `Arc` / ... to a flattened `Option` too.
@@ -210,11 +186,6 @@ fn classify_member(
         .as_ref()
         .and_then(|schema| decompose(schema, known_schemas, struct_definitions))
     {
-        let listed = if request {
-            nested_keys(ty, side, known_schemas, struct_definitions, depth)
-        } else {
-            Vec::new()
-        };
         return FlatPart::Known {
             // A unit struct (`null`) has no keys: its `$ref` would make an
             // `allOf` member nothing satisfies next to the object.
@@ -226,7 +197,6 @@ fn classify_member(
             parts,
             optional,
             leaves,
-            listed: lenient_keys(listed, optional),
         };
     }
     // A newtype / transparent wrapper around an enum is flattened like that
@@ -386,47 +356,6 @@ fn variant_keys(schema: &SchemaRef) -> Vec<(String, SchemaRef)> {
     keys
 }
 
-/// The keys a flattened struct `ty` lists for a deny-closed request view: the
-/// listed keys of its own flattened members (a struct flattening an enum
-/// leaves that enum's keys to the outer struct, see `classify_member`).
-/// `depth` bounds the members followed.
-fn nested_keys(
-    ty: &syn::Type,
-    side: SerdeSide,
-    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
-    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-    depth: usize,
-) -> Vec<(String, SchemaRef)> {
-    let Some(item) = flat_item(ty, struct_definitions) else {
-        return Vec::new();
-    };
-    match (request_view::flat_read(&item), &item) {
-        (FlatRead::Through(inner), _) if depth > 0 => {
-            nested_keys(inner, side, known_schemas, struct_definitions, depth - 1)
-        }
-        (FlatRead::Leaves { known_keys: true }, syn::Item::Struct(item)) if depth > 0 => item
-            .fields
-            .iter()
-            .filter(|field| {
-                let flags = extract_serde_skip_flags(&field.attrs);
-                extract_flatten(&field.attrs) && !flags.skip && !flags.skip_deserializing
-            })
-            .flat_map(|field| {
-                classify_member(
-                    field,
-                    side,
-                    false,
-                    known_schemas,
-                    struct_definitions,
-                    depth - 1,
-                )
-                .listed()
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// `keys` with each value made lenient when its member is optional (a failing
 /// optional member is `None`, so its keys are accepted).
 fn lenient_keys(keys: Vec<(String, SchemaRef)>, optional: bool) -> Vec<(String, SchemaRef)> {
@@ -439,15 +368,6 @@ fn lenient_keys(keys: Vec<(String, SchemaRef)>, optional: bool) -> Vec<(String, 
 fn list_keys(own: &mut ObjectParts, keys: Vec<(String, SchemaRef)>) {
     for (key, schema) in keys {
         own.properties.entry(key).or_insert(schema);
-    }
-}
-
-impl FlatPart {
-    /// The keys this member lists for a deny-closed request view.
-    fn listed(self) -> Vec<(String, SchemaRef)> {
-        match self {
-            Self::Known { listed, .. } | Self::Opaque { listed, .. } => listed,
-        }
     }
 }
 
@@ -886,24 +806,17 @@ pub(super) fn assemble(
                 mut parts,
                 optional,
                 leaves,
-                listed,
                 ..
             } => {
                 // serde rejects every key such a member leaves behind, its
-                // unknown members' keys too: they do not open the object.
+                // unknown members' keys too: they do not open the object. Its
+                // nested enums' keys are left behind as well (R49-P3-M1: serde
+                // consumes none of them under the outer `deny_unknown_fields`),
+                // so, like its own keys, they are not listed.
                 let rejected = request && deny_unknown_fields && leaves;
                 if request {
                     let left = leaves.then_some((later, deny_unknown_fields));
                     earlier_maps = request_member(&mut parts, optional, earlier_maps, left);
-                }
-                if request && deny_unknown_fields {
-                    // A nested enum's variant keys are exclusive too (serde
-                    // takes one of them); an optional one's `parts` are dropped
-                    // by `merge`, so its exclusive keys are kept as a member.
-                    exclusive_enums(&mut parts.opaque, &listed);
-                    own.opaque
-                        .extend(optional_enum_keys(optional, &parts.opaque, &listed));
-                    list_keys(&mut own, listed);
                 }
                 open |= merge(&mut own, parts, optional) && !rejected;
             }

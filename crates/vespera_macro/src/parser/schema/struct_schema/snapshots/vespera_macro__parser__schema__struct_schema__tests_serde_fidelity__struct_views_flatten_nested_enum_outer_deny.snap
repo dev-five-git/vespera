@@ -58,12 +58,6 @@ request: {
     {
       "type": "object",
       "properties": {
-        "Bytes": {
-          "type": "string"
-        },
-        "Text": {
-          "type": "string"
-        },
         "id": {
           "type": "integer",
           "format": "int32"
@@ -79,7 +73,7 @@ request: {
       "additionalProperties": false
     },
     {
-      "oneOf": [
+      "anyOf": [
         {
           "type": "object",
           "properties": {

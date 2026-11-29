@@ -35,7 +35,9 @@ fn aliased_serde_json_map_documents_the_bare_object() {
 
 #[test]
 fn aliased_serde_json_value_documents_like_the_bare_value() {
-    assert_eq!(documented("raw"), documented("bare_value"));
+    let raw = documented("raw");
+    assert_eq!(raw, documented("bare_value"));
+    assert_eq!(raw, serde_json::json!({}), "{raw}");
 }
 
 #[test]

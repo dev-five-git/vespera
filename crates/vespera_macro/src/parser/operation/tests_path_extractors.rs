@@ -57,3 +57,16 @@ fn a_segment_no_extractor_types_is_a_string() {
     );
     assert_eq!(schema["type"], "string");
 }
+
+/// R49-P0-L1: a `Path<String>` is a string schema like the placeholder, so a
+/// later integer extractor for the same segment refines it (both extractors
+/// accept the segment; the integer one is the stricter constraint).
+#[test]
+fn a_string_path_extractor_is_refined_by_a_later_integer() {
+    let schema = parameter_schema(
+        "async fn f(Path(a): Path<String>, Path(b): Path<u64>) -> String",
+        "/{id}",
+        "id",
+    );
+    assert_eq!(schema["type"], "integer");
+}

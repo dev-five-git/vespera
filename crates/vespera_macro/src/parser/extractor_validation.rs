@@ -256,21 +256,34 @@ fn is_test_only(metadata: &CollectedMetadata, route: &crate::metadata::RouteMeta
 /// `ast`, the one not gated by a test-only `cfg` whose `#[route(<method>)]`
 /// is the route's method. A `#[cfg(test)]` twin, or a same-named fn of
 /// another method, is never the handler, so its extractors are not checked
-/// against the route. `None` when no such fn exists (nothing to check).
+/// against the route. A fn carrying such a `#[route]` wins over an
+/// attribute-less same-named fn (a `cfg`-gated variant of the handler, which
+/// is not a route of its own); the attribute-less fn is the fallback only when
+/// no routed twin exists. `None` when no such fn exists (nothing to check).
 fn handler_fn<'a>(
     ast: &'a syn::File,
     route: &crate::metadata::RouteMetadata,
 ) -> Option<&'a syn::ItemFn> {
-    ast.items.iter().find_map(|item| match item {
-        syn::Item::Fn(f)
-            if f.sig.ident == route.function_name
-                && !attrs_test_only(&f.attrs)
-                && is_handler_of(f, &route.method) =>
+    let mut fallback = None;
+    for item in &ast.items {
+        let syn::Item::Fn(f) = item else {
+            continue;
+        };
+        if f.sig.ident != route.function_name
+            || attrs_test_only(&f.attrs)
+            || !is_handler_of(f, &route.method)
         {
-            Some(f)
+            continue;
         }
-        _ => None,
-    })
+        if f.attrs
+            .iter()
+            .any(|attr| crate::route::check_route_by_meta(&attr.meta))
+        {
+            return Some(f);
+        }
+        fallback.get_or_insert(f);
+    }
+    fallback
 }
 
 /// Whether `f` can be the handler of a `method` route: its `#[route(..)]`

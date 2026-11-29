@@ -399,10 +399,11 @@ fn response_description_for_status(status_code: u16) -> String {
 }
 
 /// The path parameters of every `Path<T>` extractor, one per segment name. The
-/// first extractor's parameter wins, unless it is only the string placeholder
-/// a struct / tuple that does not type the segment leaves behind, and a later
-/// extractor types it (axum deserializes each extractor from the same route
-/// segments, so the typed one is the segment's real type).
+/// first extractor's parameter wins, unless it is a string schema (the
+/// placeholder a struct / tuple that does not type the segment leaves behind,
+/// or a `Path<String>`) and a later extractor's non-string parameter names the
+/// same segment: axum deserializes every extractor from the same route
+/// segments, so that later, stricter type documents the segment.
 fn merge_path_extractor_parameters(
     extracted: impl IntoIterator<Item = Vec<Parameter>>,
 ) -> Vec<Parameter> {
