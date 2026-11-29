@@ -1,21 +1,28 @@
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use proc_macro2::Span;
-use vespera_core::openapi::OpenApi;
+use vespera_core::{openapi::OpenApi, schema::SecurityScheme};
 
 use crate::{
     error::MacroResult,
     metadata::{CollectedMetadata, StructMetadata},
 };
 
-/// Tracks component-schema definitions and their source while exported apps
-/// are folded into a parent document.
+/// Tracks component definitions (schemas and security schemes) and their
+/// source while exported apps are folded into a parent document.
 pub(super) struct SchemaMergeGuard {
     metadata: CollectedMetadata,
+    /// Security scheme name -> (serialized definition, origin of the first
+    /// definition). `OpenApi::merge` keeps the first entry per name, so a
+    /// later different definition would otherwise vanish silently.
+    security_schemes: BTreeMap<String, (String, String)>,
 }
 
 impl SchemaMergeGuard {
     pub(super) fn new(parent: &OpenApi) -> MacroResult<Self> {
         let mut guard = Self {
             metadata: CollectedMetadata::new(),
+            security_schemes: BTreeMap::new(),
         };
         guard.record(parent, "the parent app", Span::call_site())?;
         Ok(guard)
@@ -34,11 +41,13 @@ impl SchemaMergeGuard {
     }
 
     fn record(&mut self, document: &OpenApi, origin: &str, span: Span) -> MacroResult<()> {
-        let Some(schemas) = document
-            .components
-            .as_ref()
-            .and_then(|components| components.schemas.as_ref())
-        else {
+        let components = document.components.as_ref();
+        self.record_security_schemes(
+            components.and_then(|components| components.security_schemes.as_ref()),
+            origin,
+            span,
+        )?;
+        let Some(schemas) = components.and_then(|components| components.schemas.as_ref()) else {
             return Ok(());
         };
 
@@ -61,6 +70,37 @@ impl SchemaMergeGuard {
         self.metadata
             .check_duplicate_schema_names()
             .map_err(|message| syn::Error::new(span, format!("OpenAPI merge: {message}")))
+    }
+
+    /// Security schemes follow the same rule as schemas: one name, one
+    /// definition across the parent and every child. Identical definitions
+    /// deduplicate; a different one is a spanned error naming both origins.
+    fn record_security_schemes(
+        &mut self,
+        schemes: Option<&BTreeMap<String, SecurityScheme>>,
+        origin: &str,
+        span: Span,
+    ) -> MacroResult<()> {
+        for (name, scheme) in schemes.into_iter().flatten() {
+            let definition = serde_json::to_string(scheme).map_err(|error| syn::Error::new(span, format!("OpenAPI merge: failed to compare security scheme `{name}` from {origin}. Error: {error}.")))?;
+            match self.security_schemes.entry(name.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert((definition, origin.to_string()));
+                }
+                Entry::Occupied(slot) => {
+                    let (first_definition, first_origin) = slot.get();
+                    if *first_definition != definition {
+                        return Err(syn::Error::new(
+                            span,
+                            format!(
+                                "OpenAPI merge: security scheme `{name}` has conflicting definitions: it comes from {first_origin} and from {origin}. Rename one of the schemes or declare it identically in every app."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -209,5 +249,89 @@ mod tests {
 
         assert!(message.contains("plugin_a::PluginA"));
         assert!(message.contains("plugin_b::PluginB"));
+    }
+
+    fn document_with_security_scheme(scheme: &serde_json::Value) -> OpenApi {
+        serde_json::from_value(serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "test", "version": "1.0.0" },
+            "paths": {},
+            "components": { "securitySchemes": { "bearerAuth": scheme } }
+        }))
+        .unwrap()
+    }
+
+    /// A child's `bearerAuth` must not silently lose to the parent's: the
+    /// child operations would be documented with the parent's scheme.
+    #[test]
+    fn same_named_security_schemes_with_different_definitions_are_rejected() {
+        let parent = document_with_security_scheme(
+            &serde_json::json!({ "type": "http", "scheme": "bearer" }),
+        );
+        let child = document_with_security_scheme(
+            &serde_json::json!({ "type": "apiKey", "name": "X-Api-Key", "in": "header" }),
+        );
+        let mut guard = SchemaMergeGuard::new(&parent).unwrap();
+
+        let message = guard
+            .check_child(&child, "merged app `plugin_b::PluginB`", Span::call_site())
+            .expect_err("different security schemes must fail")
+            .to_string();
+
+        assert!(
+            message.contains("security scheme `bearerAuth`"),
+            "{message}"
+        );
+        assert!(message.contains("parent app"), "{message}");
+        assert!(message.contains("plugin_b::PluginB"), "{message}");
+    }
+
+    #[test]
+    fn identical_security_schemes_are_accepted() {
+        let scheme = serde_json::json!({ "type": "http", "scheme": "bearer" });
+        let parent = document_with_security_scheme(&scheme);
+        let child = document_with_security_scheme(&scheme);
+        let mut guard = SchemaMergeGuard::new(&parent).unwrap();
+
+        guard
+            .check_child(&child, "merged app `plugin::Plugin`", Span::call_site())
+            .expect("identical security schemes should deduplicate");
+    }
+
+    /// Two children with the same `oauth2` scheme name but different scopes
+    /// are a conflict too; the second child is the one reported.
+    #[test]
+    fn child_to_child_security_scheme_conflict_names_both_children() {
+        let empty: OpenApi = serde_json::from_value(serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "test", "version": "1.0.0" },
+            "paths": {}
+        }))
+        .unwrap();
+        let oauth = |scope: &str| {
+            document_with_security_scheme(&serde_json::json!({
+                "type": "oauth2",
+                "flows": { "implicit": {
+                    "authorizationUrl": "https://auth.example/authorize",
+                    "scopes": { (scope): "scope" }
+                } }
+            }))
+        };
+        let mut guard = SchemaMergeGuard::new(&empty).unwrap();
+        guard
+            .check_child(&oauth("read:users"), "merged app `a::A`", Span::call_site())
+            .unwrap();
+
+        let message = guard
+            .check_child(
+                &oauth("write:users"),
+                "merged app `b::B`",
+                Span::call_site(),
+            )
+            .expect_err("differing oauth2 scopes must conflict")
+            .to_string();
+
+        assert!(message.contains("merged app `a::A`"), "{message}");
+        assert!(message.contains("merged app `b::B`"), "{message}");
     }
 }

@@ -49,7 +49,9 @@ fn invocation_tag_at(
     processed: &ProcessedVesperaInput,
     call_site: Option<&std::path::Path>,
 ) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // The tag names the route cache and the spec sidecars, so it is hashed with
+    // the fixed FNV-1a of `stable_hash` (R57-MR6-L1).
+    let mut hasher = super::stable_hash::StableHasher::new();
     "vespera:invocation:v1".hash(&mut hasher);
     match processed.literal_hash {
         Some(literal) => literal.hash(&mut hasher),

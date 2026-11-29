@@ -40,7 +40,10 @@ use std::{
 };
 
 use crate::{
-    metadata::RouteMetadata, openapi_generator::path_shape, parser::openapi_path_template,
+    metadata::RouteMetadata,
+    openapi_generator::path_shape,
+    parser::openapi_path_template,
+    schema_macro::cfg_eval::{compiled_out, undecided_cfg},
 };
 
 /// Top-level key of an exported spec that lists its catch-all paths, as
@@ -160,10 +163,20 @@ pub(super) struct UseAliases {
 }
 
 /// `use` aliases of one source file (see [`UseAliases`]).
+///
+/// A `use` under a `cfg` the macro cannot decide may or may not be compiled
+/// (`#[cfg(feature = "mock")]` / `#[cfg(not(feature = "mock"))]` twins), so it
+/// never makes a name ambiguous (R57-MR5-L2): ungated bindings are taken first,
+/// and a gated one only fills a name no ungated `use` binds. Two gated paths
+/// for one name resolve to the first in source order, since the build that
+/// compiles the call site is not known here.
 pub(super) fn use_aliases(file: Option<&Path>) -> UseAliases {
+    let mut bindings = use_bindings(file);
+    // A stable sort keeps source order within each group.
+    bindings.sort_by_key(|(_, _, gated)| *gated);
     let mut aliases = UseAliases::default();
-    for (name, full) in use_bindings(file) {
-        if aliases.ambiguous.contains(&name) {
+    for (name, full, gated) in bindings {
+        if aliases.ambiguous.contains(&name) || (gated && aliases.paths.contains_key(&name)) {
             continue;
         }
         match aliases.paths.get(&name) {
@@ -180,12 +193,21 @@ pub(super) fn use_aliases(file: Option<&Path>) -> UseAliases {
     aliases
 }
 
-/// Every `use` binding of `file` in source order: `(local name, full path)`.
-fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>)> {
-    struct Uses<'a>(&'a mut Vec<(String, Vec<String>)>);
+/// Every `use` binding of `file` in source order: `(local name, full path,
+/// undecided gate)`.
+fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
+    struct Uses<'a>(&'a mut Vec<(String, Vec<String>, bool)>);
     impl<'ast> syn::visit::Visit<'ast> for Uses<'_> {
         fn visit_item_use(&mut self, item_use: &'ast syn::ItemUse) {
-            collect_use(&item_use.tree, &mut Vec::new(), self.0);
+            // A `use` a statically false gate compiles out binds nothing.
+            if compiled_out(&item_use.attrs) {
+                return;
+            }
+            let gated = undecided_cfg(&item_use.attrs);
+            let mut bindings = Vec::new();
+            collect_use(&item_use.tree, &mut Vec::new(), &mut bindings);
+            self.0
+                .extend(bindings.into_iter().map(|(name, path)| (name, path, gated)));
         }
     }
     let mut bindings = Vec::new();
