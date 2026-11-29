@@ -82,7 +82,7 @@ class PrincipalForwardingHttpTest extends AbstractVesperaHttpIntegrationTest {
     }
 
     private static String text(ResponseEntity<byte[]> response) {
-        return new String(response.getBody(), StandardCharsets.UTF_8);
+        return response.getBody() == null ? "" : new String(response.getBody(), StandardCharsets.UTF_8);
     }
 
     @Test

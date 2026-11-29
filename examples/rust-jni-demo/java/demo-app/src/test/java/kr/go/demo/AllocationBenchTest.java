@@ -176,7 +176,11 @@ class AllocationBenchTest {
         long blackhole = 0;
         long allocBefore = tmx.getThreadAllocatedBytes(tid);
         for (int i = 0; i < MEASURE; i++) {
-            blackhole += op.run();
+            int status = op.run();
+            if (status != 200) {
+                throw new IllegalStateException(mode + " measure non-200");
+            }
+            blackhole += status;
         }
         long allocAfter = tmx.getThreadAllocatedBytes(tid);
 

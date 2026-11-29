@@ -136,7 +136,11 @@ class SmallRequestLatencyBenchTest {
             for (int m = 0; m < ops.length; m++) {
                 long t0 = System.nanoTime();
                 for (int i = 0; i < block; i++) {
-                    blackhole += ops[m].run();
+                    int status = ops[m].run();
+                    if (status != 200) {
+                        throw new IllegalStateException(names[m] + " measure non-200");
+                    }
+                    blackhole += status;
                 }
                 blockNs[m][r] = (System.nanoTime() - t0) / block;
             }

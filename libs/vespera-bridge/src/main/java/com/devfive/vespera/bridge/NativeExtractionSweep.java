@@ -142,7 +142,7 @@ final class NativeExtractionSweep {
         }
         try (SecureDirectoryStream<Path> dir = root.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
             PosixFileAttributes opened = dir.getFileAttributeView(PosixFileAttributeView.class).readAttributes();
-            if (!checked.fileKey().equals(opened.fileKey()) || !removable(opened, me, nowMillis)) {
+            if (!sameKey(checked.fileKey(), opened.fileKey()) || !removable(opened, me, nowMillis)) {
                 return false;
             }
             for (Path entry : namesIn(dir)) {
@@ -158,7 +158,7 @@ final class NativeExtractionSweep {
             }
         }
         // Still the directory that was checked? Then remove it (fails unless empty).
-        if (!checked.fileKey().equals(root.getFileAttributeView(name, PosixFileAttributeView.class,
+        if (!sameKey(checked.fileKey(), root.getFileAttributeView(name, PosixFileAttributeView.class,
                 LinkOption.NOFOLLOW_LINKS).readAttributes().fileKey())) {
             return false;
         }
@@ -190,6 +190,14 @@ final class NativeExtractionSweep {
         }
         Files.deleteIfExists(dir);
         return true;
+    }
+
+    /**
+     * Whether the directory opened now is the one checked. A file system without file keys
+     * ({@code null}) verifies nothing, so the directory is kept.
+     */
+    static boolean sameKey(Object checkedKey, Object openedKey) {
+        return checkedKey != null && checkedKey.equals(openedKey);
     }
 
     /** A real directory owned by {@code me} and older than the sweep's minimum age. */

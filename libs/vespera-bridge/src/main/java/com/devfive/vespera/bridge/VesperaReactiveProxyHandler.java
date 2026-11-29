@@ -565,7 +565,10 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         // The pool dropped the queued task unrun (no thread could start):
         // fail the body instead of waiting for a thread that may never come.
         Mono<DataBuffer> dropped = Mono.fromCompletionStage(slot.rejection()).flatMap(Mono::error);
-        return response.writeAndFlushWith(Flux.from(body).mergeWith(dropped).map(Mono::just))
+        // Marks the body as delivered before any later failure reaches fail(): a buffer that
+        // was emitted (flushed) is committed even while the response has not reported it yet.
+        Flux<DataBuffer> emitted = Flux.from(body).doOnNext(buffer -> out.markBodyEmitted());
+        return response.writeAndFlushWith(emitted.mergeWith(dropped).map(Mono::just))
                 .doOnSuccess(ignored -> px.complete(out.status(), out.panicked()))
                 // Cancelled / failed before the pool ran the task (never
                 // submitted, or still queued): free the slot and drop the
@@ -628,7 +631,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         }
         // The one WARN line of this request carries the cause.
         Throwable cause = aborted != null ? aborted : failure;
-        if (out.response.isCommitted()) {
+        if (out.response.isCommitted() || out.bodyEmitted()) {
             px.complete(out.status(), out.panicked(), cause);
             return Mono.error(cause);
         }

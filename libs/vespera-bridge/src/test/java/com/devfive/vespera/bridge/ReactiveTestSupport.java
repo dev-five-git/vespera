@@ -31,6 +31,8 @@ final class ReactiveTestSupport {
         volatile byte[] streamHeader = responseWire(200, "{\"content-type\":\"text/event-stream\"}", "");
         volatile List<String> streamChunks = List.of("data: a\n\n", "data: b\n\n");
         volatile Throwable streamFailure;
+        /** When set, the failure is thrown only after this latch opens (the chunks are already sent). */
+        volatile java.util.concurrent.CountDownLatch streamBeforeFailure;
         /** Cleared: the chunks are written with no flush hint (coalesced, ready at once). */
         volatile boolean streamFlush = true;
         /** When set, implicitly streamed GETs replay streamHeader / streamChunks too. */
@@ -97,6 +99,15 @@ final class ReactiveTestSupport {
                 body.write(chunk.getBytes(StandardCharsets.UTF_8));
                 if (streamFlush) {
                     body.flush();
+                }
+            }
+            java.util.concurrent.CountDownLatch beforeFailure = streamBeforeFailure;
+            if (beforeFailure != null) {
+                try {
+                    beforeFailure.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
                 }
             }
             if (streamFailure instanceof IOException io) {

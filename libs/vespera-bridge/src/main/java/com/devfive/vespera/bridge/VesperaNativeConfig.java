@@ -6,9 +6,11 @@ import java.lang.System.Logger.Level;
  * Process-wide Rust-engine configuration seeded through the optional
  * {@code VesperaBridge.configure*0} JNI hooks.
  *
- * <p>Split out of {@link VesperaBridge} (which must keep the {@code native}
- * declarations because their JNI symbol names are bound to that class) so the
- * pending-config bookkeeping lives in one place.  Every knob follows the same
+ * <p>Split out of {@link VesperaBridge} so the pending-config bookkeeping
+ * lives in one place.  Most {@code configure*0} hooks stay declared in
+ * {@link VesperaBridge}; the hooks declared in this class
+ * ({@code configureMaxRequestProducers0}, {@code configureDefaultJsonContentType0},
+ * {@code startRuntime0}) are bound to this class's JNI symbol names.  Every knob follows the same
  * <em>pending-config</em> pattern as {@code configureStreaming}: a value set
  * before {@link VesperaBridge#init(String)} is stored and applied right after
  * the native library loads (before any dispatch); a value set afterwards is
