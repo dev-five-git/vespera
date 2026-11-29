@@ -100,3 +100,29 @@ fn inline_less_stored_job_of_a_single_inline_module_function_is_placed_there() {
     let jobs = discover(&storage, Some(&src), Some(&lib));
     assert_eq!(placed(&jobs), expected(&[("a", "tick", "2 * * * * *")]));
 }
+
+/// Two unscoped entries of one function in one file are two
+/// `macro_rules!`-generated functions in sibling inline modules (rustc keeps
+/// both, see `macro_storage::register`). The scan names that ambiguity rather
+/// than placing both at a module the function is not in (R51-MR2-L1).
+#[test]
+fn unscoped_twins_of_one_file_are_reported_as_ambiguous() {
+    let krate = crate_with(&[(
+        "lib.rs",
+        "macro_rules! job { ($n:ident) => { #[cron(\"0 * * * * *\")] pub async fn $n() {} } }\n\
+         pub mod a { job!(sweep); }\n\
+         pub mod b { job!(sweep); }\n\
+         pub fn create_app() {}\n",
+    )]);
+    let src = krate.path().join("src");
+    let file = src.join("lib.rs");
+    let storage = [
+        stored_at("sweep", &file, "0 * * * * *"),
+        stored_at("sweep", &file, "0 * * * * *"),
+    ];
+    let error = super::discover_cron_jobs(&storage, Some(&src), None).unwrap_err();
+    assert!(
+        error.contains("cron job `sweep`") && error.contains("more than one module path"),
+        "{error}"
+    );
+}

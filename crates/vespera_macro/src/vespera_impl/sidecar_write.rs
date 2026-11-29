@@ -566,25 +566,33 @@ mod tests {
         let stem = "vespera_spec-app";
         let marker = dir.join("vespera_spec-app.selected");
         let grace = Duration::from_secs(10 * 60);
-        let last = u64::try_from(SUPERSESSION_LOG_LIMIT + 2).unwrap();
+        // The setup moves leave the log full (records of files 1..=64). The
+        // next move records file 65, which pushes out the oldest record: file
+        // 1's, in the very move that prunes it.
+        let last = u64::try_from(SUPERSESSION_LOG_LIMIT + 1).unwrap();
         for hash in 1..=last {
             let file = content_addressed(dir, stem, hash);
             fs::write(&file, "{}").unwrap();
             prune_superseded_older_than(&file, stem, Duration::MAX);
         }
-        // File 1's record is the one the cap dropped; it was written and
-        // superseded long ago, and the latest move before the next one is an
-        // hour old.
+        // File 1 was superseded long ago, and the latest move before the next
+        // one is an hour old (the marker's mtime). File 2 is superseded just
+        // now and still has its record, but its own mtime is two hours old: only
+        // the log keeps it, so its record must be read, not the mtime fallback.
         let oldest = content_addressed(dir, stem, 1);
         let second = content_addressed(dir, stem, 2);
         set_age(&oldest, Duration::from_secs(2 * 60 * 60));
+        set_age(&second, Duration::from_secs(2 * 60 * 60));
         set_age(&marker, Duration::from_secs(60 * 60));
         let text = fs::read_to_string(&marker).unwrap();
-        assert!(!text.contains(oldest.file_name().unwrap().to_string_lossy().as_ref()));
+        let oldest_name = oldest.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(text.contains(&oldest_name), "{text}");
 
         let next = content_addressed(dir, stem, last + 1);
         fs::write(&next, "{}").unwrap();
         prune_superseded_older_than(&next, stem, grace);
+        let text = fs::read_to_string(&marker).unwrap();
+        assert!(!text.contains(&oldest_name), "{text}");
         assert!(
             !oldest.exists(),
             "superseded an hour ago, past the grace period"

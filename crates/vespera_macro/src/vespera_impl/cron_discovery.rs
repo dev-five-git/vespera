@@ -40,6 +40,7 @@ use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 
 use crate::cron_impl::{CronArgs, StoredCronInfo, validate_cron_fn};
+use crate::file_utils::paths_equal_normalized;
 use crate::metadata::CronMetadata;
 use crate::schema_macro::cfg_eval::{Predicate, compiled_out, statically_active, statically_false};
 use crate::schema_macro::field_attrs::field_cfgs;
@@ -188,9 +189,28 @@ fn stored_jobs(
                 Some(fp) => {
                     let normalized = canonicalized_cron_path(fp, canonical_paths);
                     let inline = s.inline_module.as_deref();
-                    if placement
-                        .tree
-                        .is_some_and(|tree| tree.is_ambiguous(&normalized, inline, &s.fn_name))
+                    // Unscoped entries of one function in one file are its
+                    // `macro_rules!`-generated twins (rustc keeps each of them,
+                    // see `macro_storage::register`): the walk cannot tell
+                    // their modules apart, so that is reported as ambiguous
+                    // (R51-MR2-L1).
+                    let twins = inline.is_none()
+                        && storage
+                            .iter()
+                            .filter(|other| {
+                                other.inline_module.is_none()
+                                    && other.fn_name == s.fn_name
+                                    && paths_equal_normalized(
+                                        other.file_path.as_deref(),
+                                        Some(fp.as_str()),
+                                    )
+                            })
+                            .count()
+                            > 1;
+                    if twins
+                        || placement
+                            .tree
+                            .is_some_and(|tree| tree.is_ambiguous(&normalized, inline, &s.fn_name))
                     {
                         return Err(format!(
                             "vespera! macro: cron job `{}` is declared in '{}', which is reached \
