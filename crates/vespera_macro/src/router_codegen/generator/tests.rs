@@ -927,3 +927,27 @@ fn cron_scheduler_code_gates_an_undecided_job_on_its_predicate() {
     assert!(text.contains("::std::vec!["), "{text}");
     assert!(text.contains("\"2 * * * * *\""), "{text}");
 }
+
+/// A merged child whose OpenAPI document fails to parse is reported at
+/// runtime by name, not dropped silently (R56-MR4-L2).
+#[test]
+fn test_merge_code_reports_a_child_spec_that_fails_to_parse() {
+    let metadata = CollectedMetadata::new();
+    let spec = r#"{"openapi":"3.1.0"}"#;
+    let merge_apps: Vec<syn::Path> = vec![syn::parse_quote!(app::MyApp)];
+
+    let result = generate_router_code(
+        &metadata,
+        Some("/docs"),
+        None,
+        None,
+        Some(quote::quote!(#spec)),
+        &merge_apps,
+        &[],
+    );
+    let code = result.to_string();
+    assert!(code.contains("Err (error)"), "{code}");
+    assert!(code.contains("eprintln !"), "{code}");
+    assert!(code.contains("stringify ! (app :: MyApp)"), "{code}");
+    assert!(code.contains("does not parse"), "{code}");
+}

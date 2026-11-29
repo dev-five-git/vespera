@@ -10,8 +10,11 @@
 //! standalone server.
 //!
 //! These routes are test helpers for the JNI E2E suite, not an API meant for
-//! exposure: the standalone binary binds them to loopback only
-//! (`127.0.0.1:3000`, see `main.rs`) and a deployment must not route them out.
+//! exposure. The standalone binary binds them to loopback only
+//! (`127.0.0.1:3000`, see `main.rs`). The Spring demo app proxies `/**`
+//! (including `/diag/**`) because its E2E suite calls these routes through
+//! the proxy; that exposure exists for the demo's tests only. A real
+//! deployment should exclude them (`vespera.bridge.exclude-patterns`).
 
 use std::{
     collections::HashMap,

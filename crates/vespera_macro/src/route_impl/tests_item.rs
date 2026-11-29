@@ -27,3 +27,14 @@ fn route_item_error_names_the_kind_of_item(#[case] item: TokenStream, #[case] is
         "{err}"
     );
 }
+
+/// The name-value form `#[route = "post"]` is no route at expansion either
+/// (R56-MR3-L1): its `= "post"` argument is not a `RouteArgs` list, so
+/// discovery (which ignores it) and expansion agree.
+#[test]
+fn name_value_route_argument_is_rejected_at_expansion() {
+    let item = quote!(
+        pub async fn create() {}
+    );
+    assert!(process_route_attribute(quote!(= "post"), item).is_err());
+}

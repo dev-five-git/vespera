@@ -1,36 +1,33 @@
-//! Unit tests for the `#[route]` method [`super::fn_definitions`] records: the
-//! `#[route = "post"]` name-value form carries its method like `#[route(post)]`.
+//! Unit tests for the `#[route]` method [`super::fn_definitions`] records. The
+//! `#[route = "post"]` name-value form is no route (the expansion rejects it),
+//! so it records the default `get` like a bare fn.
 
 use rstest::rstest;
 
 use super::tests::crate_with;
 use super::*;
 
-/// A `#[route = "post"]` production fn beside a `cfg(test)` `#[route(post)]`
-/// twin of the same name is recorded as `post` (not `get`), so the production
-/// POST stays documented; the lower-case rule applies to the name-value form
-/// too, and a bare `#[route]` or an unknown name-value method keeps `get`.
+/// A `#[route = ..]` name-value fn is no route (R56-MR3-L1): it records `get`
+/// like an undecorated fn, while the list form keeps its own method.
 #[test]
-fn name_value_route_method_is_recorded_like_the_list_form() {
+fn name_value_route_is_recorded_as_no_route() {
     let krate = crate_with(&[(
         "named.rs",
-        "#[cfg(test)]\n#[route(post)]\npub async fn create() {}\n#[route = \"post\"]\npub async fn create() {}\n#[route = \"PATCH\"]\npub async fn patch() {}\n#[route]\npub async fn bare() {}\n#[route = \"nope\"]\npub async fn odd() {}\n",
+        "#[route(post)]\npub async fn create() {}\n#[route = \"post\"]\npub async fn form() {}\n#[route = \"PATCH\"]\npub async fn patch() {}\n#[route]\npub async fn bare() {}\n",
     )]);
     let defs = fn_definitions(&krate.path().join("src").join("named.rs"));
     let methods: Vec<&str> = defs.iter().map(|def| def.method.as_str()).collect();
-    assert_eq!(methods, ["post", "post", "patch", "get", "get"]);
-    let signature = defs[1].signature.clone();
-    assert!(!route_test_only(&defs, "create", "post", &signature, false));
+    assert_eq!(methods, ["post", "get", "get", "get"]);
 }
 
 /// `trace` is a `#[route]` method like the others (round-32 macrorest-0 R32-M1):
-/// the list and name-value forms both record `trace`, so a `cfg(test)` TRACE
-/// twin is classified as test-only against its production twin.
+/// the list form records `trace`, so a `cfg(test)` TRACE twin is classified as
+/// test-only against its production twin. The name-value form is no route.
 #[rstest]
 #[case::list_form("#[route(trace)]\npub async fn probe() {}\n", "trace")]
 #[case::list_form_upper("#[route(TRACE)]\npub async fn probe() {}\n", "trace")]
-#[case::name_value_form("#[route = \"trace\"]\npub async fn probe() {}\n", "trace")]
-#[case::name_value_upper("#[route = \"TRACE\"]\npub async fn probe() {}\n", "trace")]
+#[case::name_value_form_is_no_route("#[route = \"trace\"]\npub async fn probe() {}\n", "get")]
+#[case::name_value_upper_is_no_route("#[route = \"TRACE\"]\npub async fn probe() {}\n", "get")]
 #[case::unknown_name_value("#[route = \"connect\"]\npub async fn probe() {}\n", "get")]
 fn trace_route_method_is_recorded(#[case] source: &str, #[case] expected: &str) {
     let krate = crate_with(&[("traced.rs", source)]);

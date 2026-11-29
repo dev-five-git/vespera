@@ -288,9 +288,10 @@ fn production_twin_non_schema_extractor_is_flagged() {
     assert!(message.contains("`Json<Local>`"), "{message}");
 }
 
-/// A bare `#[route]` is a GET, `#[vespera::route(..)]` counts too, the
-/// name-value form (`#[route = "post"]`) names its method like the list form,
-/// and a fn routed to another method is not this route's handler.
+/// A bare `#[route]` is a GET, `#[vespera::route(..)]` counts too, and a fn
+/// routed to another method is not this route's handler. The name-value form
+/// (`#[route = "post"]`) is no route, so its fn matches any method (see
+/// `is_handler_of`).
 #[rstest]
 #[case::bare_is_get("#[route] pub fn handler(Json(l): Json<Local>) {}", "get", true)]
 #[case::qualified_post(
@@ -298,20 +299,10 @@ fn production_twin_non_schema_extractor_is_flagged() {
     "post",
     true
 )]
-#[case::name_value_post(
-    "#[route = \"post\"] pub fn handler(Json(l): Json<Local>) {}",
-    "post",
-    true
-)]
-#[case::name_value_upper_post(
-    "#[route = \"POST\"] pub fn handler(Json(l): Json<Local>) {}",
-    "post",
-    true
-)]
-#[case::name_value_other_method_ignored(
+#[case::name_value_is_no_route(
     "#[route = \"put\"] pub fn handler(Json(l): Json<Local>) {}",
     "get",
-    false
+    true
 )]
 #[case::other_method_ignored("#[route(put)] pub fn handler(Json(l): Json<Local>) {}", "get", false)]
 // A brace-form `headers` entry is not a `Meta`: the method is still read from

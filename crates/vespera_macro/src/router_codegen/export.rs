@@ -279,7 +279,7 @@ const DATA_KEYS: [&str; 5] = ["example", "examples", "default", "enum", "const"]
 /// Keys whose object maps names (property names, component names, status
 /// codes, paths) to schemas or objects: its own keys are never data keywords,
 /// so a property named `example` or a `default` response is still walked.
-const NAME_MAP_KEYS: [&str; 15] = [
+const NAME_MAP_KEYS: [&str; 16] = [
     "properties",
     "patternProperties",
     "$defs",
@@ -299,6 +299,7 @@ const NAME_MAP_KEYS: [&str; 15] = [
     // The root `webhooks` map (OpenAPI 3.1) is keyed by webhook name, so a
     // webhook named `default` / `example` is a name, not data.
     "webhooks",
+    "encoding",
 ];
 
 /// Point every `#/components/schemas/{old}` `$ref` in a schema position inside
@@ -356,7 +357,6 @@ fn rewrite_refs(value: &mut serde_json::Value, renames: &BTreeMap<String, String
         _ => {}
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,3 +995,5 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod tests_encoding;

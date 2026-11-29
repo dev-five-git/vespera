@@ -98,7 +98,10 @@ java -jar demo-app/build/libs/demo-app-0.1.0.jar
 bundled library: `VesperaBridge.init()` then loads it from that directory
 (for example `..\..\..\target\release` on Windows).
 
-Spring starts on `http://localhost:8080` and proxies every request to Rust:
+Spring starts on `http://localhost:8080` and proxies every request to Rust
+(the `/diag/**` test helpers included: the demo's E2E suite calls them through
+the proxy, so a real deployment should set `vespera.bridge.exclude-patterns`
+to drop them):
 
 ```bash
 curl -X POST http://localhost:8080/documents/validate \
