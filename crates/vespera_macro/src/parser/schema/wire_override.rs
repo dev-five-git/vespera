@@ -73,10 +73,16 @@ pub const CODEC_TABLE: &[(&str, &str)] = &[
     ("chrono::serde::ts_microseconds_option", "Option<i64>"),
     ("chrono::serde::ts_nanoseconds", "i64"),
     ("chrono::serde::ts_nanoseconds_option", "Option<i64>"),
-    ("time::serde::rfc3339", "DateTime<Utc>"),
-    ("time::serde::rfc3339::option", "Option<DateTime<Utc>>"),
-    ("time::serde::iso8601", "DateTime<Utc>"),
-    ("time::serde::iso8601::option", "Option<DateTime<Utc>>"),
+    ("time::serde::rfc3339", "chrono::DateTime<chrono::Utc>"),
+    (
+        "time::serde::rfc3339::option",
+        "Option<chrono::DateTime<chrono::Utc>>",
+    ),
+    ("time::serde::iso8601", "chrono::DateTime<chrono::Utc>"),
+    (
+        "time::serde::iso8601::option",
+        "Option<chrono::DateTime<chrono::Utc>>",
+    ),
     ("time::serde::timestamp", "i64"),
     ("time::serde::timestamp::option", "Option<i64>"),
     ("humantime_serde", "String"),
@@ -558,10 +564,16 @@ mod tests {
     #[case::ts_microseconds_option("chrono::serde::ts_microseconds_option", "Option < i64 >")]
     #[case::ts_nanoseconds("chrono::serde::ts_nanoseconds", "i64")]
     #[case::ts_nanoseconds_option("chrono::serde::ts_nanoseconds_option", "Option < i64 >")]
-    #[case::rfc3339("time::serde::rfc3339", "DateTime < Utc >")]
-    #[case::rfc3339_option("time::serde::rfc3339::option", "Option < DateTime < Utc > >")]
-    #[case::iso8601("time::serde::iso8601", "DateTime < Utc >")]
-    #[case::iso8601_option("time::serde::iso8601::option", "Option < DateTime < Utc > >")]
+    #[case::rfc3339("time::serde::rfc3339", "chrono :: DateTime < chrono :: Utc >")]
+    #[case::rfc3339_option(
+        "time::serde::rfc3339::option",
+        "Option < chrono :: DateTime < chrono :: Utc > >"
+    )]
+    #[case::iso8601("time::serde::iso8601", "chrono :: DateTime < chrono :: Utc >")]
+    #[case::iso8601_option(
+        "time::serde::iso8601::option",
+        "Option < chrono :: DateTime < chrono :: Utc > >"
+    )]
     #[case::timestamp("time::serde::timestamp", "i64")]
     #[case::timestamp_option("time::serde::timestamp::option", "Option < i64 >")]
     #[case::humantime("humantime_serde", "String")]
@@ -631,7 +643,7 @@ mod tests {
     #[case::deserialize_with_module_fn(
         "#[serde(deserialize_with = \"time::serde::rfc3339::deserialize\")] x: u8",
         SerdeSide::Deserialize,
-        Some("DateTime < Utc >")
+        Some("chrono :: DateTime < chrono :: Utc >")
     )]
     #[case::no_codec("x: DateTime<Utc>", SerdeSide::Serialize, Some("DateTime < Utc >"))]
     fn codec_sides(#[case] src: &str, #[case] side: SerdeSide, #[case] expected: Option<&str>) {
@@ -740,6 +752,29 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A user `DateTime` component does not shadow the codec's wire type: the
+    /// `time::serde::rfc3339` field documents a date-time string, not `$ref`.
+    #[test]
+    fn user_datetime_type_does_not_shadow_the_codec_wire_type() {
+        let field = field("#[serde(with = \"time::serde::rfc3339\")] at: time::OffsetDateTime");
+        let known = HashSet::from(["DateTime".to_string()]);
+        let definitions = HashMap::from([(
+            "DateTime".to_string(),
+            "pub struct DateTime { pub a: u8 }".to_string(),
+        )]);
+        let constraints = extract_schema_constraints(&field.attrs);
+        let schema = field_schema_ref(
+            &field,
+            &constraints,
+            SerdeSide::Serialize,
+            &known,
+            &definitions,
+        );
+        let json = serde_json::to_value(&schema).unwrap();
+        assert_eq!(json["type"], "string", "{json}");
+        assert_eq!(json["format"], "date-time", "{json}");
     }
 
     #[test]

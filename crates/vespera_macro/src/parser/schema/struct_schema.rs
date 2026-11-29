@@ -152,14 +152,18 @@ fn parse_struct_body(
             if !request && let Some(tag) = extract_tag(&struct_item.attrs) {
                 let serde_name = extract_field_rename_for(&struct_item.attrs, SerdeSide::Serialize)
                     .unwrap_or_else(|| strip_raw_prefix_owned(struct_item.ident.to_string()));
-                fields.properties.insert(
-                    tag.clone(),
+                // A field already named like the tag keeps its own schema
+                // and its single `required` entry (serde writes the key
+                // twice, so the field's value is the one a reader keeps).
+                fields.properties.entry(tag.clone()).or_insert_with(|| {
                     SchemaRef::Inline(Box::new(Schema {
                         r#enum: Some(vec![serde_json::Value::String(serde_name)]),
                         ..Schema::string()
-                    })),
-                );
-                fields.required.insert(0, tag);
+                    }))
+                });
+                if !fields.required.contains(&tag) {
+                    fields.required.insert(0, tag);
+                }
             }
 
             // `deny_unknown_fields` (or a strict Multipart derive) → closed

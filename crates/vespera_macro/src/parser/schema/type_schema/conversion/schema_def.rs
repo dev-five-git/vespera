@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use proc_macro2::{TokenStream, TokenTree};
 use syn::Type;
 
-use super::super::super::generics::substitute_type;
+use super::super::super::generics::substitute_checked;
 
 /// Parse a known schema's definition (a struct or an enum) into a `syn::Item`.
 ///
@@ -255,8 +255,13 @@ impl SchemaDef {
     /// type and in the types the attributes name (`#[schema(value_type =
     /// Vec<T>)]`, `#[serde(into = "Wire<T>")]`) — container, variants and
     /// fields (all variants of an enum).
-    pub(super) fn substitute(&mut self, params: &[String], concrete: &[&Type]) {
-        self.rewrite_types(&|ty| substitute_type(ty, params, concrete));
+    pub(super) fn substitute(
+        &mut self,
+        params: &[String],
+        concrete: &[&Type],
+        bounds: &[Vec<syn::Path>],
+    ) {
+        self.rewrite_types(&|ty| substitute_checked(ty, params, concrete, bounds).0);
     }
 
     /// Apply `rewrite` to every field type and to every type the container,
@@ -457,7 +462,7 @@ mod tests {
     fn attribute_types_are_substituted(#[case] src: &str, #[case] expected: &str) {
         let mut def = parse_schema_def(src).unwrap();
         let concrete: Type = syn::parse_quote!(String);
-        def.substitute(&["T".to_string()], &[&concrete]);
+        def.substitute(&["T".to_string()], &[&concrete], &[]);
         let tokens = match def {
             SchemaDef::Struct(item) => quote::ToTokens::into_token_stream(item),
             SchemaDef::Enum(item) => quote::ToTokens::into_token_stream(item),
@@ -552,7 +557,7 @@ mod tests {
         .unwrap();
         let u8_ty: Type = syn::parse_quote!(u8);
         let four: syn::Expr = syn::parse_quote!(4);
-        def.substitute(&["T".to_string()], &[&u8_ty]);
+        def.substitute(&["T".to_string()], &[&u8_ty], &[]);
         def.substitute_consts(&[("N".to_string(), four)]);
         let SchemaDef::Struct(item) = &def else {
             panic!("a struct");

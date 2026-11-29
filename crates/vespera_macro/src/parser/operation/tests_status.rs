@@ -94,21 +94,24 @@ fn render(
     &[(200, "User")][..],
     &[][..]
 )]
-#[case::status_beats_error_status(
-    "status_beats_error_status",
-    "fn f() -> Result<Json<Created>, Json<User>>",
+// `error_status` is refused for 1xx / 2xx / 3xx (`route_impl.rs`), so a
+// declared 201 goes through `responses = [...]`, which replaces the inferred
+// success.
+#[case::typed_201_beats_inferred_success(
+    "typed_201_beats_inferred_success",
+    "fn f() -> Json<Created>",
     Some(201),
-    &[][..],
-    &[201][..]
+    &[(201, "User")][..],
+    &[][..]
 )]
-// Round 12: an `error_status` that cannot carry content (1xx, 204, 205,
-// 304) is documented without the error body.
+// Round 12: a declared status that cannot carry content (1xx, 204, 205,
+// 304) is documented without the error body, even next to a 4xx that does.
 #[case::error_status_no_body(
     "error_status_no_body",
     "fn f() -> Result<Json<Created>, Json<User>>",
     None,
-    &[][..],
-    &[101, 204, 205, 304, 404][..]
+    &[(101, "User"), (204, "User"), (205, "User"), (304, "User")][..],
+    &[404][..]
 )]
 // Round 14: so is a typed `responses = [(204, T)]` entry.
 #[case::typed_no_body(
@@ -135,7 +138,7 @@ fn declared_statuses(
 #[rstest]
 #[case::informational(&[(101, "User")][..], &[][..], "101", "Informational response")]
 #[case::typed_redirect(&[(303, "User")][..], &[][..], "303", "Redirect")]
-#[case::error_status_redirect(&[][..], &[304][..], "304", "Redirect")]
+#[case::typed_not_modified(&[(304, "User")][..], &[][..], "304", "Redirect")]
 #[case::error(&[][..], &[404][..], "404", "Error response")]
 fn declared_status_descriptions(
     #[case] typed: &[(u16, &str)],

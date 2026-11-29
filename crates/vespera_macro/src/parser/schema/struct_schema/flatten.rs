@@ -21,10 +21,12 @@
 //!   (that member takes its keys only later), so in the request view those
 //!   members' properties must satisfy the map's value schema too. The one
 //!   exception is an opaque member that keeps the object open (see the
-//!   `allOf` paragraph below): the map's value schema is then not emitted at
-//!   all, because JSON Schema `additionalProperties` cannot see the keys that
-//!   member evaluates. The object stays open (nothing is rejected), but the
-//!   value type of the unlisted keys is not documented;
+//!   `allOf` paragraph below): the map's value schema is then not emitted as
+//!   the object's `additionalProperties`, because JSON Schema cannot see the
+//!   keys that member evaluates. The object stays open (nothing is rejected)
+//!   and the value type of the unlisted keys is not documented. A map declared
+//!   before such a member still constrains the keys of the members after it
+//!   (`request_member`);
 //! - a flattened `Option<T>` is `None` whenever `T` fails, so it never makes
 //!   a key required; in the request view its keys reject nothing, except
 //!   when the outer `deny_unknown_fields` is set and `T` leaves its keys
@@ -142,7 +144,8 @@ pub(super) enum FlatPart {
 }
 
 /// Classify a `#[serde(flatten)]` field on `side`; an `omittable` member
-/// (`skip_serializing(_if)` in the response view) is optional like a
+/// (`skip_serializing_if` in the response view; a plain `skip_serializing`
+/// member is dropped by the caller before it gets here) is optional like a
 /// flattened `Option`.
 pub(super) fn flatten_part(
     field: &syn::Field,

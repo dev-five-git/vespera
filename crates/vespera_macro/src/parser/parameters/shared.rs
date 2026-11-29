@@ -181,6 +181,14 @@ fn substitute_attr_tokens(
                 let mut end = value;
                 let mut depth = 0_usize;
                 while let Some(tree) = trees.get(end) {
+                    // The `>` of a `->` arrow (`fn() -> u8`) closes no angle bracket.
+                    if let TokenTree::Punct(dash) = tree
+                        && dash.as_char() == '-'
+                        && matches!(trees.get(end + 1), Some(TokenTree::Punct(next)) if next.as_char() == '>')
+                    {
+                        end += 2;
+                        continue;
+                    }
                     match tree {
                         TokenTree::Punct(punct) if punct.as_char() == '<' => depth += 1,
                         TokenTree::Punct(punct) if punct.as_char() == '>' => {
@@ -509,6 +517,27 @@ mod tests {
         assert_eq!(
             quote::quote!(#value_type).to_string(),
             quote::quote!(HashMap<String, u64>).to_string()
+        );
+    }
+
+    #[test]
+    fn value_type_arrow_inside_generic_arguments_does_not_close_the_type() {
+        // The `>` of `->` is not an angle bracket: the `,` after `fn() -> u8` is
+        // still nested, so `T` is reached and substituted.
+        let defs = HashMap::from([(
+            "Paged",
+            "pub struct Paged<T> { #[schema(value_type = HashMap<fn() -> u8, T>, any)] pub page: String }",
+        )]);
+        let ty: Type = syn::parse_str("Paged<u64>").unwrap();
+        let (_, item) = struct_definition_keyed(&ty, &defs).unwrap();
+        let field = item.fields.iter().next().unwrap();
+        let value_type = extract_schema_constraints(&field.attrs)
+            .value_type
+            .unwrap()
+            .0;
+        assert_eq!(
+            quote::quote!(#value_type).to_string(),
+            quote::quote!(HashMap<fn() -> u8, u64>).to_string()
         );
     }
 }
