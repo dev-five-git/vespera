@@ -1,7 +1,8 @@
 //! Results computed from several files, reused while none of them changed.
 //!
-//! [`derived`](super::derived) covers data read off ONE file.  A module
-//! scope or a type-alias resolution walks a module tree: which files it
+//! [`derived`](super::derived) covers data read off ONE file and any other
+//! file its computation read (`tracked` records them).  A module scope or a
+//! type-alias resolution walks a module tree: which files it
 //! opened (and which candidates it probed and found missing) is only known
 //! while it runs.  [`tracked`] records every fingerprint and directory
 //! listing the file cache serves during `compute`; [`Deps::still_valid`]

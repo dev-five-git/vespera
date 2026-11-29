@@ -645,7 +645,7 @@ fn unreadable_serde_path_refuses_private_items(
     assert_eq!(error.is_some(), refused, "{error:?}");
 }
 
-fn serde_path_crate() -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
+pub(super) fn serde_path_crate() -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
     let dir = tempfile::TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(src.join("models")).unwrap();

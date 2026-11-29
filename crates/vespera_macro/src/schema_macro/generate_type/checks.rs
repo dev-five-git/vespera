@@ -11,7 +11,7 @@ use crate::parser::strip_raw_prefix_owned;
 use super::super::field_selection::resolve_name;
 use super::super::from_model::FieldMapping;
 use super::super::input::SchemaTypeInput;
-use super::super::transformation::unreadable_serde_path;
+use super::super::transformation::{unreadable_container_serde_path, unreadable_serde_path};
 use super::super::validation::{
     ErrorAt, SpannedSource, validate_emitted, validate_unique_field_names,
 };
@@ -154,7 +154,7 @@ pub(super) fn check_container_default_path(
         return Ok(());
     }
     let call_site = super::super::file_lookup::call_site_module();
-    unreadable_serde_path(attrs, source_module, call_site.as_deref()).map_or(Ok(()), Err)
+    unreadable_container_serde_path(attrs, source_module, call_site.as_deref()).map_or(Ok(()), Err)
 }
 
 /// The serde function paths of the emitted fields must name items the call

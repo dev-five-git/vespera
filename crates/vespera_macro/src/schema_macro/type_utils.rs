@@ -12,6 +12,7 @@ use super::module_scope::{
     segment_ident,
 };
 
+mod nested;
 mod type_default;
 pub use type_default::get_type_default;
 
@@ -306,6 +307,10 @@ impl TypeResolver<'_> {
                 let elem = self.ty(&paren.elem);
                 quote! { (#elem) }
             }
+            Type::Group(group) => self.ty(&group.elem),
+            Type::FnPtr(fn_type) => self.fn_pointer(fn_type),
+            Type::Ptr(ptr) => self.pointer(ptr),
+            Type::TraitObject(object) => self.trait_object(object),
             _ => quote! { #ty },
         }
     }
@@ -382,6 +387,8 @@ impl TypeResolver<'_> {
                     // A const argument (`Digest<{ HASH_LEN }>`) is re-rooted
                     // like an array length (R20-S4-L3, round 20).
                     GenericArgument::Const(expr) => self.array_len(expr),
+                    GenericArgument::AssocType(assoc) => self.assoc_type(assoc),
+                    GenericArgument::Constraint(constraint) => self.constraint(constraint),
                     other => quote! { #other },
                 });
                 let colon = &angle.colon2_token;
@@ -943,3 +950,5 @@ pub fn is_primitive_like(ty: &Type) -> bool {
 mod tests;
 #[cfg(test)]
 mod tests_glob;
+#[cfg(test)]
+mod tests_round57;

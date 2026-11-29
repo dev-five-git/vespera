@@ -33,6 +33,7 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use syn::punctuated::Punctuated;
 
+use super::cfg_eval::{cfg_attr_metas, statically_false};
 use super::input::PartialMode;
 use super::module_scope::{Resolved, path_readable_from, path_tokens, resolve_name};
 use crate::parser::extract_rename_all_for;
@@ -781,58 +782,96 @@ pub fn should_wrap_in_option(
     (partial_all || partial_set.contains(field_name)) && !is_already_option && !is_relation
 }
 
-/// The first serde function path of `attrs` (`default = "f"`, `with = "m::f"`,
-/// ...) naming an item the call site cannot read: the DTO carrying the
-/// attribute is emitted there, where a private `f` of `module_path` is `E0603`.
+/// The serde items of `attrs` a DTO carrying them keeps: the plain
+/// `serde(..)` ones and, when `conditional`, those of a `cfg_attr(p,
+/// serde(..))` whose predicate is not statically false (a field's DTO keeps
+/// that `cfg_attr`, so rustc may read the item; R57-SM3-L1). A container's
+/// DTO keeps no `cfg_attr` serde item (`container_serde_attrs`).
+fn serde_items(attrs: &[syn::Attribute], conditional: bool) -> Vec<syn::Meta> {
+    let serde_list = |meta: &syn::Meta| {
+        meta.require_list()
+            .ok()
+            .filter(|list| list.path.is_ident("serde"))
+            .and_then(|list| {
+                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                    .ok()
+            })
+            .unwrap_or_default()
+    };
+    let plain = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("serde"))
+        .flat_map(|attr| serde_list(&attr.meta));
+    let conditional_items = cfg_attr_metas(attrs)
+        .into_iter()
+        .filter(|(predicate, _)| conditional && !statically_false(predicate))
+        .flat_map(|(_, meta)| serde_list(&meta));
+    plain.chain(conditional_items).collect()
+}
+
+/// The first serde function path of a field's `attrs` (`default = "f"`,
+/// `with = "m::f"`, ...) naming an item the call site cannot read: the DTO
+/// carrying the attribute is emitted there, where a private `f` of
+/// `module_path` is `E0603`. `cfg_attr` items count unless statically false.
 pub fn unreadable_serde_path(
     attrs: &[syn::Attribute],
     module_path: &[String],
     call_site: Option<&[String]>,
 ) -> Option<syn::Error> {
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("serde"))
-        .find_map(|attr| {
-            let items = attr
-                .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-                .ok()?;
-            items.iter().find_map(|meta| {
-                let syn::Meta::NameValue(nv) = meta else {
-                    return None;
-                };
-                let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(lit),
-                    ..
-                }) = &nv.value
-                else {
-                    return None;
-                };
-                if !SERDE_PATH_KEYS.contains(&serde_key_of(&nv.path).as_str()) {
-                    return None;
-                }
-                let path: syn::Path = syn::parse_str(&lit.value()).ok()?;
-                if path.leading_colon.is_some() {
-                    return None;
-                }
-                let names: Vec<String> = path
-                    .segments
-                    .iter()
-                    .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-                    .collect();
-                let Resolved::Path(resolved) = resolve_name(&names, module_path) else {
-                    return None;
-                };
-                (!path_readable_from(&resolved, call_site)).then(|| {
-                    syn::Error::new_spanned(
-                        lit,
-                        format!(
-                            "serde path `{}` names an item private to its module: make it `pub(crate)`, or declare the DTO in that module",
-                            lit.value()
-                        ),
-                    )
-                })
-            })
+    unreadable_serde_item(&serde_items(attrs, true), module_path, call_site)
+}
+
+/// [`unreadable_serde_path`] for a container: only its plain `serde(..)` items
+/// are judged, since the DTO emits no container `cfg_attr` serde item.
+pub fn unreadable_container_serde_path(
+    attrs: &[syn::Attribute],
+    module_path: &[String],
+    call_site: Option<&[String]>,
+) -> Option<syn::Error> {
+    unreadable_serde_item(&serde_items(attrs, false), module_path, call_site)
+}
+
+fn unreadable_serde_item(
+    items: &[syn::Meta],
+    module_path: &[String],
+    call_site: Option<&[String]>,
+) -> Option<syn::Error> {
+    items.iter().find_map(|meta| {
+        let syn::Meta::NameValue(nv) = meta else {
+            return None;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) = &nv.value
+        else {
+            return None;
+        };
+        if !SERDE_PATH_KEYS.contains(&serde_key_of(&nv.path).as_str()) {
+            return None;
+        }
+        let path: syn::Path = syn::parse_str(&lit.value()).ok()?;
+        if path.leading_colon.is_some() {
+            return None;
+        }
+        let names: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
+            .collect();
+        let Resolved::Path(resolved) = resolve_name(&names, module_path) else {
+            return None;
+        };
+        (!path_readable_from(&resolved, call_site)).then(|| {
+            syn::Error::new_spanned(
+                lit,
+                format!(
+                    "serde path `{}` names an item private to its module: make it `pub(crate)`, or declare the DTO in that module",
+                    lit.value()
+                ),
+            )
         })
+    })
 }
 
 #[cfg(test)]
@@ -840,3 +879,5 @@ mod tests;
 
 #[cfg(test)]
 mod schema_type_option_tests;
+#[cfg(test)]
+mod tests_round57;

@@ -73,7 +73,8 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
                     .path
                     .segments
                     .iter()
-                    .map(|segment| segment.ident.to_string())
+                    // Unraw, as the scope lookup keys are (`r#type::Decimal`).
+                    .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
                     .collect();
                 if !names_ecosystem_type(&segments, source_module) {
                     return None;
