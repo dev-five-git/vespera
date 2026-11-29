@@ -17,7 +17,9 @@
 //!   the route's own parameters matches no field (by serde name or `alias`).
 //!   Structs with a `#[serde(flatten)]` field, generics, a container
 //!   `from` / `try_from`, or a container `transparent` (serde ignores
-//!   `deny_unknown_fields` there) are not checked.
+//!   `deny_unknown_fields` there) are not checked, nor are structs with a
+//!   `cfg_attr(p, serde(..))` the compiler may apply (its rename or
+//!   `rename_all` is not read here).
 //!
 //! A longer tuple, a scalar on a route with 0 / 1 own parameters, and a
 //! struct field without a matching segment are accepted (a prefix may supply
@@ -35,6 +37,7 @@ use crate::parser::schema::{
     rename_field, strip_raw_prefix_owned, wire_override::container_override_type,
 };
 use crate::parser::{extract_path_parameters, request_extractor};
+use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
 use crate::schema_macro::field_attrs::field_cfgs;
 
 /// Check every `Path<T>` / `Validated<Path<T>>` argument of `sig` against
@@ -188,11 +191,19 @@ fn struct_mismatch(
     // serde override only skips the check, which is the safe direction. A
     // container `transparent` deserializes its one field and ignores
     // `deny_unknown_fields`, so an unmatched segment is not a failure either.
+    // A `cfg_attr(p, serde(..))` the compiler may apply (`p` not statically
+    // false) can carry a rename, a `rename_all` or `deny_unknown_fields` that
+    // the readers here do not see (R54-MR3-L1): the check is undecided, so it
+    // is skipped rather than decided on the bare attributes.
     if !extract_deny_unknown_fields(&item.attrs)
         || container_override_type(&item.attrs, SerdeSide::Deserialize).is_some()
         || extract_transparent(&item.attrs)
         || !item.generics.params.is_empty()
-        || fields.named.iter().any(|f| extract_flatten(&f.attrs))
+        || maybe_serde_cfg_attr(&item.attrs)
+        || fields
+            .named
+            .iter()
+            .any(|f| extract_flatten(&f.attrs) || maybe_serde_cfg_attr(&f.attrs))
     {
         return None;
     }
@@ -215,6 +226,15 @@ fn struct_mismatch(
         ));
     }
     None
+}
+
+/// Whether `attrs` carry a `cfg_attr(p, serde(..))` the compiler may apply
+/// (`p` not statically false): its serde items are not read by the attribute
+/// readers, so the struct's check is undecided (see [`struct_mismatch`]).
+fn maybe_serde_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    cfg_attr_metas(attrs)
+        .iter()
+        .any(|(predicate, meta)| meta.path().is_ident("serde") && !statically_false(predicate))
 }
 
 /// The names serde reads a field from: its (deserialize-side) wire name
@@ -317,6 +337,13 @@ mod tests {
         struct StrictFrom { org: String }
         #[serde(deny_unknown_fields, try_from = "RawIds")]
         struct StrictTryFrom { org: String }
+        #[serde(deny_unknown_fields)]
+        struct StrictCfgRename { #[cfg_attr(unix, serde(rename = "userId"))] user_id: u32 }
+        #[serde(deny_unknown_fields)]
+        #[cfg_attr(unix, serde(rename_all = "camelCase"))]
+        struct StrictCfgCamel { user_id: u32 }
+        #[serde(deny_unknown_fields)]
+        struct StrictCfgOff { #[cfg_attr(any(), serde(rename = "userId"))] user_id: u32 }
     "#;
 
     fn lookup(name: &str) -> Option<syn::ItemStruct> {
@@ -375,6 +402,10 @@ mod tests {
     // on this struct is never applied, so the unmatched `{id}` is fine.
     #[case::strict_from(Some("/{org}/{id}"), "p: Path<StrictFrom>")]
     #[case::strict_try_from(Some("/{org}/{id}"), "p: Path<StrictTryFrom>")]
+    // A `cfg_attr(unix, serde(rename / rename_all))` may be live: the wire
+    // name is unknown, so the unmatched `{userId}` is not reported.
+    #[case::strict_cfg_attr_rename(Some("/{userId}"), "p: Path<StrictCfgRename>")]
+    #[case::strict_cfg_attr_rename_all(Some("/{userId}"), "p: Path<StrictCfgCamel>")]
     #[case::no_path_extractor(None, "Json(b): Json<(u32, u32)>")]
     fn accepted(#[case] path: Option<&str>, #[case] arg: &str) {
         assert_eq!(check(path, arg), Ok(()));
@@ -451,6 +482,12 @@ mod tests {
         Some("/{id}/{x}"),
         "p: Option<Validated<Path<Strict>>>",
         "route `/{id}/{x}` has the path parameter `{x}`, but `Path<Strict>` has no field for it and denies unknown fields"
+    )]
+    // `cfg_attr(any(), ..)` is never applied, so the plain field name stays.
+    #[case::strict_cfg_attr_statically_off(
+        Some("/{userId}"),
+        "p: Path<StrictCfgOff>",
+        "route `/{userId}` has the path parameter `{userId}`, but `Path<StrictCfgOff>` has no field for it and denies unknown fields"
     )]
     fn rejected(#[case] path: Option<&str>, #[case] arg: &str, #[case] message: &str) {
         assert_eq!(check(path, arg), Err(message.to_string()));

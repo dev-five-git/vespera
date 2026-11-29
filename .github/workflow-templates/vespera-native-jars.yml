@@ -123,6 +123,12 @@ jobs:
           pattern: native-lib-*
           path: ${{ env.GRADLE_ROOT_DIR }}/prebuilt
           merge-multiple: true
+      # A checkout whose gradlew lost the executable bit (created on Windows, or
+      # core.fileMode=false) fails with exit 126 before any jar is built.
+      - name: Make gradlew executable
+        working-directory: ${{ env.GRADLE_ROOT_DIR }}
+        shell: bash
+        run: chmod +x ./gradlew
       # The wrapper of the Gradle build root runs; -p (absolute) selects the
       # project, wherever it sits inside that build.
       - name: Package one jar per platform

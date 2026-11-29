@@ -21,7 +21,7 @@ use crate::{
         },
         strip_raw_prefix_owned,
     },
-    schema_macro::type_utils::get_type_default as utils_get_type_default,
+    schema_macro::type_utils::{get_type_default as utils_get_type_default, option_inner},
 };
 
 /// Set the default value on a property schema, if not already set.
@@ -242,8 +242,11 @@ pub fn process_default_functions_for(
                     // Simple default (no function): use the type-specific default
                     // when known. Unresolvable defaults are rejected earlier by
                     // `#[derive(Schema)]`, so this fallback only preserves unit
-                    // test behaviour when called directly.
-                    if let Some(default_value) = utils_get_type_default(&field.ty, source_module) {
+                    // test behaviour when called directly. An `Option<Option<_>>`
+                    // documents no default (see `is_option_of_option`).
+                    if let Some(default_value) = utils_get_type_default(&field.ty, source_module)
+                        && !is_option_of_option(&field.ty)
+                    {
                         set_property_default(properties, &field_name, default_value);
                     }
                     continue;
@@ -278,6 +281,13 @@ pub fn process_default_functions_for(
             target.required = None;
         }
     }
+}
+
+/// Whether `ty` is `Option<Option<_>>`. Its `#[serde(default)]` is serde's
+/// outer `None` (an absent key leaves the value unchanged), not the `null` a
+/// single `Option` gets, so no `default` is documented for it (R54-MR3-L2).
+fn is_option_of_option(ty: &syn::Type) -> bool {
+    option_inner(ty).is_some_and(|inner| option_inner(inner).is_some())
 }
 
 /// Returns `true` if any named field on `struct_item` carries a `#[serde(...)]`

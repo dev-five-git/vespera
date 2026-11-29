@@ -87,6 +87,11 @@ pub(super) struct CronImports {
     /// crate under another name when `<root>` is vespera or one of its aliases,
     /// decided in [`CronImports::inheriting`] like `cron_renames` (R53-MR5-L2).
     crate_renames: Vec<(String, String)>,
+    /// Local names bound to another crate or a module of one (`use other as v;`,
+    /// `use other::{self as v};`, `use other::sub as v;`), own and inherited.
+    /// `use v::cron as job;` through one names that crate's `cron`, so the
+    /// rename is not vespera's (R54-MR5-L1).
+    foreign_crate_aliases: Vec<String>,
 }
 
 /// One `use <root>::cron as <local>;` import.
@@ -239,6 +244,11 @@ impl CronImports {
                 &glob.imports.crate_aliases,
                 &self.bound,
             );
+            extend_unbound(
+                &mut effective.foreign_crate_aliases,
+                &glob.imports.foreign_crate_aliases,
+                &self.bound,
+            );
         }
         // An explicit single-name import is not shadowed by a glob: `use
         // super::job;` binds the parent's `job` alias of vespera's `cron`
@@ -266,6 +276,9 @@ impl CronImports {
                 if source.imports.crate_aliases.contains(&name.source) {
                     push_unique(&mut effective.crate_aliases, &name.local);
                 }
+                if source.imports.foreign_crate_aliases.contains(&name.source) {
+                    push_unique(&mut effective.foreign_crate_aliases, &name.local);
+                }
             }
         }
         // `use v::cron as job;` binds vespera's `cron` when `v` is the vespera
@@ -276,10 +289,12 @@ impl CronImports {
         for rename in &self.cron_renames {
             let vespera_path =
                 rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
+            let foreign_root =
+                rename.foreign || effective.foreign_crate_aliases.contains(&rename.root);
             let is_cron = if vespera_path {
                 !rename.deep
             } else {
-                !rename.foreign
+                !foreign_root
             };
             if is_cron {
                 push_unique(&mut effective.cron_aliases, &rename.local);
@@ -370,6 +385,18 @@ fn collect(
     out: &mut CronImports,
 ) {
     let foreign = root.is_some_and(|root| names_foreign_crate(root, scope));
+    // `use other as v;` / `use other::{self as v};` / `use other::sub as v;`:
+    // `v` is a module of another crate (R54-MR5-L1).
+    if let syn::UseTree::Rename(rename) = tree {
+        let names_foreign = if root.is_some() {
+            foreign
+        } else {
+            names_foreign_crate(&rename.ident, scope)
+        };
+        if names_foreign {
+            out.foreign_crate_aliases.push(rename.rename.to_string());
+        }
+    }
     let bound = match tree {
         syn::UseTree::Name(name) => Some(name.ident.to_string()),
         syn::UseTree::Rename(rename) => Some(rename.rename.to_string()),

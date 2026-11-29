@@ -53,9 +53,11 @@ pub struct PortfolioUpdateRequest {
 /// A request-only type whose views differ is emitted once, as its request
 /// view, under its own name: no `PortfolioUpdateRequestInput`, no orphan
 /// response view. The `deserialize_with` field is documented by its
-/// `value_type` (`Option<NaiveDate>` → a nullable date, not required; its
-/// `#[serde(default)]` documents `default: null`): a custom deserializer with
-/// no well-known wire shape needs one.
+/// `value_type` (`Option<NaiveDate>` → a nullable date, not required). Its
+/// `#[serde(default)]` documents no `default`: serde's default is the outer
+/// `None` (an absent key leaves the value unchanged), not the `null` JSON
+/// value, which is the inner `Some(None)` (R54-MR3-L2). A custom deserializer
+/// with no well-known wire shape needs one.
 #[test]
 fn request_only_type_keeps_its_name() {
     let doc = doc_for(
@@ -80,12 +82,36 @@ fn request_only_type_keeps_its_name() {
     let request = &doc["components"]["schemas"]["PortfolioUpdateRequest"];
     assert_eq!(
         request["properties"]["productionEndDate"],
-        json!({"type": ["string", "null"], "format": "date", "default": null})
+        json!({"type": ["string", "null"], "format": "date"})
     );
     insta::assert_snapshot!(
         "request_only_portfolio_update_request",
         serde_json::to_string_pretty(request).unwrap()
     );
+}
+
+/// A single `Option` with `#[serde(default)]` keeps `default: null`: serde's
+/// default there is `None`, which is the JSON `null` a client sends, so it is
+/// unchanged by the `Option<Option<_>>` rule (R54-MR3-L2).
+#[test]
+fn single_option_serde_default_still_documents_null() {
+    let doc = doc_for(
+        &[
+            (
+                "NoteUpdate",
+                "pub struct NoteUpdate { #[serde(default)] pub note: Option<String> }",
+            ),
+            ("Portfolio", "pub struct Portfolio { pub id: u64 }"),
+        ],
+        &[(
+            "/note",
+            "update",
+            "async fn update(Json(r): Json<NoteUpdate>) -> Json<Portfolio>",
+        )],
+    );
+    let note = &doc["components"]["schemas"]["NoteUpdate"]["properties"]["note"];
+    assert_eq!(note["default"], Value::Null);
+    assert!(note.get("default").is_some());
 }
 
 /// An `Option` field of a request-only type is optional on input: serde reads
