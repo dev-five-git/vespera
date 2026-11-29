@@ -474,11 +474,16 @@ pub fn make_pull_closure(
                 // VesperaBridge javadoc): -1 = EOF, 0 = empty read that
                 // MUST be retried.  The inprocess producer skips empty
                 // chunks and keeps pulling, so report `0` as an empty
-                // chunk rather than end-of-stream.
-                if n < 0 {
+                // chunk rather than end-of-stream.  Only -1 is EOF: any other
+                // negative value is a contract violation, and treating it as
+                // EOF would accept a truncated upload as complete.
+                if n == -1 {
                     consecutive_empty_reads = 0;
                     empty_run_started = None;
                     return Ok(RequestChunk::End);
+                }
+                if n < 0 {
+                    return Ok(RequestChunk::Error);
                 }
                 if n == 0 {
                     consecutive_empty_reads = consecutive_empty_reads.saturating_add(1);

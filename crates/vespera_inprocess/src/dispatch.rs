@@ -1,7 +1,7 @@
 //! Public dispatch entry points: the direct (text envelope) API, the
 //! binary wire API, and the direct-write (caller buffer) API.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::pin;
 
 use axum::body::Body;
@@ -135,6 +135,37 @@ fn too_many_headers_envelope() -> ResponseEnvelope {
         status: 431,
         headers: BTreeMap::new(),
         body: TOO_MANY_HEADERS_MSG.to_owned(),
+        metadata: ResponseMetadata::current(),
+    }
+}
+
+/// The smallest header name (lower-cased) that the envelope's map carries
+/// under two spellings differing only in ASCII case, e.g. `Content-Type` and
+/// `content-type`, or `None`. The map iterates in a random order per process,
+/// so the request builder would otherwise pick a different `content-type` on
+/// each run; the smallest name keeps the answer independent of that order.
+fn case_variant_header_name(headers: &HashMap<String, String>) -> Option<String> {
+    let mut seen = HashSet::with_capacity(headers.len());
+    let mut repeated = BTreeSet::new();
+    for name in headers.keys() {
+        let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            repeated.insert(lower);
+        }
+    }
+    repeated.pop_first()
+}
+
+/// `400` envelope for a [`dispatch_owned`] call whose header names repeat
+/// case-insensitively. The text API answers a malformed header with `400`
+/// too; the binary wire API keeps repeats and is not affected.
+#[cold]
+#[inline(never)]
+fn case_variant_headers_envelope(name: &str) -> ResponseEnvelope {
+    ResponseEnvelope {
+        status: 400,
+        headers: BTreeMap::new(),
+        body: format!("duplicate header `{name}`: names differing only in case"),
         metadata: ResponseMetadata::current(),
     }
 }
@@ -342,6 +373,9 @@ pub async fn dispatch_owned(router: Router, envelope: RequestEnvelope) -> Respon
     // codegen is unchanged).
     if headers.len() > MAX_REQUEST_HEADERS {
         return too_many_headers_envelope();
+    }
+    if let Some(name) = case_variant_header_name(&headers) {
+        return case_variant_headers_envelope(&name);
     }
     let parts = match dispatch_parts(
         router,

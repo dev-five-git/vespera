@@ -21,11 +21,14 @@ pub struct RequestEnvelope {
     /// A value with a `char` above `U+00FF` keeps its UTF-8 bytes. Send
     /// ASCII header values when the exact bytes matter.
     ///
-    /// Single value per name: a map cannot carry a repeated header, so when a
-    /// name repeats the last value wins (serde keeps the last entry). The
-    /// binary wire API keeps every repeat (`header_read.rs`). Changing this
-    /// field's type would be a semver break, so the limit is documented here
-    /// instead.
+    /// Single value per name: a map cannot carry a repeated header. A name
+    /// that repeats byte-for-byte cannot reach the map twice, so the last
+    /// value in a JSON object wins (serde keeps the last entry). Two names
+    /// that differ only in ASCII case (`Content-Type` and `content-type`) are
+    /// both kept by the map, and dispatch answers `400` (`duplicate header`)
+    /// rather than pick one at random. The binary wire API keeps every repeat
+    /// (`header_read.rs`). Changing this field's type would be a semver break,
+    /// so the limit is documented here instead.
     #[serde(default)]
     pub headers: HashMap<String, String>,
     #[serde(default)]
