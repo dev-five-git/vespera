@@ -130,6 +130,8 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 serde = { version = "1.0.229", features = ["derive"] }
 # `test-util`: paused-clock tests of the cron scheduler's sleep slicing.
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "test-util"] }
+# Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
+uuid = "1.29.3"
 tower = { version = "0.5.3", features = ["util"] }
 # Integration tests for the JNI dispatch path call
 # `vespera_inprocess::{register_app, dispatch_from_bytes}` directly so

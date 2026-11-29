@@ -54,6 +54,7 @@ use crate::parser::schema::{
 use crate::schema_macro::is_extern_crate;
 
 mod map_leaf;
+pub use map_leaf::call_site_path;
 use map_leaf::{
     BareMapImport, CrateAliasImport, bare_map_import, crate_alias_import, is_serde_json_map_leaf,
     through_crate_alias,

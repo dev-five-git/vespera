@@ -1,8 +1,10 @@
 //! `serde_json::Map` leaves of the Schema assertions (sidecar of
 //! `schema_assertions`).
 
-use std::cell::LazyCell;
-use std::path::Path;
+use std::borrow::Cow;
+use std::cell::{LazyCell, RefCell};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use syn::Type;
 use syn::visit::Visit;
@@ -36,26 +38,53 @@ pub(super) fn crate_alias_import() -> CrateAliasImport {
 /// call-site file (`sj::Map` with `use vespera::serde_json as sj;` becomes
 /// `serde_json::Map`), so the leaf classifiers see the crate. A single
 /// segment, an unaliased root and a non-path type come back unchanged.
-pub(super) fn through_crate_alias(leaf: &Type, aliases: &CrateAliasImport) -> Type {
+pub(super) fn through_crate_alias(leaf: &Type, aliases: &[(String, String)]) -> Type {
     let Type::Path(type_path) = leaf else {
         return leaf.clone();
     };
-    let segments = &type_path.path.segments;
-    let target = segments
+    resolve_root(&type_path.path, aliases).map_or_else(
+        || leaf.clone(),
+        |path| {
+            Type::Path(syn::TypePath {
+                path,
+                ..type_path.clone()
+            })
+        },
+    )
+}
+
+/// `path` with its root segment replaced by the crate `aliases` names for it;
+/// `None` when the root is no alias or the path has a single segment.
+pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Option<syn::Path> {
+    let segments = &path.segments;
+    let (_, target) = segments
         .first()
         .filter(|_| segments.len() >= 2)
         .and_then(|root| {
             aliases
                 .iter()
                 .find(|(alias, _)| root.ident == alias.as_str())
-        });
-    let Some((_, target)) = target else {
-        return leaf.clone();
-    };
-    let mut resolved = type_path.clone();
-    let root = &mut resolved.path.segments[0];
+        })?;
+    let mut resolved = path.clone();
+    let root = &mut resolved.segments[0];
     root.ident = syn::Ident::new(target, root.ident.span());
-    Type::Path(resolved)
+    Some(resolved)
+}
+
+/// `path` with its root replaced by the crate a call-site alias names, as
+/// `resolve_path_with` against the call-site file's aliases. The type-schema
+/// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
+pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
+    resolve_path_with(path, &call_site_crate_aliases())
+}
+
+/// [`call_site_path`] with the crate `aliases` given: borrowed when `path`
+/// has no aliased root.
+pub(super) fn resolve_path_with<'a>(
+    path: &'a syn::Path,
+    aliases: &[(String, String)],
+) -> Cow<'a, syn::Path> {
+    resolve_root(path, aliases).map_or_else(|| Cow::Borrowed(path), Cow::Owned)
 }
 
 /// `serde_json::Map` (any path through a `serde_json` segment, `vespera`
@@ -88,7 +117,40 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> boo
 /// The call-site file's crate aliases (see [`CrateAliasImport`]).
 fn call_site_crate_aliases() -> Vec<(String, String)> {
     let file = proc_macro2::Span::call_site().local_file();
-    crate_aliases_at(file.as_deref())
+    memoized_crate_aliases(file.as_deref())
+}
+
+/// The memo's entry: a file, its modification time and its aliases.
+type AliasMemo = Option<(PathBuf, Option<SystemTime>, Vec<(String, String)>)>;
+
+thread_local! {
+    /// The last call-site file's crate aliases, with its path and mtime: the
+    /// conversion asks for them on every multi-segment path, and a long-lived
+    /// proc-macro server may see the file edited.
+    static ALIAS_MEMO: RefCell<AliasMemo> = const { RefCell::new(None) };
+}
+
+/// [`call_site_crate_aliases`] for the file at `path`, read once per path and
+/// modification time (`None`: no file is known).
+pub(super) fn memoized_crate_aliases(path: Option<&Path>) -> Vec<(String, String)> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let mtime = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok();
+    ALIAS_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some((cached, cached_mtime, aliases)) = memo.as_ref()
+            && cached == path
+            && *cached_mtime == mtime
+        {
+            return aliases.clone();
+        }
+        let aliases = crate_aliases_at(Some(path));
+        *memo = Some((path.to_path_buf(), mtime, aliases.clone()));
+        aliases
+    })
 }
 
 /// [`call_site_crate_aliases`] for the file at `path` (`None`: no file is known).
@@ -370,6 +432,38 @@ mod tests {
     fn bare_map_import_reads_no_file_without_a_call_site() {
         // Unit tests have no call-site file, so no import is found.
         assert!(!*bare_map_import());
+    }
+
+    #[test]
+    fn resolve_path_with_renames_only_an_aliased_root() {
+        let aliases = [("sj".to_string(), "serde_json".to_string())];
+        let sj_path: syn::Path = syn::parse_str("sj::Map").unwrap();
+        let resolved = resolve_path_with(&sj_path, &aliases);
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert_eq!(quote::quote!(#resolved).to_string(), "serde_json :: Map");
+        let plain: syn::Path = syn::parse_str("chrono::Utc").unwrap();
+        assert!(matches!(
+            resolve_path_with(&plain, &aliases),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    /// The memo answers a file's aliases from its path and mtime: a second
+    /// call on the same file is a hit, another file is read on its own.
+    #[test]
+    fn memoized_crate_aliases_are_keyed_by_file() {
+        let dir = std::env::temp_dir();
+        let with_alias = dir.join(format!("vespera-memo-{}-a.rs", std::process::id()));
+        let without = dir.join(format!("vespera-memo-{}-b.rs", std::process::id()));
+        std::fs::write(&with_alias, "use vespera::serde_json as sj;\n").unwrap();
+        std::fs::write(&without, "use crate::game::Map;\n").unwrap();
+        let expected = vec![("sj".to_string(), "serde_json".to_string())];
+        assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
+        assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
+        assert_eq!(memoized_crate_aliases(Some(&without)), Vec::new());
+        assert_eq!(memoized_crate_aliases(None), Vec::new());
+        std::fs::remove_file(&with_alias).unwrap();
+        std::fs::remove_file(&without).unwrap();
     }
 
     #[test]

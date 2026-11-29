@@ -277,7 +277,8 @@ fn parse_type_impl(
 ) -> SchemaRef {
     match ty {
         Type::Path(type_path) => {
-            let path = &type_path.path;
+            let path_cow = crate::schema_assertions::call_site_path(&type_path.path);
+            let path = &*path_cow;
             // Get the last segment as the type name (handles paths like crate::TestStruct).
             // A segment-less path falls back to any value (`{}`) instead of
             // panicking the proc macro.
