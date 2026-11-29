@@ -261,11 +261,10 @@ fn absolute_module_path(
     call_site_module: Option<&[String]>,
 ) -> Result<Vec<String>, LookupError> {
     let first = module_part[0].as_str();
-    if !matches!(first, "crate" | "self" | "super")
-        && let Some(module) = call_site_module
-    {
-        if let crate::schema_macro::module_scope::Resolved::Path(path) =
-            crate::schema_macro::module_scope::resolve_name(&module_part[..1], module)
+    if !matches!(first, "crate" | "self" | "super") {
+        if let Some(module) = call_site_module
+            && let crate::schema_macro::module_scope::Resolved::Path(path) =
+                crate::schema_macro::module_scope::resolve_name(&module_part[..1], module)
         {
             let full: Vec<String> = path
                 .into_iter()
@@ -278,9 +277,10 @@ fn absolute_module_path(
             }
             return Ok(full);
         }
-        // Neither defined nor imported by the call-site module: rustc resolves
-        // the first segment to the linked crate of that name (the extern
-        // prelude), not to a local module of the same name in `src/`.
+        // Neither defined nor imported by the call-site module (or no call-site
+        // module at all, R50-SM2-L1): rustc resolves the first segment to the
+        // linked crate of that name (the extern prelude), not to a local module
+        // of the same name in `src/`.
         if is_extern_crate(first) {
             return Err(LookupError::ExternalCrate {
                 path: module_part.join("::"),

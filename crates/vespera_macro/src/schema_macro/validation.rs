@@ -41,8 +41,14 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use super::field_selection::{Refusal, SourceField, resolve_name, source_fields};
+use super::field_selection::{Refusal, resolve_name};
 use super::input::ParamSpans;
+
+mod listing;
+use listing::listed_source_field_names;
+
+#[cfg(test)]
+mod tests_listing;
 
 /// Where a diagnostic about a field name given to a parameter points.
 pub trait ErrorAt {
@@ -481,48 +487,6 @@ pub fn extract_source_field_names(parsed_struct: &syn::ItemStruct) -> HashSet<St
     }
 }
 
-/// The entries the "Available fields" listing shows: the named fields a
-/// statically false `#[cfg]` (or `feature` predicate) removes are left out
-/// (R28-SM4-L1), and so are the fields serde does not serialize (`pick` /
-/// `omit` refuse them, R32-SM5-L1). A field whose serde JSON name differs from
-/// its Rust identifier is listed under both spellings as separate entries
-/// (R32-SM5-L2), since `pick` / `omit` accept either one on its own. A JSON
-/// name that another serialized field's Rust identifier shadows is not
-/// selectable (`field_selection::select` picks that identifier's field), so it
-/// is listed marked as shadowed rather than as a plain name that would read as
-/// the other field's spelling (R33-SM5-V1). Only the listing; validation uses
-/// [`extract_source_field_names`].
-fn listed_source_field_names(parsed_struct: &syn::ItemStruct) -> HashSet<String> {
-    let serialized: Vec<SourceField> = source_fields(parsed_struct)
-        .into_iter()
-        .filter(|field| field.serialized)
-        .collect();
-    serialized
-        .iter()
-        .flat_map(|field| {
-            let json = serialized
-                .iter()
-                // A `#[cfg]` twin shares the Rust ident, so its JSON name is no
-                // other field's spelling (R34-SM5-1).
-                .find(|other| {
-                    other.index != field.index
-                        && other.rust != field.rust
-                        && other.rust == field.json
-                })
-                .map_or_else(
-                    || field.json.clone(),
-                    |shadow| {
-                        format!(
-                            "{} (JSON name of `{}`, shadowed by field `{}`)",
-                            field.json, field.rust, shadow.rust
-                        )
-                    },
-                );
-            [field.rust.clone(), json]
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use quote::quote;
@@ -782,91 +746,6 @@ mod tests {
         assert_eq!(names.len(), 1);
     }
 
-    /// R28-SM4-L1: the "Available fields" listing omits a field a statically
-    /// false `cfg` removes.
-    #[test]
-    fn cfg_disabled_fields_are_left_out_of_the_listing() {
-        let struct_def: syn::ItemStruct =
-            syn::parse_str("pub struct S { #[cfg(any())] gone: i32, id: i32 }").unwrap();
-        let ty: syn::Type = syn::parse2(quote!(S)).unwrap();
-        let omit = Some(vec!["nope".to_string()]);
-        let err = resolve_filter_names("omit", omit.as_ref(), &struct_def, "S", &ty)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("\"id\""), "{err}");
-        assert!(!err.contains("gone"), "{err}");
-    }
-
-    /// R31-SM5-L3 / R32-SM5-L2: a field whose serde JSON name differs from its
-    /// Rust identifier is listed under both spellings, each one a valid entry
-    /// on its own (`user_name (userName)` was not accepted verbatim).
-    #[test]
-    fn listing_shows_the_json_name_where_it_differs() {
-        let struct_def: syn::ItemStruct = syn::parse_str(
-            "#[derive(serde::Serialize)] #[serde(rename_all = \"camelCase\")] pub struct S { user_name: i32, id: i32 }",
-        )
-        .unwrap();
-        let ty: syn::Type = syn::parse2(quote!(S)).unwrap();
-        let omit = Some(vec!["nope".to_string()]);
-        let err = resolve_filter_names("omit", omit.as_ref(), &struct_def, "S", &ty)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("Available fields: [\"id\", \"userName\", \"user_name\"]"),
-            "{err}"
-        );
-    }
-
-    /// R32-SM5-L1: the listing leaves out a field serde does not serialize,
-    /// since `pick` / `omit` refuse its name (`serde does not serialize it`).
-    #[test]
-    fn listing_leaves_out_serde_skipped_fields() {
-        let struct_def: syn::ItemStruct = syn::parse_str(
-            "#[derive(serde::Serialize)] pub struct S { id: i32, #[serde(skip)] hidden: i32, #[serde(skip_serializing)] quiet: i32 }",
-        )
-        .unwrap();
-        let ty: syn::Type = syn::parse2(quote!(S)).unwrap();
-        let omit = Some(vec!["nope".to_string()]);
-        let err = resolve_filter_names("omit", omit.as_ref(), &struct_def, "S", &ty)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Available fields: [\"id\"]"), "{err}");
-        // The skipped name is still refused with its own diagnostic.
-        let hidden = Some(vec!["hidden".to_string()]);
-        let err = resolve_filter_names("omit", hidden.as_ref(), &struct_def, "S", &ty)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("serde does not serialize it"), "{err}");
-    }
-
-    /// R33-SM5-V1: `a` is serialized as `b`, but `b` names field `b` (the
-    /// Rust identifier wins), so the JSON name `b` of `a` is marked as
-    /// shadowed in the listing instead of reading as a plain `b`. `z` (the
-    /// JSON name of `b`) is an ordinary entry.
-    #[test]
-    fn listing_marks_a_json_name_shadowed_by_another_rust_ident() {
-        let struct_def: syn::ItemStruct = syn::parse_str(
-            "#[derive(serde::Serialize)] pub struct S { #[serde(rename = \"b\")] a: i32, #[serde(rename = \"z\")] b: i32 }",
-        )
-        .unwrap();
-        let ty: syn::Type = syn::parse2(quote!(S)).unwrap();
-        let omit = Some(vec!["nope".to_string()]);
-        let err = resolve_filter_names("omit", omit.as_ref(), &struct_def, "S", &ty)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains(
-                "Available fields: [\"a\", \"b\", \"b (JSON name of `a`, shadowed by field `b`)\", \"z\"]"
-            ),
-            "{err}"
-        );
-        // The selection itself is unchanged: `b` is field `b`, `z` is its JSON
-        // name, and `a` (the field the marked entry names) is still `a`.
-        let picked = Some(vec!["b".to_string()]);
-        let rust = resolve_filter_names("pick", picked.as_ref(), &struct_def, "S", &ty).unwrap();
-        assert_eq!(rust, HashSet::from(["b".to_string()]));
-    }
-
     /// R28-SM4-L2 (decided: accepted). A `rename` / `partial` / adapter name of
     /// a `#[cfg(feature = "x")]` field is accepted with the feature off: a DTO
     /// may rename a feature-gated field, and the rename has no effect in that
@@ -982,19 +861,5 @@ mod tests {
             &ty,
         );
         assert_eq!(result.is_ok(), accepted);
-    }
-
-    /// R34-SM5-1: a `#[cfg]` twin's JSON name (its own Rust ident) is listed
-    /// plainly, not as shadowed by its sibling twin. Both twins are active
-    /// here, so the `other.rust != field.rust` guard is what keeps `id` from
-    /// reading as shadowed.
-    #[test]
-    fn cfg_twin_is_not_listed_as_shadowed() {
-        let parsed: syn::ItemStruct =
-            syn::parse_str("struct User { #[cfg(all())] id: i32, #[cfg(all())] id: i64 }").unwrap();
-        assert_eq!(
-            listed_source_field_names(&parsed),
-            HashSet::from(["id".to_string()])
-        );
     }
 }

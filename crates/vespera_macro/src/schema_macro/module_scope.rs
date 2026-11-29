@@ -27,7 +27,9 @@ use quote::quote;
 use super::file_cache;
 
 mod declared;
+mod module_items;
 pub use declared::declared_module_of;
+use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
 pub(in crate::schema_macro) use visibility::{path_readable_from, readable_from};
 
@@ -522,39 +524,6 @@ pub struct ModuleScope {
     read_scopes: HashMap<String, Option<Vec<String>>>,
 }
 
-/// The ident an item defines in its module's type / value namespace.
-fn item_ident(item: &syn::Item) -> Option<(&syn::Ident, &syn::Visibility)> {
-    Some(match item {
-        syn::Item::Struct(i) => (&i.ident, &i.vis),
-        syn::Item::Enum(i) => (&i.ident, &i.vis),
-        syn::Item::Union(i) => (&i.ident, &i.vis),
-        syn::Item::Type(i) => (&i.ident, &i.vis),
-        syn::Item::Trait(i) => (&i.ident, &i.vis),
-        syn::Item::Fn(i) => (&i.sig.ident, &i.vis),
-        syn::Item::Const(i) => (&i.ident, &i.vis),
-        syn::Item::Static(i) => (&i.ident, &i.vis),
-        syn::Item::Mod(i) => (&i.ident, &i.vis),
-        _ => return None,
-    })
-}
-
-/// The attributes of an item (empty for the kinds scopes ignore).
-fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
-    match item {
-        syn::Item::Struct(i) => &i.attrs,
-        syn::Item::Enum(i) => &i.attrs,
-        syn::Item::Union(i) => &i.attrs,
-        syn::Item::Type(i) => &i.attrs,
-        syn::Item::Trait(i) => &i.attrs,
-        syn::Item::Fn(i) => &i.attrs,
-        syn::Item::Const(i) => &i.attrs,
-        syn::Item::Static(i) => &i.attrs,
-        syn::Item::Mod(i) => &i.attrs,
-        syn::Item::Use(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
 impl ModuleScope {
     fn build(items: &[syn::Item], module_path: &[String]) -> Self {
         let mut scope = Self::default();
@@ -574,20 +543,28 @@ impl ModuleScope {
             scope.locals.insert(name);
         }
         for item in &items {
-            let syn::Item::Use(item_use) = item else {
-                continue;
+            let (added, vis) = match item {
+                syn::Item::Use(item_use) => {
+                    let mut prefix = Vec::new();
+                    if item_use.leading_colon.is_some() {
+                        prefix.push(String::new());
+                    }
+                    // Collect this `use` into an empty map (`collect_use` never
+                    // reads the imports so far), then fold it in: the names it
+                    // newly adds are known without cloning every earlier key.
+                    let earlier = std::mem::take(&mut scope.imports);
+                    scope.collect_use(&item_use.tree, &mut prefix, module_path);
+                    (
+                        std::mem::replace(&mut scope.imports, earlier),
+                        &item_use.vis,
+                    )
+                }
+                syn::Item::ExternCrate(item_crate) => {
+                    (extern_crate_import(item_crate), &item_crate.vis)
+                }
+                _ => continue,
             };
-            let mut prefix = Vec::new();
-            if item_use.leading_colon.is_some() {
-                prefix.push(String::new());
-            }
-            // Collect this `use` into an empty map (`collect_use` never reads
-            // the imports so far), then fold it in: the names it newly adds
-            // are known without cloning every earlier key per `use`.
-            let earlier = std::mem::take(&mut scope.imports);
-            scope.collect_use(&item_use.tree, &mut prefix, module_path);
-            let added = std::mem::replace(&mut scope.imports, earlier);
-            let private = matches!(item_use.vis, syn::Visibility::Inherited);
+            let private = matches!(vis, syn::Visibility::Inherited);
             for (key, path) in added {
                 if private && !scope.imports.contains_key(&key) {
                     scope.private.insert(key.clone());
@@ -597,7 +574,7 @@ impl ModuleScope {
                 scope
                     .read_scopes
                     .entry(key.clone())
-                    .or_insert_with(|| visibility::read_scope(&item_use.vis, module_path));
+                    .or_insert_with(|| visibility::read_scope(vis, module_path));
                 scope.imports.insert(key, path);
             }
         }

@@ -40,6 +40,8 @@ use crate::metadata::StructMetadata;
 use crate::parser::{extract_default, strip_raw_prefix_owned};
 use crate::schema_macro::file_cache::{FileFingerprint, get_file_fingerprint};
 
+use macro_items::{generator_names, macro_declares};
+
 /// Per-crate registry of `#[derive(Schema)]` metadata.
 ///
 /// The OUTER key is [`current_crate_key`] (the consuming crate's
@@ -267,6 +269,7 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
         ident: &'a str,
         count: usize,
         macros: usize,
+        generators: Vec<String>,
     }
     impl<'ast> syn::visit::Visit<'ast> for Counter<'_> {
         fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
@@ -320,12 +323,12 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
         // position invocations inside fn bodies count the same way (R44-SM0-L1).
         fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
             if !compiled_out(&item.attrs) {
-                self.macros += usize::from(macro_declares(&item.mac, self.ident));
+                self.macros += usize::from(macro_declares(&item.mac, self.ident, &self.generators));
             }
         }
         fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
             if !compiled_out(&stmt.attrs) {
-                self.macros += usize::from(macro_declares(&stmt.mac, self.ident));
+                self.macros += usize::from(macro_declares(&stmt.mac, self.ident, &self.generators));
             }
         }
         // The associated items of an impl / trait block (R21-SM0-1, round 21):
@@ -356,47 +359,12 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
         ident,
         count: 0,
         macros: 0,
+        generators: generator_names(items),
     };
     for item in items {
         syn::visit::Visit::visit_item(&mut counter, item);
     }
     (counter.count, counter.macros)
-}
-
-/// Whether a macro may declare an item named `ident`: its tokens (at any group
-/// depth) contain a `struct` / `enum` / `type` / `union` keyword directly
-/// followed by `ident`. A macro that only names the type (`schema_type!(Dto
-/// from User)`) declares nothing and is not counted (R44-SM0-L1).
-fn macro_declares(mac: &syn::Macro, ident: &str) -> bool {
-    declares_in_tokens(mac.tokens.clone(), ident)
-}
-
-fn declares_in_tokens(tokens: proc_macro2::TokenStream, ident: &str) -> bool {
-    // Whether the previous token was an item keyword (the next ident names it).
-    let mut after_keyword = false;
-    for tree in tokens {
-        match &tree {
-            proc_macro2::TokenTree::Ident(name) => {
-                if after_keyword && name == ident {
-                    return true;
-                }
-                after_keyword = matches!(
-                    name.to_string().as_str(),
-                    "struct" | "enum" | "type" | "union"
-                );
-            }
-            proc_macro2::TokenTree::Group(group) => {
-                if declares_in_tokens(group.stream(), ident) {
-                    return true;
-                }
-                after_keyword = false;
-            }
-            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {
-                after_keyword = false;
-            }
-        }
-    }
-    false
 }
 
 /// Builds derive metadata while preserving the invariant that source identity is
@@ -938,6 +906,7 @@ fn extract_default_functions_from_file(
 }
 
 mod default_fns;
+mod macro_items;
 mod serde_repr;
 mod stale;
 pub mod variants;

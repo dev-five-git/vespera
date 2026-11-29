@@ -465,3 +465,57 @@ fn derive_produced_by_a_user_macro_is_left_only_once_its_macro_is_gone(
     remove(&key);
     assert_eq!(result.is_ok(), accepted);
 }
+
+/// R50-SM0-L1: a file-local `macro_rules!` that produces the derive from a
+/// metavariable (`struct $name`) declares the item its invocation names, so the
+/// edit that keeps `make_dto!(User)` does not leave `User`; an invocation of
+/// another name does.
+#[rstest::rstest]
+#[case::generator_still_names_it(
+    "// edited\nmacro_rules! make_dto {\n    ($name:ident) => {\n        #[derive(vespera::Schema)]\n        pub struct $name { id: i32 }\n    };\n}\nmake_dto!(User);\n",
+    false
+)]
+#[case::generator_names_another(
+    "macro_rules! make_dto {\n    ($name:ident) => {\n        #[derive(vespera::Schema)]\n        pub struct $name { id: i32 }\n    };\n}\nmake_dto!(Other);\n",
+    true
+)]
+#[case::generator_names_it_in_a_group(
+    "macro_rules! make_dto {\n    ($name:ident) => {\n        #[derive(vespera::Schema)]\n        pub struct $name { id: i32 }\n    };\n}\nmake_dto!(Other, [User]);\n",
+    false
+)]
+fn derive_produced_by_a_file_local_generator_is_left_only_when_not_named(
+    #[case] after: &str,
+    #[case] accepted: bool,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let generated = dir.path().join("generated.rs");
+    let other = dir.path().join("other.rs");
+    std::fs::write(&generated, MACRO_MADE_BY_GENERATOR).unwrap();
+    std::fs::write(&other, "pub struct User { name: String }\n").unwrap();
+    // Per case (the length is unique), so parallel cases never share an entry.
+    let key = format!("__r50_generator_{}__", after.len());
+    remove(&key);
+    bump_epoch();
+    assert!(
+        register_schema(
+            key.clone(),
+            StructMetadata::new(key.clone(), "struct User { id: i32 }".to_string())
+                .with_source_identity(identity(&generated, 4)),
+        )
+        .is_ok()
+    );
+
+    std::fs::write(&generated, after).unwrap();
+    bump_epoch();
+    let result = register_schema(
+        key.clone(),
+        StructMetadata::new(key.clone(), "struct User { name: String }".to_string())
+            .with_source_identity(identity(&other, 1)),
+    );
+    remove(&key);
+    assert_eq!(result.is_ok(), accepted);
+}
+
+/// The file-local generator of
+/// [`derive_produced_by_a_file_local_generator_is_left_only_when_not_named`].
+const MACRO_MADE_BY_GENERATOR: &str = "macro_rules! make_dto {\n    ($name:ident) => {\n        #[derive(vespera::Schema)]\n        pub struct $name { id: i32 }\n    };\n}\nmake_dto!(User);\n";
