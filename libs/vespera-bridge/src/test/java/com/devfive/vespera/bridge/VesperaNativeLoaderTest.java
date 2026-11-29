@@ -91,6 +91,8 @@ class VesperaNativeLoaderTest {
     @Test
     void utilityConstructorIsPrivateButWellFormed() throws Exception {
         var constructor = VesperaNativeLoader.class.getDeclaredConstructor();
+        assertTrue(java.lang.reflect.Modifier.isPrivate(constructor.getModifiers()),
+                "the utility class must not expose a non-private constructor");
         constructor.setAccessible(true);
         assertInstanceOf(VesperaNativeLoader.class, constructor.newInstance());
     }
