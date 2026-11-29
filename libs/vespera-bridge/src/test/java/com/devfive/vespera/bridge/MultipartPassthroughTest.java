@@ -250,7 +250,7 @@ class MultipartPassthroughTest {
      * rejected first with a {@code 500}.
      */
     @ParameterizedTest
-    @EnumSource(value = DispatchMode.class, names = {"SYNC", "DIRECT", "STREAMING", "BIDIRECTIONAL_STREAMING"})
+    @EnumSource(DispatchMode.class)
     void consumedMultipartBodyIsRejectedInsteadOfForwardedEmpty(DispatchMode mode) throws Exception {
         byte[] body = multipartBody("small.bin", randomBytes(2048));
         Field loaded = VesperaBridge.class.getDeclaredField("loaded");
@@ -295,7 +295,7 @@ class MultipartPassthroughTest {
      * because no cdylib is loaded) and never answered as a consumed body.
      */
     @ParameterizedTest
-    @EnumSource(value = DispatchMode.class, names = {"SYNC", "DIRECT", "STREAMING", "BIDIRECTIONAL_STREAMING"})
+    @EnumSource(DispatchMode.class)
     void aBodylessHttp1MultipartPostIsForwardedInsteadOfRejectedAsConsumed(DispatchMode mode) throws Exception {
         Field loaded = VesperaBridge.class.getDeclaredField("loaded");
         loaded.setAccessible(true);
