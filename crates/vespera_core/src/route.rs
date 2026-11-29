@@ -2,8 +2,9 @@
 //!
 //! # Reference Objects
 //!
-//! Only schema positions ([`SchemaRef`]) and Path Item objects
-//! ([`PathItem::ref_path`]) accept an OpenAPI Reference Object
+//! Only schema positions ([`SchemaRef`]), Path Item objects
+//! ([`PathItem::ref_path`]) and Link Objects ([`Link`], kept as raw JSON, so
+//! a referenced link round-trips) accept an OpenAPI Reference Object
 //! (`{"$ref": ...}`). [`Parameter`], [`RequestBody`], [`Response`],
 //! [`Header`], [`Example`] and [`SecurityScheme`](crate::schema::SecurityScheme)
 //! are always inline, and so is a [`Callback`]
@@ -17,7 +18,6 @@
 //! object.  Inline those references before loading such a document into
 //! [`crate::openapi::OpenApi`]. Accepting them would need a `RefOr<T>` in
 //! every such field, a breaking change of these public types.
-//! ([`Link`] is raw JSON, so a referenced link round-trips.)
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

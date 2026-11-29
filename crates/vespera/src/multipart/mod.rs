@@ -53,14 +53,16 @@ pub trait TryFromMultipartWithState<S: Send + Sync>: Sized {
 }
 
 /// A multipart [`Field`] wrapper that meters every byte read against the
-/// request-wide `max_total_bytes` aggregate cap — **non-cooperatively**.
+/// request-wide `max_total_bytes` aggregate cap — **cooperatively**: the count
+/// lives in a task-local of the extractor's task (see
+/// [`register_multipart_bytes`]).
 ///
 /// `#[derive(Multipart)]` hands each [`TryFromFieldWithState`] parser a
 /// `MeteredField` instead of a raw [`Field`], so a **custom** field parser that
-/// reads bytes via [`MeteredField::chunk`] / [`MeteredField::bytes`] is
-/// accounted automatically: it can no longer read unboundedly past the
-/// configured `max_total_bytes` the way a raw `field.chunk()` could. The
-/// metadata accessors delegate to the wrapped field.
+/// reads bytes via [`MeteredField::chunk`] / [`MeteredField::bytes`] on the
+/// extractor's task is accounted automatically, as a raw `field.chunk()` would
+/// have been on that task. Reading off that task (on another task or thread)
+/// is not counted. The metadata accessors delegate to the wrapped field.
 pub struct MeteredField<'a> {
     inner: Field<'a>,
 }
@@ -181,9 +183,11 @@ impl From<&MeteredField<'_>> for FieldMetadata {
 pub trait TryFromFieldWithState<S: Send + Sync>: Sized {
     /// Parse a single field into `Self`, optionally enforcing a byte-size limit.
     ///
-    /// The field arrives as a [`MeteredField`]: every byte read through it
-    /// counts against the request-wide `max_total_bytes` aggregate cap, so even
-    /// a hand-written custom parser cannot bypass the limit.
+    /// The field arrives as a [`MeteredField`]: every byte read through it on
+    /// the extractor's task counts against the request-wide `max_total_bytes`
+    /// aggregate cap, so a hand-written custom parser that reads on that task
+    /// cannot bypass it. A parser that moves its reads off that task is not
+    /// counted toward the aggregate; the per-field `limit_bytes` still applies.
     fn try_from_field_with_state(
         field: MeteredField<'_>,
         limit_bytes: Option<usize>,

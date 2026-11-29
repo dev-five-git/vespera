@@ -42,9 +42,10 @@
 //! is replaced (detaching the old one) before attaching to the new one.
 //!
 //! A future polled across `.await` points may resume on a different
-//! worker thread; that thread simply finds an empty TLS cell and
-//! resolves its own env, so correctness does not depend on thread
-//! affinity — only the amortised attach count does.
+//! worker thread; that thread finds its own thread-local cell (empty, or
+//! holding that thread's own record) and resolves its env there, so
+//! correctness does not depend on thread affinity — only the amortised
+//! attach count does.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
