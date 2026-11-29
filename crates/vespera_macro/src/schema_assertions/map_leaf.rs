@@ -91,8 +91,9 @@ pub(super) fn resolve_path_with<'a>(
 /// re-export and the `serde_json::map::Map` module path included): documented
 /// as a JSON object by the type-schema conversion, so it is exempt like the
 /// `Value` leaf. A bare `Map` is that type only when the call-site file
-/// imports it from serde_json (`use serde_json::Map;`, possibly inside a
-/// `{..}` group or an inline module): otherwise it is a user type of that name
+/// imports it from serde_json under the same name (`use serde_json::Map;` or
+/// `use serde_json::Map as Map;`, possibly inside a `{..}` group or an inline
+/// module): otherwise it is a user type of that name
 /// and keeps its `Schema` assertion (a forgotten derive is a build break, not a
 /// silent `{"type": "object"}`).
 pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> bool {
@@ -182,9 +183,10 @@ pub(super) fn imports_serde_json_map_at(path: Option<&Path>) -> bool {
 /// included).
 ///
 /// A glob (`use x::*;`) counts: a prelude re-exports `Map` through one that
-/// the scanner cannot follow, so globs stay lenient. A renamed import
+/// the scanner cannot follow, so globs stay lenient. A rename to another name
 /// (`use serde_json::Map as Json;`) does not count: that spelling is not the
-/// bare `Map` leaf. A crate alias (`use serde_json as sj;`, `extern crate
+/// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
+/// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
 /// serde_json as sj;`) makes a `sj::Map` import a serde_json one.
 fn file_imports_serde_json_map(file: &syn::File) -> bool {
     let mut collector = UseCollector::default();
@@ -239,15 +241,18 @@ impl UseCollector {
                     _ => None,
                 }),
         );
-        self.bindings.iter().any(|(path, binding)| match binding {
-            Binding::Glob => true,
-            Binding::Name(name) => {
-                name == "Map"
-                    && path
-                        .iter()
-                        .any(|segment| serde_json_names.contains(&segment.as_str()))
-            }
-            Binding::Rename { .. } => false,
+        self.bindings.iter().any(|(path, binding)| {
+            let bound = match binding {
+                Binding::Glob => return true,
+                Binding::Name(name) => name,
+                // `a::Map as Map` binds the bare `Map` too; `a::Map as Json` does not.
+                Binding::Rename { name, alias } if name == alias => name,
+                Binding::Rename { .. } => return false,
+            };
+            bound == "Map"
+                && path
+                    .iter()
+                    .any(|segment| serde_json_names.contains(&segment.as_str()))
         })
     }
 }
@@ -481,6 +486,9 @@ mod tests {
     #[case::user_map("use crate::game::Map;", false)]
     #[case::other_name_from_serde_json("use serde_json::Value;", false)]
     #[case::renamed("use serde_json::Map as Json;", false)]
+    #[case::same_name_rename("use serde_json::Map as Map;", true)]
+    #[case::same_name_rename_re_export("use vespera::serde_json::{Map as Map};", true)]
+    #[case::same_name_rename_of_user_map("use crate::game::Map as Map;", false)]
     #[case::renamed_value_as_map("use serde_json::Value as Map;", false)]
     #[case::glob("use serde_json::*;", true)]
     #[case::glob_of_user_prelude("use crate::prelude::*;", true)]

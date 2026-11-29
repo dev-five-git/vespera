@@ -301,7 +301,9 @@ impl Subst<'_> {
             return Type::Path(syn::TypePath {
                 qself: Some(syn::QSelf {
                     lt_token: syn::token::Lt::default(),
-                    ty: Box::new(self.ty(concrete)),
+                    // The call-site argument is inserted unchanged: its own
+                    // names belong to the caller, not to this source's parameters.
+                    ty: Box::new((*concrete).clone()),
                     position: trait_path.segments.len(),
                     as_token: Some(syn::token::As::default()),
                     gt_token: syn::token::Gt::default(),
@@ -536,6 +538,27 @@ mod tests {
             substitute_checked(&ty, &["T".to_string()], &[&concrete], &bounds);
         assert!(error.is_none(), "{error:?}");
         let expected: Type = syn::parse_str(expected).unwrap();
+        assert_eq!(tokens(&substituted), tokens(&expected));
+    }
+
+    /// A call-site argument of a projection is inserted unchanged, so a name it
+    /// shares with another parameter of the source (`U` here) is not replaced
+    /// a second time: `T::Out` with `T` = `Vec<U>` and `U` = `u8` stays
+    /// `<Vec<U> as Tr>::Out`.
+    #[test]
+    fn projection_keeps_call_site_argument_names() {
+        let ty: Type = syn::parse_str("T::Out").unwrap();
+        let concrete: Type = syn::parse_str("Vec<U>").unwrap();
+        let other: Type = syn::parse_str("u8").unwrap();
+        let bounds: Vec<Vec<syn::Path>> = vec![vec![syn::parse_str("Tr").unwrap()], vec![]];
+        let (substituted, error) = substitute_checked(
+            &ty,
+            &["T".to_string(), "U".to_string()],
+            &[&concrete, &other],
+            &bounds,
+        );
+        assert!(error.is_none(), "{error:?}");
+        let expected: Type = syn::parse_str("<Vec<U> as Tr>::Out").unwrap();
         assert_eq!(tokens(&substituted), tokens(&expected));
     }
 
