@@ -197,3 +197,17 @@ fn webhooks_keep_every_key_and_accept_absent_or_null() {
             .expect("null webhooks load");
     assert!(null.webhooks.is_none());
 }
+
+/// A webhooks value that is neither a map nor `null` is refused by the
+/// Webhooks visitor's `expecting` message, never read as an empty map.
+#[rstest]
+#[case::number("1", "invalid type: integer `1`, expected a map")]
+#[case::string(r#""ev""#, "invalid type: string \"ev\", expected a map")]
+#[case::sequence("[]", "invalid type: sequence, expected a map")]
+fn webhooks_refuse_a_non_map(#[case] webhooks: &str, #[case] message: &str) {
+    let json = format!(
+        r#"{{"openapi":"3.1.0","info":{{"title":"t","version":"1"}},"webhooks":{webhooks}}}"#
+    );
+    let error = load_document(&json).expect_err("a non-map webhooks value must be refused");
+    assert!(error.contains(message), "{error}");
+}
