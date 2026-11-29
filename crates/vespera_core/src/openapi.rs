@@ -208,7 +208,11 @@ pub struct OpenApi {
     /// the Paths Object, the Webhooks Object has no `x-*` exemption in OAS
     /// 3.1 (its keys are arbitrary webhook names), so every key is kept,
     /// `x-` prefix included.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::refuse_duplicate_keys",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub webhooks: Option<BTreeMap<String, PathItem>>,
     /// Components (reusable components)
     #[serde(skip_serializing_if = "is_empty_components")]

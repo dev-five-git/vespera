@@ -96,6 +96,57 @@ where
     })
 }
 
+/// `deserialize_with` for an optional Webhooks map (webhook name -> Path
+/// Item). Unlike [`skip_extension_keys`] every key is kept, `x-*` included
+/// (OAS 3.1 gives the Webhooks Object no extension exemption), but a
+/// repeated key is refused (`duplicate field`) as the Paths map refuses one.
+pub fn refuse_duplicate_keys<'de, D, V>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    Option::<UniqueMap<V>>::deserialize(deserializer).map(|unique| unique.map(|map| map.0))
+}
+
+/// A JSON object read entry by entry into `BTreeMap<String, V>` with every
+/// key kept: a repeated key is refused, the value is read as `V`.
+struct UniqueMap<V>(BTreeMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(UniqueMapVisitor(PhantomData))
+            .map(Self)
+    }
+}
+
+struct UniqueMapVisitor<V>(PhantomData<V>);
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMapVisitor<V> {
+    type Value = BTreeMap<String, V>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if entries.contains_key(&key) {
+                return Err(A::Error::custom(format_args!("duplicate field `{key}`")));
+            }
+            // Prefix the key, as the Paths map does: `ev: ...`.
+            let value = map
+                .next_value::<V>()
+                .map_err(|err| A::Error::custom(format_args!("{key}: {err}")))?;
+            entries.insert(key, value);
+        }
+        Ok(entries)
+    }
+}
+
 /// `deserialize_with` for an optional `callbacks` map (callback name ->
 /// Callback Object): every Callback's `x-*` extension keys are skipped, and
 /// a Callback that is a Reference Object (`$ref`) is refused.
