@@ -1,7 +1,6 @@
 package com.devfive.vespera.bridge;
 
 import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.Collection;
 import java.util.LinkedHashSet;
@@ -20,18 +19,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class AppHeaderSelection {
 
-    private static final Logger log = LoggerFactory.getLogger(HeaderAppNameResolver.class);
-
+    /** The owning resolver's logger, so its warning shows under that resolver's name. */
+    private final Logger log;
     private final String headerName;
     /** Allowed app names; {@code null} = property absent, unrestricted (legacy behaviour). */
     private final Set<String> exposedApps;
     private final AtomicBoolean unrestrictedWarned = new AtomicBoolean(false);
 
-    AppHeaderSelection(String headerName, Collection<String> exposedApps) {
+    AppHeaderSelection(Logger log, String headerName, Collection<String> exposedApps) {
         if (headerName == null || headerName.isBlank()) {
             throw new IllegalArgumentException(
                 "headerName must not be null or blank");
         }
+        this.log = log;
         this.headerName = headerName;
         this.exposedApps = normalizeAllowlist(exposedApps);
     }

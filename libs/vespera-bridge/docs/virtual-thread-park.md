@@ -98,12 +98,14 @@ scheduler (24 carriers).
   it tops out at ~1.2M ops/s vs ~5.8M pinned — the two wake-ups per request
   dominate; with 1000 threads its p99 reaches 3 ms of queueing.
 - **Pinning is catastrophic when the handler waits**: with 64+ callers
-  `pinned` / `direct` are capped at carriers / handler time (~1.7k ops/s =
-  24 / 15.6 ms) and the bystander probe never gets a carrier (`starved`),
+  `pinned` / `direct` are capped by the carriers and the handler's 15.6 ms
+  wait (`/diag/sleep/vtbench/1` rows: ~1.7k ops/s at 64 and 1000 threads)
+  and the bystander probe never gets a carrier (`starved`),
   while `park` reaches 64k ops/s with 1000 threads and the probe starts in
   ~0.1 ms.
-- **`pollfirst` gets both**: pinned-call cost (1.3 µs p50, ~6.1M ops/s) for
-  the ready handler and park-level throughput (71k ops/s at 1000 threads,
+- **`pollfirst` gets both**: pinned-call cost for the ready handler (`/health`:
+  1.3 µs p50 at 1 caller; 6.1M ops/s at 64 and 1000 callers) and park-level
+  throughput for the waiting one (`/diag/sleep/vtbench/1` 1000 threads: 71k ops/s,
   bystander ~0.1 ms) for the waiting one.
 - The `starved` bystander on the `/health` rows of `pinned` / `pollfirst` /
   `direct` is a property of the benchmark, not of JNI: 64+ virtual threads

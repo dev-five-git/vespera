@@ -1,6 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.LoggerFactory;
 
 import java.util.Collection;
 import java.util.Set;
@@ -53,7 +54,8 @@ public final class HeaderAppNameResolver implements AppNameResolver {
      *                    placeholder such as {@code ${VAR:}} cannot open the proxy
      */
     public HeaderAppNameResolver(String headerName, Collection<String> exposedApps) {
-        this.selection = new AppHeaderSelection(headerName, exposedApps);
+        this.selection = new AppHeaderSelection(
+            LoggerFactory.getLogger(HeaderAppNameResolver.class), headerName, exposedApps);
     }
 
     @Override
