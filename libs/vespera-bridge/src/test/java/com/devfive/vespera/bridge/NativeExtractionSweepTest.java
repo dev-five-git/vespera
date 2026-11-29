@@ -7,12 +7,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.Comparator;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 import org.junit.jupiter.api.Test;
 
 /** {@link NativeExtractionSweep}: which fresh directories are removed, and never anything else. */
@@ -61,6 +65,24 @@ class NativeExtractionSweepTest {
             assertEquals(0, NativeExtractionSweep.sweep(tmp, NOW, SOMEONE_ELSE));
             assertTrue(Files.isRegularFile(copy));
             assertEquals(0, NativeExtractionSweep.sweep(tmp.resolve("missing"), NOW, SOMEONE_ELSE));
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
+    /**
+     * A listing that fails while it is read ends the sweep with nothing removed; it does not
+     * escape as an unchecked exception (the library is already loaded when the sweep runs).
+     */
+    @Test
+    void aListingThatFailsWhileReadIsAbandonedWithoutThrowing() throws IOException {
+        Path tmp = Files.createTempDirectory("vespera-native-sweep-readdir-");
+        try {
+            Path fresh = Files.createDirectory(tmp.resolve(NativeExtractionSweep.FRESH_PREFIX + "5"));
+            Files.setLastModifiedTime(fresh, OLD);
+
+            assertEquals(0, NativeExtractionSweep.sweep(tmp, NOW, me(tmp), dir -> failingListing()));
+            assertTrue(Files.isDirectory(fresh), "nothing is removed from a listing that failed");
         } finally {
             deleteTree(tmp);
         }
@@ -153,6 +175,34 @@ class NativeExtractionSweepTest {
     /** The owner the sweep runs as, for directories a test creates itself. */
     private static UserPrincipal me(Path dir) throws IOException {
         return Files.getOwner(dir);
+    }
+
+    /**
+     * A listing whose iteration fails the way a read error on the directory does
+     * ({@link DirectoryIteratorException} from {@code hasNext}).
+     */
+    static DirectoryStream<Path> failingListing() {
+        return new DirectoryStream<>() {
+            @Override
+            public Iterator<Path> iterator() {
+                return new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        throw new DirectoryIteratorException(new IOException("readdir failed"));
+                    }
+
+                    @Override
+                    public Path next() {
+                        throw new NoSuchElementException();
+                    }
+                };
+            }
+
+            @Override
+            public void close() {
+                // Nothing was opened.
+            }
+        };
     }
 
     private static void deleteTree(Path root) throws IOException {

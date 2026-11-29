@@ -205,10 +205,16 @@ class CurrentUserTest {
         // The probe answers only when java.io.tmpdir passes the trust check. A temp directory
         // another principal can write to (on Windows, an explicit stale SID in its ACL, as
         // some machines carry) is refused, and the user-name lookup answers instead.
+        // The trust check is made against the identity the production probe derives the same way
+        // (the process owner, else the user-name lookup): the two can differ off Linux.
         Path tmp = Path.of(System.getProperty("java.io.tmpdir"));
+        UserPrincipal self = CurrentUser.SYSTEM.processOwner();
+        if (self == null) {
+            self = CurrentUser.SYSTEM.userNameLookup();
+        }
         UserPrincipal probeOwner = CurrentUser.SYSTEM.tmpdirProbeOwner();
-        if (CurrentUser.trustedTmpdir(tmp, fileOwner)) {
-            assertEquals(fileOwner, probeOwner);
+        if (CurrentUser.trustedTmpdir(tmp, self)) {
+            assertEquals(self, probeOwner);
         } else {
             assertNull(probeOwner);
         }

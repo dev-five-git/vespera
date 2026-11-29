@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.InvalidPathException;
@@ -858,11 +859,20 @@ final class VesperaNativeLoader {
      * {@code -Dvespera.native.cleanupLegacy=false}. Returns the delete count.
      */
     static int cleanupLegacyExtractions(Path tmpDir, long nowMillis) {
+        return cleanupLegacyExtractions(tmpDir, nowMillis, dir -> Files.newDirectoryStream(dir, "vespera-*"));
+    }
+
+    /**
+     * {@link #cleanupLegacyExtractions(Path, long)} over the listing {@code lister} opens. A
+     * listing that fails while it is read ({@link DirectoryIteratorException}) ends the
+     * cleanup, like an unreadable directory: the library is already loaded.
+     */
+    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis, NativeExtractionSweep.DirectoryLister lister) {
         if ("false".equalsIgnoreCase(System.getProperty("vespera.native.cleanupLegacy"))) {
             return 0;
         }
         int deleted = 0;
-        try (DirectoryStream<Path> files = Files.newDirectoryStream(tmpDir, "vespera-*")) {
+        try (DirectoryStream<Path> files = lister.list(tmpDir)) {
             for (Path file : files) {
                 try {
                     if (LEGACY_EXTRACTION.matcher(file.getFileName().toString()).matches()
@@ -876,7 +886,7 @@ final class VesperaNativeLoader {
                     // In use by another process / not ours: leave it.
                 }
             }
-        } catch (IOException | SecurityException unreadableDir) {
+        } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
             // Cleanup is purely opportunistic.
         }
         return deleted;
