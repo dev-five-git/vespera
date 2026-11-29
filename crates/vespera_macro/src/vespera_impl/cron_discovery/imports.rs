@@ -24,8 +24,11 @@
 //! What counts as another crate's path is decided by the compiler's `--extern`
 //! list (R50-MR5-M1): a first segment is foreign only when the compiler was
 //! given it as an extern crate other than vespera. A local module (`use
-//! macros::cron;`, `use prelude::*;`) is this crate's, so a re-export there is
-//! read as vespera's.
+//! macros::cron;`) is this crate's, and a glob of a path of this crate
+//! (`use crate::prelude::*;`, `use super::super::*;`, `use self::x::*;`, a local
+//! `use prelude::*;`) takes the state of the module it names, resolved through
+//! the walked tree (`module_index`) and falling back to this crate's own when
+//! the tree does not declare it.
 
 use std::collections::HashMap;
 
@@ -58,12 +61,12 @@ pub(super) struct CronImports {
     /// [`CronImports::inherited_cron`]). They are resolved against that module's
     /// aliases in [`CronImports::inheriting`].
     inherited_names: Vec<InheritedName>,
-    /// `use super::*;`: the names of the enclosing module (its own `cron`
-    /// import) reach this module through the glob.
-    super_glob: bool,
-    /// `use crate::*;`: the names of the crate root reach this module through
-    /// the glob (not those of the enclosing module).
-    crate_glob: bool,
+    /// `use <path>::*;` for a path rooted in this crate (`crate::`, `self::`,
+    /// `super::` or a local module name): the segments of `<path>`. They are
+    /// resolved against the walked module tree (see `module_index`), and the
+    /// named module's state (aliases, foreign flag, explicit imports, its own
+    /// globs) reaches this one. A path the tree does not declare brings nothing.
+    path_globs: Vec<Vec<String>>,
     /// Every name a `use` item of this module binds (`use other::job;`,
     /// `use vespera::cron as job;`): it shadows an inherited alias of the same
     /// name, since an explicit import beats a glob.
@@ -95,7 +98,30 @@ pub(super) struct Inherited<'a> {
     pub(super) imports: &'a CronImports,
 }
 
+/// The effective `use` state of a module the walked tree declares, owned, so a
+/// glob can take it from the module it names (see `module_index`).
+#[derive(Clone, Default)]
+pub(super) struct Effective {
+    pub(super) foreign: bool,
+    pub(super) imports: CronImports,
+}
+
+impl Effective {
+    pub(super) fn inherited(&self) -> Inherited<'_> {
+        Inherited {
+            foreign: self.foreign,
+            imports: &self.imports,
+        }
+    }
+}
+
 impl CronImports {
+    /// The `use <path>::*;` globs of this module that name a path of this crate
+    /// (see the field).
+    pub(super) fn path_globs(&self) -> &[Vec<String>] {
+        &self.path_globs
+    }
+
     /// Records a foreign-or-not explicit `cron` import, under an undecided gate
     /// (`conditional`) or not.
     fn note_explicit_foreign(&mut self, foreign: bool, conditional: bool) {
@@ -109,10 +135,11 @@ impl CronImports {
     /// Whether a bare `#[cron]` in this module is another crate's attribute.
     /// An explicit `cron` import shadows a glob, so it decides: vespera's when
     /// it is rooted at `vespera`, `crate`, `self` or `super`, whatever the
-    /// globs bring in. Without one, a foreign glob makes the bare form foreign,
-    /// and so does a `use super::*;` glob when the enclosing module's bare
-    /// `cron` is foreign (`parent`), or a `use crate::*;` glob when the crate
-    /// root's is (`root`).
+    /// globs bring in. Without one, a `cron` a glob brings in decides (a foreign
+    /// extern glob, or a glob of a walked module whose bare `cron` is foreign,
+    /// folded into `foreign_glob` by [`CronImports::inheriting`]). A
+    /// `use super::cron;` / `use crate::cron;` decides by the parent's or the
+    /// root's state (`parent`, `root`).
     pub(super) fn foreign(&self, parent: bool, root: bool) -> bool {
         if self.explicit_foreign {
             return true;
@@ -126,30 +153,34 @@ impl CronImports {
         match self.inherited_cron {
             Some(true) => root,
             Some(false) => parent,
-            None => self.foreign_glob || (self.super_glob && parent) || (self.crate_glob && root),
+            None => self.foreign_glob,
         }
     }
 
-    /// The imports in effect in this module: its own, plus the aliases its
-    /// `use super::*;` glob brings from `parent` (the enclosing module's
-    /// effective imports) and its `use crate::*;` glob brings from `root` (the
-    /// crate root's effective imports), except a name this module's own `use`
-    /// items bind. A module without such a glob sees only its own.
-    pub(super) fn inheriting(&self, parent: Inherited<'_>, root: Inherited<'_>) -> Self {
+    /// The imports in effect in this module: its own, plus what each of its
+    /// path globs (`globs`, resolved by `module_index`) brings in, except a name
+    /// this module's own `use` items bind. A glob's foreign state is folded into
+    /// `foreign_glob`; its aliases join the inherited ones. A module without
+    /// globs sees only its own.
+    pub(super) fn inheriting(
+        &self,
+        parent: Inherited<'_>,
+        root: Inherited<'_>,
+        globs: &[Effective],
+    ) -> Self {
         let mut effective = self.clone();
-        for (glob, source) in [(self.super_glob, parent), (self.crate_glob, root)] {
-            if glob {
-                extend_unbound(
-                    &mut effective.cron_aliases,
-                    &source.imports.cron_aliases,
-                    &self.bound,
-                );
-                extend_unbound(
-                    &mut effective.crate_aliases,
-                    &source.imports.crate_aliases,
-                    &self.bound,
-                );
-            }
+        for glob in globs {
+            effective.foreign_glob |= glob.foreign;
+            extend_unbound(
+                &mut effective.cron_aliases,
+                &glob.imports.cron_aliases,
+                &self.bound,
+            );
+            extend_unbound(
+                &mut effective.crate_aliases,
+                &glob.imports.crate_aliases,
+                &self.bound,
+            );
         }
         // An explicit single-name import is not shadowed by a glob: `use
         // super::job;` binds the parent's `job` alias of vespera's `cron`
@@ -236,9 +267,11 @@ fn names_foreign_crate(root: &syn::Ident, externs: &HashMap<String, String>) -> 
 
 // `depth` counts the path segments above `tree`: 1 is a direct child of
 // the first segment (`vespera::cron as job` or `vespera::{cron as job}`).
+// `segments` is the path above `tree` (its first entry is `root`).
 fn collect(
     tree: &syn::UseTree,
     root: Option<&syn::Ident>,
+    segments: &[String],
     depth: usize,
     conditional: bool,
     externs: &HashMap<String, String>,
@@ -256,9 +289,12 @@ fn collect(
     let from_parent_or_root = parent_or_root(root, depth);
     match tree {
         syn::UseTree::Path(path) => {
+            let mut prefix = segments.to_vec();
+            prefix.push(path.ident.to_string());
             collect(
                 &path.tree,
                 root.or(Some(&path.ident)),
+                &prefix,
                 depth + 1,
                 conditional,
                 externs,
@@ -319,23 +355,20 @@ fn collect(
         }
         syn::UseTree::Group(group) => {
             for tree in &group.items {
-                collect(tree, root, depth, conditional, externs, out);
+                collect(tree, root, segments, depth, conditional, externs, out);
             }
         }
-        // A glob may bring in another crate's `cron`; only vespera's, a local
-        // module's or this crate's own globs leave the bare form vespera's
-        // (R50-MR5-M1). A one-segment `super::*` / `crate::*` brings in the
-        // names of the enclosing module / of the crate root. A deeper
-        // `super::super::*` or `crate::a::*` names a module this walk does not
-        // follow, so it is conservatively foreign (R50-MR5-L1): it must never
-        // inherit the wrong module's aliases, and a bare `cron` it may bring in
-        // is not claimed.
+        // A glob of another crate brings in its `cron` (`foreign_glob`). Any
+        // other glob (`crate::a::*`, `super::super::*`, `self::x::*`, a local
+        // module's `prelude::*`, or vespera's own) names a module of this
+        // crate, or nothing; the walked tree decides what it brings in
+        // (`module_index`), so the path is recorded and resolved later.
         syn::UseTree::Glob(_) => {
-            let parent_or_root = root.is_some_and(|root| root == "super" || root == "crate");
-            let direct = depth == 1;
-            out.foreign_glob |= foreign || (parent_or_root && !direct);
-            out.super_glob |= direct && root.is_some_and(|root| root == "super");
-            out.crate_glob |= direct && root.is_some_and(|root| root == "crate");
+            if foreign {
+                out.foreign_glob = true;
+            } else {
+                out.path_globs.push(segments.to_vec());
+            }
         }
         _ => {}
     }
@@ -353,6 +386,7 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
             collect(
                 &item.tree,
                 None,
+                &[],
                 0,
                 undecided_cfg(&item.attrs),
                 &externs,

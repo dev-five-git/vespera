@@ -102,3 +102,104 @@ fn a_deeper_super_glob_yields_to_an_explicit_vespera_import() {
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(&[("a::b", "tick", "1 * * * * *")]));
 }
+
+/// A glob `use crate::prelude::*;` takes the state of the walked module it
+/// names: a `pub use vespera::cron;` there claims the job, a `pub use other::cron;`
+/// (an extern) keeps it foreign. A module the tree does not declare brings
+/// nothing, so this crate's glob counts as vespera's and the job is claimed.
+/// A module declared twice (`#[cfg]` twins) has no single state, so it is
+/// conservatively foreign.
+#[rstest]
+#[case::crate_glob_of_a_vespera_re_export(
+    "mod prelude;\nmod jobs;\n",
+    "pub use vespera::cron;\n",
+    true
+)]
+#[case::crate_glob_of_an_extern_re_export(
+    "mod prelude;\nmod jobs;\n",
+    "pub use other::cron;\n",
+    false
+)]
+#[case::crate_glob_of_an_undeclared_module("mod jobs;\n", "pub use other::cron;\n", true)]
+#[case::crate_glob_of_cfg_twins(
+    "#[cfg(unix)] mod prelude;\n#[cfg(windows)] mod prelude;\nmod jobs;\n",
+    "pub use vespera::cron;\n",
+    false
+)]
+fn a_glob_of_a_named_module_takes_its_state(
+    #[case] lib: &str,
+    #[case] prelude: &str,
+    #[case] scheduled: bool,
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[
+        ("lib.rs", lib),
+        ("prelude.rs", prelude),
+        (
+            "jobs.rs",
+            "use crate::prelude::*;\n#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    let want: &[(&str, &str, &str)] = if scheduled {
+        &[("jobs", "tick", "1 * * * * *")]
+    } else {
+        &[]
+    };
+    assert_eq!(placed(&jobs), expected(want));
+}
+
+/// `super::super::*` inside inline modules names the crate root: a root
+/// `pub use vespera::cron;` claims the job of `a::b`, which the enclosing
+/// module's own state would not decide.
+#[test]
+fn a_deeper_super_glob_takes_the_roots_vespera_cron() {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[(
+        "lib.rs",
+        "use vespera::cron;\n\
+         mod a { mod b { use super::super::*; #[cron(\"1 * * * * *\")] pub async fn tick() {} } }\n",
+    )]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[("a::b", "tick", "1 * * * * *")]));
+}
+
+/// `self::inner::*` names a child module: its `pub use other::cron;` makes the
+/// bare `cron` of the glob's module foreign, its `pub use vespera::cron;` does not.
+#[rstest]
+#[case::foreign_child("pub use other::cron;\n", &[])]
+#[case::vespera_child("pub use vespera::cron;\n", &[("jobs", "tick", "1 * * * * *")])]
+fn a_self_glob_of_a_child_module_takes_the_childs_state(
+    #[case] inner: &str,
+    #[case] want: &[(&str, &str, &str)],
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[
+        ("lib.rs", "mod jobs;\n"),
+        (
+            "jobs.rs",
+            "pub mod inner;\nuse self::inner::*;\n#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+        ("jobs/inner.rs", inner),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(want));
+}
+
+/// Two modules that glob each other take nothing from the cycle: the walk
+/// terminates, and the bare `cron` of `a` (no foreign source) stays claimed.
+#[test]
+fn a_glob_cycle_terminates_and_takes_nothing() {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[(
+        "lib.rs",
+        "mod a { use crate::b::*; #[cron(\"1 * * * * *\")] pub async fn tick() {} }\n\
+         mod b { use crate::a::*; }\n",
+    )]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[("a", "tick", "1 * * * * *")]));
+}
