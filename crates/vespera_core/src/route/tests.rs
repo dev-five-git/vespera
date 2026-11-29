@@ -658,3 +658,32 @@ fn strict_value_visitor_describes_what_it_expects() {
         "{error}"
     );
 }
+
+/// Round 53 (CJ2-L1): a repeated `$ref` inside an operation's schema is read
+/// as the components position reads it (kept as the last one), and a repeated
+/// known keyword inside the same schema is still refused.
+#[test]
+fn repeated_reference_inside_an_operation_loads_as_in_components() {
+    let json = r##"{
+        "requestBody": {"content": {"application/json": {"schema": {
+            "$ref": "#/components/schemas/A",
+            "$ref": "#/components/schemas/B"
+        }}}},
+        "responses": {"200": {"description": "ok"}}
+    }"##;
+    let operation: Operation = serde_json::from_str(json).expect("a repeated $ref loads");
+    let value = serde_json::to_value(&operation).expect("serializes");
+    assert_eq!(
+        value.pointer("/requestBody/content/application~1json/schema/$ref"),
+        Some(&serde_json::json!("#/components/schemas/B")),
+    );
+    let known = from_text::<Operation>(
+        r#"{"requestBody":{"content":{"application/json":{"schema":{"type":"string","type":"integer"}}}},
+            "responses":{"200":{"description":"ok"}}}"#,
+    );
+    assert!(
+        known
+            .expect_err("a repeated known keyword is refused")
+            .contains("duplicate field"),
+    );
+}

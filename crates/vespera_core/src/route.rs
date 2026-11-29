@@ -291,6 +291,12 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 /// repeated key is an error (`duplicate field`), at every depth. A plain
 /// `serde_json::Value` keeps the last duplicate silently, which let
 /// `{"summary":"a","summary":"b"}` load where the derive refuses it.
+/// The one exception is `$ref`, kept as the last value as `SchemaRef` reads
+/// it (round 46): a repeated `$ref` inside a schema loads under
+/// `components` and under an operation alike. A repeated `x-*` or unknown
+/// key is still refused here, unlike in `SchemaRef`: this visitor cannot tell
+/// an object's unknown key from a map key (callback names, paths, responses),
+/// whose repeats the derives refuse. Exempting them needs a type-directed read.
 ///
 /// Every other input yields the same `Value` `serde_json::Value` would.
 pub(crate) struct StrictValue(pub(crate) serde_json::Value);
@@ -363,7 +369,7 @@ impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
         let mut object = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
             let StrictValue(value) = map.next_value()?;
-            if object.contains_key(&key) {
+            if key != "$ref" && object.contains_key(&key) {
                 return Err(A::Error::custom(format!("duplicate field `{key}`")));
             }
             object.insert(key, value);

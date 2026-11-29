@@ -61,8 +61,13 @@ pub struct Schema {
     /// invalid state flagged by CORE-03).  A loaded document may also carry
     /// a `$ref` with sibling keywords (`description`, `type`, `allOf`, ...):
     /// deserialization keeps such a schema inline with `ref_path` set and
-    /// the siblings alongside it, rather than wrapping it.  Only the nullable
-    /// form is built through `nullable_reference`.
+    /// the siblings alongside it, rather than wrapping it. Two forms are the
+    /// exceptions (see `PendingFlags::finish` in `schema_ref`): an explicit
+    /// `nullable: true` with a sibling `type` or `anyOf` wraps the whole
+    /// schema, reference included, in `anyOf: [<schema>, {type: null}]` (so
+    /// `ref_path` is `None` on the outer schema); a `type` array next to a
+    /// `$ref` is re-expressed as `anyOf` / `allOf`. Only the nullable form is
+    /// built through `nullable_reference`.
     pub ref_path: Option<String>,
     /// Schema type
     pub schema_type: Option<SchemaType>,

@@ -177,10 +177,17 @@ impl RangeBound for f64 {
     fn exact(literal: i128) -> Self {
         literal as Self
     }
-    // A float keeps the literal's own value: the documented `f64` is that
-    // same value rounded, which the literal already is.
-    fn exact_within(literal: i128, _bound: f64, _lower: bool) -> Self {
-        Self::exact(literal)
+    // The looser of the literal and the documented `bound`, as for `f32`:
+    // past 2^53 the literal rounds to the nearest `f64` and the document's
+    // rounded bound can sit on either side of that value.
+    #[allow(clippy::cast_precision_loss)]
+    fn exact_within(literal: i128, bound: f64, lower: bool) -> Self {
+        let literal = literal as Self;
+        if lower {
+            literal.min(bound)
+        } else {
+            literal.max(bound)
+        }
     }
     fn min(bound: f64) -> Self {
         bound
@@ -370,7 +377,21 @@ mod tests {
         assert_eq!(<i64 as RangeBound>::exact_within(3, 5.0, true), 3);
         assert_eq!(<u8 as RangeBound>::exact_within(5, 7.0, false), 7);
         assert_eq!(<u8 as RangeBound>::exact_within(9, 7.0, false), 9);
-        assert!((<f64 as RangeBound>::exact_within(7, 0.0, true) - 7.0).abs() < f64::EPSILON);
+        // A float target takes the looser of the literal and the documented
+        // bound too: the minimum `0.0` is looser than the literal `7`.
+        assert!((<f64 as RangeBound>::exact_within(7, 0.0, true)).abs() < f64::EPSILON);
+        assert!((<f64 as RangeBound>::exact_within(7, 0.0, false) - 7.0).abs() < f64::EPSILON);
+        // Past 2^53 the literal is the rounded `...992`; the document's
+        // `...994` (one ulp up) is the looser maximum and must be admitted.
+        let documented = 9_007_199_254_740_994.0;
+        assert_eq!(
+            <f64 as RangeBound>::exact_within(9_007_199_254_740_993, documented, false),
+            documented
+        );
+        assert_eq!(
+            <f64 as RangeBound>::exact_within(-9_007_199_254_740_993, -documented, true),
+            -documented
+        );
         assert!((<f32 as RangeBound>::exact_within(7, 0.0, false) - 7.0).abs() < f32::EPSILON);
     }
 }
