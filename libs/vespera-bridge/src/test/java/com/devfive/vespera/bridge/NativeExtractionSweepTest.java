@@ -215,4 +215,14 @@ class NativeExtractionSweepTest {
             }
         }
     }
+
+    @Test
+    void aMissingFileKeyNeverVerifiesTheDirectory() {
+        // A file system without file keys reports null: the directory is not the one checked.
+        assertFalse(NativeExtractionSweep.sameKey(null, null));
+        assertFalse(NativeExtractionSweep.sameKey(null, "key"));
+        assertFalse(NativeExtractionSweep.sameKey("key", null));
+        assertFalse(NativeExtractionSweep.sameKey("key", "other"));
+        assertTrue(NativeExtractionSweep.sameKey("key", "key"));
+    }
 }

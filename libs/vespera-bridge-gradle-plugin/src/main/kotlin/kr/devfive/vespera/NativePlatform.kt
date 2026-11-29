@@ -255,7 +255,8 @@ internal object NativePlatform {
      * spelling: the 32-bit x86 triples (`i686-pc-windows-msvc`,
      * `i686-unknown-linux-gnu`) build the `x86` JVM arch the bridge probes,
      * `riscv64gc` is the `riscv64` JVM arch, `powerpc64le` the `ppc64le` one,
-     * and the big-endian `powerpc64` triple the `ppc64` one.
+     * the big-endian `powerpc64` triple the `ppc64` one, and the `sparc64`
+     * triple the `sparcv9` one.
      */
     private val TRIPLE_ARCH_ALIASES = mapOf(
         "i386" to "x86",
@@ -264,6 +265,7 @@ internal object NativePlatform {
         "riscv64gc" to "riscv64",
         "powerpc64" to "ppc64",
         "powerpc64le" to "ppc64le",
+        "sparc64" to "sparcv9",
     )
 
     /**

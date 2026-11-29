@@ -5,20 +5,22 @@ import static com.devfive.vespera.bridge.ReactiveTestSupport.responseWire;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.devfive.vespera.bridge.ReactiveTestSupport.FakeTransport;
 import com.devfive.vespera.bridge.ReactiveTestSupport.Result;
+import java.io.EOFException;
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -60,6 +62,8 @@ class ReactiveStreamAbortTest {
     private final List<DispatchEvent> events = new CopyOnWriteArrayList<>();
     private final List<AnnotationConfigApplicationContext> contexts = new ArrayList<>();
     private DisposableServer server;
+    /** Own pool: no other test can saturate it (a 503 would hide the abort path). */
+    private final VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(2, 4);
 
     @AfterEach
     void close() {
@@ -67,12 +71,13 @@ class ReactiveStreamAbortTest {
             server.disposeNow();
         }
         contexts.forEach(AnnotationConfigApplicationContext::close);
+        streaming.close();
     }
 
     private AnnotationConfigApplicationContext context() {
         VesperaReactiveProxyHandler handler = ReactiveTestSupport.handler(transport,
                 new ReactiveHeaderAppNameResolver("X-Vespera-App"), null, 1 << 20, 1 << 20,
-                "X-Request-Id", List.of(events::add), CorsHandling.RUST);
+                "X-Request-Id", List.of(events::add), CorsHandling.RUST, streaming);
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.register(WebFluxConfig.class);
         ctx.registerBean(VesperaReactiveHandlerMapping.class,
@@ -291,20 +296,65 @@ class ReactiveStreamAbortTest {
     void committedPanicAbortsTheConnectionAndIsReportedAsAPanic() throws Exception {
         transport.streamChunks = List.of("data: 1\n\n");
         transport.streamFailure = new VesperaStreamAbortedException(VesperaStreamAbortedException.PANIC_MESSAGE);
+        // The panic waits until the client has the head and the first event: the abort is then
+        // deterministic, not a race between the failure and the flushed chunk.
+        CountDownLatch firstEventRead = new CountDownLatch(1);
+        transport.streamBeforeFailure = firstEventRead;
         server = HttpServer.create().host("127.0.0.1").port(0)
                 .handle(new ReactorHttpHandlerAdapter(WebHttpHandlerBuilder.applicationContext(context()).build()))
                 .bindNow();
-        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-        HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + "/events"))
-                .header("Accept", "text/event-stream").timeout(Duration.ofSeconds(10)).build();
-
-        // The 200 header and the first event were sent: the transfer is cut
-        // short instead of completing with a truncated body.
-        assertThrows(IOException.class, () -> http.send(request, HttpResponse.BodyHandlers.ofString()));
+        try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.port())) {
+            socket.setSoTimeout(5000);
+            socket.getOutputStream().write(("GET /events HTTP/1.1\r\nHost: localhost\r\n"
+                    + "Accept: text/event-stream\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            InputStream in = socket.getInputStream();
+            String head = readHead(in);
+            assertTrue(head.startsWith("HTTP/1.1 200 "), head);
+            assertEquals("9", readLine(in), "the first event is one 9-byte chunk");
+            assertEquals("data: 1\n\n", new String(in.readNBytes(9), StandardCharsets.US_ASCII));
+            assertEquals("", readLine(in), "the chunk ends with its CRLF");
+            firstEventRead.countDown();
+            // Cut short: no terminating chunk and no clean proxy 500 after the delivered head.
+            String rest;
+            try {
+                rest = new String(in.readAllBytes(), StandardCharsets.US_ASCII);
+            } catch (SocketException reset) {
+                rest = "";
+            }
+            assertFalse(rest.contains("0\r\n\r\n"), rest);
+            assertFalse(rest.contains("HTTP/1.1"), rest);
+        }
 
         DispatchEvent event = awaitEvent();
         assertEquals(200, event.status());
         assertTrue(event.panicked());
+    }
+
+    /** The response head up to and including its blank line. */
+    private static String readHead(InputStream in) throws IOException {
+        StringBuilder head = new StringBuilder();
+        while (!head.toString().endsWith("\r\n\r\n")) {
+            int b = in.read();
+            if (b < 0) {
+                throw new EOFException("connection closed inside the response head: " + head);
+            }
+            head.append((char) b);
+        }
+        return head.toString();
+    }
+
+    /** One chunked-framing line, without its CRLF. */
+    private static String readLine(InputStream in) throws IOException {
+        StringBuilder line = new StringBuilder();
+        for (int b = in.read(); b != '\n'; b = in.read()) {
+            if (b < 0) {
+                throw new EOFException("connection closed inside a chunk line: " + line);
+            }
+            if (b != '\r') {
+                line.append((char) b);
+            }
+        }
+        return line.toString();
     }
 
     @Test

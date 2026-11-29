@@ -412,6 +412,7 @@ class NativePlatformTest {
         "linux-riscv64, riscv64gc-unknown-linux-gnu, linux-riscv64",
         "linux-ppc64le, powerpc64le-unknown-linux-gnu, linux-ppc64le",
         "linux-ppc64, powerpc64-unknown-linux-gnu, linux-ppc64",
+        "linux-sparcv9, sparc64-unknown-linux-gnu, linux-sparcv9",
         "linux-arm, thumbv7neon-unknown-linux-gnueabihf, linux-arm",
         "linux-arm, armv7-unknown-linux-gnueabihf, linux-arm",
     )

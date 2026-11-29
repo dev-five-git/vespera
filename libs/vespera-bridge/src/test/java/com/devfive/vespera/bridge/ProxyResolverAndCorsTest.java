@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
@@ -26,6 +27,11 @@ import org.springframework.mock.web.MockHttpServletResponse;
 class ProxyResolverAndCorsTest {
 
     private String previousOversizePolicy;
+
+    @BeforeEach
+    void captureOversizePolicy() {
+        previousOversizePolicy = System.getProperty("vespera.direct.oversize-policy");
+    }
 
     @AfterEach
     void restoreOversizePolicy() {
@@ -91,7 +97,6 @@ class ProxyResolverAndCorsTest {
 
     @Test
     void oversizePolicyRejectionStreamsWithoutRecordingAnOverflow() {
-        previousOversizePolicy = System.getProperty("vespera.direct.oversize-policy");
         System.setProperty("vespera.direct.oversize-policy", "throw");
         for (boolean retry : new boolean[] {true, false}) {
             VesperaProxyController controller = new VesperaProxyController(

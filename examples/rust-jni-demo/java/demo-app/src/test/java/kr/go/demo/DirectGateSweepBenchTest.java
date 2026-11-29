@@ -89,7 +89,11 @@ class DirectGateSweepBenchTest {
         long mEnd = t0 + (long) (measureSec * 1e9);
         long now = t0;
         while ((now = System.nanoTime()) < mEnd) {
-            blackhole += op.run();
+            int status = op.run();
+            if (status != 200) {
+                throw new IllegalStateException("non-200 in measure");
+            }
+            blackhole += status;
             ops++;
         }
         return (now - t0) / Math.max(ops, 1);

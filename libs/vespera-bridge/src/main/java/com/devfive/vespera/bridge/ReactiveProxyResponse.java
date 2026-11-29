@@ -42,6 +42,8 @@ final class ReactiveProxyResponse {
     private volatile boolean panicked;
     /** Whether a Rust wire header was applied (the response is Rust's from then on). */
     private volatile boolean headerApplied;
+    /** Set once a body buffer reached the response writer: the response is committed from then on. */
+    private volatile boolean bodyEmitted;
     /** Headers as they were before a streamed Rust header was applied ({@link #discardRustOutput}). */
     private HttpHeaders beforeRust;
 
@@ -63,6 +65,15 @@ final class ReactiveProxyResponse {
 
     boolean headerApplied() {
         return headerApplied;
+    }
+
+    /** Records that a body buffer was handed to the response writer (before any later failure). */
+    void markBodyEmitted() {
+        bodyEmitted = true;
+    }
+
+    boolean bodyEmitted() {
+        return bodyEmitted;
     }
 
     /** Flag the response as a caught Rust panic (a streamed body that panicked after its header). */
