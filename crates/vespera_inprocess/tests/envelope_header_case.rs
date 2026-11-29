@@ -90,3 +90,27 @@ async fn distinct_names_are_not_treated_as_case_variants() {
     .await;
     assert_eq!(response.status, 200, "{}", response.body);
 }
+
+#[tokio::test]
+async fn refusal_echoes_a_long_header_name_only_as_a_bounded_prefix() {
+    // Two 500 000-byte case variants: the refusal must not repeat either name
+    // verbatim (the crate's echo policy caps client text at 64 bytes).
+    let long = "a".repeat(500_000);
+    let upper = long.to_ascii_uppercase();
+    let response = dispatch_owned(router(), envelope(&[(&long, "1"), (&upper, "2")])).await;
+    assert_eq!(response.status, 400);
+    assert!(
+        response.body.contains(&"a".repeat(64)),
+        "bounded prefix kept"
+    );
+    assert!(
+        response.body.contains("...`: names differing"),
+        "{}",
+        response.body
+    );
+    assert!(
+        response.body.len() < 300,
+        "body was {} bytes",
+        response.body.len()
+    );
+}
