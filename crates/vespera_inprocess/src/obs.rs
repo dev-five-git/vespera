@@ -134,7 +134,7 @@ impl Drop for PanicGuard<'_> {
                 span.record("status", 500u16);
                 tracing::error!(parent: span, "vespera dispatch panicked");
             } else {
-                tracing::error!("vespera dispatch panicked");
+                tracing::error!(parent: None, "vespera dispatch panicked");
             }
         }
     }

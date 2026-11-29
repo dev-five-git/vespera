@@ -162,11 +162,23 @@ fn build_shared_runtime() -> Option<SharedRuntime> {
         .max_blocking_threads(runtime_max_blocking_threads())
         .enable_all()
         .build()
+        .inspect_err(report_build_failure)
         .ok()?;
     Some(SharedRuntime {
         handle: runtime.handle().clone(),
         runtime: Mutex::new(Some(runtime)),
     })
+}
+
+/// The message [`report_build_failure`] writes: the build error is otherwise
+/// discarded, leaving only "unavailable" wire responses and refused hooks.
+fn build_failure_message(err: &std::io::Error) -> String {
+    format!("vespera: the shared runtime could not be built: {err}")
+}
+
+/// Reports the Tokio build error that [`build_shared_runtime`] would discard.
+fn report_build_failure(err: &std::io::Error) {
+    eprintln!("{}", build_failure_message(err));
 }
 
 /// A dispatch's claim on the shared runtime: derefs to its
@@ -603,5 +615,17 @@ mod tests {
         assert!(!start_runtime_for_hooks());
         assert!(runtime().is_none());
         assert!(!RAN.load(Ordering::SeqCst), "a refused hook never runs");
+    }
+
+    /// The discarded Tokio build error is reported with its cause, so a
+    /// refused host runtime is not mistaken for a shut-down one.
+    #[test]
+    fn a_build_failure_is_reported_with_its_cause() {
+        let err = std::io::Error::other("no threads left");
+        assert_eq!(
+            build_failure_message(&err),
+            "vespera: the shared runtime could not be built: no threads left"
+        );
+        report_build_failure(&err);
     }
 }

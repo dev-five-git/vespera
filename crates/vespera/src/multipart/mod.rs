@@ -481,10 +481,12 @@ pub fn register_multipart_part() -> Result<(), TypedMultipartError> {
 /// Built-in field parsers — and any **custom [`TryFromFieldWithState`]**
 /// implementation — read a field's bytes through [`MeteredField::chunk`] /
 /// [`MeteredField::bytes`], which call this automatically once per chunk. A
-/// custom parser therefore **cannot** bypass the aggregate cap: [`MeteredField`]
+/// custom parser therefore cannot skip the count by how it reads: [`MeteredField`]
 /// owns the only access to the field's bytes (the raw axum [`Field`] is never
-/// exposed), so every byte is counted regardless of how the parser is written.
-/// The per-field `limit_bytes` passed to the trait method still bounds that one
+/// exposed). The count is cooperative, though: it lives in a task-local of the
+/// extractor's task, so a parser that moves the chunk reads onto another task or
+/// thread (outside that scope) counts nothing toward this aggregate. The
+/// per-field `limit_bytes` passed to the trait method still bounds that one
 /// field; this call enforces the request-wide total. Mirrors the cooperative
 /// contract of [`register_multipart_part`]: outside the extractor's task-local
 /// scope (e.g. a direct unit test of a derived parser) it no-ops rather than

@@ -181,7 +181,7 @@ impl CronJob {
 /// which uses a dedicated `vespera-cron` thread).
 ///
 /// A call whose start fails (no scheduler thread could be started, or a
-/// host-loaded library's shared runtime was already shut down) leaves the
+/// host-loaded library's shared runtime was unavailable) leaves the
 /// guard unset, so a later call retries — the same release [`start_once_for_crate`]
 /// performs for its claims.
 pub fn start_once(guard: &'static Once, jobs: impl IntoIterator<Item = CronJob>) {
@@ -283,7 +283,8 @@ pub fn start(jobs: impl IntoIterator<Item = CronJob>) {
 /// coverage counters) however many iterator types call it.  `false` when the
 /// jobs could not be started: the dedicated scheduler thread could not be
 /// started (its runtime could not be built, or the OS refused the thread), or
-/// a host-loaded library's shared runtime was already shut down.
+/// a host-loaded library's shared runtime was unavailable (shut down, or its
+/// build failed).
 fn start_jobs(jobs: Vec<CronJob>) -> bool {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         for job in jobs {
@@ -300,8 +301,9 @@ fn start_jobs(jobs: Vec<CronJob>) -> bool {
 
 /// Hands `jobs` to the host runtime through `accept` (in production
 /// `try_on_shared_runtime`).  `false` when it refused them because the
-/// runtime is shut down: each job is reported, and the caller releases the
-/// claims so nothing is recorded as started.
+/// runtime is unavailable (shut down, or its build failed): each job is
+/// reported, and the caller releases the claims so nothing is recorded as
+/// started.
 #[cfg(any(feature = "jni", feature = "ffi"))]
 fn hand_to_host_runtime(
     jobs: Vec<CronJob>,
@@ -317,7 +319,7 @@ fn hand_to_host_runtime(
         for name in names {
             cron_diag!(
                 error,
-                "cron job `{name}` not scheduled: the host runtime is shut down"
+                "cron job `{name}` not scheduled: the host runtime is unavailable (shut down or failed to build)"
             );
         }
     }
