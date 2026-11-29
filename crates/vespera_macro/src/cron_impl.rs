@@ -332,6 +332,16 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
         fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
             self.nested(|this| syn::visit::visit_trait_item_const(this, item));
         }
+        // A macro invocation in a function body may generate a fn
+        // (`fn main() { job!(sweep); }`): its identifiers are nested too.
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if self.depth > 0 && !mac.path.is_ident("macro_rules") {
+                let mut idents = Vec::new();
+                push_ident_tokens(mac.tokens.clone(), "", &mut idents);
+                self.found
+                    .extend(idents.into_iter().map(|(name, at, _)| (name, at)));
+            }
+        }
     }
 
     let mut finder = Finder::default();

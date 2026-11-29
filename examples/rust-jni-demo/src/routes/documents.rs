@@ -165,14 +165,14 @@ fn validate_document(req: &ValidateDocumentRequest) -> ValidationResult {
             errors.push(ValidationError {
                 code: "AUTHOR_REQUIRED_FOR_CLASSIFIED".into(),
                 field: "author".into(),
-                message: "Author is required for confidential/secret documents".into(),
+                message: "Author is required for confidential/secret documents and for an unrecognised classification".into(),
             });
         }
         if req.department.trim().is_empty() {
             errors.push(ValidationError {
                 code: "DEPT_REQUIRED_FOR_CLASSIFIED".into(),
                 field: "department".into(),
-                message: "Department is required for confidential/secret documents".into(),
+                message: "Department is required for confidential/secret documents and for an unrecognised classification".into(),
             });
         }
     }
@@ -425,6 +425,21 @@ mod tests {
             "{codes:?}"
         );
         assert!(codes.contains(&"DEPT_REQUIRED_FOR_CLASSIFIED"), "{codes:?}");
+        // The rule also fires for an unrecognised classification, so the
+        // messages must say so (R55-MR8-L1).
+        let messages: Vec<&str> = result
+            .errors
+            .iter()
+            .filter(|e| e.code.ends_with("_REQUIRED_FOR_CLASSIFIED"))
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.ends_with("and for an unrecognised classification")),
+            "{messages:?}"
+        );
         assert!(
             result
                 .warnings

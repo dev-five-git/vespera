@@ -473,6 +473,35 @@ fn macro_generated_function_has_no_declaration_to_locate() {
     assert_eq!(inline_module_of(Some(&file), "sweep", at), None);
 }
 
+/// R55-MR1-L1: a function a macro invocation generates inside a fn body is
+/// nested (no `crate::module::function` path), so it is rejected rather than
+/// scheduled as a same-named module-level job; the same invocation at module
+/// level stays a free function.
+#[test]
+fn macro_generated_fn_inside_a_fn_body_is_not_a_free_function() {
+    let content = "macro_rules! job { ($n:ident) => { #[cron(\"0 * * * * *\")] pub async fn $n() {} } }\npub fn main() { job!(sweep); }\npub mod a { job!(sweep); }\n";
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("jobs.rs");
+    std::fs::write(&file, content).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let file = file.display().to_string();
+    let item: syn::ItemFn = syn::parse_quote!(
+        pub async fn sweep() {}
+    );
+    // `sweep` starts at column 21 of `pub fn main() { job!(sweep); }`.
+    let in_main = LineColumn {
+        line: 2,
+        column: 21,
+    };
+    // `sweep` starts at column 17 of `pub mod a { job!(sweep); }`.
+    let in_mod = LineColumn {
+        line: 3,
+        column: 17,
+    };
+    assert!(check_free_function(Some(&file), &item, in_main).is_err());
+    assert!(check_free_function(Some(&file), &item, in_mod).is_ok());
+}
+
 /// R52-MR5-M1: a macro-generated function takes the module its invocation sits
 /// in, so `mod a` and `mod b` jobs of one `macro_rules!` are told apart.
 #[rstest::rstest]

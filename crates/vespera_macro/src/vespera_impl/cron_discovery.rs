@@ -54,13 +54,6 @@ use module_index::ModuleIndex;
 /// name alone and the parse decides what is a job.
 const CRON_ATTR_MARKER: &str = "cron";
 
-/// Substrings of a use item that brings a name of the parent or the crate root
-/// into a module: a glob (`use super::*;`, `use crate::*;`) or a single name
-/// (`use super::job;`, round-45 R45-MR5-M1). Such a file may use a cron alias of
-/// its enclosing module without spelling `cron` itself (see
-/// [`CronImports::inheriting`]), so it is parsed too.
-const PARENT_IMPORT_MARKERS: [&str; 3] = ["::*", "use super::", "use crate::"];
-
 /// Build the cron job list for one `vespera!` expansion: the storage entries
 /// first (unchanged order), then any job the module-tree scan finds that the
 /// storage does not cover yet.
@@ -730,12 +723,13 @@ struct CachedSummary(Option<std::rc::Rc<FileSummary>>);
 
 fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
     file_cache::derived(file, |content| {
-        let collect_jobs = content.contains(CRON_ATTR_MARKER)
-            || PARENT_IMPORT_MARKERS
-                .iter()
-                .any(|marker| content.contains(marker));
+        // A file that imports a name (`use super::job;`, a glob, or a `use` split
+        // over lines) may use a cron alias of its enclosing module without
+        // spelling `cron` itself (see [`CronImports::inheriting`]), so every `use`
+        // keyword is parsed, whatever whitespace follows it (R55-MR5-L1).
+        let collect_jobs = content.contains(CRON_ATTR_MARKER) || content.contains("use");
         CachedSummary(
-            (content.contains("mod") || content.contains("use ") || collect_jobs)
+            (content.contains("mod") || collect_jobs)
                 .then(|| syn::parse_file(content).ok())
                 .flatten()
                 .map(|ast| {
