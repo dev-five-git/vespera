@@ -151,6 +151,28 @@ fn wire_byte_array<'local>(
     Ok(env.byte_array_from_slice(bytes)?.into())
 }
 
+/// The final header `byte[]` of a streaming symbol whose response bytes may
+/// already be in the Java `OutputStream`.  When `delivered` is set, a failed
+/// allocation (typically OOM) cannot become a clean `500` any more, so it is
+/// the documented mid-body abort (`VesperaStreamAbortedException`, an
+/// `IOException`) with the response truncated; the pending allocation error
+/// is cleared first.  Before any byte was delivered the error propagates to
+/// the enclosing guard as before.
+fn tail_wire_array<'local>(
+    env: &mut jni::Env<'local>,
+    bytes: &[u8],
+    delivered: bool,
+) -> jni::errors::Result<JObject<'local>> {
+    match wire_byte_array(env, bytes) {
+        Err(_) if delivered => {
+            clear_pending_exception(env);
+            throw_streaming_abort(env, AbortReason::BodyAborted);
+            Ok(JObject::null())
+        }
+        other => other,
+    }
+}
+
 /// Canonical `500` wire response for a failed streaming setup, ready to
 /// return from a streaming symbol's `let ... else` arm.
 ///
@@ -540,7 +562,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
                         throw_streaming_abort(env, AbortReason::BodyAborted);
                         Ok(JObject::null())
                     }
-                    Some((header_bytes, _)) => wire_byte_array(env, &header_bytes),
+                    Some((header_bytes, _)) => {
+                        tail_wire_array(env, &header_bytes, delivered.load(Ordering::Acquire))
+                    }
                 }
             },
         )?;
@@ -683,7 +707,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 match outcome {
                     None => wire_byte_array(env, &runtime_unavailable_wire()),
                     Some(vespera_inprocess::StreamOutcome::Complete) => {
-                        wire_byte_array(env, &captured_header)
+                        tail_wire_array(env, &captured_header, delivered.load(Ordering::Acquire))
                     }
                     // Failed before any response byte reached Java: a clean
                     // error response is still possible.

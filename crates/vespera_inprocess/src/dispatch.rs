@@ -165,7 +165,10 @@ fn case_variant_headers_envelope(name: &str) -> ResponseEnvelope {
     ResponseEnvelope {
         status: 400,
         headers: BTreeMap::new(),
-        body: format!("duplicate header `{name}`: names differing only in case"),
+        body: format!(
+            "duplicate header `{}`: names differing only in case",
+            crate::bounded::echo_prefix(name)
+        ),
         metadata: ResponseMetadata::current(),
     }
 }
