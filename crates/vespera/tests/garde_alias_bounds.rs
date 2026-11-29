@@ -188,3 +188,32 @@ fn unreachable_fractional_bounds_pass_absent_optional_fields() {
         ["above: lower than 300.5", "below: greater than -0.5"]
     );
 }
+
+#[derive(Schema, serde::Deserialize)]
+#[allow(dead_code)]
+struct FloatAliasPastTwoPow53 {
+    // Past 2^53 the literal rounds to ...992 in `f64`, but the document states
+    // the outward-rounded ...994; the runtime bound must admit that documented
+    // value, as it does for an integer alias.
+    #[schema(value_type = f64, maximum = 9_007_199_254_740_993)]
+    ratio: Ratio,
+    #[schema(value_type = f64, minimum = -9_007_199_254_740_993)]
+    offset: Ratio,
+}
+
+/// An integer-literal bound on a float alias loosens to the documented `f64`
+/// (the rounded `...994` one ulp above the literal's `f64` `...992`).
+#[test]
+fn float_alias_literal_past_2_pow_53_admits_the_documented_bound() {
+    let valid = |ratio, offset| FloatAliasPastTwoPow53 { ratio, offset }.validate().is_ok();
+    assert!(valid(9_007_199_254_740_994.0, 0.0), "documented maximum");
+    assert!(valid(-9_007_199_254_740_994.0, 0.0), "documented minimum");
+    assert!(
+        !valid(9_007_199_254_740_996.0, 0.0),
+        "past the documented maximum"
+    );
+    assert!(
+        !valid(0.0, -9_007_199_254_740_996.0),
+        "past the documented minimum"
+    );
+}

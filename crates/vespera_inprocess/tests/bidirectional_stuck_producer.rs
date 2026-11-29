@@ -18,7 +18,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use vespera_inprocess::{
-    RequestChunk, dispatch_bidirectional_streaming_closing, register_app_named,
+    REQUEST_PRODUCER_JOIN_GRACE, RequestChunk, dispatch_bidirectional_streaming_closing,
+    register_app_named,
 };
 
 const APP: &str = "bidirectional_stuck_producer";
@@ -113,7 +114,7 @@ async fn a_producer_blocked_on_an_unpolled_body_exits_once_the_dispatch_finished
     assert_eq!(status(&header), 200);
     assert_eq!(response, b"parked");
     assert!(
-        elapsed < Duration::from_millis(1500),
+        elapsed < REQUEST_PRODUCER_JOIN_GRACE,
         "the dispatch did not wait out the join grace: {elapsed:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(5);

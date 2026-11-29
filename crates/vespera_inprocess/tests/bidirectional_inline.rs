@@ -307,7 +307,7 @@ async fn spawned_dispatch_never_pulls_inline() {
 fn current_thread_block_on_never_pulls_inline() {
     ensure();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -350,9 +350,19 @@ fn current_thread_block_on_never_pulls_inline() {
             .count();
         done_tx.send((got_status, body, inline)).unwrap();
     });
-    let (got_status, body, inline) = done_rx
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("an inline pull hung the current-thread runtime");
+    // A timeout is a hang; a disconnect means the worker panicked before it
+    // sent its result, so its panic payload is what the test reports.
+    let (got_status, body, inline) = match done_rx.recv_timeout(std::time::Duration::from_secs(30))
+    {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("an inline pull hung the current-thread runtime")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(()) => panic!("the worker exited without sending its result"),
+        },
+    };
     assert_eq!(got_status, 200);
     assert_eq!(body, b"qqqqqqq");
     assert_eq!(
