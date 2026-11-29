@@ -34,7 +34,8 @@ parser/schema/
 ├── mod.rs                          # Re-exports the schema public API
 ├── type_schema.rs + type_schema/   # Type → SchemaRef
 │                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
-│                                   #   tests_instances,tests_path_keyword,time_schemas,tuple_schema}.rs, generic_instances.rs, nullable.rs}
+│                                   #   tests_groups,tests_instances,tests_path_keyword,tests_projection,time_schemas,tuple_schema,
+│                                   #   unsigned_int}.rs, generic_instances.rs, nullable.rs}
 ├── struct_schema.rs + struct_schema/ # Struct → JSON Schema
 │                                   #   struct_schema/{flatten.rs + flatten/tests.rs, tests, tests_option_output, tests_ref_escape, tests_serde_fidelity,
 │                                   #   tests_transparent,tests_wire_names,tests_wire_override}.rs

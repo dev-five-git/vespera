@@ -50,9 +50,9 @@ pub(super) fn decimal_schema() -> SchemaRef {
 pub fn is_std_duration_path(path: &syn::Path) -> bool {
     let segments = &path.segments;
     segments.len() == 3
-        && (segments[0].ident == "std" || segments[0].ident == "core")
-        && segments[1].ident == "time"
-        && segments[2].ident == "Duration"
+        && (segments[0].ident.unraw() == "std" || segments[0].ident.unraw() == "core")
+        && segments[1].ident.unraw() == "time"
+        && segments[2].ident.unraw() == "Duration"
 }
 
 /// Schema of a `Duration`, chosen from how its path is spelled.
@@ -135,10 +135,10 @@ pub(super) fn duration_schema(path: &syn::Path) -> SchemaRef {
 pub fn is_chrono_time_delta_path(path: &syn::Path) -> bool {
     let segments = &path.segments;
     segments.len() > 1
-        && segments[0].ident == "chrono"
-        && segments
-            .last()
-            .is_some_and(|last| last.ident == "Duration" || last.ident == "TimeDelta")
+        && segments[0].ident.unraw() == "chrono"
+        && segments.last().is_some_and(|last| {
+            last.ident.unraw() == "Duration" || last.ident.unraw() == "TimeDelta"
+        })
 }
 
 /// chrono 0.4's `TimeDelta` serde impl writes the tuple `(secs, nanos)` with

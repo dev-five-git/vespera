@@ -144,11 +144,43 @@ fn declares_projection(bound: &syn::Path, projection: &syn::Ident) -> bool {
     })
 }
 
+/// Whether `bound` is a trait whose associated types [`KNOWN_PROJECTIONS`]
+/// lists, or one of the std traits that declare none (the markers and derives
+/// a bound list usually carries next to the trait that declares a projection).
+fn is_known_trait(bound: &syn::Path) -> bool {
+    const STD_TRAITS: &[&str] = &[
+        "Clone",
+        "Copy",
+        "Debug",
+        "Default",
+        "Send",
+        "Sync",
+        "Sized",
+        "Unpin",
+        "PartialEq",
+        "Eq",
+        "PartialOrd",
+        "Ord",
+        "Hash",
+        "Display",
+        "Error",
+        "Serialize",
+        "Deserialize",
+    ];
+    bound.segments.last().is_some_and(|trait_segment| {
+        STD_TRAITS.contains(&trait_segment.ident.to_string().as_str())
+            || KNOWN_PROJECTIONS
+                .iter()
+                .any(|(name, _)| trait_segment.ident == *name)
+    })
+}
+
 /// The bound a projection `param::projection` is qualified by, out of the
 /// `bounds` of `param`: the only bound when there is one, else the only bound
-/// declaring `projection` (see [`KNOWN_PROJECTIONS`]). `Ok(None)` without any
-/// bound; an error when several bounds could declare it, asking for the
-/// qualified form.
+/// declaring `projection` (see [`KNOWN_PROJECTIONS`]). When no bound is in
+/// that table, the only bound that is not a well-known std trait is the one
+/// (`T: Clone + Tr` with `Tr::Out`). `Ok(None)` without any bound; an error
+/// when several bounds could declare it, asking for the qualified form.
 fn bound_of_projection<'a>(
     bounds: &'a [syn::Path],
     param: &syn::Ident,
@@ -158,13 +190,21 @@ fn bound_of_projection<'a>(
         [] => Ok(None),
         [only] => Ok(Some(only)),
         _ => {
-            let mut declaring = bounds
+            let declared = bounds
                 .iter()
-                .filter(|bound| declares_projection(bound, projection));
-            let first = declaring.next();
-            let declared = first.is_some();
-            if let (Some(bound), None) = (first, declaring.next()) {
-                return Ok(Some(bound));
+                .any(|bound| declares_projection(bound, projection));
+            let candidates: Vec<&'a syn::Path> = bounds
+                .iter()
+                .filter(|bound| {
+                    if declared {
+                        declares_projection(bound, projection)
+                    } else {
+                        !is_known_trait(bound)
+                    }
+                })
+                .collect();
+            if let [only] = candidates.as_slice() {
+                return Ok(Some(*only));
             }
             let traits = bounds
                 .iter()
@@ -680,6 +720,20 @@ mod tests {
         "Vec<u8>",
         "<Vec<u8> as Iterator>::Item"
     )]
+    // No bound is in the std table: the one bound that is not a std marker is
+    // the trait the projection names (a user trait with `type Out`).
+    #[case::std_marker_then_user_trait(
+        "struct Wrap<T: Clone + Tr> { x: T::Out }",
+        "T::Out",
+        "Foo",
+        "<Foo as Tr>::Out"
+    )]
+    #[case::user_trait_then_std_marker(
+        "struct Wrap<T: Tr + Send> { x: T::Out }",
+        "T::Out",
+        "Foo",
+        "<Foo as Tr>::Out"
+    )]
     fn projection_is_qualified_by_the_bound_declaring_it(
         #[case] src: &str,
         #[case] projection: &str,
@@ -706,6 +760,13 @@ mod tests {
     #[rstest]
     #[case::no_bound_declares(
         "struct Wrap<T: Clone + Deref> { x: T::Out }",
+        "T::Out",
+        "no bound of `T` declares `Out`"
+    )]
+    // Two bounds that are not std traits: neither can be told apart from the
+    // other, so the qualified form is asked for.
+    #[case::two_user_traits(
+        "struct Wrap<T: Tr + Other> { x: T::Out }",
         "T::Out",
         "no bound of `T` declares `Out`"
     )]

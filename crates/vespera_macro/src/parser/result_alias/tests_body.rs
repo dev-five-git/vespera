@@ -63,13 +63,18 @@ fn expands_aliases_inside_json_bodies(
     assert_eq!(expand_return(file_src, ret), expected);
 }
 
-/// The gate reads the source file for an alias that is only a `Json` body.
+/// The gate reads the source file for an alias that is only a `Json` body, and
+/// for a wrapper name itself (`Html<Page>`, `Response<User>`): a user
+/// `type Html<T>` in scope is what that name means, so only the file tells
+/// whether there is one. A plain name with no alias position is not gated.
 #[rstest]
 #[case::json_body("-> Json<UserList>", true)]
 #[case::json_in_result("-> Result<Json<UserList>, AppError>", true)]
 #[case::json_of_builtin("-> Json<u8>", true)]
 #[case::form_body("-> Form<UserList>", true)]
-#[case::html_body("-> Html<Page>", false)]
+#[case::html_body("-> Html<Page>", true)]
+#[case::axum_response_name("-> Response<User>", true)]
+#[case::no_alias_position("-> ()", false)]
 fn gate_follows_json_bodies(#[case] ret: &str, #[case] expected: bool) {
     let sig: syn::Signature = syn::parse_str(&format!("fn handler() {ret}")).unwrap();
     assert_eq!(needs_alias_expansion(&sig), expected);
