@@ -314,6 +314,23 @@ fn production_twin_non_schema_extractor_is_flagged() {
     false
 )]
 #[case::other_method_ignored("#[route(put)] pub fn handler(Json(l): Json<Local>) {}", "get", false)]
+// A brace-form `headers` entry is not a `Meta`: the method is still read from
+// the entries around it (before or after the group).
+#[case::brace_headers_before_method(
+    "#[route(post, headers = [{ name = \"X-Trace-Id\", required = true }])] pub fn handler(Json(l): Json<Local>) {}",
+    "post",
+    true
+)]
+#[case::brace_headers_after_method(
+    "#[route(headers = [{ name = \"X-Trace-Id\", required = true }], post)] pub fn handler(Json(l): Json<Local>) {}",
+    "post",
+    true
+)]
+#[case::brace_headers_other_method_ignored(
+    "#[route(put, headers = [{ name = \"X-Trace-Id\", required = true }])] pub fn handler(Json(l): Json<Local>) {}",
+    "post",
+    false
+)]
 fn route_attribute_spellings_pick_the_handler(
     #[case] handler: &str,
     #[case] method: &str,

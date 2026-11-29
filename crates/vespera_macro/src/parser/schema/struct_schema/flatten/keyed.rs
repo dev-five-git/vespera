@@ -2,8 +2,11 @@
 //! outer `deny_unknown_fields` (sidecar of `flatten`).
 //!
 //! serde takes ONE variant key of the enum and leaves every other key of the
-//! buffer to the outer struct, which rejects it. A flattened `Option` that
-//! fails is `None` (its keys are then all left over), so the variant payloads
+//! buffer to the outer struct, which rejects it. serde takes a variant's entry
+//! before it parses that variant's payload, so a failing payload claims its
+//! key and the `Option` is `None` with that key consumed (the object is
+//! accepted). Only a body with no variant key at all leaves the buffer
+//! unchanged, and then the outer deny rejects its keys. The variant payloads
 //! stay lenient; what must stay exclusive is the key count: zero keys or one,
 //! never two. A lenient `anyOf [oneOf [..], {}]` would accept every key
 //! combination through its `{}` branch.

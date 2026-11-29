@@ -4,8 +4,10 @@
 //! path is resolved to its module the way a `use` tree is (`crate`, `self`,
 //! `super` chains), then checked like an imported type. A head that is a
 //! route-module alias bound by a `use` item (`use crate::routes::other;`,
-//! `use super::other as o;`) resolves through that alias. Bare and `self::`
-//! names in the route's own module stay with the local-type check.
+//! `use super::other as o;`) resolves through that alias. A `self::` path is
+//! resolved the same way (`self::Bar` names the route module's own `Bar`, the
+//! same declaration a `crate::` path to it reaches). A bare name, with no
+//! prefix, stays with the local-type check.
 
 use std::collections::{HashMap, HashSet};
 

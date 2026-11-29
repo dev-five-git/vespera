@@ -1,0 +1,103 @@
+---
+source: crates/vespera_macro/src/parser/schema/struct_schema/tests_serde_fidelity.rs
+expression: both_views(src)
+---
+struct Req { id: u8, #[serde(flatten)] mode: Option<Mode> }
+response: {
+  "allOf": [
+    {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "On": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "On"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "off": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "off"
+              ]
+            }
+          ]
+        },
+        {}
+      ]
+    }
+  ]
+}
+request: {
+  "allOf": [
+    {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "On": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "On"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "off": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "off"
+              ]
+            }
+          ]
+        },
+        {}
+      ]
+    }
+  ]
+}
