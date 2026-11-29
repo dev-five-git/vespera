@@ -75,17 +75,12 @@ pub(in crate::parser) fn path_extractor_parameters(
             .iter()
             .enumerate()
             .map(|(idx, name)| {
-                let schema =
-                    tuple
-                        .elems
-                        .get(offset + idx)
-                        .map_or_else(string_path_schema, |elem| {
-                            parse_type_to_schema_ref(
-                                segment_type(elem),
-                                known_schemas,
-                                struct_definitions,
-                            )
-                        });
+                let schema = tuple
+                    .elems
+                    .get(offset + idx)
+                    .map_or_else(string_path_schema, |elem| {
+                        segment_schema(elem, known_schemas, struct_definitions)
+                    });
                 path_parameter(name, schema)
             })
             .collect();
@@ -114,11 +109,7 @@ fn path_parameters_from(
             .map(|name| {
                 path_parameter(
                     name,
-                    parse_type_to_schema_ref(
-                        segment_type(element),
-                        known_schemas,
-                        struct_definitions,
-                    ),
+                    segment_schema(element, known_schemas, struct_definitions),
                 )
             })
             .collect();
@@ -237,6 +228,31 @@ fn segment_type(ty: &Type) -> &Type {
     unwrap_option(ty)
 }
 
+/// The schema of one path segment of type `ty`, for the positions that read a
+/// type (tuple elements, collection elements, a bare `Path<T>`).
+fn segment_schema(
+    ty: &Type,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> SchemaRef {
+    unknown_segment_as_string(parse_type_to_schema_ref(
+        segment_type(ty),
+        known_schemas,
+        struct_definitions,
+    ))
+}
+
+/// A segment whose type has no known shape documents `{}` (any value), which
+/// a path segment never is: it becomes the string placeholder. An explicit
+/// `#[schema(any)]` is the caller's to keep (see [`typed_field_schema`]).
+fn unknown_segment_as_string(schema: SchemaRef) -> SchemaRef {
+    if is_any_value_schema(&schema) {
+        string_path_schema()
+    } else {
+        schema
+    }
+}
+
 /// The schema of a path struct field as serde reads it, with the
 /// `#[schema(..)]` / `#[garde(..)]` rules a validated path enforces.
 fn typed_field_schema(
@@ -252,13 +268,19 @@ fn typed_field_schema(
     if let Some(value_type) = constraints.value_type.as_mut() {
         value_type.0 = segment_type(&value_type.0).clone();
     }
-    let mut schema = field_schema_ref(
+    let schema = field_schema_ref(
         &field,
         &constraints,
         SerdeSide::Deserialize,
         known_schemas,
         struct_definitions,
     );
+    // `#[schema(any)]` decides the field's schema, so its `{}` stays.
+    let mut schema = if constraints.any_decides() {
+        schema
+    } else {
+        unknown_segment_as_string(schema)
+    };
     apply_field_rules(&mut schema, &field, &constraints);
     schema
 }
@@ -374,14 +396,10 @@ fn single_segment_parameter(
     known_schemas: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
 ) -> Parameter {
-    let schema =
-        parse_type_to_schema_ref(segment_type(inner_ty), known_schemas, struct_definitions);
-    let schema = if is_any_value_schema(&schema) {
-        string_path_schema()
-    } else {
-        schema
-    };
-    path_parameter(name, schema)
+    path_parameter(
+        name,
+        segment_schema(inner_ty, known_schemas, struct_definitions),
+    )
 }
 
 pub(super) fn parse_bare_path_parameter(
@@ -491,6 +509,49 @@ mod tests {
                 if s.schema_type == Some(vespera_core::schema::SchemaType::String)),
             "unknown segment type must be a string, got {:?}",
             param.schema
+        );
+    }
+
+    /// A segment whose type has no known shape (another crate's `OrgId`) is the
+    /// string placeholder in every position that reads a type, like a bare
+    /// `Path<OrgId>`: `{}` accepts any value, a path segment never does. An
+    /// explicit `#[schema(any)]` on a struct field still documents `{}`.
+    #[test]
+    fn unknown_segment_types_fall_back_to_string() {
+        let defs = HashMap::from([
+            (
+                "Ids",
+                "pub struct Ids { pub org: OrgId, #[schema(any)] pub raw: OrgId }",
+            ),
+            ("Pair", "pub struct Pair(OrgId, u32);"),
+        ]);
+        let documented = |ty: syn::Type, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            super::path_extractor_parameters(&ty, &names, &HashSet::new(), &defs)
+                .into_iter()
+                .map(|p| match p.schema {
+                    Some(vespera_core::schema::SchemaRef::Inline(s)) => (p.name, s.schema_type),
+                    other => panic!("unexpected schema {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let string = Some(vespera_core::schema::SchemaType::String);
+        let integer = Some(vespera_core::schema::SchemaType::Integer);
+        assert_eq!(
+            documented(syn::parse_quote!((OrgId, u32)), &["org", "id"]),
+            vec![("org".to_string(), string), ("id".to_string(), integer)]
+        );
+        assert_eq!(
+            documented(syn::parse_quote!(Vec<OrgId>), &["a", "b"]),
+            vec![("a".to_string(), string), ("b".to_string(), string)]
+        );
+        assert_eq!(
+            documented(syn::parse_quote!(Ids), &["org", "raw"]),
+            vec![("org".to_string(), string), ("raw".to_string(), None)]
+        );
+        assert_eq!(
+            documented(syn::parse_quote!(Pair), &["a", "b"]),
+            vec![("a".to_string(), string), ("b".to_string(), integer)]
         );
     }
 

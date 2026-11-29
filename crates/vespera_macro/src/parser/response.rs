@@ -287,6 +287,16 @@ fn last_ident_is(ty: &Type, ident: &str) -> bool {
         if type_path.path.segments.last().is_some_and(|seg| seg.ident == ident))
 }
 
+/// `Form<T>` with its payload argument: axum's form wrapper. A bare `Form`
+/// names some other type (a user struct with its own `IntoResponse`), so it is
+/// not one.
+fn is_form_wrapper(ty: &Type) -> bool {
+    matches!(ty, Type::Path(type_path)
+        if type_path.path.segments.last().is_some_and(|seg| seg.ident == "Form"
+            && matches!(&seg.arguments, syn::PathArguments::AngleBracketed(args)
+                if args.args.iter().any(|arg| matches!(arg, syn::GenericArgument::Type(_))))))
+}
+
 /// The response `Content-Type` for a body of the given original (pre-`unwrap_json`)
 /// type, or `None` when the body is opaque (no `content` is documented):
 /// bare strings are `text/plain`, `Html<T>` is `text/html`, `Sse<S>` is
@@ -302,7 +312,7 @@ fn body_content_type(ty: &Type, shadows: Shadows<'_>) -> Option<&'static str> {
         Some(TEXT_HTML)
     } else if last_ident_is(ty, "Sse") && !shadows.names_user_type(ty) {
         Some(EVENT_STREAM)
-    } else if last_ident_is(ty, "Form") && !shadows.names_user_type(ty) {
+    } else if is_form_wrapper(ty) && !shadows.names_user_type(ty) {
         Some(FORM_URLENCODED)
     } else if is_bytes_like(ty) && !shadows.names_user_type(ty) {
         Some(OCTET_STREAM)
@@ -368,8 +378,11 @@ fn is_unresolved_named_type(
 ) -> bool {
     crate::schema_macro::type_utils::last_path_segment(ty).is_some_and(|segment| {
         let ident = segment.ident.to_string();
+        // A bare `Form` is not axum's wrapper (see `is_form_wrapper`).
+        let response_wrapper =
+            RESPONSE_IDENTS.contains(&ident.as_str()) && (ident != "Form" || is_form_wrapper(ty));
         !(is_builtin_openapi_type(&ident)
-            || RESPONSE_IDENTS.contains(&ident.as_str())
+            || response_wrapper
             || known_schemas.contains(ident.as_str())
             || struct_definitions.contains_key(ident.as_str()))
     })

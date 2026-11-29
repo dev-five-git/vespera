@@ -538,7 +538,8 @@ fn parse_type_impl(
                 "f32" => Some(number_with_format("float")),
                 "f64" => Some(number_with_format("double")),
                 // `rust_decimal` serializes `Decimal` as a JSON *string* (to
-                // preserve precision), so the wire type is string, not number.
+                // preserve precision) with its default features, so the wire type
+                // is string, not number (its `serde-float` feature writes a number).
                 // Its default `Deserialize` (`deserialize_any`, without the
                 // `serde-str` feature) also reads a JSON number, so the
                 // request view accepts either.

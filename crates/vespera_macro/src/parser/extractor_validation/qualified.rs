@@ -49,13 +49,13 @@ fn collect_module_aliases(
             segments.pop();
         }
         syn::UseTree::Name(name) => {
-            bind_route_module(segments, &name.ident, &name.ident, route_module_files, out);
+            bind_route_module(segments, &name.ident, None, route_module_files, out);
         }
         syn::UseTree::Rename(rename) => {
             bind_route_module(
                 segments,
                 &rename.ident,
-                &rename.rename,
+                Some(&rename.rename),
                 route_module_files,
                 out,
             );
@@ -69,19 +69,27 @@ fn collect_module_aliases(
     }
 }
 
-/// Record `bound` as an alias of `segments::ident` when that path is a route
-/// module (a type or any other item at that path is not).
+/// Record the name bound by a use-tree leaf (`rename` when renamed, else the
+/// leaf's own name) as an alias of `segments::ident` when that path is a route
+/// module (a type or any other item at that path is not). A `self` leaf
+/// (`use crate::routes::other::{self};`) names the group's own module
+/// `segments`, bound under that module's last segment.
 fn bind_route_module(
     segments: &[String],
     ident: &syn::Ident,
-    bound: &syn::Ident,
+    rename: Option<&syn::Ident>,
     route_module_files: &HashMap<&str, &str>,
     out: &mut HashMap<String, Vec<String>>,
 ) {
     let mut module = segments.to_vec();
-    module.push(ident.to_string());
+    let leaf_name = if ident == "self" {
+        module.last().cloned().unwrap_or_default()
+    } else {
+        module.push(ident.to_string());
+        ident.to_string()
+    };
     if route_module_files.contains_key(module.join("::").as_str()) {
-        out.insert(bound.to_string(), module);
+        out.insert(rename.map_or(leaf_name, ToString::to_string), module);
     }
 }
 

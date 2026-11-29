@@ -778,6 +778,9 @@ fn media_shape(
 #[case::reference_to_non_path("-> &'static (i32, i32)", "200", Some(("application/json", SchemaType::Array, None)))]
 // axum's `Form<T>` answers `application/x-www-form-urlencoded` with its payload.
 #[case::form_body("-> Form<i32>", "200", Some(("application/x-www-form-urlencoded", SchemaType::Integer, Some("int32"))))]
+// A bare `Form` is some other type (a user struct with its own `IntoResponse`),
+// not axum's wrapper: description only.
+#[case::bare_form_is_unresolved("-> Form", "200", None)]
 fn opaque_and_raw_bodies(
     #[case] return_type: &str,
     #[case] status: &str,

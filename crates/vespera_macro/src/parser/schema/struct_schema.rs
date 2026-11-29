@@ -154,13 +154,21 @@ fn parse_struct_body(
                     .unwrap_or_else(|| strip_raw_prefix_owned(struct_item.ident.to_string()));
                 // A field already named like the tag keeps its own schema
                 // and its single `required` entry (serde writes the key
-                // twice, so the field's value is the one a reader keeps).
-                fields.properties.entry(tag.clone()).or_insert_with(|| {
-                    SchemaRef::Inline(Box::new(Schema {
-                        r#enum: Some(vec![serde_json::Value::String(serde_name)]),
-                        ..Schema::string()
-                    }))
+                // twice, so the field's value is the one a reader keeps). A
+                // flattened member that carries the key itself (its own
+                // `kind`) replaces the placeholder the same way: serde writes
+                // the flattened value after the tag, and a reader keeps it.
+                let flattened_has_tag = fields.flattened.iter().any(|part| {
+                    matches!(part, FlatPart::Known { parts, .. } if parts.properties.contains_key(&tag))
                 });
+                if !flattened_has_tag {
+                    fields.properties.entry(tag.clone()).or_insert_with(|| {
+                        SchemaRef::Inline(Box::new(Schema {
+                            r#enum: Some(vec![serde_json::Value::String(serde_name)]),
+                            ..Schema::string()
+                        }))
+                    });
+                }
                 if !fields.required.contains(&tag) {
                     fields.required.insert(0, tag);
                 }

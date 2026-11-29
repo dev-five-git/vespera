@@ -66,6 +66,24 @@ fn struct_tag(#[case] name: &str, #[case] src: &str) {
     );
 }
 
+/// A flattened member that carries the tag key itself (its own `kind: u8`)
+/// documents that key: serde writes the tag, then the flattened value, which a
+/// reader keeps, so the `"Ev"` placeholder must not shadow it.
+#[test]
+fn flattened_member_named_like_the_tag_replaces_the_placeholder() {
+    let item: syn::ItemStruct = syn::parse_str(
+        r#"#[serde(tag = "kind")] struct Ev { id: u32, #[serde(flatten)] meta: Meta }"#,
+    )
+    .unwrap();
+    let known = HashSet::from(["Meta".to_string()]);
+    let defs = HashMap::from([("Meta".to_string(), "struct Meta { kind: u8 }".to_string())]);
+    let schema = parse_struct_to_schema(&item, &known, &defs);
+    insta::assert_snapshot!(
+        "struct_tag_flatten_member_named_like_tag",
+        serde_json::to_string_pretty(&schema).unwrap()
+    );
+}
+
 /// Multipart form field names: the request view uses the `Multipart`
 /// derive's order (`form_data(field_name)` > deserialize-side serde rename >
 /// deserialize-side `rename_all`). The response view keeps serde's
