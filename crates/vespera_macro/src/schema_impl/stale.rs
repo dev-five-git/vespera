@@ -212,7 +212,9 @@ fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: 
         Scope::File => items.to_vec(),
         Scope::Module => module_own_items(items, chain),
     };
-    super::count_named(&scoped, ident).1 > 0
+    // The generators of the whole file, not of the module: a top-level
+    // `macro_rules!` is visible inside `mod first`, which invokes it (R52-SM0-L1).
+    super::count_named_with(&scoped, ident, &super::generator_names(items)).1 > 0
 }
 
 /// Remember the current fingerprint of `identity`'s file and item module.

@@ -603,3 +603,55 @@ fn std_prelude_size_and_align_fns_are_not_judged() {
     .unwrap();
     assert_eq!(unresolved::unresolved_at_call_site(&dto, None), None);
 }
+
+/// R52-SMC3-L1: two DTOs of one module whose names only overlap once the
+/// field is Pascal-cased (`Order` + `billing_address`, `OrderBilling` +
+/// `address`) get distinct relation wrappers and proxies.
+#[test]
+fn relation_wrappers_of_overlapping_dto_names_are_distinct() {
+    let storage = HashMap::from([(
+        "AddressCard".to_string(),
+        StructMetadata::new(
+            "AddressCard".to_string(),
+            "pub struct AddressCard { pub id: i32 }".to_string(),
+        ),
+    )]);
+    let rel_info = RelationFieldInfo {
+        field_name: syn::Ident::new("billing_address", proc_macro2::Span::call_site()),
+        relation_type: "HasOne".to_string(),
+        schema_path: quote!(crate::models::address::Schema),
+        is_optional: true,
+        inline_type_info: None,
+        relation_enum: None,
+        fk_column: None,
+        fk_optional: true,
+        fk_to: None,
+        via_rel: None,
+        adapter: false,
+    };
+    let adapter = syn::Ident::new("AddressCard", proc_macro2::Span::call_site());
+    let first = syn::Ident::new("Order", proc_macro2::Span::call_site());
+    let second = syn::Ident::new("OrderBilling", proc_macro2::Span::call_site());
+
+    let (first_ty, first_helpers) = maybe_generate_same_file_relation_override(
+        &first,
+        "billing_address",
+        &adapter,
+        &rel_info,
+        &storage,
+        true,
+    )
+    .unwrap();
+    let (second_ty, second_helpers) = maybe_generate_same_file_relation_override(
+        &second, "address", &adapter, &rel_info, &storage, true,
+    )
+    .unwrap();
+
+    assert_ne!(first_ty.to_string(), second_ty.to_string());
+    let first_names = first_helpers.to_string();
+    let second_names = second_helpers.to_string();
+    assert!(first_names.contains(&first_ty.to_string()));
+    assert!(second_names.contains(&second_ty.to_string()));
+    assert!(!second_names.contains(&first_ty.to_string()));
+    assert!(!first_names.contains(&second_ty.to_string()));
+}

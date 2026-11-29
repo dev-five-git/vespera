@@ -195,7 +195,7 @@ fn explicit_relation_adapter_generates_override_field_and_helper() {
 
     let (tokens, _) = generate_schema_type_code(&input, &storage).unwrap();
     let output = tokens.to_string();
-    assert!(output.contains("pub user : __VesperaArticleUserRelation"));
+    assert!(output.contains("pub user : __Vespera7_Article_user_Relation"));
     assert!(output.contains("impl From < Option <"));
 }
 

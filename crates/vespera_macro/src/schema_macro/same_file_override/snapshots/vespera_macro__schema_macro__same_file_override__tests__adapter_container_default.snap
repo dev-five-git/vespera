@@ -5,8 +5,8 @@ expression: "prettyplease::unparse(&file)"
 #[derive(serde::Serialize, vespera::Schema)]
 #[serde(transparent)]
 #[schema(ref = "UserInArticle", nullable)]
-struct __VesperaArticleResponseUserRelation(pub Option<UserInArticle>);
-impl Clone for __VesperaArticleResponseUserRelation {
+struct __Vespera15_ArticleResponse_user_Relation(pub Option<UserInArticle>);
+impl Clone for __Vespera15_ArticleResponse_user_Relation {
     fn clone(&self) -> Self {
         Self(
             self
@@ -20,7 +20,7 @@ impl Clone for __VesperaArticleResponseUserRelation {
         )
     }
 }
-impl Default for __VesperaArticleResponseUserRelation {
+impl Default for __Vespera15_ArticleResponse_user_Relation {
     fn default() -> Self {
         Self(None)
     }
@@ -28,12 +28,12 @@ impl Default for __VesperaArticleResponseUserRelation {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(default)]
-struct __VesperaArticleResponseUserProxy {
+struct __Vespera15_ArticleResponse_user_Proxy {
     id: i32,
     #[cfg(test)]
     name: String,
 }
-impl ::core::default::Default for __VesperaArticleResponseUserProxy {
+impl ::core::default::Default for __Vespera15_ArticleResponse_user_Proxy {
     fn default() -> Self {
         let dto: UserInArticle = <UserInArticle as ::core::default::Default>::default();
         Self {
@@ -43,13 +43,13 @@ impl ::core::default::Default for __VesperaArticleResponseUserProxy {
         }
     }
 }
-impl<'de> serde::Deserialize<'de> for __VesperaArticleResponseUserRelation {
+impl<'de> serde::Deserialize<'de> for __Vespera15_ArticleResponse_user_Relation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let proxy = <Option<
-            __VesperaArticleResponseUserProxy,
+            __Vespera15_ArticleResponse_user_Proxy,
         > as serde::Deserialize>::deserialize(deserializer)?;
         Ok(
             Self(
@@ -63,7 +63,8 @@ impl<'de> serde::Deserialize<'de> for __VesperaArticleResponseUserRelation {
         )
     }
 }
-impl From<Option<crate::models::user::Model>> for __VesperaArticleResponseUserRelation {
+impl From<Option<crate::models::user::Model>>
+for __Vespera15_ArticleResponse_user_Relation {
     fn from(source: Option<crate::models::user::Model>) -> Self {
         Self(
             source

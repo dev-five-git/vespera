@@ -627,7 +627,7 @@ async fn test_openapi_memo_detail_same_file_relation_adapter_schema() {
     );
     assert!(
         schemas
-            .get("__VesperaMemoDetailResponseUserRelation")
+            .get("__Vespera18_MemoDetailResponse_user_Relation")
             .is_none(),
         "Internal relation adapter should not appear in OpenAPI components"
     );

@@ -12,7 +12,6 @@ use super::field_attrs::field_cfgs;
 use super::file_cache;
 use super::seaorm::RelationFieldInfo;
 use super::transformation::{rebuild_serde_attrs, serde_key};
-use super::type_utils::snake_to_pascal_case;
 use crate::metadata::StructMetadata;
 
 mod adapter_ref;
@@ -441,14 +440,18 @@ pub(super) fn maybe_generate_same_file_relation_override(
     // is the proxy (`Self::default_name`: E0599): spelled with the DTO.
     super::instantiate::name_self_in_types(&mut dto_struct);
     super::transformation::name_self_in_paths(&mut dto_struct, &dto_ident.clone().into());
+    // The DTO name's length leads, then the DTO and the raw field name: the
+    // Pascal-cased field (`billing_address` and `a_b` / `AB`) and an
+    // unlengthed DTO (`OrderBilling` + `address` / `Order` + `billing_address`)
+    // gave one ident twice in a module (R52-SMC3-L1).
     let type_name = crate::parser::strip_raw_prefix_owned(new_type_name.to_string());
-    let field_pascal = snake_to_pascal_case(field_name);
+    let field = crate::parser::strip_raw_prefix_owned(field_name.to_string());
     let wrapper_ident = syn::Ident::new(
-        &format!("__Vespera{type_name}{field_pascal}Relation"),
+        &format!("__Vespera{}_{type_name}_{field}_Relation", type_name.len()),
         proc_macro2::Span::call_site(),
     );
     let proxy_ident = syn::Ident::new(
-        &format!("__Vespera{type_name}{field_pascal}Proxy"),
+        &format!("__Vespera{}_{type_name}_{field}_Proxy", type_name.len()),
         proc_macro2::Span::call_site(),
     );
     // B6: $ref the adapter DTO's own schema component (`schema_ref_name`, see
