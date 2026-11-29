@@ -1,6 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,12 +11,14 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.reactivestreams.Publisher;
@@ -280,10 +283,24 @@ class ProxyFailureLogTest {
         // The frame bound is a parameter (production: VesperaWireCodec.MAX_FRAME_BODY). A
         // declared length above it must be refused as readBody refuses one above the
         // built-in bound, not read whole.
-        ResponseStatusException refused = assertThrows(ResponseStatusException.class,
-                () -> VesperaProxyController.readBufferedBody(
-                        new ByteArrayInputStream(new byte[32]), 32, 100, 16));
+        AtomicBoolean read = new AtomicBoolean();
+        InputStream body = new ByteArrayInputStream(new byte[32]) {
+            @Override
+            public synchronized int read() {
+                read.set(true);
+                return super.read();
+            }
 
+            @Override
+            public synchronized int read(byte[] buffer, int offset, int length) {
+                read.set(true);
+                return super.read(buffer, offset, length);
+            }
+        };
+        ResponseStatusException refused = assertThrows(ResponseStatusException.class,
+                () -> VesperaProxyController.readBufferedBody(body, 32, 100, 16));
+
+        assertFalse(read.get(), "the refused body is never read");
         assertEquals(413, refused.getStatusCode().value());
         assertTrue(refused.getReason().contains("built-in 16-byte single-array bound"),
                 refused.getReason());

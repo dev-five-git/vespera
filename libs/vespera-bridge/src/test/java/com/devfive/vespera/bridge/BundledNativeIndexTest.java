@@ -110,10 +110,22 @@ class BundledNativeIndexTest {
      */
     @Test
     void knownPlatformProbesCoverEveryArchTheGradlePluginAccepts() {
-        Set<String> served = Set.of(
-                "native/linux-loongarch64/libdemo.so", "native/linux-arm-musl/libdemo.so",
-                "native/linux-x86/libdemo.so", "native/linux-ppc64/libdemo.so",
-                "native/linux-sparc/libdemo.so", "native/macos-x86_64/libdemo.so");
+        // The arches the Gradle plugin accepts (NativePlatform.LOADER_ARCHES), spelled out
+        // here rather than read from the production list, so dropping one fails this test.
+        List<String> arches = List.of(
+                "x86_64", "aarch64", "x86", "arm", "riscv64", "ppc64le", "ppc64", "s390x",
+                "loongarch64", "sparc", "sparcv9", "mips64el", "mips64", "mipsel", "mips");
+        Set<String> expected = new TreeSet<>();
+        for (String arch : arches) {
+            expected.add("linux-" + arch);
+            expected.add("linux-" + arch + "-musl");
+            expected.add("macos-" + arch);
+            expected.add("windows-" + arch);
+        }
+        Set<String> served = new TreeSet<>();
+        for (String platform : expected) {
+            served.add("native/" + platform + "/libdemo.so");
+        }
         ClassLoader probesOnly = new ClassLoader(null) {
             @Override
             public Enumeration<URL> getResources(String name) {
@@ -125,8 +137,7 @@ class BundledNativeIndexTest {
                 return served.contains(name) ? fileUrl(name) : null;
             }
         };
-        assertEquals(List.of("linux-arm-musl", "linux-loongarch64", "linux-ppc64", "linux-sparc", "linux-x86",
-                        "macos-x86_64"),
+        assertEquals(List.copyOf(expected),
                 List.copyOf(BundledNativeIndex.scan(probesOnly, "libdemo.so").keySet()));
     }
 

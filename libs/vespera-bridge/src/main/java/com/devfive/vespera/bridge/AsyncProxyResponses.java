@@ -10,8 +10,11 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The static {@code ASYNC} helpers of {@link VesperaProxyController}: the
@@ -32,6 +35,53 @@ final class AsyncProxyResponses {
      */
     static DeferredResult<ResponseEntity<?>> newAsyncResult(ProxyServletResponse response) {
         return new DeferredResult<>(null, () -> asyncTimeoutResponse(response));
+    }
+
+    /**
+     * Wire the ASYNC {@link DeferredResult} to the native future. Whichever end
+     * of the async request comes first — Spring's timeout, a container error
+     * such as the client disconnecting, or the request completing — closes the
+     * response to the executor-side entity build, marks the request ended and
+     * cancels the native dispatch. The ended mark is set BEFORE the cancel: the
+     * cancelled future settles its dependent stage synchronously on this very
+     * thread, and that settle must answer nothing, so the timeout keeps the
+     * documented {@code 503 "timed out"} body (Spring's timeout result) and a
+     * disconnect is reported once as {@code 499} with no WARN. A native result
+     * that lands before any end settles the result as usual.
+     */
+    static DeferredResult<ResponseEntity<?>> awaitNative(CompletableFuture<byte[]> nativeResult,
+            Executor executor, ProxyServletResponse response, ProxyExchange exchange,
+            String method, long cap) {
+        DeferredResult<ResponseEntity<?>> result = newAsyncResult(response);
+        AtomicBoolean ended = new AtomicBoolean();
+        Runnable end = () -> {
+            ended.set(true);
+            response.closeAsync();
+            nativeResult.cancel(false);
+        };
+        result.onTimeout(() -> {
+            end.run();
+            exchange.complete(HttpStatus.SERVICE_UNAVAILABLE.value(), response.panicked());
+        });
+        result.onError(failure -> {
+            end.run();
+            reportAsyncError(exchange, failure, response.panicked());
+        });
+        // Any other end of the async request (a no-op once the result is in).
+        result.onCompletion(end);
+        nativeResult
+                .thenApplyAsync(wireResp -> ProxyExchange.withMdc(exchange.requestId,
+                        () -> buildCappedAsyncResponseEntity(wireResp, method, cap, response)),
+                        executor)
+                // A rejected submission surfaces here as a RejectedExecutionException;
+                // settle translates it to a clean 503 backpressure signal instead of
+                // an opaque 500.
+                .whenComplete((resp, ex) -> {
+                    if (!ended.get()) {
+                        settle(result, exchange, response, resp, ex);
+                    }
+                });
+        return result;
     }
 
     static ResponseEntity<?> asyncTimeoutResponse(ProxyServletResponse response) {
@@ -122,8 +172,11 @@ final class AsyncProxyResponses {
         }
         Throwable cause = unwrapCompletion(ex);
         if (cause instanceof CancellationException) {
-            // The request already ended (timeout / disconnect) and cancelled
-            // the native dispatch; this entity is never sent.
+            // Only an ended request cancels the native dispatch, and awaitNative
+            // never settles such a request, so no entity built here is sent. The
+            // answer is a defensive fallback for a cancel that reaches settle
+            // from elsewhere; the timeout and disconnect answers come from
+            // awaitNative's onTimeout / onError, not from this entity.
             return ProxyErrors.entity(HttpStatus.SERVICE_UNAVAILABLE.value(),
                     "vespera: dispatch cancelled");
         }

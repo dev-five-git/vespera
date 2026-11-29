@@ -628,7 +628,10 @@ class VesperaReactiveProxyHandlerTest {
         assertEquals("", result.body());
     }
 
-    /** An event stream fetched with {@code Accept: *}{@code /*} (or none) still streams. */
+    /**
+     * An event stream fetched with no {@code Accept}, with {@code Accept: *}{@code /*}, or with
+     * a wildcard list such as {@code text/*;q=0.5, application/json}, still streams.
+     */
     @Test
     void bodylessGetWithAWildcardAcceptStreamsAnEventStream() throws Exception {
         transport.streamImplicitRequests = true;

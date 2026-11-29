@@ -14,8 +14,14 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -196,7 +202,16 @@ class CurrentUserTest {
         } else {
             assertNull(process);
         }
-        assertEquals(fileOwner, CurrentUser.SYSTEM.tmpdirProbeOwner());
+        // The probe answers only when java.io.tmpdir passes the trust check. A temp directory
+        // another principal can write to (on Windows, an explicit stale SID in its ACL, as
+        // some machines carry) is refused, and the user-name lookup answers instead.
+        Path tmp = Path.of(System.getProperty("java.io.tmpdir"));
+        UserPrincipal probeOwner = CurrentUser.SYSTEM.tmpdirProbeOwner();
+        if (CurrentUser.trustedTmpdir(tmp, fileOwner)) {
+            assertEquals(fileOwner, probeOwner);
+        } else {
+            assertNull(probeOwner);
+        }
         CurrentUser.resetCache();
         assertEquals(fileOwner, VesperaNativeLoader.currentUser());
     }
@@ -216,6 +231,37 @@ class CurrentUserTest {
             assertFalse(CurrentUser.trustedTmpdir(owned, null));
         } finally {
             Files.deleteIfExists(owned);
+        }
+    }
+
+    @Test
+    void aNonPosixTmpdirIsTrustedOnlyWhileItsAclKeepsOtherUsersOut() throws Exception {
+        assumeTrue(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows"),
+                "Windows ACL required");
+        Path tmp = Files.createTempDirectory(dir, "acl-");
+        try {
+            UserPrincipal me = Files.getOwner(tmp);
+            AclFileAttributeView view = Files.getFileAttributeView(tmp, AclFileAttributeView.class);
+            AclEntry mine = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(me)
+                    .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+                    .build();
+            view.setAcl(List.of(mine));
+            assertTrue(CurrentUser.trustedTmpdir(tmp, me), "owned, and only the owner can write");
+            // Everyone may add files here: another user could plant or swap the probe.
+            UserPrincipal everyone = FileSystems.getDefault().getUserPrincipalLookupService()
+                    .lookupPrincipalByName("Everyone");
+            AclEntry open = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(everyone)
+                    .setPermissions(EnumSet.of(AclEntryPermission.WRITE_DATA))
+                    .build();
+            view.setAcl(List.of(mine, open));
+            assertFalse(CurrentUser.trustedTmpdir(tmp, me), "a write grant to Everyone is refused");
+            assertFalse(CurrentUser.trustedTmpdir(tmp, MALLORY), "a directory another user owns is refused");
+        } finally {
+            Files.deleteIfExists(tmp);
         }
     }
 

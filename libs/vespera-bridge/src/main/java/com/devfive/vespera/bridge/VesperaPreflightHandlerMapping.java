@@ -55,6 +55,13 @@ import java.util.Set;
  * a view of the request whose attribute writes stay private, so it leaves no
  * trace on the real request. Constructed outside a context it routes every
  * owned preflight to Rust.
+ *
+ * <p>A preflight routed to Rust gets a chain of the proxy handler alone: the
+ * {@link org.springframework.web.servlet.HandlerInterceptor}s registered for
+ * the application (for example {@code WebMvcConfigurer#addInterceptors}) run for
+ * the actual request but not for that preflight. Preflights carry no
+ * credentials; authentication belongs in the filter chain or in the Rust
+ * handler. A preflight Spring answers (a Java handler) keeps its interceptors.
  */
 public final class VesperaPreflightHandlerMapping implements HandlerMapping, Ordered, ApplicationContextAware {
 
