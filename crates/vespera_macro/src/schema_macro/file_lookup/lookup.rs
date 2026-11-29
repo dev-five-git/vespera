@@ -223,13 +223,9 @@ pub(super) fn find_struct_with_call_site(
         candidate_file_paths(src_dir, &module_segments).into()
     };
     searched.extend(layout.roots.iter().cloned());
-    // `entity::user::Model` with no local `entity` module: a dependency
-    // crate (the usual SeaORM layout) the compiler links as `--extern`.
-    if is_extern_crate(&module_part[0]) {
-        return Err(LookupError::ExternalCrate {
-            path: module_part.join("::"),
-        });
-    }
+    // An extern-crate first segment was refused by `absolute_module_path`
+    // (R50-SM2-L1), unless the call site imports that name locally, which
+    // makes it a local path (not a linked crate) that simply is not found.
     Err(LookupError::NotFound {
         struct_name,
         searched,

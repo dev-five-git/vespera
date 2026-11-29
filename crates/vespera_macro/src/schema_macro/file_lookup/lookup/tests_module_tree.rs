@@ -898,3 +898,20 @@ fn unimported_extern_crate_beats_a_local_module_without_a_call_site() {
         "{err:?}"
     );
 }
+
+/// R50-SM2-L1: a call site that imports `entity` from this crate
+/// (`use crate::models::entity;`) names that local module even with an
+/// `--extern entity`, so a missing file is `NotFound`, not the linked crate.
+#[test]
+fn local_import_named_like_an_extern_crate_is_not_external() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let call_site = dir.path().join("src/handlers.rs");
+    std::fs::write(&call_site, "use crate::models::entity;").unwrap();
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp\n--extern\nentity=/deps/libentity.rlib",
+    );
+    bump_epoch();
+    let err = lookup("entity::user::Model", Some(&call_site)).unwrap_err();
+    assert!(matches!(err, LookupError::NotFound { .. }), "{err:?}");
+}
