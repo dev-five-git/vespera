@@ -13,6 +13,7 @@ use super::serde_attrs::{
     extract_rename_all_fields_for, extract_rename_all_for, extract_untagged,
 };
 
+mod file_shadows;
 mod representations;
 mod unit;
 mod variant;
@@ -217,9 +218,20 @@ fn parse_enum_with_untagged_variants(
 /// types that are UNAMBIGUOUSLY non-objects from syntax alone are rejected
 /// here (see [`is_unambiguous_non_object`]); a path type such as `Uuid`,
 /// `Date` or `Duration` may be a user struct (or, like `std::time::Duration`,
-/// serialize as a map), so it is accepted.  Newtypes over a `$ref` to a known
+/// serialize as a map), so it is accepted. A bare std name the enum's source
+/// file rebinds (`use graph::LinkedList;`, see `file_shadows`) is a user type
+/// and is accepted the same way. Newtypes over a `$ref` to a known
 /// non-object component are caught later, once every component is known.
 pub fn validate_enum_for_schema(enum_item: &syn::ItemEnum) -> syn::Result<()> {
+    validate_enum_with_file(enum_item, file_shadows::call_site_file_shadows)
+}
+
+/// [`validate_enum_for_schema`] with the bare names `file_shadows` returns
+/// for the enum's source file (read only for an internally tagged enum).
+fn validate_enum_with_file(
+    enum_item: &syn::ItemEnum,
+    file_shadows: impl FnOnce() -> HashSet<String>,
+) -> syn::Result<()> {
     let SerdeEnumRepr::InternallyTagged { tag } = extract_enum_repr(&enum_item.attrs) else {
         return Ok(());
     };
@@ -229,6 +241,7 @@ pub fn validate_enum_for_schema(enum_item: &syn::ItemEnum) -> syn::Result<()> {
     if overridden(SerdeSide::Serialize).is_some() && overridden(SerdeSide::Deserialize).is_some() {
         return Ok(());
     }
+    let shadowed = file_shadows();
     for variant in &enum_item.variants {
         // An untagged variant carries no tag, so any payload is fine. A
         // variant only one direction skips still reaches the other view (and
@@ -263,7 +276,7 @@ pub fn validate_enum_for_schema(enum_item: &syn::ItemEnum) -> syn::Result<()> {
         let inner = value_type
             .as_ref()
             .map_or(&field.ty, |value_type| &value_type.0);
-        if is_unambiguous_non_object(inner) {
+        if is_unambiguous_non_object(inner, &shadowed) {
             return Err(syn::Error::new_spanned(
                 inner,
                 internally_tagged_non_object_message(
@@ -293,22 +306,24 @@ pub fn internally_tagged_non_object_message(tag: &str, variant: &str, inner: &st
 /// user type is called: Rust primitives / `str` / `String`, arrays, slices,
 /// non-empty tuples, std sequences and sets, and `Option`, `Box`, `Rc`, `Arc`
 /// or `Cow` of such a type (`Option<Vec<i32>>` included: a `None` payload is
-/// rejected like the bare type), and those behind `&`.
-fn is_unambiguous_non_object(ty: &syn::Type) -> bool {
+/// rejected like the bare type), and those behind `&`. A bare name in
+/// `shadowed` (the file's `use` bindings and local items, see
+/// `file_shadows`) is a user type, not the std one.
+fn is_unambiguous_non_object(ty: &syn::Type, shadowed: &HashSet<String>) -> bool {
     match ty {
         syn::Type::Array(_) | syn::Type::Slice(_) => true,
         syn::Type::Tuple(tuple) => !tuple.elems.is_empty(),
-        syn::Type::Reference(reference) => is_unambiguous_non_object(&reference.elem),
-        syn::Type::Paren(paren) => is_unambiguous_non_object(&paren.elem),
-        syn::Type::Group(group) => is_unambiguous_non_object(&group.elem),
+        syn::Type::Reference(reference) => is_unambiguous_non_object(&reference.elem, shadowed),
+        syn::Type::Paren(paren) => is_unambiguous_non_object(&paren.elem, shadowed),
+        syn::Type::Group(group) => is_unambiguous_non_object(&group.elem, shadowed),
         syn::Type::Path(type_path) if type_path.qself.is_none() => {
-            let Some((ident, arg)) = std_path_ident(&type_path.path) else {
+            let Some((ident, arg)) = std_path_ident(&type_path.path, shadowed) else {
                 return false;
             };
             match ident.as_str() {
                 "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet" => true,
                 "Option" | "Box" | "Rc" | "Arc" | "Cow" => {
-                    arg.is_some_and(is_unambiguous_non_object)
+                    arg.is_some_and(|arg| is_unambiguous_non_object(arg, shadowed))
                 }
                 _ => is_primitive_ident(&ident),
             }
@@ -329,8 +344,12 @@ fn is_primitive_ident(ident: &str) -> bool {
 
 /// Last segment ident + its first generic type argument, but only for a bare
 /// single-segment path (`Vec<T>`) or one rooted in `std` / `core` / `alloc`
-/// (`std::collections::HashSet<T>`) — `my::Vec` is a user type.
-fn std_path_ident(path: &syn::Path) -> Option<(String, Option<&syn::Type>)> {
+/// (`std::collections::HashSet<T>`) — `my::Vec` is a user type. A bare name
+/// `shadowed` by the file (`use graph::LinkedList;`) is a user type too.
+fn std_path_ident<'a>(
+    path: &'a syn::Path,
+    shadowed: &HashSet<String>,
+) -> Option<(String, Option<&'a syn::Type>)> {
     let rooted_in_std = path.segments.len() == 1
         || path.segments.first().is_some_and(|first| {
             matches!(first.ident.to_string().as_str(), "std" | "core" | "alloc")
@@ -339,6 +358,9 @@ fn std_path_ident(path: &syn::Path) -> Option<(String, Option<&syn::Type>)> {
         return None;
     }
     let last = path.segments.last()?;
+    if path.segments.len() == 1 && shadowed.contains(&last.ident.to_string()) {
+        return None;
+    }
     let arg = match &last.arguments {
         syn::PathArguments::AngleBracketed(args) => args.args.iter().find_map(|arg| match arg {
             syn::GenericArgument::Type(ty) => Some(ty),
