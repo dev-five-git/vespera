@@ -508,8 +508,9 @@ async fn data_errors_map_to_the_envelope_path(#[case] uri: &str, #[case] expecte
 /// wire hoist cap) instead of echoing 70 KiB back.
 #[tokio::test]
 async fn an_oversized_path_value_is_bounded_in_the_envelope_message() {
-    // Long enough to echo back past the 64 KiB hoist cap, short enough for
-    // `http::Uri` (it rejects a URI over 65535 bytes).
+    // Far longer than the 256-char envelope message cap
+    // (`MAX_ENVELOPE_MESSAGE_CHARS`), so the raw parse message would be huge;
+    // short enough for `http::Uri` (it rejects a URI over 65535 bytes).
     let segment = "a".repeat(60_000);
     let (status, body) = send(get_req(&format!("/num/{segment}"))).await;
     assert_eq!(status, 422);
