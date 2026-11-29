@@ -211,12 +211,39 @@ fn build_dir_from(
     }
 }
 
-/// The `"<field>"` path string of `cargo metadata` JSON, decoded as JSON
-/// (`\t`, `\uXXXX` and surrogate pairs included). `None` when the field is
-/// absent or its string is malformed.
+/// The `"<field>"` path string of the TOP-LEVEL object of `cargo metadata`
+/// JSON, decoded as JSON (`\t`, `\uXXXX` and surrogate pairs included). A
+/// nested key of the same name (`packages[].metadata` precedes the top-level
+/// keys) is skipped. `None` when the field is absent or its string is
+/// malformed.
 fn metadata_path(metadata: &str, field: &str) -> Option<PathBuf> {
-    let rest = metadata.split(&format!("\"{field}\":\"")).nth(1)?;
-    json_string_body(rest).map(PathBuf::from)
+    let bytes = metadata.as_bytes();
+    let mut depth = 0_usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                // Scan to the closing quote, skipping escaped characters.
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                let is_field = depth == 1
+                    && metadata.get(start..end) == Some(field)
+                    && bytes.get(end + 1..end + 3) == Some(&b":\""[..]);
+                if is_field {
+                    return json_string_body(&metadata[end + 3..]).map(PathBuf::from);
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The decoded body of a JSON string whose opening quote precedes `rest`, up to
@@ -530,6 +557,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R52-MR0-L1: `[package.metadata]` precedes the top-level keys in
+    /// `cargo metadata`, so a package's own `target_directory` must not win.
+    #[test]
+    fn metadata_path_ignores_a_nested_key_of_the_same_name() {
+        let json = r#"{"packages":[{"metadata":{"target_directory":"scratch"}}],"target_directory":"/real","workspace_root":"/ws"}"#;
+        assert_eq!(
+            metadata_path(json, "target_directory"),
+            Some(PathBuf::from("/real"))
+        );
+        assert_eq!(
+            metadata_path(json, "workspace_root"),
+            Some(PathBuf::from("/ws"))
+        );
+        let only_nested = r#"{"packages":[{"metadata":{"target_directory":"scratch"}}]}"#;
+        assert_eq!(metadata_path(only_nested, "target_directory"), None);
+        // A key inside a string value is not a key.
+        let in_string = r#"{"description":"\"target_directory\":\"x\"","target_directory":"/r"}"#;
+        assert_eq!(
+            metadata_path(in_string, "target_directory"),
+            Some(PathBuf::from("/r"))
+        );
+    }
 
     #[test]
     fn metadata_path_reads_and_unescapes_the_metadata_field() {

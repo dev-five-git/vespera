@@ -126,7 +126,8 @@ fn record_selection(dir: &Path, stem: &str, keep: &Path) -> Option<PathBuf> {
     for (file, secs) in &log {
         let _ = writeln!(text, "{file} {secs}");
     }
-    std::fs::write(&marker, text).ok().map(|()| marker)
+    // Atomic: a reader (or a crash) never sees a truncated record (R52-MR6-L1).
+    write_atomic(&marker, &text).ok().map(|()| marker)
 }
 
 /// One `<file> <unix secs>` line of a marker's supersession log.
@@ -554,6 +555,34 @@ mod tests {
             text,
             format!("{}\n", keep.file_name().unwrap().to_string_lossy())
         );
+    }
+
+    /// R52-MR6-L1: the marker is rewritten through `write_atomic`, so a move
+    /// leaves no temp file behind and the marker is replaced as a whole.
+    #[test]
+    fn marker_rewrite_is_atomic_and_leaves_no_temp_file() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let stem = "vespera_spec-app";
+        for hash in 1..=3 {
+            let file = content_addressed(dir, stem, hash);
+            fs::write(&file, "{}").unwrap();
+            prune_superseded_older_than(&file, stem, Duration::MAX);
+        }
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<String> = (1..=3)
+            .map(|hash| content_addressed(dir, stem, hash))
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .chain(std::iter::once(format!("{stem}.selected")))
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        let text = fs::read_to_string(dir.join(format!("{stem}.selected"))).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
     }
 
     /// R49-MR6-L1: a superseded file whose record the capped log dropped is

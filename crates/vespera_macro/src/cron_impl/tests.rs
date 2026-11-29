@@ -449,6 +449,61 @@ fn test_inline_module_of_unparsable_file() {
     );
 }
 
+/// A `macro_rules!` job in two inline modules and at file level, invoked as
+/// `job!(name)`: the generated function has no declaration in the file.
+const MACRO_JOB_FILE: &str = "macro_rules! job { ($n:ident) => { #[cron(\"0 * * * * *\")] pub async fn $n() {} } }\npub mod a { job!(sweep); }\npub mod b { job!(sweep); }\njob!(top);\npub fn create_app() {}\npub mod d { noise!(\"text\", (keep)); }\n";
+
+fn macro_job_file() -> (tempfile::TempDir, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("jobs.rs");
+    std::fs::write(&file, MACRO_JOB_FILE).unwrap();
+    (dir, file.display().to_string())
+}
+
+/// The premise (R52-MR5-M1): the declaration lookup finds no macro-generated
+/// function, so `inline_module_of` alone cannot place it.
+#[test]
+fn macro_generated_function_has_no_declaration_to_locate() {
+    let (_dir, file) = macro_job_file();
+    // `sweep` starts at column 17 of `pub mod a { job!(sweep); }`.
+    let at = LineColumn {
+        line: 2,
+        column: 17,
+    };
+    assert_eq!(inline_module_of(Some(&file), "sweep", at), None);
+}
+
+/// R52-MR5-M1: a macro-generated function takes the module its invocation sits
+/// in, so `mod a` and `mod b` jobs of one `macro_rules!` are told apart.
+#[rstest::rstest]
+#[case::in_a("sweep", 2, Some("a"))]
+#[case::in_b("sweep", 3, Some("b"))]
+#[case::file_level("top", 4, Some(""))]
+#[case::raw_name("r#top", 4, Some(""))]
+#[case::other_name("tock", 2, None)]
+#[case::not_on_that_line("sweep", 5, None)]
+// Inside a token group of the invocation: the walk descends into it.
+#[case::inside_a_group("keep", 6, Some("d"))]
+fn cron_inline_module_of_places_a_macro_generated_function(
+    #[case] fn_name: &str,
+    #[case] line: usize,
+    #[case] expected: Option<&str>,
+) {
+    let (_dir, file) = macro_job_file();
+    let needle = fn_name.trim_start_matches("r#");
+    // `other_name` and `not_on_that_line` name no token there: any column is wrong.
+    let column = MACRO_JOB_FILE
+        .lines()
+        .nth(line - 1)
+        .and_then(|text| text.find(needle))
+        .unwrap_or(0);
+    let at = LineColumn { line, column };
+    assert_eq!(
+        cron_inline_module_of(Some(&file), fn_name, at).as_deref(),
+        expected
+    );
+}
+
 const FN_INDEX_FILE: &str = "mod a { pub async fn x() {} }\npub async fn y() {}\n";
 
 /// Every handler of one file shares ONE parse: `#[route]` asks for each

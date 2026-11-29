@@ -47,6 +47,7 @@ fn parse_type(src: &str) -> syn::Type {
 #[case::negative_non_number("-true", None)]
 #[case::negative_unresolvable("-x", None)]
 #[case::negative_i64_min("-9223372036854775808", Some(json!(i64::MIN)))]
+#[case::negated_paren_i64_min("-(9223372036854775808)", Some(json!(i64::MIN)))]
 #[case::negative_below_i64_min("-9223372036854775809", None)]
 #[case::negative_u64_overflow("-99999999999999999999999", None)]
 #[case::f32_literal_rounds_to_f32_precision("16777217.0f32", Some(json!(16_777_216.0)))]

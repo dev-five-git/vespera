@@ -582,6 +582,11 @@ fn may_exit_early(stmt: &syn::Stmt) -> bool {
 
 /// The value of `-expr` for a numeric literal `expr`.
 fn negated_value(expr: &syn::Expr) -> Option<serde_json::Value> {
+    // Parentheses do not change the value: `-(9223372036854775808)` is
+    // `i64::MIN` as well (R52-MR3-L1).
+    if let syn::Expr::Paren(paren) = expr {
+        return negated_value(&paren.expr);
+    }
     // An integer literal's magnitude may exceed `i64::MAX` by one
     // (`-9223372036854775808` is `i64::MIN`): negate it unsigned.
     if let syn::Expr::Lit(syn::ExprLit {
