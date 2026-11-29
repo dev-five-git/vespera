@@ -215,10 +215,11 @@ pub fn checkout_streaming_chunk_buffer(
         let mut slot = cache.borrow_mut();
         // Three outcomes, decided by the cached slot's state:
         match slot.as_mut() {
-            // Still checked out — a concurrent dispatch holds it, or a prior
-            // dispatch panicked mid-stream and never returned its lease. Hand
-            // back a throwaway, unpooled buffer and leave the cache untouched
-            // so we never alias a Java array that may still be in flight.
+            // Still checked out — a concurrent dispatch on this thread holds
+            // it. Hand back a throwaway, unpooled buffer and leave the cache
+            // untouched so we never alias a Java array that may still be in
+            // flight. (A dispatch that panicked mid-stream does not leave the
+            // slot checked out: its lease's `Drop` clears the slot.)
             Some(cached) if cached.checked_out => {
                 return Ok((new_streaming_chunk_buffer(env, size)?, None));
             }

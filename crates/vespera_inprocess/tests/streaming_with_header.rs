@@ -780,10 +780,11 @@ async fn bidirectional_with_header_slow_producer_delivers_every_chunk() {
 /// Pull sequence `Data(empty)`, `Data("X")`, `End`: the empty read must be
 /// skipped, not treated as EOF or as an abort.  `spawned = false` dispatches
 /// on the test's `block_on` thread, where the inline fast path serves the
-/// first two pulls; `spawned = true` runs inside `tokio::spawn`, so every
-/// pull is the producer's (its empty-pull back-off skip).  The pull records
-/// its thread, so the inline variant proves it ran inline (the first two
-/// pulls on the `block_on` thread) and the producer variant that it did not.
+/// first two pulls, and the pull records its thread so that variant checks
+/// they ran there.  `spawned = true` runs inside `tokio::spawn`, where the
+/// producer serves the pulls (its empty-pull back-off skip).  A spawned
+/// dispatch never runs on the `block_on` thread, so a thread check would pass
+/// either way: that variant asserts only the byte / outcome contract.
 async fn run_empty_pull_chunk_skip(spawned: bool) {
     install_router();
     let wire = encode_wire(
@@ -840,13 +841,8 @@ async fn run_empty_pull_chunk_skip(spawned: bool) {
         *counter.lock().unwrap() >= 3,
         "the source must be read to EOF"
     );
-    let on_caller = threads.lock().unwrap().clone();
-    if spawned {
-        assert!(
-            on_caller.iter().all(|&inline| !inline),
-            "a spawned dispatch never pulls on the block_on thread: {on_caller:?}"
-        );
-    } else {
+    if !spawned {
+        let on_caller = threads.lock().unwrap().clone();
         assert_eq!(
             on_caller[..2],
             [true, true],
