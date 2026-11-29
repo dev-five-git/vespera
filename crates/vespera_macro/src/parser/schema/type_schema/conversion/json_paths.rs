@@ -1,7 +1,16 @@
 //! Which type paths name the JSON value types (`serde_json::Value`, SeaORM's
 //! `Json` / `JsonValue`, `serde_json::Map`). Sidecar of `conversion`.
 
-use std::{borrow::Borrow, collections::HashSet, hash::Hash};
+use std::{
+    borrow::Borrow,
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
+
+use syn::Type;
+use vespera_core::schema::AdditionalProperties;
+
+use super::parse_type_to_schema_ref;
 
 /// `Map` through a `serde_json` segment anywhere before it (`serde_json::Map`,
 /// `vespera::serde_json::Map`, `::serde_json::Map`, and the `serde_json::map::Map`
@@ -54,4 +63,43 @@ pub(super) fn is_json_value_path(
     qualified
         || ((alias || path.segments.len() == 1)
             && !known_schemas.contains(last.ident.to_string().as_str()))
+}
+
+/// The `additionalProperties` of a `serde_json::Map<String, V>`: `V`'s schema,
+/// or `true` (any member) when `V` is `serde_json::Value` or no value type is
+/// written.
+pub(super) fn serde_json_map_members(
+    arguments: &syn::PathArguments,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> AdditionalProperties {
+    let syn::PathArguments::AngleBracketed(args) = arguments else {
+        return AdditionalProperties::Bool(true);
+    };
+    let value = args
+        .args
+        .iter()
+        .filter_map(|arg| match arg {
+            syn::GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        })
+        .nth(1);
+    match value {
+        Some(ty) if !is_json_value_type(ty, known_schemas) => AdditionalProperties::Schema(
+            parse_type_to_schema_ref(ty, known_schemas, struct_definitions),
+        ),
+        _ => AdditionalProperties::Bool(true),
+    }
+}
+
+/// Whether `ty` (written through any groups) names `serde_json::Value`.
+fn is_json_value_type(ty: &Type, known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>) -> bool {
+    match crate::parser::type_groups::strip_type_groups(ty) {
+        Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|last| is_json_value_path(&type_path.path, last, known_schemas)),
+        _ => false,
+    }
 }

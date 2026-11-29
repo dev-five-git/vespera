@@ -23,7 +23,7 @@ thread_local! {
 
 use super::super::{
     enum_schema::parse_enum_to_schema,
-    generics::substitute_type,
+    generics::{parameter_bounds, substitute_type},
     request_view,
     serde_attrs::{EntityTarget, capitalize_first, entity_target, extract_schema_ref_override},
     struct_schema::parse_struct_to_schema,
@@ -35,7 +35,7 @@ use schema_def::{
     substitute_const_type, type_argument_types,
 };
 mod json_paths;
-use json_paths::{is_json_value_path, is_serde_json_map_path};
+use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_members};
 mod time_schemas;
 mod unsigned_int;
 use crate::parser::type_groups::strip_expr_groups;
@@ -277,6 +277,11 @@ fn parse_type_impl(
 ) -> SchemaRef {
     match ty {
         Type::Path(type_path) => {
+            // A qualified projection (`<Vec<E> as IntoIterator>::Item`) names an
+            // associated type the schema cannot read: any value, never a component.
+            if type_path.qself.is_some() {
+                return SchemaRef::Inline(Box::default());
+            }
             let path_cow = crate::schema_assertions::call_site_path(&type_path.path);
             let path = &*path_cow;
             // Get the last segment as the type name (handles paths like crate::TestStruct).
@@ -749,7 +754,8 @@ fn parse_type_impl(
                             // type `N`) must not be rewritten by the const.
                             let literals = parsed.body_literals(&generic_params);
                             parsed.substitute_consts(&const_exprs);
-                            parsed.substitute(&generic_params, &concrete_types);
+                            let bounds = parameter_bounds(parsed.generics_mut());
+                            parsed.substitute(&generic_params, &concrete_types, &bounds);
 
                             // Remove generics from the definition (it's now concrete)
                             let generics = parsed.generics_mut();
@@ -921,45 +927,6 @@ fn first_type_arg(args: &syn::AngleBracketedGenericArguments) -> Option<&Type> {
     })
 }
 
-/// The `additionalProperties` of a `serde_json::Map<String, V>`: `V`'s schema,
-/// or `true` (any member) when `V` is `serde_json::Value` or no value type is
-/// written.
-fn serde_json_map_members(
-    arguments: &syn::PathArguments,
-    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
-    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> AdditionalProperties {
-    let syn::PathArguments::AngleBracketed(args) = arguments else {
-        return AdditionalProperties::Bool(true);
-    };
-    let value = args
-        .args
-        .iter()
-        .filter_map(|arg| match arg {
-            syn::GenericArgument::Type(ty) => Some(ty),
-            _ => None,
-        })
-        .nth(1);
-    match value {
-        Some(ty) if !is_json_value_type(ty, known_schemas) => AdditionalProperties::Schema(
-            parse_type_to_schema_ref(ty, known_schemas, struct_definitions),
-        ),
-        _ => AdditionalProperties::Bool(true),
-    }
-}
-
-/// Whether `ty` (written through any groups) names `serde_json::Value`.
-fn is_json_value_type(ty: &Type, known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>) -> bool {
-    match crate::parser::type_groups::strip_type_groups(ty) {
-        Type::Path(type_path) => type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|last| is_json_value_path(&type_path.path, last, known_schemas)),
-        _ => false,
-    }
-}
-
 // String schema of a std / `url` type whose serde impl writes a JSON string:
 /// `Ipv4Addr` / `Ipv6Addr` carry the `ipv4` / `ipv6` formats and `Url` the
 /// `uri` format. `IpAddr` (either family), the `SocketAddr` set
@@ -996,3 +963,5 @@ mod tests_groups;
 mod tests_instances;
 #[cfg(test)]
 mod tests_path_keyword;
+#[cfg(test)]
+mod tests_projection;

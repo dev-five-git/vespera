@@ -18,6 +18,18 @@ fn parameter_index(segment: &syn::PathSegment, generic_params: &[String]) -> Opt
         .position(|param| segment.ident == *param)
 }
 
+/// The type a bound pins the associated type `projection` to: `Entry` for
+/// `IntoIterator<Item = Entry>` and `Item`.
+fn assoc_binding<'a>(bound: &'a syn::Path, projection: &syn::Ident) -> Option<&'a Type> {
+    let syn::PathArguments::AngleBracketed(args) = &bound.segments.last()?.arguments else {
+        return None;
+    };
+    args.args.iter().find_map(|arg| match arg {
+        syn::GenericArgument::AssocType(assoc) if assoc.ident == *projection => Some(&assoc.ty),
+        _ => None,
+    })
+}
+
 /// A segment of a qualified path's trait (`<T as Trait<..>>::Out`) without its
 /// associated-type bindings (`Item = u8`, `Item: Bound`): those belong to the
 /// bound, and a qualified path rejects them (E0229).
@@ -185,7 +197,7 @@ struct Subst<'a> {
     concrete: &'a [&'a Type],
     bounds: &'a [Vec<syn::Path>],
     /// The first projection no bound could be picked for (see
-    /// [`bound_of_projection`]); the projection is left as written.
+    /// [`bound_of_projection`]); the projection is left as `_` (any value).
     ambiguous: RefCell<Option<syn::Error>>,
 }
 
@@ -287,33 +299,8 @@ impl Subst<'_> {
             && type_path.qself.is_none()
             && let Some(index) = parameter_index(&path.segments[0], self.params)
             && let Some(concrete) = self.concrete.get(index)
-            && let Some(trait_path) =
-                self.projection_trait(index, &path.segments[0].ident, &path.segments[1].ident)
         {
-            // `<Concrete as Trait>::Out`: the trait's segments, then the
-            // projection's own (`Out`, `Out::Inner`).
-            let trait_path = self.path(trait_path);
-            let mut segments: Punctuated<syn::PathSegment, syn::token::PathSep> =
-                trait_path.segments.iter().map(without_bindings).collect();
-            for segment in path.segments.iter().skip(1) {
-                segments.push(self.segment(segment));
-            }
-            return Type::Path(syn::TypePath {
-                qself: Some(syn::QSelf {
-                    lt_token: syn::token::Lt::default(),
-                    // The call-site argument is inserted unchanged: its own
-                    // names belong to the caller, not to this source's parameters.
-                    ty: Box::new((*concrete).clone()),
-                    position: trait_path.segments.len(),
-                    as_token: Some(syn::token::As::default()),
-                    gt_token: syn::token::Gt::default(),
-                }),
-                path: syn::Path {
-                    leading_colon: trait_path.leading_colon,
-                    segments,
-                },
-                ..type_path.clone()
-            });
+            return self.projection(index, concrete, path);
         }
         // A qualified self type (`<T as Tr>::Out`) carries a type too.
         let mut new_type_path = type_path.clone();
@@ -323,6 +310,51 @@ impl Subst<'_> {
         });
         new_type_path.path = self.path(path);
         Type::Path(new_type_path)
+    }
+
+    /// `T::Out` (or `T::Out::Inner`) of the parameter at `index`, whose
+    /// concrete type is `concrete`. A bound that pins the projection
+    /// (`T: IntoIterator<Item = Entry>`) makes it that type, whatever `T` is;
+    /// otherwise it is qualified by the bound's trait (`<Concrete as Trait>::Out`).
+    /// With no trait known it is `_`: no component is named by it, and a schema
+    /// reads it as any value.
+    fn projection(&self, index: usize, concrete: &Type, path: &syn::Path) -> Type {
+        let projection = &path.segments[1].ident;
+        let trait_path = self.projection_trait(index, &path.segments[0].ident, projection);
+        if path.segments.len() == 2
+            && let Some(binding) = trait_path.and_then(|bound| assoc_binding(bound, projection))
+        {
+            return self.ty(binding);
+        }
+        let Some(trait_path) = trait_path.map(|bound| self.path(bound)) else {
+            return Type::Infer(syn::TypeInfer {
+                attrs: Vec::new(),
+                underscore_token: syn::token::Underscore::default(),
+            });
+        };
+        // The trait's segments (bindings dropped), then the projection's own
+        // (`Out`, `Out::Inner`).
+        let mut segments: Punctuated<syn::PathSegment, syn::token::PathSep> =
+            trait_path.segments.iter().map(without_bindings).collect();
+        for segment in path.segments.iter().skip(1) {
+            segments.push(self.segment(segment));
+        }
+        Type::Path(syn::TypePath {
+            qself: Some(syn::QSelf {
+                lt_token: syn::token::Lt::default(),
+                // The call-site argument is inserted unchanged: its own
+                // names belong to the caller, not to this source's parameters.
+                ty: Box::new(concrete.clone()),
+                position: trait_path.segments.len(),
+                as_token: Some(syn::token::As::default()),
+                gt_token: syn::token::Gt::default(),
+            }),
+            path: syn::Path {
+                leading_colon: trait_path.leading_colon,
+                segments,
+            },
+            attrs: Vec::new(),
+        })
     }
 
     fn path(&self, path: &syn::Path) -> syn::Path {
@@ -431,9 +463,9 @@ impl Subst<'_> {
 /// This function recursively walks through the type tree and replaces any
 /// type parameters (like `T`, `U`) with their corresponding concrete types.
 ///
-/// A projection of a parameter (`T::Out`) is left as written: its trait is
-/// unknown here. Use [`substitute_checked`] with [`parameter_bounds`] to
-/// qualify it.
+/// A projection of a parameter (`T::Out`) becomes `_` (any value): its trait is
+/// unknown here. Use [`substitute_checked`] with [`parameter_bounds`] to qualify
+/// it by its trait, or to pin it to the type its bound binds (`Item = Entry`).
 ///
 /// # Arguments
 /// * `ty` - The type to transform
@@ -450,10 +482,10 @@ pub fn substitute_type(ty: &Type, generic_params: &[String], concrete_types: &[&
 /// Substitution of `ty` with `bounds` (one list per parameter, from
 /// [`parameter_bounds`]) qualifying each projection of a parameter by the
 /// bound that declares it: `T::Target` with `T` = `Box<Foo>` and `Deref`
-/// among its bounds becomes `<Box<Foo> as Deref>::Target`. A projection whose
-/// parameter has no bound is left as written. Also returns the first
-/// ambiguous projection's error (see [`bound_of_projection`]); an ambiguous
-/// projection is left as written.
+/// among its bounds becomes `<Box<Foo> as Deref>::Target`, and `T::Item` with
+/// `IntoIterator<Item = Entry>` among them becomes `Entry`. A projection whose
+/// parameter has no bound (or an ambiguous one, see [`bound_of_projection`])
+/// becomes `_`. Also returns the first ambiguous projection's error.
 pub fn substitute_checked(
     ty: &Type,
     generic_params: &[String],
@@ -500,19 +532,35 @@ mod tests {
         "<Foo as Tr>::Out::Inner"
     )]
     // No trait is known: the projection is left as written.
-    #[case::leading_param_without_trait("T::Out", "Foo", None, "T::Out")]
+    #[case::leading_param_without_trait("T::Out", "Foo", None, "_")]
     #[case::unrelated_leading("Other::Out", "Foo", Some("Tr"), "Other::Out")]
     // A leading parameter that carries arguments is not a parameter.
     #[case::leading_with_arguments("Wrap<u8>::Out", "Foo", Some("Tr"), "Wrap<u8>::Out")]
     // Any concrete type can be qualified (`<&Foo as Tr>::Out`).
     #[case::leading_reference_concrete("T::Out", "&Foo", Some("Tr"), "<&Foo as Tr>::Out")]
-    // The bound's associated-type bindings stay on the bound, not on the
-    // qualified trait (`<Vec<u8> as IntoIterator>::Item`, E0229 otherwise).
-    #[case::leading_param_drops_binding(
+    // A binding of the bound pins the projection to its type: `T::Item` with
+    // `IntoIterator<Item = u8>` is `u8` whatever `T` is.
+    #[case::leading_param_binding_pins_projection(
         "T::Item",
         "Vec<u8>",
         Some("IntoIterator<Item = u8>"),
+        "u8"
+    )]
+    // A binding of another associated type does not pin this one, and the
+    // bound's bindings stay off the qualified trait (E0229 otherwise).
+    #[case::leading_param_drops_other_binding(
+        "T::Item",
+        "Vec<u8>",
+        Some("IntoIterator<Other = u8>"),
         "<Vec<u8> as IntoIterator>::Item"
+    )]
+    // The binding's type is substituted too: `T::Out` with `Out = Wrap<T>` is
+    // `Wrap<Foo>`.
+    #[case::leading_param_binding_names_the_parameter(
+        "T::Out",
+        "Foo",
+        Some("Tr<Out = Wrap<T>>"),
+        "Wrap<Foo>"
     )]
     #[case::leading_param_keeps_trait_arguments(
         "T::Out",
@@ -680,10 +728,12 @@ mod tests {
             &[&concrete],
             &parameter_bounds(&item.generics),
         );
-        // The projection is left as written, and the error names the qualified form.
-        assert_eq!(tokens(&substituted), tokens(&ty));
-        let error = error.expect(projection).to_string();
+        // No trait is chosen: the projection becomes `_`, and the error names
+        // the qualified form.
         let name = projection.rsplit("::").next().unwrap();
+        let unknown: Type = syn::parse_str("_").unwrap();
+        assert_eq!(tokens(&substituted), tokens(&unknown));
+        let error = error.expect(projection).to_string();
         assert!(
             error.contains(problem) && error.contains(&format!("<T as Trait>::{name}")),
             "{error}"

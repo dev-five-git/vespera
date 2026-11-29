@@ -42,6 +42,12 @@ fn render(src: &str, request: bool) -> String {
     r#"#[serde(tag = "type")] struct Created { id: u32, #[serde(flatten)] meta: Meta }"#
 )]
 #[case::no_fields("no_fields", r#"#[serde(tag = "type")] struct Ping {}"#)]
+// A field already named like the tag keeps its own schema and appears once
+// in `required`; the tag is not inserted a second time.
+#[case::field_named_like_tag(
+    "field_named_like_tag",
+    r#"#[serde(tag = "kind")] struct Created { kind: String, id: u32 }"#
+)]
 #[case::raw_ident("raw_ident", r#"#[serde(tag = "t")] struct r#Match { id: u32 }"#)]
 // The shape `schema_type!` emits for a tagged source: the DTO is renamed to
 // the source's serde name, so the documented tag value stays the source's.

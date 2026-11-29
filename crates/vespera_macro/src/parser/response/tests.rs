@@ -776,6 +776,8 @@ fn media_shape(
 #[case::result_lifetime_arg("-> Result<'static, Json<i32>>", "200", Some(("application/json", SchemaType::Integer, Some("int32"))))]
 #[case::header_array_in_tuple("-> (StatusCode, [(HeaderName, &'static str); 1])", "200", None)]
 #[case::reference_to_non_path("-> &'static (i32, i32)", "200", Some(("application/json", SchemaType::Array, None)))]
+// axum's `Form<T>` answers `application/x-www-form-urlencoded` with its payload.
+#[case::form_body("-> Form<i32>", "200", Some(("application/x-www-form-urlencoded", SchemaType::Integer, Some("int32"))))]
 fn opaque_and_raw_bodies(
     #[case] return_type: &str,
     #[case] status: &str,

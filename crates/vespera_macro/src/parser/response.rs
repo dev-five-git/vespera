@@ -10,16 +10,17 @@ use super::schema::{
 use crate::parser::is_keyword_type::{KeywordType, is_keyword_type, is_keyword_type_by_type_path};
 use crate::parser::type_groups::ungroup_return;
 
-/// Unwrap Json<T> to get T
-/// Handles both Json<T> and `vespera::axum::Json`<T> by checking the last segment.
-/// A user type named `Json` is not the wrapper and is returned as written.
+/// Unwrap Json<T> (or Form<T>, which axum also answers with its payload) to
+/// get T. Handles both Json<T> and `vespera::axum::Json`<T> by checking the
+/// last segment. A user type named `Json` / `Form` is not the wrapper and is
+/// returned as written.
 fn unwrap_json<'a>(ty: &'a Type, shadows: Shadows<'_>) -> &'a Type {
     // Check the last segment (handles both `Json<T>` and
     // `vespera::axum::Json<T>`). `segments.last()` is `None` for an empty
     // path, so the let-chain replaces the prior `is_empty()` guard + `unwrap()`.
     if let Type::Path(type_path) = ty
         && let Some(segment) = type_path.path.segments.last()
-        && segment.ident == "Json"
+        && (segment.ident == "Json" || segment.ident == "Form")
         && !shadows.names_user_type(ty)
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
         && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
@@ -219,6 +220,8 @@ const TEXT_HTML: &str = "text/html";
 const EVENT_STREAM: &str = "text/event-stream";
 /// Media type of a bare string body.
 const TEXT_PLAIN: &str = "text/plain";
+/// Media type of a `Form<T>` body (axum's `IntoResponse` for `Form`).
+const FORM_URLENCODED: &str = "application/x-www-form-urlencoded";
 
 /// True for raw byte bodies axum sends as `application/octet-stream`:
 /// `Bytes`, `BytesMut`, `Vec<u8>`, `Box<[u8]>`, `Cow<'static, [u8]>`,
@@ -287,8 +290,9 @@ fn last_ident_is(ty: &Type, ident: &str) -> bool {
 /// The response `Content-Type` for a body of the given original (pre-`unwrap_json`)
 /// type, or `None` when the body is opaque (no `content` is documented):
 /// bare strings are `text/plain`, `Html<T>` is `text/html`, `Sse<S>` is
-/// `text/event-stream`, raw bytes are `application/octet-stream`; `Json<T>`
-/// and structs are `application/json`.
+/// `text/event-stream`, `Form<T>` is `application/x-www-form-urlencoded`,
+/// raw bytes are `application/octet-stream`; `Json<T>` and structs are
+/// `application/json`.
 fn body_content_type(ty: &Type, shadows: Shadows<'_>) -> Option<&'static str> {
     if is_opaque_body(ty, shadows) {
         None
@@ -298,6 +302,8 @@ fn body_content_type(ty: &Type, shadows: Shadows<'_>) -> Option<&'static str> {
         Some(TEXT_HTML)
     } else if last_ident_is(ty, "Sse") && !shadows.names_user_type(ty) {
         Some(EVENT_STREAM)
+    } else if last_ident_is(ty, "Form") && !shadows.names_user_type(ty) {
+        Some(FORM_URLENCODED)
     } else if is_bytes_like(ty) && !shadows.names_user_type(ty) {
         Some(OCTET_STREAM)
     } else {
@@ -331,8 +337,9 @@ fn result_args(ty: &Type) -> Option<(&Type, Option<&Type>)> {
 
 /// Wrapper / response idents [`parse_return_type`] understands beyond the
 /// schema builtins (see [`is_builtin_openapi_type`]).
-const RESPONSE_IDENTS: [&str; 13] = [
+const RESPONSE_IDENTS: [&str; 14] = [
     "Json",
+    "Form",
     "Html",
     "Sse",
     "Bytes",

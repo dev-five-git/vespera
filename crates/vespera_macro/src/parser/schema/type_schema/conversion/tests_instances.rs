@@ -207,9 +207,11 @@ fn scoped_default_self_reference_is_the_component(
 
 /// Polymorphic recursion (`Nested<T>` holds `Nested<Vec<T>>` twice) never
 /// repeats an instance, so no `$ref` cuts it, and its expansion doubles with
-/// every level. Its expansion is capped per top-level instance: the instances
-/// past the cap are documented as any value (`{}`), and the schema stays
-/// bounded (the size bound fails when the cap is removed).
+/// every level. The schema stays bounded: the instance cap
+/// (`MAX_INSTANCES_PER_ROOT`) is what bounds the size (the size bound below
+/// fails when it is removed), while the depth guard ends each branch of the
+/// walk first, so the innermost level is the depth-limit description and not
+/// the cap's `{}`.
 #[test]
 fn polymorphic_recursion_is_capped_per_top_level_instance() {
     take_materialized();
@@ -221,8 +223,8 @@ fn polymorphic_recursion_is_capped_per_top_level_instance() {
     let ty: Type = syn::parse_str("Nested<u8>").unwrap();
     let schema = serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &defs)).unwrap();
     // Each expanded level is `{properties: {a: {items: <next level>}}, ..}`;
-    // the innermost level past the cap carries only the depth-limit
-    // description (no type, no properties): an any-value schema.
+    // the innermost level carries only the depth-limit description (no type,
+    // no properties): an any-value schema reached by the depth guard.
     let mut level: serde_json::Value = serde_json::from_str(&schema).unwrap();
     let mut depth = 0;
     while let Some(items) = level.pointer("/properties/a/items") {

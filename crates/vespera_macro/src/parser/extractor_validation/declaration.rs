@@ -51,6 +51,9 @@ fn derive_names_schema(list: &syn::MetaList) -> bool {
 /// lacks `Schema`: without cfg evaluation, a `#[cfg]` twin that derives
 /// `Schema` (the other side of `#[cfg(feature)] struct Body` / `#[cfg(not(..))]
 /// struct Body`) may be the one the handler uses, so it must not be rejected.
+/// A name a `use` item of the same file also binds is undecided too (any cfg):
+/// `#[cfg(test)] struct Body` next to `#[cfg(not(test))] pub use ..::Body`
+/// makes `Body` a `Schema` type in the build that matters.
 pub(super) fn non_schema_type_names(ast: &syn::File) -> HashSet<String> {
     let mut has_schema: HashMap<String, bool> = HashMap::new();
     for item in &ast.items {
@@ -61,10 +64,40 @@ pub(super) fn non_schema_type_names(ast: &syn::File) -> HashSet<String> {
         };
         *has_schema.entry(ident.to_string()).or_insert(false) |= declares_schema(attrs);
     }
+    let use_bound = use_bound_names(ast);
     has_schema
         .into_iter()
-        .filter_map(|(name, schema)| (!schema).then_some(name))
+        .filter_map(|(name, schema)| (!schema && !use_bound.contains(&name)).then_some(name))
         .collect()
+}
+
+/// The in-scope names the top-level `use` items of `ast` bind, under any cfg
+/// (a leaf's name or its `as` alias; a glob binds no name).
+fn use_bound_names(ast: &syn::File) -> HashSet<String> {
+    fn collect(tree: &syn::UseTree, out: &mut HashSet<String>) {
+        match tree {
+            syn::UseTree::Path(path) => collect(&path.tree, out),
+            syn::UseTree::Name(name) => {
+                out.insert(name.ident.to_string());
+            }
+            syn::UseTree::Rename(rename) => {
+                out.insert(rename.rename.to_string());
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    collect(item, out);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+    let mut bound = HashSet::new();
+    for item in &ast.items {
+        if let syn::Item::Use(item_use) = item {
+            collect(&item_use.tree, &mut bound);
+        }
+    }
+    bound
 }
 
 #[cfg(test)]
@@ -114,6 +147,25 @@ mod tests {
         assert_eq!(
             non_schema_type_names(&ast),
             HashSet::from(["Plain".to_string(), "Kind".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_name_the_file_imports_is_undecided_under_any_cfg() {
+        // `Body` is a non-`Schema` struct only in the `cfg(test)` build; the
+        // `not(test)` build imports the `Schema` one, so it is not rejected.
+        // `Alias` is bound by a rename and `*` binds no name.
+        let ast: syn::File = syn::parse_quote! {
+            #[cfg(test)] pub struct Body { pub a: i32 }
+            #[cfg(not(test))] pub use crate::routes::other::Body;
+            pub use crate::models::{Renamed as Alias, *};
+            pub struct Alias { pub a: i32 }
+            pub struct Plain { pub a: i32 }
+            pub struct Untouched { pub a: i32 }
+        };
+        assert_eq!(
+            non_schema_type_names(&ast),
+            HashSet::from(["Plain".to_string(), "Untouched".to_string()])
         );
     }
 }

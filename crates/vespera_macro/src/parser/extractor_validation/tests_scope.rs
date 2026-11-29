@@ -384,3 +384,36 @@ fn attribute_less_fn_is_the_handler_without_a_routed_twin() {
     let message = check_with(&metadata, src).expect_err("handler").to_string();
     assert!(message.contains("`Json<Local>`"), "{message}");
 }
+
+/// A route module imported by name or alias (`use crate::routes::other;`,
+/// `use super::other as o;`) names its types through that alias: a
+/// non-`Schema` struct there is flagged, a `Schema` one is not.
+#[rstest]
+#[case::module_import("use crate::routes::other;", "other::Bar", true)]
+#[case::module_alias("use super::other as o;", "o::Bar", true)]
+#[case::schema_type_through_import("use crate::routes::other;", "other::Schemed", false)]
+#[case::not_a_module("use crate::models::other;", "other::Bar", false)]
+#[case::grouped_module_rename("use crate::routes::{other as o2};", "o2::Bar", true)]
+#[case::glob_then_module("use crate::routes::*; use crate::routes::other;", "other::Bar", true)]
+fn module_alias_paths_are_checked(#[case] import: &str, #[case] ty: &str, #[case] flagged: bool) {
+    let handler = format!("{import}\npub fn handler(Json(b): Json<{ty}>) {{}}");
+    let sibling = "pub struct Bar { pub a: i32 } \
+                   #[derive(Schema)] pub struct Schemed { pub a: i32 }";
+    assert_eq!(
+        check_with_sibling(&handler, sibling).is_err(),
+        flagged,
+        "{handler}"
+    );
+}
+
+/// A `cfg(test)` struct next to a `cfg(not(test))` import of a `Schema` type
+/// of the same name: the build that documents the route uses the import, so
+/// the handler's `Json<Body>` is not a false error.
+#[test]
+fn cfg_split_import_of_a_schema_type_is_not_flagged() {
+    let handler = "#[cfg(test)] pub struct Body { pub a: i32 }\n\
+                   #[cfg(not(test))] pub use crate::routes::other::Body;\n\
+                   pub fn handler(Json(b): Json<Body>) {}";
+    let sibling = "#[derive(Schema)] pub struct Body { pub a: i32 }";
+    assert!(check_with_sibling(handler, sibling).is_ok());
+}
