@@ -7,7 +7,7 @@ use std::{
     hash::Hash,
 };
 
-use syn::Type;
+use syn::{Type, ext::IdentExt};
 use vespera_core::schema::AdditionalProperties;
 
 use super::parse_type_to_schema_ref;
@@ -24,7 +24,11 @@ pub(super) fn is_serde_json_map_path(
     path: &syn::Path,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
-    if path.segments.last().is_none_or(|last| last.ident != "Map") {
+    if path
+        .segments
+        .last()
+        .is_none_or(|last| last.ident.unraw() != "Map")
+    {
         return false;
     }
     if path.segments.len() == 1 {
@@ -34,7 +38,7 @@ pub(super) fn is_serde_json_map_path(
         .iter()
         .rev()
         .skip(1)
-        .any(|segment| segment.ident == "serde_json")
+        .any(|segment| segment.ident.unraw() == "serde_json")
 }
 
 /// `serde_json::Value` under any of its names:
@@ -52,17 +56,16 @@ pub(super) fn is_json_value_path(
     last: &syn::PathSegment,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
-    let alias = last.ident == "Json" || last.ident == "JsonValue";
-    if !(alias || last.ident == "Value") || !last.arguments.is_none() {
+    let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
+    if !(alias || last.ident.unraw() == "Value") || !last.arguments.is_none() {
         return false;
     }
-    let qualified = path
-        .segments
-        .iter()
-        .any(|segment| segment.ident == "serde_json" || (alias && segment.ident == "sea_orm"));
+    let qualified = path.segments.iter().any(|segment| {
+        segment.ident.unraw() == "serde_json" || (alias && segment.ident.unraw() == "sea_orm")
+    });
     qualified
         || ((alias || path.segments.len() == 1)
-            && !known_schemas.contains(last.ident.to_string().as_str()))
+            && !known_schemas.contains(last.ident.unraw().to_string().as_str()))
 }
 
 /// The `additionalProperties` of a `serde_json::Map<String, V>`: `V`'s schema,

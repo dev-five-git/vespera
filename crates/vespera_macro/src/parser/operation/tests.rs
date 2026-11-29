@@ -776,8 +776,9 @@ fn test_non_path_extractor_with_state() {
         None,
     );
 
-    // State is not a path extractor, and State params are typically ignored
-    // line 85 returns false, so line 89 extends parameters (but State is usually filtered out)
+    // State is not a path extractor, and State params are typically ignored:
+    // `parse_function_parameter` returns `None` for a `State` binding (no path
+    // name, not a query, header or path extractor), so nothing is documented.
     assert!(op.parameters.is_none(), "{:?}", op.parameters);
 }
 

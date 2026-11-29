@@ -966,3 +966,5 @@ mod tests_instances;
 mod tests_path_keyword;
 #[cfg(test)]
 mod tests_projection;
+#[cfg(test)]
+mod tests_raw_idents;

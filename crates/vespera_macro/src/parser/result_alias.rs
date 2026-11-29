@@ -65,23 +65,6 @@ const MAX_ALIAS_DEPTH: usize = 8;
 /// How many renamed-import hops [`find_alias`] follows before giving up.
 const MAX_RENAME_DEPTH: usize = 32;
 
-/// Idents that are never user aliases (axum response wrappers handled by the
-/// response parser). `Result` is special-cased: only a one-argument `Result<T>`
-/// may be a user alias (`type Result<T> = std::result::Result<T, AppError>`).
-const NON_ALIAS_IDENTS: [&str; 11] = [
-    "Json",
-    "Html",
-    "Sse",
-    "Bytes",
-    "BytesMut",
-    "Body",
-    "Response",
-    "Redirect",
-    "ErrorResponse",
-    "HeaderMap",
-    "CookieJar",
-];
-
 /// Whether `sig`'s return type could name a user alias (so looking one up is
 /// worth reading the source file).
 pub fn needs_alias_expansion(sig: &syn::Signature) -> bool {
@@ -198,13 +181,12 @@ fn alias_candidate(ty: &Type) -> Option<String> {
             .count();
         return (type_args == 1).then_some(ident);
     }
-    // A builtin OpenAPI name (`Date`, `Uuid`, `Path`) is a candidate too: a
-    // `type Date = AppDate;` in scope is what the bare name means (looked up in
-    // the handler's own file only, see `expand_alias`). A builtin imported from
-    // another crate is kept by the import checks.
-    if NON_ALIAS_IDENTS.contains(&ident.as_str()) {
-        return None;
-    }
+    // Every other name is a candidate, axum's wrappers (`Json`, `Response`,
+    // `Html`, ...) included: a `type Response<T> = Json<Envelope<T>>;` in scope
+    // is what the bare name means. A builtin OpenAPI name (`Date`, `Uuid`) is
+    // looked up in the handler's own file only (see `expand_alias`), and an
+    // item imported from another crate (`use axum::response::Response;`) is
+    // kept by the import checks in `find_alias`.
     Some(ident)
 }
 
@@ -984,3 +966,6 @@ mod tests_groups;
 
 #[cfg(test)]
 mod tests_generics;
+
+#[cfg(test)]
+mod tests_wrappers;
