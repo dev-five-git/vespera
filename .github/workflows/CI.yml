@@ -166,14 +166,15 @@ jobs:
           LOOM_MAX_PREEMPTIONS: '3'
         run: cargo test --release -p vespera_inprocess --features runtime --lib loom_
 
-  # Every other job builds the workspace, where Cargo unifies features across
+  # The jobs that build the workspace (lint's --all-targets clippy run, the
+  # doc check, test, test-os, rust-branch-coverage) unify features across
   # members (axum-example turns on cron / cron-tz, rust-jni-demo jni / ffi,
   # testkit tracing, and the examples keep vespera's defaults) — so a
   # reduced-feature build, and the tests gated on a feature being OFF
   # (trybuild `cron_tz_needs_feature` / `multipart_needs_feature`, cron's
-  # `time_zone_without_feature`), never actually ran. Every command here
-  # selects ONE package with `-p` (never `--workspace`), so its features are
-  # exactly the ones on the command line.
+  # `time_zone_without_feature`), never actually ran in them. Every command
+  # here selects ONE package with `-p` (never `--workspace`), so its features
+  # are exactly the ones on the command line.
   features:
     name: Feature isolation (per package)
     runs-on: ubuntu-latest

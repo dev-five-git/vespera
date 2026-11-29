@@ -131,28 +131,30 @@ function main(): number {
     return 1
   }
   const versions = docVersionsFor(workspace)
-  const changed: string[] = []
-  const rewrite = (path: string, f: (source: string) => string) => {
+  // Every target is validated and rewritten in memory first; the files are
+  // written only once all of them are planned, so a refused symlink (or any
+  // unreadable target) leaves the checkout untouched.
+  const edits: { path: string; full: string; after: string }[] = []
+  const plan = (path: string, f: (source: string) => string) => {
     const full = rewritableFile(root, path)
     const before = readFileSync(full, 'utf8')
     const after = f(before)
-    if (after !== before) {
-      writeFileSync(full, after)
-      changed.push(path)
-    }
+    if (after !== before) edits.push({ path, full, after })
   }
-  rewrite('apps/landing/src/constants/index.ts', (s) =>
+  plan('apps/landing/src/constants/index.ts', (s) =>
     rewriteConstants(s, versions),
   )
   const docs = 'apps/landing/src/app/documentation/[...name]'
   for (const file of readdirSync(join(root, docs))) {
     if (file.endsWith('.mdx')) {
-      rewrite(`${docs}/${file}`, (s) => rewriteDocSamples(s, versions))
+      plan(`${docs}/${file}`, (s) => rewriteDocSamples(s, versions))
     }
   }
   for (const file of REPO_DOCS) {
-    rewrite(file, (s) => rewriteDocSamples(s, versions, REPO_VERSION_PATTERNS))
+    plan(file, (s) => rewriteDocSamples(s, versions, REPO_VERSION_PATTERNS))
   }
+  for (const { full, after } of edits) writeFileSync(full, after)
+  const changed = edits.map(({ path }) => path)
   console.info(
     `docs quote ${Object.values(versions).join(' / ')}; ` +
       (changed.length > 0
@@ -166,8 +168,8 @@ if (import.meta.main) {
   try {
     process.exit(main())
   } catch (error) {
-    // A refused symlink (or any unreadable path) fails the run instead of
-    // leaving the docs half rewritten without a message.
+    // A refused symlink (or any unreadable path) fails the run before any
+    // file is written, with the reason on stderr.
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   }
