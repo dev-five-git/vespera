@@ -19,7 +19,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -843,13 +842,10 @@ class VesperaReactiveProxyHandlerTest {
 
     @Test
     void clientCancellationCancelsTheNativeDispatch() throws Exception {
-        // Mirror the real native wiring: cancelling the future aborts native task 7.
-        AtomicLong cancelledToken = new AtomicLong();
+        // FakeTransport never produces a native token, so this only pins that the proxy cancels
+        // the future it got back from the transport. The token link (exceptional completion ->
+        // cancel0(token)) is pinned by AsyncDispatchTest.
         CompletableFuture<byte[]> nativeFuture = new CompletableFuture<>();
-        AsyncDispatch.linkCancellation(nativeFuture, 7, token -> {
-            cancelledToken.set(token);
-            return true;
-        });
         transport.pending = nativeFuture;
         VesperaReactiveProxyHandler handler = handler();
         // A concrete non-streaming Accept: the buffered (cancellable) ASYNC path.
@@ -860,7 +856,6 @@ class VesperaReactiveProxyHandlerTest {
         subscription.dispose(); // what reactor-netty does when the connection closes
 
         assertTrue(nativeFuture.isCancelled());
-        assertEquals(7, cancelledToken.get());
         DispatchEvent event = awaitEvent();
         assertEquals(VesperaReactiveProxyHandler.CLIENT_CLOSED_REQUEST, event.status());
         assertEquals(AppNameResolver.DEFAULT_APP, event.app());
