@@ -138,11 +138,10 @@ pub(super) fn sidecar_matches(
     std::fs::read_to_string(path).is_ok_and(|content| hash_str(&content) == hash)
 }
 
-/// Deterministic content hash for sidecar spec validation.
+/// Deterministic content hash for sidecar spec validation. It names the
+/// content-addressed sidecar file, so it uses the fixed [`stable_hash`] FNV-1a.
 pub(super) fn hash_str(s: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
+    super::stable_hash::stable_str_hash(s)
 }
 
 pub enum MergeSpecRead {
@@ -431,9 +430,11 @@ fn hash_security_scheme(scheme: &SecurityScheme, hasher: &mut impl Hasher) {
         .hash(hasher);
 }
 
-/// Compute a deterministic hash for `export_app!` inputs.
+/// Compute a deterministic hash for `export_app!` inputs. It names the export
+/// cache file, so the hash is the fixed FNV-1a of [`stable_hash`]: a
+/// toolchain upgrade must not orphan the cache (R57-MR6-L1).
 pub(super) fn compute_export_config_hash(app_name: &str, folder_name: &str, prefix: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = super::stable_hash::StableHasher::new();
     "export_app:v1".hash(&mut hasher);
     app_name.hash(&mut hasher);
     folder_name.hash(&mut hasher);

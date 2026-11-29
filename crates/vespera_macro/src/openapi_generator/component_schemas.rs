@@ -14,7 +14,7 @@ use crate::{
         parse_enum_to_schema, parse_struct_to_schema,
         schema::{SerdeSide, registry_keys, request_view},
     },
-    schema_macro::cfg_eval::compiled_out,
+    schema_macro::cfg_eval::{compiled_out, undecided_cfg},
 };
 
 /// The `{Name}Input` request-view names for the documented types (see
@@ -485,8 +485,13 @@ pub(super) fn check_ambiguous_aliases(
         .filter_map(|route| {
             file_cache.get(&route.file_path).and_then(|ast| {
                 ast.items.iter().find_map(|item| match item {
+                    // A cfg-gated twin (`#[cfg(test)]`, `#[cfg(feature = ..)]`) is
+                    // not the route's fn either way: only the ungated fn counts, so
+                    // a `cfg(test)` stub written first is not read (R57-MR2-L1).
                     syn::Item::Fn(f)
-                        if f.sig.ident == route.function_name && !compiled_out(&f.attrs) =>
+                        if f.sig.ident == route.function_name
+                            && !compiled_out(&f.attrs)
+                            && !undecided_cfg(&f.attrs) =>
                     {
                         Some(quote::ToTokens::to_token_stream(&f.sig).to_string())
                     }

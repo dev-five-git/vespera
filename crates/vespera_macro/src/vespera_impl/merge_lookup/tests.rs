@@ -573,6 +573,66 @@ fn ambiguous_alias_merge_path_is_rejected_by_the_cache() {
     assert!(error.contains("bound by `use` items"), "{error}");
 }
 
+/// A `use` a statically false gate compiles out binds nothing, so it cannot
+/// make the live binding ambiguous (R57-MR5-L2).
+#[test]
+fn a_statically_inactive_use_binds_nothing() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("app.rs");
+    std::fs::write(
+        &file,
+        "#[cfg(any())] use other::ChildApp as Admin;\nuse child::ChildApp as Admin;\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let aliases = use_aliases(Some(&file));
+    assert!(!aliases.ambiguous.contains("Admin"));
+    assert_eq!(
+        aliases.paths.get("Admin"),
+        Some(&vec!["child".to_string(), "ChildApp".to_string()])
+    );
+}
+
+/// A `#[cfg(feature)]` / `#[cfg(not(feature))]` twin pair is not an ambiguity:
+/// exactly one of the two is compiled in any build (R57-MR5-L2).
+#[test]
+fn an_undecided_cfg_twin_pair_is_not_ambiguous() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("app.rs");
+    std::fs::write(
+        &file,
+        "#[cfg(feature = \"mock\")] use mocks::ChildApp as Admin;\n\
+         #[cfg(not(feature = \"mock\"))] use real::ChildApp as Admin;\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let aliases = use_aliases(Some(&file));
+    assert!(!aliases.ambiguous.contains("Admin"));
+    assert!(aliases.paths.contains_key("Admin"));
+    let merge: syn::Path = syn::parse_str("Admin").unwrap();
+    assert!(ambiguous_alias_error(&merge, &aliases).is_none());
+}
+
+/// An ungated `use` decides over a gated one of the same name, whatever the
+/// source order: the gated one is only in effect in some builds.
+#[test]
+fn an_ungated_use_wins_over_an_undecided_cfg_one() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("app.rs");
+    std::fs::write(
+        &file,
+        "#[cfg(feature = \"mock\")] use mocks::ChildApp as Admin;\nuse real::ChildApp as Admin;\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let aliases = use_aliases(Some(&file));
+    assert!(!aliases.ambiguous.contains("Admin"));
+    assert_eq!(
+        aliases.paths.get("Admin"),
+        Some(&vec!["real".to_string(), "ChildApp".to_string()])
+    );
+}
+
 #[test]
 fn aliases_without_a_readable_call_site_are_empty() {
     assert_eq!(use_aliases(None), UseAliases::default());

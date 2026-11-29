@@ -73,7 +73,9 @@ fn build_discriminator(args: &[String]) -> String {
         return profile;
     }
     features.sort_unstable();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // The hash names the build's files, so it is the fixed FNV-1a of
+    // `stable_hash` (R57-MR6-L1).
+    let mut hasher = super::stable_hash::StableHasher::new();
     features.hash(&mut hasher);
     format!("{profile}.{:08x}", hasher.finish() & 0xffff_ffff)
 }

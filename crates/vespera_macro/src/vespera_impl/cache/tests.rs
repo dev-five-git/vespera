@@ -104,6 +104,17 @@ fn test_hash_str_deterministic_and_content_sensitive() {
     assert_ne!(hash_str("abc"), hash_str("abd"));
 }
 
+/// The file-name hashes are pinned values of the fixed FNV-1a stream, not
+/// `DefaultHasher` output that a toolchain upgrade would rename (R57-MR6-L1).
+#[test]
+fn file_name_hashes_are_pinned_to_the_fixed_fnv1a_stream() {
+    assert_eq!(hash_str("abc"), 0xfc18_2483_ee08_06dc);
+    assert_eq!(
+        compute_export_config_hash("ThirdApp", "routes", ""),
+        0xda0c_82fb_22aa_f890
+    );
+}
+
 #[test]
 fn sidecar_matches_accepts_matching_fingerprint_without_hash_miss() {
     let dir = tempfile::TempDir::new().unwrap();
