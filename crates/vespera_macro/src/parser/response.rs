@@ -146,7 +146,9 @@ fn body_element<'a>(ty: &'a Type, shadows: Shadows<'_>) -> Option<&'a Type> {
 
 /// The error types of the `Result`s on the body path of `ty`
 /// (`Result<Result<Json<T>, E1>, E2>`, `(StatusCode, Result<Json<T>, E>)`),
-/// outermost first: each is an error response.
+/// outermost first: each is an error response. An error that is itself a
+/// `Result` (`Result<i32, Result<Json<User>, AppError>>`) is an error response
+/// too, and its own error types follow it (`AppError` here).
 fn result_errors(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
     match ty {
         Type::Tuple(tuple) => tuple
@@ -156,7 +158,9 @@ fn result_errors(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
             .find(|elem| !is_non_body_type(elem, shadows))
             .map_or_else(Vec::new, |elem| result_errors(elem, shadows)),
         _ => result_args(ty).map_or_else(Vec::new, |(ok, err)| {
-            let mut errors = vec![err.cloned().unwrap_or_else(axum_error_response)];
+            let err = err.cloned().unwrap_or_else(axum_error_response);
+            let mut errors = result_errors(&err, shadows);
+            errors.insert(0, err);
             errors.extend(result_errors(ok, shadows));
             errors
         }),

@@ -12,6 +12,8 @@
 
 use std::collections::HashSet;
 
+use crate::collector::test_scope::attrs_test_only;
+
 /// The names `items` bind (a `use` leaf or a rename) or declare (a struct,
 /// enum, union or type alias), searched through inline modules, to something
 /// other than a `std` / `core` / `alloc` item of the same name.
@@ -34,23 +36,28 @@ fn file_shadows_at(path: Option<&std::path::Path>) -> HashSet<String> {
         .map_or_else(HashSet::new, |file| shadowed_names(&file.items))
 }
 
+/// Items only a `cfg(test)` build has are skipped (with their inline modules):
+/// the build that documents the route does not have their bindings, and
+/// `result_alias` reads the file the same way.
 fn collect_items(items: &[syn::Item], names: &mut HashSet<String>) {
     for item in items {
         match item {
-            syn::Item::Use(item_use) => bindings(&item_use.tree, &mut Vec::new(), names),
-            syn::Item::Struct(item) => {
+            syn::Item::Use(item_use) if !attrs_test_only(&item_use.attrs) => {
+                bindings(&item_use.tree, &mut Vec::new(), names);
+            }
+            syn::Item::Struct(item) if !attrs_test_only(&item.attrs) => {
                 names.insert(item.ident.to_string());
             }
-            syn::Item::Enum(item) => {
+            syn::Item::Enum(item) if !attrs_test_only(&item.attrs) => {
                 names.insert(item.ident.to_string());
             }
-            syn::Item::Union(item) => {
+            syn::Item::Union(item) if !attrs_test_only(&item.attrs) => {
                 names.insert(item.ident.to_string());
             }
-            syn::Item::Type(item) => {
+            syn::Item::Type(item) if !attrs_test_only(&item.attrs) => {
                 names.insert(item.ident.to_string());
             }
-            syn::Item::Mod(item) => {
+            syn::Item::Mod(item) if !attrs_test_only(&item.attrs) => {
                 if let Some((_, inner)) = &item.content {
                     collect_items(inner, names);
                 }
@@ -126,6 +133,10 @@ mod tests {
     #[case::local_enum("enum Cow { A }", &["Cow"])]
     #[case::local_union("union Slot { a: u8 }", &["Slot"])]
     #[case::other_items_declare_nothing("fn helper() {}", &[])]
+    #[case::cfg_test_use("#[cfg(test)] use graph::Vec;", &[])]
+    #[case::cfg_test_struct("#[cfg(test)] struct VecDeque;", &[])]
+    #[case::cfg_test_module("#[cfg(test)] mod tests { use graph::Box; }", &[])]
+    #[case::cfg_not_test_use("#[cfg(not(test))] use graph::Vec;", &["Vec"])]
     fn bound_or_declared_names(#[case] src: &str, #[case] expected: &[&str]) {
         assert_eq!(shadows(src), expected);
     }

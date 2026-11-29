@@ -195,6 +195,68 @@ fn test_only_twin_must_match_the_route_method(#[case] twin_method: &str, #[case]
     assert_eq!(check_with(&metadata, src).is_ok(), ok);
 }
 
+/// The production twin of a stored `cfg(test)` route is documented from the
+/// file (`documented_twins`), not from `routes`. The stored test-only entry
+/// matches it by name and method, but the twin is never test-only, so its
+/// `Json<T>` must name a `Schema` type (the spec would otherwise lose the body).
+#[rstest]
+#[case::non_schema("pub struct Local { pub a: i32 }", false)]
+#[case::schema("#[derive(Schema)] pub struct Local { pub a: i32 }", true)]
+fn documented_production_twin_of_a_test_only_route_is_checked(
+    #[case] decl: &str,
+    #[case] ok: bool,
+) {
+    let mut metadata = CollectedMetadata::new();
+    metadata.test_only_routes = vec![crate::metadata::TestOnlyRoute {
+        file_path: "x.rs".to_string(),
+        function_name: "handler".to_string(),
+        method: "post".to_string(),
+    }];
+    metadata.routes.push(handler_route("post"));
+    metadata.documented_twins.push(handler_route("post"));
+    let src = format!(
+        "{decl} \
+         #[cfg(test)] #[route(post)] pub fn handler() -> String {{ String::new() }} \
+         #[cfg(not(test))] #[route(post)] pub fn handler(Json(l): Json<Local>) -> String {{ String::new() }}"
+    );
+    assert_eq!(check_with(&metadata, &src).is_ok(), ok, "{src}");
+}
+
+/// A documented production twin whose file is not in the collector's cache is
+/// parsed here (the shallow-parse map covers `documented_twins` too), so its
+/// non-`Schema` `Json<Local>` is flagged.
+#[test]
+fn documented_twin_route_files_are_parsed_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("create.rs");
+    std::fs::write(
+        &file,
+        "pub struct Local { pub a: i32 }\n\
+         #[cfg(test)] #[route(post)] pub async fn create() -> String { String::new() }\n\
+         #[cfg(not(test))] #[route(post)] pub async fn create(Json(body): Json<Local>) -> String { String::new() }",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let real = file.to_string_lossy().into_owned();
+    let mut stored = handler_route("post");
+    stored.function_name = "create".to_string();
+    stored.module_path = "routes::create".to_string();
+    stored.file_path = real.clone();
+    let mut metadata = CollectedMetadata::new();
+    metadata.test_only_routes = vec![crate::metadata::TestOnlyRoute {
+        file_path: real,
+        function_name: "create".to_string(),
+        method: "post".to_string(),
+    }];
+    metadata.routes.push(stored.clone());
+    metadata.documented_twins.push(stored);
+
+    let message = validate_schema_backed_extractors_with_cache(&metadata, &HashMap::new())
+        .expect_err("the documented twin takes a non-`Schema` `Local`")
+        .to_string();
+    assert!(message.contains("`Json<Local>`"), "{message}");
+}
+
 /// The handler of a route is the same-named fn of its own method that is not
 /// test-only, whatever order the twins come in. Here the `cfg(test)` GET twin
 /// comes first and takes a non-`Schema` `Query<Fixture>`; the production POST

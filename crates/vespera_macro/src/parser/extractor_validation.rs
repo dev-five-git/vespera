@@ -83,7 +83,7 @@ pub fn validate_schema_backed_extractors_with_cache(
     // skipped (`get_shallow_parsed_file`), and the collector's ASTs are
     // looked up in place instead of deep-cloned into one map.
     let mut missing: HashMap<String, syn::File> = HashMap::new();
-    for route in &metadata.routes {
+    for route in metadata.routes.iter().chain(&metadata.documented_twins) {
         if !file_cache.contains_key(&route.file_path)
             && !missing.contains_key(&route.file_path)
             && let Some(ast) = crate::schema_macro::file_cache::get_shallow_parsed_file(
@@ -128,6 +128,7 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
     let route_module_files: HashMap<&str, &str> = metadata
         .routes
         .iter()
+        .chain(&metadata.documented_twins)
         .map(|r| (r.module_path.as_str(), r.file_path.as_str()))
         .collect();
 
@@ -141,10 +142,15 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
     // deterministic.
     let mut file_analysis: HashMap<&str, FileAnalysis> = HashMap::new();
 
+    // The documented production twins of stored `cfg(test)` routes are read
+    // from the file (`documented_twins`), not from `routes`, and are never
+    // test-only themselves, so they are checked with no `is_test_only` filter:
+    // a `Json<T>` the document describes must name a `Schema` type.
     for route in metadata
         .routes
         .iter()
         .filter(|route| !is_test_only(metadata, route))
+        .chain(&metadata.documented_twins)
     {
         let Some(ast) = file_cache.ast(&route.file_path) else {
             continue;

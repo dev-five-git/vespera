@@ -88,8 +88,10 @@ pub fn build_operation_from_function(
     let path_params = extract_path_parameters(path);
     let mut parameters = Vec::new();
     let mut request_body = None;
-    // Any `Validated<_>` / `ValidatedWith<_, _>` argument — wherever it sits in
-    // the signature — documents the `422` validation-error response.
+    // A `Validated<_>` / `ValidatedWith<_, _>` argument, direct or behind
+    // `Cached`, documents the `422` validation-error response wherever it sits
+    // in the signature. `Result<Validated<..>, R>` and `WithRejection<Validated<..>, R>`
+    // hand the rejection to the handler instead, so they document no `422`.
     let has_validated_extractor = sig
         .inputs
         .iter()
