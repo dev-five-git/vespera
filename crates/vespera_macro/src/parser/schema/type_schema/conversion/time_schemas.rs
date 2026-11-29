@@ -32,8 +32,9 @@ pub(super) fn is_time_crate_path(path: &syn::Path) -> bool {
     path.segments.len() > 1 && path.segments[0].ident.unraw() == "time"
 }
 
-/// `rust_decimal::Decimal`: a `decimal` string; in the request view also a
-/// JSON number (see the `"Decimal"` arm of the primitive match).
+/// `rust_decimal::Decimal`: a `decimal` string (rust_decimal's default
+/// features; its `serde-float` feature writes a JSON number instead). In the
+/// request view also a JSON number (see the `"Decimal"` arm of the primitive match).
 pub(super) fn decimal_schema() -> SchemaRef {
     let string = string_with_format("decimal");
     if !request_view::in_request_view() {

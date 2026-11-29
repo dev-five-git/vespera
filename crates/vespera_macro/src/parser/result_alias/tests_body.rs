@@ -42,8 +42,13 @@ fn expand_return(file_src: &str, ret: &str) -> String {
     "-> Json<UserList>",
     "-> Json < Vec < User > >"
 )]
-// Only a `Json` body is a response position: other wrappers and plain
-// arguments document no alias body, so they are left as written.
+// Only a `Json` / `Form` body is a response position: other wrappers and
+// plain arguments document no alias body, so they are left as written.
+#[case::form_body(
+    "type UserList = Vec<User>;",
+    "-> Form<UserList>",
+    "-> Form < Vec < User > >"
+)]
 #[case::html_body_untouched("type Page = String;", "-> Html<Page>", "-> Html < Page >")]
 #[case::vec_argument_untouched(
     "type UserList = Vec<User>;",
@@ -63,6 +68,7 @@ fn expands_aliases_inside_json_bodies(
 #[case::json_body("-> Json<UserList>", true)]
 #[case::json_in_result("-> Result<Json<UserList>, AppError>", true)]
 #[case::json_of_builtin("-> Json<u8>", true)]
+#[case::form_body("-> Form<UserList>", true)]
 #[case::html_body("-> Html<Page>", false)]
 fn gate_follows_json_bodies(#[case] ret: &str, #[case] expected: bool) {
     let sig: syn::Signature = syn::parse_str(&format!("fn handler() {ret}")).unwrap();

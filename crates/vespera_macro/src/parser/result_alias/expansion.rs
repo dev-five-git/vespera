@@ -57,12 +57,12 @@ fn nested_args_have_alias(segment: &syn::PathSegment) -> bool {
 }
 
 /// How many leading type arguments of `segment` are response positions an
-/// alias can name: every argument of a `Result`, the body of a `Json` (its
-/// first argument, the body axum documents), none for any other path. Other
-/// wrappers (`Html`, `Sse`, `Bytes`, `Response`, ...) carry no schema of their
-/// own, so an alias inside them documents nothing.
+/// alias can name: every argument of a `Result`, the body of a `Json` or a
+/// `Form` (its first argument, the body axum documents), none for any other
+/// path. Other wrappers (`Html`, `Sse`, `Bytes`, `Response`, ...) carry no
+/// schema of their own, so an alias inside them documents nothing.
 fn response_positions(segment: &syn::PathSegment) -> usize {
-    if segment.ident == "Json" {
+    if segment.ident == "Json" || segment.ident == "Form" {
         1
     } else if segment.ident == "Result" {
         usize::MAX

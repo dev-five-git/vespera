@@ -78,11 +78,10 @@ pub const CODEC_TABLE: &[(&str, &str)] = &[
         "time::serde::rfc3339::option",
         "Option<chrono::DateTime<chrono::Utc>>",
     ),
-    ("time::serde::iso8601", "chrono::DateTime<chrono::Utc>"),
-    (
-        "time::serde::iso8601::option",
-        "Option<chrono::DateTime<chrono::Utc>>",
-    ),
+    // `iso8601` writes a six-digit signed year (`+002024-01-01T00:00:00...`),
+    // which is not RFC 3339, so it is a plain string (no `date-time` format).
+    ("time::serde::iso8601", "String"),
+    ("time::serde::iso8601::option", "Option<String>"),
     ("time::serde::timestamp", "i64"),
     ("time::serde::timestamp::option", "Option<i64>"),
     ("humantime_serde", "String"),
@@ -569,11 +568,8 @@ mod tests {
         "time::serde::rfc3339::option",
         "Option < chrono :: DateTime < chrono :: Utc > >"
     )]
-    #[case::iso8601("time::serde::iso8601", "chrono :: DateTime < chrono :: Utc >")]
-    #[case::iso8601_option(
-        "time::serde::iso8601::option",
-        "Option < chrono :: DateTime < chrono :: Utc > >"
-    )]
+    #[case::iso8601("time::serde::iso8601", "String")]
+    #[case::iso8601_option("time::serde::iso8601::option", "Option < String >")]
     #[case::timestamp("time::serde::timestamp", "i64")]
     #[case::timestamp_option("time::serde::timestamp::option", "Option < i64 >")]
     #[case::humantime("humantime_serde", "String")]

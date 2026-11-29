@@ -281,7 +281,8 @@ module, the final fn segment removed):
 | Codec | Documented as |
 |---|---|
 | `chrono::serde::ts_seconds`, `ts_milliseconds`, `ts_microseconds`, `ts_nanoseconds` (and `*_option`) | `integer` (`int64`) / `integer` or `null` |
-| `time::serde::rfc3339`, `time::serde::iso8601` (and `::option`) | `string`, `format: date-time` / `null` |
+| `time::serde::rfc3339` (and `::option`) | `string`, `format: date-time` / `null` |
+| `time::serde::iso8601` (and `::option`) | `string` (no `format`: its six-digit signed year is not RFC 3339) / `string` or `null` |
 | `time::serde::timestamp` (and `::option`) | `integer` / `integer` or `null` |
 | `humantime_serde` (and `humantime_serde::option`) | `string` / `string` or `null` |
 | `serde_with::rust::display_fromstr` | `string` |

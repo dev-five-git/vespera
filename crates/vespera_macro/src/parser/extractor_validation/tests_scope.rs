@@ -395,6 +395,11 @@ fn attribute_less_fn_is_the_handler_without_a_routed_twin() {
 #[case::not_a_module("use crate::models::other;", "other::Bar", false)]
 #[case::grouped_module_rename("use crate::routes::{other as o2};", "o2::Bar", true)]
 #[case::glob_then_module("use crate::routes::*; use crate::routes::other;", "other::Bar", true)]
+// `{self}` in a group binds the group's module under its own name, and
+// `{self as o}` under the rename, the same as the module's path would.
+#[case::group_self("use crate::routes::other::{self};", "other::Bar", true)]
+#[case::renamed_self("use crate::routes::other::{self as o};", "o::Bar", true)]
+#[case::group_self_schema_type("use crate::routes::other::{self};", "other::Schemed", false)]
 fn module_alias_paths_are_checked(#[case] import: &str, #[case] ty: &str, #[case] flagged: bool) {
     let handler = format!("{import}\npub fn handler(Json(b): Json<{ty}>) {{}}");
     let sibling = "pub struct Bar { pub a: i32 } \
