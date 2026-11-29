@@ -532,8 +532,9 @@ where
     // Response streaming buffers the full request (see
     // `dispatch_streaming_async`): apply the ingress cap, delivering the
     // 413 through the header callback so the contract (header fires
-    // exactly once) holds.  Pre-header error paths return `Complete`: the
-    // (error) response was delivered whole, nothing is truncated.
+    // exactly once) holds.  Pre-header error paths return the outcome of
+    // `pre_header_error`: `Complete` when the (error) response was delivered
+    // whole, `SinkStopped` when the header-first sink refused its body.
     let hf = Delivery::HeaderFirst;
     let (header_bytes, body_bytes) = match cap_and_split(input) {
         Ok(parts) => parts,

@@ -151,3 +151,49 @@ fn flattened_extensions_refuse_a_non_map() {
         .to_string();
     assert!(error.contains("expected a map"), "{error}");
 }
+
+/// Round 52 (R52-CJ1-L1): the Webhooks map refuses a repeated webhook name
+/// as `paths` and the callbacks do, instead of keeping the last duplicate.
+#[rstest]
+#[case::webhook_name(
+    r#"{"ev":{"post":{"responses":{"200":{"description":"a"}}}},"ev":{"post":{"responses":{"200":{"description":"b"}}}}}"#,
+    "duplicate field `ev`"
+)]
+#[case::webhook_extension_name(r#"{"x-a":{},"x-a":{}}"#, "duplicate field `x-a`")]
+fn webhooks_refuse_a_repeated_name(#[case] webhooks: &str, #[case] message: &str) {
+    let json = format!(
+        r#"{{"openapi":"3.1.0","info":{{"title":"t","version":"1"}},"webhooks":{webhooks}}}"#
+    );
+    let error = load_document(&json).expect_err("a repeated webhook name must be refused");
+    assert!(error.contains(message), "{error}");
+}
+
+/// A webhook's own repeated method is refused by its Path Item derive, and
+/// the error names the webhook it came from.
+#[test]
+fn webhook_path_item_error_names_the_webhook() {
+    let json = format!(
+        r#"{{"openapi":"3.1.0","info":{{"title":"t","version":"1"}},"webhooks":{{"ev":{PATH_ITEM_REPEATED_GET}}}}}"#
+    );
+    let error = load_document(&json).expect_err("a repeated method must be refused");
+    assert!(error.contains("ev: "), "{error}");
+    assert!(error.contains("duplicate field `get`"), "{error}");
+}
+
+/// Accepted webhooks load unchanged: every key is kept (`x-*` included),
+/// and an absent or `null` webhooks object loads as `None`.
+#[test]
+fn webhooks_keep_every_key_and_accept_absent_or_null() {
+    let json = r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"webhooks":{"x-hook":{"post":{"responses":{"200":{"description":"ok"}}}},"ev":{}}}"#;
+    let document = load_document(json).expect("webhooks without repeated keys load");
+    let webhooks = document.webhooks.expect("webhooks");
+    assert_eq!(webhooks.keys().collect::<Vec<_>>(), ["ev", "x-hook"]);
+    assert!(webhooks["x-hook"].post.is_some());
+
+    let absent = load_document(&document_with_paths("{}")).expect("absent webhooks load");
+    assert!(absent.webhooks.is_none());
+    let null =
+        load_document(r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"webhooks":null}"#)
+            .expect("null webhooks load");
+    assert!(null.webhooks.is_none());
+}
