@@ -281,12 +281,19 @@ async fn buffered_response_over_cap_becomes_500(#[case] path: &str) {
     assert!(msg.contains("VESPERA_MAX_BUFFERED_RESPONSE_BYTES"), "{msg}");
     assert!(msg.contains(&MAX_RESPONSE.to_string()), "{msg}");
 
+    // The same case's handler, so the exact-length `/big_full` body reaches
+    // the envelope path too (not just the unknown-length `/big_stream`).
+    let router = if path == "/big_full" {
+        vespera_inprocess::Router::new().route(path, get(big_full))
+    } else {
+        vespera_inprocess::Router::new().route(path, get(big_stream))
+    };
     let envelope = dispatch_owned(
-        vespera_inprocess::Router::new().route("/big", get(big_stream)),
+        router,
         RequestEnvelope {
             principal: None,
             method: "GET".into(),
-            path: "/big".into(),
+            path: path.into(),
             query: String::new(),
             headers: std::collections::HashMap::new(),
             body: String::new(),

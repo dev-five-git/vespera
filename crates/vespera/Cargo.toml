@@ -78,8 +78,9 @@ ffi = ["inprocess", "vespera_inprocess/ffi"]
 # `vespera_inprocess/tracing` when `inprocess` / `jni` is on — the `?` keeps
 # it from pulling vespera_inprocess into a plain axum build) and the cron
 # scheduler's diagnostics (job panic, overlap skip, …) as `tracing` events on
-# target `vespera::cron` instead of `eprintln!`.  Install any `tracing`
-# subscriber to see them.
+# target `vespera::cron` instead of `eprintln!`, and the source of a multipart
+# temp-file failure (`Other`) as an ERROR on target `vespera::multipart` when
+# it becomes a response.  Install any `tracing` subscriber to see them.
 tracing = ["dep:tracing", "vespera_inprocess?/tracing"]
 # mimalloc as the cdylib's global allocator (see vespera_jni docs).
 # Default-on, but the `vespera_jni?/mimalloc` weak-dep syntax means it

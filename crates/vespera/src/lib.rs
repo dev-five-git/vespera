@@ -80,7 +80,7 @@
 //! | `inprocess` | no | `inprocess` — drive a `Router` in-process without a TCP socket |
 //! | `jni` | no | `jni`, `jni_app!` / `jni_apps!` — embed the app in a Java/Spring host |
 //! | `ffi` | no | `ffi_app!` / `ffi_apps!` + the C ABI (`inprocess::ffi`, header `vespera.h`) — embed the app in a C/C++, Go, Python, .NET or Node host |
-//! | `tracing` | no | `tracing` spans/events for in-process / JNI dispatch (`vespera.dispatch` span, error/panic events) and cron diagnostics (target `vespera::cron`) instead of `eprintln!` |
+//! | `tracing` | no | `tracing` spans/events for in-process / JNI dispatch (`vespera.dispatch` span, error/panic events) cron diagnostics (target `vespera::cron`) instead of `eprintln!`, and multipart temp-file failure sources (target `vespera::multipart`) |
 //!
 //! See the [repository README](https://github.com/dev-five-git/vespera#readme)
 //! and the [documentation site](https://vespera.devfive.kr) for the full guide.

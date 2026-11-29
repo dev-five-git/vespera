@@ -157,6 +157,23 @@ fn test_error_display() {
     );
 }
 
+#[cfg(feature = "tracing")]
+#[test]
+fn other_error_response_reports_source_to_tracing() {
+    // The generic 500 body hides the source; the source must still reach the
+    // `tracing` ERROR report made when the error becomes a response.
+    let probe = "/tmp/vespera-upload-tracing-probe.part: disk full";
+    let resp = TypedMultipartError::Other {
+        source: probe.to_string(),
+    }
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let reports = error::OTHER_REPORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(reports.iter().any(|r| r == probe), "{reports:?}");
+}
+
 #[test]
 fn test_error_display_duplicate_field() {
     let err = TypedMultipartError::DuplicateField {
