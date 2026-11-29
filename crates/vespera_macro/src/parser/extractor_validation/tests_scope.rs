@@ -359,3 +359,28 @@ fn generic_parameters_shadow_module_items(#[case] handler: &str, #[case] ok: boo
     let src = format!("pub struct Body {{ pub a: i32 }} {handler}");
     assert_eq!(run(&src).is_ok(), ok, "{handler}");
 }
+
+/// R49-P0-L2: a `cfg`-gated attribute-less fn with the handler's name is not a
+/// route, so it does not stand in for the routed POST handler that comes after
+/// it in source order (the first-match lookup checked the legacy `Json<Local>`
+/// and reported a false error).
+#[test]
+fn routed_twin_wins_over_an_attribute_less_same_named_fn() {
+    let mut metadata = CollectedMetadata::new();
+    metadata.routes.push(handler_route("post"));
+    let src = "pub struct Local { pub a: i32 } #[derive(Schema)] pub struct Body { pub a: i32 } \
+               #[cfg(feature = \"legacy\")] pub fn handler(Json(l): Json<Local>) {} \
+               #[cfg(not(feature = \"legacy\"))] #[route(post)] pub fn handler(Json(b): Json<Body>) {}";
+    assert!(check_with(&metadata, src).is_ok());
+}
+
+/// Without a routed twin the attribute-less fn is still the handler, so its
+/// non-`Schema` extractor is flagged.
+#[test]
+fn attribute_less_fn_is_the_handler_without_a_routed_twin() {
+    let mut metadata = CollectedMetadata::new();
+    metadata.routes.push(handler_route("post"));
+    let src = "pub struct Local { pub a: i32 } pub fn handler(Json(l): Json<Local>) {}";
+    let message = check_with(&metadata, src).expect_err("handler").to_string();
+    assert!(message.contains("`Json<Local>`"), "{message}");
+}

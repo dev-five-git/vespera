@@ -280,10 +280,12 @@ fn deny_request_view_lists_the_variant_keys_and_closes() {
 }
 
 /// A struct that flattens an enum, flattened into a `deny_unknown_fields`
-/// struct: its variant keys are listed too, and its branches are exclusive
-/// (serde takes one key of the enum, the outer struct rejects the others).
+/// struct: it has its own flattened member, so serde reads it through
+/// `deserialize_map` and consumes NONE of its keys (`Text` is an unknown field
+/// to the outer struct, `id2` too). Its variant keys are therefore not listed
+/// (R49-P3-M1); the closed object rejects them, and so does serde.
 #[test]
-fn deny_request_view_lists_a_nested_enums_keys_exclusively() {
+fn deny_request_view_rejects_a_nested_enums_keys() {
     let known = HashSet::from(["Nested".to_string(), "DataOnly".to_string()]);
     let definitions = HashMap::from([
         (
@@ -308,9 +310,13 @@ fn deny_request_view_lists_a_nested_enums_keys_exclusively() {
         serde_json::json!(false),
         "{json}"
     );
-    assert_eq!(object["properties"]["Text"]["type"], "string", "{json}");
-    assert_eq!(object["properties"]["Bytes"]["type"], "string", "{json}");
-    assert!(json["allOf"][1]["oneOf"].is_array(), "{json}");
+    assert!(object["properties"].get("Text").is_none(), "{json}");
+    assert!(object["properties"].get("Bytes").is_none(), "{json}");
+    assert_eq!(
+        object["properties"]["id2"]["not"],
+        serde_json::json!({}),
+        "{json}"
+    );
 }
 
 /// The same struct without `deny_unknown_fields` keeps the object open: serde
@@ -384,11 +390,12 @@ fn deny_optional_enum_takes_exactly_one_key() {
     );
 }
 
-/// The same for `Option<S>` where `S` flattens the enum: the keys `S` lists
-/// are exclusive as a group (`S`'s own plain keys stay separate), and the
-/// `Option` keeps them lenient.
+/// The same for `Option<S>` where `S` flattens the enum: `S` reads its members
+/// through `deserialize_map` and consumes none of their keys, so under the
+/// outer `deny_unknown_fields` every key it leaves is rejected (R49-P3-M1):
+/// the enum's keys are not listed and no `oneOf` over them is emitted.
 #[test]
-fn deny_optional_struct_over_an_enum_takes_exactly_one_key() {
+fn deny_optional_struct_over_an_enum_rejects_its_keys() {
     let known = HashSet::from(["Nested".to_string(), "DataOnly".to_string()]);
     let definitions = HashMap::from([
         (
@@ -407,33 +414,54 @@ fn deny_optional_struct_over_an_enum_takes_exactly_one_key() {
     let schema =
         request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
     let json = serde_json::to_value(&schema).unwrap();
+    // Nothing left to merge: the closed object is the whole schema.
+    let object = &json;
     assert_eq!(
-        json["allOf"][0]["additionalProperties"],
+        object["additionalProperties"],
         serde_json::json!(false),
         "{json}"
     );
-    assert!(
-        json["allOf"][0]["properties"].get("id2").is_some(),
-        "{json}"
-    );
-    let exclusive = json["allOf"]
-        .as_array()
-        .expect("allOf members")
-        .iter()
-        .skip(1)
-        .find(|member| member.get("oneOf").is_some())
-        .unwrap_or_else(|| panic!("a oneOf over the enum keys: {json}"));
-    assert!(exclusive.get("anyOf").is_none(), "{json}");
-    let branches = exclusive["oneOf"].as_array().expect("branches");
-    assert_eq!(branches.len(), 3, "{json}");
     assert_eq!(
-        branches[0]["required"],
-        serde_json::json!(["Text"]),
+        object["properties"]["id2"]["not"],
+        serde_json::json!({}),
         "{json}"
     );
+    assert!(object["properties"].get("Text").is_none(), "{json}");
+    assert!(object["properties"].get("Bytes").is_none(), "{json}");
+    assert!(!json.to_string().contains("oneOf"), "{json}");
+}
+
+/// R49-P3-M1 (the pending finding's shape): an OPTIONAL enum nested in a
+/// REQUIRED flattened struct under the outer `deny_unknown_fields`. serde
+/// consumes none of the keys, so the closed object lists none of them; the
+/// nested enum's lenient branch cannot reopen the object, which is closed.
+#[test]
+fn deny_required_struct_over_an_optional_enum_rejects_its_keys() {
+    let known = HashSet::from(["Nested".to_string(), "DataOnly".to_string()]);
+    let definitions = HashMap::from([
+        (
+            "DataOnly".to_string(),
+            "enum DataOnly { Text(String), Bytes(String) }".to_string(),
+        ),
+        (
+            "Nested".to_string(),
+            "struct Nested { #[serde(flatten)] opt: Option<DataOnly> }".to_string(),
+        ),
+    ]);
+    let item: syn::ItemStruct = syn::parse_str(
+        "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] n: Nested }",
+    )
+    .unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    let object = &json["allOf"][0];
     assert_eq!(
-        branches[1]["required"],
-        serde_json::json!(["Bytes"]),
+        object["additionalProperties"],
+        serde_json::json!(false),
         "{json}"
     );
+    assert!(object["properties"].get("Text").is_none(), "{json}");
+    assert!(object["properties"].get("Bytes").is_none(), "{json}");
+    assert_eq!(object["properties"]["id"]["format"], "int32", "{json}");
 }

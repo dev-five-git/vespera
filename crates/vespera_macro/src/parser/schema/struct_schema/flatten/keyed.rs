@@ -12,27 +12,6 @@ use std::collections::BTreeMap;
 
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
-use super::combinators::exclusive_branches;
-
-/// The `(key, payload)` entries of `listed` whose key an externally tagged
-/// enum schema among `opaque` documents as a variant key (the enum's own
-/// keys; a plain struct member's keys in the same list are not exclusive).
-pub(super) fn enum_keys_among(
-    opaque: &[SchemaRef],
-    listed: &[(String, SchemaRef)],
-) -> Vec<(String, SchemaRef)> {
-    let variant_keys: Vec<String> = opaque
-        .iter()
-        .flat_map(super::variant_keys)
-        .map(|(key, _)| key)
-        .collect();
-    listed
-        .iter()
-        .filter(|(key, _)| variant_keys.contains(key))
-        .cloned()
-        .collect()
-}
-
 /// `schema` with exactly one of its `listed` keys when `enforce` (an optional
 /// enum under the outer deny) and it lists some; otherwise `schema` as it is.
 pub(super) fn exclusive_enum(
@@ -45,28 +24,6 @@ pub(super) fn exclusive_enum(
     } else {
         schema
     }
-}
-
-/// Makes the enum branches of `opaque` exclusive when `listed` names variant
-/// keys (serde takes one of them).
-pub(super) fn exclusive_enums(opaque: &mut [SchemaRef], listed: &[(String, SchemaRef)]) {
-    if !listed.is_empty() {
-        for schema in opaque {
-            exclusive_branches(schema);
-        }
-    }
-}
-
-/// The exactly-one-key member of an optional `opaque` enum's keys among
-/// `listed` (see [`exactly_one_key`]) when `optional`; `None` otherwise, or when
-/// none of them is one.
-pub(super) fn optional_enum_keys(
-    optional: bool,
-    opaque: &[SchemaRef],
-    listed: &[(String, SchemaRef)],
-) -> Option<SchemaRef> {
-    let keyed = enum_keys_among(opaque, listed);
-    (optional && !keyed.is_empty()).then(|| exactly_one_key(&keyed))
 }
 
 /// `oneOf` of one object per key (`{K: payload}` required), plus the object

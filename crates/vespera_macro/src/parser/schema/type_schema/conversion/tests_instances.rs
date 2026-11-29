@@ -220,7 +220,27 @@ fn polymorphic_recursion_is_capped_per_top_level_instance() {
     )]);
     let ty: Type = syn::parse_str("Nested<u8>").unwrap();
     let schema = serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &defs)).unwrap();
-    assert!(schema.contains("{}"), "the cut instances are any value");
+    // Each expanded level is `{properties: {a: {items: <next level>}}, ..}`;
+    // the innermost level past the cap carries only the depth-limit
+    // description (no type, no properties): an any-value schema.
+    let mut level: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let mut depth = 0;
+    while let Some(items) = level.pointer("/properties/a/items") {
+        level = items.clone();
+        depth += 1;
+    }
+    assert!(depth > 1, "the instances expand before the cap: {depth}");
+    assert_eq!(
+        level.as_object().map(serde_json::Map::len),
+        Some(1),
+        "{level}"
+    );
+    assert!(
+        level["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("recursion depth limit")),
+        "{level}"
+    );
     assert!(
         schema.len() < 2_000_000,
         "the expansion is bounded: {} bytes",

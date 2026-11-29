@@ -113,12 +113,14 @@ fn escape_name(name: &str) -> String {
 /// Append `_<segment>` for every name inside `ty` (prefix order: a generic
 /// segment's arguments follow it).
 ///
-/// The encoding is injective for a fixed arity per type name: a name is
-/// escaped by [`escape_name`] (`my_type` → `my-type`, so it never reads as
-/// a separator; the base name too), and the structural markers carry a `.` (which no
-/// identifier contains) together with their size — `[T; 4]` → `_Array.4_T`,
-/// `[T]` → `_Slice._T`, `(A, B)` → `_Tuple.2_A_B`, anything else (`impl
-/// Trait`, `dyn Trait`, …) → `_.Value`.
+/// The encoding is injective for argument types whose schema depends on their
+/// spelling: a name is escaped by [`escape_name`] (`my_type` → `my-type`, so it
+/// never reads as a separator; the base name too), and the structural markers
+/// carry a `.` (which no identifier contains) together with their size —
+/// `[T; 4]` → `_Array.4_T`, `[T]` → `_Slice._T`, `(A, B)` → `_Tuple.2_A_B`.
+/// Any other type (`fn(u8)`, `*const T`, `dyn Trait`, `impl Trait`, `_`, …)
+/// shares `_.Value`: all of them are documented as any-value, so they need no
+/// distinct instance.
 fn push_type_segments(
     name: &mut String,
     ty: &Type,
