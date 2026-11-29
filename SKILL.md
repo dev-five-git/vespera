@@ -723,7 +723,7 @@ Rules:
 - Vespera generates local compile adapters so `Option<Model>.into()` works without changing the route
 - OpenAPI references the adapter DTO's own schema (`UserInArticle`, `CategoryInArticle`), honoring any `#[schema(name = "...")]` override
 - Single-value relations not listed in `relation_adapters` keep the default base-schema relation type
-- `HasMany` relations remain excluded by default unless explicitly `pick`ed or `add`ed
+- `HasMany` relations remain excluded by default unless explicitly `pick`ed (`add` does not include them)
 
 ### Complete Example
 
