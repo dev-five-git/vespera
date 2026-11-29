@@ -321,6 +321,9 @@ pub use tower_service;
 #[doc(hidden)]
 pub mod __validation;
 
+/// Unit-test subscriber for the `tracing` diagnostics (tracing builds only).
+#[cfg(all(test, feature = "tracing"))]
+mod tracing_probe;
 /// [`Validated<T>`] extractor — wraps any axum extractor and runs
 /// `garde::Validate` on the inner payload before the handler is called.
 /// Failure produces `422 Unprocessable Entity` with a JSON error envelope.

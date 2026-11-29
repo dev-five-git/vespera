@@ -162,16 +162,22 @@ fn test_error_display() {
 fn other_error_response_reports_source_to_tracing() {
     // The generic 500 body hides the source; the source must still reach the
     // `tracing` ERROR report made when the error becomes a response.
+    // Asserted on the event a real subscriber receives (level, target,
+    // message), not on any in-crate seam that runs before the event.
+    crate::tracing_probe::install();
     let probe = "/tmp/vespera-upload-tracing-probe.part: disk full";
     let resp = TypedMultipartError::Other {
         source: probe.to_string(),
     }
     .into_response();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let reports = error::OTHER_REPORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(reports.iter().any(|r| r == probe), "{reports:?}");
+    let expected = (
+        tracing::Level::ERROR,
+        "vespera::multipart".to_owned(),
+        format!("multipart internal error: {probe}"),
+    );
+    let events = crate::tracing_probe::events();
+    assert!(events.contains(&expected), "{events:?}");
 }
 
 #[test]

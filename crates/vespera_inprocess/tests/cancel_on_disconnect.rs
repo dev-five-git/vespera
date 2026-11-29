@@ -246,15 +246,29 @@ async fn cancelled_dispatch_drops_the_handler() {
     install();
     let key = "cancellable-stalls";
     let dropped = flag(key);
-    // A sink that never fails: only the cancellation can stop this.
+    // A sink that never fails: only the cancellation can stop this.  It
+    // records the first body chunk, which the stalling body emits right
+    // before it waits forever, so the handler is known to be mid-flight.
+    let reached = Arc::new(AtomicBool::new(false));
+    let reached_by_sink = Arc::clone(&reached);
     let (token, fut) = cancellable(dispatch_streaming_with_header_async(
         encode(&format!("/stalls/{key}")),
         |_h: &[u8]| {},
-        |_c: &[u8]| ControlFlow::Continue(()),
+        move |chunk: &[u8]| {
+            if !chunk.is_empty() {
+                reached_by_sink.store(true, Ordering::SeqCst);
+            }
+            ControlFlow::Continue(())
+        },
     ));
     let task = tokio::spawn(fut);
-    // Let the handler reach its stall.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Wait for the handler to reach its stall (no wall-clock guess).
+    bounded("the handler reaching its stall", async {
+        while !reached.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     assert!(!task.is_finished());
     assert!(!dropped.load(Ordering::SeqCst));
     assert!(cancel(token));

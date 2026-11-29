@@ -342,20 +342,28 @@ fn bad_type_keyword_names_the_expected_shape_and_value(
 /// Round 46 (CJ2-L1): a repeated keyword is refused (`duplicate field`) in a
 /// `Schema` and in an inline `SchemaRef`, where it used to keep the last value.
 #[rstest]
-#[case::type_keyword(r#"{"type":"string","type":"integer"}"#)]
-#[case::description_after_inline(r#"{"description":"a","type":"string","description":"b"}"#)]
-#[case::nullable(r#"{"nullable":true,"nullable":false}"#)]
-#[case::exclusive_minimum(r#"{"exclusiveMinimum":true,"exclusiveMinimum":false}"#)]
-fn repeated_schema_keyword_is_refused(#[case] json: &str) {
+#[case::type_keyword(r#"{"type":"string","type":"integer"}"#, "type")]
+#[case::description_after_inline(
+    r#"{"description":"a","type":"string","description":"b"}"#,
+    "description"
+)]
+#[case::nullable(r#"{"nullable":true,"nullable":false}"#, "nullable")]
+#[case::exclusive_minimum(
+    r#"{"exclusiveMinimum":true,"exclusiveMinimum":false}"#,
+    "exclusiveMinimum"
+)]
+fn repeated_schema_keyword_is_refused(#[case] json: &str, #[case] key: &str) {
+    // The message names the repeated keyword, as the derived reads do.
+    let expected = format!("duplicate field `{key}`");
     let schema_error = serde_json::from_str::<Schema>(json)
         .expect_err("a repeated keyword must be refused")
         .to_string();
-    assert!(schema_error.contains("duplicate field"), "{schema_error}");
+    assert!(schema_error.contains(&expected), "{schema_error}");
 
     let ref_error = serde_json::from_str::<SchemaRef>(json)
         .expect_err("a repeated keyword must be refused")
         .to_string();
-    assert!(ref_error.contains("duplicate field"), "{ref_error}");
+    assert!(ref_error.contains(&expected), "{ref_error}");
 }
 
 /// The keywords the refusal does not cover keep their reads: an `x-*` key or

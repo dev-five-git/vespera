@@ -377,20 +377,11 @@ const MULTIPART_INTERNAL_ERROR_MSG: &str = "internal error while processing mult
 /// only reaches the caller through `Display`.
 #[cfg(feature = "tracing")]
 fn report_other(source: &str) {
-    #[cfg(test)]
-    OTHER_REPORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(source.to_owned());
     ::tracing::error!(target: "vespera::multipart", "multipart internal error: {source}");
 }
 
 #[cfg(not(feature = "tracing"))]
 fn report_other(_source: &str) {}
-
-/// Unit-test capture of [`report_other`] (tracing builds only).
-#[cfg(all(test, feature = "tracing"))]
-pub(super) static OTHER_REPORTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Streams a multipart error's public message straight into the serializer
 /// with NO intermediate `String`: `Other` becomes [`MULTIPART_INTERNAL_ERROR_MSG`];

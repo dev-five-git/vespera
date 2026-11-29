@@ -134,6 +134,10 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "test-util"
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
 uuid = "1.29.3"
 tower = { version = "0.5.3", features = ["util"] }
+# `tracing` builds only: the unit-test subscriber (`src/tracing_probe.rs`) that
+# records the diagnostics a real subscriber receives. Same spec and features as
+# `vespera_inprocess`, so the lock file gains no new package.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 # Integration tests for the JNI dispatch path call
 # `vespera_inprocess::{register_app, dispatch_from_bytes}` directly so
 # they don't need the `inprocess` cargo feature to be enabled.
