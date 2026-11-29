@@ -981,3 +981,6 @@ mod tests_test_scope;
 
 #[cfg(test)]
 mod tests_groups;
+
+#[cfg(test)]
+mod tests_generics;

@@ -128,6 +128,13 @@ fn invisible_type_groups_are_classified_by_their_contents() {
 )]
 #[case::qualified_std_not_shadowed("use graph::Vec;", "std::vec::Vec<i32>", true)]
 #[case::unrelated_use("use graph::Other;", "Vec<i32>", true)]
+// A `cfg(test)`-only shadow is absent from the documented (non-test) build.
+#[case::cfg_test_use_does_not_shadow("#[cfg(test)] use graph::Vec;", "Vec<u8>", true)]
+#[case::cfg_test_module_does_not_shadow(
+    "#[cfg(test)] mod t { use graph::Box; }",
+    "Box<String>",
+    true
+)]
 #[case::no_file("", "Vec<i32>", true)]
 fn payload_names_rebound_by_the_source_file(
     #[case] file_src: &str,

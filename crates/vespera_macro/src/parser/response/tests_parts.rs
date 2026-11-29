@@ -165,6 +165,26 @@ fn error_bodies_of_different_media_types_are_kept_apart() {
     assert_eq!(media, ["application/json", "text/plain"]);
 }
 
+/// An error that is itself a `Result` (`Result<i32, Result<Json<User>, AppError>>`)
+/// documents its body and its own error type under the same status: `User`
+/// and `AppError` are alternatives (`oneOf`), not one of them lost.
+#[test]
+fn err_nested_result_documents_both_error_types() {
+    let sig: syn::Signature =
+        syn::parse_str("fn handler() -> Result<i32, Result<Json<User>, AppError>>").unwrap();
+    let known: HashSet<&str> = HashSet::from(["User", "AppError"]);
+    let defs: HashMap<&str, &str> = HashMap::from([
+        ("User", "pub struct User { pub id: i32 }"),
+        ("AppError", "pub struct AppError { pub msg: String }"),
+    ]);
+    let responses = parse_return_type(&sig.output, &known, &defs);
+    let content = responses["400"].content.as_ref().expect("400 body");
+    let schema = serde_json::to_string(&content["application/json"].schema).unwrap();
+    assert!(schema.contains("oneOf"), "{schema}");
+    assert!(schema.contains("#/components/schemas/User"), "{schema}");
+    assert!(schema.contains("#/components/schemas/AppError"), "{schema}");
+}
+
 #[test]
 fn no_return_type_is_an_empty_200() {
     let responses = parse_return_type(&ReturnType::Default, &HashSet::new(), &HashMap::new());

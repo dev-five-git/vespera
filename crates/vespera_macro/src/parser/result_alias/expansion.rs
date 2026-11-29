@@ -1,6 +1,9 @@
 //! In-place expansion of a handler's return type through the alias chain
 //! (the lookup rules are in the parent module's docs).
 
+use proc_macro2::Span;
+use syn::visit_mut::VisitMut;
+
 use super::{
     Cow, DefinitionKey, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type, alias_candidate,
     alias_qualifier, definition_key, find_alias, fn_module, is_external_path, source_key,
@@ -94,6 +97,18 @@ pub fn expand_return_type_alias(
     src_dir: Option<&Path>,
 ) -> bool {
     let handler = sig.ident.clone();
+    // The handler's own type parameters name the parameter, not an alias, even
+    // where the crate declares `type Item = ..` (`fn h<Item>() -> Json<Item>`):
+    // they are renamed to placeholders no alias lookup matches while the type
+    // is expanded, then renamed back.
+    let params: Vec<syn::Ident> = sig
+        .generics
+        .type_params()
+        .map(|param| param.ident.clone())
+        .collect();
+    let placeholders: Vec<syn::Ident> = (0..params.len())
+        .map(|index| syn::Ident::new(&format!("{PARAM_PREFIX}generic_{index}"), Span::call_site()))
+        .collect();
     let ReturnType::Type(_, ty) = &mut sig.output else {
         return false;
     };
@@ -105,8 +120,35 @@ pub fn expand_return_type_alias(
             path: same_path.map(source_key),
         })
     });
+    rename_idents(ty, &params, &placeholders);
     expand_position(ty, handler_scope.as_ref(), src_dir, 0, &[]);
+    rename_idents(ty, &placeholders, &params);
     quote::quote!(#ty).to_string() != before
+}
+
+/// Renames the bare type paths `from[i]` (one segment, no arguments) in `ty`
+/// to `to[i]`, wherever they are written.
+fn rename_idents(ty: &mut Type, from: &[syn::Ident], to: &[syn::Ident]) {
+    struct Rename<'a> {
+        from: &'a [syn::Ident],
+        to: &'a [syn::Ident],
+    }
+    impl VisitMut for Rename<'_> {
+        fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
+            let path = &mut type_path.path;
+            if type_path.qself.is_none()
+                && path.leading_colon.is_none()
+                && path.segments.len() == 1
+                && let Some(segment) = path.segments.first_mut()
+                && segment.arguments.is_empty()
+                && let Some(index) = self.from.iter().position(|ident| *ident == segment.ident)
+            {
+                segment.ident = self.to[index].clone();
+            }
+            syn::visit_mut::visit_type_path_mut(self, type_path);
+        }
+    }
+    Rename { from, to }.visit_type_mut(ty);
 }
 
 /// Expands `ty`, written in `scope` (`None`: no file known): through the
