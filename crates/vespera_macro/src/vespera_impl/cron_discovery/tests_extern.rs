@@ -295,3 +295,36 @@ fn a_descendant_sees_the_private_imports_of_its_ancestor() {
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(&[]));
 }
+
+/// With no `--extern` list at all (rust-analyzer's long-lived proc-macro
+/// server), the first segment of a `use` path decides by the pre-R50 rule: one
+/// the module neither declares nor aliases vespera as is another crate's, so
+/// its `cron` is not scheduled. A declared module, `vespera`, and an alias of
+/// the vespera crate are this crate's (R51-MR5-L2).
+#[rstest]
+#[case::undeclared_root_is_another_crate("use other::cron;\nmod jobs;\n", false)]
+#[case::declared_module_re_export("mod macros;\nuse macros::cron;\nmod jobs;\n", true)]
+#[case::vespera_itself("use vespera::cron;\nmod jobs;\n", true)]
+#[case::vespera_alias("use vespera as v;\nuse v::cron;\nmod jobs;\n", true)]
+fn without_an_extern_list_an_undeclared_root_is_another_crate(
+    #[case] lib: &str,
+    #[case] scheduled: bool,
+) {
+    let _args = crate::env_access::test_env::set_var(crate::env_access::COMPILER_ARGS_KEY, "rustc");
+    let krate = crate_with(&[
+        ("lib.rs", lib),
+        ("macros.rs", "pub use vespera::cron;\n"),
+        (
+            "jobs.rs",
+            "use super::*;\n#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    let want: &[(&str, &str, &str)] = if scheduled {
+        &[("jobs", "tick", "1 * * * * *")]
+    } else {
+        &[]
+    };
+    assert_eq!(placed(&jobs), expected(want));
+}

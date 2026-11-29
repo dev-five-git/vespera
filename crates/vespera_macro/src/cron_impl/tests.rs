@@ -293,6 +293,9 @@ fn test_process_cron_attribute_with_params() {
 
 #[test]
 fn test_register_cron_replaces_same_file_and_function() {
+    // The file is unreadable, so the scope is unknown: a re-expansion replaces
+    // only inside the IDE (under rustc both stay, see `macro_storage::register`).
+    let _ide = crate::macro_storage::test_ide::force();
     let file_path = Some("/tmp/vespera/tasks/replaced.rs".to_string());
     let fn_name = "__test_replace_cron".to_string();
     register_cron(StoredCronInfo {

@@ -165,51 +165,109 @@ fn is_target_triple_dir(path: &std::path::Path) -> bool {
 }
 
 /// [`CacheDir`] of the measured build: `VESPERA_TARGET_DIR` when set, else
-/// cargo's `target_directory`.  `None` when neither is known: the caller must
-/// stop, since a surviving route cache would make every run a cache hit.
-fn locate_vespera_build_dir() -> Option<CacheDir> {
+/// cargo's `target_directory`. `Err` carries the reason neither could be used
+/// (cargo metadata failing or missing its field): the caller must stop, since a
+/// surviving route cache would make every run a cache hit.
+fn locate_vespera_build_dir() -> Result<CacheDir, String> {
     let metadata = || {
         let out = cargo()
             .args(["metadata", "--format-version", "1", "--no-deps"])
             .output()
-            .ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            .map_err(|err| format!("could not run `cargo metadata`: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`cargo metadata` failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let override_dir = env::var_os("VESPERA_TARGET_DIR").filter(|dir| !dir.is_empty());
     build_dir_from(override_dir.map(PathBuf::from), metadata)
 }
 
 /// [`locate_vespera_build_dir`] over an optional `VESPERA_TARGET_DIR` and a
-/// lazily read `cargo metadata` document.
+/// lazily read `cargo metadata` document (or the reason it could not be read).
 fn build_dir_from(
     override_dir: Option<PathBuf>,
-    metadata: impl FnOnce() -> Option<String>,
-) -> Option<CacheDir> {
+    metadata: impl FnOnce() -> Result<String, String>,
+) -> Result<CacheDir, String> {
+    let field = |name: &str| -> Result<PathBuf, String> {
+        metadata_path(&metadata()?, name)
+            .ok_or_else(|| format!("`cargo metadata` has no `{name}` path"))
+    };
     match override_dir {
-        Some(dir) if dir.is_absolute() => Some(CacheDir::Exact(dir.join("vespera"))),
-        Some(dir) => Some(CacheDir::Exact(
-            metadata_path(&metadata()?, "workspace_root")?
-                .join(dir)
-                .join("vespera"),
-        )),
-        None => metadata_path(&metadata()?, "target_directory").map(CacheDir::UnderTarget),
+        Some(dir) if dir.is_absolute() => Ok(CacheDir::Exact(dir.join("vespera"))),
+        Some(dir) => {
+            let root = field("workspace_root").map_err(|reason| {
+                format!(
+                    "VESPERA_TARGET_DIR is relative, so it is resolved against the workspace root, but {reason}"
+                )
+            })?;
+            Ok(CacheDir::Exact(root.join(dir).join("vespera")))
+        }
+        None => field("target_directory").map(CacheDir::UnderTarget),
     }
 }
 
-/// The `"<field>"` path string of `cargo metadata` JSON (a path holds no
-/// escapes other than `\\` and `\"`).
+/// The `"<field>"` path string of `cargo metadata` JSON, decoded as JSON
+/// (`\t`, `\uXXXX` and surrogate pairs included). `None` when the field is
+/// absent or its string is malformed.
 fn metadata_path(metadata: &str, field: &str) -> Option<PathBuf> {
     let rest = metadata.split(&format!("\"{field}\":\"")).nth(1)?;
-    let mut dir = String::new();
+    json_string_body(rest).map(PathBuf::from)
+}
+
+/// The decoded body of a JSON string whose opening quote precedes `rest`, up to
+/// its closing quote. `None` for an unterminated string or an escape JSON does
+/// not have (an unknown letter, a bad `\u` sequence, a lone surrogate), so a
+/// malformed path fails the run instead of being read wrongly.
+fn json_string_body(rest: &str) -> Option<String> {
+    let mut out = String::new();
     let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(PathBuf::from(dir)),
-            '\\' => dir.push(chars.next()?),
-            _ => dir.push(ch),
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let high = json_hex4(&mut chars)?;
+                    let code = if (0xD800..0xDC00).contains(&high) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = json_hex4(&mut chars)?;
+                        if !(0xDC00..0xE000).contains(&low) {
+                            return None;
+                        }
+                        0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+                    } else {
+                        high
+                    };
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            ch => out.push(ch),
         }
     }
-    None
+}
+
+/// The four hex digits of a JSON `\u` escape.
+fn json_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let digits: String = chars.by_ref().take(4).collect();
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(&digits, 16).ok()
 }
 
 /// Whether a `remove_dir_all` outcome leaves the route cache gone: a missing
@@ -439,10 +497,11 @@ fn compare_baseline(name: &str, min: f64, med: f64, rel_sd: f64) {
 fn main() {
     let args = parse_args();
     warm_build(&args.target);
-    let Some(vespera_dir) = locate_vespera_build_dir() else {
-        fatal(
-            "target directory unknown: vespera's route cache cannot be cleared, so every run would be a cache hit (set VESPERA_TARGET_DIR)",
-        );
+    let vespera_dir = match locate_vespera_build_dir() {
+        Ok(dir) => dir,
+        Err(reason) => fatal(&format!(
+            "target directory unknown ({reason}): vespera's route cache cannot be cleared, so every run would be a cache hit"
+        )),
     };
     let samples = collect_samples(&args, &vespera_dir);
     let clean = clean_samples(&samples);
@@ -486,28 +545,75 @@ mod tests {
         assert_eq!(metadata_path("{}", "target_directory"), None);
     }
 
+    /// Every escape JSON allows decodes to its character (a control character
+    /// in a target path included), a surrogate pair to one code point; an
+    /// escape JSON does not have, or a broken `\u`, reads as no path at all
+    /// (R51-MR0-1: the old reader kept `\t` as `t`, so the wrong directory was
+    /// cleared and every measured run was a cache hit).
+    #[test]
+    fn metadata_path_decodes_every_json_escape() {
+        let json = r#"{"target_directory":"/a\tb\nc\rd\be\ff\/gé😀"}"#;
+        assert_eq!(
+            metadata_path(json, "target_directory"),
+            Some(PathBuf::from("/a\tb\nc\rd\u{8}e\u{c}f/g\u{e9}\u{1F600}"))
+        );
+        assert_eq!(
+            metadata_path(r#"{"target_directory":"/a\qb"}"#, "target_directory"),
+            None
+        );
+        assert_eq!(
+            metadata_path(r#"{"target_directory":"/a\u12g4"}"#, "target_directory"),
+            None
+        );
+        assert_eq!(
+            metadata_path(r#"{"target_directory":"/a\ud83d"}"#, "target_directory"),
+            None
+        );
+        assert_eq!(
+            metadata_path(r#"{"target_directory":"/a\"#, "target_directory"),
+            None
+        );
+    }
+
     /// A relative `VESPERA_TARGET_DIR` is resolved against the workspace
     /// root (as the macro resolves it), never the runner's working directory.
     #[test]
     fn build_dir_resolves_the_override_like_the_macro() {
-        let json =
-            || Some(r#"{"target_directory":"/ws/target","workspace_root":"/ws"}"#.to_owned());
+        let json = || Ok(r#"{"target_directory":"/ws/target","workspace_root":"/ws"}"#.to_owned());
         assert_eq!(
             build_dir_from(Some(PathBuf::from("tgt")), json),
-            Some(CacheDir::Exact(
+            Ok(CacheDir::Exact(
                 PathBuf::from("/ws").join("tgt").join("vespera")
             ))
         );
         let absolute = env::temp_dir().join("tgt");
         assert_eq!(
-            build_dir_from(Some(absolute.clone()), || None),
-            Some(CacheDir::Exact(absolute.join("vespera")))
+            build_dir_from(Some(absolute.clone()), || Err("unused".to_owned())),
+            Ok(CacheDir::Exact(absolute.join("vespera")))
         );
         assert_eq!(
             build_dir_from(None, json),
-            Some(CacheDir::UnderTarget(PathBuf::from("/ws/target")))
+            Ok(CacheDir::UnderTarget(PathBuf::from("/ws/target")))
         );
-        assert_eq!(build_dir_from(None, || None), None);
+    }
+
+    /// Each failure names its own cause: a failing `cargo metadata` says what
+    /// it printed, and a relative override says it needed the workspace root
+    /// (not that VESPERA_TARGET_DIR is unset, which it may well be set to).
+    #[test]
+    fn build_dir_failures_name_their_own_cause() {
+        let failed = || Err("`cargo metadata` failed (exit 101): no manifest".to_owned());
+        let reason = build_dir_from(None, failed).unwrap_err();
+        assert_eq!(reason, "`cargo metadata` failed (exit 101): no manifest");
+        let relative = build_dir_from(Some(PathBuf::from("tgt")), failed).unwrap_err();
+        assert!(
+            relative.contains("resolved against the workspace root"),
+            "{relative}"
+        );
+        assert!(relative.contains("no manifest"), "{relative}");
+        assert!(!relative.contains("set VESPERA_TARGET_DIR"), "{relative}");
+        let missing = build_dir_from(None, || Ok("{}".to_owned())).unwrap_err();
+        assert_eq!(missing, "`cargo metadata` has no `target_directory` path");
     }
 
     /// With a target triple the macro caches under `<target>/<triple>/vespera`:

@@ -401,3 +401,38 @@ fn cfg_gated_use_items_decide_the_bare_cron_by_their_gate(
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }
+
+/// `use v::cron as job;` names vespera's `cron` when `v` is an alias of the
+/// vespera crate: in the module itself, or one it inherits (`use super::v;`,
+/// `use crate::v;`). Before R51-MR5-L1 the rename was not recorded, so the job
+/// was never scheduled.
+#[rstest]
+#[case::crate_alias_of_this_module(
+    r#"use vespera as v; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::crate_alias_inherited_by_name(
+    r#"use vespera as v; mod jobs { use super::v; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::crate_alias_from_the_crate_root(
+    r#"use vespera as v; mod jobs { use crate::v; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::grouped_crate_alias_rename(
+    r#"use vespera as v; use v::{cron as job}; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::unknown_root_is_not_the_crate(
+    r#"use w::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+fn renamed_cron_import_through_a_crate_alias(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}

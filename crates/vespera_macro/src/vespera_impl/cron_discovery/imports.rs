@@ -32,6 +32,8 @@
 
 use std::collections::HashMap;
 
+use syn::ext::IdentExt as _;
+
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 use crate::vespera_impl::merge_lookup::extern_crates;
 
@@ -76,6 +78,43 @@ pub(super) struct CronImports {
     cron_aliases: Vec<String>,
     /// Local names of the vespera crate (`use vespera as v;`), own and inherited.
     crate_aliases: Vec<String>,
+    /// `use <root>::cron as job;` at depth one, as `(root, job)`. It names
+    /// vespera's `cron` when `<root>` is the vespera crate or one of its
+    /// aliases, which is only known once the module's aliases are (see
+    /// [`CronImports::inheriting`]; R51-MR5-L1).
+    cron_renames: Vec<(String, String)>,
+}
+
+/// What the first segment of a `use` path is looked up in: the compiler's
+/// `--extern` crates (`externs`), and, when the compiler gave none (see
+/// [`names_foreign_crate`]), the names this module declares or aliases
+/// `vespera` as (`declared`).
+struct NameScope {
+    externs: HashMap<String, String>,
+    declared: Vec<String>,
+}
+
+impl NameScope {
+    /// The scope of the `use` items of `items` (one module's items).
+    fn of(items: &[syn::Item]) -> Self {
+        let declared = items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Mod(module) => Some(module.ident.unraw().to_string()),
+                syn::Item::Use(item) => match &item.tree {
+                    syn::UseTree::Rename(rename) if rename.ident == "vespera" => {
+                        Some(rename.rename.to_string())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        Self {
+            externs: extern_crates(),
+            declared,
+        }
+    }
 }
 
 /// One single-name `use super::X as Y;` / `use crate::X;` import.
@@ -210,6 +249,13 @@ impl CronImports {
                 }
             }
         }
+        // `use v::cron as job;` binds vespera's `cron` once `v` is the vespera
+        // crate or an alias of it (`use vespera as v;`), own or inherited.
+        for (root, local) in &self.cron_renames {
+            if root == "vespera" || effective.crate_aliases.contains(root) {
+                push_unique(&mut effective.cron_aliases, local);
+            }
+        }
         effective
     }
 
@@ -259,9 +305,21 @@ fn parent_or_root(root: Option<&syn::Ident>, depth: usize) -> Option<bool> {
 /// compiler was given as an `--extern` crate other than vespera. A local module,
 /// `crate` / `self` / `super`, or a name that is no extern is this crate's
 /// (R50-MR5-M1: the walk cannot follow a local re-export, so it is not foreign).
-fn names_foreign_crate(root: &syn::Ident, externs: &HashMap<String, String>) -> bool {
-    externs
-        .get(&root.to_string())
+///
+/// With no `--extern` list at all (rust-analyzer's long-lived proc-macro server,
+/// whose argv has none) nothing tells the crates apart, so the pre-R50 rule
+/// decides: a first segment this module neither declares (nor aliases vespera
+/// as) nor spells `vespera` / `crate` / `self` / `super` is another crate's
+/// (R51-MR5-L2).
+fn names_foreign_crate(root: &syn::Ident, scope: &NameScope) -> bool {
+    let root = root.to_string();
+    if scope.externs.is_empty() {
+        return !matches!(root.as_str(), "vespera" | "crate" | "self" | "super")
+            && !scope.declared.contains(&root);
+    }
+    scope
+        .externs
+        .get(&root)
         .is_some_and(|krate| krate != "vespera")
 }
 
@@ -274,10 +332,10 @@ fn collect(
     segments: &[String],
     depth: usize,
     conditional: bool,
-    externs: &HashMap<String, String>,
+    scope: &NameScope,
     out: &mut CronImports,
 ) {
-    let foreign = root.is_some_and(|root| names_foreign_crate(root, externs));
+    let foreign = root.is_some_and(|root| names_foreign_crate(root, scope));
     let bound = match tree {
         syn::UseTree::Name(name) => Some(name.ident.to_string()),
         syn::UseTree::Rename(rename) => Some(rename.rename.to_string()),
@@ -297,7 +355,7 @@ fn collect(
                 &prefix,
                 depth + 1,
                 conditional,
-                externs,
+                scope,
                 out,
             );
         }
@@ -343,19 +401,18 @@ fn collect(
             out.note_explicit_foreign(foreign, conditional);
             out.explicit_vespera |= root.is_some() && !foreign;
         }
-        syn::UseTree::Rename(rename)
-            if rename.ident == "cron"
-                && depth == 1
-                && root.is_some_and(|root| root == "vespera") =>
-        {
-            out.cron_aliases.push(rename.rename.to_string());
+        // `use <root>::cron as job;`: vespera's when `<root>` is the vespera crate or
+        // one of its aliases, which `inheriting` decides (R51-MR5-L1).
+        syn::UseTree::Rename(rename) if rename.ident == "cron" && depth == 1 => {
+            let root = root.map_or_else(String::new, ToString::to_string);
+            out.cron_renames.push((root, rename.rename.to_string()));
         }
         syn::UseTree::Rename(rename) if rename.ident == "vespera" && root.is_none() => {
             out.crate_aliases.push(rename.rename.to_string());
         }
         syn::UseTree::Group(group) => {
             for tree in &group.items {
-                collect(tree, root, segments, depth, conditional, externs, out);
+                collect(tree, root, segments, depth, conditional, scope, out);
             }
         }
         // A glob of another crate brings in its `cron` (`foreign_glob`). Any
@@ -399,7 +456,7 @@ fn is_exported(vis: &syn::Visibility) -> bool {
 
 /// The [`ModuleImports`] of `items` (the `use` items of one module).
 pub(super) fn cron_imports(items: &[syn::Item]) -> ModuleImports {
-    let externs = extern_crates();
+    let scope = NameScope::of(items);
     let mut imports = ModuleImports::default();
     for item in items {
         // A `use` compiled out by a statically false gate binds nothing.
@@ -413,7 +470,7 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> ModuleImports {
                 &[],
                 0,
                 conditional,
-                &externs,
+                &scope,
                 &mut imports.all,
             );
             if is_exported(&item.vis) {
@@ -423,7 +480,7 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> ModuleImports {
                     &[],
                     0,
                     conditional,
-                    &externs,
+                    &scope,
                     &mut imports.public,
                 );
             }

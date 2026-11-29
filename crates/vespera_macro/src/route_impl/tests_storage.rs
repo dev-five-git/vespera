@@ -103,6 +103,9 @@ fn test_route_storage_no_optional_fields() {
 
 #[test]
 fn test_register_route_replaces_same_file_and_function() {
+    // The file is unreadable, so the scope is unknown: a re-expansion replaces
+    // only inside the IDE (under rustc both stay, see `macro_storage::register`).
+    let _ide = crate::macro_storage::test_ide::force();
     let file_path = Some("/tmp/vespera/routes/replaced.rs".to_string());
     let fn_name = "__test_replace_route".to_string();
     let base = StoredRouteInfo {
