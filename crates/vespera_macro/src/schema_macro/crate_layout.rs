@@ -163,14 +163,11 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
         }
         _ => None,
     };
-    if let Some((dir, target_name, entry)) = target
-        && let Some(root) = target_root(&dir, target_name.as_deref(), entry)
+    // The root named after the target (`<dir>/<name>.rs`) comes first.
+    if let Some((dir, target_name, _)) = &target
+        && let Some(root) = named_target_root(dir, target_name.as_deref())
     {
-        let module_dir = root.parent().map_or_else(|| dir.clone(), Path::to_path_buf);
-        return CrateLayout {
-            module_dir,
-            roots: vec![root],
-        };
+        return rooted_at(dir, root);
     }
     // A custom `[[test]]` / `[[bench]]` / `[[example]]` / `[[bin]]` `path` outside
     // the default directories (R28-SM1-L1) is rooted at the file rustc compiles.
@@ -184,6 +181,14 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
         && (relative_to(call_site, &src).is_none() || !is_default_src_root(&layout.roots, &src))
     {
         return layout;
+    }
+    // Only without rustc's root (outside a rustc run) is the call site's own
+    // entry file taken as the root: a flat helper such as `tests/common.rs`
+    // of a custom target is no root, and rustc's root comes first (R56-SMB1-L1).
+    if let Some((dir, _, entry)) = &target
+        && let Some(root) = entry_target_root(dir, entry)
+    {
+        return rooted_at(dir, root);
     }
     let (lib, main) = (src.join("lib.rs"), src.join("main.rs"));
     let roots = if crate::env_access::var("CARGO_BIN_NAME").is_ok() {
@@ -225,16 +230,26 @@ fn crate_var(name: &str) -> Option<String> {
     crate::env_access::var(name).ok()
 }
 
-/// The root file of the target in `dir` (`tests/`, `src/bin/`, ...): the
-/// one named after the target (`<name>.rs` / `<name>/main.rs`, also with
-/// `_` spelled `-`), else the entry the call site sits in.
-fn target_root(dir: &Path, target_name: Option<&str>, entry: &str) -> Option<PathBuf> {
+/// The root file of the target in `dir` (`tests/`, `src/bin/`, ...) named
+/// after the target (`<name>.rs` / `<name>/main.rs`, also with `_` spelled
+/// `-`).
+fn named_target_root(dir: &Path, target_name: Option<&str>) -> Option<PathBuf> {
     let names = target_name
         .into_iter()
-        .flat_map(|name| [name.to_string(), name.replace('_', "-")])
-        .chain(std::iter::once(
-            entry.strip_suffix(".rs").unwrap_or(entry).to_string(),
-        ));
+        .flat_map(|name| [name.to_string(), name.replace('_', "-")]);
+    root_file_named(dir, names)
+}
+
+/// The root file named after the call site's `entry` (`<stem>.rs` /
+/// `<stem>/main.rs` in `dir`), the last resort of [`layout_for`].
+fn entry_target_root(dir: &Path, entry: &str) -> Option<PathBuf> {
+    root_file_named(
+        dir,
+        std::iter::once(entry.strip_suffix(".rs").unwrap_or(entry).to_string()),
+    )
+}
+
+fn root_file_named(dir: &Path, names: impl Iterator<Item = String>) -> Option<PathBuf> {
     names
         .flat_map(|name| {
             [
@@ -243,6 +258,16 @@ fn target_root(dir: &Path, target_name: Option<&str>, entry: &str) -> Option<Pat
             ]
         })
         .find(|candidate| candidate.is_file())
+}
+
+/// The layout of a custom target whose root file is `root`, modules in the
+/// root's directory.
+fn rooted_at(dir: &Path, root: PathBuf) -> CrateLayout {
+    let module_dir = root.parent().unwrap_or(dir).to_path_buf();
+    CrateLayout {
+        module_dir,
+        roots: vec![root],
+    }
 }
 
 /// `file` below `dir` as a `/`-separated relative path (both sides made
@@ -580,6 +605,33 @@ mod tests {
             format!("rustc\n{}", dir.path().join("tests/main.rs").display()),
         );
         let file = dir.path().join("tests/common/mod.rs");
+        let layout = layout_for(dir.path(), Some(&file));
+        assert!(
+            same_path(&layout.module_dir, &dir.path().join("tests")),
+            "{layout:?}"
+        );
+        assert!(
+            same_path(&layout.roots[0], &dir.path().join("tests/main.rs")),
+            "{layout:?}"
+        );
+        assert_eq!(layout.module_path_of(&file).join("::"), "crate::common");
+    }
+
+    /// R56-SMB1-L1: a flat helper `tests/common.rs` of the same custom target
+    /// is no root. The named root `tests/integration.rs` is missing and rustc
+    /// compiles `tests/main.rs`, so the helper is `crate::common` of that root
+    /// (it used to become the root itself, the entry-stem probe ran first).
+    #[test]
+    fn custom_test_root_flat_helper_is_not_a_root() {
+        let dir = temp_crate();
+        std::fs::write(dir.path().join("tests/main.rs"), "").unwrap();
+        std::fs::write(dir.path().join("tests/common.rs"), "").unwrap();
+        let _crate = crate::env_access::test_env::set_var("CARGO_CRATE_NAME", "integration");
+        let _args = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            format!("rustc\n{}", dir.path().join("tests/main.rs").display()),
+        );
+        let file = dir.path().join("tests/common.rs");
         let layout = layout_for(dir.path(), Some(&file));
         assert!(
             same_path(&layout.module_dir, &dir.path().join("tests")),

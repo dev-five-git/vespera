@@ -567,13 +567,22 @@ fn item_module_chain_walks_inline_modules(
 /// `item_module_chain_cached` reads real line positions off the file's
 /// fallback-parsed line index (a compiler parse puts every re-parsed token on
 /// the call site's line), so a repeated name is told apart by line. A name
-/// the file does not place, or cannot tell apart, takes the top level (a
-/// `schema_type!` DTO is not written in the file at all). An item inside a fn
+/// with no declaration at `line` is a `schema_type!` DTO, whose identity is
+/// its invocation line: it takes the inline `mod`s enclosing that line, even
+/// when a same-named declaration sits elsewhere (R56-SM2B-M1). Without a line
+/// a name the file cannot tell apart takes the top level. An item inside a fn
 /// body takes its fn's module chain (SM0-L3).
 #[rstest]
 #[case::repeated_name("Dup", 5, true, Some(&["b2"][..]))]
 #[case::repeated_name_other_line("Dup", 6, true, Some(&["b3"][..]))]
 #[case::repeated_name_no_line("Dup", 0, true, Some(&[][..]))]
+// A DTO invoked inside `mod c` (line 10), with or without a same-named
+// declaration elsewhere, is filed in `c`.
+#[case::dto_in_inline_mod_no_declaration("Dto", 10, true, Some(&["c"][..]))]
+#[case::dto_in_inline_mod_one_declaration_elsewhere("Kind", 10, true, Some(&["c"][..]))]
+#[case::dto_in_inline_mod_repeated_elsewhere("Dup", 10, true, Some(&["c"][..]))]
+#[case::dto_at_top_level_one_declaration_elsewhere("Kind", 4, true, Some(&[][..]))]
+#[case::dto_at_top_level_no_declaration("Dto", 7, true, Some(&[][..]))]
 #[case::unique_name("Kind", 0, true, Some(&["a"][..]))]
 #[case::fn_body_item_of_a_module("Inner", 0, true, Some(&["a"][..]))]
 #[case::fn_body_item_at_top_level("TopInner", 0, true, Some(&[][..]))]

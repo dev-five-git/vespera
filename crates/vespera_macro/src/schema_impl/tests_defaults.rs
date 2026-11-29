@@ -167,13 +167,17 @@ mod admin {
 "#;
 
 /// SM0-L3 (round 38): a `#[derive(Schema)]` struct inside a fn inside a
-/// module resolves its default from that module. A struct the file does not
-/// declare (a `schema_type!` DTO) keeps the file's top-level lookup.
+/// module resolves its default from that module, read off its declaration
+/// line. A struct the file does not declare (a `schema_type!` DTO) is filed
+/// by its invocation line: in the inline module that line sits in, else the
+/// file's top level (R56-SM2B-M1). `line` is where the struct's name sits.
 #[rstest]
-#[case::declared_in_a_fn_body("Built", Some("admin"))]
-#[case::not_declared_in_the_file("Ghost", Some("top"))]
+#[case::declared_in_a_fn_body("Built", 6, Some("admin"))]
+#[case::not_declared_in_the_file("Ghost", 1, Some("top"))]
+#[case::not_declared_in_an_inline_module("Ghost", 5, Some("admin"))]
 fn default_fn_of_a_struct_in_a_fn_body_is_resolved_from_its_module(
     #[case] name: &str,
+    #[case] line: usize,
     #[case] expected: Option<&str>,
 ) {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -181,7 +185,8 @@ fn default_fn_of_a_struct_in_a_fn_body_is_resolved_from_its_module(
     std::fs::write(&file_path, FN_BODY_DEFAULTS).unwrap();
     crate::schema_macro::file_cache::bump_epoch();
     let input: syn::DeriveInput = syn::parse_str(&format!(
-        "struct {name} {{ #[serde(default = \"role\")] role: String }}"
+        "{}struct {name} {{ #[serde(default = \"role\")] role: String }}",
+        "\n".repeat(line - 1)
     ))
     .unwrap();
     let defaults = extract_field_defaults_from_path(&input, &file_path);

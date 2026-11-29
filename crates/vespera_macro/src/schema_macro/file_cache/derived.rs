@@ -15,6 +15,11 @@
 //! invocation), and content it cannot cache (no fingerprint) is a fresh
 //! allocation per call — never reused.  Holding the old `Arc` keeps its
 //! address from being recycled while the entry lives.
+//!
+//! A computation may read OTHER files too (a signature's type alias is
+//! expanded from its defining file, R56-SMB1-L2): its file-cache inputs are
+//! recorded with the value ([`tracked`](super::tracked)) and revalidated on
+//! every reuse, so editing such a file invalidates the value as well.
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
@@ -23,8 +28,18 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// `(file, derived type)` → (content derived from, value).
-type Entries = HashMap<(PathBuf, TypeId), (Arc<String>, Rc<dyn Any>)>;
+use super::tracked;
+
+/// One derived value: the content it was computed from, the other inputs
+/// its computation read, and the value itself.
+struct Entry {
+    source: Arc<String>,
+    deps: tracked::Deps,
+    value: Rc<dyn Any>,
+}
+
+/// `(file, derived type)` → its [`Entry`].
+type Entries = HashMap<(PathBuf, TypeId), Entry>;
 
 thread_local! {
     static DERIVED: RefCell<Entries> = RefCell::new(HashMap::new());
@@ -42,12 +57,12 @@ pub fn derived_computes() -> usize {
 }
 
 /// The `T` derived from `path`'s content by `compute`, computed at most once
-/// per content version (see the module docs).  `None` when the file cannot
-/// be read.
+/// per content version and input state (see the module docs).  `None` when
+/// the file cannot be read.
 ///
 /// One `T` per file: give each kind of derived data its own type.  `compute`
 /// runs with no cache borrowed, so it may read other files through the file
-/// cache.
+/// cache; those reads are the value's inputs and are revalidated on reuse.
 pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Option<Rc<T>> {
     let content = super::get_file_content(path)?;
     let key = (path.to_path_buf(), TypeId::of::<T>());
@@ -55,17 +70,28 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
         cache
             .borrow()
             .get(&key)
-            .filter(|(source, _)| Arc::ptr_eq(source, &content))
-            .map(|(_, value)| Rc::clone(value))
+            .filter(|entry| Arc::ptr_eq(&entry.source, &content))
+            .map(|entry| (entry.deps.clone(), Rc::clone(&entry.value)))
     });
-    if let Some(value) = hit.and_then(|value| value.downcast::<T>().ok()) {
+    if let Some((deps, value)) = hit
+        && deps.still_valid()
+        && let Ok(value) = value.downcast::<T>()
+    {
+        // The enclosing computation depends on the inputs of a served value.
+        tracked::replay(&deps);
         return Some(value);
     }
     #[cfg(test)]
     COMPUTES.with(|count| count.set(count.get() + 1));
-    let value = Rc::new(compute(&content));
+    let (value, deps) = tracked::tracked(|| compute(&content));
+    let value = Rc::new(value);
     let erased: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
-    DERIVED.with(|cache| cache.borrow_mut().insert(key, (content, erased)));
+    let entry = Entry {
+        source: content,
+        deps,
+        value: erased,
+    };
+    DERIVED.with(|cache| cache.borrow_mut().insert(key, entry));
     Some(value)
 }
 
@@ -250,5 +276,36 @@ mod tests {
             Some(3)
         );
         assert_eq!(with_fallback_parse("fn {", |_| ()), None);
+    }
+
+    /// R56-SMB1-L2: a value whose computation read another file (a signature's
+    /// alias is expanded from its defining file) is served while that file is
+    /// unchanged, and recomputed once only that file is edited.
+    #[test]
+    fn editing_a_file_the_computation_read_invalidates() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("a.rs");
+        let other = temp.path().join("alias.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+        std::fs::write(&other, "type A = u8;").unwrap();
+        super::super::bump_epoch();
+        let read_other = |_: &str| {
+            Len(super::super::get_file_content(&other).map_or(0, |content| content.len()))
+        };
+        let before = derived_computes();
+        assert_eq!(derived(&path, read_other).unwrap().0, 12);
+        super::super::bump_epoch();
+        assert_eq!(derived(&path, read_other).unwrap().0, 12);
+        assert_eq!(
+            derived_computes() - before,
+            1,
+            "unchanged inputs are served"
+        );
+
+        // Only the other file changes (its length too, so the fingerprint does).
+        std::fs::write(&other, "type A = u16;").unwrap();
+        super::super::bump_epoch();
+        assert_eq!(derived(&path, read_other).unwrap().0, 13);
+        assert_eq!(derived_computes() - before, 2);
     }
 }
