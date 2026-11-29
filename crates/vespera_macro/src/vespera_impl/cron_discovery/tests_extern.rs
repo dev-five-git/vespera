@@ -126,6 +126,31 @@ fn a_deeper_super_glob_yields_to_an_explicit_vespera_import() {
     "pub use vespera::cron;\n",
     false
 )]
+#[case::private_extern_re_export_is_not_glob_imported(
+    "mod prelude;\nmod jobs;\n",
+    "use other::cron;\n",
+    true
+)]
+#[case::pub_crate_extern_re_export_is_visible(
+    "mod prelude;\nmod jobs;\n",
+    "pub(crate) use other::cron;\n",
+    false
+)]
+#[case::pub_super_extern_re_export_is_visible(
+    "mod prelude;\nmod jobs;\n",
+    "pub(super) use other::cron;\n",
+    false
+)]
+#[case::pub_self_extern_re_export_is_private(
+    "mod prelude;\nmod jobs;\n",
+    "pub(self) use other::cron;\n",
+    true
+)]
+#[case::pub_crate_vespera_re_export_is_claimed(
+    "mod prelude;\nmod jobs;\n",
+    "pub(crate) use vespera::cron;\n",
+    true
+)]
 fn a_glob_of_a_named_module_takes_its_state(
     #[case] lib: &str,
     #[case] prelude: &str,
@@ -202,4 +227,71 @@ fn a_glob_cycle_terminates_and_takes_nothing() {
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(&[("a", "tick", "1 * * * * *")]));
+}
+
+/// A private `use` of an inline module is not glob-imported by a sibling: the
+/// glob brings nothing, and the job falls back to the bare `cron` default
+/// (claimed), whichever crate the private import names.
+#[rstest]
+#[case::vespera("vespera")]
+#[case::other("other")]
+fn a_private_use_of_a_named_module_is_not_glob_imported(#[case] krate: &str) {
+    let _externs = with_other_extern();
+    let source = format!(
+        "mod prelude {{ use {krate}::cron; }}\n\
+         mod jobs {{ use crate::prelude::*; #[cron(\"1 * * * * *\")] pub async fn tick() {{}} }}\n"
+    );
+    let krate = crate_with(&[("lib.rs", &source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[("jobs", "tick", "1 * * * * *")]));
+}
+
+/// A glob of a named module follows the module's own glob only when that glob
+/// is visible too: a private `use crate::inner::*;` in `prelude` brings nothing
+/// of `inner` (its `pub use other::cron;` stays out), a `pub use` brings it.
+#[rstest]
+#[case::private_glob_is_not_followed("use crate::inner::*;\n", true)]
+#[case::public_glob_is_followed("pub use crate::inner::*;\n", false)]
+fn a_glob_follows_the_named_modules_glob_only_when_visible(
+    #[case] prelude: &str,
+    #[case] scheduled: bool,
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[
+        ("lib.rs", "mod prelude;\nmod inner;\nmod jobs;\n"),
+        ("prelude.rs", prelude),
+        ("inner.rs", "pub use other::cron;\n"),
+        (
+            "jobs.rs",
+            "use crate::prelude::*;\n#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    let want: &[(&str, &str, &str)] = if scheduled {
+        &[("jobs", "tick", "1 * * * * *")]
+    } else {
+        &[]
+    };
+    assert_eq!(placed(&jobs), expected(want));
+}
+
+/// A child module sees its ancestor's private imports through `use super::*;`
+/// (rustc: private items are visible to descendants), so its bare `cron` is
+/// the parent's foreign one and the job is not scheduled.
+#[test]
+fn a_descendant_sees_the_private_imports_of_its_ancestor() {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[
+        ("lib.rs", "mod prelude;\n"),
+        ("prelude.rs", "use other::cron;\npub mod child;\n"),
+        (
+            "prelude/child.rs",
+            "use super::*;\n#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[]));
 }

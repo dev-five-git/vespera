@@ -374,24 +374,59 @@ fn collect(
     }
 }
 
-/// The [`CronImports`] of `items` (the `use` items of one module).
-pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
+/// The `use` state of one module: `all` holds every `use` item (what the
+/// module's own items see, its private imports included), `public` only the
+/// items visible outside the module (what a glob of it from another module
+/// brings in, see `module_index`).
+#[derive(Clone, Default)]
+pub(super) struct ModuleImports {
+    pub(super) all: CronImports,
+    pub(super) public: CronImports,
+}
+
+/// Whether a `use` item is visible outside its own module, so a glob of the
+/// module from elsewhere brings it in. `pub` and the restricted forms
+/// (`pub(crate)`, `pub(super)`, `pub(in path)`) count as visible: deciding a
+/// restricted path cheaply is not possible, so it is kept. `pub(self)` and an
+/// item with no visibility are private.
+fn is_exported(vis: &syn::Visibility) -> bool {
+    match vis {
+        syn::Visibility::Inherited => false,
+        syn::Visibility::Restricted(restricted) => !restricted.path.is_ident("self"),
+        syn::Visibility::Public(_) => true,
+    }
+}
+
+/// The [`ModuleImports`] of `items` (the `use` items of one module).
+pub(super) fn cron_imports(items: &[syn::Item]) -> ModuleImports {
     let externs = extern_crates();
-    let mut imports = CronImports::default();
+    let mut imports = ModuleImports::default();
     for item in items {
         // A `use` compiled out by a statically false gate binds nothing.
         if let syn::Item::Use(item) = item
             && !compiled_out(&item.attrs)
         {
+            let conditional = undecided_cfg(&item.attrs);
             collect(
                 &item.tree,
                 None,
                 &[],
                 0,
-                undecided_cfg(&item.attrs),
+                conditional,
                 &externs,
-                &mut imports,
+                &mut imports.all,
             );
+            if is_exported(&item.vis) {
+                collect(
+                    &item.tree,
+                    None,
+                    &[],
+                    0,
+                    conditional,
+                    &externs,
+                    &mut imports.public,
+                );
+            }
         }
     }
     imports

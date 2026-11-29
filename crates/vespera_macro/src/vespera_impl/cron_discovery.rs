@@ -45,7 +45,7 @@ use crate::schema_macro::cfg_eval::{Predicate, compiled_out, statically_active, 
 use crate::schema_macro::field_attrs::field_cfgs;
 use crate::schema_macro::file_cache;
 
-use imports::{CronImports, Inherited, cron_imports};
+use imports::{CronImports, Inherited, ModuleImports, cron_imports};
 use module_index::ModuleIndex;
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
@@ -503,9 +503,12 @@ impl ModuleTree {
             Vec::new()
         } else {
             self.index
-                .resolve_globs(scope.module_path, module.imports.path_globs())
+                .resolve_globs(scope.module_path, module.imports.all.path_globs())
         };
-        let imports = module.imports.inheriting(scope.parent, scope.root, &globs);
+        let imports = module
+            .imports
+            .all
+            .inheriting(scope.parent, scope.root, &globs);
         let foreign = imports.foreign(scope.parent.foreign, scope.root.foreign);
         let own = Inherited {
             foreign,
@@ -652,7 +655,7 @@ struct FileSummary {
 
 /// The items of one module (a file or an inline `mod`) and its `use` decisions.
 struct ModuleSummary {
-    imports: CronImports,
+    imports: ModuleImports,
     items: Vec<ItemSummary>,
     /// The file's own inner `#![cfg(..)]` gate (empty for an inline `mod`,
     /// whose gate is on its declaration).
@@ -669,7 +672,7 @@ enum ItemSummary {
         /// Its `#[path = "…"]`.
         path: Option<String>,
         /// The items of an inline `mod m { .. }`.
-        inline: Option<ModuleSummary>,
+        inline: Option<Box<ModuleSummary>>,
     },
     Cron {
         /// Unraw name.
@@ -740,7 +743,7 @@ fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
                 inline: module
                     .content
                     .as_ref()
-                    .map(|(_, inner)| summarize(inner, collect_jobs)),
+                    .map(|(_, inner)| Box::new(summarize(inner, collect_jobs))),
             }),
             syn::Item::Fn(function)
                 if collect_jobs
