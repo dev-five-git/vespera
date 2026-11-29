@@ -6,8 +6,9 @@
 //! whole file on every call.  [`derived`] keeps such a result next to the
 //! content it was computed from.
 //!
-//! **Validity is exactly the content cache's.**  An entry holds the
-//! `Arc<String>` of the content it was derived from and is reused only while
+//! **Validity is the content cache's plus the other inputs the computation
+//! read (see below).**  An entry holds the `Arc<String>` of the content it was
+//! derived from and is reused only while
 //! [`get_file_content`](super::get_file_content) still hands out that very
 //! allocation (`Arc::ptr_eq`): the content cache replaces the `Arc` as soon
 //! as the file's mtime+len fingerprint changes (revalidated once per epoch,

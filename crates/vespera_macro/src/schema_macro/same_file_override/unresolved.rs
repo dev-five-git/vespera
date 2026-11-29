@@ -34,11 +34,13 @@ impl Types<'_> {
         if self.found.is_none()
             && let Some(root) = path.segments.first().filter(|_| len > 0)
         {
-            let name = root.ident.to_string();
+            // Shown as written (`r#type`), judged unraw like every scope lookup.
+            let shown = root.ident.to_string();
+            let name = crate::parser::strip_raw_prefix_owned(shown.clone());
             let judged = len == 1 || !crate::schema_macro::file_lookup::is_extern_crate(&name);
             let relative = matches!(name.as_str(), "self" | "super");
             if judged && (relative || (self.unresolved)(&name)) {
-                self.found = Some(name);
+                self.found = Some(shown);
             }
         }
     }
@@ -216,9 +218,10 @@ fn path_is_unresolved(text: &str, unresolved: Judge) -> Option<String> {
         .iter()
         .map(|segment| segment.ident.to_string())
         .collect();
-    let root = segments.first()?;
+    // The root is judged unraw (`r#type::de` names the `type` module).
+    let root = crate::parser::strip_raw_prefix_owned(segments.first()?.clone());
     let relative = matches!(root.as_str(), "self" | "super")
-        || (!crate::schema_macro::file_lookup::is_extern_crate(root) && unresolved(root));
+        || (!crate::schema_macro::file_lookup::is_extern_crate(&root) && unresolved(&root));
     relative.then(|| segments.join("::"))
 }
 
