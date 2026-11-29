@@ -329,6 +329,8 @@ async fn panicking_job_is_reported_and_keeps_its_schedule(
     #[case] attempts: &'static AtomicUsize,
     #[case] payload: &'static str,
 ) {
+    #[cfg(feature = "tracing")]
+    crate::tracing_probe::install();
     let controller = controller();
     let job = CronJob::new("* * * * * *", run).with_name("tests::panicking");
     let scheduler = tokio::spawn(run_job(job, controller));
@@ -348,7 +350,27 @@ async fn panicking_job_is_reported_and_keeps_its_schedule(
         "no supervisor report `{expected}`, got {:?}",
         capture::reports()
     );
+    assert_traced_error(&expected);
 }
+
+/// With the `tracing` feature the report must reach a subscriber as an ERROR
+/// event on target `vespera::cron` (the seam above runs before the event).
+#[cfg(feature = "tracing")]
+fn assert_traced_error(message: &str) {
+    let expected = (
+        tracing::Level::ERROR,
+        "vespera::cron".to_owned(),
+        message.to_owned(),
+    );
+    let events = crate::tracing_probe::events();
+    assert!(
+        events.contains(&expected),
+        "no traced event {expected:?} in {events:?}"
+    );
+}
+
+#[cfg(not(feature = "tracing"))]
+fn assert_traced_error(_message: &str) {}
 
 #[rstest]
 #[case::str_payload(Box::new("static message"), "static message")]
@@ -778,6 +800,8 @@ fn a_refused_host_hand_off_reports_each_job() {
     fn idle() -> JobFuture {
         Box::pin(async {})
     }
+    #[cfg(feature = "tracing")]
+    crate::tracing_probe::install();
     let jobs = || {
         vec![
             CronJob::new("* * * * * *", idle).with_name("tests::refused_a"),
@@ -797,6 +821,7 @@ fn a_refused_host_hand_off_reports_each_job() {
             "no report `{expected}`, got {:?}",
             capture::reports()
         );
+        assert_traced_error(&expected);
     }
     assert!(hand_to_host_runtime(jobs(), |hook| {
         drop(hook);

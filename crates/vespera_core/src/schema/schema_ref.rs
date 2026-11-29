@@ -3,6 +3,7 @@ use serde::{
     Deserialize, Serialize,
     de::{Error as DeError, IgnoredAny, MapAccess},
 };
+use std::borrow::Cow;
 
 /// Schema reference or inline schema.
 ///
@@ -83,13 +84,16 @@ impl<'de> serde::de::Visitor<'de> for SchemaRefVisitor {
         // are ignored whether repeated or not.
         let mut seen: Vec<SchemaField> = Vec::new();
 
-        while let Some(key) = access.next_key::<SchemaField>()? {
+        // The key is read as text and classified by the field visitor, so a
+        // refused duplicate can name the keyword (as the derived reads do).
+        while let Some(name) = access.next_key::<Cow<'de, str>>()? {
+            let key = SchemaFieldVisitor.visit_str::<M::Error>(&name)?;
             if !matches!(
                 key,
                 SchemaField::RefPath | SchemaField::Extension | SchemaField::Unknown
             ) {
                 if seen.contains(&key) {
-                    return Err(DeError::custom("duplicate field"));
+                    return Err(DeError::custom(format_args!("duplicate field `{name}`")));
                 }
                 seen.push(key);
             }

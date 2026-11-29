@@ -29,9 +29,10 @@ thread_local! {
     static IN_SPAWN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks the `Handle::spawn` call on this thread: a panic unwinding out of
-/// the spawn drops the task (and its [`AsyncCompletion`]) before the caller
-/// can answer, so that drop must stay silent (see `AsyncCompletion::drop`).
+/// Marks the spawn window on this thread (the cancel registration and the
+/// `Handle::spawn` call): a panic unwinding out of it drops the task or the
+/// not-yet-spawned [`AsyncCompletion`] before the caller can answer, so that
+/// drop must stay silent (see `AsyncCompletion::drop`).
 pub(super) struct SpawnScope;
 
 impl SpawnScope {
@@ -48,7 +49,7 @@ impl Drop for SpawnScope {
 }
 
 /// Whether dropping an [`AsyncCompletion`] leaves the completion to the
-/// caller: a panic is unwinding out of `Handle::spawn` on this thread, and
+/// caller: a panic is unwinding out of the spawn window on this thread, and
 /// the caller then answers the panic wire through its local future ref.  Any
 /// other drop (the runtime dropping a spawned task, even a spawn that drops
 /// it without a panic) still completes the future with `503`.
@@ -273,6 +274,10 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             };
             // Completes the future exactly once: with the response, or
             // with a `503` if the runtime drops this task first.
+            // The scope opens before `completion` exists, so a panic anywhere
+            // from here to the spawn (including `cancellable`) leaves the
+            // completion to the caller's panic wire instead of a `503`.
+            let _spawning = SpawnScope::enter();
             let completion = AsyncCompletion {
                 jvm,
                 future: Some(future_for_task),
@@ -282,7 +287,6 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                 std::panic::AssertUnwindSafe(vespera_inprocess::dispatch_from_bytes_async(input))
                     .catch_unwind(),
             );
-            let _spawning = SpawnScope::enter();
             runtime.handle().spawn(async move {
                 // The in-flight permit is released with the task on every
                 // path (including runtime shutdown and cancellation) and,

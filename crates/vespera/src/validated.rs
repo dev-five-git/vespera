@@ -481,6 +481,29 @@ impl Serialize for EnvelopeEntry {
     }
 }
 
+/// The field name in a serde `missing field `name`` message.  A name may hold
+/// backticks (`#[serde(rename = "a`b")]`), so it runs to the LAST backtick
+/// before serde_json's ` at line L column C` suffix, not the first one.
+fn missing_field_name(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix("missing field `")?;
+    let body = match rest.rfind(" at line ") {
+        Some(at) if is_line_column(&rest[at + " at line ".len()..]) => &rest[..at],
+        _ => rest,
+    };
+    body.strip_suffix('`')
+}
+
+/// `L column C` (both decimal), the location serde_json appends to a data error.
+fn is_line_column(location: &str) -> bool {
+    location
+        .split_once(" column ")
+        .is_some_and(|(line, column)| {
+            [line, column]
+                .iter()
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 /// Recover `(path, message)` from axum's `serde_path_to_error`-backed
 /// deserialization rejections; falls back to the rejection text at the root.
 fn serde_error_entry(error: &dyn std::error::Error, fallback: String) -> EnvelopeEntry {
@@ -495,11 +518,7 @@ fn serde_error_entry(error: &dyn std::error::Error, fallback: String) -> Envelop
         } else {
             rendered
         };
-        if let Some(field) = message
-            .strip_prefix("missing field `")
-            .and_then(|rest| rest.split_once('`'))
-            .map(|(field, _)| field)
-        {
+        if let Some(field) = missing_field_name(&message) {
             if !path.is_empty() {
                 path.push('.');
             }
@@ -688,6 +707,64 @@ mod tests {
         let entry = serde_error_entry(&error, "fallback text".to_owned());
         assert_eq!(entry.message, "fallback text");
         assert_eq!(entry.path, "");
+    }
+
+    /// The `serde_path_to_error` source axum's Json / Query rejections carry.
+    #[derive(Debug)]
+    struct PathRejection(serde_path_to_error::Error<serde_json::Error>);
+
+    impl std::fmt::Display for PathRejection {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("rejected")
+        }
+    }
+
+    impl std::error::Error for PathRejection {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct BacktickField {
+        #[serde(rename = "a`b")]
+        _x: u32,
+    }
+
+    /// A field whose serde name holds a backtick: serde reports it as
+    /// ``missing field `a`b` `` and the path must name the whole field.
+    #[test]
+    fn missing_field_with_backtick_in_its_name_keeps_the_whole_name() {
+        let mut de = serde_json::Deserializer::from_str("{}");
+        let error = serde_path_to_error::deserialize::<_, BacktickField>(&mut de)
+            .expect_err("`a`b` is missing");
+        let rejection = PathRejection(error);
+        assert_eq!(rejection.to_string(), "rejected");
+        let entry = serde_error_entry(&rejection, String::new());
+        assert_eq!(entry.path, "a`b");
+        assert!(
+            entry.message.starts_with("missing field `a`b`"),
+            "{}",
+            entry.message
+        );
+    }
+
+    #[test]
+    fn missing_field_name_runs_to_the_last_backtick_before_the_location() {
+        assert_eq!(
+            super::missing_field_name("missing field `a`b` at line 1 column 2"),
+            Some("a`b")
+        );
+        assert_eq!(
+            super::missing_field_name("missing field `plain`"),
+            Some("plain")
+        );
+        // A name that itself looks like a location is not cut there.
+        assert_eq!(
+            super::missing_field_name("missing field `a at line x`"),
+            Some("a at line x")
+        );
+        assert_eq!(super::missing_field_name("invalid type: string"), None);
     }
 
     #[test]

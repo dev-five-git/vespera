@@ -13,9 +13,10 @@
 //!   (`Consumer.accept` / `CompletableFuture.complete`) stays beside
 //!   the only call sites that rely on it.
 //!
-//! All items are `pub(crate)` — never re-exported from the crate
-//! root — so the JNI ABI surface (the `Java_...` symbols) lives
-//! exclusively in [`crate::jni_impl`].
+//! The module is private (`mod streaming_closures` in `lib.rs`), so the
+//! `pub` items here are visible only inside the crate: none is re-exported
+//! from the crate root, and the JNI ABI surface (the `Java_...` symbols)
+//! lives exclusively in [`crate::jni_impl`].
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -3602,6 +3602,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+ "tracing-subscriber",
  "trybuild",
  "uuid",
  "vespera_core",
