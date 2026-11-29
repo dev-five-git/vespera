@@ -1,0 +1,109 @@
+//! Which macro items may declare a `#[derive(Schema)]` item of a given name.
+//!
+//! A macro item (an item-position or statement-position invocation, or a
+//! `macro_rules!` definition) may declare an item the literal scan cannot see.
+//! Two shapes count: a macro whose tokens name an item keyword followed by the
+//! ident (`struct User`), and a file-local `macro_rules!` that produces an item
+//! from a metavariable (`struct $name`) and is invoked with the ident
+//! (`make_dto!(User)`, R50-SM0-L1).
+
+use proc_macro2::{Ident, TokenStream, TokenTree};
+
+/// Whether a macro (`mac`) may declare an item named `ident`: its tokens (at any
+/// group depth) contain a `struct` / `enum` / `type` / `union` keyword directly
+/// followed by `ident`, or it invokes one of the `generators` with `ident`.
+/// A macro that only names the type (`schema_type!(Dto from User)`) declares
+/// nothing and is not counted (R44-SM0-L1).
+pub(super) fn macro_declares(mac: &syn::Macro, ident: &str, generators: &[String]) -> bool {
+    declares_in_tokens(mac.tokens.clone(), ident) || generated_by(mac, ident, generators)
+}
+
+/// The file-local `macro_rules!` names (in `items`, at any depth) whose body
+/// produces an item from a `$` metavariable (`struct $name`).
+pub(super) fn generator_names(items: &[syn::Item]) -> Vec<String> {
+    struct Generators(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Generators {
+        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+            if let Some(name) = &item.ident
+                && item.mac.path.is_ident("macro_rules")
+                && produces_item(item.mac.tokens.clone())
+            {
+                self.0.push(name.to_string());
+            }
+            syn::visit::visit_item_macro(self, item);
+        }
+    }
+    let mut found = Generators(Vec::new());
+    for item in items {
+        syn::visit::Visit::visit_item(&mut found, item);
+    }
+    found.0
+}
+
+/// `generator!(User)` where `generator` is a file-local generator (R50-SM0-L1):
+/// the invocation names the item it produces.
+fn generated_by(mac: &syn::Macro, ident: &str, generators: &[String]) -> bool {
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|segment| generators.iter().any(|name| segment.ident == name.as_str()))
+        && mentions(mac.tokens.clone(), ident)
+}
+
+fn declares_in_tokens(tokens: TokenStream, ident: &str) -> bool {
+    // Whether the previous token was an item keyword (the next ident names it).
+    let mut after_keyword = false;
+    for tree in tokens {
+        match &tree {
+            TokenTree::Ident(name) => {
+                if after_keyword && name == ident {
+                    return true;
+                }
+                after_keyword = is_item_keyword(name);
+            }
+            TokenTree::Group(group) => {
+                if declares_in_tokens(group.stream(), ident) {
+                    return true;
+                }
+                after_keyword = false;
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {
+                after_keyword = false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `macro_rules!` body produces an item: an item keyword directly
+/// followed by a `$` metavariable (`struct $name`).
+fn produces_item(tokens: TokenStream) -> bool {
+    let mut after_keyword = false;
+    for tree in tokens {
+        match &tree {
+            TokenTree::Punct(punct) if after_keyword && punct.as_char() == '$' => return true,
+            TokenTree::Group(group) if produces_item(group.stream()) => return true,
+            TokenTree::Ident(name) => after_keyword = is_item_keyword(name),
+            TokenTree::Group(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {
+                after_keyword = false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `ident` occurs as an identifier token anywhere in `tokens`.
+fn mentions(tokens: TokenStream, ident: &str) -> bool {
+    tokens.into_iter().any(|tree| match &tree {
+        TokenTree::Ident(name) => name == ident,
+        TokenTree::Group(group) => mentions(group.stream(), ident),
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+    })
+}
+
+fn is_item_keyword(name: &Ident) -> bool {
+    matches!(
+        name.to_string().as_str(),
+        "struct" | "enum" | "type" | "union"
+    )
+}

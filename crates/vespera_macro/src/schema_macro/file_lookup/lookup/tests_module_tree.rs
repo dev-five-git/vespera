@@ -878,3 +878,40 @@ fn cfg_attr_inactive_module_twins_are_not_descended(#[case] cfg: &str, #[case] e
         metadata.definition
     );
 }
+
+/// R50-SM2-L1: without a call-site file the linked crate still wins over a
+/// same-named local module, as with a call site that does not import it.
+#[test]
+fn unimported_extern_crate_beats_a_local_module_without_a_call_site() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let entity = dir.path().join("src/entity");
+    std::fs::create_dir_all(&entity).unwrap();
+    std::fs::write(entity.join("user.rs"), "pub struct Model { pub id: i32 }").unwrap();
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp\n--extern\nentity=/deps/libentity.rlib",
+    );
+    bump_epoch();
+    let err = lookup("entity::user::Model", None).unwrap_err();
+    assert!(
+        matches!(&err, LookupError::ExternalCrate { path } if path == "entity::user"),
+        "{err:?}"
+    );
+}
+
+/// R50-SM2-L1: a call site that imports `entity` from this crate
+/// (`use crate::models::entity;`) names that local module even with an
+/// `--extern entity`, so a missing file is `NotFound`, not the linked crate.
+#[test]
+fn local_import_named_like_an_extern_crate_is_not_external() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let call_site = dir.path().join("src/handlers.rs");
+    std::fs::write(&call_site, "use crate::models::entity;").unwrap();
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp\n--extern\nentity=/deps/libentity.rlib",
+    );
+    bump_epoch();
+    let err = lookup("entity::user::Model", Some(&call_site)).unwrap_err();
+    assert!(matches!(err, LookupError::NotFound { .. }), "{err:?}");
+}

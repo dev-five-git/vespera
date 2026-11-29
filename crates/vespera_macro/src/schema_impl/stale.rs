@@ -211,6 +211,7 @@ fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: 
         Scope::File => items.to_vec(),
         Scope::Module => module_own_items(items, chain),
     };
+    let generators = super::macro_items::generator_names(&scoped);
     scoped.iter().any(|item| {
         let syn::Item::Macro(item) = item else {
             return false;
@@ -224,7 +225,7 @@ fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: 
         {
             return false;
         }
-        super::macro_declares(&item.mac, ident)
+        super::macro_items::macro_declares(&item.mac, ident, &generators)
     })
 }
 

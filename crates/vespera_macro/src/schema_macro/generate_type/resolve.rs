@@ -164,7 +164,10 @@ fn ensure_bare_name_in_scope(
     let Some(call_site) = call_site else {
         return Ok(());
     };
-    if call_site == defined_in || module_scope(call_site).is_none() {
+    let Some(scope) = module_scope(call_site) else {
+        return Ok(());
+    };
+    if call_site == defined_in {
         return Ok(());
     }
     match resolve_name(&[name.to_string()], call_site) {
@@ -187,6 +190,19 @@ fn ensure_bare_name_in_scope(
             ))
         }
         Resolved::Unknown => {
+            // An external glob (`use entity::*;`) may bring the name in from
+            // another crate (R50-SM2-L2): that is the diagnostic to give.
+            if let Some(glob) = scope
+                .globs
+                .iter()
+                .find(|glob| glob.first().is_some_and(|root| root != "crate"))
+            {
+                let path = glob.iter().cloned().chain([name.to_string()]);
+                return Err(LookupError::ExternalCrate {
+                    path: path.collect::<Vec<_>>().join("::"),
+                }
+                .to_syn_error(source_type));
+            }
             let path = defined_in.join("::");
             Err(syn::Error::new_spanned(
                 source_type,
@@ -337,6 +353,31 @@ pub mod routes;",
             error.to_string().contains("not found"),
             "not-found diagnostic expected: {error}"
         );
+    }
+
+    /// R50-SM2-L2: `use entity::*;` may bring the bare `Model` in from another
+    /// crate, so the call site gets that crate's diagnostic rather than "does
+    /// not import" for a module of this crate.
+    #[test]
+    fn bare_name_under_an_extern_glob_is_reported_as_another_crate() {
+        let dir = crate_with(&[(
+            "src/lib.rs",
+            "pub mod models { pub mod memo { pub struct Model; } }\nuse entity::*;\n",
+        )]);
+        let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        bump_epoch();
+        let source: syn::Type = syn::parse_str("Model").unwrap();
+        let error = ensure_bare_name_in_scope(
+            &source,
+            "Model",
+            &path(&["crate", "models", "memo"]),
+            Some(&path(&["crate"])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("entity::Model"), "{error}");
+        assert!(error.contains("in another crate"), "{error}");
+        assert!(!error.contains("does not import"), "{error}");
     }
 
     #[test]
