@@ -214,7 +214,10 @@ class CurrentUserTest {
         }
         UserPrincipal probeOwner = CurrentUser.SYSTEM.tmpdirProbeOwner();
         if (CurrentUser.trustedTmpdir(tmp, self)) {
-            assertEquals(self, probeOwner);
+            // The probe is owned like any file this process creates under the temp directory. That
+            // can differ from the process identity (on Windows an elevated token's default owner
+            // is BUILTIN\Administrators), so compare it with fileOwner, not self.
+            assertEquals(fileOwner, probeOwner);
         } else {
             assertNull(probeOwner);
         }
