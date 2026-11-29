@@ -78,11 +78,30 @@ pub(super) struct CronImports {
     cron_aliases: Vec<String>,
     /// Local names of the vespera crate (`use vespera as v;`), own and inherited.
     crate_aliases: Vec<String>,
-    /// `use <root>::cron as job;` at depth one, as `(root, job)`. It names
-    /// vespera's `cron` when `<root>` is the vespera crate or one of its
-    /// aliases, which is only known once the module's aliases are (see
-    /// [`CronImports::inheriting`]; R51-MR5-L1).
-    cron_renames: Vec<(String, String)>,
+    /// `use <root>::cron as job;` (see [`CronRename`]). It names vespera's
+    /// `cron` unless `<root>` is another crate's, and a deeper vespera path is
+    /// not the macro; the vespera-or-alias test needs the module's aliases, so
+    /// it waits for [`CronImports::inheriting`] (R51-MR5-L1, R53-MR5-L1).
+    cron_renames: Vec<CronRename>,
+    /// `use <root>::{self as v};` at depth one, as `(root, v)`: the vespera
+    /// crate under another name when `<root>` is vespera or one of its aliases,
+    /// decided in [`CronImports::inheriting`] like `cron_renames` (R53-MR5-L2).
+    crate_renames: Vec<(String, String)>,
+}
+
+/// One `use <root>::cron as <local>;` import.
+#[derive(Clone)]
+struct CronRename {
+    /// `<root>`, the first segment of the path (empty without one).
+    root: String,
+    /// `<local>`, the name the macro is bound to.
+    local: String,
+    /// Whether the path has more than one segment above `cron`
+    /// (`vespera::inner::cron`, `crate::macros::cron`).
+    deep: bool,
+    /// Whether `<root>` is another crate's as [`names_foreign_crate`] sees it
+    /// in this module (an inherited alias of vespera looks foreign here too).
+    foreign: bool,
 }
 
 /// What the first segment of a `use` path is looked up in: the compiler's
@@ -249,11 +268,26 @@ impl CronImports {
                 }
             }
         }
-        // `use v::cron as job;` binds vespera's `cron` once `v` is the vespera
-        // crate or an alias of it (`use vespera as v;`), own or inherited.
-        for (root, local) in &self.cron_renames {
+        // `use v::cron as job;` binds vespera's `cron` when `v` is the vespera
+        // crate or an alias of it (own or inherited), but not a deeper path
+        // through one (`vespera::inner::cron`); any other root binds it unless it
+        // is another crate's. `use v::{self as w};` binds the crate under `w` once
+        // `v` is the vespera crate or an alias of it.
+        for rename in &self.cron_renames {
+            let vespera_path =
+                rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
+            let is_cron = if vespera_path {
+                !rename.deep
+            } else {
+                !rename.foreign
+            };
+            if is_cron {
+                push_unique(&mut effective.cron_aliases, &rename.local);
+            }
+        }
+        for (root, local) in &self.crate_renames {
             if root == "vespera" || effective.crate_aliases.contains(root) {
-                push_unique(&mut effective.cron_aliases, local);
+                push_unique(&mut effective.crate_aliases, local);
             }
         }
         effective
@@ -401,11 +435,22 @@ fn collect(
             out.note_explicit_foreign(foreign, conditional);
             out.explicit_vespera |= root.is_some() && !foreign;
         }
-        // `use <root>::cron as job;`: vespera's when `<root>` is the vespera crate or
-        // one of its aliases, which `inheriting` decides (R51-MR5-L1).
-        syn::UseTree::Rename(rename) if rename.ident == "cron" && depth == 1 => {
+        // `use <root>::cron as job;`: recorded for any path with a root, and
+        // `inheriting` decides it (R51-MR5-L1, R53-MR5-L1), since an alias of
+        // vespera inherited through `use super::v;` looks foreign in this module.
+        syn::UseTree::Rename(rename) if rename.ident == "cron" && root.is_some() => {
+            out.cron_renames.push(CronRename {
+                root: root.map_or_else(String::new, ToString::to_string),
+                local: rename.rename.to_string(),
+                deep: depth > 1,
+                foreign,
+            });
+        }
+        // `use <root>::{self as v};`: the vespera crate under `v` when `<root>` is
+        // vespera or one of its aliases, decided in `inheriting` (R53-MR5-L2).
+        syn::UseTree::Rename(rename) if rename.ident == "self" && depth == 1 => {
             let root = root.map_or_else(String::new, ToString::to_string);
-            out.cron_renames.push((root, rename.rename.to_string()));
+            out.crate_renames.push((root, rename.rename.to_string()));
         }
         syn::UseTree::Rename(rename) if rename.ident == "vespera" && root.is_none() => {
             out.crate_aliases.push(rename.rename.to_string());
