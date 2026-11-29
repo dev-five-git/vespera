@@ -28,6 +28,21 @@ fn inner_cfgs(file: &Path) -> Vec<String> {
     })
 }
 
+/// The compile error of a fast-path `file` whose stored handler is declared
+/// inside an inline module (see [`module_scope::stored_routes_inline_module`];
+/// `gated` is whether the file's module chain or inner attributes gate it).
+fn reject_stored_inline_module(
+    file: &Path,
+    stored_routes: &[&StoredRouteInfo],
+    gated: bool,
+) -> MacroResult<()> {
+    module_scope::stored_routes_inline_module(file, stored_routes, gated).map_or(Ok(()), |found| {
+        Err(err_call_site(module_scope::inline_mod_route_error(
+            file, &found,
+        )))
+    })
+}
+
 /// Whether `file` is test-only through its own inner `#![cfg(test)]`.
 fn inner_test_only(file: &Path) -> bool {
     crate::schema_macro::file_cache::get_parsed_file(file)
@@ -378,7 +393,7 @@ fn production_route(
         .filter_map(|item| match item {
             Item::Fn(fn_item)
                 if fn_item.sig.ident.to_string().trim_start_matches("r#") == name
-                    && !test_scope::attrs_test_only(&fn_item.attrs) =>
+                    && !test_scope::fn_test_only(&fn_item.attrs) =>
             {
                 let route_info = extract_route_info(&fn_item.attrs)?;
                 let sig = crate::route_impl::stored_signature(&fn_item.sig, Some(file));
@@ -545,12 +560,11 @@ pub fn collect_metadata_from_files<'a>(
         // Per-file invariants (`module_path`, `file_path`) are CLONED for
         // every non-last route but MOVED into the last route's push —
         // refcount-free amortization of two String allocations per file.
+        // The file's module declaration chain and inner `#![cfg(..)]`s, the
+        // gate the slow path reads too: both paths judge a gated file alike.
+        let module_cfg = [modules.cfg_predicates(&segments), inner_cfgs(file)].concat();
         if let Some(stored_routes) = storage_by_file.get(&file_key) {
-            if let Some(found) = module_scope::stored_routes_inline_module(file, stored_routes) {
-                return Err(err_call_site(module_scope::inline_mod_route_error(
-                    file, &found,
-                )));
-            }
+            reject_stored_inline_module(file, stored_routes, !module_cfg.is_empty())?;
             let file_test_only = test_scope.file_test_only(file) || inner_test_only(file);
             record_test_only_routes(
                 &mut metadata,
@@ -572,7 +586,6 @@ pub fn collect_metadata_from_files<'a>(
             // into SCHEMA_STORAGE.field_defaults (Priority 0 in process_default_functions)
         } else {
             let parsed = crate::schema_macro::file_cache::get_parsed_file(file);
-            let module_cfg = [modules.cfg_predicates(&segments), inner_cfgs(file)].concat();
             if !module_cfg.is_empty() {
                 // Never registered by `#[route]` and declared behind
                 // `#[cfg(..)]`: compiled out, or expanded after `vespera!`.

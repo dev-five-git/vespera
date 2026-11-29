@@ -144,3 +144,56 @@ mod v2 { mod inner { #[cfg(feature = \"beta\")] #[route(post)] pub async fn crea
         "{error}"
     );
 }
+
+/// R48-MR1-M1: the fast path of a cfg-gated route file (a stored sibling
+/// `top`) skips the own-cfg rejection of its inline module, as its slow path
+/// does: the gate may compile the whole file out.
+#[test]
+fn stored_cfg_gated_file_skips_an_inline_handler_with_its_own_cfg() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    create_temp_file(
+        &temp_dir,
+        "mod.rs",
+        "#[cfg(feature = \"admin\")]\npub mod panel;\n",
+    );
+    let file = create_temp_file(
+        &temp_dir,
+        "panel.rs",
+        "#[route(get)] pub async fn top() {}\nmod v2 { #[cfg(feature = \"beta\")] #[route(get)] pub async fn b() {} }\n",
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = crate::route_impl::StoredRouteInfo {
+        fn_name: "top".to_string(),
+        file_path: Some(file.display().to_string()),
+        ..Default::default()
+    };
+
+    collect_metadata(temp_dir.path(), "routes", &[stored])
+        .expect("a cfg-gated file's own-cfg inline handler is not a compile error");
+}
+
+/// The ungated twin of the case above keeps the rejection: the same stored
+/// sibling with no module gate above it.
+#[test]
+fn stored_ungated_file_rejects_an_inline_handler_with_its_own_cfg() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = create_temp_file(
+        &temp_dir,
+        "panel.rs",
+        "#[route(get)] pub async fn top() {}\nmod v2 { #[cfg(feature = \"beta\")] #[route(get)] pub async fn b() {} }\n",
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = crate::route_impl::StoredRouteInfo {
+        fn_name: "top".to_string(),
+        file_path: Some(file.display().to_string()),
+        ..Default::default()
+    };
+
+    let error = collect_metadata(temp_dir.path(), "routes", &[stored]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`b` is declared inside the inline module `mod v2 { .. }`"),
+        "{error}"
+    );
+}

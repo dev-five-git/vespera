@@ -40,6 +40,9 @@ fn exact_integer_literal_is_an_integer(#[case] literal: &str, #[case] expected: 
 #[case::beyond_u64("18446744073709551616")]
 #[case::below_i64("-9223372036854775809")]
 #[case::huge_exponent("1e400")]
+// R48-MR3-L1: an exponent at the `i64` edge overflowed the shift (a debug panic).
+#[case::exponent_shift_underflows("1.5e-9223372036854775808")]
+#[case::exponent_shift_overflows("10e9223372036854775807")]
 fn literal_that_is_not_an_exact_integer_keeps_the_general_parse(#[case] literal: &str) {
     let expected = parse_default_string_to_json_value(literal);
     assert_eq!(

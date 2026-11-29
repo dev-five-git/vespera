@@ -471,38 +471,63 @@ fn count_fn_declarations(content: &str, name: &str) -> usize {
     count_fn_in_text(&code_only(content), name)
 }
 
-/// `content` as code: each line through [`strip_string_literals`] (a `//`
-/// comment cut off, string and char literal bodies removed), then the
-/// `/* .. */` block comments (nested, as rustc reads them) removed.
+/// `content` as code, in one pass over the whole text (R48-MR2-L1): a `//`
+/// line comment is cut off, each `/* .. */` block comment (nested, as rustc
+/// reads them) becomes a space, and string / char literal bodies are removed
+/// (the quotes stay). Comments and literals are recognised where rustc meets
+/// them, so a `//` or a `"` inside a block comment and a `/*` inside a string
+/// do not hide the code around them; a string literal may span lines.
 fn code_only(content: &str) -> String {
-    let lines = content
-        .lines()
-        .map(strip_string_literals)
-        .collect::<Vec<_>>()
-        .join("\n");
-    strip_block_comments(&lines)
-}
-
-/// `text` without its `/* .. */` block comments, nesting included.
-fn strip_block_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut depth = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('/', Some(&'*')) => {
-                chars.next();
-                depth += 1;
-            }
-            ('*', Some(&'/')) if depth > 0 => {
-                chars.next();
-                depth -= 1;
-            }
-            _ if depth == 0 => out.push(c),
-            _ => {}
+    let chars: Vec<char> = content.chars().collect();
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            i = block_comment_end(&chars, i);
+            out.push(' ');
+        } else if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            // The newline ends the comment and stays for the next line.
+            i = chars[i..]
+                .iter()
+                .position(|c| *c == '\n')
+                .map_or(chars.len(), |at| i + at);
+        } else if let Some(end) = char_literal_end(&chars, i) {
+            out.push_str("''");
+            i = end;
+        } else if let Some((open_end, close_start, end)) = string_literal_span(&chars, i) {
+            out.extend(&chars[i..open_end]);
+            out.extend(&chars[close_start..end]);
+            i = end;
+        } else {
+            out.push(chars[i]);
+            i += 1;
         }
     }
     out
+}
+
+/// The index just past the `/* .. */` block comment opening at `start`, nesting
+/// counted; the end of the text when it never closes.
+fn block_comment_end(chars: &[char], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut at = start;
+    while at < chars.len() {
+        match (chars[at], chars.get(at + 1).copied()) {
+            ('/', Some('*')) => {
+                depth += 1;
+                at += 2;
+            }
+            ('*', Some('/')) => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    chars.len()
 }
 
 /// How many times `text` spells `fn <name>` as a declaration: the matching

@@ -398,7 +398,11 @@ fn exact_integer_literal(literal: &str) -> Option<serde_json::Number> {
         return Some(0.into());
     }
     let trailing_zeros = i64::try_from(digits.len() - significant.len()).ok()?;
-    let shift = exponent - i64::try_from(frac_part.len()).ok()? + trailing_zeros;
+    // Checked: an exponent at the `i64` edge (`1.5e-9223372036854775808`,
+    // `10e9223372036854775807`) must answer `None`, not overflow.
+    let shift = exponent
+        .checked_sub(i64::try_from(frac_part.len()).ok()?)?
+        .checked_add(trailing_zeros)?;
     let magnitude = significant
         .parse::<u128>()
         .ok()?
