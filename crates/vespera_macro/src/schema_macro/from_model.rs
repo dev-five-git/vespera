@@ -27,6 +27,10 @@ pub struct FieldMapping {
     /// The source field's `#[cfg]` is neither known true nor known false: the
     /// compiler may drop the emitted field (R34-SM5-2).
     pub cfg_undecided: bool,
+    /// The source field's `#[cfg]` is statically false in this build: the
+    /// field is not emitted, so it names no field of the generated type
+    /// (R53-SM5-L1).
+    pub removed: bool,
 }
 
 /// A parameter of the generated `from_model`, named so no relation field

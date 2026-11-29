@@ -234,6 +234,17 @@ fn type_is_unresolved(text: &str, unresolved: Judge) -> Option<String> {
     types.found
 }
 
+/// The item path `path` names once `pub use` re-exports are followed (the
+/// last segment is the item): `crate::models::Status` re-exported from
+/// `crate::types` is `crate::types::Status` (R53-SM4-L1).
+fn canonical_item(mut path: Vec<String>) -> Vec<String> {
+    let defined = path.pop().unwrap_or_default();
+    let (mut module, name) =
+        crate::schema_macro::reexported_item(&path, &defined).unwrap_or((path, defined));
+    module.push(name);
+    module
+}
+
 /// The first single-name type or serde path of a storage-fallback DTO that the
 /// call site cannot resolve the way the DTO's module does (and that is not a
 /// primitive or prelude name). The check covers the field types and every
@@ -246,8 +257,9 @@ fn type_is_unresolved(text: &str, unresolved: Judge) -> Option<String> {
 /// A multi-segment type path is judged by its root, as a serde path is
 /// (R25-SM3-02); a root the compiler links (an `--extern` crate) and the std
 /// crates and prelude names are never judged (R25-SM3-01). With no call-site
-/// module (no call-site file) there is nothing to judge a name against, so
-/// none is refused (SM4-L1, round 38), as `adapter_names_other_item` does.
+/// module (no call-site file) only non-relative names go unjudged; a `self` /
+/// `super` root is refused whatever the module (SM4-L1, round 38, R53-SM4-L3),
+/// as `Types::judge` and `path_is_unresolved` do.
 pub(super) fn unresolved_at_call_site(
     dto: &syn::ItemStruct,
     dto_module: Option<&[String]>,
@@ -266,12 +278,15 @@ pub(super) fn unresolved_at_call_site(
             // The DTO module must resolve the name to the same item. `Unknown`
             // there (a non-crate glob such as `sea_orm::prelude::*`) is a
             // difference too: the proxy would name the call-site item (R28-SM3-01).
-            Resolved::Path(here) => dto_module.is_some_and(|module| {
-                !matches!(
-                    resolve_name(&[name.to_string()], module),
-                    Resolved::Path(there) if there == here
-                )
-            }),
+            // Both sides are followed through `pub use` re-exports (R53-SM4-L1):
+            // `resolve_name` names the item by the module that imports it.
+            Resolved::Path(here) => {
+                let here = canonical_item(here);
+                dto_module.is_some_and(|module| match resolve_name(&[name.to_string()], module) {
+                    Resolved::Path(there) => canonical_item(there) != here,
+                    Resolved::Unknown => true,
+                })
+            }
         }
     };
     let mut types = Types {
@@ -568,6 +583,47 @@ mod tests {
         assert_eq!(
             unresolved_at_call_site(&dto, Some(&dto_in(&["crate", "routes"]))),
             None
+        );
+    }
+
+    /// R53-SM4-L1: the call site imports `Status` through a `pub use` re-export
+    /// (`crate::models::Status` = `crate::types::Status`) and the DTO module
+    /// imports the defining item. Both name the same item, so it is not refused;
+    /// a call site that does not import `Status` at all still is.
+    #[rstest::rstest]
+    #[case::same_item_through_reexport("use crate::models::Status;", None)]
+    #[case::not_imported_at_call_site("", Some("Status"))]
+    fn reexported_name_resolving_to_the_same_item_is_accepted(
+        #[case] import: &str,
+        #[case] refused: Option<&str>,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        for (file, text) in [
+            (
+                "lib.rs",
+                "pub mod types;\npub mod models;\npub mod routes;\n",
+            ),
+            ("types.rs", "pub enum Status { Open }\n"),
+            (
+                "models.rs",
+                "pub mod card;\npub use crate::types::Status;\n",
+            ),
+            ("models/card.rs", "use crate::types::Status;\n"),
+            ("routes.rs", import),
+        ] {
+            let path = src.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        bump_epoch();
+        let _call = set_test_call_site_module("crate::routes");
+        let dto: syn::ItemStruct = syn::parse_str("struct D { status: Status }").unwrap();
+        let module = ["crate", "models", "card"].map(String::from);
+        assert_eq!(
+            unresolved_at_call_site(&dto, Some(&module)),
+            refused.map(str::to_string)
         );
     }
 

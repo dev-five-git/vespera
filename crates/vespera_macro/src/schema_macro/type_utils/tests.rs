@@ -827,6 +827,15 @@ pub struct Id;",
 #[case::expression_block("[u8; { HASH_LEN + 1 }]", &[], "[u8 ; { crate :: models :: file :: HASH_LEN + 1 }]")]
 #[case::expression_const_generic("[u8; N * 2]", &["N"], "[u8 ; N * 2]")]
 #[case::expression_unknown_call("[u8; size_of::<u64>()]", &[], "[u8 ; size_of :: < u64 > ()]")]
+// R53-SM4-L2: a type a length's path names as a generic argument is re-rooted
+// too (`size_of::<LocalTy>()` is `E0412` at the call site otherwise).
+#[case::length_call_type("[u8; size_of::<LocalTy>()]", &[], "[u8 ; size_of :: < crate :: models :: file :: LocalTy > ()]")]
+#[case::length_std_call_type("[u8; std::mem::size_of::<LocalTy>()]", &[], "[u8 ; std :: mem :: size_of :: < crate :: models :: file :: LocalTy > ()]")]
+#[case::const_generic_call_type(
+    "Digest<{ size_of::<LocalTy>() }>",
+    &[],
+    "crate :: models :: file :: Digest < { size_of :: < crate :: models :: file :: LocalTy > () } >"
+)]
 #[case::const_generic("[u8; HASH_LEN]", &["HASH_LEN"], "[u8 ; HASH_LEN]")]
 #[case::unknown("[u8; OTHER]", &[], "[u8 ; OTHER]")]
 #[case::leading_colon("[u8; ::lib::LEN]", &[], "[u8 ; :: lib :: LEN]")]
@@ -853,7 +862,7 @@ fn array_length_constant_is_rerooted(
     std::fs::write(src.join("models.rs"), "pub mod file;").unwrap();
     std::fs::write(
         src.join("models").join("file.rs"),
-        "use crate::consts::SHARED_LEN; pub const HASH_LEN: usize = 32;",
+        "use crate::consts::SHARED_LEN; pub const HASH_LEN: usize = 32; pub struct LocalTy;",
     )
     .unwrap();
     let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
