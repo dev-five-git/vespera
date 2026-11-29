@@ -979,3 +979,6 @@ fn unambiguous_relative_module_path_resolves_to_the_rename() {
 
 #[path = "tests_identity.rs"]
 mod tests_identity;
+
+#[path = "tests_cfg_twins.rs"]
+mod tests_cfg_twins;

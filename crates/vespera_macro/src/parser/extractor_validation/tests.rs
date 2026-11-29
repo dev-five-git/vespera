@@ -52,7 +52,6 @@ fn local_struct_without_schema_in_query_errors() {
 #[rstest::rstest]
 #[case::get("get", "#[route(get)]")]
 #[case::trace("trace", "#[route(trace)]")]
-#[case::trace_name_value("trace", "#[route = \"trace\"]")]
 fn non_schema_extractor_is_checked_for_every_route_method(
     #[case] method: &str,
     #[case] attr: &str,

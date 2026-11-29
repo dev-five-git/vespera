@@ -14,6 +14,7 @@ use crate::{
         parse_enum_to_schema, parse_struct_to_schema,
         schema::{SerdeSide, registry_keys, request_view},
     },
+    schema_macro::cfg_eval::compiled_out,
 };
 
 /// The `{Name}Input` request-view names for the documented types (see
@@ -464,16 +465,35 @@ pub(super) fn check_ambiguous_aliases(
     if ambiguous.is_empty() {
         return Ok(());
     }
-    let route_fns = metadata.routes.iter().filter_map(|route| {
-        file_cache.get(&route.file_path).and_then(|ast| {
-            ast.items.iter().find_map(|item| match item {
-                syn::Item::Fn(f) if f.sig.ident == route.function_name => {
-                    Some(quote::ToTokens::to_token_stream(&f.sig).to_string())
-                }
-                _ => None,
+    // A route the stored `#[route]` expansion covers contributes its storage
+    // signature (above), never a same-named file fn: the lookup takes the
+    // first fn of that name whatever its cfg, so a `cfg(test)` stub written
+    // before the production route would be read instead (R56-MR2-L1). The
+    // file lookup also skips statically inactive twins.
+    let route_fns = metadata
+        .routes
+        .iter()
+        .filter(|route| {
+            !route_storage.iter().any(|stored| {
+                let name = route.function_name.trim_start_matches("r#");
+                stored.fn_name.trim_start_matches("r#") == name
+                    && route
+                        .method
+                        .eq_ignore_ascii_case(stored.method.as_deref().unwrap_or("get"))
             })
         })
-    });
+        .filter_map(|route| {
+            file_cache.get(&route.file_path).and_then(|ast| {
+                ast.items.iter().find_map(|item| match item {
+                    syn::Item::Fn(f)
+                        if f.sig.ident == route.function_name && !compiled_out(&f.attrs) =>
+                    {
+                        Some(quote::ToTokens::to_token_stream(&f.sig).to_string())
+                    }
+                    _ => None,
+                })
+            })
+        });
     // `responses = [(404, Foo)]`: a one-segment type is a bare use of `Foo`
     // (a module-qualified one names its module and is resolved through it).
     let typed_responses = metadata

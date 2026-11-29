@@ -21,7 +21,7 @@ vespera_macro/
 │   ├── file_utils.rs             # Path manipulation utilities
 │   ├── garde_emit.rs + garde_emit/ # Emit garde::Validate impls (feature = "validation")
 │   ├── http.rs                   # HTTP method constants and validation
-│   ├── macro_storage.rs          # Per-crate storage for #[route] / #[cron] metadata
+│   ├── macro_storage.rs + macro_storage/ # Per-crate storage for #[route] / #[cron] metadata
 │   ├── metadata.rs               # RouteMetadata, StructMetadata types
 │   ├── method.rs                 # HTTP method token stream generation
 │   ├── multipart_impl/           # #[derive(Multipart)] implementation

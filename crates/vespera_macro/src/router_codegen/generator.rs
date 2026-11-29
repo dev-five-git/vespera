@@ -337,8 +337,12 @@ pub fn generate_router_code(
         .iter()
         .map(|app_path| {
             quote! {
-                if let Ok(other) = vespera::serde_json::from_str::<vespera::OpenApi>(#app_path::OPENAPI_SPEC) {
-                    merged.merge(other);
+                match vespera::serde_json::from_str::<vespera::OpenApi>(#app_path::OPENAPI_SPEC) {
+                    Ok(other) => merged.merge(other),
+                    Err(error) => eprintln!(
+                        "vespera: the OpenAPI document of merged app `{}` does not parse ({error}); its routes are left out of the merged spec",
+                        stringify!(#app_path),
+                    ),
                 }
             }
         })

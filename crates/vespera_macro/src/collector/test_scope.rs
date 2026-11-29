@@ -554,8 +554,8 @@ fn route_method(attrs: &[syn::Attribute]) -> String {
 }
 
 /// The HTTP method one `#[route]` attribute names, lower case: a bare method
-/// in the list (`#[route(post)]`) or the string of the `#[route = "post"]`
-/// form. A bare `#[route]` names none.
+/// in the list (`#[route(post)]`). A bare `#[route]` and the name-value form
+/// (`#[route = "post"]`, no route) name none.
 fn method_of_meta(meta: &syn::Meta) -> Option<String> {
     let candidates: Vec<String> = match meta {
         syn::Meta::List(list) => list
@@ -567,8 +567,9 @@ fn method_of_meta(meta: &syn::Meta) -> Option<String> {
                 _ => None,
             })
             .collect(),
-        syn::Meta::NameValue(named) => vec![string_literal(&named.value)?],
-        syn::Meta::Path(_) => return None,
+        // `#[route = "post"]` is no route (R56-MR3-L1); `check_route_by_meta`
+        // already drops it before this is called.
+        syn::Meta::Path(_) | syn::Meta::NameValue(_) => return None,
     };
     // The method set is `HttpMethod::ALL` (via `is_http_method`), so `trace`
     // is named like the others.

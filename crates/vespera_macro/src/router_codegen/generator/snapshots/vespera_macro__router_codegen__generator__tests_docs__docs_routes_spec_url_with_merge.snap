@@ -14,10 +14,16 @@ fn create_app() {
                     >(__VESPERA_SPEC) else {
                         return __VESPERA_SPEC.to_string();
                     };
-                    if let Ok(other) = vespera::serde_json::from_str::<
+                    match vespera::serde_json::from_str::<
                         vespera::OpenApi,
                     >(third::ThirdApp::OPENAPI_SPEC) {
-                        merged.merge(other);
+                        Ok(other) => merged.merge(other),
+                        Err(error) => {
+                            eprintln!(
+                                "vespera: the OpenAPI document of merged app `{}` does not parse ({error}); its routes are left out of the merged spec",
+                                stringify!(third::ThirdApp),
+                            )
+                        }
                     }
                     vespera::serde_json::to_string(&merged)
                         .unwrap_or_else(|_| __VESPERA_SPEC.to_string())

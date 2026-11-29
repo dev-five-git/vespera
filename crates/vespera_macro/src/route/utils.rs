@@ -1,4 +1,4 @@
-use crate::{args::RouteArgs, http::is_http_method, metadata::HeaderParam};
+use crate::{args::RouteArgs, metadata::HeaderParam};
 
 // Re-export the canonical `extract_doc_comment` implementation from the
 // parser/schema/serde_attrs module so `crate::route::extract_doc_comment`
@@ -178,12 +178,10 @@ pub fn check_route_by_meta(meta: &syn::Meta) -> bool {
                 && path.segments[1].ident == "route")
                 || (path.segments.len() == 1 && path.segments[0].ident == "route")
         }
-        syn::Meta::NameValue(meta_nv) => {
-            (meta_nv.path.segments.len() == 2
-                && meta_nv.path.segments[0].ident == "vespera"
-                && meta_nv.path.segments[1].ident == "route")
-                || (meta_nv.path.segments.len() == 1 && meta_nv.path.segments[0].ident == "route")
-        }
+        // `#[route = "post"]` is no route: the expansion parser rejects it
+        // (`RouteArgs` needs a leading ident), so discovery must not record it
+        // either (R56-MR3-L1).
+        syn::Meta::NameValue(_) => false,
     }
 }
 
@@ -199,45 +197,17 @@ pub fn extract_route_info(attrs: &[syn::Attribute]) -> Option<RouteInfo> {
 }
 
 /// Translate a single `#[route(...)]` / `#[vespera::route(...)]` meta into
-/// a [`RouteInfo`], handling all three meta shapes (List / NameValue /
-/// Path).  Pulled out of [`extract_route_info`] so the per-shape branches
-/// each get their own basic block in coverage instrumentation.
+/// a [`RouteInfo`], handling the list / path shapes (the name-value form is
+/// no route, see [`check_route_by_meta`]).  Pulled out of
+/// [`extract_route_info`] so the per-shape branches each get their own basic
+/// block in coverage instrumentation.
 fn try_extract_from_meta(meta: &syn::Meta) -> Option<RouteInfo> {
     match meta {
         syn::Meta::List(meta_list) => {
             let route_args = meta_list.parse_args::<RouteArgs>().ok()?;
             build_route_info_from_args(&route_args)
         }
-        // `#[route = "patch"]` form.
-        syn::Meta::NameValue(meta_nv) => {
-            let syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(lit_str),
-                ..
-            }) = &meta_nv.value
-            else {
-                return None;
-            };
-            let method_str = lit_str.value().to_lowercase();
-            if !is_http_method(&method_str) {
-                return None;
-            }
-            Some(RouteInfo {
-                method: method_str,
-                path: None,
-                success_status: None,
-                error_status: None,
-                typed_responses: None,
-                tags: None,
-                security: None,
-                headers: Vec::new(),
-                operation_id: None,
-                summary: None,
-                request_example: None,
-                response_example: None,
-                deprecated: false,
-                description: None,
-            })
-        }
+        syn::Meta::NameValue(_) => None,
         // `#[route]` bare form — defaults to GET.
         syn::Meta::Path(_) => Some(RouteInfo {
             method: "get".to_string(),
@@ -292,9 +262,9 @@ mod tests {
     // Path meta (without parentheses) should return true
     #[case("#[route]", true)]
     #[case("#[vespera::route]", true)]
-    // NameValue meta should return true
-    #[case("#[route = \"get\"]", true)]
-    #[case("#[vespera::route = \"get\"]", true)]
+    // NameValue meta is no route (R56-MR3-L1)
+    #[case("#[route = \"get\"]", false)]
+    #[case("#[vespera::route = \"get\"]", false)]
     // Invalid route attributes
     #[case("#[other()]", false)]
     #[case("#[vespera::other()]", false)]
@@ -352,26 +322,19 @@ mod tests {
     #[case("#[vespera::route] fn test() {}", Some(("get".to_string(), None, None)))]
     // Route with empty error_status array (should return None for error_status)
     #[case("#[route(get, error_status = [])] fn test() {}", Some(("get".to_string(), None, None)))]
-    // NameValue format (should work now)
-    #[case("#[route = \"get\"] fn test() {}", Some(("get".to_string(), None, None)))]
-    #[case("#[route = \"post\"] fn test() {}", Some(("post".to_string(), None, None)))]
-    #[case("#[route = \"put\"] fn test() {}", Some(("put".to_string(), None, None)))]
-    #[case("#[route = \"patch\"] fn test() {}", Some(("patch".to_string(), None, None)))]
-    #[case("#[route = \"delete\"] fn test() {}", Some(("delete".to_string(), None, None)))]
-    #[case("#[route = \"head\"] fn test() {}", Some(("head".to_string(), None, None)))]
-    #[case("#[route = \"options\"] fn test() {}", Some(("options".to_string(), None, None)))]
-    #[case("#[vespera::route = \"get\"] fn test() {}", Some(("get".to_string(), None, None)))]
+    // The name-value form is no route: the expansion parser rejects it, so
+    // discovery records nothing for it (R56-MR3-L1).
+    #[case("#[route = \"get\"] fn test() {}", None)]
+    #[case("#[route = \"post\"] fn test() {}", None)]
+    #[case("#[route = \"patch\"] fn test() {}", None)]
+    #[case("#[vespera::route = \"get\"] fn test() {}", None)]
     // Invalid cases (should return None)
     #[case("#[other(get)] fn test() {}", None)]
     #[case("#[derive(Schema)] fn test() {}", None)]
     #[case("#[test] fn test() {}", None)]
     #[case("fn test() {}", None)]
-    // Invalid method in NameValue format
     #[case("#[route = \"invalid\"] fn test() {}", None)]
-    #[case("#[route = \"GET\"] fn test() {}", Some(("get".to_string(), None, None)))]
-    // lowercase conversion
-    // Non-string literal in NameValue format — value isn't a Lit::Str so
-    // the `let ... else { return None; }` branch fires.
+    #[case("#[route = \"GET\"] fn test() {}", None)]
     #[case("#[route = 42] fn test() {}", None)]
     #[case("#[route = true] fn test() {}", None)]
     // Multiple attributes - should find route attribute
@@ -657,5 +620,14 @@ mod tests {
                 .as_deref(),
             expected
         );
+    }
+
+    /// The name-value form is no route even when the slow path is asked for it
+    /// directly (R56-MR3-L1): the expansion rejects it, so nothing is extracted.
+    #[test]
+    fn name_value_meta_is_never_extracted() {
+        let meta: syn::Meta = syn::parse_quote!(route = "post");
+        assert!(!check_route_by_meta(&meta));
+        assert!(try_extract_from_meta(&meta).is_none());
     }
 }
