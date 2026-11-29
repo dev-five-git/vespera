@@ -126,6 +126,13 @@ fn attrs_test_harness(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Whether a fn carrying `attrs` is test-only: a test-only `#[cfg(..)]`
+/// ([`attrs_test_only`]) or a test harness ([`attrs_test_harness`]). A
+/// `#[route]` fn of either kind is not production code.
+pub fn fn_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs_test_only(attrs) || attrs_test_harness(attrs)
+}
+
 /// Test-only classification for one crate, memoizing each declaring file's
 /// test-gated `mod` names.
 pub struct TestScope {
@@ -580,7 +587,7 @@ pub fn fn_definitions(file: &Path) -> Vec<FnDefinition> {
                                     name: sig.ident.to_string().trim_start_matches("r#").to_owned(),
                                     method: route_method(&function.attrs),
                                     signature: quote::quote!(#sig).to_string(),
-                                    test_only: attrs_test_only(&function.attrs),
+                                    test_only: fn_test_only(&function.attrs),
                                 })
                             }
                             _ => None,

@@ -17,6 +17,19 @@ use super::*;
 #[case::raw_string_literal("let doc = r#\"fn ide_list\"#; pub fn ide_list() {}", 1)]
 #[case::two_real_declarations("fn ide_list() {}\nfn ide_list() {}", 2)]
 #[case::only_in_comments("/// fn ide_list\n/* fn ide_list */", 0)]
+// R48-MR2-L1: a `//` or an unpaired `"` inside a block comment is comment text,
+// and a `/*` inside a string or a `//` after code does not hide the code.
+#[case::url_in_block_comment("/* see https://example.com */ pub async fn ide_list() {}", 1)]
+#[case::unpaired_quote_in_block_comment("/* \"unpaired */ pub async fn ide_list() {}", 1)]
+#[case::quote_in_nested_block_comment("/* a /* \" */ \" */ pub async fn ide_list() {}", 1)]
+#[case::block_comment_opener_in_string("let s = \"/*\"; pub fn ide_list() {}", 1)]
+#[case::url_in_string_then_block_comment(
+    "let u = \"http://x\"; /* fn ide_list */ pub fn ide_list() {}",
+    1
+)]
+#[case::line_comment_at_end_of_text("pub fn ide_list() {} // trailing", 1)]
+#[case::unterminated_block_comment("pub fn ide_list() {}\n/* fn ide_list", 1)]
+#[case::string_spanning_lines("let s = \"\nfn ide_list() {}\n\"; pub fn ide_list() {}", 1)]
 fn count_fn_declarations_counts_code_only(#[case] content: &str, #[case] expected: usize) {
     assert_eq!(count_fn_declarations(content, "ide_list"), expected);
 }

@@ -351,3 +351,45 @@ fn renamed_parent_import_of_a_foreign_cron_is_not_vespera(
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }
+
+/// R48-MR5-L1: a `use` item under a `#[cfg]` decides what a bare `#[cron]`
+/// names only where that gate can compile it. A statically false gate binds
+/// nothing; an undecided one loses to a vespera `cron` import in effect.
+#[rstest]
+#[case::statically_false_foreign_import_binds_nothing(
+    r#"#[cfg(any())] use other::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::statically_false_foreign_renamed_binds_nothing(
+    r#"#[cfg(any())] use other::job as cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::undecided_foreign_loses_to_an_ungated_vespera_import(
+    r#"#[cfg(feature = "x")] use other::cron; use vespera::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::undecided_foreign_and_vespera_gates_pick_vespera(
+    r#"#[cfg(feature = "x")] use other::cron; #[cfg(not(feature = "x"))] use vespera::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::undecided_foreign_alone_stays_foreign(
+    r#"#[cfg(feature = "x")] use other::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::ungated_foreign_import_beats_an_undecided_vespera_import(
+    r#"use other::cron; #[cfg(feature = "x")] use vespera::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::statically_active_gate_is_an_ungated_import(
+    r#"#[cfg(all())] use other::cron; use vespera::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+fn cfg_gated_use_items_decide_the_bare_cron_by_their_gate(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}

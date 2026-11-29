@@ -33,7 +33,8 @@
 //!   rejected: the gate may compile the whole file out, and rustc never reads
 //!   a compiled-out file. The fast path (a `#[route]` storage entry for the
 //!   file) still rejects a stored handler whose inline module is recorded
-//!   (`stored_routes_inline_module`).
+//!   (`stored_routes_inline_module`); a gated file there skips the own-cfg
+//!   rejection of its inline modules, as the slow path does (`module_gated`).
 
 use std::path::Path;
 
@@ -194,11 +195,22 @@ pub(super) fn inline_mod_route_error(file: &Path, (module, handler): &(String, S
 /// was never replaced), which would keep the error alive.  The module
 /// reported is the innermost one (`inner` of a stored `v2::inner`), as the
 /// source scan reports it.
+///
+/// `module_gated` (the file's module chain or inner `#![cfg(..)]` gates it)
+/// skips the own-cfg check, as the slow path skips a gated file's inline
+/// modules: the gate may compile the file out.
 pub(super) fn stored_routes_inline_module(
     file: &Path,
     stored_routes: &[&crate::route_impl::StoredRouteInfo],
+    module_gated: bool,
 ) -> Option<(String, String)> {
-    stored_inline_module(file, stored_routes).or_else(|| own_cfg_inline_module(file))
+    stored_inline_module(file, stored_routes).or_else(|| {
+        if module_gated {
+            None
+        } else {
+            own_cfg_inline_module(file)
+        }
+    })
 }
 
 /// [`stored_routes_inline_module`] over the stored entries alone.
@@ -471,7 +483,7 @@ mod tests {
             ..stale.clone()
         };
         assert_eq!(
-            stored_routes_inline_module(&moved, &[&stale, &current]),
+            stored_routes_inline_module(&moved, &[&stale, &current], false),
             Some(("old".to_string(), "moved".to_string()))
         );
         // A nested stored scope reports its innermost module, like the
@@ -482,13 +494,13 @@ mod tests {
             ..stale.clone()
         };
         assert_eq!(
-            stored_routes_inline_module(&moved, &[&nested]),
+            stored_routes_inline_module(&moved, &[&nested], false),
             Some(("inner".to_string(), "moved".to_string()))
         );
         {
             let _ide = crate::macro_storage::test_ide::force();
             assert_eq!(
-                stored_routes_inline_module(&moved, &[&stale, &current]),
+                stored_routes_inline_module(&moved, &[&stale, &current], false),
                 None
             );
         }

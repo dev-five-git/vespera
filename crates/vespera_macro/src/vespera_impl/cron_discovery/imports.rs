@@ -2,6 +2,13 @@
 //! attribute names there (a bare `cron`, a local alias of vespera's `cron`, or
 //! another crate's), and which aliases a `use super::*` / `use crate::*` glob
 //! brings down from the enclosing module ([`CronImports::inheriting`]).
+//!
+//! A `use` item compiled out by a statically false `#[cfg]` binds nothing and
+//! is skipped (R48-MR5-L1). One whose gate is undecided may or may not be
+//! compiled: a foreign `cron` under such a gate decides only when no vespera
+//! `cron` import is in effect.
+
+use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 
 /// The `use` items of one module that decide what a bare `#[cron]` in it
 /// names (see [`CronImports::foreign`]), and the local names vespera's `cron`
@@ -9,8 +16,13 @@
 #[derive(Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct CronImports {
-    /// `use other::cron;`, `use other::{cron};`, `use other::job as cron;`.
+    /// `use other::cron;`, `use other::{cron};`, `use other::job as cron;`
+    /// with no undecided `#[cfg]` on the item.
     explicit_foreign: bool,
+    /// The same foreign `cron` import under an undecided `#[cfg]`
+    /// (`#[cfg(feature = "x")] use other::cron;`): it makes the bare form
+    /// foreign only when no vespera `cron` import is in effect.
+    conditional_foreign: bool,
     /// `use vespera::cron;` (or `crate` / `self` / `super` rooted).
     explicit_vespera: bool,
     /// `use other::*;`.
@@ -62,6 +74,16 @@ pub(super) struct Inherited<'a> {
 }
 
 impl CronImports {
+    /// Records a foreign-or-not explicit `cron` import, under an undecided gate
+    /// (`conditional`) or not.
+    fn note_explicit_foreign(&mut self, foreign: bool, conditional: bool) {
+        if conditional {
+            self.conditional_foreign |= foreign;
+        } else {
+            self.explicit_foreign |= foreign;
+        }
+    }
+
     /// Whether a bare `#[cron]` in this module is another crate's attribute.
     /// An explicit `cron` import shadows a glob, so it decides: vespera's when
     /// it is rooted at `vespera`, `crate`, `self` or `super`, whatever the
@@ -75,6 +97,9 @@ impl CronImports {
         }
         if self.explicit_vespera {
             return false;
+        }
+        if self.conditional_foreign {
+            return true;
         }
         match self.inherited_cron {
             Some(true) => root,
@@ -177,108 +202,125 @@ fn parent_or_root(root: Option<&syn::Ident>, depth: usize) -> Option<bool> {
     }
 }
 
-/// The [`CronImports`] of `items` (the `use` items of one module).
-pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
-    // `depth` counts the path segments above `tree`: 1 is a direct child of
-    // the first segment (`vespera::cron as job` or `vespera::{cron as job}`).
-    fn collect(
-        tree: &syn::UseTree,
-        root: Option<&syn::Ident>,
-        depth: usize,
-        out: &mut CronImports,
-    ) {
-        let foreign = root.is_some_and(|root| {
-            !matches!(
-                root.to_string().as_str(),
-                "vespera" | "crate" | "self" | "super"
-            )
-        });
-        let bound = match tree {
-            syn::UseTree::Name(name) => Some(name.ident.to_string()),
-            syn::UseTree::Rename(rename) => Some(rename.rename.to_string()),
-            _ => None,
-        };
-        out.bound.extend(bound);
-        // `use super::X;` / `use crate::X;` (a direct child of the parent or the
-        // crate root): `Some(from_root)`.
-        let from_parent_or_root = parent_or_root(root, depth);
-        match tree {
-            syn::UseTree::Path(path) => {
-                collect(&path.tree, root.or(Some(&path.ident)), depth + 1, out);
-            }
-            syn::UseTree::Name(name) if name.ident == "cron" && from_parent_or_root.is_some() => {
+// `depth` counts the path segments above `tree`: 1 is a direct child of
+// the first segment (`vespera::cron as job` or `vespera::{cron as job}`).
+fn collect(
+    tree: &syn::UseTree,
+    root: Option<&syn::Ident>,
+    depth: usize,
+    conditional: bool,
+    out: &mut CronImports,
+) {
+    let foreign = root.is_some_and(|root| {
+        !matches!(
+            root.to_string().as_str(),
+            "vespera" | "crate" | "self" | "super"
+        )
+    });
+    let bound = match tree {
+        syn::UseTree::Name(name) => Some(name.ident.to_string()),
+        syn::UseTree::Rename(rename) => Some(rename.rename.to_string()),
+        _ => None,
+    };
+    out.bound.extend(bound);
+    // `use super::X;` / `use crate::X;` (a direct child of the parent or the
+    // crate root): `Some(from_root)`.
+    let from_parent_or_root = parent_or_root(root, depth);
+    match tree {
+        syn::UseTree::Path(path) => {
+            collect(
+                &path.tree,
+                root.or(Some(&path.ident)),
+                depth + 1,
+                conditional,
+                out,
+            );
+        }
+        syn::UseTree::Name(name) if name.ident == "cron" && from_parent_or_root.is_some() => {
+            out.inherited_cron = from_parent_or_root;
+        }
+        syn::UseTree::Rename(rename)
+            if rename.rename == "cron" && from_parent_or_root.is_some() =>
+        {
+            if rename.ident == "cron" {
                 out.inherited_cron = from_parent_or_root;
-            }
-            syn::UseTree::Rename(rename)
-                if rename.rename == "cron" && from_parent_or_root.is_some() =>
-            {
-                if rename.ident == "cron" {
-                    out.inherited_cron = from_parent_or_root;
-                } else {
-                    // `use super::job as cron;` / `use crate::job as cron;` is
-                    // still an explicit `cron` import, which shadows the globs
-                    // (R46-MR5-M1). Which macro it binds is the parent's or the
-                    // root's `job`, so it is resolved in `inheriting`.
-                    out.inherited_names.push(InheritedName {
-                        source: rename.ident.to_string(),
-                        local: "cron".to_owned(),
-                        from_root: from_parent_or_root == Some(true),
-                    });
-                }
-            }
-            syn::UseTree::Name(name) if from_parent_or_root.is_some() => {
-                out.inherited_names.push(InheritedName {
-                    source: name.ident.to_string(),
-                    local: name.ident.to_string(),
-                    from_root: from_parent_or_root == Some(true),
-                });
-            }
-            syn::UseTree::Rename(rename) if from_parent_or_root.is_some() => {
+            } else {
+                // `use super::job as cron;` / `use crate::job as cron;` is
+                // still an explicit `cron` import, which shadows the globs
+                // (R46-MR5-M1). Which macro it binds is the parent's or the
+                // root's `job`, so it is resolved in `inheriting`.
                 out.inherited_names.push(InheritedName {
                     source: rename.ident.to_string(),
-                    local: rename.rename.to_string(),
+                    local: "cron".to_owned(),
                     from_root: from_parent_or_root == Some(true),
                 });
             }
-            syn::UseTree::Name(name) if name.ident == "cron" => {
-                out.explicit_foreign |= foreign;
-                out.explicit_vespera |= root.is_some() && !foreign;
-            }
-            syn::UseTree::Rename(rename) if rename.rename == "cron" => {
-                out.explicit_foreign |= foreign;
-                out.explicit_vespera |= root.is_some() && !foreign;
-            }
-            syn::UseTree::Rename(rename)
-                if rename.ident == "cron"
-                    && depth == 1
-                    && root.is_some_and(|root| root == "vespera") =>
-            {
-                out.cron_aliases.push(rename.rename.to_string());
-            }
-            syn::UseTree::Rename(rename) if rename.ident == "vespera" && root.is_none() => {
-                out.crate_aliases.push(rename.rename.to_string());
-            }
-            syn::UseTree::Group(group) => {
-                for tree in &group.items {
-                    collect(tree, root, depth, out);
-                }
-            }
-            // A glob may bring in another crate's `cron`; only vespera's (or
-            // this crate's own) globs leave the bare form vespera's. A
-            // `super` / `crate` glob also brings in the names of the enclosing
-            // module / of the crate root.
-            syn::UseTree::Glob(_) => {
-                out.foreign_glob |= foreign;
-                out.super_glob |= root.is_some_and(|root| root == "super");
-                out.crate_glob |= root.is_some_and(|root| root == "crate");
-            }
-            _ => {}
         }
+        syn::UseTree::Name(name) if from_parent_or_root.is_some() => {
+            out.inherited_names.push(InheritedName {
+                source: name.ident.to_string(),
+                local: name.ident.to_string(),
+                from_root: from_parent_or_root == Some(true),
+            });
+        }
+        syn::UseTree::Rename(rename) if from_parent_or_root.is_some() => {
+            out.inherited_names.push(InheritedName {
+                source: rename.ident.to_string(),
+                local: rename.rename.to_string(),
+                from_root: from_parent_or_root == Some(true),
+            });
+        }
+        syn::UseTree::Name(name) if name.ident == "cron" => {
+            out.note_explicit_foreign(foreign, conditional);
+            out.explicit_vespera |= root.is_some() && !foreign;
+        }
+        syn::UseTree::Rename(rename) if rename.rename == "cron" => {
+            out.note_explicit_foreign(foreign, conditional);
+            out.explicit_vespera |= root.is_some() && !foreign;
+        }
+        syn::UseTree::Rename(rename)
+            if rename.ident == "cron"
+                && depth == 1
+                && root.is_some_and(|root| root == "vespera") =>
+        {
+            out.cron_aliases.push(rename.rename.to_string());
+        }
+        syn::UseTree::Rename(rename) if rename.ident == "vespera" && root.is_none() => {
+            out.crate_aliases.push(rename.rename.to_string());
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                collect(tree, root, depth, conditional, out);
+            }
+        }
+        // A glob may bring in another crate's `cron`; only vespera's (or
+        // this crate's own) globs leave the bare form vespera's. A
+        // `super` / `crate` glob also brings in the names of the enclosing
+        // module / of the crate root.
+        syn::UseTree::Glob(_) => {
+            out.foreign_glob |= foreign;
+            out.super_glob |= root.is_some_and(|root| root == "super");
+            out.crate_glob |= root.is_some_and(|root| root == "crate");
+        }
+        _ => {}
     }
+}
+
+/// The [`CronImports`] of `items` (the `use` items of one module).
+pub(super) fn cron_imports(items: &[syn::Item]) -> CronImports {
     let mut imports = CronImports::default();
     for item in items {
-        if let syn::Item::Use(item) = item {
-            collect(&item.tree, None, 0, &mut imports);
+        // A `use` compiled out by a statically false gate binds nothing.
+        if let syn::Item::Use(item) = item
+            && !compiled_out(&item.attrs)
+        {
+            collect(
+                &item.tree,
+                None,
+                0,
+                undecided_cfg(&item.attrs),
+                &mut imports,
+            );
         }
     }
     imports
