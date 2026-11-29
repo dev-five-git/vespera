@@ -687,3 +687,26 @@ fn repeated_reference_inside_an_operation_loads_as_in_components() {
             .contains("duplicate field"),
     );
 }
+
+/// Round 54 (CJ2-L1): the `$ref` exemption covers every buffered object, example
+/// data included (the doc on `StrictValue` says so). A repeated `$ref` inside an
+/// example loads as the last value, while any other repeated key in the same
+/// example is still refused.
+#[test]
+fn repeated_reference_inside_example_data_loads_as_the_last_value() {
+    let example = serde_json::from_str::<Parameter>(
+        r#"{"name":"q","in":"query","example":{"$ref":"a","$ref":"b"}}"#,
+    )
+    .expect("a repeated $ref loads in example data");
+    assert_eq!(
+        serde_json::to_value(&example).expect("serializes")["example"],
+        serde_json::json!({"$ref": "b"}),
+    );
+    let other_key =
+        from_text::<Parameter>(r#"{"name":"q","in":"query","example":{"a":"x","a":"y"}}"#);
+    assert!(
+        other_key
+            .expect_err("a repeated non-$ref key in example data is refused")
+            .contains("duplicate field"),
+    );
+}
