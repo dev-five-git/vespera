@@ -212,14 +212,22 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     }
 }
 
-/// Whether `name` is a temp file of `write_atomic` for a `<stem>-<16 hex>.json`
-/// sidecar (`.<stem>-<16 hex>.json.<pid>-<n>.tmp`), left behind when the
-/// process died between the write and the rename.
+/// Whether `name` is a temp file of `write_atomic` for this stem: one of a
+/// `<stem>-<16 hex>.json` sidecar (`.<stem>-<16 hex>.json.<pid>-<n>.tmp`) or of
+/// the `<stem>.selected` marker (`.<stem>.selected.<pid>-<n>.tmp`, R53-MR6-L1),
+/// left behind when the process died between the write and the rename.
 fn is_temp_leftover(name: &str, stem: &str) -> bool {
     let Some(rest) = name
         .strip_prefix('.')
         .and_then(|rest| rest.strip_prefix(stem))
-        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    if let Some(counter) = rest.strip_prefix(".selected.") {
+        return counter.strip_suffix(".tmp").is_some_and(is_pid_and_counter);
+    }
+    let Some(rest) = rest
+        .strip_prefix('-')
         .and_then(|rest| rest.strip_suffix(".tmp"))
     else {
         return false;
@@ -227,6 +235,16 @@ fn is_temp_leftover(name: &str, stem: &str) -> bool {
     rest.get(..16)
         .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()))
         && rest[16..].starts_with(".json.")
+}
+
+/// `<pid>-<n>`, the `process::id()` and counter `write_atomic` puts in a temp
+/// file name.
+fn is_pid_and_counter(text: &str) -> bool {
+    text.split_once('-').is_some_and(|(pid, count)| {
+        [pid, count]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 #[cfg(test)]
@@ -337,6 +355,52 @@ mod tests {
         assert!(!leftover.exists());
         assert!(live.exists());
         assert!(other.exists());
+    }
+
+    /// R53-MR6-L1: the `<stem>.selected` marker is rewritten through
+    /// `write_atomic`, so a crash between its write and its rename leaves
+    /// `.<stem>.selected.<pid>-<n>.tmp`. An old one is pruned; a fresh one (a
+    /// live writer) and the temp of a longer stem's marker are not.
+    #[test]
+    fn prune_removes_old_interrupted_marker_temp_files_only() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let keep = content_addressed(dir, "vespera_spec-app", 1);
+        fs::write(&keep, "{}").unwrap();
+        let leftover = dir.join(".vespera_spec-app.selected.123-4.tmp");
+        let live = dir.join(".vespera_spec-app.selected.123-5.tmp");
+        let other = dir.join(".vespera_spec-app-x.selected.1-1.tmp");
+        for path in [&leftover, &live, &other] {
+            fs::write(path, "{}").unwrap();
+        }
+        for path in [&leftover, &other] {
+            set_age(path, Duration::from_secs(60 * 60));
+        }
+
+        prune_superseded_older_than(&keep, "vespera_spec-app", Duration::from_secs(600));
+        assert!(keep.exists());
+        assert!(!leftover.exists());
+        assert!(live.exists());
+        assert!(other.exists());
+    }
+
+    /// A dot-file of this stem that is neither a sidecar temp nor a marker
+    /// temp (no `-<hash>` and no `.selected.` after the stem) is not a
+    /// leftover.
+    #[test]
+    fn other_dot_files_of_the_stem_are_not_temp_leftovers() {
+        assert!(!is_temp_leftover(
+            ".vespera_spec-app.lock",
+            "vespera_spec-app"
+        ));
+        assert!(!is_temp_leftover(
+            ".vespera_spec-app.selected",
+            "vespera_spec-app"
+        ));
+        assert!(is_temp_leftover(
+            ".vespera_spec-app.selected.1-2.tmp",
+            "vespera_spec-app"
+        ));
     }
 
     fn set_age(path: &Path, ago: Duration) {

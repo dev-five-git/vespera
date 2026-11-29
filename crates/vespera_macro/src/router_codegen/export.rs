@@ -320,9 +320,10 @@ fn rewrite_document_refs(document: &mut serde_json::Value, renames: &BTreeMap<St
 }
 
 /// [`rewrite_schema_refs`]; `names` says `value` is a name map (its keys are
-/// names, not keywords). The root is one; below it, only the NAME_MAP_KEYS
-/// values of a schema-level object are (a root-level `paths` is walked as a
-/// document object).
+/// names, not keywords). A bare component map passed with `names` set is one
+/// at its root. Otherwise `value` is walked as a schema or document object, and
+/// only the NAME_MAP_KEYS values of such an object are name maps (a document's
+/// root-level `paths` and `webhooks` included).
 fn rewrite_refs(value: &mut serde_json::Value, renames: &BTreeMap<String, String>, names: bool) {
     match value {
         serde_json::Value::Object(object) => {

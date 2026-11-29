@@ -427,6 +427,26 @@ fn cfg_gated_use_items_decide_the_bare_cron_by_their_gate(
     r#"use w::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
     &[]
 )]
+#[case::self_rename_of_the_crate(
+    r#"use vespera::{self as v}; #[v::cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::leading_colon_self_rename_of_the_crate(
+    r#"use ::vespera::{self as v}; #[v::cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::self_rename_of_a_crate_alias(
+    r#"use vespera as v; use v::{self as w}; #[w::cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::self_rename_inherited_by_name(
+    r#"use vespera::{self as v}; mod jobs { use super::v; #[v::cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::self_rename_of_a_foreign_crate_is_not_vespera(
+    r#"use other::{self as o}; #[o::cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
 fn renamed_cron_import_through_a_crate_alias(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
@@ -435,4 +455,21 @@ fn renamed_cron_import_through_a_crate_alias(
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(expected_jobs));
+}
+
+/// R53-MR5-L1: a renamed `cron` import through a local module (or through a
+/// `crate::` path into one) binds the alias the way the unrenamed form
+/// (`use macros::cron;`) already did, so the job is scheduled.
+#[rstest]
+#[case::local_module_path("use macros::cron as job;")]
+#[case::crate_rooted_module_path("use crate::macros::cron as job;")]
+fn renamed_cron_import_through_a_local_module_is_vespera(#[case] import: &str) {
+    let lib = format!("mod macros;\n{import}\n#[job(\"1 * * * * *\")]\npub async fn tick() {{}}\n");
+    let krate = crate_with(&[
+        ("lib.rs", lib.as_str()),
+        ("macros.rs", "pub use vespera::cron;\n"),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[("", "tick", "1 * * * * *")]));
 }
