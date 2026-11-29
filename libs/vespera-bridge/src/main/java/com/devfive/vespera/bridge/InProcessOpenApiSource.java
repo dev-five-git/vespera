@@ -37,7 +37,7 @@ final class InProcessOpenApiSource implements VesperaOpenApiSource {
         if (response.status() != 200) {
             String body = new String(response.bodyBytes(), StandardCharsets.UTF_8);
             if (body.length() > MAX_ERROR_BODY_CHARS) {
-                body = body.substring(0, MAX_ERROR_BODY_CHARS) + "...";
+                body = body.substring(0, cutOnCodePoint(body, MAX_ERROR_BODY_CHARS)) + "...";
             }
             throw new IllegalStateException("GET " + path + " on vespera app '" + app + "' answered "
                     + response.status() + (body.isBlank() ? "" : ": " + body)
@@ -47,5 +47,10 @@ final class InProcessOpenApiSource implements VesperaOpenApiSource {
                             : ""));
         }
         return response.bodyBytes();
+    }
+
+    /** {@code end} (less than {@code text.length()}), backed off one char off a surrogate pair. */
+    static int cutOnCodePoint(String text, int end) {
+        return Character.isHighSurrogate(text.charAt(end - 1)) ? end - 1 : end;
     }
 }
