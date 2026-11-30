@@ -780,15 +780,11 @@ fn refuse_unreadable(
     call_site: Option<&[String]>,
 ) -> Option<TokenStream> {
     let end = first_unreadable_segment(path, call_site)?;
-    // The item to make readable is the written name's own item or, when a
+    // The item to make readable is the resolved item `path[end]` or, when a
     // private module on the way holds it (`mod user;` above a `pub enum`), that
-    // module: naming the written item would point at an item that is fine
-    // (R63-SM3-L1).
-    Some(if end + 1 == path.len() {
-        unreadable(ident, &path[..end])
-    } else {
-        unreadable_named(ident.span(), &path[end], &path[..end])
-    })
+    // module (R63-SM3-L1). The written name is not named: under an alias
+    // (`use ...::Status as S;`) no item `S` exists (R64-TU-1).
+    Some(unreadable_named(ident.span(), &path[end], &path[..end]))
 }
 
 /// The error for a name the emitted type cannot read: an item of `owner` that
