@@ -336,12 +336,23 @@ fn route_attribute_spellings_pick_the_handler(
 /// Two route files: the handler `x.rs` (`routes::x`) and the sibling `other.rs`
 /// (`routes::other`) with `sibling_src`.
 fn check_with_sibling(handler_src: &str, sibling_src: &str) -> syn::Result<()> {
+    check_with_sibling_at(handler_src, sibling_src, "routes::other", "other.rs")
+}
+
+/// `check_with_sibling` with the sibling route file at `module_path` /
+/// `file_path` (route metadata stores module segments unraw).
+fn check_with_sibling_at(
+    handler_src: &str,
+    sibling_src: &str,
+    module_path: &str,
+    file_path: &str,
+) -> syn::Result<()> {
     let mut metadata = CollectedMetadata::new();
     metadata.routes.push(handler_route("get"));
     let mut sibling = handler_route("get");
     sibling.function_name = "sibling".to_string();
-    sibling.module_path = "routes::other".to_string();
-    sibling.file_path = "other.rs".to_string();
+    sibling.module_path = module_path.to_string();
+    sibling.file_path = file_path.to_string();
     metadata.routes.push(sibling);
     let file_cache = HashMap::from([
         (
@@ -349,11 +360,30 @@ fn check_with_sibling(handler_src: &str, sibling_src: &str) -> syn::Result<()> {
             syn::parse_str(handler_src).expect("handler parses"),
         ),
         (
-            "other.rs".to_string(),
+            file_path.to_string(),
             syn::parse_str(sibling_src).expect("sibling parses"),
         ),
     ]);
     check_extractors(&metadata, &file_cache)
+}
+
+/// A sibling route module named with a raw identifier (`routes::r#type`) is
+/// the module its plain segment names: its non-`Schema` struct is flagged
+/// however the handler reaches it (imported name, renamed import, inline path,
+/// module alias).
+#[rstest]
+#[case::imported_name(
+    "use crate::routes::r#type::Filter; pub fn handler(Query(f): Query<Filter>) {}"
+)]
+#[case::renamed_import(
+    "use crate::routes::r#type::Bar as Baz; pub fn handler(Json(b): Json<Baz>) {}"
+)]
+#[case::inline_path("pub fn handler(Json(b): Json<crate::routes::r#type::Bar>) {}")]
+#[case::module_alias("use crate::routes::r#type; pub fn handler(Json(b): Json<r#type::Bar>) {}")]
+fn raw_module_segments_name_the_route_module(#[case] handler: &str) {
+    let sibling = "pub struct Filter { pub q: String } pub struct Bar { pub a: i32 }";
+    let result = check_with_sibling_at(handler, sibling, "routes::type", "type.rs");
+    assert!(result.is_err(), "{handler}");
 }
 
 /// A qualified path (`crate::` / `super::`) into another route file names its

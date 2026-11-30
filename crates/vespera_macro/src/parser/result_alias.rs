@@ -51,7 +51,7 @@ use std::{
     rc::Rc,
 };
 
-use syn::{ReturnType, Type};
+use syn::{ReturnType, Type, ext::IdentExt};
 
 use crate::{
     collector::test_scope::{TestScope, attrs_test_only},
@@ -130,7 +130,7 @@ fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
             content: Some((_, inner)),
             ..
         }) if !attrs_test_only(attrs) => fn_module(inner, name).map(|mut path| {
-            path.insert(0, ident.to_string());
+            path.insert(0, ident.unraw().to_string());
             path
         }),
         _ => None,
@@ -167,7 +167,7 @@ fn alias_candidate(ty: &Type) -> Option<String> {
         return None;
     }
     let segment = type_path.path.segments.last()?;
-    let ident = segment.ident.to_string();
+    let ident = IdentExt::unraw(&segment.ident).to_string();
     if ident == "Result" {
         // `Result<T, E>` is std's; only a single-argument `Result<T>` can be a
         // user alias (axum's own `Result<T>` simply finds no alias).
@@ -546,7 +546,7 @@ fn file_module(file: &Path, src_dir: &Path) -> Option<String> {
 /// `item` when it is a non-test `type <name>` alias.
 fn alias_item(item: &syn::Item, name: &str) -> Option<syn::ItemType> {
     match item {
-        syn::Item::Type(alias) if alias.ident == name && !attrs_test_only(&alias.attrs) => {
+        syn::Item::Type(alias) if alias.ident.unraw() == name && !attrs_test_only(&alias.attrs) => {
             Some(alias.clone())
         }
         _ => None,
@@ -583,7 +583,7 @@ fn collect_aliases<'a>(
             }) = item
                 && !attrs_test_only(attrs)
             {
-                path.push(ident.to_string());
+                path.push(syn::ext::IdentExt::unraw(ident).to_string());
                 walk(inner, name, path, found);
                 path.pop();
             }
@@ -614,9 +614,9 @@ fn collect_aliases<'a>(
 /// Whether `items` declare a non-test struct / enum / union `name`.
 fn declares_nominal(items: &[syn::Item], name: &str) -> bool {
     items.iter().any(|item| match item {
-        syn::Item::Struct(item) => item.ident == name && !attrs_test_only(&item.attrs),
-        syn::Item::Enum(item) => item.ident == name && !attrs_test_only(&item.attrs),
-        syn::Item::Union(item) => item.ident == name && !attrs_test_only(&item.attrs),
+        syn::Item::Struct(item) => item.ident.unraw() == name && !attrs_test_only(&item.attrs),
+        syn::Item::Enum(item) => item.ident.unraw() == name && !attrs_test_only(&item.attrs),
+        syn::Item::Union(item) => item.ident.unraw() == name && !attrs_test_only(&item.attrs),
         _ => false,
     })
 }
@@ -675,7 +675,7 @@ fn glob_parent_entries(items: &[syn::Item]) -> Vec<(Qualifier, bool)> {
             }
             syn::UseTree::Glob(_) => {
                 let local = root.is_some_and(|root| {
-                    is_local_root(root) || declares_mod(items, &root.to_string())
+                    is_local_root(root) || declares_mod(items, &root.unraw().to_string())
                 });
                 if let Some(parent) = parent.filter(|_| local) {
                     out.extend(import_qualifier(parent, nested));
@@ -774,7 +774,7 @@ fn is_local_root(ident: &syn::Ident) -> bool {
 /// external `use` of the qualifier still wins.
 fn is_external_path(path: &syn::Path, scope: Option<&Scope<'_>>, src_dir: Option<&Path>) -> bool {
     let first = &path.segments[0].ident;
-    let first_name = first.to_string();
+    let first_name = first.unraw().to_string();
     path.segments.len() > 1
         && !is_local_root(first)
         && !scope.is_some_and(|scope| {
@@ -808,7 +808,7 @@ fn import_kind(items: &[syn::Item], name: &str) -> Option<Import> {
             && !attrs_test_only(&item_use.attrs)
         {
             let root = item_use.leading_colon.is_some().then_some(None);
-            let local_module = |ident: &syn::Ident| declares_mod(items, &ident.to_string());
+            let local_module = |ident: &syn::Ident| declares_mod(items, &ident.unraw().to_string());
             use_tree_imports(&item_use.tree, root, &local_module, &mut imports);
         }
     }
@@ -850,10 +850,16 @@ fn use_tree_imports(
             out,
         ),
         syn::UseTree::Name(used) => {
-            out.push((Some(used.ident.to_string()), kind(Some(&used.ident))));
+            out.push((
+                Some(used.ident.unraw().to_string()),
+                kind(Some(&used.ident)),
+            ));
         }
         syn::UseTree::Rename(rename) => {
-            out.push((Some(rename.rename.to_string()), kind(Some(&rename.ident))));
+            out.push((
+                Some(rename.rename.unraw().to_string()),
+                kind(Some(&rename.ident)),
+            ));
         }
         syn::UseTree::Group(group) => {
             for tree in &group.items {
@@ -969,3 +975,6 @@ mod tests_generics;
 
 #[cfg(test)]
 mod tests_wrappers;
+
+#[cfg(test)]
+mod tests_raw_idents;

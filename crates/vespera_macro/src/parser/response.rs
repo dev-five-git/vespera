@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use syn::{ReturnType, Type};
+use syn::{ReturnType, Type, ext::IdentExt};
 use vespera_core::route::{MediaType, Response};
 use vespera_core::schema::{Schema, SchemaRef};
 
@@ -20,7 +20,7 @@ fn unwrap_json<'a>(ty: &'a Type, shadows: Shadows<'_>) -> &'a Type {
     // path, so the let-chain replaces the prior `is_empty()` guard + `unwrap()`.
     if let Type::Path(type_path) = ty
         && let Some(segment) = type_path.path.segments.last()
-        && (segment.ident == "Json" || segment.ident == "Form")
+        && (segment.ident.unraw() == "Json" || segment.ident.unraw() == "Form")
         && !shadows.names_user_type(ty)
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
         && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
@@ -94,11 +94,11 @@ impl Shadows<'_> {
         let external_root = segments.len() > 1
             && segments
                 .first()
-                .is_some_and(|first| is_external_crate_root(&first.ident.to_string()));
+                .is_some_and(|first| is_external_crate_root(&first.ident.unraw().to_string()));
         !external_root
             && segments
                 .last()
-                .is_some_and(|segment| names_crate_type(&segment.ident.to_string()))
+                .is_some_and(|segment| names_crate_type(&segment.ident.unraw().to_string()))
     }
 }
 
@@ -188,7 +188,7 @@ fn is_unit(ty: &Type) -> bool {
 /// `ident` (`Box<str>` → `str`, `Cow<'static, str>` → `str`).
 fn type_arg_of<'a>(ty: &'a Type, ident: &str) -> Option<&'a Type> {
     let segment = crate::schema_macro::type_utils::last_path_segment(ty)?;
-    if segment.ident != ident {
+    if segment.ident.unraw() != ident {
         return None;
     }
     crate::schema_macro::type_utils::first_generic_type_arg(segment)
@@ -205,7 +205,7 @@ fn is_string_like(ty: &Type) -> bool {
                 .path
                 .segments
                 .last()
-                .is_some_and(|seg| seg.ident == "String" || seg.ident == "str")
+                .is_some_and(|seg| seg.ident.unraw() == "String" || seg.ident.unraw() == "str")
                 || ["Box", "Cow"].iter().any(|wrapper| {
                     type_arg_of(ty, wrapper).is_some_and(
                         |inner| matches!(inner, Type::Path(p) if p.path.is_ident("str")),
@@ -234,19 +234,15 @@ fn is_bytes_like(ty: &Type) -> bool {
     match ty {
         Type::Reference(reference) => is_byte_buffer(&reference.elem),
         Type::Array(array) => is_u8(&array.elem),
-        Type::Path(type_path) => {
-            type_path
-                .path
-                .segments
-                .last()
-                .is_some_and(|seg| match seg.ident.to_string().as_str() {
-                    "Bytes" | "BytesMut" => true,
-                    "Vec" => type_arg_of(ty, "Vec").is_some_and(is_u8),
-                    "Box" | "Cow" => crate::schema_macro::type_utils::first_generic_type_arg(seg)
-                        .is_some_and(is_byte_buffer),
-                    _ => false,
-                })
-        }
+        Type::Path(type_path) => type_path.path.segments.last().is_some_and(|seg| {
+            match seg.ident.unraw().to_string().as_str() {
+                "Bytes" | "BytesMut" => true,
+                "Vec" => type_arg_of(ty, "Vec").is_some_and(is_u8),
+                "Box" | "Cow" => crate::schema_macro::type_utils::first_generic_type_arg(seg)
+                    .is_some_and(is_byte_buffer),
+                _ => false,
+            }
+        }),
         _ => false,
     }
 }
@@ -278,7 +274,7 @@ fn is_opaque_body(ty: &Type, shadows: Shadows<'_>) -> bool {
             type_path.path.segments.last().is_some_and(|seg| {
                 ["Response", "Redirect", "ErrorResponse", "NoContent", "Body"]
                     .iter()
-                    .any(|ident| seg.ident == ident)
+                    .any(|ident| seg.ident.unraw() == ident)
             }) && !shadows.names_user_type(ty)
         }
         _ => false,
@@ -288,7 +284,7 @@ fn is_opaque_body(ty: &Type, shadows: Shadows<'_>) -> bool {
 /// The last path segment's ident of `ty`, if it is a path.
 fn last_ident_is(ty: &Type, ident: &str) -> bool {
     matches!(ty, Type::Path(type_path)
-        if type_path.path.segments.last().is_some_and(|seg| seg.ident == ident))
+        if type_path.path.segments.last().is_some_and(|seg| seg.ident.unraw() == ident))
 }
 
 /// `Form<T>` with its payload argument: axum's form wrapper. A bare `Form`
@@ -296,7 +292,7 @@ fn last_ident_is(ty: &Type, ident: &str) -> bool {
 /// not one.
 fn is_form_wrapper(ty: &Type) -> bool {
     matches!(ty, Type::Path(type_path)
-        if type_path.path.segments.last().is_some_and(|seg| seg.ident == "Form"
+        if type_path.path.segments.last().is_some_and(|seg| seg.ident.unraw() == "Form"
             && matches!(&seg.arguments, syn::PathArguments::AngleBracketed(args)
                 if args.args.iter().any(|arg| matches!(arg, syn::GenericArgument::Type(_))))))
 }
@@ -381,7 +377,7 @@ fn is_unresolved_named_type(
     struct_definitions: &HashMap<&str, &str>,
 ) -> bool {
     crate::schema_macro::type_utils::last_path_segment(ty).is_some_and(|segment| {
-        let ident = segment.ident.to_string();
+        let ident = segment.ident.unraw().to_string();
         // A bare `Form` is not axum's wrapper (see `is_form_wrapper`).
         let response_wrapper =
             RESPONSE_IDENTS.contains(&ident.as_str()) && (ident != "Form" || is_form_wrapper(ty));
@@ -626,3 +622,5 @@ mod tests;
 mod tests_names;
 #[cfg(test)]
 mod tests_parts;
+#[cfg(test)]
+mod tests_raw_idents;

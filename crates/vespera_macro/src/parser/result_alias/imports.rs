@@ -4,6 +4,7 @@
 //! of `result_alias` (its helpers are reached through `super`).
 
 use std::{cell::RefCell, path::Path};
+use syn::ext::IdentExt;
 
 use crate::{
     collector::test_scope::{TestScope, attrs_test_only},
@@ -20,7 +21,7 @@ use super::{
 /// declaration does not count: the module is absent from a non-test build.
 pub(super) fn declares_mod(items: &[syn::Item], name: &str) -> bool {
     items.iter().any(|item| match item {
-        syn::Item::Mod(module) => module.ident == name && !attrs_test_only(&module.attrs),
+        syn::Item::Mod(module) => module.ident.unraw() == name && !attrs_test_only(&module.attrs),
         _ => false,
     })
 }
