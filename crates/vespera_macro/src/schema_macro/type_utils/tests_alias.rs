@@ -129,3 +129,43 @@ fn zoned_datetime_alias_keeps_its_zone_argument() {
         Some(serde_json::json!("1970-01-01T00:00:00Z"))
     );
 }
+
+/// R65-SM4-B4-1: a module-local alias of a std or primitive type takes that
+/// type's default (`pub type Count = u32;` gave none, so a bare
+/// `#[serde(default)]` on it was refused as "cannot statically determine").
+/// An std item under an import alias (`HashMap as Map`) takes its own, while a
+/// crate import under another name stays unknown.
+#[test]
+fn std_and_primitive_aliases_take_the_aliased_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub type Count = u32;\n\
+         pub type Tags = Vec<String>;\n\
+         pub type Name = String;\n\
+         use std::collections::HashMap as Map;\n\
+         use my_crate::Thing as Other;\n",
+    )
+    .unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let root = vec!["crate".to_string()];
+    let ty = |source: &str| -> syn::Type { syn::parse_str(source).unwrap() };
+    assert_eq!(
+        get_type_default(&ty("Count"), &root),
+        Some(serde_json::json!(0))
+    );
+    assert_eq!(
+        get_type_default(&ty("Tags"), &root),
+        Some(serde_json::json!([]))
+    );
+    assert_eq!(
+        get_type_default(&ty("Name"), &root),
+        Some(serde_json::json!(""))
+    );
+    assert_eq!(
+        get_type_default(&ty("Map<String, u8>"), &root),
+        Some(serde_json::json!({}))
+    );
+    assert_eq!(get_type_default(&ty("Other"), &root), None);
+}

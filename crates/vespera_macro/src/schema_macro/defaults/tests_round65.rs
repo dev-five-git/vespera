@@ -1,0 +1,58 @@
+//! R65-SMD-L1: a field's unconditional `#[schema(default)]` value must be the
+//! SeaORM literal the serde default fills (`default_value`), or the DTO is a
+//! compile error: the documented default would be one serde never applies.
+
+use std::collections::HashMap;
+
+use rstest::rstest;
+
+use crate::metadata::StructMetadata;
+use crate::schema_macro::{SchemaTypeInput, generate_schema_type_code};
+
+/// The generated `Dto` of a `Model` whose only field is `field`.
+fn generated(field: &str) -> String {
+    let definition = format!("pub struct Model {{ {field} }}");
+    let storage: HashMap<String, StructMetadata> =
+        [StructMetadata::new("Model".to_string(), definition)]
+            .into_iter()
+            .map(|metadata| (metadata.name.clone(), metadata))
+            .collect();
+    let input: SchemaTypeInput = syn::parse2(quote::quote!(Dto from Model)).unwrap();
+    generate_schema_type_code(&input, &storage)
+        .unwrap()
+        .0
+        .to_string()
+}
+
+#[rstest]
+#[case::integer_differs(
+    "#[sea_orm(default_value = 5)] #[schema(default = 7)] pub n: i32",
+    true
+)]
+#[case::string_differs(
+    "#[sea_orm(default_value = \"draft\")] #[schema(default = \"published\")] pub s: String",
+    true
+)]
+#[case::integer_equal(
+    "#[sea_orm(default_value = 5)] #[schema(default = 5)] pub n: i32",
+    false
+)]
+#[case::string_equal(
+    "#[sea_orm(default_value = \"draft\")] #[schema(default = \"draft\")] pub s: String",
+    false
+)]
+#[case::bare_marker_documents_the_serde_default(
+    "#[sea_orm(default_value = 5)] #[schema(nullable)] pub n: i32",
+    false
+)]
+fn documented_default_must_be_the_sea_orm_literal(#[case] field: &str, #[case] refused: bool) {
+    let output = generated(field);
+    assert_eq!(
+        output.contains("compile_error"),
+        refused,
+        "{field}: {output}"
+    );
+    if refused {
+        assert!(output.contains("differs"), "{output}");
+    }
+}

@@ -10,8 +10,11 @@ use crate::parser::strip_raw_prefix_owned;
 
 use super::super::field_selection::resolve_name;
 use super::super::from_model::FieldMapping;
+use super::super::garde_peers::PeerContext;
 use super::super::input::SchemaTypeInput;
-use super::super::transformation::{unreadable_container_serde_path, unreadable_serde_path};
+use super::super::transformation::{
+    unreadable_container_serde_path, unreadable_serde_path, unreadable_wrapped_serde_path,
+};
 use super::super::validation::{
     ErrorAt, SpannedSource, validate_emitted, validate_unique_field_names,
 };
@@ -159,23 +162,34 @@ pub(super) fn check_container_default_path(
 
 /// The serde function paths of the emitted fields must name items the call
 /// site can read (a private `default_name` of the source module is `E0603` in
-/// the DTO emitted elsewhere).
+/// the DTO emitted elsewhere). A field `peer.wrapped` (`partial` makes it an
+/// `Option`) keeps no `default` / `skip_serializing_if` fn path in the DTO.
 pub(super) fn check_serde_paths(
     fields: &syn::Fields,
-    emitted: &HashSet<String>,
+    peer: &PeerContext<'_>,
     source_module: &[String],
 ) -> syn::Result<()> {
     let call_site = super::super::file_lookup::call_site_module();
     for field in fields {
+        let name = field
+            .ident
+            .as_ref()
+            .map(|ident| strip_raw_prefix_owned(ident.to_string()));
         // A `#[cfg]`-removed twin is never read: its serde paths are not checked.
         let emitted_field = !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-            && field
-                .ident
+            && name
                 .as_ref()
-                .is_some_and(|ident| emitted.contains(&strip_raw_prefix_owned(ident.to_string())));
+                .is_some_and(|name| peer.emitted.contains(name));
+        let check = if name
+            .as_ref()
+            .is_some_and(|name| peer.wrapped.contains(name))
+        {
+            unreadable_wrapped_serde_path
+        } else {
+            unreadable_serde_path
+        };
         if emitted_field
-            && let Some(error) =
-                unreadable_serde_path(&field.attrs, source_module, call_site.as_deref())
+            && let Some(error) = check(&field.attrs, source_module, call_site.as_deref())
         {
             return Err(error);
         }
@@ -256,5 +270,45 @@ mod tests {
             check_transparent(&source.attrs, &input, emitted).is_ok(),
             accepted
         );
+    }
+
+    /// `dsl` from `src/models/user.rs` (`source`), for a call site in
+    /// `crate::routes`: the generated DTO, or its error.
+    fn generate(source: &str, dsl: &str) -> syn::Result<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("src").join("models").join("user.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, source).unwrap();
+        let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        crate::schema_macro::file_cache::bump_epoch();
+        let _call_site = crate::schema_macro::set_test_call_site_module("crate::routes");
+        let input: crate::schema_macro::SchemaTypeInput = syn::parse_str(dsl)?;
+        crate::schema_macro::generate_schema_type_code(&input, &HashMap::new())
+            .map(|(tokens, _)| tokens.to_string())
+    }
+
+    /// R65-SM2-M1: `partial` wraps the field, and its `default` / `skip_serializing_if`
+    /// fns are dropped from the DTO, so a private fn of the source module is no
+    /// unreadable path there (it used to be refused as `E0603`).
+    #[test]
+    fn partial_drops_the_private_default_and_skip_fns_from_the_check() {
+        let source = "pub struct Model {\n    pub id: i32,\n    #[serde(default = \"default_role\", skip_serializing_if = \"is_blank\")]\n    pub role: String,\n}\nfn default_role() -> String {\n    String::from(\"user\")\n}\nfn is_blank(value: &String) -> bool {\n    value.is_empty()\n}\n";
+        let generated = generate(
+            source,
+            "UserPatch from crate::models::user::Model, partial = [\"role\"]",
+        );
+        assert!(generated.is_ok(), "{generated:?}");
+    }
+
+    /// The codec paths (`with`) of a wrapped field are still read by the DTO's
+    /// adapters, so a private module of the source one is still refused.
+    #[test]
+    fn partial_keeps_the_private_codec_path_checked() {
+        let source = "pub struct Model {\n    pub id: i32,\n    #[serde(with = \"private\")]\n    pub role: String,\n}\nmod private {\n    pub fn serialize<S: serde::Serializer>(value: &String, serializer: S) -> Result<S::Ok, S::Error> {\n        serializer.serialize_str(value)\n    }\n    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {\n        <String as serde::Deserialize>::deserialize(deserializer)\n    }\n}\n";
+        let error = generate(
+            source,
+            "UserPatch from crate::models::user::Model, partial = [\"role\"]",
+        );
+        assert!(error.is_err(), "{error:?}");
     }
 }

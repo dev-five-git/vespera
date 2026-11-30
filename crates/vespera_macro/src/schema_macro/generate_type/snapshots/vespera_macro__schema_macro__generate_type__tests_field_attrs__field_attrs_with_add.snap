@@ -32,7 +32,7 @@ pub struct Dto {
     #[serde(default = "default_3_Dto_seeded")]
     #[schema(default = "5")]
     pub seeded: i32,
-    #[schema(default = 9)]
+    #[schema(default = 7)]
     #[garde(skip)]
     #[serde(default = "default_3_Dto_overridden")]
     pub overridden: i32,

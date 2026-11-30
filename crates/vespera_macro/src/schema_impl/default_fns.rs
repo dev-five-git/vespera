@@ -215,12 +215,16 @@ fn in_file(mut chain: Vec<String>, module: &[String], fn_name: &str, file_path: 
             return Found::Unique(Some(value));
         }
     }
-    let Some(items) = file_cache::get_parsed_file(file_path)
-        .and_then(|file| inline_module_items(file.items, &chain))
-    else {
+    let Some(file) = file_cache::get_parsed_file(file_path) else {
         return Found::Missing;
     };
-    default_fn_value(&items, fn_name)
+    match inline_module_found(file.items, &chain) {
+        Found::Unique(items) => default_fn_value(&items, fn_name),
+        Found::Missing => Found::Missing,
+        // A twin pair of a module on the chain: the tree below would descend
+        // into whichever twin comes first (R65-SM0-2).
+        Found::Ambiguous => Found::Ambiguous,
+    }
 }
 
 /// The function `segments` names from the struct's absolute module (the
@@ -246,7 +250,7 @@ fn in_module_tree(
 
 /// The literal value of the function `fn_name` among `items`. Several active
 /// items of that name (a `#[cfg(unix)]` / `#[cfg(windows)]` pair the static
-/// cfg check cannot decide) leave it unresolved: see [`unique_active`].
+/// cfg check cannot decide) leave it unresolved: see [`active_candidate`].
 fn default_fn_value(items: &[syn::Item], fn_name: &str) -> Found {
     active_candidate(items.iter().filter_map(|item| match item {
         syn::Item::Fn(func) if ident_name(&func.sig.ident) == fn_name => Some(func),
@@ -284,22 +288,10 @@ impl<'a, T: HasAttrs + 'a> Found<&'a T> {
     }
 }
 
-/// The one candidate of `candidates` that is not statically inactive, or
-/// `None` when there is not exactly one. The inline-module lookup selects
-/// through this; the top-level, `crate::` and associated lookups call
-/// `active_candidate` directly (they also tell "missing" from "a twin pair").
-/// A platform twin pair resolves the same way (to nothing) wherever the default is read
-/// (R23-SM3: the top level took the last twin, an inline module the first).
-pub(super) fn unique_active<'a, T: HasAttrs + 'a>(
-    candidates: impl Iterator<Item = &'a T>,
-) -> Option<&'a T> {
-    match active_candidate(candidates) {
-        Found::Unique(only) => Some(only),
-        Found::Missing | Found::Ambiguous => None,
-    }
-}
-
-/// [`unique_active`] that tells "no active candidate" from "a twin pair".
+/// The one candidate of `candidates` that is not statically inactive, with
+/// the telling apart of "no active candidate" (`Missing`) from a platform
+/// twin pair (`Ambiguous`, R23-SM3: every lookup resolves a twin pair to
+/// nothing, whichever way it is read).
 fn active_candidate<'a, T: HasAttrs + 'a>(candidates: impl Iterator<Item = &'a T>) -> Found<&'a T> {
     let mut active = candidates.filter(|candidate| !compiled_out(candidate.attrs()));
     match (active.next(), active.next()) {
@@ -309,7 +301,7 @@ fn active_candidate<'a, T: HasAttrs + 'a>(candidates: impl Iterator<Item = &'a T
     }
 }
 
-/// The attributes of an item-like node, for [`unique_active`].
+/// The attributes of an item-like node, for [`active_candidate`].
 pub(super) trait HasAttrs {
     fn attrs(&self) -> &[syn::Attribute];
 }
@@ -339,16 +331,37 @@ pub(super) fn inline_module_items(
     items: Vec<syn::Item>,
     chain: &[String],
 ) -> Option<Vec<syn::Item>> {
-    // The same `unique_active` rule as the other lookups: two active twins of
-    // one module name (`#[cfg(unix)] mod inner` / `#[cfg(windows)] mod inner`)
-    // resolve to nothing, not to whichever twin comes first (R27-SM0-L1).
-    chain.iter().try_fold(items, |items, segment| {
-        let module = unique_active(items.iter().filter_map(|item| match item {
+    match inline_module_found(items, chain) {
+        Found::Unique(items) => Some(items),
+        Found::Missing | Found::Ambiguous => None,
+    }
+}
+
+/// [`inline_module_items`] that tells "no such module" from "a platform twin
+/// pair" (`Ambiguous`).
+fn inline_module_found(items: Vec<syn::Item>, chain: &[String]) -> Found<Vec<syn::Item>> {
+    // The same `active_candidate` rule as the other lookups: two active twins
+    // of one module name (`#[cfg(unix)] mod inner` / `#[cfg(windows)] mod
+    // inner`) resolve to nothing, not to whichever twin comes first (R27-SM0-L1).
+    let mut items = items;
+    for segment in chain {
+        let next = match active_candidate(items.iter().filter_map(|item| match item {
             syn::Item::Mod(module) if ident_name(&module.ident) == *segment => Some(module),
             _ => None,
-        }))?;
-        module.content.as_ref().map(|(_, inner)| inner.clone())
-    })
+        })) {
+            Found::Unique(module) => module
+                .content
+                .as_ref()
+                .map_or(Found::Missing, |(_, inner)| Found::Unique(inner.clone())),
+            Found::Missing => Found::Missing,
+            Found::Ambiguous => Found::Ambiguous,
+        };
+        match next {
+            Found::Unique(inner) => items = inner,
+            other => return other,
+        }
+    }
+    Found::Unique(items)
 }
 
 #[cfg(test)]
@@ -374,6 +387,17 @@ mod tests {
             "#[cfg(unix)] mod inner { pub fn f() {} } #[cfg(windows)] mod inner { pub fn g() {} }",
         );
         assert!(inline_module_items(items, &["inner".to_string()]).is_none());
+    }
+
+    /// R65-SM0-2: a module the chain names but the file lacks is `Missing`
+    /// (the tree is searched), a twin pair is `Ambiguous` (it is not).
+    #[test]
+    fn a_missing_inline_module_is_missing_not_ambiguous() {
+        let missing = inline_module_found(items("mod inner { }"), &["other".to_string()]);
+        assert!(matches!(missing, Found::Missing));
+        let twins = items("#[cfg(unix)] mod inner { } #[cfg(windows)] mod inner { }");
+        let twins = inline_module_found(twins, &["inner".to_string()]);
+        assert!(matches!(twins, Found::Ambiguous));
     }
 
     #[test]

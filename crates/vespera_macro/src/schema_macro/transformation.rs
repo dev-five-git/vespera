@@ -818,7 +818,19 @@ pub fn unreadable_serde_path(
     module_path: &[String],
     call_site: Option<&[String]>,
 ) -> Option<syn::Error> {
-    unreadable_serde_item(&serde_items(attrs, true), module_path, call_site)
+    unreadable_serde_item(&serde_items(attrs, true), module_path, call_site, false)
+}
+
+/// [`unreadable_serde_path`] for a field `partial` wraps in `Option`: its
+/// `default = "f"` and `skip_serializing_if = "f"` are dropped from the DTO
+/// ([`field_serde_attrs`]), so only the codec paths still name an item there
+/// (R65-SM2-M1).
+pub fn unreadable_wrapped_serde_path(
+    attrs: &[syn::Attribute],
+    module_path: &[String],
+    call_site: Option<&[String]>,
+) -> Option<syn::Error> {
+    unreadable_serde_item(&serde_items(attrs, true), module_path, call_site, true)
 }
 
 /// [`unreadable_serde_path`] for a container: only its plain `serde(..)` items
@@ -828,13 +840,14 @@ pub fn unreadable_container_serde_path(
     module_path: &[String],
     call_site: Option<&[String]>,
 ) -> Option<syn::Error> {
-    unreadable_serde_item(&serde_items(attrs, false), module_path, call_site)
+    unreadable_serde_item(&serde_items(attrs, false), module_path, call_site, false)
 }
 
 fn unreadable_serde_item(
     items: &[syn::Meta],
     module_path: &[String],
     call_site: Option<&[String]>,
+    wrapped: bool,
 ) -> Option<syn::Error> {
     items.iter().find_map(|meta| {
         let syn::Meta::NameValue(nv) = meta else {
@@ -847,7 +860,10 @@ fn unreadable_serde_item(
         else {
             return None;
         };
-        if !SERDE_PATH_KEYS.contains(&serde_key_of(&nv.path).as_str()) {
+        let key = serde_key_of(&nv.path);
+        if !SERDE_PATH_KEYS.contains(&key.as_str())
+            || (wrapped && matches!(key.as_str(), "default" | "skip_serializing_if"))
+        {
             return None;
         }
         let path: syn::Path = syn::parse_str(&lit.value()).ok()?;

@@ -4,7 +4,9 @@
 
 use syn::Type;
 
-use super::{first_generic_type_arg, last_path_segment};
+use super::{
+    first_generic_type_arg, is_prelude_name, is_primitive_or_known_type, last_path_segment,
+};
 
 /// Names whose default below is the value of an ecosystem type (SeaORM /
 /// chrono / rust_decimal / uuid), which a crate may also define itself.
@@ -107,18 +109,40 @@ fn alias_target(path: &[String]) -> Option<(Vec<String>, syn::PathSegment)> {
     }
 }
 
+/// The segments of a resolved `path`, without a leading `::` (`use
+/// ::rust_decimal::Decimal;` leaves an empty first segment: only that one is
+/// skipped, R45-SM4-L1).
+fn path_segments(path: &[String]) -> Vec<&str> {
+    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    match segments.first() {
+        Some(&"") => segments[1..].to_vec(),
+        _ => segments,
+    }
+}
+
 /// Whether a resolved `path` is an ecosystem crate's item.
 fn is_ecosystem_path(path: &[String]) -> bool {
-    // A leading `::` (`use ::rust_decimal::Decimal;`) leaves an empty first
-    // segment: only that one is skipped (R45-SM4-L1).
-    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
-    let segments = segments.strip_prefix(&[""]).unwrap_or(&segments);
     // `vespera` re-exports chrono (`vespera::chrono`, R42-SM4-L1); its other
     // items are not ecosystem types.
     matches!(
-        segments,
+        path_segments(path).as_slice(),
         ["sea_orm" | "chrono" | "rust_decimal" | "uuid" | "time", ..] | ["vespera", "chrono", ..]
     )
+}
+
+/// Whether a resolved `path` is a std / core / alloc item, or a primitive or
+/// prelude name the scope reached with no module (`pub type Count = u32;`,
+/// R65-SM4-B4-1). The ecosystem names of [`ECOSYSTEM_DEFAULT_NAMES`] are not
+/// taken as std when they come bare: an unresolved `Date` is still unknown.
+fn is_std_path(path: &[String]) -> bool {
+    match path_segments(path).as_slice() {
+        ["std" | "core" | "alloc", ..] => true,
+        [only] => {
+            !ECOSYSTEM_DEFAULT_NAMES.contains(only)
+                && (is_prelude_name(only) || is_primitive_or_known_type(only))
+        }
+        _ => false,
+    }
 }
 
 /// Get type-specific default value for simple #[serde(default)].
@@ -145,7 +169,7 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
             // The segment is the resolved type's, so its generic arguments (the
             // zone of `DateTime`) are the followed alias target's.
             let (name, resolved) = match resolved_path(&segments, source_module, segment) {
-                Some((path, resolved)) if is_ecosystem_path(&path) => {
+                Some((path, resolved)) if is_ecosystem_path(&path) || is_std_path(&path) => {
                     (path.last().cloned().unwrap_or(written), resolved)
                 }
                 Some(_) if ECOSYSTEM_DEFAULT_NAMES.contains(&written.as_str()) => return None,

@@ -108,6 +108,21 @@ pub(super) fn generate_sea_orm_default_attrs_in(
     match &default_value {
         // Literal default (e.g., "42", "draft", "0.7")
         Some(value) if !is_sql_function_default(value) => {
+            // The serde default is this literal, so an unconditional documented
+            // value that differs would advertise a default serde does not fill
+            // (R65-SMD-L1): a compile error at the field, and no serde default.
+            if documented_default(original_attrs).is_some_and(|documented| documented != *value) {
+                default_functions.push(
+                    syn::Error::new_spanned(
+                        original_ty,
+                        format!(
+                            "schema_type!: this field's `#[schema(default)]` value differs from its SeaORM `default_value = {value}`, which is the default serde fills: make them equal"
+                        ),
+                    )
+                    .to_compile_error(),
+                );
+                return (quote! {}, quote! {});
+            }
             let schema_default_attr = quote! { #[schema(default = #value)] };
 
             // No serde default can be generated for a non-primitive type, so
@@ -180,6 +195,32 @@ pub(super) fn generate_sea_orm_default_attrs_in(
             (serde_default_attr, schema_default_attr)
         }
     }
+}
+
+/// The value an unconditional `#[schema(default = X)]` of a field documents, as
+/// text: a string literal's value, else the expression's tokens. `None` without
+/// one (a bare `#[schema(default)]` documents the serde default instead).
+fn documented_default(attrs: &[syn::Attribute]) -> Option<String> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("schema"))
+        .find_map(|attr| {
+            let metas = attr
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .ok()?;
+            metas.into_iter().find_map(|meta| match meta {
+                syn::Meta::NameValue(nv) if nv.path.is_ident("default") => Some(match nv.value {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(text),
+                        ..
+                    }) => text.value(),
+                    other => quote!(#other).to_string(),
+                }),
+                _ => None,
+            })
+        })
 }
 
 /// A field's generated default fns, `#[allow(dead_code)]` where its serde
@@ -516,3 +557,5 @@ mod tests_alias;
 mod tests_allow;
 #[cfg(test)]
 mod tests_round59;
+#[cfg(test)]
+mod tests_round65;
