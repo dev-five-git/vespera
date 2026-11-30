@@ -69,3 +69,42 @@ fn projection_through_a_user_supertrait_derives() {
     let wrap: Wrap<Thing> = Wrap { x: 3 };
     assert_eq!(wrap.x, 3);
 }
+
+// A projection written in qualified form (`<T as Base>::Out`) and a qualified
+// projection of a std type (`<Vec<u8> as IntoIterator>::Item`) name a type the
+// schema does not assert (the conversion documents them as any value), so the
+// assertion must not reject the primitive they resolve to.
+#[derive(Schema)]
+pub struct QualifiedWrap<T: Base + Child> {
+    pub x: <T as Base>::Out,
+}
+
+#[derive(Schema)]
+pub struct QualifiedVec {
+    pub x: <Vec<u8> as IntoIterator>::Item,
+}
+
+#[derive(Schema)]
+pub struct BoundPage<I: DoubleEndedIterator<Item = u8>> {
+    pub next: I::Item,
+}
+
+schema_type!(NextPageU8 from Page<std::vec::IntoIter<u8>>);
+schema_type!(NextPageString from Page<std::vec::IntoIter<String>>);
+schema_type!(WrapThing from QualifiedWrap<Thing>);
+schema_type!(BoundPageU8 from BoundPage<std::vec::IntoIter<u8>>);
+
+#[test]
+fn primitive_resolutions_of_projections_instantiate() {
+    let next: NextPageU8 = NextPageU8 { next: 7 };
+    let string: NextPageString = NextPageString {
+        next: "a".to_string(),
+    };
+    let wrap: WrapThing = WrapThing { x: 3 };
+    let qualified = QualifiedVec { x: 5 };
+    let bound = BoundPageU8 { next: 9 };
+    assert_eq!(
+        (next.next, string.next, wrap.x, qualified.x, bound.next),
+        (7, "a".to_string(), 3, 5, 9)
+    );
+}

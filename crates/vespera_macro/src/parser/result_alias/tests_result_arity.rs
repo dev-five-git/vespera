@@ -167,3 +167,36 @@ fn crate_wide_alias_leaves_std_result_with_a_custom_error_as_written() {
         "-> Result < String , Problem >"
     );
 }
+
+// A local glob (`use crate::error::*;`) may bring the crate's two-argument
+// `Result` alias into scope, so the handler's `Result<User, AppError>` is the
+// alias (no import names it, and the glob is the only way it can be in scope).
+#[test]
+fn two_argument_result_through_a_local_glob_uses_the_crate_alias() {
+    let (_dir, src) = crate_with_src(&[("error.rs", CRATE_RESULT)]);
+    assert_eq!(
+        expand_in_crate(
+            &src,
+            "use crate::error::*;
+pub async fn get() {}",
+            "-> Result<User, AppError>"
+        ),
+        "-> std :: result :: Result < Json < User > , AppError >"
+    );
+}
+
+// An external glob (`use axum::response::*;`) is the only other way the name can
+// come in, and it is another crate's `Result`: std's two-argument one stays.
+#[test]
+fn two_argument_result_through_an_external_glob_stays_std() {
+    let (_dir, src) = crate_with_src(&[("error.rs", CRATE_RESULT)]);
+    assert_eq!(
+        expand_in_crate(
+            &src,
+            "use axum::response::*;
+pub async fn get() {}",
+            "-> Result<User, AppError>"
+        ),
+        "-> Result < User , AppError >"
+    );
+}

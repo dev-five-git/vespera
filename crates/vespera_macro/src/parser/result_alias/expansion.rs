@@ -7,8 +7,8 @@ use syn::visit_mut::VisitMut;
 
 use super::{
     Cow, DefinitionKey, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
-    alias_candidate, alias_qualifier, definition_key, find_alias, fn_module, import_kind,
-    is_external_path, source_key,
+    alias_candidate, alias_qualifier, definition_key, find_alias, fn_module, glob_parents,
+    import_kind, is_external_path, source_key,
 };
 use crate::{
     parser::schema::{is_builtin_openapi_type, substitute_type},
@@ -257,15 +257,20 @@ fn expand_alias(
     // A builtin OpenAPI name is looked up in the handler's own file only (the
     // crate-wide scan would run for every `String` / `u8` position), except
     // `Result<T>`, the error alias a crate usually declares once in its src.
-    // A bare `Result<A, B>` is std's unless this file imports `Result` (a
-    // crate-wide `type Result<T, E>` would otherwise rewrite the prelude's
-    // `Result` in every file that never names it).
+    // A bare `Result<A, B>` is std's unless this file imports `Result`, or a
+    // local glob may bring it in (a crate-wide `type Result<T, E>` would otherwise
+    // rewrite the prelude's `Result` in every file that never names it).
     let crate_src = src_dir.filter(|_| {
         if name == "Result" {
             qualifier.is_some()
                 || type_argument_count(ty) != 2
                 || here.as_ref().is_some_and(|scope| {
-                    import_kind(scope.items(), "Result") == Some(Import::Local)
+                    // A local glob (`use crate::error::*;`) may bring the alias in,
+                    // unless a use names `Result` from another crate.
+                    match import_kind(scope.items(), "Result") {
+                        None => !glob_parents(scope.items()).is_empty(),
+                        named => named == Some(Import::Local),
+                    }
                 })
         } else {
             !is_builtin_openapi_type(&name)

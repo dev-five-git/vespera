@@ -247,6 +247,26 @@ fn parameter_bounds_keeps_every_trait_bound() {
     "Foo",
     "<Foo as DerefMut>::Target"
 )]
+// A binding written on a subtrait pins the `Item` its root declares, even
+// though the projection is qualified by that root (`::core::iter::Iterator`).
+#[case::subtrait_binding_pins_the_shared_item(
+    "struct Wrap<T: DoubleEndedIterator<Item = u8>> { x: T::Item }",
+    "T::Item",
+    "Vec<u8>",
+    "u8"
+)]
+#[case::second_subtrait_binding_pins_the_shared_item(
+    "struct Wrap<T: ExactSizeIterator<Item = u8> + DoubleEndedIterator> { x: T::Item }",
+    "T::Item",
+    "Vec<u8>",
+    "u8"
+)]
+#[case::fused_subtrait_binding_pins_the_shared_item(
+    "struct Wrap<T: FusedIterator<Item = u8>> { x: T::Item }",
+    "T::Item",
+    "Vec<u8>",
+    "u8"
+)]
 fn projection_is_qualified_by_the_bound_declaring_it(
     #[case] src: &str,
     #[case] projection: &str,

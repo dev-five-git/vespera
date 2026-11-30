@@ -448,6 +448,17 @@ impl Subst<'_> {
         }
     }
 
+    /// The `projection = ..` binding of any bound of the parameter at `index`.
+    /// It is read from the bounds as written, not from the trait the projection
+    /// is qualified by: a subtrait's binding (`I: DoubleEndedIterator<Item = u8>`)
+    /// pins the `Item` its root declares, and the qualifier is that root.
+    fn binding_in(&self, index: usize, projection: &syn::Ident) -> Option<Type> {
+        self.bounds
+            .get(index)?
+            .iter()
+            .find_map(|bound| assoc_binding(bound, projection))
+    }
+
     /// The type a bound pins the projection `projection` of the parameter at
     /// `index` to, walked. A binding that leads back to the projection being
     /// expanded (`T: Iterator<Item = T::Item>`) would recurse without end: it is
@@ -573,9 +584,7 @@ impl Subst<'_> {
         let projection = &path.segments[1].ident;
         let trait_path = self.projection_trait(index, &path.segments[0].ident, projection);
         if path.segments.len() == 2
-            && let Some(binding) = trait_path
-                .as_deref()
-                .and_then(|bound| assoc_binding(bound, projection))
+            && let Some(binding) = self.binding_in(index, projection)
         {
             return self.binding_of(index, projection, &binding);
         }

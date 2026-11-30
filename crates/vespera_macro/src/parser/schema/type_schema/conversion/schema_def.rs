@@ -320,6 +320,37 @@ pub(super) fn substitute_const_type(ty: &Type, consts: &[(String, syn::Expr)]) -
     ty
 }
 
+/// The types `attrs` name through `#[schema(value_type = T)]` and the serde
+/// `into` / `from` / `try_from` keys, in the order [`SchemaDef::rewrite_types`]
+/// visits them (read through the same walk, nothing rewritten).
+pub fn attribute_types(attrs: &[syn::Attribute]) -> Vec<Type> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let record = |ty: &Type| {
+        found.borrow_mut().push(ty.clone());
+        ty.clone()
+    };
+    for attr in attrs {
+        if let syn::Meta::List(list) = &attr.meta
+            && (list.path.is_ident("schema") || list.path.is_ident("serde"))
+        {
+            drop(substitute_tokens(list.tokens.clone(), &record));
+        }
+    }
+    found.into_inner()
+}
+
+/// Applies `rewrite` to the types `attrs` name (see [`attribute_types`]), in
+/// place: the same walk [`SchemaDef::substitute`] uses for the attributes.
+pub fn rewrite_attribute_types(attrs: &mut [syn::Attribute], rewrite: &dyn Fn(&Type) -> Type) {
+    for attr in attrs {
+        if let syn::Meta::List(list) = &mut attr.meta
+            && (list.path.is_ident("schema") || list.path.is_ident("serde"))
+        {
+            list.tokens = substitute_tokens(list.tokens.clone(), rewrite);
+        }
+    }
+}
+
 /// `tokens` of an attribute list with `rewrite` applied to the type after
 /// `value_type =` and to the type string after `into =` / `from =` /
 /// `try_from =` (other keys, `rename = "T"` included, are left alone).

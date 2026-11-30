@@ -87,10 +87,15 @@ fn two_parameter_user_result_still_shadows_the_path() {
             ),
         ]),
     );
-    assert!(
-        responses
-            .get("200")
-            .is_some_and(|response| response.content.is_some())
+    // Only the path's own struct: no 400 (the std split would add one), and
+    // the 200 body is that struct, not the `User` argument.
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    let body = &responses["200"].content.as_ref().expect("200 body")["application/json"];
+    let schema = serde_json::to_value(&body.schema).unwrap();
+    assert_ne!(
+        schema,
+        serde_json::json!({"$ref": "#/components/schemas/User"}),
+        "{schema}"
     );
 }
 
