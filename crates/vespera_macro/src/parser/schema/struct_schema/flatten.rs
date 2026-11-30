@@ -188,7 +188,7 @@ pub(super) fn flatten_part(
     };
     if let Some(parts) = resolved
         .as_ref()
-        .and_then(|schema| decompose(schema, known_schemas, struct_definitions))
+        .and_then(|schema| decompose(schema, known_schemas, struct_definitions, &[]))
     {
         return FlatPart::Known {
             // A unit struct (`null`) has no keys: its `$ref` would make an
@@ -561,11 +561,13 @@ pub(in crate::parser::schema) fn peel(ty: &syn::Type) -> &syn::Type {
 /// [`assemble`] emits around other members (a member `$ref` whose definition
 /// is known is merged too), or `null` (a unit struct, which has no keys).
 /// `additionalProperties: false` is dropped (and remembered in `closed`): a
-/// flattened struct only takes the keys it knows.
+/// flattened struct only takes the keys it knows. `seen` lists the `$ref`s
+/// whose parts are being merged around this schema (see [`referenced_parts`]).
 fn decompose(
     schema: &Schema,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+    seen: &[String],
 ) -> Option<ObjectParts> {
     if schema.ref_path.is_some()
         || schema.one_of.is_some()
@@ -597,12 +599,14 @@ fn decompose(
             let mut parts = match first {
                 // A newtype / transparent wrapper (or a described field)
                 // around a component: that component's keys.
-                SchemaRef::Ref(_) => referenced_parts(first, known_schemas, struct_definitions)?,
+                SchemaRef::Ref(_) => {
+                    referenced_parts(first, known_schemas, struct_definitions, seen)?
+                }
                 SchemaRef::Inline(own) => (own.schema_type == Some(SchemaType::Object))
-                    .then(|| decompose(own, known_schemas, struct_definitions))??,
+                    .then(|| decompose(own, known_schemas, struct_definitions, seen))??,
             };
             for member in rest {
-                match referenced_parts(member, known_schemas, struct_definitions) {
+                match referenced_parts(member, known_schemas, struct_definitions, seen) {
                     Some(member_parts) => {
                         merge(&mut parts, member_parts, false);
                     }
@@ -616,17 +620,26 @@ fn decompose(
 }
 
 /// The parts of the component a `$ref` member names, when its definition is
-/// known (an `Input` component maps back to its source type).
+/// known (an `Input` component maps back to its source type). A `$ref` that
+/// is already in `seen` closes a cycle (`struct S(Box<S>)`, or `A(Box<B>)`
+/// with `B(Box<A>)`): no finite value has such a type, so the member is
+/// opaque instead of recursing until the macro overflows its stack.
 fn referenced_parts(
     member: &SchemaRef,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+    seen: &[String],
 ) -> Option<ObjectParts> {
     let SchemaRef::Ref(reference) = member else {
         return None;
     };
+    if seen.contains(&reference.ref_path) {
+        return None;
+    }
     let schema = resolve_reference(reference, known_schemas, struct_definitions)?;
-    decompose(&schema, known_schemas, struct_definitions)
+    let mut seen = seen.to_vec();
+    seen.push(reference.ref_path.clone());
+    decompose(&schema, known_schemas, struct_definitions, &seen)
 }
 
 /// The schema of the component a `$ref` names, when its definition is known

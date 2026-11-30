@@ -88,13 +88,21 @@ fn two_parameter_user_result_still_shadows_the_path() {
         ]),
     );
     // Only the path's own struct: no 400 (the std split would add one), and
-    // the 200 body is that struct, not the `User` argument.
+    // the 200 body is that struct's own object (`ok` takes the `User`
+    // argument, `err` is the unconstrained parameter), not a `User` `$ref`.
     assert_eq!(responses.len(), 1, "{responses:?}");
     let body = &responses["200"].content.as_ref().expect("200 body")["application/json"];
     let schema = serde_json::to_value(&body.schema).unwrap();
-    assert_ne!(
+    assert_eq!(
         schema,
-        serde_json::json!({"$ref": "#/components/schemas/User"}),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "ok": {"$ref": "#/components/schemas/User"},
+                "err": {}
+            },
+            "required": ["ok", "err"]
+        }),
         "{schema}"
     );
 }
