@@ -59,9 +59,12 @@ pub fn read_byte_array_region(
 /// NOT reach Rust's infallible-allocation OOM handler, which ABORTS the
 /// process — and an abort takes down the host JVM, uncatchable by the
 /// `catch_unwind` guards at the JNI entry points.  A failed reservation
-/// returns `on_oom()` (the caller maps it to a wire `413`) before `fill` is
-/// called.  When `fill` fails, the `Vec` is dropped at length 0, so no
-/// uninitialised byte is ever observable.
+/// returns `on_oom()` before `fill` is called, and the caller decides what
+/// that means: the request-ingress read (`jni_impl.rs`) maps it to a wire
+/// `413`, while the streaming chunk pull (`streaming_closures.rs`) turns the
+/// error into a `RequestChunk::Error`, aborting the request body.  When `fill`
+/// fails, the `Vec` is dropped at length 0, so no uninitialised byte is ever
+/// observable.
 ///
 /// # Safety
 ///

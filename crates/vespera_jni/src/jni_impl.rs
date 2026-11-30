@@ -323,10 +323,10 @@ pub fn byte_array_or_empty<'local>(
 /// the standard `byte_array_or_empty(env, &panic_wire())` answer
 /// ([`catch_or_panic_byte_array`] inside the `with_env` — `with_env` would
 /// otherwise catch it itself and `ThrowRuntimeExAndDefault` would turn it
-/// into a thrown `RuntimeException` + `null`); a panic during the JNI env
-/// promotion, resolve, or into_raw stage degrades to the same fallback via a
-/// second `with_env`, so a panic can never unwind across the
-/// `extern "system"` boundary into the JVM.
+/// into a thrown `RuntimeException` + `null`); an unwind out of the resolve /
+/// into_raw chain is caught by this function's own `catch_unwind`, which
+/// re-runs the `panic_wire` fallback through a second `with_env`.  Either way
+/// a panic never unwinds across the `extern "system"` boundary into the JVM.
 ///
 /// The `body` closure receives the promoted `Env` and returns the
 /// `jni::errors::Result<JObject<'local>>` to hand back to Java; centralising

@@ -170,8 +170,10 @@ impl CronJob {
 
 /// Start the schedulers for `jobs` at most once per `guard`.
 ///
-/// `vespera!` emits one `static` guard per invocation, so each app's jobs are
-/// scheduled once per process no matter how often its router is built.
+/// Direct callers get the once-per-guard behaviour: each `Once` schedules its
+/// jobs at most once per process.  (`vespera!` does not use this function; it
+/// calls [`start_once_for_crate`], which dedups per crate and job name, so a
+/// crate's jobs are scheduled once per process however many routers it builds.)
 ///
 /// The jobs run on the Tokio runtime current at the FIRST successful call (see
 /// [`start`]) and are never restarted: if that runtime is short-lived — a

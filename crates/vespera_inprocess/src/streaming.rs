@@ -243,7 +243,8 @@ fn reported(outcome: StreamOutcome) -> StreamOutcome {
 /// response body via `on_chunk`.
 ///
 /// On the **422 path** the (small, framework-generated) validation body is
-/// prefetched up front — at most `MAX_HOIST_BODY_BYTES + 1` bytes — so its
+/// prefetched up front — whole frames until the running total exceeds
+/// `MAX_HOIST_BODY_BYTES` (overshooting by at most one frame) — so its
 /// errors are hoisted into the wire header, the same contract the buffered
 /// [`crate::wire::to_wire_bytes`] path upholds, so a Java/FFI decoder reads
 /// validation failures from the header in EVERY dispatch mode.  The body is
