@@ -142,7 +142,10 @@ fn rename_idents(ty: &mut Type, from: &[syn::Ident], to: &[syn::Ident]) {
                 && path.segments.len() == 1
                 && let Some(segment) = path.segments.first_mut()
                 && segment.arguments.is_empty()
-                && let Some(index) = self.from.iter().position(|ident| *ident == segment.ident)
+                && let Some(index) = self
+                    .from
+                    .iter()
+                    .position(|ident| ident.unraw() == segment.ident.unraw())
             {
                 segment.ident = self.to[index].clone();
             }
@@ -256,7 +259,10 @@ fn expand_alias(
     if args.len() > params.len() {
         return None;
     }
-    let param_names: Vec<String> = params.iter().map(|param| param.ident.to_string()).collect();
+    let param_names: Vec<String> = params
+        .iter()
+        .map(|param| param.ident.unraw().to_string())
+        .collect();
     let names: Vec<String> = (0..params.len())
         .map(|index| format!("{PARAM_PREFIX}{index}"))
         .collect();

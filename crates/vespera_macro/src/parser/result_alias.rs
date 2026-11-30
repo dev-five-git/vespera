@@ -108,7 +108,7 @@ fn module_items<'a>(items: &'a [syn::Item], path: &[String]) -> Option<&'a [syn:
             ident,
             content: Some((_, inner)),
             ..
-        }) if ident == first => module_items(inner, rest),
+        }) if ident.unraw() == first => module_items(inner, rest),
         _ => None,
     })
 }
@@ -119,7 +119,7 @@ fn module_items<'a>(items: &'a [syn::Item], path: &[String]) -> Option<&'a [syn:
 fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
     if items
         .iter()
-        .any(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident == *name))
+        .any(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident.unraw() == *name))
     {
         return Some(Vec::new());
     }
@@ -714,7 +714,7 @@ fn import_parent(items: &[syn::Item], name: &str) -> Option<Qualifier> {
     ) -> Option<Option<Qualifier>> {
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), parent.is_some(), name),
-            syn::UseTree::Name(used) => (used.ident == name)
+            syn::UseTree::Name(used) => (used.ident.unraw() == name)
                 .then(|| parent.and_then(|parent| import_qualifier(parent, nested))),
             syn::UseTree::Group(group) => group
                 .items
@@ -722,7 +722,8 @@ fn import_parent(items: &[syn::Item], name: &str) -> Option<Qualifier> {
                 .find_map(|tree| walk(tree, parent, nested, name)),
             // `use a::X as X;` brings `X` itself into scope, so it is followed
             // like `use a::X;`; a real rename (`X as Y`) imports another name.
-            syn::UseTree::Rename(rename) => (rename.ident == name && rename.rename == name)
+            syn::UseTree::Rename(rename) => (rename.ident.unraw() == name
+                && rename.rename.unraw() == name)
                 .then(|| parent.and_then(|parent| import_qualifier(parent, nested))),
             syn::UseTree::Glob(_) => None,
         }
@@ -745,7 +746,9 @@ fn renames_to(items: &[syn::Item], name: &str) -> bool {
     fn walk(tree: &syn::UseTree, name: &str) -> bool {
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, name),
-            syn::UseTree::Rename(rename) => rename.rename == name && rename.ident != name,
+            syn::UseTree::Rename(rename) => {
+                rename.rename.unraw() == name && rename.ident.unraw() != name
+            }
             syn::UseTree::Group(group) => group.items.iter().any(|tree| walk(tree, name)),
             syn::UseTree::Name(_) | syn::UseTree::Glob(_) => false,
         }
@@ -896,7 +899,7 @@ fn has_type_then_name(tokens: proc_macro2::TokenStream, name: &str) -> bool {
     use proc_macro2::TokenTree;
     let mut after_type = false;
     tokens.into_iter().any(|tree| {
-        let found = after_type && matches!(&tree, TokenTree::Ident(ident) if ident == name);
+        let found = after_type && matches!(&tree, TokenTree::Ident(ident) if ident.unraw() == name);
         after_type = matches!(&tree, TokenTree::Ident(ident) if ident == "type");
         found
             || matches!(&tree, TokenTree::Group(group) if has_type_then_name(group.stream(), name))

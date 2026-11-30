@@ -1,3 +1,4 @@
+use syn::ext::IdentExt;
 use syn::{GenericArgument, PathArguments, Type, punctuated::Punctuated, token::Comma};
 
 use super::type_groups::strip_type_groups;
@@ -49,7 +50,7 @@ fn result_ok_type(ty: &Type) -> Option<&Type> {
         .path
         .segments
         .iter()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| segment.ident.unraw().to_string())
         .collect();
     let is_result = match segments.as_slice() {
         [result] => result == "Result" && type_path.path.leading_colon.is_none(),
@@ -122,7 +123,7 @@ fn extractor_args<'a>(
         return None;
     };
     let segment = type_path.path.segments.last()?;
-    if segment.ident != extractor {
+    if segment.ident.unraw() != extractor {
         return None;
     }
     let PathArguments::AngleBracketed(args) = &segment.arguments else {

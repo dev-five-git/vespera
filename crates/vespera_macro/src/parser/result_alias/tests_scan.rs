@@ -55,3 +55,25 @@ fn rename_cycle_without_an_item_stops_the_lookup() {
     let output = &sig.output;
     assert_eq!(quote::quote!(#output).to_string(), "-> Api < u8 >");
 }
+
+/// The crate-wide scan reads a raw declaration (`pub type r#ApiResult<T>`)
+/// as the alias `ApiResult`, so a handler in another file expands it (R59-P1-L1).
+#[test]
+fn crate_wide_lookup_reads_a_raw_alias_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(
+        src.join("error.rs"),
+        "pub type r#ApiResult<T> = Result<Json<T>, AppError>;",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+
+    let mut sig: syn::Signature = syn::parse_str("fn h() -> ApiResult<User>").unwrap();
+    assert!(expand_return_type_alias(&mut sig, None, None, Some(src)));
+    let output = &sig.output;
+    assert_eq!(
+        quote::quote!(#output).to_string(),
+        "-> Result < Json < User > , AppError >"
+    );
+}

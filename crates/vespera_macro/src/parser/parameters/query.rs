@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use syn::ext::IdentExt;
 
 use quote::ToTokens;
 use syn::Type;
@@ -74,8 +75,8 @@ fn query_inner(ty: &Type) -> Option<(&Type, bool)> {
         return None;
     };
     let segment = type_path.path.segments.last()?;
-    let optional = segment.ident == "OptionalQuery";
-    if !optional && segment.ident != "Query" {
+    let optional = segment.ident.unraw() == "OptionalQuery";
+    if !optional && segment.ident.unraw() != "Query" {
         return None;
     }
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {

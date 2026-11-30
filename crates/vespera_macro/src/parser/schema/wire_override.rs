@@ -30,6 +30,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
 };
+use syn::ext::IdentExt;
 
 use quote::ToTokens;
 use vespera_core::schema::{Schema, SchemaRef};
@@ -323,7 +324,7 @@ fn optional_string(ty: &syn::Type) -> bool {
     match crate::parser::type_groups::strip_type_groups(ty) {
         syn::Type::Reference(reference) => optional_string(&reference.elem),
         syn::Type::Path(path) => path.path.segments.last().is_some_and(|segment| {
-            match segment.ident.to_string().as_str() {
+            match segment.ident.unraw().to_string().as_str() {
                 "Option" => true,
                 "Cow" | "Box" | "Arc" => {
                     last_type_argument(&segment.arguments).is_some_and(optional_string)
@@ -336,7 +337,7 @@ fn optional_string(ty: &syn::Type) -> bool {
 }
 
 fn string_segment(segment: &syn::PathSegment) -> bool {
-    match segment.ident.to_string().as_str() {
+    match segment.ident.unraw().to_string().as_str() {
         "String" | "str" => true,
         "Option" | "Cow" | "Box" | "Arc" => {
             last_type_argument(&segment.arguments).is_some_and(is_string_type)

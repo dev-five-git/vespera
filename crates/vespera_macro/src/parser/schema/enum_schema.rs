@@ -6,6 +6,7 @@ use std::{
     hash::Hash,
 };
 
+use syn::ext::IdentExt;
 use vespera_core::schema::{Schema, SchemaRef};
 
 use super::serde_attrs::{
@@ -281,7 +282,7 @@ fn validate_enum_with_file(
                 inner,
                 internally_tagged_non_object_message(
                     &tag,
-                    &variant.ident.to_string(),
+                    &variant.ident.unraw().to_string(),
                     &quote::quote!(#inner).to_string(),
                 ),
             ));
@@ -352,13 +353,16 @@ fn std_path_ident<'a>(
 ) -> Option<(String, Option<&'a syn::Type>)> {
     let rooted_in_std = path.segments.len() == 1
         || path.segments.first().is_some_and(|first| {
-            matches!(first.ident.to_string().as_str(), "std" | "core" | "alloc")
+            matches!(
+                first.ident.unraw().to_string().as_str(),
+                "std" | "core" | "alloc"
+            )
         });
     if !rooted_in_std {
         return None;
     }
     let last = path.segments.last()?;
-    if path.segments.len() == 1 && shadowed.contains(&last.ident.to_string()) {
+    if path.segments.len() == 1 && shadowed.contains(&last.ident.unraw().to_string()) {
         return None;
     }
     let arg = match &last.arguments {
@@ -368,7 +372,7 @@ fn std_path_ident<'a>(
         }),
         _ => None,
     };
-    Some((last.ident.to_string(), arg))
+    Some((last.ident.unraw().to_string(), arg))
 }
 
 #[cfg(test)]

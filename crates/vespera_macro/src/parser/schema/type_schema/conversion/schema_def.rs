@@ -176,10 +176,11 @@ impl syn::visit_mut::VisitMut for ConstArgs<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
         if let syn::Expr::Path(path) = expr
             && path.qself.is_none()
-            && let Some((_, value)) = self
-                .consts
-                .iter()
-                .find(|(name, _)| path.path.is_ident(name.as_str()))
+            && let Some((_, value)) = self.consts.iter().find(|(name, _)| {
+                path.path
+                    .get_ident()
+                    .is_some_and(|ident| ident.unraw() == name.as_str())
+            })
         {
             *expr = value.clone();
         } else {
@@ -193,10 +194,10 @@ impl syn::visit_mut::VisitMut for ConstArgs<'_> {
         if let syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
             qself: None, path, ..
         })) = arg
-            && let Some((_, value)) = self
-                .consts
-                .iter()
-                .find(|(name, _)| path.is_ident(name.as_str()))
+            && let Some((_, value)) = self.consts.iter().find(|(name, _)| {
+                path.get_ident()
+                    .is_some_and(|ident| ident.unraw() == name.as_str())
+            })
         {
             *arg = syn::GenericArgument::Const(value.clone());
         } else {

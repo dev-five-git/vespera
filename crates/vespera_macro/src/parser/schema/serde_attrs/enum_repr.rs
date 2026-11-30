@@ -1,4 +1,5 @@
 use super::extract::walk_serde_keys;
+use syn::ext::IdentExt;
 
 /// Serde enum representation types
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +51,12 @@ pub fn extract_enum_repr(attrs: &[syn::Attribute]) -> SerdeEnumRepr {
 fn extract_string_key(attrs: &[syn::Attribute], key: &str) -> Option<String> {
     let mut found = None;
     walk_serde_keys(attrs, |meta| {
-        if meta.path.segments.last().is_none_or(|seg| seg.ident != key) {
+        if meta
+            .path
+            .segments
+            .last()
+            .is_none_or(|seg| seg.ident.unraw() != key)
+        {
             return Ok(false);
         }
         if let syn::Expr::Lit(syn::ExprLit {
@@ -86,7 +92,7 @@ pub fn extract_untagged(attrs: &[syn::Attribute]) -> bool {
             .path
             .segments
             .last()
-            .is_some_and(|seg| seg.ident == "untagged");
+            .is_some_and(|seg| seg.ident.unraw() == "untagged");
         Ok(false)
     });
     found

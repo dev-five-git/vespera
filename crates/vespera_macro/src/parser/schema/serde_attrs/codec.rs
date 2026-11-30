@@ -8,6 +8,7 @@
 //!   `try_from = "T"` (deserialized from `T`).
 
 use super::{SerdeSide, extract::walk_serde_keys};
+use syn::ext::IdentExt;
 
 /// Which directions of a field go through a custom serde function.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,7 +65,7 @@ pub fn extract_codec_module(attrs: &[syn::Attribute], side: SerdeSide) -> Vec<St
         module = path
             .segments
             .iter()
-            .map(|segment| segment.ident.to_string())
+            .map(|segment| segment.ident.unraw().to_string())
             .collect();
         Ok(true)
     });
@@ -82,8 +83,12 @@ pub fn skips_none_on_output(attrs: &[syn::Attribute]) -> bool {
         }
         let path = meta.value()?.parse::<syn::LitStr>()?.parse::<syn::Path>()?;
         let mut segments = path.segments.iter().rev();
-        found |= segments.next().is_some_and(|last| last.ident == "is_none")
-            && segments.next().is_some_and(|ty| ty.ident == "Option");
+        found |= segments
+            .next()
+            .is_some_and(|last| last.ident.unraw() == "is_none")
+            && segments
+                .next()
+                .is_some_and(|ty| ty.ident.unraw() == "Option");
         Ok(true)
     });
     found

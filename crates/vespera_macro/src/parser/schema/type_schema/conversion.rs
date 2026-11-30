@@ -222,7 +222,7 @@ pub fn is_primitive_type(ty: &Type) -> bool {
         Type::Path(type_path) => {
             let path = &type_path.path;
             if path.segments.len() == 1 {
-                let ident = path.segments[0].ident.to_string();
+                let ident = path.segments[0].ident.unraw().to_string();
                 ident == "str"
                     || crate::schema_macro::type_utils::PRIMITIVE_TYPE_NAMES
                         .contains(&ident.as_str())

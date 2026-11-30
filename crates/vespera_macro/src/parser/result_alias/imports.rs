@@ -197,7 +197,7 @@ fn module_items(
                     content: Some((_, inner)),
                     ..
                 }) if !attrs_test_only(attrs) => {
-                    walk(inner, Some(&ident.to_string()), module, check)
+                    walk(inner, Some(&ident.unraw().to_string()), module, check)
                 }
                 _ => false,
             })
@@ -235,9 +235,11 @@ pub(super) fn renamed_import(
     ) -> Option<(String, Option<Qualifier>)> {
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), parent.is_some(), name),
-            syn::UseTree::Rename(rename) if rename.rename == name && rename.ident != name => {
+            syn::UseTree::Rename(rename)
+                if rename.rename.unraw() == name && rename.ident.unraw() != name =>
+            {
                 Some((
-                    rename.ident.to_string(),
+                    rename.ident.unraw().to_string(),
                     parent.and_then(|parent| import_qualifier(parent, nested)),
                 ))
             }
@@ -316,8 +318,8 @@ fn named_use_is_public(items: &[syn::Item], name: &str) -> bool {
 fn use_binds(tree: &syn::UseTree, name: &str) -> bool {
     match tree {
         syn::UseTree::Path(path) => use_binds(&path.tree, name),
-        syn::UseTree::Name(used) => used.ident == name,
-        syn::UseTree::Rename(rename) => rename.rename == name,
+        syn::UseTree::Name(used) => used.ident.unraw() == name,
+        syn::UseTree::Rename(rename) => rename.rename.unraw() == name,
         syn::UseTree::Group(group) => group.items.iter().any(|tree| use_binds(tree, name)),
         syn::UseTree::Glob(_) => false,
     }

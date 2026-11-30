@@ -6,6 +6,7 @@
 //! non-`Schema` type that a handler actually uses.
 
 use std::collections::{HashMap, HashSet};
+use syn::ext::IdentExt;
 
 use syn::{Meta, Token, punctuated::Punctuated};
 
@@ -41,7 +42,7 @@ fn derive_names_schema(list: &syn::MetaList) -> bool {
             paths.iter().any(|path| {
                 path.segments
                     .last()
-                    .is_some_and(|segment| segment.ident == "Schema")
+                    .is_some_and(|segment| segment.ident.unraw() == "Schema")
             })
         })
 }
@@ -78,7 +79,7 @@ fn use_bound_names(ast: &syn::File) -> HashSet<String> {
         match tree {
             syn::UseTree::Path(path) => collect(&path.tree, out),
             syn::UseTree::Name(name) => {
-                out.insert(name.ident.to_string());
+                out.insert(name.ident.unraw().to_string());
             }
             syn::UseTree::Rename(rename) => {
                 out.insert(rename.rename.to_string());

@@ -1,4 +1,5 @@
 use crate::schema_macro::cfg_eval::{Predicate, statically_false};
+use syn::ext::IdentExt;
 
 use super::fallback::{
     contains_standalone_word, quoted_value_after_key, scan_default_from_raw_tokens,
@@ -54,7 +55,12 @@ fn sided_value(
 fn extract_sided_key(attrs: &[syn::Attribute], key: &str, side: SerdeSide) -> Option<String> {
     let mut found = None;
     let parsed = walk_serde_keys(attrs, |meta| {
-        if meta.path.segments.last().is_none_or(|seg| seg.ident != key) {
+        if meta
+            .path
+            .segments
+            .last()
+            .is_none_or(|seg| seg.ident.unraw() != key)
+        {
             return Ok(false);
         }
         if let Some(value) = sided_value(meta, side)? {
@@ -184,7 +190,7 @@ fn derive_lists_serialize(attr: &syn::Attribute) -> bool {
             .path
             .segments
             .last()
-            .is_some_and(|seg| seg.ident == "Serialize");
+            .is_some_and(|seg| seg.ident.unraw() == "Serialize");
         Ok(())
     });
     found
@@ -218,7 +224,7 @@ fn cfg_attr_derives_serialize(attr: &syn::Attribute) -> bool {
                     paths.iter().any(|path| {
                         path.segments
                             .last()
-                            .is_some_and(|seg| seg.ident == "Serialize")
+                            .is_some_and(|seg| seg.ident.unraw() == "Serialize")
                     })
                 }),
             _ => false,
@@ -383,7 +389,7 @@ fn last_segment_is(meta: &syn::meta::ParseNestedMeta<'_>, key: &str) -> bool {
     meta.path
         .segments
         .last()
-        .is_some_and(|seg| seg.ident == key)
+        .is_some_and(|seg| seg.ident.unraw() == key)
 }
 
 /// The token strings of every `#[serde(...)]` list, for the raw-token

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use syn::ext::IdentExt;
 
 use syn::{FnArg, Pat, PatType};
 use vespera_core::route::Parameter;
@@ -73,7 +74,7 @@ pub fn parse_function_parameter(
 fn extract_param_name(pat: &Pat) -> Option<String> {
     match pat {
         Pat::Ident(ident) => Some(crate::parser::strip_raw_prefix_owned(
-            ident.ident.to_string(),
+            ident.ident.unraw().to_string(),
         )),
         Pat::TupleStruct(tuple_struct) if tuple_struct.elems.len() == 1 => {
             extract_param_name(&tuple_struct.elems[0])

@@ -75,6 +75,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::Hash,
 };
+use syn::ext::IdentExt;
 
 use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
 
@@ -537,7 +538,7 @@ pub(in crate::parser::schema) fn peel(ty: &syn::Type) -> &syn::Type {
             .last()
             .filter(|segment| {
                 matches!(
-                    segment.ident.to_string().as_str(),
+                    segment.ident.unraw().to_string().as_str(),
                     "Box" | "Arc" | "Rc" | "Cow"
                 )
             })
