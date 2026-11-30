@@ -24,12 +24,12 @@ fn parameter_index(segment: &syn::PathSegment, generic_params: &[String]) -> Opt
 fn assoc_binding(bound: &syn::Path, projection: &syn::Ident) -> Option<Type> {
     match &bound.segments.last()?.arguments {
         syn::PathArguments::AngleBracketed(args) => args.args.iter().find_map(|arg| match arg {
-            syn::GenericArgument::AssocType(assoc) if assoc.ident.unraw() == *projection => {
+            syn::GenericArgument::AssocType(assoc) if assoc.ident.unraw() == projection.unraw() => {
                 Some(assoc.ty.clone())
             }
             _ => None,
         }),
-        syn::PathArguments::Parenthesized(sugar) if projection == "Output" => {
+        syn::PathArguments::Parenthesized(sugar) if projection.unraw() == "Output" => {
             Some(match &sugar.output {
                 syn::ReturnType::Default => syn::parse_quote!(()),
                 syn::ReturnType::Type(_, ty) => (**ty).clone(),
@@ -176,7 +176,8 @@ const KNOWN_PROJECTIONS: &[(&str, &[&str])] = &[
 fn declares_projection(bound: &syn::Path, projection: &syn::Ident) -> bool {
     bound.segments.last().is_some_and(|trait_segment| {
         KNOWN_PROJECTIONS.iter().any(|(name, projections)| {
-            trait_segment.ident.unraw() == *name && projections.iter().any(|p| projection == *p)
+            trait_segment.ident.unraw() == *name
+                && projections.iter().any(|p| projection.unraw() == *p)
         })
     })
 }

@@ -253,7 +253,7 @@ fn string_arg(meta: &ParseNestedMeta<'_>) -> syn::Result<Option<String>> {
     let content;
     syn::parenthesized!(content in meta.input);
     let expr: Expr = content.parse()?;
-    Ok(match expr {
+    Ok(match strip_groups(expr) {
         Expr::Lit(ExprLit {
             lit: Lit::Str(s), ..
         }) => Some(s.value()),

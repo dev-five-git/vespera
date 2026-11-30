@@ -386,6 +386,25 @@ fn raw_module_segments_name_the_route_module(#[case] handler: &str) {
     assert!(result.is_err(), "{handler}");
 }
 
+/// A non-`Schema` struct declared with a raw identifier (`pub struct r#match`),
+/// or reached through a raw import name, a raw `as` alias or a raw module alias,
+/// is flagged like its plain spelling: the declaration, the `use` binding and the
+/// handler's type all key the name unraw.
+#[rstest]
+#[case::raw_struct_imported(
+    "use crate::routes::other::r#match; pub fn handler(Json(b): Json<r#match>) {}"
+)]
+#[case::raw_alias_of_plain_struct(
+    "use crate::routes::other::Bar as r#type; pub fn handler(Json(b): Json<r#type>) {}"
+)]
+#[case::raw_module_alias(
+    "use crate::routes::other as r#o; pub fn handler(Query(b): Query<r#o::Bar>) {}"
+)]
+fn raw_names_are_keyed_like_their_plain_spelling(#[case] handler: &str) {
+    let sibling = "pub struct r#match { pub a: i32 } pub struct Bar { pub a: i32 }";
+    assert!(check_with_sibling(handler, sibling).is_err(), "{handler}");
+}
+
 /// A qualified path (`crate::` / `super::`) into another route file names its
 /// type inline, with no `use`: a non-`Schema` struct there is flagged, however
 /// the path is nested in the extractor's type.

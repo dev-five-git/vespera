@@ -558,9 +558,9 @@ fn record_route_type(
     let module = module_segments.join("::");
     if let Some(&file_path) = route_module_files.get(module.as_str())
         && let Some(file_ast) = file_cache.ast(file_path)
-        && non_schema_type_names(file_ast).contains(&declared.to_string())
+        && non_schema_type_names(file_ast).contains(&declared.unraw().to_string())
     {
-        out.insert(bound.to_string());
+        out.insert(bound.unraw().to_string());
     }
 }
 
