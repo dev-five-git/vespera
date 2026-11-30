@@ -80,6 +80,8 @@ pub(super) fn claim_export_name(
 fn still_exports(site: &ExportSite, app: &str) -> bool {
     crate::schema_macro::file_cache::get_file_content(Path::new(&site.file)).is_some_and(
         |content| {
+            // rustc's columns do not count a leading BOM (see `cron_impl`).
+            let content = crate::cron_impl::without_bom(&content);
             let Some(line) = site
                 .line
                 .checked_sub(1)
@@ -168,6 +170,28 @@ mod tests {
         std::fs::write(&file, "export_app!(MovedApp);\nexport_app!(MovedApp);\n").unwrap();
         crate::schema_macro::file_cache::bump_epoch();
         assert!(claim_export_name(&krate, "MovedApp", Some(at(1, 12))).is_err());
+    }
+
+    /// rustc's columns do not count a leading BOM: an export on line 1 of a
+    /// BOM-prefixed file still holds its name at column 12, so a second site
+    /// of the name is rejected (R62-MR1-L1).
+    #[test]
+    fn a_bom_on_line_one_does_not_hide_an_export() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("lib.rs");
+        let other = dir.path().join("other.rs");
+        std::fs::write(&file, "\u{feff}export_app!(BomApp);\n").unwrap();
+        std::fs::write(&other, "export_app!(BomApp);\n").unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        let krate = format!("{}/bom", dir.path().display());
+        let at = |file: &Path| ExportSite {
+            file: file.display().to_string(),
+            line: 1,
+            column: 12,
+        };
+
+        assert_eq!(claim_export_name(&krate, "BomApp", Some(at(&file))), Ok(()));
+        assert!(claim_export_name(&krate, "BomApp", Some(at(&other))).is_err());
     }
 
     /// A second site of one name is rejected; the same site, another crate

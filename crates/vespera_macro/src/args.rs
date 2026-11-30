@@ -427,6 +427,16 @@ fn validate_responses_array(array: &syn::ExprArray) -> syn::Result<()> {
                  e.g. `(404, NotFoundError)` or `(400, crate::errors::BadRequestError)`.",
             ));
         };
+        // `<Repo as Errors>::NotFound` is an `Expr::Path` too, but its qualified
+        // self type is dropped by `response_type_path`, which would document an
+        // unrelated `NotFound` component.
+        if path.qself.is_some() {
+            return Err(syn::Error::new_spanned(
+                schema,
+                "#[route] `responses` type must be a plain type path, \
+                 not a qualified `<T as Trait>::X` projection",
+            ));
+        }
         // The response schema is recorded by the path's last identifier, so
         // `ErrorBody::<Detail>` would silently document the bare `ErrorBody`.
         if path

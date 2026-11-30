@@ -190,7 +190,7 @@ pub fn inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) -> Op
 /// `content` without the leading byte order mark. rustc drops the BOM before
 /// it counts columns, so a `#[cron]` on line 1 sits at column 0 of the BOM-free
 /// text; the raw text would be one column further along.
-fn without_bom(content: &str) -> &str {
+pub fn without_bom(content: &str) -> &str {
     content.strip_prefix('\u{feff}').unwrap_or(content)
 }
 

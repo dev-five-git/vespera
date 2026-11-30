@@ -350,6 +350,8 @@ fn test_route_args_header_errors_are_spanned(
 #[case("responses = [(404, errors::<T>::ErrorBody)]", false, vec![])] // generic args mid-path
 #[case("responses = []", true, vec![])] // empty is valid (no entries)
 #[case("responses = [(404, NotFound), (404, Gone)]", false, vec![])] // repeated status
+// A qualified self type would be recorded under the bare trait item name.
+#[case("responses = [(404, <Repo as Errors>::NotFound)]", false, vec![])]
 fn test_route_args_parse_responses(
     #[case] input: &str,
     #[case] should_parse: bool,
