@@ -957,6 +957,8 @@ pub fn is_primitive_like(ty: &Type) -> bool {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_alias;
+#[cfg(test)]
 mod tests_glob;
 #[cfg(test)]
 mod tests_round57;
