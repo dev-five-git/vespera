@@ -169,6 +169,15 @@ pub(super) fn process_fields<'a>(
         } else {
             ty.clone()
         };
+        // R59-SMB0-L1: `Option<Vec<T>>` / `Vec<Option<T>>` (and any other
+        // nesting) reach the parser as `Vec<T>` / `Option<T>` with no
+        // `TryFromFieldWithState` impl, so refuse them here with a spanned error.
+        if (is_option || is_vec) && (is_vec_type(&parse_ty) || is_option_type(&parse_ty)) {
+            cg.errors.push(syn::Error::new_spanned(
+                ty,
+                "multipart field: a nested `Option<Vec<T>>`, `Vec<Option<T>>` (or `Option<Option<T>>` / `Vec<Vec<T>>`) is not supported; use `Vec<T>` for a repeated part or `Option<T>` for an optional one",
+            ));
+        }
         cg.parsed_types.push(parse_ty.clone());
 
         push_declaration(&mut cg, ident, ty, is_vec, is_option);
