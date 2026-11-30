@@ -86,3 +86,13 @@ fn count_free_fn_declarations_counts_module_level_fns(
 ) {
     assert_eq!(count_free_fn_declarations(content, "ide_list"), expected);
 }
+
+/// `declaring_module` names a module only for exactly one module-level `fn`:
+/// none, or one per inline module, leaves the module unknown.
+#[rstest::rstest]
+#[case::no_declaration("struct Repo; impl Repo { fn ide_list(&self) {} }", None)]
+#[case::two_modules("mod a { fn ide_list() {} } mod b { fn ide_list() {} }", None)]
+#[case::one_inline("mod a { pub fn ide_list() {} }", Some("a"))]
+fn declaring_module_needs_exactly_one_free_fn(#[case] text: &str, #[case] expected: Option<&str>) {
+    assert_eq!(declaring_module(text, "ide_list").as_deref(), expected);
+}
