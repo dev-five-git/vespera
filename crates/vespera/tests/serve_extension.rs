@@ -40,7 +40,7 @@ fn raw_get(addr: SocketAddr, path: &str) -> String {
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).expect("write request");
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
+    stream.read_to_end(&mut buf).expect("read response");
     String::from_utf8_lossy(&buf).into_owned()
 }
 

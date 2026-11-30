@@ -21,6 +21,7 @@
 //! add a public field to literal-constructible structs (a breaking change for
 //! a Patch release), so the limit is kept until the next breaking release.
 
+use crate::route::StrictValue;
 use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serializer};
 use std::collections::BTreeMap;
@@ -43,8 +44,10 @@ where
 
 /// Reads the flattened entries: `x-*` keys are kept, every other key is
 /// skipped. A repeated `x-*` key is refused (`duplicate field`), as the
-/// Paths / Callback maps refuse one; the flattened input still carries every
-/// entry (serde's flatten buffer keeps repeats), so the check is exact.
+/// Paths / Callback maps refuse one, and so is a repeated key inside an
+/// `x-*` value: each value is read as [`StrictValue`], as an Operation's
+/// buffered extensions are. The flattened input still carries every entry
+/// (serde's flatten buffer keeps repeats), so the check is exact.
 pub fn deserialize<'de, D>(deserializer: D) -> Result<Extensions, D::Error>
 where
     D: Deserializer<'de>,
@@ -65,7 +68,7 @@ impl<'de> Visitor<'de> for ExtensionsVisitor {
         let mut extensions = Extensions::new();
         while let Some(key) = map.next_key::<String>()? {
             if is_extension(&key) {
-                let value = map.next_value::<serde_json::Value>()?;
+                let value = map.next_value::<StrictValue>()?.0;
                 let name = key.clone();
                 if extensions.insert(key, value).is_some() {
                     return Err(A::Error::custom(format_args!("duplicate field `{name}`")));
@@ -76,6 +79,26 @@ impl<'de> Visitor<'de> for ExtensionsVisitor {
         }
         Ok(extensions)
     }
+}
+
+/// `deserialize_with` for `Components.links`: each Link Object is read as a
+/// [`StrictValue`], so a key repeated at any depth is refused (`duplicate
+/// field`) as an inline-only object refuses one, instead of the last
+/// duplicate being kept by a plain `serde_json::Value`.
+pub fn refuse_duplicate_link_keys<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, serde_json::Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<UniqueMap<StrictValue>>::deserialize(deserializer).map(|unique| {
+        unique.map(|map| {
+            map.0
+                .into_iter()
+                .map(|(key, StrictValue(link))| (key, link))
+                .collect()
+        })
+    })
 }
 
 /// `deserialize_with` for a Paths / Responses / Callback map: the `x-*`

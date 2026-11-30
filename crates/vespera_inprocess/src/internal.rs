@@ -172,12 +172,16 @@ fn invalid_request_err<E: std::fmt::Display>(e: E) -> (u16, String) {
 /// `HeaderValue::from_maybe_shared` specializes on `Bytes` via the http
 /// crate's `if_downcast_into!(T, Bytes, ...)` and stores the slice with
 /// **zero copy** when the input is a [`bytes::Bytes`]; the byte-range
-/// validation is byte-identical to [`http::HeaderValue::from_str`], so an
-/// invalid value still yields the same `InvalidHeaderValue` error (the
-/// 400 wire-response path is preserved).  When `owner` is `None`, or
-/// when `value` does not lie inside `owner` (an escaped `Cow::Owned`, an
-/// envelope-path header on the non-wire dispatch, …), this falls back to
-/// the copying `from_str` exactly as before — same bytes, same errors.
+/// validation of an ASCII value is the one [`http::HeaderValue::from_str`]
+/// applies, so an invalid ASCII value still yields the same
+/// `InvalidHeaderValue` error (the 400 wire-response path is preserved).
+/// A non-ASCII value follows the Latin-1 wire contract instead (see
+/// [`crate::header_latin1`]): it is built from the mapped bytes with
+/// [`http::HeaderValue::from_bytes`], so `from_str` is not its reference and
+/// it is never shared with `owner`. When `owner` is `None`, or when an ASCII
+/// `value` does not lie inside `owner` (an escaped `Cow::Owned`, an
+/// envelope-path header on the non-wire dispatch, …), this falls back to the
+/// copying `from_str`: the same bytes and errors as before.
 ///
 /// `slice_from_owner` already guards provenance: a returned `Some(bytes)`
 /// is the exact sub-`Bytes` of `owner` covering `value`, so the
