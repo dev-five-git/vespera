@@ -197,18 +197,61 @@ pub(super) fn use_aliases(file: Option<&Path>) -> UseAliases {
 /// Every `use` binding of `file` in source order: `(local name, full path,
 /// undecided gate)`.
 fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
-    struct Uses<'a>(&'a mut Vec<(String, Vec<String>, bool)>);
+    struct Uses<'a> {
+        out: &'a mut Vec<(String, Vec<String>, bool)>,
+        /// An enclosing `mod` / `fn` / `impl` / `trait` carries an undecided
+        /// gate: every `use` under it is undecided too (R62-MR5-M1).
+        enclosing_gated: bool,
+    }
+    impl Uses<'_> {
+        /// Visits the subtree of an item carrying `attrs`: a statically false
+        /// gate on it compiles the whole subtree out, an undecided one marks
+        /// every `use` below as gated.
+        fn enclosed(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+            if compiled_out(attrs) {
+                return;
+            }
+            let outer = self.enclosing_gated;
+            self.enclosing_gated |= undecided_cfg(attrs);
+            visit(self);
+            self.enclosing_gated = outer;
+        }
+    }
     impl<'ast> syn::visit::Visit<'ast> for Uses<'_> {
         fn visit_item_use(&mut self, item_use: &'ast syn::ItemUse) {
             // A `use` a statically false gate compiles out binds nothing.
             if compiled_out(&item_use.attrs) {
                 return;
             }
-            let gated = undecided_cfg(&item_use.attrs);
+            let gated = self.enclosing_gated || undecided_cfg(&item_use.attrs);
             let mut bindings = Vec::new();
             collect_use(&item_use.tree, &mut Vec::new(), &mut bindings);
-            self.0
+            self.out
                 .extend(bindings.into_iter().map(|(name, path)| (name, path, gated)));
+        }
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            self.enclosed(&item.attrs, |this| {
+                syn::visit::visit_item_mod(this, item);
+            });
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            self.enclosed(&item.attrs, |this| syn::visit::visit_item_fn(this, item));
+        }
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            self.enclosed(&item.attrs, |this| syn::visit::visit_item_impl(this, item));
+        }
+        fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+            self.enclosed(&item.attrs, |this| syn::visit::visit_item_trait(this, item));
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            self.enclosed(&item.attrs, |this| {
+                syn::visit::visit_impl_item_fn(this, item);
+            });
+        }
+        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+            self.enclosed(&item.attrs, |this| {
+                syn::visit::visit_trait_item_fn(this, item);
+            });
         }
     }
     let mut bindings = Vec::new();
@@ -217,7 +260,13 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
     };
     // Every `use` of the file, including one in a function body (the
     // `vespera!` call often sits in `fn create_app()`) or an inline module.
-    syn::visit::visit_file(&mut Uses(&mut bindings), &ast);
+    syn::visit::visit_file(
+        &mut Uses {
+            out: &mut bindings,
+            enclosing_gated: false,
+        },
+        &ast,
+    );
     bindings
 }
 

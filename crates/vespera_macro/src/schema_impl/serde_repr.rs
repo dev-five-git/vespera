@@ -77,7 +77,11 @@ pub(super) fn with_serialize_derive(
 /// as `serde_repr`'s): its `Vec<T>` fields without a default of their own
 /// get `#[form_data(default)]` in the stored definition. The Multipart
 /// derive reads "no parts" as `[]`, so the request schema must not list
-/// them as `required` (the schema parser reads that attribute).
+/// them as `required` (the schema parser reads that attribute). A container
+/// `#[serde(default)]` / `default = "fn"` fills a missing part with its own
+/// value instead (R62-SMB0-1), so no field twin is stored then: a
+/// `schema_type!` copy of one would default the part to `[]`, and the
+/// container default already keeps the parts optional.
 pub(super) fn with_multipart_vec_defaults(
     input: &syn::DeriveInput,
     call_site_file: Option<&Path>,
@@ -85,6 +89,9 @@ pub(super) fn with_multipart_vec_defaults(
     let syn::Data::Struct(data) = &input.data else {
         return None;
     };
+    if crate::parser::extract_default(&input.attrs).is_some() {
+        return None;
+    }
     let path = call_site_file?;
     let file = crate::schema_macro::file_cache::get_file_content(path)?;
     if !file.contains("Multipart")
@@ -596,6 +603,16 @@ mod tests {
         "#[derive(Multipart)] struct U { #[form_data(default = false)] files: Vec<u8> }",
         Some(vec!["files"])
     )]
+    // R62-SMB0-1: a container default fills a missing part itself, so no
+    // field twin is stored for its bare `Vec` fields (bare or with a fn).
+    #[case::container_default(
+        "#[derive(Multipart)] #[serde(default)] struct U { files: Vec<u8>, tags: Vec<String> }",
+        None
+    )]
+    #[case::container_default_fn(
+        "#[derive(Multipart)] #[serde(default = \"defaults\")] struct U { files: Vec<u8> }",
+        None
+    )]
     fn multipart_vec_fields_get_a_form_data_default(
         #[case] source: &str,
         #[case] expected: Option<Vec<&str>>,
@@ -642,6 +659,32 @@ mod tests {
             defaulted,
             expected.map(|names| names.into_iter().map(String::from).collect())
         );
+    }
+
+    /// R62-SMB0-1: a container-defaulted multipart struct is stored as written
+    /// (no `form_data(default)` for its `Vec` parts, which a `schema_type!`
+    /// copy would turn into `[]`), and its request schema keeps every part
+    /// optional through the container default.
+    #[test]
+    fn container_default_multipart_struct_is_stored_as_written() {
+        let source = "#[derive(Multipart, Schema)] #[serde(default)] struct Upload { files: Vec<u8>, tags: Vec<String>, title: String }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, source).unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        let item: syn::ItemStruct = syn::parse_str(source).unwrap();
+        let input: syn::DeriveInput = item.clone().into();
+        assert!(with_multipart_vec_defaults(&input, Some(&path)).is_none());
+        let schema = crate::parser::schema::request_view::with_request_view(|| {
+            crate::parser::schema::parse_struct_to_schema(
+                &item,
+                &std::collections::HashSet::<String>::new(),
+                &std::collections::HashMap::<String, String>::new(),
+            )
+        });
+        // The container default makes every request field optional, `title`
+        // included: no `required` list at all.
+        assert_eq!(schema.required, None);
     }
 
     #[test]

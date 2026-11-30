@@ -49,10 +49,11 @@ pub fn source_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
     // The serialize view: an owner that derives `Serialize` names fields as
     // serde writes them; any other owner (multipart-only) as its `rename_all`.
     let serializes = derives_serialize(&struct_item.attrs);
+    let struct_attrs = statically_active_attrs(&struct_item.attrs);
     let rename_all = if serializes {
-        extract_serde_rename_all(&struct_item.attrs)
+        extract_serde_rename_all(&struct_attrs)
     } else {
-        extract_rename_all(&struct_item.attrs)
+        extract_rename_all(&struct_attrs)
     };
     fields_named
         .named
@@ -64,7 +65,8 @@ pub fn source_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
                 || "unknown".to_string(),
                 |ident| strip_raw_prefix_owned(ident.to_string()),
             );
-            let json = extract_field_rename_owned(&field.attrs, SerdeSide::Serialize, serializes)
+            let field_attrs = statically_active_attrs(&field.attrs);
+            let json = extract_field_rename_owned(&field_attrs, SerdeSide::Serialize, serializes)
                 .unwrap_or_else(|| rename_field(&rust, rename_all.as_deref()));
             SourceField {
                 index,
@@ -84,6 +86,22 @@ fn serialized_field(attrs: &[syn::Attribute]) -> bool {
     let active: Vec<syn::Attribute> = attrs.iter().flat_map(active_serde_attrs).collect();
     let flags = extract_serde_skip_flags(&active);
     !(flags.skip || flags.skip_serializing)
+}
+
+/// `attrs` with each `cfg_attr` replaced by the `serde(..)` items it
+/// statically adds, so the rename readers see a `cfg_attr(all(), serde(rename
+/// = ..))` as written (R62-SMB1-L1). Every other attribute is kept as it is.
+fn statically_active_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
+    attrs
+        .iter()
+        .flat_map(|attr| {
+            if attr.path().is_ident("cfg_attr") {
+                active_serde_attrs(attr)
+            } else {
+                vec![attr.clone()]
+            }
+        })
+        .collect()
 }
 
 /// The `serde(..)` attribute `attr` is, or the ones a statically active
@@ -302,6 +320,23 @@ mod tests {
         "struct S { #[cfg_attr(all(), cfg_attr(any(), serde(skip)))] secret: i32, id: i32 }",
         "secret",
         Ok("secret")
+    )]
+    // R62-SMB1-L1: a statically active `cfg_attr` rename is the wire key the
+    // schema documents (and `pick` / `omit` must name it), field or container.
+    #[case::cfg_attr_active_rename_is_the_json_name(
+        "struct S { #[cfg_attr(all(), serde(rename = \"uid\"))] user_id: i32, id: i32 }",
+        "uid",
+        Ok("user_id")
+    )]
+    #[case::cfg_attr_inactive_rename_is_not_the_json_name(
+        "struct S { #[cfg_attr(any(), serde(rename = \"uid\"))] user_id: i32, id: i32 }",
+        "uid",
+        Err(Refusal::Missing { skipped: None })
+    )]
+    #[case::cfg_attr_active_rename_all_is_the_json_name(
+        "#[derive(serde::Serialize)] #[cfg_attr(all(), serde(rename_all = \"camelCase\"))] struct S { user_name: String }",
+        "userName",
+        Ok("user_name")
     )]
     fn resolves_a_name(
         #[case] source: &str,

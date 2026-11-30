@@ -21,16 +21,14 @@ const ECOSYSTEM_DEFAULT_NAMES: &[&str] = &[
     "NaiveDateTime",
 ];
 
-/// Whether the path `segments`, written in the module `source_module` (the
-/// module of the struct the field is declared in), names an ecosystem type.
-/// A crate-local type of the same name (`struct Decimal(i64)`) advertised
-/// `"0"` / `"1970-01-01"` before. Without a known module (`source_module` is
-/// empty) the name is taken as the ecosystem type, as before.
-fn names_ecosystem_type(segments: &[String], source_module: &[String]) -> bool {
+/// The path `segments`, written in the module `source_module`, resolves to
+/// once a crate-internal re-export chain is followed; `None` when the module
+/// scope cannot name it (prelude / unknown).
+fn resolved_path(segments: &[String], source_module: &[String]) -> Option<Vec<String>> {
     use crate::schema_macro::module_scope::{Resolved, resolve_name};
     let mut path = match resolve_name(segments, source_module) {
         Resolved::Path(path) => path,
-        Resolved::Unknown => return true,
+        Resolved::Unknown => return None,
     };
     // A crate-internal re-export (`pub use rust_decimal::Decimal;` in
     // `crate::types`, reached through `use crate::types::Decimal;`) names the
@@ -47,6 +45,11 @@ fn names_ecosystem_type(segments: &[String], source_module: &[String]) -> bool {
             _ => break,
         }
     }
+    Some(path)
+}
+
+/// Whether a resolved `path` is an ecosystem crate's item.
+fn is_ecosystem_path(path: &[String]) -> bool {
     // A leading `::` (`use ::rust_decimal::Decimal;`) leaves an empty first
     // segment: only that one is skipped (R45-SM4-L1).
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -59,27 +62,49 @@ fn names_ecosystem_type(segments: &[String], source_module: &[String]) -> bool {
     )
 }
 
+/// Whether the path `segments`, written in the module `source_module` (the
+/// module of the struct the field is declared in), names an ecosystem type.
+/// A crate-local type of the same name (`struct Decimal(i64)`) advertised
+/// `"0"` / `"1970-01-01"` before. Without a known module (`source_module` is
+/// empty) the name is taken as the ecosystem type, as before.
+fn names_ecosystem_type(segments: &[String], source_module: &[String]) -> bool {
+    resolved_path(segments, source_module).is_none_or(|path| is_ecosystem_path(&path))
+}
+
+/// The ecosystem type `segments` names under another written name, an alias
+/// (`use uuid::Uuid as Id;` gives `Uuid`): its own name, when the resolved
+/// path is one of the default-bearing ecosystem types.
+fn aliased_ecosystem_name(segments: &[String], source_module: &[String]) -> Option<String> {
+    let path = resolved_path(segments, source_module)?;
+    let last = path.last()?;
+    (is_ecosystem_path(&path) && ECOSYSTEM_DEFAULT_NAMES.contains(&last.as_str()))
+        .then(|| last.clone())
+}
+
 /// Get type-specific default value for simple #[serde(default)].
 ///
 /// `source_module` is the absolute module (`crate::..`) the field's type is
-/// written in; it resolves an ecosystem-looking name (`Decimal`, `Date`).
-/// Empty when unknown.
+/// written in; it resolves an ecosystem-looking name (`Decimal`, `Date`) and an
+/// alias of one (`use uuid::Uuid as Id;`). Empty when unknown.
 pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_json::Value> {
     match ty {
         Type::Path(type_path) => type_path.path.segments.last().and_then(|segment| {
-            let name = segment.ident.to_string();
-            if ECOSYSTEM_DEFAULT_NAMES.contains(&name.as_str()) {
-                let segments: Vec<String> = type_path
-                    .path
-                    .segments
-                    .iter()
-                    // Unraw, as the scope lookup keys are (`r#type::Decimal`).
-                    .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-                    .collect();
+            let written = segment.ident.to_string();
+            // Unraw, as the scope lookup keys are (`r#type::Decimal`).
+            let segments: Vec<String> = type_path
+                .path
+                .segments
+                .iter()
+                .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
+                .collect();
+            let name = if ECOSYSTEM_DEFAULT_NAMES.contains(&written.as_str()) {
                 if !names_ecosystem_type(&segments, source_module) {
                     return None;
                 }
-            }
+                written
+            } else {
+                aliased_ecosystem_name(&segments, source_module).unwrap_or(written)
+            };
             match name.as_str() {
                 "String" => Some(serde_json::Value::String(String::new())),
                 "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"

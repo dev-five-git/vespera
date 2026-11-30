@@ -178,7 +178,7 @@ No `Input` component is emitted when both views are identical or no request body
     </TableRow>
     <TableRow>
       <TableCell>`PrimitiveDateTime`, `OffsetDateTime`, `time::Date`, `time::Time`</TableCell>
-      <TableCell>`string` with no `format` (the `time` crate's own encoding, not RFC 3339)</TableCell>
+      <TableCell>`string` with no `format` (the `time` crate's own encoding, not RFC 3339) with the `time` crate's `serde-human-readable` feature; otherwise an array of numbers</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal`</TableCell>
