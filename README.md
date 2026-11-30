@@ -248,7 +248,9 @@ pub struct Event {
     #[serde(with = "vespera::chrono::serde::ts_seconds")]
     #[schema(value_type = i64)]
     pub created_at: DateTime<Utc>,
-    #[serde(with = "my_hex")]          // compile error: add value_type = String
+    // A codec on a non-string type needs value_type: without the
+    // `#[schema(value_type = String)]` line below, this field is a compile error.
+    #[serde(with = "my_hex")]
     #[schema(value_type = String)]
     pub checksum: Vec<u8>,
 }
