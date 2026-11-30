@@ -861,7 +861,8 @@ fn cron_attr(path: &syn::Path, args: syn::Result<CronArgs>, gate: &[String]) -> 
         segments: path
             .segments
             .iter()
-            .map(|segment| segment.ident.to_string())
+            // `#[r#cron(..)]` is the `cron` attribute: compare the unraw name.
+            .map(|segment| segment.ident.unraw().to_string())
             .collect(),
         job: args
             .ok()

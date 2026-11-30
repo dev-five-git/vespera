@@ -545,6 +545,47 @@ fn ide_moved_entry_is_dropped_when_an_impl_method_shares_the_name() {
     assert_eq!(kept, vec!["new"]);
 }
 
+/// R64-MR2-M1: a raw-named handler (`#[route(get)] pub async fn r#type()`) is
+/// stored as `r#type`. Its saved declaration makes the unknown-scope twin of
+/// the stale buffer go, as it does for a plain name.
+#[test]
+fn ide_stale_entry_of_a_raw_named_handler_does_not_twin_the_saved_one() {
+    let (_temp, path) = write_source("ide_raw.rs", "pub async fn r#type() {}");
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("r#type", &path, None, "stale-buffer"),
+    );
+    register(&TEST_STORAGE, located("r#type", &path, Some(""), "saved"));
+    assert_eq!(payloads_for("r#type"), vec!["saved"]);
+}
+
+/// R64-MR2-L1: a raw-named handler moved from inline module `a` to `b` in the
+/// IDE buffer leaves no live entry at `a`.
+#[test]
+fn ide_entry_of_a_raw_named_handler_moved_away_is_dropped() {
+    let (_temp, path) = write_source(
+        "ide_raw_moved.rs",
+        "mod b { pub async fn r#moved_raw() {} }",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("r#moved_raw", &path, Some("a"), "old"),
+    );
+    register(
+        &TEST_STORAGE,
+        located("r#moved_raw", &path, Some("b"), "new"),
+    );
+    let items = current_crate_items(&TEST_STORAGE);
+    let kept: Vec<&str> = retain_declared(items.as_slice())
+        .iter()
+        .filter(|found| found.fn_name == "r#moved_raw")
+        .map(|found| found.payload)
+        .collect();
+    assert_eq!(kept, vec!["new"]);
+}
+
 #[test]
 fn current_crate_items_is_empty_for_unused_storage() {
     static EMPTY_STORAGE: CrateStorage<TestEntry> = LazyLock::new(|| Mutex::new(HashMap::new()));

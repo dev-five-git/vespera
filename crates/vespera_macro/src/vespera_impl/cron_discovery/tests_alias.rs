@@ -393,6 +393,20 @@ fn renamed_parent_import_of_a_foreign_cron_is_not_vespera(
     r#"use vespera::cron as job; mod jobs { use super::job as r#cron; use other::*; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
     &[("jobs", "tick", "1 * * * * *")]
 )]
+// R64-M5-L1: a raw spelling of the attribute path (`#[r#cron(..)]`) is the same
+// attribute, so a late-expanding job spelled that way is still scheduled.
+#[case::raw_spelled_bare_attribute(
+    r#"use vespera::cron; #[r#cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::raw_spelled_alias_attribute(
+    r#"use vespera::cron as job; #[r#job("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::raw_spelled_crate_path_attribute(
+    r#"use vespera as v; #[r#v::cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
 fn raw_spelled_cron_imports_match_the_plain_spelling(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],
