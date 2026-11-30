@@ -87,6 +87,15 @@ class VesperaClientE2ETest {
                 .send();
         assertEquals(200, ok.status(), ok.bodyString());
         assertFalse(ok.hasValidationErrors());
+
+        // A whitespace-only title is empty too: /documents/validate reports it
+        // as TITLE_EMPTY, so register rejects it with the same 422 path.
+        VesperaResponse blank = client.post("/documents/register")
+                .json("{\"title\":\"   \",\"pageCount\":1}")
+                .send();
+        assertEquals(422, blank.status(), blank.bodyString());
+        assertTrue(blank.validationErrors().stream().anyMatch(e -> "title".equals(e.get("path"))),
+                blank.validationErrors().toString());
     }
 
     @Test

@@ -76,7 +76,7 @@ fn struct_in_module(items: Vec<syn::Item>, scope: &str, name: &str) -> Option<sy
         }
     }
     let mut structs = items.into_iter().filter_map(|item| match item {
-        syn::Item::Struct(item) if item.ident == name => Some(item),
+        syn::Item::Struct(item) if same_ident(&item.ident, name) => Some(item),
         _ => None,
     });
     let found = structs.next()?;
@@ -86,6 +86,12 @@ fn struct_in_module(items: Vec<syn::Item>, scope: &str, name: &str) -> Option<sy
     // gates it the same way (`field_cfgs` yields its `cfg(q)`).
     let gated = !field_cfgs(&found.attrs).is_empty();
     (!gated && structs.next().is_none()).then_some(found)
+}
+
+/// Whether `ident` spells `name`, both unraw'd (`r#Ids` is `Ids`): a raw
+/// declaration and a plain use of one identifier name the same item.
+fn same_ident(ident: &syn::Ident, name: &str) -> bool {
+    syn::ext::IdentExt::unraw(ident) == name.trim_start_matches("r#")
 }
 
 pub(super) fn check_with_lookup(
@@ -101,7 +107,10 @@ pub(super) fn check_with_lookup(
     // module (`fn h<Ids: DeserializeOwned>(Path(p): Path<Ids>)`), so it is
     // never looked up.
     let lookup = |name: &str| {
-        let is_type_param = sig.generics.type_params().any(|param| param.ident == name);
+        let is_type_param = sig
+            .generics
+            .type_params()
+            .any(|param| same_ident(&param.ident, name));
         if is_type_param { None } else { lookup(name) }
     };
     for input in &sig.inputs {
@@ -305,6 +314,26 @@ mod tests {
             .unwrap()
             .items;
         assert!(struct_in_module(plain, "", "Params").is_some());
+    }
+
+    #[rstest]
+    #[case::raw_declaration("pub struct r#Params { id: u32 }", "Params")]
+    #[case::raw_lookup("pub struct Params { id: u32 }", "r#Params")]
+    fn raw_and_plain_idents_name_the_same_struct(#[case] source: &str, #[case] name: &str) {
+        let items = syn::parse_file(source).unwrap().items;
+        assert!(struct_in_module(items, "", name).is_some());
+    }
+
+    /// A raw handler type parameter (`<r#Strict>`) shadows the struct named
+    /// `Strict` just as a plain one does.
+    #[test]
+    fn raw_handler_type_parameter_shadows_the_struct_of_its_plain_name() {
+        let sig: syn::Signature =
+            syn::parse_str("async fn h<r#Strict: Send>(p: Path<Strict>)").unwrap();
+        assert_eq!(
+            check_with_lookup(&sig, Some("/{org}/{id}"), lookup).map_err(|e| e.to_string()),
+            Ok(())
+        );
     }
 
     const STRUCTS: &str = r#"

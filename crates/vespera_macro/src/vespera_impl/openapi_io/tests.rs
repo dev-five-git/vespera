@@ -20,7 +20,7 @@ pub(super) fn vespera_dir_of(manifest: &std::path::Path) -> std::path::PathBuf {
 /// A fresh tempdir posing as `CARGO_MANIFEST_DIR` for this test thread only,
 /// so any `target/vespera/` file the code under test resolves never collides
 /// with another concurrently running test's.
-fn isolated_target() -> (TempDir, EnvGuard) {
+pub(super) fn isolated_target() -> (TempDir, EnvGuard) {
     let dir = TempDir::new().expect("Failed to create temp dir");
     let guard = test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
     (dir, guard)
@@ -164,6 +164,7 @@ fn test_generate_and_write_openapi_both_docs() {
 /// `spec_url` alone (no docs pages, no openapi file) still embeds the spec.
 #[test]
 fn test_generate_and_write_openapi_spec_url_only() {
+    let (_target, _manifest) = isolated_target();
     let processed = processed_with_spec_url();
     let result = generate_and_write_openapi(
         &processed,

@@ -1,11 +1,14 @@
 //! `info` arguments reach the generated document. A sidecar of
 //! `openapi_io/tests.rs`, split out to keep that file under the 1000-line cap.
 
+use super::tests::isolated_target;
 use super::*;
 use crate::router_codegen::InfoArgs;
 
 #[test]
 fn test_generate_and_write_openapi_applies_info_args() {
+    // The spec is embedded (`spec_url`), so the write goes to a temp target dir.
+    let (_target, _manifest) = isolated_target();
     let processed = ProcessedVesperaInput {
         folder_name: "routes".to_string(),
         spec_url: Some("/openapi.json".to_string()),

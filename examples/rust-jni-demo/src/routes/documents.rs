@@ -69,7 +69,10 @@ pub struct DocumentMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize, Schema)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterDocumentRequest {
-    #[schema(min_length = 1, max_length = 200)]
+    // At least one non-whitespace character, so a whitespace-only title is
+    // rejected here as `/documents/validate` rejects it (`TITLE_EMPTY`). An
+    // explicit class, not `\S`: the regex build has no `unicode-perl` classes.
+    #[schema(min_length = 1, max_length = 200, pattern = r"[^ \t\n\r\f\v]")]
     pub title: String,
     #[schema(minimum = 1, maximum = 9999)]
     pub page_count: u32,
