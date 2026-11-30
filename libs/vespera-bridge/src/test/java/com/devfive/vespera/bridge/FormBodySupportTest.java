@@ -134,6 +134,16 @@ class FormBodySupportTest {
     }
 
     @Test
+    void declaredEmptyFormBodyIsNeverRebuiltFromInjectedParameters() {
+        // A filter-injected parameter (e.g. role=admin) must not become a body the client never sent.
+        MockHttpServletRequest req = form("POST");
+        req.addParameter("role", "admin");
+        byte[] empty = new byte[0];
+        assertSame(empty, FormBodySupport.recoverConsumedBody(req, empty, 0));
+        assertSame(empty, FormBodySupport.recoverConsumedBody(consumed(req, 0), empty, 0));
+    }
+
+    @Test
     void shortBodyWithoutBodyParametersKeepsTheOriginalBytes() {
         MockHttpServletRequest req = form("POST");
         req.setQueryString("only=query");
