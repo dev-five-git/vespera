@@ -51,7 +51,7 @@ use crate::parser::schema::{
     is_chrono_time_delta_path, parameter_bounds, schema_attrs::SchemaConstraints,
     substitute_checked, wire_override::container_override_type,
 };
-use crate::schema_macro::is_extern_crate;
+use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
 pub use map_leaf::call_site_path;
@@ -477,7 +477,8 @@ fn is_user_module_path(ty: &Type) -> bool {
 /// `serde_json::Value` allowlist — bare `Value`, or any qualified path
 /// whose final segment is `Value` and which contains a `serde_json`
 /// segment somewhere (catches `serde_json::Value`, `::serde_json::Value`,
-/// and `vespera::serde_json::Value` — vespera re-exports serde_json).
+/// and `vespera::serde_json::Value` — vespera re-exports serde_json; a path
+/// rooted at `crate` / `self` / `super` is not allowlisted).
 fn is_serde_json_value_leaf(ty: &Type) -> bool {
     let Type::Path(type_path) = ty else {
         return false;
@@ -490,14 +491,19 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
     let Some(last) = segments.last() else {
         return false;
     };
+    // A `serde_json` segment under a `crate` / `self` / `super` root names this
+    // crate's own module, not the external crate (R62-MR4-L1).
+    let serde_json = !segments
+        .first()
+        .is_some_and(|root| is_crate_local_root(&root.ident.to_string()))
+        && segments.iter().any(|segment| segment.ident == "serde_json");
     // SeaORM's `JsonValue` alias of `serde_json::Value` (bare or
     // `sea_orm::JsonValue`); its `Json` alias is already a builtin ident. A
     // `JsonValue` under another path is a user type, not the alias.
     if last.ident == "JsonValue" {
         return segments.len() == 1
-            || segments
-                .iter()
-                .any(|segment| segment.ident == "sea_orm" || segment.ident == "serde_json");
+            || serde_json
+            || segments.iter().any(|segment| segment.ident == "sea_orm");
     }
     if last.ident != "Value" {
         return false;
@@ -511,8 +517,9 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
     // we don't allowlist an unrelated custom `foo::Bar::Value`.  This
     // catches `serde_json::Value` (2-segment, the canonical case),
     // `::serde_json::Value` (3-segment with leading colon stripped),
-    // and `vespera::serde_json::Value` (3-segment re-export path).
-    segments.iter().any(|segment| segment.ident == "serde_json")
+    // and `vespera::serde_json::Value` (3-segment re-export path). A
+    // `crate::serde_json::Value` is the user's own module and is not.
+    serde_json
 }
 
 #[cfg(test)]

@@ -508,6 +508,25 @@ mod tests {
         assert!(with_serde_repr_derives(&input, Some(&path)).is_none());
     }
 
+    /// R62-SMB0-BOM (pin, not a fix): a leading BOM does not move the
+    /// declarations' columns, so the first same-named enum, at the input's
+    /// position, keeps its derives. The fallback parse's columns (what
+    /// `declarations` records) and rustc's (the input's ident) both leave the
+    /// BOM out, unlike the raw-text column compares of `export_names` and
+    /// `cron_impl`, so no strip is needed here.
+    #[test]
+    fn bom_prefixed_source_matches_declarations_by_position() {
+        let source =
+            "#[derive(Serialize_repr, Schema)] #[repr(u8)] enum E { A }\nmod b { enum E { A } }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, format!("\u{feff}{source}")).unwrap();
+        let input = enum_at(source, 0);
+        let found = with_serde_repr_derives(&input, Some(&path))
+            .expect("the BOM-prefixed source still names the first enum's derives");
+        assert!(derives(&found.attrs, "Serialize_repr"));
+    }
+
     /// R23-SM1: without a reported position, same-named enums whose derives
     /// AGREE give one answer, which is copied (it is the same for each of
     /// them). Their input is also not an [`ambiguous_declaration`].

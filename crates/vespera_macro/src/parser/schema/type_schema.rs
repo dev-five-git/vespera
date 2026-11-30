@@ -644,6 +644,11 @@ mod tests {
     #[case::qualified_json_value("JsonValue", "models::JsonValue", true)]
     #[case::sea_orm_json("Json", "sea_orm::prelude::Json", false)]
     #[case::serde_json_value("Value", "serde_json::Value", false)]
+    // R62-MR4-L1: a `crate` / `self` root is this crate's own module, so a
+    // user `Value` / `Map` named through it keeps its `$ref` too.
+    #[case::crate_rooted_serde_json_value("Value", "crate::serde_json::Value", true)]
+    #[case::crate_rooted_serde_json_map("Map", "crate::serde_json::Map", true)]
+    #[case::self_rooted_serde_json_map("Map", "self::serde_json::Map", true)]
     fn known_value_schema_keeps_its_ref(
         #[case] name: &str,
         #[case] ty: &str,

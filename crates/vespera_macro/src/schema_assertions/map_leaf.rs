@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use syn::Type;
 use syn::visit::Visit;
 
-use crate::schema_macro::{file_cache, is_extern_crate};
+use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
 
 /// Whether the call-site file imports `Map` from serde_json, read on first use
 /// (a derive without a bare `Map` leaf reads no file).
@@ -88,9 +88,11 @@ pub(super) fn resolve_path_with<'a>(
 }
 
 /// `serde_json::Map` (any path through a `serde_json` segment, `vespera`
-/// re-export and the `serde_json::map::Map` module path included): documented
-/// as a JSON object by the type-schema conversion, so it is exempt like the
-/// `Value` leaf. A bare `Map` is that type only when the call-site file
+/// re-export and the `serde_json::map::Map` module path included, but not one
+/// rooted at `crate` / `self` / `super`, which names this crate's own module):
+/// documented as a JSON object by the type-schema conversion
+/// (`json_paths::is_serde_json_map_path`, the same rule), so it is exempt like
+/// the `Value` leaf. A bare `Map` is that type only when the call-site file
 /// imports it from serde_json under the same name (`use serde_json::Map;` or
 /// `use serde_json::Map as Map;`, possibly inside a `{..}` group or an inline
 /// module): otherwise it is a user type of that name
@@ -109,20 +111,13 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> boo
     } else {
         !segments
             .first()
-            .is_some_and(|root| is_crate_local(&root.ident.to_string()))
+            .is_some_and(|root| is_crate_local_root(&root.ident.to_string()))
             && segments
                 .iter()
                 .rev()
                 .skip(1)
                 .any(|segment| segment.ident == "serde_json")
     }
-}
-
-/// Whether a path root names a module of the call-site crate (`crate`, `self`,
-/// `super`): `crate::serde_json::Map` is the crate's own module, never the
-/// external crate.
-fn is_crate_local(root: &str) -> bool {
-    matches!(root, "crate" | "self" | "super")
 }
 
 /// The call-site file's crate aliases (see [`CrateAliasImport`]).
@@ -272,7 +267,7 @@ impl UseCollector {
 /// Whether a `use` path starts at `crate` / `self` / `super` (a module of this
 /// crate, see [`is_crate_local`]).
 fn crate_rooted(path: &[String]) -> bool {
-    path.first().is_some_and(|root| is_crate_local(root))
+    path.first().is_some_and(|root| is_crate_local_root(root))
 }
 
 impl<'ast> Visit<'ast> for UseCollector {
