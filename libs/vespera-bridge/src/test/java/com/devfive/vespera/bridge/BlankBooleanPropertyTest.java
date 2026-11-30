@@ -51,6 +51,22 @@ class BlankBooleanPropertyTest {
     }
 
     @Test
+    void blankHealthEnabledLetsDefaultsDisableTheIndicator() {
+        runner.withUserConfiguration(HealthProbe.class)
+                .withPropertyValues(VesperaBridgeHealthAutoConfiguration.ENABLED_PROPERTY + "=",
+                        VesperaBridgeHealthAutoConfiguration.DEFAULTS_PROPERTY + "=false")
+                .run(ctx -> assertFalse(ctx.containsBean("healthProbeMarker")));
+    }
+
+    @Test
+    void blankHealthEnabledWithDefaultsTrueStaysEnabled() {
+        runner.withUserConfiguration(HealthProbe.class)
+                .withPropertyValues(VesperaBridgeHealthAutoConfiguration.ENABLED_PROPERTY + "=",
+                        VesperaBridgeHealthAutoConfiguration.DEFAULTS_PROPERTY + "=true")
+                .run(ctx -> assertTrue(ctx.containsBean("healthProbeMarker")));
+    }
+
+    @Test
     void explicitHealthFalseStillDisables() {
         runner.withUserConfiguration(HealthProbe.class)
                 .withPropertyValues(VesperaBridgeHealthAutoConfiguration.ENABLED_PROPERTY + "=false")

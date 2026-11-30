@@ -41,8 +41,10 @@ public class VesperaBridgeHealthAutoConfiguration {
         @Override
         public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
             Environment env = context.getEnvironment();
-            if (env.containsProperty(ENABLED_PROPERTY)) {
-                return env.getProperty(ENABLED_PROPERTY, Boolean.class, Boolean.TRUE);
+            // A blank value converts to null, so blank means unset and the defaults key decides.
+            Boolean specific = env.getProperty(ENABLED_PROPERTY, Boolean.class);
+            if (specific != null) {
+                return specific;
             }
             return env.getProperty(DEFAULTS_PROPERTY, Boolean.class, Boolean.TRUE);
         }

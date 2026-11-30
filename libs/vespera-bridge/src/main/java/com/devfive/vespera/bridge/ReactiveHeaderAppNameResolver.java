@@ -1,5 +1,6 @@
 package com.devfive.vespera.bridge;
 
+import org.slf4j.LoggerFactory;
 import org.springframework.web.server.ServerWebExchange;
 
 import java.util.Collection;
@@ -30,7 +31,8 @@ public final class ReactiveHeaderAppNameResolver implements ReactiveAppNameResol
      *                    placeholder such as {@code ${VAR:}} cannot open the proxy
      */
     public ReactiveHeaderAppNameResolver(String headerName, Collection<String> exposedApps) {
-        this.selection = new AppHeaderSelection(headerName, exposedApps);
+        this.selection = new AppHeaderSelection(
+            LoggerFactory.getLogger(ReactiveHeaderAppNameResolver.class), headerName, exposedApps);
     }
 
     @Override

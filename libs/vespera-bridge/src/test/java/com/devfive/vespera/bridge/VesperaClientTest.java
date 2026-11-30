@@ -449,6 +449,39 @@ class VesperaClientTest {
         assertInstanceOf(IllegalArgumentException.class, encodeFailure);
     }
 
+    /** An InputStream body takes the blocking path; its failure is unwrapped like a byte[] one. */
+    @Test
+    void streamedAsyncFailuresReachExceptionallyUnwrapped() {
+        VesperaClient failing = new VesperaClient(new FakeTransport() {
+            @Override
+            public byte[] dispatchStreaming(byte[] header, InputStream in, OutputStream out) {
+                throw new VesperaClientException("not initialized");
+            }
+        }, null);
+        for (Executor executor : List.<Executor>of(Runnable::run, ForkJoinPool.commonPool())) {
+            Throwable failure = failing.post("/s")
+                    .body(new ByteArrayInputStream(new byte[] {1}), null)
+                    .sendAsync(executor).handle((response, e) -> e).join();
+            assertEquals(VesperaClientException.class, failure.getClass(),
+                    "bare type, not a CompletionException wrapper");
+        }
+    }
+
+    /** Cancelling the caller's future of a streamed sendAsync(executor) cancels its queued task. */
+    @Test
+    void cancellingAStreamedAsyncSendCancelsItsTask() {
+        List<Runnable> queued = new ArrayList<>();
+        Executor parked = queued::add;
+        CompletableFuture<VesperaResponse> f = client.post("/s")
+                .body(new ByteArrayInputStream(new byte[] {1}), null)
+                .sendAsync(parked);
+        assertTrue(f.cancel(true));
+        assertEquals(1, queued.size(), "the blocking send was queued on the executor");
+        queued.get(0).run();
+        assertTrue(f.isCancelled());
+        assertEquals(0, transport.requests.size(), "a cancelled queued send never reaches the transport");
+    }
+
     @Test
     void asyncDecodesTheResponse() throws Exception {
         VesperaResponse r = client.get("/x").sendAsync().get();

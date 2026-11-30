@@ -393,7 +393,10 @@ public final class VesperaRequest {
     public CompletableFuture<VesperaResponse> sendAsync(Executor executor) {
         Objects.requireNonNull(executor, "executor");
         if (bodyStream != null) {
-            return CompletableFuture.supplyAsync(this::send, executor);
+            // The blocking send is its own source: cancelling the caller's future
+            // cancels this task (not interrupted; a queued one never runs).
+            CompletableFuture<VesperaResponse> task = CompletableFuture.supplyAsync(this::send, executor);
+            return propagateCancellation(task, task);
         }
         CompletableFuture<byte[]> raw = dispatchAsync();
         return propagateCancellation(raw, raw.thenApplyAsync(VesperaRequest::decode, executor));
@@ -409,7 +412,7 @@ public final class VesperaRequest {
      * from it).
      */
     static <T> CompletableFuture<T> propagateCancellation(
-            CompletableFuture<byte[]> raw, CompletableFuture<T> decoded) {
+            CompletableFuture<?> raw, CompletableFuture<T> decoded) {
         CompletableFuture<T> out = new CompletableFuture<>();
         decoded.whenComplete((value, failure) -> {
             if (failure == null) {

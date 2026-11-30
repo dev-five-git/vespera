@@ -213,7 +213,8 @@ class CurrentUserTest {
             self = CurrentUser.SYSTEM.userNameLookup();
         }
         UserPrincipal probeOwner = CurrentUser.SYSTEM.tmpdirProbeOwner();
-        if (CurrentUser.trustedTmpdir(tmp, self)) {
+        boolean tmpdirTrusted = CurrentUser.trustedTmpdir(tmp, self);
+        if (tmpdirTrusted) {
             // The probe is owned like any file this process creates under the temp directory. That
             // can differ from the process identity (on Windows an elevated token's default owner
             // is BUILTIN\Administrators), so compare it with fileOwner, not self.
@@ -222,7 +223,13 @@ class CurrentUserTest {
             assertNull(probeOwner);
         }
         CurrentUser.resetCache();
-        assertEquals(fileOwner, VesperaNativeLoader.currentUser());
+        // The identity the production chain derives on this path: the process owner when known
+        // (Linux), else the probe owner when java.io.tmpdir is trusted, else the user-name lookup.
+        // Only the trusted probe is the file owner; an untrusted temp dir answers the user-name
+        // lookup, which can differ from fileOwner (an elevated Windows token).
+        UserPrincipal expected = process != null ? process
+                : tmpdirTrusted ? fileOwner : CurrentUser.SYSTEM.userNameLookup();
+        assertEquals(expected, VesperaNativeLoader.currentUser());
     }
 
     @Test

@@ -703,9 +703,12 @@ first, then each body frame at its final offset) — no intermediate
 response `Vec`.  To be precise about what remains: one plain native
 memcpy on the request side (axum requires owned request bytes) plus
 the per-frame body copies; `422` responses are materialised internally
-to keep `validation_errors` hoisted in the wire header.  Measured at
-**1.4–3.4× per round-trip** versus `dispatchBytes` depending on
-payload size.
+to keep `validation_errors` hoisted in the wire header.  Measured on the
+tiny `/health` round-trip: `direct_pooled` 2,349 ns/op versus
+`sync_dispatch_bytes` 2,930 ns/op (~1.25×) in
+[`docs/jni-before-after-2026-06-11.md`](docs/jni-before-after-2026-06-11.md),
+and ~2,200 versus ~3,200 ns (~1.45×) in the dispatch-mode table above.
+The repository has no larger-payload measurement of this path.
 
 Contract:
 - Both buffers MUST be direct (`ByteBuffer.allocateDirect`); heap
