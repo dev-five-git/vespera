@@ -1,0 +1,13 @@
+{
+  "changes": {
+    "crates/vespera/Cargo.toml": "Patch",
+    "crates/vespera_core/Cargo.toml": "Patch",
+    "crates/vespera_macro/Cargo.toml": "Patch",
+    "crates/vespera_inprocess/Cargo.toml": "Patch",
+    "crates/vespera_jni/Cargo.toml": "Patch",
+    "libs/vespera-bridge/build.gradle.kts": "Patch",
+    "libs/vespera-bridge-gradle-plugin/build.gradle.kts": "Patch"
+  },
+  "note": "schema macro round 60: a DTO container default fills a skipped relation_adapters field without requiring Default on its type; a nested repeated/optional multipart shape test now also rejects unrelated compile errors",
+  "date": "2026-11-30T00:00:00.000Z"
+}

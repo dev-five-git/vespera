@@ -16,11 +16,15 @@ use syn::spanned::Spanned;
 use super::field_attrs::field_cfgs;
 
 /// Whether serde's derive fills the field with `Default::default()`: some plain
-/// `serde(..)` item of `attrs` is `skip` / `skip_deserializing` / a bare
-/// `default`, and no plain item is `default = "path"` (serde calls that path
-/// instead, whatever else the field says; R59-SM5-H1). A `cfg_attr`-wrapped item
-/// is not read here.
-fn serde_defaults(attrs: &[syn::Attribute]) -> bool {
+/// `serde(..)` item of `attrs` is a bare `default`, or `skip` /
+/// `skip_deserializing` when the owner has no container default; no plain item
+/// is `default = "path"` (serde calls that path instead, whatever else the field
+/// says; R59-SM5-H1). A `cfg_attr`-wrapped item is not read here.
+///
+/// With a container `default` (`container_default`) serde fills a skipped field
+/// from `__default.<field>` instead, so only a field-level bare `default` (which
+/// wins over the container) still calls `Default::default()` (R60-SM5-L1).
+fn serde_defaults(attrs: &[syn::Attribute], container_default: bool) -> bool {
     let items: Vec<syn::Meta> = attrs
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
@@ -36,8 +40,9 @@ fn serde_defaults(attrs: &[syn::Attribute]) -> bool {
     !names_path
         && items.iter().any(|meta| {
             matches!(meta, syn::Meta::Path(path)
-                if path.is_ident("skip_deserializing") || path.is_ident("default")
-                    || path.is_ident("skip"))
+                if path.is_ident("default")
+                    || (!container_default
+                        && (path.is_ident("skip_deserializing") || path.is_ident("skip"))))
         })
 }
 
@@ -45,13 +50,16 @@ fn serde_defaults(attrs: &[syn::Attribute]) -> bool {
 /// serde fills it with `Default::default()`. The check is one function, named
 /// after the owner and the field, carrying the field's `cfg`s, and spanned on
 /// `ty` so rustc points at the user's type when it is not `Default`.
+/// `container_default` is whether the owner's `Deserialize` has a container
+/// `default` (see [`serde_defaults`]).
 pub(super) fn default_check(
     owner: &syn::Ident,
     name: &syn::Ident,
     attrs: &[syn::Attribute],
     ty: &TokenStream,
+    container_default: bool,
 ) -> Option<TokenStream> {
-    if !serde_defaults(attrs) {
+    if !serde_defaults(attrs, container_default) {
         return None;
     }
     let cfgs = field_cfgs(attrs);
@@ -82,6 +90,23 @@ mod tests {
             field.ident.as_ref().unwrap(),
             &field.attrs,
             &quote!(#ty),
+            false,
+        )
+        .map(|tokens| tokens.to_string())
+    }
+
+    /// The same field under a container `default` (R60-SM5-L1).
+    fn field_check_with_container_default(source: &str) -> Option<String> {
+        let item: syn::ItemStruct =
+            syn::parse_str(&format!("struct Owner {{ {source} }}")).unwrap();
+        let field = item.fields.iter().next().unwrap();
+        let ty = &field.ty;
+        default_check(
+            &syn::Ident::new("Proxy", proc_macro2::Span::call_site()),
+            field.ident.as_ref().unwrap(),
+            &field.attrs,
+            &quote!(#ty),
+            true,
         )
         .map(|tokens| tokens.to_string())
     }
@@ -122,6 +147,25 @@ mod tests {
         ] {
             assert!(field_check(source).is_none(), "{source}");
         }
+    }
+
+    /// R60-SM5-L1: under a container `default` a `skip` / `skip_deserializing`
+    /// field is filled from the container's value, so it needs no `Default`;
+    /// a field-level bare `default` still wins over the container and gets one.
+    #[test]
+    fn container_default_drops_the_check_of_skipped_fields_only() {
+        for source in [
+            "#[serde(skip)] pub secret: Secret",
+            "#[serde(skip_deserializing)] pub secret: Secret",
+        ] {
+            assert!(
+                field_check_with_container_default(source).is_none(),
+                "{source}"
+            );
+        }
+        let check =
+            field_check_with_container_default("#[serde(default)] pub secret: Secret").unwrap();
+        assert!(check.contains("assert_default :: < Secret >"), "{check}");
     }
 
     /// The check keeps the field's `cfg`, so a compiled-out field has none.

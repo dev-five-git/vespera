@@ -361,8 +361,13 @@ fn explicit_adapter_model_type(
 
 /// One [`default_check`] per field the proxy's `Deserialize` fills with
 /// `Default::default()`: a Serialize-only adapter never had to provide `Default`
-/// for it (R58-SM3-L1).
-fn default_checks(fields: &[&syn::Field], proxy_ident: &syn::Ident) -> Vec<TokenStream> {
+/// for it (R58-SM3-L1). `container_default` is whether the DTO carries a
+/// container `default` (R60-SM5-L1).
+fn default_checks(
+    fields: &[&syn::Field],
+    proxy_ident: &syn::Ident,
+    container_default: bool,
+) -> Vec<TokenStream> {
     fields
         .iter()
         .filter_map(|field| {
@@ -372,6 +377,7 @@ fn default_checks(fields: &[&syn::Field], proxy_ident: &syn::Ident) -> Vec<Token
                 field.ident.as_ref()?,
                 &field.attrs,
                 &quote!(#ty),
+                container_default,
             )
         })
         .collect()
@@ -425,7 +431,7 @@ fn deserialize_items(
     let default_attr = default_items
         .is_some()
         .then(|| quote! { #[serde(default)] });
-    let checks = default_checks(fields, proxy_ident);
+    let checks = default_checks(fields, proxy_ident, serde.default.is_some());
     let proxy = quote! {
         #[derive(serde::Deserialize)]
         #(#proxy_attrs)*
@@ -559,3 +565,5 @@ mod tests_round58;
 
 #[cfg(test)]
 mod tests_round59;
+#[cfg(test)]
+mod tests_round60;

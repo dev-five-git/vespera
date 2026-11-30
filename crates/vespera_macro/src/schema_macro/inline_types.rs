@@ -378,7 +378,7 @@ pub fn generate_inline_type_definition(inline_type: &InlineRelationType) -> Toke
     let default_checks: Vec<TokenStream> = inline_type
         .fields
         .iter()
-        .filter_map(|f| default_check(type_name, &f.name, &f.attrs, &f.ty))
+        .filter_map(|f| default_check(type_name, &f.name, &f.attrs, &f.ty, false))
         .collect();
 
     quote! {
