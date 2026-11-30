@@ -88,6 +88,11 @@ pub(super) fn converge(name: &str, metadata: &StructMetadata) -> bool {
     let Some(module) = storage_module_path(metadata) else {
         return false;
     };
+    // A module that still declares the name more than once has no single
+    // variant the edit can be the one of (R65-SM0-1): the duplicate error.
+    if super::stale::declared_more_than_once_in_module(metadata) {
+        return false;
+    }
     let mut variants = VARIANTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -98,11 +103,16 @@ pub(super) fn converge(name: &str, metadata: &StructMetadata) -> bool {
     else {
         return false;
     };
+    // The other modules' variants must hold the new definition, and there
+    // must be one: the displaced variant of this module is not compared with
+    // the item that replaces it.
     entries.retain(|(defined_in, _)| *defined_in != module);
+    let others_agree = !entries.is_empty()
+        && entries
+            .iter()
+            .all(|(_, other)| other.definition == metadata.definition);
     entries.push((module, metadata.clone()));
-    entries
-        .iter()
-        .all(|(_, other)| other.definition == metadata.definition)
+    others_agree
 }
 
 /// The variant of `name` defined in `module`, when same-named items of
@@ -360,5 +370,38 @@ mod tests {
         // the path to write (R24-SM2-F1), not read from the storage's last variant.
         let error = generate("crate").unwrap_err().to_string();
         assert!(error.contains("crate::second::Page"), "{error}");
+    }
+
+    /// R65-SM0-1: two identical `Dup` items of one module (in two fn bodies)
+    /// and a third that differs. The module still declares `Dup` twice, so the
+    /// third is the duplicate-name error; it used to be accepted, because the
+    /// displaced variant was compared with the item replacing it.
+    #[test]
+    fn third_differing_item_of_one_module_is_a_duplicate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lib = dir.path().join("src").join("lib.rs");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(
+            &lib,
+            "mod a {\n    fn f1() {\n        struct Dup { x: i32 }\n    }\n    fn f2() {\n        struct Dup { x: i32 }\n    }\n    fn f3() {\n        struct Dup { y: u8 }\n    }\n}\n",
+        )
+        .unwrap();
+        let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        bump_epoch();
+        let item = |line: usize, definition: &str| StructMetadata {
+            source_identity: Some(format!("{}::Dup@{line}:15", lib.display())),
+            ..StructMetadata::new("Dup".to_string(), definition.to_string())
+        };
+        let same = "struct Dup { x: i32 }";
+        assert!(super::super::register_schema("Dup".to_string(), item(3, same)).is_ok());
+        assert!(super::super::register_schema("Dup".to_string(), item(6, same)).is_ok());
+        assert!(
+            super::super::register_schema("Dup".to_string(), item(9, "struct Dup { y: u8 }"))
+                .is_err()
+        );
+        assert_eq!(
+            super::super::current_crate_schemas()["Dup"].definition,
+            same
+        );
     }
 }

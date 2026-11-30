@@ -359,6 +359,75 @@ fn explicit_adapter_model_type(
     related_model_type_from_schema_path(&rel_info.schema_path).ok_or_else(|| syn::Error::new_spanned(adapter_name, format!("schema_type!: relation field `{field_name}` explicitly requested adapter `{dto_name}`, but the related model type could not be resolved from its schema path")))
 }
 
+/// The module and the struct of the related model `model_ty` names, read from
+/// the crate's module tree; `None` when the tree does not hold it.
+fn related_model_struct(model_ty: &syn::Type) -> Option<(Vec<String>, syn::ItemStruct)> {
+    use crate::schema_macro::module_scope::{
+        Resolved, module_items, resolve_name, struct_in_items,
+    };
+    let syn::Type::Path(path) = model_ty else {
+        return None;
+    };
+    let names: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
+        .collect();
+    let call_site = crate::schema_macro::call_site_module().unwrap_or_default();
+    let Resolved::Path(mut module) = resolve_name(&names, &call_site) else {
+        return None;
+    };
+    let name = module.pop()?;
+    let model: syn::ItemStruct =
+        syn::parse_str(&struct_in_items(&module_items(&module)?, &name)?).ok()?;
+    Some((module, model))
+}
+
+/// Refuses an adapter whose `From<Model>` reads a DTO field the related model
+/// does not have, or one the call site cannot read (R65-SM3-B3-L1): the
+/// generated `source.field` would be a raw E0609 / E0616 inside the macro
+/// output. A related model the module tree does not hold is left to rustc.
+fn check_model_fields(
+    field_name: &str,
+    adapter_name: &syn::Ident,
+    dto_name: &str,
+    model_ty: &syn::Type,
+    fields: &[&syn::Field],
+) -> syn::Result<()> {
+    let Some((module, model)) = related_model_struct(model_ty) else {
+        return Ok(());
+    };
+    let call_site = crate::schema_macro::call_site_module();
+    // `named_fields` admits named fields only, so every field has an ident.
+    for ident in fields.iter().filter_map(|field| field.ident.as_ref()) {
+        let model_field = model.fields.iter().find(|model_field| {
+            !crate::schema_macro::cfg_eval::compiled_out(&model_field.attrs)
+                && model_field.ident.as_ref() == Some(ident)
+        });
+        let problem = match model_field {
+            None => format!("has no field `{ident}`"),
+            Some(model_field)
+                if !crate::schema_macro::module_scope::readable_from(
+                    &model_field.vis,
+                    &module,
+                    call_site.as_deref(),
+                ) =>
+            {
+                format!("has a field `{ident}` that is not readable from this module")
+            }
+            Some(_) => continue,
+        };
+        return Err(syn::Error::new_spanned(
+            adapter_name,
+            format!(
+                "schema_type!: relation field `{field_name}` adapter `{dto_name}` reads `{ident}` from the related model, which {problem}; make the adapter's field a field of the model, or declare the adapter in the model's module"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// One [`default_check`] per field the proxy's `Deserialize` fills with
 /// `Default::default()`: a Serialize-only adapter never had to provide `Default`
 /// for it (R58-SM3-L1). `container_default` is whether the DTO carries a
@@ -506,6 +575,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
         }
     });
     let model_ty = explicit_adapter_model_type(field_name, adapter_name, &dto_name, rel_info)?;
+    check_model_fields(field_name, adapter_name, &dto_name, &model_ty, &fields)?;
     let from_model_assignments = field_assignments(&fields, &quote! { source }, true);
     let (deserialize_body, proxy_items) =
         deserialize_items(dto_ident, &proxy_ident, &fields, &dto_serde(&dto_struct));
@@ -567,3 +637,5 @@ mod tests_round58;
 mod tests_round59;
 #[cfg(test)]
 mod tests_round60;
+#[cfg(test)]
+mod tests_round65;

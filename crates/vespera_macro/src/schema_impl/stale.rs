@@ -366,6 +366,20 @@ pub(super) fn left_its_module(existing: &StructMetadata) -> bool {
     left(existing, Scope::Module)
 }
 
+/// Whether the inline module `metadata` is registered from declares its name
+/// more than once (active under the build's `#[cfg]`s): a same-named item
+/// beside it, so no one variant of that module is the item (R65-SM0-1).
+pub(super) fn declared_more_than_once_in_module(metadata: &StructMetadata) -> bool {
+    metadata.source_identity.as_deref().is_some_and(|identity| {
+        file_and_ident(identity).is_some_and(|(file, ident)| {
+            let path = Path::new(file);
+            let chain = module_chain(path, line_of(identity));
+            crate::schema_macro::file_cache::get_parsed_file(path)
+                .is_some_and(|parsed| declared_in_module(&parsed.items, &chain, ident) > 1)
+        })
+    })
+}
+
 fn left(existing: &StructMetadata, scope: Scope) -> bool {
     let Some(identity) = existing.source_identity.as_deref() else {
         return false;

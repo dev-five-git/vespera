@@ -20,7 +20,7 @@ pub struct Source {
     #[sea_orm(default_value = "5")]
     pub seeded: i32,
     #[sea_orm(default_value = "7")]
-    #[schema(default = 9)]
+    #[schema(default = 7)]
     pub overridden: i32,
     #[cfg_attr(feature = "x", schema(maximum = 3), sea_orm(indexed))]
     pub plain: bool,

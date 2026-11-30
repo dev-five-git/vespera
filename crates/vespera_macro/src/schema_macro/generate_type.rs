@@ -707,7 +707,6 @@ pub fn generate_schema_type_code(
         &source_type_name,
     )?;
     let emitted = checks::emitted_source_names(&field_mappings);
-    checks::check_serde_paths(&parsed_struct.fields, &emitted, &source_module_path)?;
     checks::check_transparent(&parsed_struct.attrs, input, live_fields)?;
     let peer_context = PeerContext {
         source_fields: &source_field_names,
@@ -717,6 +716,7 @@ pub fn generate_schema_type_code(
         dropped: &dropped,
         wrapped: &wrapped_fields,
     };
+    checks::check_serde_paths(&parsed_struct.fields, &peer_context, &source_module_path)?;
     check_garde_peers(&garde_peer_refs, &peer_context, &at)?;
     // Add new fields from `add` parameter
     let add_garde_skip = any_garde.then(|| quote! { #[garde(skip)] });

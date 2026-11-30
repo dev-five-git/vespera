@@ -38,10 +38,37 @@ pub(super) fn wrapped_fields(
         .iter()
         .filter_map(|field| field.ident.as_ref().map(|ident| (field, ident)))
         .map(|(field, ident)| (field, strip_raw_prefix_owned(ident.to_string())))
+        // A `#[cfg]`-removed field is never emitted: a same-named live twin is
+        // not wrapped by it (R65-SM2-L1).
         .filter(|(field, name)| {
             let (option, relation) = (is_option_type(&field.ty), is_live_relation(field));
-            should_wrap_in_option(name, partial_all, partial_set, option, relation)
+            !compiled_out(&field.attrs)
+                && should_wrap_in_option(name, partial_all, partial_set, option, relation)
         })
         .map(|(_, name)| name)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R65-SM2-L1: a `#[cfg]`-removed `owner: String` that `partial` would wrap
+    /// does not wrap the live `owner: Option<String>` beside it, whose garde
+    /// `matches(owner)` then compares plain options. Only the live twin counts.
+    #[test]
+    fn removed_wrapped_twin_does_not_wrap_the_live_one() {
+        let source: syn::ItemStruct = syn::parse_quote! {
+            pub struct Model {
+                #[cfg(any())]
+                pub owner: String,
+                #[cfg(all())]
+                pub owner: Option<String>,
+                pub name: String,
+            }
+        };
+        let partial_set = HashSet::from(["owner".to_string(), "name".to_string()]);
+        let wrapped = wrapped_fields(&source.fields, false, &partial_set);
+        assert_eq!(wrapped, HashSet::from(["name".to_string()]));
+    }
 }

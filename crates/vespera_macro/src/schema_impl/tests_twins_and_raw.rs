@@ -189,3 +189,37 @@ fn raw_identifier_struct_with_explicit_name_aliases_unrawed_ident() {
     assert_eq!(metadata.name, "TypeDto");
     assert_eq!(metadata.rust_ident.as_deref(), Some("type"));
 }
+
+/// R65-SM0-2: a platform twin pair of the struct's own inline module resolves
+/// to nothing. The module tree used to be searched next and descended into the
+/// first `mod inner` (`cfg(unix)`, 10), where the documented default on
+/// Windows is nothing at all.
+#[test]
+fn platform_module_twins_do_not_resolve_through_the_module_tree() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let lib = dir.path().join("src").join("lib.rs");
+    std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    let source = "#[cfg(unix)]\nmod inner {\n    pub struct Page { #[serde(default = \"limit\")] pub count: i64 }\n    pub fn limit() -> i64 { 10 }\n}\n#[cfg(windows)]\nmod inner {\n    pub fn limit() -> i64 { 100 }\n}\n";
+    std::fs::write(&lib, source).unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+
+    let file = syn::parse_file(source).unwrap();
+    let page = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Mod(module) if module.ident == "inner" => module.content.as_ref(),
+            _ => None,
+        })
+        .and_then(|(_, items)| {
+            items.iter().find_map(|item| match item {
+                syn::Item::Struct(item) if item.ident == "Page" => Some(item.clone()),
+                _ => None,
+            })
+        })
+        .unwrap();
+    let input: syn::DeriveInput = page.into();
+    let defaults = extract_field_defaults_from_path(&input, &lib);
+    assert_eq!(defaults.get("count"), None);
+}
