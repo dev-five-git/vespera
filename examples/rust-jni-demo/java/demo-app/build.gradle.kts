@@ -10,7 +10,7 @@ plugins {
     // GraalVM native image, opt-in: `./gradlew -PnativeImage :demo-app:nativeCompile`
     // with GraalVM for JDK 25 as JAVA_HOME. Applied (below) only with -PnativeImage,
     // so the regular JVM build and the E2E suite never run Spring AOT. The version is
-    // the one Spring Boot 4.1 manages. CI: .github/workflows/native-image.yml.
+    // the one Spring Boot 4.2 manages. CI: .github/workflows/native-image.yml.
     id("org.graalvm.buildtools.native") version "1.1.20" apply false
     // ───────────────────────────────────────────────────────────────────
     // Vespera bridge plugin — auto-wires:

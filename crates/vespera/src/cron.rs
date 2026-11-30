@@ -9,7 +9,9 @@
 //!   checked at compile time).  Daylight-saving transitions follow croner:
 //!   a fixed-time job whose time falls into a spring-forward gap runs right
 //!   after the gap (a 02:30 job runs at 03:00 when 02:00 jumps to 03:00),
-//!   and runs once in a fall-back overlap (at the first 01:30).
+//!   and runs once in a fall-back overlap (at the first 01:30).  The first
+//!   valid time after a gap counts only if it still matches the job's day,
+//!   month and year fields (a gap ending at midnight can skip a whole day).
 //! - **Overlap.** By default ([`Overlap::Allow`]) every tick starts a run, so
 //!   a slow job may overlap itself.  `overlap = "skip"` ([`Overlap::Skip`])
 //!   skips — and logs — a tick while the previous run is still going.
