@@ -75,3 +75,35 @@ fn malformed_nested_configuration_reports_the_specific_field_error(
 
     assert_eq!(error.to_string(), expected);
 }
+
+#[rstest]
+#[case::api_key_header_with_space(
+    quote::quote!(security_schemes = [{ name = "k", type = "apiKey", header_name = "X API Key", in = "header" }]),
+    "vespera! macro: security scheme `k` has invalid `header_name` \"X API Key\"; it must be an RFC 9110 token (letters, digits, and !#$%&'*+-.^_`|~)"
+)]
+#[case::api_key_cookie_with_colon(
+    quote::quote!(security_schemes = [{ name = "k", type = "apiKey", header_name = "X:Key", in = "cookie" }]),
+    "vespera! macro: security scheme `k` has invalid `header_name` \"X:Key\"; it must be an RFC 9110 token (letters, digits, and !#$%&'*+-.^_`|~)"
+)]
+#[case::http_scheme_with_space(
+    quote::quote!(security_schemes = [{ name = "b", type = "http", scheme = "Bear er" }]),
+    "vespera! macro: security scheme `b` has invalid `scheme` \"Bear er\"; it must be an RFC 9110 token (letters, digits, and !#$%&'*+-.^_`|~)"
+)]
+fn security_tokens_reject_values_no_client_can_send(
+    #[case] tokens: proc_macro2::TokenStream,
+    #[case] expected: &str,
+) {
+    let error = syn::parse2::<AutoRouterInput>(tokens)
+        .err()
+        .expect("fixture must be rejected");
+
+    assert_eq!(error.to_string(), expected);
+}
+
+#[rstest]
+#[case::query_key_with_space(quote::quote!(security_schemes = [{ name = "k", type = "apiKey", header_name = "api key", in = "query" }]))]
+#[case::header_token(quote::quote!(security_schemes = [{ name = "k", type = "apiKey", header_name = "X-API.Key_1", in = "header" }]))]
+#[case::http_token(quote::quote!(security_schemes = [{ name = "b", type = "http", scheme = "Bearer" }]))]
+fn valid_security_tokens_and_query_keys_are_accepted(#[case] tokens: proc_macro2::TokenStream) {
+    assert!(syn::parse2::<AutoRouterInput>(tokens).is_ok());
+}

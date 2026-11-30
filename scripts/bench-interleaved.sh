@@ -54,7 +54,10 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 # A work dir this script created (no WORK_DIR) is removed on exit: it holds
 # two release target dirs (several GB). A caller-supplied WORK_DIR is kept.
 if [ -n "${WORK_DIR:-}" ]; then
-  work=$WORK_DIR
+  # Absolute at once: the steps below run from other directories (`cd` in
+  # subshells, `git -C`), so a relative WORK_DIR would resolve against each.
+  mkdir -p "$WORK_DIR"
+  work=$(cd "$WORK_DIR" && pwd)
   owned_work=
 else
   work=$(mktemp -d)

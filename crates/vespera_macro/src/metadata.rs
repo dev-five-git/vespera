@@ -234,10 +234,14 @@ pub struct CollectedMetadata {
     /// documented (see `collector::test_scope`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_only_routes: Vec<TestOnlyRoute>,
-    /// Production twins of stored test-only routes (same fn name, any method or
-    /// signature; `#[cfg(not(test))]` beside `#[cfg(test)]`): documented in place of the
-    /// test-only entry (see `collector::test_scope::documented_view`), never
-    /// mounted, because this build compiled their fn out.
+    /// Documented routes that `routes` does not hold: production twins of stored
+    /// test-only routes (same fn name, any method or signature;
+    /// `#[cfg(not(test))]` beside `#[cfg(test)]`), documented in place of the
+    /// test-only entry (see `collector::test_scope::documented_view`) and never
+    /// mounted, because a test build compiled their fn out; and the
+    /// `#[cfg(not(test))]`-only routes of a slow-path file (see
+    /// `collector::not_test_twin_routes`), which a build that compiles them in
+    /// mounts through `cfg_routes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documented_twins: Vec<RouteMetadata>,
 }

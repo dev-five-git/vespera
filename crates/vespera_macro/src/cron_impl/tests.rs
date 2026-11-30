@@ -437,6 +437,34 @@ fn test_inline_module_of_without_a_readable_file(#[case] file: Option<&str>) {
     assert_eq!(inline_module_of(file, "tick", at), None);
 }
 
+/// A file with no `mod` is all top-level, but the name must really start at
+/// `at`: a `#[cron]` whose name is not in the file (an unsaved buffer that
+/// differs from the disk file) is not placed at file level (R60-MR1-L1).
+#[rstest::rstest]
+#[case::named_at_position("pub async fn tick() {}\n", 1, 13, "tick", Some(""))]
+#[case::raw_named_at_position("pub async fn r#match() {}\n", 1, 13, "match", Some(""))]
+#[case::other_name_at_position("pub async fn tick() {}\n", 1, 13, "tock", None)]
+#[case::name_is_a_prefix("pub async fn ticker() {}\n", 1, 13, "tick", None)]
+#[case::wrong_line("\npub async fn tick() {}\n", 1, 13, "tick", None)]
+#[case::past_the_end("pub async fn tick() {}\n", 1, 99, "tick", None)]
+#[case::line_zero("pub async fn tick() {}\n", 0, 13, "tick", None)]
+fn test_inline_module_of_mod_free_file_names_the_function(
+    #[case] content: &str,
+    #[case] line: usize,
+    #[case] column: usize,
+    #[case] fn_name: &str,
+    #[case] expected: Option<&str>,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("flat.rs");
+    std::fs::write(&file, content).unwrap();
+    let at = LineColumn { line, column };
+    assert_eq!(
+        inline_module_of(Some(&file.display().to_string()), fn_name, at).as_deref(),
+        expected
+    );
+}
+
 #[test]
 fn test_inline_module_of_unparsable_file() {
     let dir = tempfile::TempDir::new().unwrap();
