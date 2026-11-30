@@ -243,6 +243,13 @@ pub fn is_extern_crate(name: &str) -> bool {
     })
 }
 
+/// Whether a path root names a module of the call-site crate (`crate`, `self`,
+/// `super`): `crate::serde_json::Map` is the crate's own module, never the
+/// external crate. Every serde_json / sea_orm classification checks it first.
+pub fn is_crate_local_root(root: &str) -> bool {
+    matches!(root, "crate" | "self" | "super")
+}
+
 /// The absolute (`crate::..`) module path of a written module path:
 /// `crate::a` as is, `self::a` / `super::a` relative to the call-site
 /// module (when known), a first segment the call-site module imports or

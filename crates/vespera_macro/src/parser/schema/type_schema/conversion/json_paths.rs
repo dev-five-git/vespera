@@ -11,15 +11,35 @@ use syn::{Type, ext::IdentExt};
 use vespera_core::schema::AdditionalProperties;
 
 use super::parse_type_to_schema_ref;
+use crate::schema_macro::is_crate_local_root;
+
+/// Whether a `serde_json` segment qualifies `path` (one before its last
+/// segment). A `crate` / `self` / `super` root names a module of the call-site
+/// crate, so `crate::serde_json::Map` is the user's own type, never serde_json's
+/// (R62-MR4-L1; `schema_assertions/map_leaf.rs` classifies it the same way).
+fn through_serde_json(path: &syn::Path) -> bool {
+    let crate_rooted = path
+        .segments
+        .first()
+        .is_some_and(|root| is_crate_local_root(&root.ident.to_string()));
+    !crate_rooted
+        && path
+            .segments
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|segment| segment.ident.unraw() == "serde_json")
+}
 
 /// `Map` through a `serde_json` segment anywhere before it (`serde_json::Map`,
 /// `vespera::serde_json::Map`, `::serde_json::Map`, and the `serde_json::map::Map`
-/// module path): the object type, whose members are the value type `V` of
-/// `Map<String, V>`. A bare `Map` (the `use serde_json::Map;` spelling) is the
-/// same object type unless it names a known component schema, as the bare
-/// `Value` of [`is_json_value_path`] does. Here a bare `Map` is not checked for
-/// its import: the derive's `Schema` assertion rejects an unimported `Map`
-/// before the conversion sees it (`schema_assertions/map_leaf.rs`).
+/// module path; a `crate` / `self` / `super` root does not count): the object
+/// type, whose members are the value type `V` of `Map<String, V>`. A bare `Map`
+/// (the `use serde_json::Map;` spelling) is the same object type unless it names
+/// a known component schema, as the bare `Value` of [`is_json_value_path`]
+/// does. Here a bare `Map` is not checked for its import: the derive's `Schema`
+/// assertion rejects an unimported `Map` before the conversion sees it
+/// (`schema_assertions/map_leaf.rs`).
 pub(super) fn is_serde_json_map_path(
     path: &syn::Path,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
@@ -34,17 +54,13 @@ pub(super) fn is_serde_json_map_path(
     if path.segments.len() == 1 {
         return !known_schemas.contains("Map");
     }
-    path.segments
-        .iter()
-        .rev()
-        .skip(1)
-        .any(|segment| segment.ident.unraw() == "serde_json")
+    through_serde_json(path)
 }
 
 /// `serde_json::Value` under any of its names:
 ///
 /// - `Value` through a `serde_json` segment (`serde_json::Value`,
-///   `vespera::serde_json::Value`);
+///   `vespera::serde_json::Value`; not `crate::serde_json::Value`);
 /// - SeaORM's aliases `Json` (`sea_orm::prelude::Json`) and `JsonValue`
 ///   (`sea_orm::JsonValue`), qualified or not — but only WITHOUT generic
 ///   arguments: `Json<T>` is axum's body wrapper, not a JSON value;
@@ -60,9 +76,12 @@ pub(super) fn is_json_value_path(
     if !(alias || last.ident.unraw() == "Value") || !last.arguments.is_none() {
         return false;
     }
-    let qualified = path.segments.iter().any(|segment| {
-        segment.ident.unraw() == "serde_json" || (alias && segment.ident.unraw() == "sea_orm")
-    });
+    let qualified = through_serde_json(path)
+        || (alias
+            && path
+                .segments
+                .iter()
+                .any(|segment| segment.ident.unraw() == "sea_orm"));
     qualified
         || ((alias || path.segments.len() == 1)
             && !known_schemas.contains(last.ident.unraw().to_string().as_str()))

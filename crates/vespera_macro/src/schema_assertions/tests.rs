@@ -345,6 +345,25 @@ fn last_segment_not_value_is_not_allowlisted() {
     assert!(!is_serde_json_value_leaf(&parse_ty("serde_json::Map")));
 }
 
+/// R62-MR4-L1: a `serde_json` segment under `crate` / `self` / `super` is this
+/// crate's own module, so its `Value` (and SeaORM-style `JsonValue`) keeps its
+/// `Schema` assertion, while the external spellings stay allowlisted.
+#[test]
+fn crate_rooted_serde_json_value_is_not_allowlisted() {
+    for src in [
+        "crate::serde_json::Value",
+        "self::serde_json::Value",
+        "super::serde_json::Value",
+        "crate::serde_json::JsonValue",
+    ] {
+        assert!(!is_serde_json_value_leaf(&parse_ty(src)), "{src}");
+    }
+    assert!(is_serde_json_value_leaf(&parse_ty(
+        "vespera::serde_json::Value"
+    )));
+    assert!(is_serde_json_value_leaf(&parse_ty("sea_orm::JsonValue")));
+}
+
 #[test]
 fn serde_json_allowlist_rejects_non_path_and_empty_path_types() {
     assert!(!is_serde_json_value_leaf(&parse_ty("&Value")));

@@ -5,7 +5,6 @@ mod lookup;
 
 pub use fk::{find_fk_column_from_target_entity, names_other_crate};
 pub use lookup::LookupError;
-pub use lookup::is_extern_crate;
 pub use lookup::{
     call_site_definition, call_site_module, call_site_module_snapshot, collect_rs_files_recursive,
     find_model_from_schema_path, find_struct_from_path_detailed, find_struct_from_schema_path,
@@ -14,6 +13,7 @@ pub use lookup::{
 };
 #[cfg(test)]
 pub use lookup::{find_struct_from_path, set_test_call_site_module};
+pub use lookup::{is_crate_local_root, is_extern_crate};
 
 #[cfg(test)]
 mod schema_type_lookup_tests {

@@ -308,6 +308,26 @@ fn serde_json_map_documents_its_value_type() {
     assert!(take_materialized().is_empty(), "no component for a builtin");
 }
 
+/// R62-MR4-L1: a `crate` / `self` / `super` rooted `serde_json` segment is this
+/// crate's own module, so `Map` / `Value` through it is the user's type (a
+/// `$ref` to the known schema), never the JSON object / any-value schema.
+#[test]
+fn crate_rooted_serde_json_names_a_user_type() {
+    take_materialized();
+    let known: HashSet<String> = HashSet::from(["Map".to_string(), "Value".to_string()]);
+    let defs: HashMap<String, String> = HashMap::new();
+    for src in [
+        "crate::serde_json::Map<String, u8>",
+        "self::serde_json::Map",
+        "super::serde_json::Value",
+        "crate::serde_json::Value",
+    ] {
+        let ty: Type = syn::parse_str(src).unwrap();
+        let schema_ref = parse_type_to_schema_ref(&ty, &known, &defs);
+        assert!(matches!(schema_ref, SchemaRef::Ref(_)), "{src}");
+    }
+}
+
 /// A use site that omits a defaulted parameter (`Page<User>` for `Page<T, M =
 /// Meta>`) is the instance that spells it (`Page<User, Meta>`): one component,
 /// named with the default filled in (`Page_User_Meta`), never a second one.
