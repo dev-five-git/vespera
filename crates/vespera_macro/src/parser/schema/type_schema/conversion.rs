@@ -34,6 +34,7 @@ use schema_def::{
     SchemaDef, const_argument_exprs, parse_schema_def, ref_override_of, schema_name_of,
     substitute_const_type, type_argument_types,
 };
+pub use schema_def::{attribute_types, rewrite_attribute_types};
 mod json_paths;
 use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_members};
 mod time_schemas;

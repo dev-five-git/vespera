@@ -309,6 +309,38 @@ fn leaf_pairs_carry_the_final_path_ident() {
     assert_eq!(leaves[0].1, "User");
 }
 
+// A qualified projection is any value in the schema, so it has no leaf to
+// assert (its last ident is the projected name, not the resolved type).
+#[test]
+fn qualified_projection_leaf_is_not_asserted() {
+    assert_eq!(
+        pushed_assertions("<Vec<u8> as IntoIterator>::Item", false),
+        ""
+    );
+    assert_eq!(
+        pushed_assertions("<IntoIter<Foo> as Iterator>::Item", false),
+        ""
+    );
+}
+
+#[test]
+fn qualified_projection_inside_a_wrapper_is_not_asserted() {
+    assert_eq!(
+        pushed_assertions("Vec<<IntoIter<u8> as Iterator>::Item>", false),
+        ""
+    );
+    assert_eq!(leaves_of("Option<<T as Base>::Out>"), Vec::<String>::new());
+}
+
+#[test]
+fn unqualified_projection_path_is_still_asserted() {
+    // `T::Item` is not qualified, so a user `Item` type keeps its assertion.
+    assert_eq!(
+        leaves_of("Vec<crate::Item>"),
+        vec!["crate::Item".to_string()]
+    );
+}
+
 // ── is_serde_json_value_leaf ────────────────────────────────────
 
 #[test]
@@ -799,6 +831,40 @@ fn ambiguous_projection_is_a_compile_error(#[case] src: &str) {
         out.contains("compile_error") && out.contains("`T::Item` is ambiguous"),
         "{out}"
     );
+}
+
+// An ambiguous projection named by an attribute (`value_type`, serde `into`)
+// is refused too: the attribute is the type the schema documents.
+#[rstest::rstest]
+#[case::container_value_type(
+    "#[schema(value_type = Vec<T::Item>)] struct Wrap<T: Iterator + IntoIterator> { x: u8 }"
+)]
+#[case::field_value_type(
+    "struct Wrap<T: Iterator + IntoIterator> { #[schema(value_type = Vec<T::Item>)] x: u8 }"
+)]
+#[case::field_serde_into(
+    r#"struct Wrap<T: Iterator + IntoIterator> { #[serde(into = "Vec<T::Item>")] x: u8 }"#
+)]
+#[case::variant_value_type(
+    "enum Wrap<T: Iterator + IntoIterator> { #[schema(value_type = Vec<T::Item>)] A(u8) }"
+)]
+fn ambiguous_projection_in_an_attribute_is_a_compile_error(#[case] src: &str) {
+    let input: syn::DeriveInput = syn::parse_str(src).unwrap();
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(
+        out.contains("compile_error") && out.contains("`T::Item` is ambiguous"),
+        "{out}"
+    );
+}
+
+#[test]
+fn unambiguous_projection_in_an_attribute_is_no_compile_error() {
+    let input: syn::DeriveInput = parse_quote! {
+        #[schema(value_type = Vec<T::Item>)]
+        struct Wrap<T: Iterator> { #[serde(into = "Vec<T::Item>")] x: u8 }
+    };
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(!out.contains("compile_error"), "{out}");
 }
 
 #[test]

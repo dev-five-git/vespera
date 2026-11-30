@@ -5,44 +5,76 @@
 //! unknown `Self` and be documented as `{}`. Each `Self` path is replaced by
 //! the item's own path (`Tree`, or `Tree<T>` for a generic definition, which
 //! refers back to its own instance, see `generic_instances::with_definition`),
-//! so it is the same `$ref` the item's other references are.
+//! so it is the same `$ref` the item's other references are. The types the
+//! attributes name (`#[schema(value_type = ..)]`, serde `into` / `from` /
+//! `try_from`) are rewritten the same way: they are documented from those.
 
 use std::borrow::Cow;
 
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 
-/// `item` with every `Self` path in its field types replaced by its own path,
-/// borrowed unchanged when no field names `Self`.
+use super::type_schema::{attribute_types, rewrite_attribute_types};
+
+/// `item` with every `Self` path in its field types and in the types its
+/// attributes name (`value_type`, serde `into` / `from` / `try_from`, on the
+/// container or a field), replaced by its own path; borrowed unchanged when none
+/// of them names `Self`.
 pub(super) fn struct_with_self_named(item: &syn::ItemStruct) -> Cow<'_, syn::ItemStruct> {
-    if !mentions_self(item.fields.iter().map(|field| &field.ty)) {
+    let mut types = attribute_types(&item.attrs);
+    for field in &item.fields {
+        types.push(field.ty.clone());
+        types.extend(attribute_types(&field.attrs));
+    }
+    if !mentions_self(types.iter()) {
         return Cow::Borrowed(item);
     }
     let own = own_path(&item.ident, &item.generics);
+    let rewrite = self_namer(&own);
     let mut named = item.clone();
+    rewrite_attribute_types(&mut named.attrs, &rewrite);
     for field in &mut named.fields {
-        SelfNamer(&own).visit_type_mut(&mut field.ty);
+        field.ty = rewrite(&field.ty);
+        rewrite_attribute_types(&mut field.attrs, &rewrite);
     }
     Cow::Owned(named)
 }
 
-/// [`struct_with_self_named`] for an enum: every variant's field types.
+/// [`struct_with_self_named`] for an enum: the container's, every variant's and
+/// every variant field's types.
 pub(super) fn enum_with_self_named(item: &syn::ItemEnum) -> Cow<'_, syn::ItemEnum> {
-    let types = item
-        .variants
-        .iter()
-        .flat_map(|variant| variant.fields.iter().map(|field| &field.ty));
-    if !mentions_self(types) {
+    let mut types = attribute_types(&item.attrs);
+    for variant in &item.variants {
+        types.extend(attribute_types(&variant.attrs));
+        for field in &variant.fields {
+            types.push(field.ty.clone());
+            types.extend(attribute_types(&field.attrs));
+        }
+    }
+    if !mentions_self(types.iter()) {
         return Cow::Borrowed(item);
     }
     let own = own_path(&item.ident, &item.generics);
+    let rewrite = self_namer(&own);
     let mut named = item.clone();
+    rewrite_attribute_types(&mut named.attrs, &rewrite);
     for variant in &mut named.variants {
+        rewrite_attribute_types(&mut variant.attrs, &rewrite);
         for field in &mut variant.fields {
-            SelfNamer(&own).visit_type_mut(&mut field.ty);
+            field.ty = rewrite(&field.ty);
+            rewrite_attribute_types(&mut field.attrs, &rewrite);
         }
     }
     Cow::Owned(named)
+}
+
+/// The rewrite that replaces every `Self` path of a type by `own`.
+fn self_namer(own: &syn::PathSegment) -> impl Fn(&syn::Type) -> syn::Type + '_ {
+    move |ty| {
+        let mut ty = ty.clone();
+        SelfNamer(own).visit_type_mut(&mut ty);
+        ty
+    }
 }
 
 /// The item's own path segment: `Tree` for a plain item, `Tree<T, N>` for a

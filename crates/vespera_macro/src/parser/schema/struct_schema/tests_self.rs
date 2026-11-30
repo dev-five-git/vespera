@@ -83,3 +83,34 @@ fn self_in_an_enum_variant_is_a_ref_to_the_enum() {
         "{rendered}"
     );
 }
+
+// `value_type` names the documented type, so a `Self` in it is the item's own
+// `$ref` too (the module doc: every `Self` in a field's schema).
+#[test]
+fn self_in_a_value_type_is_a_ref_to_the_struct() {
+    let props = struct_props(
+        "struct Node { #[schema(value_type = Vec<Self>)] children: Vec<Node> }",
+        "Node",
+    );
+    assert_eq!(
+        props["children"]["items"],
+        serde_json::json!({"$ref": "#/components/schemas/Node"}),
+        "{props}"
+    );
+}
+
+#[test]
+fn self_in_an_enum_variant_value_type_is_a_ref_to_the_enum() {
+    let src = "enum Expr { Leaf(u32), Sum { #[schema(value_type = Vec<Self>)] items: Vec<Expr> } }";
+    let item: syn::ItemEnum = syn::parse_str(src).unwrap();
+    let known: HashSet<String> = HashSet::from(["Expr".to_string()]);
+    let definitions: HashMap<String, String> =
+        HashMap::from([("Expr".to_string(), src.to_string())]);
+    let schema = parse_enum_to_schema(&item, &known, &definitions);
+    let rendered = serde_json::to_string(&schema).unwrap();
+    assert!(
+        rendered.contains(r##"{"$ref":"#/components/schemas/Expr"}"##)
+            && !rendered.contains("Self"),
+        "{rendered}"
+    );
+}

@@ -47,7 +47,7 @@ use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::schema::{
-    SerdeSide, declared_projection_error, extract_field_codec, extract_skip,
+    SerdeSide, attribute_types, declared_projection_error, extract_field_codec, extract_skip,
     is_builtin_openapi_type, is_chrono_time_delta_path, parameter_bounds,
     schema_attrs::SchemaConstraints, wire_override::container_override_type,
 };
@@ -89,9 +89,12 @@ pub fn emit_schema_supplements(
     }
 }
 
-/// The error of the first field projection of a generic parameter that the
-/// bounds refuse (`struct Wrap<T: Iterator + IntoIterator> { x: T::Item }`:
-/// two known declarers of different roots): the same spanned error `schema!` /
+/// The error of the first projection of a generic parameter that the bounds
+/// refuse (`struct Wrap<T: Iterator + IntoIterator> { x: T::Item }`: two known
+/// declarers of different roots), in a field type or in a type an attribute
+/// names (`value_type`, serde `into` / `from` / `try_from`, on the container,
+/// a variant or a field: the types `SchemaDef` substitutes, which would
+/// otherwise document `{}`). The same spanned error `schema!` /
 /// `schema_type!` report for these bounds (`instantiate_with_bindings`), so the
 /// derive refuses them too instead of silently documenting the field as `{}`
 /// wherever `Wrap` is a response. A projection only non-std bounds could
@@ -115,18 +118,31 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
         .collect();
     let concrete: Vec<&Type> = params.iter().collect();
     let bounds = parameter_bounds(&input.generics);
-    let field_types: Vec<&Type> = match &input.data {
-        syn::Data::Struct(data) => data.fields.iter().map(|field| &field.ty).collect(),
-        syn::Data::Enum(data) => data
-            .variants
-            .iter()
-            .flat_map(|variant| variant.fields.iter())
-            .map(|field| &field.ty)
-            .collect(),
-        syn::Data::Union(_) => Vec::new(),
-    };
+    // A union is not checked (it has no schema to document).
+    let mut attrs: Vec<&[syn::Attribute]> = vec![&input.attrs];
+    let mut field_types: Vec<&Type> = Vec::new();
+    match &input.data {
+        syn::Data::Struct(data) => {
+            for field in &data.fields {
+                field_types.push(&field.ty);
+                attrs.push(&field.attrs);
+            }
+        }
+        syn::Data::Enum(data) => {
+            for variant in &data.variants {
+                attrs.push(&variant.attrs);
+                for field in &variant.fields {
+                    field_types.push(&field.ty);
+                    attrs.push(&field.attrs);
+                }
+            }
+        }
+        syn::Data::Union(_) => return None,
+    }
+    let attribute_tys: Vec<Type> = attrs.into_iter().flat_map(attribute_types).collect();
     field_types
         .into_iter()
+        .chain(&attribute_tys)
         .find_map(|ty| declared_projection_error(ty, &names, &concrete, &bounds))
 }
 
@@ -339,6 +355,11 @@ fn push_leaf_assertions(
 /// `else` branch at the call site.
 fn collect_leaf_custom_types(ty: &Type) -> Vec<(Type, String)> {
     let type_path = match ty {
+        // A qualified projection (`<IntoIter<u8> as Iterator>::Item`) is any
+        // value in the schema (`conversion`), and rustc resolves it only at the
+        // use site: its last ident is the projected name, not the resolved type,
+        // so it has no `Schema` impl to assert.
+        Type::Path(type_path) if type_path.qself.is_some() => return Vec::new(),
         Type::Path(type_path) => type_path,
         Type::Reference(inner) => return collect_leaf_custom_types(&inner.elem),
         Type::Slice(inner) => return collect_leaf_custom_types(&inner.elem),
