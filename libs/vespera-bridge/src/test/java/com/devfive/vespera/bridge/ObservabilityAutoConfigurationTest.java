@@ -127,12 +127,17 @@ class ObservabilityAutoConfigurationTest {
         props.setShutdownOnClose(true);
         assertEquals("demo", props.getLibraryName());
         assertTrue(props.isShutdownOnClose());
-        assertTrue(new VesperaBridgeNativeSettings(true).autoInitialized());
-        // A settings instance without a lease (a user-supplied bean) closes
-        // without touching the runtime.
-        java.util.List<Duration> shutdowns = new java.util.ArrayList<>();
-        new VesperaBridgeNativeSettings(true).close(shutdowns::add);
-        assertEquals(java.util.List.of(), shutdowns);
+        // The owner x shutdown-on-close wiring: only an auto-initialised library
+        // with the property stops the runtime on close.
+        assertTrue(VesperaBridgeNativeSettings.stopOnClose(true, true));
+        assertFalse(VesperaBridgeNativeSettings.stopOnClose(true, false));
+        assertFalse(VesperaBridgeNativeSettings.stopOnClose(false, true));
+        assertFalse(VesperaBridgeNativeSettings.stopOnClose(false, false));
+        // An owner holding its lease closes by stopping the runtime with its timeout.
+        java.util.List<Duration> stops = new java.util.ArrayList<>();
+        new VesperaBridgeNativeSettings(true, VesperaBridgeNativeLifecycle.acquire(), true,
+                Duration.ofSeconds(2)).close(stops::add);
+        assertEquals(java.util.List.of(Duration.ofSeconds(2)), stops);
     }
 
     @Test

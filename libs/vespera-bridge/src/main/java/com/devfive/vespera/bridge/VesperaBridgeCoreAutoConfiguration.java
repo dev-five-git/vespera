@@ -22,9 +22,9 @@ import org.springframework.context.annotation.Bean;
  * <p>The servlet ({@link VesperaBridgeAutoConfiguration}) and WebFlux
  * ({@link VesperaBridgeReactiveAutoConfiguration}) proxies run after it and
  * depend on the native settings bean, so the settings are applied before the
- * proxy (or the client) dispatches anything. Every bean except
- * {@code vesperaBridgeNativeSettings} is {@code @ConditionalOnMissingBean};
- * its destroy method releases the context's lease on the native runtime.
+ * proxy (or the client) dispatches anything. Every bean is
+ * {@code @ConditionalOnMissingBean}; {@code vesperaBridgeNativeSettings}'s
+ * destroy method releases the context's lease on the native runtime.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(VesperaBridgeProperties.class)

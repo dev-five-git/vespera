@@ -65,7 +65,15 @@ public final class VesperaBridgeNativeSettings {
         props.getNative().apply(props.getMaxBufferedResponseBytes());
         boolean owner = autoInit(props.getLibraryName());
         return new VesperaBridgeNativeSettings(owner, VesperaBridgeNativeLifecycle.acquire(),
-                owner && props.isShutdownOnClose(), props.getShutdownTimeout());
+                stopOnClose(owner, props.isShutdownOnClose()), props.getShutdownTimeout());
+    }
+
+    /**
+     * Whether closing the context stops the runtime: only a context that
+     * auto-initialised the library and asked for {@code shutdown-on-close}.
+     */
+    static boolean stopOnClose(boolean autoInitialized, boolean shutdownOnClose) {
+        return autoInitialized && shutdownOnClose;
     }
 
     /**

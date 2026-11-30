@@ -42,8 +42,7 @@ class VesperaBridgeCoreAutoConfigurationTest {
     void nonWebApplicationGetsTheClientAndTheNativeSettings() {
         new ApplicationContextRunner()
                 .withConfiguration(ALL)
-                .withPropertyValues("vespera.bridge.native.worker-threads=3",
-                        "vespera.bridge.shutdown-on-close=true")
+                .withPropertyValues("vespera.bridge.native.worker-threads=3")
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx).hasSingleBean(VesperaClient.class);
