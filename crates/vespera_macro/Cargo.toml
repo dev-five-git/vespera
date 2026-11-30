@@ -57,7 +57,7 @@ regex-syntax = { version = "0.8.12", optional = true }
 # feature out of the proc-macro's release build while cargo's feature
 # unification turns it on for every test build.
 syn = { version = "3", features = ["full", "extra-traits"] }
-rstest = "0.28"
+rstest = "0.29"
 insta = "1.49"
 prettyplease = "0.3"
 tempfile = "3"
