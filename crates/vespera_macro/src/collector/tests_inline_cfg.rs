@@ -197,3 +197,31 @@ fn stored_ungated_file_rejects_an_inline_handler_with_its_own_cfg() {
         "{error}"
     );
 }
+
+/// `mod` followed by a tab or a newline opens an inline module too: the fast
+/// path (a stored `list`) rejects the own-cfg handler inside it, as the slow
+/// path does, whatever whitespace separates `mod` from the name (R58-MR1-L1).
+#[test]
+fn stored_file_rejects_an_own_cfg_handler_in_a_module_with_any_whitespace() {
+    for separator in ["\t", "\n"] {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let source = format!(
+            "#[route(get)] pub async fn list() {{}}\nmod{separator}v2 {{ #[cfg(feature = \"beta\")] #[route(post)] pub async fn create() {{}} }}\n"
+        );
+        let file = create_temp_file(&temp_dir, "users.rs", &source);
+        crate::schema_macro::file_cache::bump_epoch();
+        let stored = crate::route_impl::StoredRouteInfo {
+            fn_name: "list".to_string(),
+            file_path: Some(file.display().to_string()),
+            ..Default::default()
+        };
+
+        let error = collect_metadata(temp_dir.path(), "routes", &[stored]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`create` is declared inside the inline module `mod v2 { .. }`"),
+            "{error}"
+        );
+    }
+}

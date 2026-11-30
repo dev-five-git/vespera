@@ -482,22 +482,12 @@ pub(super) fn check_ambiguous_aliases(
                         .eq_ignore_ascii_case(stored.method.as_deref().unwrap_or("get"))
             })
         })
-        .filter_map(|route| {
-            file_cache.get(&route.file_path).and_then(|ast| {
-                ast.items.iter().find_map(|item| match item {
-                    // A cfg-gated twin (`#[cfg(test)]`, `#[cfg(feature = ..)]`) is
-                    // not the route's fn either way: only the ungated fn counts, so
-                    // a `cfg(test)` stub written first is not read (R57-MR2-L1).
-                    syn::Item::Fn(f)
-                        if f.sig.ident == route.function_name
-                            && !compiled_out(&f.attrs)
-                            && !undecided_cfg(&f.attrs) =>
-                    {
-                        Some(quote::ToTokens::to_token_stream(&f.sig).to_string())
-                    }
-                    _ => None,
+        .flat_map(|route| {
+            file_cache
+                .get(&route.file_path)
+                .map_or_else(Vec::new, |ast| {
+                    file_route_signatures(ast, &route.function_name)
                 })
-            })
         });
     // `responses = [(404, Foo)]`: a one-segment type is a bare use of `Foo`
     // (a module-qualified one names its module and is resolved through it).
@@ -542,6 +532,28 @@ pub(super) fn check_ambiguous_aliases(
         }
     }
     Ok(())
+}
+
+/// The signatures the file lookup reads for the route fn `name` (R57-MR2-L1,
+/// R58-MR2-1). A fn whose cfg the macro cannot decide (`cfg(test)`,
+/// `cfg(not(test))`, `cfg(feature = ..)` with no rustc command line) may be the
+/// one compiled, so such twins are never dropped: the first definitely
+/// compiled-in fn wins when one exists (a `cfg(test)` stub written first is
+/// not read); otherwise every twin that is not statically inactive counts.
+fn file_route_signatures(ast: &syn::File, name: &str) -> Vec<String> {
+    let twins: Vec<&syn::ItemFn> = ast
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == name && !compiled_out(&f.attrs) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let signature = |f: &syn::ItemFn| quote::ToTokens::to_token_stream(&f.sig).to_string();
+    twins.iter().find(|f| !undecided_cfg(&f.attrs)).map_or_else(
+        || twins.iter().map(|f| signature(f)).collect(),
+        |f| vec![signature(f)],
+    )
 }
 
 /// Whether a type inside the item / signature `source` names `ident`

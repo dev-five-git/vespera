@@ -240,6 +240,40 @@ fn retain_declared_if<T: Clone + SourceIdentified>(
 fn moved_away(content: &str, name: &str, scope: &str) -> bool {
     count_fn_declarations(content, name) == 1
         && declaring_module(content, name).is_some_and(|module| module != scope)
+        && !invoked_in_module(content, name, scope)
+}
+
+/// Whether the inline module at `scope` (`a::b`, `""` at the top level)
+/// invokes a macro at its own level whose arguments name `name`: such a
+/// macro (`mod b { job!(sweep); }`) generates `b::sweep`, so an entry of
+/// `b` is not a stale view even when the one textual `fn sweep` sits in
+/// another module (R58-MR2-2).
+fn invoked_in_module(content: &str, name: &str, scope: &str) -> bool {
+    syn::parse_file(content).is_ok_and(|file| {
+        let mut items: &[syn::Item] = &file.items;
+        for segment in scope.split("::").filter(|segment| !segment.is_empty()) {
+            items = inline_module_items(items, segment);
+        }
+        items.iter().any(|item| {
+            matches!(item, syn::Item::Macro(made) if contains_ident(&made.mac.tokens.to_string(), name))
+        })
+    })
+}
+
+/// The items of the inline module `segment` among `items` (none when it is
+/// not an inline module there).
+fn inline_module_items<'a>(items: &'a [syn::Item], segment: &str) -> &'a [syn::Item] {
+    items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Mod(syn::ItemMod {
+                ident,
+                content: Some((_, inner)),
+                ..
+            }) if ident.unraw() == segment => Some(inner.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(&[])
 }
 
 /// The inline-module path (`a::b`, `""` at the top level) of the one

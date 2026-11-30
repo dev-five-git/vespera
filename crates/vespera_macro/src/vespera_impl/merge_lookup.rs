@@ -19,8 +19,9 @@
 //!    the extern crate's (missing, reported when the spec is read). Another
 //!    crate's export is never taken. Any other first segment
 //!    (`crate`, `self`, `super`, a local module, a local item) is the current
-//!    crate's own path: its own export is taken first, so a local module never
-//!    reads another crate's directory;
+//!    crate's own path: its own export is taken first. Step 3 applies only when
+//!    the current crate has none, so a local module reads another crate's export
+//!    only through that fallback;
 //! 3. otherwise the only other crate that exported that app name is taken: a
 //!    local path that re-exports an extern crate's app (`pub use child::ChildApp;`,
 //!    then `routes::ChildApp` or `crate::ChildApp`). Several other exporters, or
