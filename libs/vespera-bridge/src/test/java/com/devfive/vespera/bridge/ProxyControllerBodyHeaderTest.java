@@ -644,9 +644,12 @@ class ProxyControllerBodyHeaderTest {
 
     @Test
     void noBodyStatusesNeverAdvertiseContentLength() throws IOException {
-        // RFC 9110: a 1xx / 204 must not carry Content-Length, and a 304's
-        // Content-Length describes the selected representation, so a
-        // synthesised 0 would be wrong for both.
+        // RFC 9110: a 1xx / 204 / 205 must not carry Content-Length (8.6 / 15.3.6),
+        // and a 304's Content-Length describes the selected representation (15.4.5,
+        // where a 304 MAY carry one). The proxy drops a Rust-declared length for every
+        // no-body status, on every dispatch path, rather than forwarding it for a 304:
+        // WireResponseWriter.bufferedContentLength is the single rule, and the 304 case
+        // is one instance of it, not the reason for the whole table.
         for (int status : new int[] {103, 204, 205, 304}) {
             for (String method : new String[] {"GET", "HEAD"}) {
                 String header = "{\"status\":" + status + ",\"headers\":{\"content-length\":\"17\"}}";

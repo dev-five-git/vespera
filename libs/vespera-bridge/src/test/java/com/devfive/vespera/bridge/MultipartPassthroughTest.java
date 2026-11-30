@@ -361,6 +361,29 @@ class MultipartPassthroughTest {
     }
 
     @Test
+    void anEmptyChunkedMultipartBodyNotDrainedBeforeTheReadIsForwarded() {
+        org.springframework.mock.web.MockHttpServletRequest chunked =
+                new org.springframework.mock.web.MockHttpServletRequest("POST", "/x");
+        chunked.setContentType(CONTENT_TYPE);
+        chunked.addHeader("Transfer-Encoding", "chunked");
+        RequestShape shape = RequestShape.capture(chunked);
+        // The client's own empty chunked body: the stream had not ended before the read.
+        MultipartBodySupport.rejectIfConsumed(chunked, shape, new byte[0], false);
+        // A stream a filter drained before the proxy read it is still a consumed body.
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> MultipartBodySupport.rejectIfConsumed(chunked, shape, new byte[0], true));
+
+        // A declared length the body falls short of is consumed whatever the stream said.
+        org.springframework.mock.web.MockHttpServletRequest sized =
+                new org.springframework.mock.web.MockHttpServletRequest("POST", "/x");
+        sized.setContentType(CONTENT_TYPE);
+        sized.setContent(new byte[10]);
+        RequestShape sizedShape = RequestShape.capture(sized);
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> MultipartBodySupport.rejectIfConsumed(sized, sizedShape, new byte[3], false));
+    }
+
+    @Test
     void decoratorDelegatesUnlessTheRequestIsProxied() {
         StandardServletMultipartResolver delegate = new StandardServletMultipartResolver();
         org.springframework.mock.web.MockHttpServletRequest request =

@@ -138,8 +138,8 @@ final class ReactiveFormBodySupport {
 
     /**
      * {@code body}, unless the request declares a {@code multipart/*} body
-     * that came back short (empty, or shorter than the declared
-     * {@code contentLength}; {@code 0} = declared empty): a {@code WebFilter}
+     * that came back shorter than its declared {@code contentLength} (an
+     * unknown-length chunked body is never inferred consumed): a {@code WebFilter}
      * consumed it through {@code exchange.getMultipartData()} (Spring
      * Security's {@code ServerCsrfTokenRequestAttributeHandler} with
      * {@code setTokenFromMultipartDataEnabled(true)}). Unlike a form, the raw
@@ -148,8 +148,12 @@ final class ReactiveFormBodySupport {
      * one-time WARN instead of forwarding an empty body to Rust.
      */
     static byte[] rejectConsumedMultipart(ServerWebExchange exchange, byte[] body, long contentLength) {
-        boolean shortRead = contentLength != 0
-                && (body.length == 0 || (contentLength > 0 && body.length < contentLength));
+        // Only a declared length the body falls short of is inferred as consumed. An
+        // unknown-length (chunked) empty body is forwarded, as recoverConsumedBody does
+        // for forms: nothing tells it apart from the client's own empty body here. The
+        // cost, when a filter consumed a chunked multipart body, is that Rust sees an
+        // empty multipart body and answers its own 4xx, not the proxy 500.
+        boolean shortRead = contentLength > 0 && body.length < contentLength;
         if (!shortRead || !isMultipart(exchange) || framedBodyless(exchange, contentLength)) {
             return body;
         }

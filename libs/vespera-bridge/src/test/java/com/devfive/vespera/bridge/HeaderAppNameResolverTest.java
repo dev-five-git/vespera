@@ -174,6 +174,21 @@ class HeaderAppNameResolverTest {
     }
 
     @Test
+    void allowlistEntryRustWouldRejectFailsStartupNamingTheEntry() {
+        // An entry outside Rust's app-name rule could never match a registered app, but a
+        // selected header with that value would reach Rust and answer 400, not the proxy 404.
+        for (String bad : List.of("my app", "adm.in", "x".repeat(65), "admé")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> new HeaderAppNameResolver("X-Vespera-App", List.of("public", bad)), bad);
+            assertTrue(failure.getMessage().contains("'" + bad + "'"), failure.getMessage());
+        }
+        // Surrounding ASCII whitespace is trimmed first (as Rust does), so this entry is valid.
+        HeaderAppNameResolver trimmed =
+                new HeaderAppNameResolver("X-Vespera-App", List.of(" public\t"));
+        assertEquals("public", trimmed.resolveAppName(selecting("public")));
+    }
+
+    @Test
     void absentAllowlistKeepsTheUnrestrictedBehaviour() {
         ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
                 org.slf4j.LoggerFactory.getLogger(HeaderAppNameResolver.class);

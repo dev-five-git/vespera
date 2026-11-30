@@ -1,6 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ch.qos.logback.classic.Level;
@@ -42,5 +43,20 @@ class ReactiveHeaderAppNameResolverTest {
             reactiveLog.detachAppender(reactive);
             servletLog.detachAppender(servlet);
         }
+    }
+
+    @Test
+    void allowlistEntryRustWouldRejectFailsStartupNamingTheEntry() {
+        for (String bad : java.util.List.of("my app", "adm.in", "x".repeat(65), "admé")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> new ReactiveHeaderAppNameResolver("X-Vespera-App",
+                            java.util.List.of("public", bad)), bad);
+            assertTrue(failure.getMessage().contains("'" + bad + "'"), failure.getMessage());
+        }
+        ReactiveHeaderAppNameResolver trimmed = new ReactiveHeaderAppNameResolver(
+                "X-Vespera-App", java.util.List.of(" public\t"));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/x").header("X-Vespera-App", "public"));
+        assertEquals("public", trimmed.resolveAppName(exchange));
     }
 }
