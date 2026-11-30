@@ -119,6 +119,11 @@ pub(super) fn truncate_reflected_value(value: &str) -> std::borrow::Cow<'_, str>
 
 /// Maximum characters of a reflected, client-chosen part name echoed back in
 /// an error message or the envelope `path` (longer names end in `…`).
+///
+/// Only client-supplied names are bounded. `MissingField` and `DuplicateField`
+/// carry the form name the server declares (`#[form_data(name = "...")]`), so
+/// they are escaped but never shortened: the envelope must name the field the
+/// client has to send.
 pub(super) const MAX_REFLECTED_FIELD_NAME_CHARS: usize = 64;
 
 /// Whether [`write_printable`] escapes `c`: control characters, the line and
@@ -184,8 +189,8 @@ impl fmt::Display for Reflected<'_> {
     }
 }
 
-/// An already-bounded reflected value, displayed with control characters
-/// escaped.
+/// A value displayed with control characters escaped and no length bound: a
+/// value the caller already bounded, or a server-declared name.
 struct Printable<'a>(&'a str);
 
 impl fmt::Display for Printable<'_> {
@@ -194,13 +199,23 @@ impl fmt::Display for Printable<'_> {
     }
 }
 
-/// The envelope `path`: the reflected part name, or `""` when the error has
-/// none.  Streams through `collect_str`, which escapes exactly like a `&str`.
-struct ReflectedPath<'a>(Option<&'a str>);
+/// The envelope `path`: the part name, or `""` when the error has none. A
+/// client-chosen name is bounded like [`Reflected`]; a server-declared one
+/// (`declared`) is only escaped. Streams through `collect_str`, which escapes
+/// exactly like a `&str`.
+struct ReflectedPath<'a> {
+    name: Option<&'a str>,
+    declared: bool,
+}
 
 impl serde::Serialize for ReflectedPath<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&Reflected(self.0.unwrap_or("")))
+        let name = self.name.unwrap_or("");
+        if self.declared {
+            serializer.collect_str(&Printable(name))
+        } else {
+            serializer.collect_str(&Reflected(name))
+        }
     }
 }
 
@@ -214,7 +229,7 @@ impl fmt::Display for TypedMultipartError {
                 write!(f, "Invalid multipart body: {source}")
             }
             Self::MissingField { field_name } => {
-                write!(f, "Missing field: `{}`", Reflected(field_name))
+                write!(f, "Missing field: `{}`", Printable(field_name))
             }
             Self::WrongFieldType {
                 field_name,
@@ -230,7 +245,7 @@ impl fmt::Display for TypedMultipartError {
                 )
             }
             Self::DuplicateField { field_name } => {
-                write!(f, "Duplicate field: `{}`", Reflected(field_name))
+                write!(f, "Duplicate field: `{}`", Printable(field_name))
             }
             Self::UnknownField { field_name } => {
                 write!(f, "Unknown field: `{}`", Reflected(field_name))
@@ -316,6 +331,15 @@ impl TypedMultipartError {
         }
     }
 
+    /// Whether [`Self::field_name`] is the form name the server declares
+    /// (`MissingField`, `DuplicateField`) rather than a client-chosen part name.
+    fn field_name_is_declared(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingField { .. } | Self::DuplicateField { .. }
+        )
+    }
+
     /// The offending field name when the error carries one — used as the
     /// `path` in the JSON error envelope.
     fn field_name(&self) -> Option<&str> {
@@ -357,7 +381,10 @@ impl TypedMultipartError {
         serde_json::to_vec(&MultipartErrorEnvelope {
             errors: [MultipartOneError {
                 message: MultipartMessage(self),
-                path: ReflectedPath(self.field_name()),
+                path: ReflectedPath {
+                    name: self.field_name(),
+                    declared: self.field_name_is_declared(),
+                },
             }],
         })
         .unwrap_or_else(|_| br#"{"errors":[{"message":"serialization error","path":""}]}"#.to_vec())
@@ -508,5 +535,40 @@ mod tests {
             error.to_string(),
             "Wrong type for field `n` (expected u32): invalid value: `x1`"
         );
+    }
+
+    /// A server-declared name longer than the client bound is still named in
+    /// full, in both the message and the envelope `path`.
+    #[rstest::rstest]
+    #[case::missing(TypedMultipartError::MissingField { field_name: long_name() })]
+    #[case::duplicate(TypedMultipartError::DuplicateField { field_name: long_name() })]
+    fn declared_field_name_is_never_truncated(#[case] error: TypedMultipartError) {
+        let name = long_name();
+        assert_eq!(name.chars().count(), 70);
+        let display = error.to_string();
+        assert!(display.contains(&format!("`{name}`")), "{display}");
+        assert!(!display.contains('…'), "{display}");
+        let text = String::from_utf8(error.error_body()).expect("UTF-8 envelope");
+        assert!(text.contains(&format!(r#""path":"{name}""#)), "{text}");
+    }
+
+    /// A client-chosen part name is still bounded at 64 characters.
+    #[test]
+    fn client_field_name_is_truncated_in_message_and_path() {
+        let name = long_name();
+        let error = TypedMultipartError::UnknownField {
+            field_name: name.clone(),
+        };
+        let kept: String = name.chars().take(64).collect();
+        let display = error.to_string();
+        assert_eq!(display, format!("Unknown field: `{kept}…`"));
+        let text = String::from_utf8(error.error_body()).expect("UTF-8 envelope");
+        assert!(text.contains(&format!(r#""path":"{kept}…""#)), "{text}");
+        assert!(!text.contains(&name), "{text}");
+    }
+
+    /// Seventy characters: longer than the 64-character client bound.
+    fn long_name() -> String {
+        format!("{}_declared_form_field_name", "f".repeat(45))
     }
 }

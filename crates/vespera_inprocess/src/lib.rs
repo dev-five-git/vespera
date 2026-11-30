@@ -1,9 +1,12 @@
 //! In-process transport: dispatch HTTP-like requests through an axum
 //! [`Router`] without a TCP socket.
 //!
-//! This crate is **transport-agnostic** — it knows nothing about JNI,
-//! C FFI, or WASM.  It exposes two API layers on top of a single
-//! shared dispatch core:
+//! The dispatch core is **transport-agnostic**: it has no JNI dependency
+//! and knows no particular host.  The foreign-host surfaces are feature-
+//! gated: the stable C ABI (`ffi` module, feature `ffi`) and the shared
+//! host runtime (`runtime` module, feature `runtime`, used by JNI and the
+//! C ABI).  It exposes two API layers on top of a single shared dispatch
+//! core:
 //!
 //! 1. **Direct API** — [`dispatch()`] / [`dispatch_typed`] /
 //!    [`dispatch_owned`] drive a [`Router`] with a [`RequestEnvelope`]
