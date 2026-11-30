@@ -189,6 +189,19 @@ class HeaderAppNameResolverTest {
     }
 
     @Test
+    void unicodeBlankEntryIsRejectedNotSilentlyDropped() {
+        // Java's isBlank() counts these as blank, but Rust trims only ASCII whitespace, so
+        // the entry must reach the name check and fail startup instead of vanishing.
+        for (String unicodeBlank : List.of("　", " ", "\u001C")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> new HeaderAppNameResolver("X-Vespera-App", List.of("admin", unicodeBlank)),
+                    "admin + U+" + Integer.toHexString(unicodeBlank.charAt(0)));
+            assertTrue(failure.getMessage().contains("exposed-apps entry '" + unicodeBlank + "'"),
+                    failure.getMessage());
+        }
+    }
+
+    @Test
     void absentAllowlistKeepsTheUnrestrictedBehaviour() {
         ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
                 org.slf4j.LoggerFactory.getLogger(HeaderAppNameResolver.class);
