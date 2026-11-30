@@ -3,6 +3,7 @@
 //! This module handles the substitution of generic type parameters with concrete types
 //! when generating schemas for generic structs like `Wrapper<T>`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use quote::ToTokens;
@@ -169,7 +170,53 @@ const KNOWN_PROJECTIONS: &[(&str, &[&str])] = &[
     ("BitXor", &["Output"]),
     ("Shl", &["Output"]),
     ("Shr", &["Output"]),
+    // Each reaches `Iterator::Item` (see `PROJECTION_ROOTS`): `I: DoubleEndedIterator
+    // + ExactSizeIterator` has one `Item`.
+    ("DoubleEndedIterator", &["Item"]),
+    ("ExactSizeIterator", &["Item"]),
+    ("FusedIterator", &["Item"]),
 ];
+
+/// The std trait each subtrait of [`KNOWN_PROJECTIONS`] reaches its associated
+/// types through (its path segments): two bounds with the same root
+/// (`DoubleEndedIterator` and `ExactSizeIterator`, both `Iterator`) name one
+/// associated type. A subtrait does not name it (`<T as DoubleEndedIterator>::Item`
+/// is E0576), so the qualified form is the root's.
+const PROJECTION_ROOTS: &[(&str, &[&str])] = &[
+    ("DoubleEndedIterator", &["core", "iter", "Iterator"]),
+    ("ExactSizeIterator", &["core", "iter", "Iterator"]),
+    ("FusedIterator", &["core", "iter", "Iterator"]),
+];
+
+/// The root trait path of a subtrait in [`PROJECTION_ROOTS`] (`::core::iter::Iterator`).
+fn root_path(segments: &[&str]) -> syn::Path {
+    syn::Path {
+        leading_colon: Some(syn::token::PathSep::default()),
+        segments: segments
+            .iter()
+            .map(|segment| {
+                syn::PathSegment::from(syn::Ident::new(segment, proc_macro2::Span::call_site()))
+            })
+            .collect(),
+    }
+}
+
+/// The root trait's segments of `bound` in [`PROJECTION_ROOTS`], if it is one.
+fn root_segments(bound: &syn::Path) -> Option<&'static [&'static str]> {
+    let name = trait_name(bound)?;
+    PROJECTION_ROOTS
+        .iter()
+        .find(|(sub, _)| *sub == name)
+        .map(|(_, segments)| *segments)
+}
+
+/// The name of the trait `bound` reaches its associated types through: its
+/// root in [`PROJECTION_ROOTS`], else its own name.
+fn projection_root_name(bound: &syn::Path) -> Option<String> {
+    root_segments(bound)
+        .and_then(|segments| segments.last().map(|last| (*last).to_string()))
+        .or_else(|| trait_name(bound))
+}
 
 /// `(sub, sup)` pairs of std traits where `sup` is a supertrait of `sub`: a
 /// bound list naming both reaches the one associated type of `sup`, so
@@ -187,6 +234,13 @@ fn trait_name(bound: &syn::Path) -> Option<String> {
         .segments
         .last()
         .map(|segment| segment.ident.unraw().to_string())
+}
+
+/// Whether `first` and `second` reach their associated types through the same
+/// std trait (see [`PROJECTION_ROOTS`]): `Iterator` and `DoubleEndedIterator`
+/// do, `Deref` and `Iterator` do not.
+fn same_projection_root(first: &syn::Path, second: &syn::Path) -> bool {
+    projection_root_name(first) == projection_root_name(second)
 }
 
 /// Whether another bound of `bounds` has `bound`'s trait as a supertrait
@@ -245,56 +299,105 @@ fn is_known_trait(bound: &syn::Path) -> bool {
 
 /// The bound a projection `param::projection` is qualified by, out of the
 /// `bounds` of `param`: the only bound when there is one, else the only bound
-/// declaring `projection` (see [`KNOWN_PROJECTIONS`]). When no bound is in
-/// that table, the only bound that is not a well-known std trait is the one
-/// (`T: Clone + Tr` with `Tr::Out`). `Ok(None)` without any bound; an error
-/// when several bounds could declare it, asking for the qualified form.
+/// declaring `projection` (see [`KNOWN_PROJECTIONS`]; declarers through one std
+/// root count as one, see [`same_projection_root`]).
+///
+/// With no declarer in that table, the only bound that is not a well-known std
+/// trait is the one (`T: Clone + Tr` with `Tr::Out`). This derive cannot see the
+/// supertraits of a user trait, so a bound list with several non-std bounds
+/// (`T: Base + Sub` with `Base::Out`) may still declare the projection: it is
+/// `Ok(None)` (the projection is `_`), never a refusal. Only a list of std traits
+/// alone is an error: none of them declares it, and rustc refuses it too.
+///
+/// An error only when known declarers of different roots are several
+/// (`T: Iterator + IntoIterator`), asking for the qualified form.
 fn bound_of_projection<'a>(
     bounds: &'a [syn::Path],
     param: &syn::Ident,
     projection: &syn::Ident,
-) -> syn::Result<Option<&'a syn::Path>> {
+) -> syn::Result<Pick<'a>> {
     match bounds {
-        [] => Ok(None),
-        [only] => Ok(Some(only)),
-        _ => {
-            let declared = bounds
-                .iter()
-                .any(|bound| declares_projection(bound, projection));
-            let candidates: Vec<&'a syn::Path> = bounds
-                .iter()
-                .filter(|bound| {
-                    if declared {
-                        declares_projection(bound, projection) && !has_subtrait_in(bounds, bound)
-                    } else {
-                        !is_known_trait(bound)
-                    }
-                })
-                .collect();
-            if let [only] = candidates.as_slice() {
-                return Ok(Some(*only));
-            }
-            let traits = bounds
-                .iter()
-                .map(|bound| bound.to_token_stream().to_string())
-                .collect::<Vec<_>>()
-                .join(" + ");
-            // Several bounds declare it, or none does: the qualified form is
-            // asked for either way, but only the first case is ambiguous.
-            let problem = if declared {
-                format!("`{param}::{projection}` is ambiguous")
-            } else {
-                format!("no bound of `{param}` declares `{projection}`")
-            };
-            Err(syn::Error::new(
-                projection.span(),
-                format!(
-                    "{problem}: `{param}` is bounded by `{traits}`, so write the \
-                     qualified form `<{param} as Trait>::{projection}` naming the trait"
-                ),
-            ))
-        }
+        [] => return Ok(Pick::Undeclared),
+        [only] => return Ok(qualifier_of(only)),
+        _ => {}
     }
+    let declarers: Vec<&'a syn::Path> = bounds
+        .iter()
+        .filter(|bound| declares_projection(bound, projection) && !has_subtrait_in(bounds, bound))
+        .collect();
+    match declarers.as_slice() {
+        [only] => return Ok(qualifier_of(only)),
+        [first, rest @ ..] if rest.iter().all(|bound| same_projection_root(first, bound)) => {
+            // The root trait itself is among them when it is written (`Iterator`
+            // next to `DoubleEndedIterator`); else the root is named by path.
+            let own_root = declarers
+                .iter()
+                .find(|bound| root_segments(bound).is_none());
+            return Ok(own_root.map_or_else(|| qualifier_of(first), |root| Pick::Bound(root)));
+        }
+        [_, _, ..] => return Err(projection_error(bounds, param, projection, true)),
+        [] => {}
+    }
+    let unknown: Vec<&'a syn::Path> = bounds
+        .iter()
+        .filter(|bound| !is_known_trait(bound))
+        .collect();
+    match unknown.as_slice() {
+        [only] => Ok(Pick::Bound(only)),
+        [] => Err(projection_error(bounds, param, projection, false)),
+        _ => Ok(Pick::Unknown),
+    }
+}
+
+/// The qualifier of a projection the single `bound` declares: the bound itself,
+/// or for a subtrait of [`PROJECTION_ROOTS`] its root (`DoubleEndedIterator`
+/// gives `::core::iter::Iterator`, which declares `Item`).
+fn qualifier_of(bound: &syn::Path) -> Pick<'_> {
+    root_segments(bound).map_or_else(
+        || Pick::Bound(bound),
+        |segments| Pick::Root(root_path(segments)),
+    )
+}
+
+/// What [`bound_of_projection`] decides for one projection.
+enum Pick<'a> {
+    /// The projection is qualified by this bound.
+    Bound(&'a syn::Path),
+    /// The projection is qualified by this trait path (a std root, not a bound
+    /// written in the source).
+    Root(syn::Path),
+    /// No bound at all: there is no trait to name (the projection is `_`).
+    Undeclared,
+    /// Several non-std bounds, none known to declare it: one of them may, and
+    /// which one is not known here (see `Subst::strict`).
+    Unknown,
+}
+
+/// The error of an ambiguous (`declared`) or undeclared projection, naming the
+/// bounds and the qualified form to write.
+fn projection_error(
+    bounds: &[syn::Path],
+    param: &syn::Ident,
+    projection: &syn::Ident,
+    declared: bool,
+) -> syn::Error {
+    let traits = bounds
+        .iter()
+        .map(|bound| bound.to_token_stream().to_string())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let problem = if declared {
+        format!("`{param}::{projection}` is ambiguous")
+    } else {
+        format!("no bound of `{param}` declares `{projection}`")
+    };
+    syn::Error::new(
+        projection.span(),
+        format!(
+            "{problem}: `{param}` is bounded by `{traits}`, so write the \
+             qualified form `<{param} as Trait>::{projection}` naming the trait"
+        ),
+    )
 }
 
 /// One substitution: the parameters `params` replaced by `concrete` (same
@@ -307,6 +410,11 @@ struct Subst<'a> {
     /// The first projection no bound could be picked for (see
     /// [`bound_of_projection`]); the projection is left as `_` (any value).
     ambiguous: RefCell<Option<syn::Error>>,
+    /// Whether a projection that only non-std bounds could declare (see
+    /// [`Pick::Unknown`]) is an error too. `schema!` / `schema_type!` must name
+    /// the trait in the generated code, so they refuse it; the derive does not
+    /// refuse it (the trait may declare it through a supertrait it cannot see).
+    strict: bool,
     /// The projections (parameter index, unraw name) whose bound is being
     /// expanded: a bound that leads back to one of them has no finite type.
     expanding: RefCell<Vec<(usize, String)>>,
@@ -319,10 +427,20 @@ impl Subst<'_> {
         index: usize,
         param: &syn::Ident,
         projection: &syn::Ident,
-    ) -> Option<&syn::Path> {
+    ) -> Option<Cow<'_, syn::Path>> {
         let bounds = self.bounds.get(index)?;
         match bound_of_projection(bounds, param, projection) {
-            Ok(bound) => bound,
+            Ok(Pick::Bound(bound)) => Some(Cow::Borrowed(bound)),
+            Ok(Pick::Root(root)) => Some(Cow::Owned(root)),
+            Ok(Pick::Undeclared) => None,
+            Ok(Pick::Unknown) => {
+                if self.strict {
+                    self.ambiguous
+                        .borrow_mut()
+                        .get_or_insert_with(|| projection_error(bounds, param, projection, false));
+                }
+                None
+            }
             Err(error) => {
                 self.ambiguous.borrow_mut().get_or_insert(error);
                 None
@@ -455,11 +573,13 @@ impl Subst<'_> {
         let projection = &path.segments[1].ident;
         let trait_path = self.projection_trait(index, &path.segments[0].ident, projection);
         if path.segments.len() == 2
-            && let Some(binding) = trait_path.and_then(|bound| assoc_binding(bound, projection))
+            && let Some(binding) = trait_path
+                .as_deref()
+                .and_then(|bound| assoc_binding(bound, projection))
         {
             return self.binding_of(index, projection, &binding);
         }
-        let Some(trait_path) = trait_path.map(|bound| self.path(bound)) else {
+        let Some(trait_path) = trait_path.map(|bound| self.path(&bound)) else {
             return Type::Infer(syn::TypeInfer {
                 attrs: Vec::new(),
                 underscore_token: syn::token::Underscore::default(),
@@ -625,11 +745,37 @@ pub fn substitute_checked(
     concrete_types: &[&Type],
     bounds: &[Vec<syn::Path>],
 ) -> (Type, Option<syn::Error>) {
+    substitute_with(ty, generic_params, concrete_types, bounds, true)
+}
+
+/// The first projection of `ty` that a bound list refuses even for the derive:
+/// several known bounds declare it, or none does while every bound is a std
+/// trait (see [`bound_of_projection`]). A projection several non-std bounds
+/// could declare is not one (a user supertrait may declare it), so it is no
+/// error here, unlike in [`substitute_checked`].
+pub fn declared_projection_error(
+    ty: &Type,
+    generic_params: &[String],
+    concrete_types: &[&Type],
+    bounds: &[Vec<syn::Path>],
+) -> Option<syn::Error> {
+    substitute_with(ty, generic_params, concrete_types, bounds, false).1
+}
+
+/// [`substitute_checked`] with the [`Subst::strict`] choice made by the caller.
+fn substitute_with(
+    ty: &Type,
+    generic_params: &[String],
+    concrete_types: &[&Type],
+    bounds: &[Vec<syn::Path>],
+    strict: bool,
+) -> (Type, Option<syn::Error>) {
     let subst = Subst {
         params: generic_params,
         concrete: concrete_types,
         bounds,
         ambiguous: RefCell::new(None),
+        strict,
         expanding: RefCell::new(Vec::new()),
     };
     let ty = subst.ty(ty);

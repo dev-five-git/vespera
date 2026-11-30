@@ -61,6 +61,8 @@ pub fn parse_struct_to_schema(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
+    // `Self` in a field names this struct (see `self_type`).
+    let struct_item = &*super::self_type::struct_with_self_named(struct_item);
     // The generic definition's own component: `Tree<T>` inside `Tree<T>`
     // refers back to `Tree` instead of materialising `Tree_T`.
     super::generic_instances::with_definition(
@@ -839,6 +841,9 @@ mod tests_transparent;
 
 #[cfg(test)]
 mod tests_ref_escape;
+
+#[cfg(test)]
+mod tests_self;
 
 #[cfg(test)]
 mod tests_option_output;

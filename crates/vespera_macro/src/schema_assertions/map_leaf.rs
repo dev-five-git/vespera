@@ -265,7 +265,7 @@ impl UseCollector {
 }
 
 /// Whether a `use` path starts at `crate` / `self` / `super` (a module of this
-/// crate, see [`is_crate_local`]).
+/// crate, see [`is_crate_local_root`](crate::schema_macro::is_crate_local_root)).
 fn crate_rooted(path: &[String]) -> bool {
     path.first().is_some_and(|root| is_crate_local_root(root))
 }

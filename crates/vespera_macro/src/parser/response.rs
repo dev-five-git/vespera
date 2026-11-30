@@ -104,6 +104,30 @@ impl Shadows<'_> {
                 .last()
                 .is_some_and(|segment| names_crate_type(&segment.ident.unraw().to_string()))
     }
+
+    /// [`Self::names_user_type`] for a path with `args` type arguments: a user
+    /// type declaring fewer type parameters than that cannot be the path (a
+    /// one-parameter `struct Result<T>` is not `Result<A, B>`, so the prelude
+    /// `Result<A, B>` next to it is still std's). A type whose definition is
+    /// unknown or unparseable keeps the shadow.
+    pub(super) fn names_user_type_taking(self, ty: &Type, args: usize) -> bool {
+        let Type::Path(type_path) = ty else {
+            return false;
+        };
+        let too_few_params = type_path
+            .path
+            .segments
+            .last()
+            .and_then(|segment| {
+                self.struct_definitions
+                    .get(segment.ident.unraw().to_string().as_str())
+            })
+            .is_some_and(|definition| {
+                syn::parse_str::<syn::DeriveInput>(definition)
+                    .is_ok_and(|item| item.generics.type_params().count() < args)
+            });
+        self.names_user_type(ty) && !too_few_params
+    }
 }
 
 /// Check if a type is a non-body response type (metadata only).
@@ -339,15 +363,21 @@ fn result_args<'a>(ty: &'a Type, shadows: Shadows<'_>) -> Option<(&'a Type, Opti
     }
     if let Type::Path(type_path) = inner
         && is_keyword_type_by_type_path(type_path, &KeywordType::Result)
-        && !shadows.names_user_type(inner)
         && let Some(segment) = type_path.path.segments.last()
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
     {
-        let mut types = args.args.iter().filter_map(|arg| match arg {
-            syn::GenericArgument::Type(ty) => Some(ty),
-            _ => None,
-        });
-        return types.next().map(|ok| (ok, types.next()));
+        let types: Vec<&Type> = args
+            .args
+            .iter()
+            .filter_map(|arg| match arg {
+                syn::GenericArgument::Type(ty) => Some(ty),
+                _ => None,
+            })
+            .collect();
+        if shadows.names_user_type_taking(inner, types.len()) {
+            return None;
+        }
+        return types.first().map(|ok| (*ok, types.get(1).copied()));
     }
     None
 }

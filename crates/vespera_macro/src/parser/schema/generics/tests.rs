@@ -204,6 +204,27 @@ fn parameter_bounds_keeps_every_trait_bound() {
     "Vec<u8>",
     "<Vec<u8> as Iterator>::Item"
 )]
+// Two subtraits of `Iterator` name the one `Item` (rustc accepts it), which
+// they do not name themselves (`<T as DoubleEndedIterator>::Item` is E0576):
+// the root trait does. A single subtrait is qualified by its root too.
+#[case::iterator_subtraits_share_one_item(
+    "struct Wrap<T: DoubleEndedIterator + ExactSizeIterator> { x: T::Item }",
+    "T::Item",
+    "Vec<u8>",
+    "<Vec<u8> as ::core::iter::Iterator>::Item"
+)]
+#[case::single_subtrait_is_qualified_by_its_root(
+    "struct Wrap<T: FusedIterator> { x: T::Item }",
+    "T::Item",
+    "Vec<u8>",
+    "<Vec<u8> as ::core::iter::Iterator>::Item"
+)]
+#[case::iterator_with_its_subtrait(
+    "struct Wrap<T: Iterator + FusedIterator> { x: T::Item }",
+    "T::Item",
+    "Vec<u8>",
+    "<Vec<u8> as Iterator>::Item"
+)]
 // No bound is in the std table: the one bound that is not a std marker is
 // the trait the projection names (a user trait with `type Out`).
 #[case::std_marker_then_user_trait(
@@ -255,15 +276,13 @@ fn projection_is_qualified_by_the_bound_declaring_it(
     "T::Out",
     "no bound of `T` declares `Out`"
 )]
-// Two bounds that are not std traits: neither can be told apart from the
-// other, so the qualified form is asked for.
-#[case::two_user_traits(
-    "struct Wrap<T: Tr + Other> { x: T::Out }",
-    "T::Out",
-    "no bound of `T` declares `Out`"
-)]
 #[case::several_declare(
     "struct Wrap<T: Iterator + IntoIterator> { x: T::Item }",
+    "T::Item",
+    "`T::Item` is ambiguous"
+)]
+#[case::several_declare_with_std_marker(
+    "struct Wrap<T: Clone + Iterator + IntoIterator + Send> { x: T::Item }",
     "T::Item",
     "`T::Item` is ambiguous"
 )]
@@ -290,6 +309,39 @@ fn ambiguous_projection_asks_for_the_qualified_form(
     assert!(
         error.contains(problem) && error.contains(&format!("<T as Trait>::{name}")),
         "{error}"
+    );
+}
+
+/// Several bounds outside the std table, none known to declare the projection,
+/// may declare it through their own supertraits. The derive (which cannot see
+/// those) does not refuse it: the projection is `_` with no error there, and
+/// rustc, which knows the traits, judges the source itself. `schema!` /
+/// `schema_type!` still refuse it: the generated code must name the trait.
+#[rstest]
+#[case::two_user_traits("struct Wrap<T: Tr + Other> { x: T::Out }", "T::Out")]
+// `Sub` is a std operator trait name in the table, so a user trait is `Child`.
+#[case::subtrait_of_user_trait("struct Wrap<T: Base + Child> { x: T::Out }", "T::Out")]
+#[case::std_looking_non_table_traits(
+    "struct Wrap<T: ToString + AsRef<str> + Tr> { x: T::Out }",
+    "T::Out"
+)]
+#[case::std_marker_and_two_user_traits("struct Wrap<T: Clone + Tr1 + Tr2> { x: T::Out }", "T::Out")]
+fn unknown_bounds_may_declare_the_projection_silently(#[case] src: &str, #[case] projection: &str) {
+    let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+    let ty: Type = syn::parse_str(projection).unwrap();
+    let concrete: Type = syn::parse_str("Foo").unwrap();
+    let names = ["T".to_string()];
+    let bounds = parameter_bounds(&item.generics);
+    let error = declared_projection_error(&ty, &names, &[&concrete], &bounds);
+    assert!(error.is_none(), "{error:?}");
+    let (substituted, strict) = substitute_checked(&ty, &names, &[&concrete], &bounds);
+    assert_eq!(tokens(&substituted), "_");
+    let strict = strict
+        .expect("schema! refuses an unknown declarer")
+        .to_string();
+    assert!(
+        strict.contains("no bound of `T` declares `Out`") && strict.contains("<T as Trait>::Out"),
+        "{strict}"
     );
 }
 
