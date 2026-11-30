@@ -613,4 +613,32 @@ pub struct Top {}
         record(Some(&format!("{}::Twin@5:15", file.display())));
         assert_eq!(records_of(&file, "Twin").len(), 2);
     }
+
+    /// R58-SMB0-L1: every item kind that can hold a `schema_type!` invocation
+    /// counts it while compiled and not once a `#[cfg]` on the item (or on the
+    /// fn / impl / trait holding it) is statically false. `{attr}` is where the
+    /// gate goes.
+    #[rstest::rstest]
+    #[case::item_mod("{attr} mod m { schema_type!(User from Model); }")]
+    #[case::item_fn("{attr} fn f() { schema_type!(User from Model); }")]
+    #[case::item_impl("{attr} impl S { fn f() { schema_type!(User from Model); } }")]
+    #[case::impl_fn("impl S { {attr} fn f() { schema_type!(User from Model); } }")]
+    #[case::item_trait("{attr} trait T { fn f() { schema_type!(User from Model); } }")]
+    #[case::trait_fn("trait T { {attr} fn f() { schema_type!(User from Model); } }")]
+    #[case::item_const("{attr} const C: () = { schema_type!(User from Model); };")]
+    #[case::item_static("{attr} static S: () = { schema_type!(User from Model); };")]
+    #[case::impl_const("impl S { {attr} const C: () = { schema_type!(User from Model); }; }")]
+    #[case::trait_const("trait T { {attr} const C: () = { schema_type!(User from Model); }; }")]
+    #[case::item_macro("{attr} schema_type!(User from Model);")]
+    #[case::stmt_macro("fn f() { {attr} schema_type!(User from Model); }")]
+    fn invocation_under_each_item_kind_counts_only_while_compiled(#[case] template: &str) {
+        let enabled = template.replace("{attr}", "");
+        let disabled = template.replace("{attr}", "#[cfg(any())]");
+        let lines_of = |source: &str| {
+            let items = syn::parse_file(source).unwrap().items;
+            super::schema_type_lines(&items, "User")
+        };
+        assert_eq!(lines_of(&enabled), vec![1], "{enabled}");
+        assert!(lines_of(&disabled).is_empty(), "{disabled}");
+    }
 }
