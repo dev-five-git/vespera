@@ -47,10 +47,11 @@ pub const EVENT_STREAM_LEGACY_MSG: &str =
 ///
 /// Carries the truncation/overflow discriminant the FFI bridge relies on
 /// to decide whether `out[..n]` is a complete wire response or the
-/// response needs a larger buffer.  Dropping this value silently treats
-/// `Overflow(required)` as `Complete(n)`, exposing the
-/// read-uninitialised-prefix hazard documented on
-/// [`DirectWriteResult::Overflow`] — hence `#[must_use]`.
+/// response needs a larger buffer.  Ignoring this value and reading
+/// `out[..n]` anyway treats an `Overflow` as a complete response, so the
+/// bytes read are the undefined prefix documented on
+/// [`DirectWriteResult::Overflow`] — hence `#[must_use]`, which flags the
+/// ignored result at compile time.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectWriteResult {

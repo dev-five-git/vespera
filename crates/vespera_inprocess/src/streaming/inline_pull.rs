@@ -54,8 +54,9 @@
 //! [`RequestChunk::Error`] — or panics — fails the body with
 //! [`StreamAbort`] exactly like the producer would.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Waker;
 
 use bytes::Bytes;
 use http_body::Frame;
@@ -190,6 +191,10 @@ pub(super) struct InlineState {
     /// channel space gives up instead of blocking forever on a body that
     /// outlived the dispatch and is no longer polled.
     finished_notify: Notify,
+    /// Waker of a body parked waiting for a producer slot: [`finish`] wakes
+    /// it, so the body re-polls, sees the finish and fails instead of waiting
+    /// for a slot that another upload may hold for good.
+    slot_waiter: Mutex<Option<Waker>>,
 }
 
 impl InlineState {
@@ -199,6 +204,7 @@ impl InlineState {
             touched: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             finished_notify: Notify::new(),
+            slot_waiter: Mutex::new(None),
         })
     }
 
@@ -208,6 +214,22 @@ impl InlineState {
         self.open.store(false, Ordering::Release);
         self.finished.store(true, Ordering::Release);
         self.finished_notify.notify_waiters();
+        if let Some(waiter) = self.lock_slot_waiter().take() {
+            waiter.wake();
+        }
+    }
+
+    /// Remembers `waker` as the parked slot waiter.  The caller stores it
+    /// before re-checking [`InlineState::finished`], so a finish racing the
+    /// check either sees the waker (and wakes it) or is seen by the check.
+    pub(super) fn park_slot_waiter(&self, waker: &Waker) {
+        *self.lock_slot_waiter() = Some(waker.clone());
+    }
+
+    fn lock_slot_waiter(&self) -> MutexGuard<'_, Option<Waker>> {
+        self.slot_waiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Resolves once [`InlineState::finish`] notifies.  Callers `enable` it
