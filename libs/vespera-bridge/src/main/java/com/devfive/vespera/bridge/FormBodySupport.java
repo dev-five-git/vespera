@@ -97,10 +97,13 @@ final class FormBodySupport {
      * Return {@code body}, or the form body rebuilt from the request parameters
      * when {@code body} is a form body the servlet stack already consumed
      * (empty, or shorter than the declared {@code contentLength}) and body
-     * parameters are available.
+     * parameters are available. A declared {@code Content-Length: 0} is never
+     * recovered: the client sent no body, so an injected parameter must not
+     * become one.
      */
     static byte[] recoverConsumedBody(HttpServletRequest request, byte[] body, long contentLength) {
-        boolean shortRead = body.length == 0 || (contentLength > 0 && body.length < contentLength);
+        boolean shortRead = contentLength != 0
+                && (body.length == 0 || (contentLength > 0 && body.length < contentLength));
         if (!shortRead || !isFormUrlEncoded(request)) {
             return body;
         }
