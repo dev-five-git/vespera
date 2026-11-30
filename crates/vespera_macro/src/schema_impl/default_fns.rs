@@ -400,6 +400,18 @@ mod tests {
         assert!(matches!(twins, Found::Ambiguous));
     }
 
+    /// A file that does not parse has no module to search: `Missing`, not a panic
+    /// (the lookup's parse fails, and the tree below is searched instead).
+    #[test]
+    fn an_unparseable_file_is_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("broken.rs");
+        std::fs::write(&file, "fn ((\n").unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        let found = in_file(vec!["inner".to_string()], &[], "limit", &file);
+        assert!(matches!(found, Found::Missing));
+    }
+
     #[test]
     fn a_disabled_inline_module_twin_is_skipped() {
         let items = items("#[cfg(any())] mod inner { pub fn f() {} } mod inner { pub fn g() {} }");

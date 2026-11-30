@@ -97,3 +97,11 @@ fn adapter_fields_of_the_model_are_accepted() {
     );
     assert!(helpers.is_ok(), "{helpers:?}");
 }
+
+/// A related type that is not a path (`[u8; 2]`) names no model, so the
+/// adapter check leaves it to rustc (R65-SM3-B3-L1).
+#[test]
+fn a_non_path_related_type_names_no_model() {
+    let array: syn::Type = syn::parse_str("[u8; 2]").unwrap();
+    assert!(related_model_struct(&array).is_none());
+}

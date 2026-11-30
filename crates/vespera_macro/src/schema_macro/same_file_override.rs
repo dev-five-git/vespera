@@ -399,10 +399,8 @@ fn check_model_fields(
         return Ok(());
     };
     let call_site = crate::schema_macro::call_site_module();
-    for field in fields {
-        let Some(ident) = field.ident.as_ref() else {
-            continue;
-        };
+    // `named_fields` admits named fields only, so every field has an ident.
+    for ident in fields.iter().filter_map(|field| field.ident.as_ref()) {
         let model_field = model.fields.iter().find(|model_field| {
             !crate::schema_macro::cfg_eval::compiled_out(&model_field.attrs)
                 && model_field.ident.as_ref() == Some(ident)
