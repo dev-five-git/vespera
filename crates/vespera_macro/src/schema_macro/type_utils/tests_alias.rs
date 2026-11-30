@@ -1,0 +1,40 @@
+//! An alias of an ecosystem type (`use uuid::Uuid as Id;`) takes the default
+//! of the type it names: the written name is not the type's name (R62-SM4-L1).
+
+use super::*;
+
+/// The default follows the resolved path, not the written name: an alias of
+/// an ecosystem type gets that type's default, an alias of another type (or
+/// of a crate-local type of an ecosystem name) gets none.
+#[test]
+fn ecosystem_alias_takes_the_aliased_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "use uuid::Uuid as Id;\n\
+         use chrono::NaiveDate as Day;\n\
+         use rust_decimal::Decimal as Money;\n\
+         use my_crate::Thing as Other;\n\
+         pub struct Own(pub i64);\n\
+         use crate::Own as Mine;\n",
+    )
+    .unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let root = vec!["crate".to_string()];
+    let ty = |source: &str| -> syn::Type { syn::parse_str(source).unwrap() };
+    assert_eq!(
+        get_type_default(&ty("Id"), &root),
+        Some(serde_json::json!("00000000-0000-0000-0000-000000000000"))
+    );
+    assert_eq!(
+        get_type_default(&ty("Day"), &root),
+        Some(serde_json::json!("1970-01-01"))
+    );
+    assert_eq!(
+        get_type_default(&ty("Money"), &root),
+        Some(serde_json::json!("0"))
+    );
+    assert_eq!(get_type_default(&ty("Other"), &root), None);
+    assert_eq!(get_type_default(&ty("Mine"), &root), None);
+}
