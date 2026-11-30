@@ -287,7 +287,9 @@ fn handler_fn<'a>(
         let syn::Item::Fn(f) = item else {
             continue;
         };
-        if f.sig.ident.unraw() != route.function_name
+        // `route.function_name` keeps the `r#` of a raw-identifier handler
+        // (`route_impl` stores `ident.to_string()`), so it is compared unraw.
+        if f.sig.ident.unraw() != route.function_name.trim_start_matches("r#")
             || attrs_test_only(&f.attrs)
             || !is_handler_of(f, &route.method)
         {
