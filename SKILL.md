@@ -254,7 +254,7 @@ pub async fn reindex() {}
 | `Decimal` | `string` + `format: decimal` | |
 | `NaiveDate` | `string` + `format: date` | |
 | `NaiveTime`, `NaiveDateTime`, bare sea-orm `DateTime` / `Time` | `string` | No offset, so no `time` / `date-time` format (RFC 3339 requires one) |
-| `PrimitiveDateTime`, `OffsetDateTime`, `time::Date`, `time::Time` | `string` (no `format`) with the `time` crate's `serde-human-readable` feature; an array of numbers otherwise | The `time` crate's own encoding, not RFC 3339; the description says which applies |
+| `PrimitiveDateTime`, `OffsetDateTime`, `time::Date`, `time::Time` | `string` (no `format`) — always, whatever the crate's features. Correct only with the `time` crate's `serde-human-readable` feature; without it the wire is an array of numbers (its tuple encoding) | The `time` crate's own encoding, not RFC 3339. For the other shape, use `#[schema(value_type = ..)]` or `#[serde(with = ..)]` |
 | `DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal` | `string` + `format: date-time` | |
 | `FieldData<NamedTempFile>` | `string` + `format: binary` | File upload field |
 | `Ipv4Addr` / `Ipv6Addr` | `string` + `format: ipv4` / `ipv6` | |
