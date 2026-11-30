@@ -299,7 +299,9 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 /// `Header`, `Example`), where the first of two `$ref` values is dropped
 /// silently. A repeated `x-*` or unknown key is still refused here, unlike in
 /// `SchemaRef`: this visitor cannot tell an object's unknown key from a map
-/// key (callback names, paths, responses), whose repeats the derives refuse.
+/// key (callback names, paths, responses), whose repeats the custom readers
+/// refuse (`skip_extension_keys`, `refuse_duplicate_keys`), not the plain
+/// map derives.
 /// Limiting the `$ref` exemption to schema positions needs a type-directed
 /// read, which this buffered read does not have.
 ///

@@ -16,8 +16,8 @@
 //! keys are dropped on deserialize (not stored, not re-emitted): `Components`,
 //! `Parameter`, `RequestBody`, `Response`, `Header`, `Example`, `Encoding`,
 //! `SecurityScheme`, `OAuthFlows`, `OAuthFlow`, `Contact`, `License`,
-//! `ServerVariable`, `Server`, `Tag`, `MediaType`, `Schema` and
-//! `ExternalDocumentation`. Adding the field to them would
+//! `ServerVariable`, `Server`, `Tag`, `MediaType`, `Schema`, `Discriminator`
+//! and `ExternalDocumentation`. Adding the field to them would
 //! add a public field to literal-constructible structs (a breaking change for
 //! a Patch release), so the limit is kept until the next breaking release.
 
@@ -112,7 +112,7 @@ where
 
 /// A JSON object read entry by entry into `BTreeMap<String, V>` with every
 /// key kept: a repeated key is refused, the value is read as `V`.
-struct UniqueMap<V>(BTreeMap<String, V>);
+pub struct UniqueMap<V>(pub BTreeMap<String, V>);
 
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
