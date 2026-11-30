@@ -64,8 +64,8 @@ const MAX_STREAMING_REQUEST_PRODUCERS_LIMIT: usize = 1 << 20;
 /// The resumable variant ([`crate::dispatch_into_async_borrowed_resumable`])
 /// does not drain past the caller's buffer either — it hands the unread
 /// remainder back as a [`crate::PendingDirectResponse`] — except that a
-/// non-event-stream `422` first reads up to the 64 KiB hoist bound (see
-/// that function's docs).
+/// non-event-stream `422` first reads up to the hoist bound, overshooting it
+/// by at most one frame (see that function's docs).
 #[must_use]
 #[inline]
 pub fn max_buffered_response_bytes() -> usize {

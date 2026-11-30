@@ -639,7 +639,8 @@ pub fn dispatch_into(
 ///
 /// # Exceptions to direct writing
 ///
-/// * **`422` responses** up to the 64 KiB hoist bound are materialised
+/// * **`422` responses** up to the 64 KiB hoist bound (overshooting it by at
+///   most one frame) are materialised
 ///   first so the `validation_errors` hoisting into the wire header (see
 ///   [`dispatch_from_bytes`]) is preserved byte-for-byte — validation
 ///   failures are tiny and cold, correctness wins.  A larger 422 body is
@@ -747,8 +748,9 @@ async fn dispatch_into_borrowed_inner(input: &[u8], out: &mut [u8]) -> DirectWri
 /// is read and kept, bounded by `max_buffered_response_bytes`), or up front
 /// when its exact size hint already exceeds `out`, so an unbounded body never
 /// blocks or buffers more than that frame here.  The one exception is a
-/// non-event-stream `422`, which first reads up to the 64 KiB hoist bound
-/// (`validation_errors` hoisting) before `out` is checked.  A `text/event-stream` response is returned pending immediately
+/// non-event-stream `422`, which first reads up to the hoist bound
+/// (`validation_errors` hoisting; 64 KiB, overshot by at most one frame, see
+/// `bounded::prefetch_422_body`) before `out` is checked.  A `text/event-stream` response is returned pending immediately
 /// ([`PendingDirectResponse::prefers_streaming`](crate::PendingDirectResponse::prefers_streaming))
 /// because it may never end, and skips that prefetch.  A configured [`crate::dispatch_timeout`]
 /// bounds the call (expiry → `504` wire, written into `out`).  The body

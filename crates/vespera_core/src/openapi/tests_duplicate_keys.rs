@@ -211,3 +211,43 @@ fn webhooks_refuse_a_non_map(#[case] webhooks: &str, #[case] message: &str) {
     let error = load_document(&json).expect_err("a non-map webhooks value must be refused");
     assert!(error.contains(message), "{error}");
 }
+
+/// Round 64 (R64-CC1-L1): a Server's `variables` map and the document's
+/// `security` list refuse a repeated name (`duplicate field`) as the other
+/// keyed maps do, instead of the last duplicate winning.
+#[rstest]
+#[case::server_variable(
+    r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"servers":[{"url":"u","variables":{"a":{"default":"x"},"a":{"default":"y"}}}]}"#
+)]
+#[case::security_requirement_scheme(
+    r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"security":[{"a":[],"a":["read"]}]}"#
+)]
+fn server_variables_and_security_refuse_a_repeated_name(#[case] json: &str) {
+    let error = load_document(json).expect_err("a repeated name must be refused");
+    assert!(error.contains("duplicate field `a`"), "{error}");
+}
+
+/// Accepted input is unchanged for both: unique names load, an empty
+/// requirement stays `{}`, and an absent or `null` value loads as `None`.
+#[test]
+fn server_variables_and_security_keep_accepted_input() {
+    let json = r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"servers":[{"url":"https://{host}","variables":{"host":{"default":"a"}}}],"security":[{"oauth":["read"],"key":[]},{}]}"#;
+    let document = load_document(json).expect("unique names load");
+    let server = &document.servers.as_ref().expect("servers")[0];
+    let variables = server.variables.as_ref().expect("variables");
+    assert_eq!(variables["host"].default, "a");
+    let security = document.security.expect("security");
+    assert_eq!(security.len(), 2);
+    assert_eq!(security[0]["oauth"], ["read"]);
+    assert_eq!(security[0]["key"], Vec::<String>::new());
+    assert!(security[1].is_empty());
+
+    let absent = load_document(&document_with_paths("{}")).expect("absent value loads");
+    assert!(absent.security.is_none());
+    let null = load_document(
+        r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"security":null,"servers":[{"url":"u","variables":null}]}"#,
+    )
+    .expect("null values load");
+    assert!(null.security.is_none());
+    assert!(null.servers.expect("servers")[0].variables.is_none());
+}

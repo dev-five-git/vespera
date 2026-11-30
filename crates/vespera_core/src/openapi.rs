@@ -163,7 +163,11 @@ pub struct Server {
     /// `BTreeMap` (not `HashMap`) so the generated OpenAPI output is
     /// deterministic across runs/processes, consistent with the rest of
     /// the document's ordered maps (CORE-01).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub variables: Option<BTreeMap<String, ServerVariable>>,
 }
 
@@ -218,7 +222,11 @@ pub struct OpenApi {
     #[serde(skip_serializing_if = "is_empty_components")]
     pub components: Option<Components>,
     /// Security requirements
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_requirements"
+    )]
     pub security: Option<Vec<crate::schema::SecurityRequirement>>,
     /// Tag definitions
     #[serde(skip_serializing_if = "Option::is_none")]

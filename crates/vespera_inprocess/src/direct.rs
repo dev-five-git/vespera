@@ -373,11 +373,12 @@ pub async fn finish_direct_write(
 
 /// Resumable direct-write tail.  A `422` (other than a `text/event-stream`
 /// response, when `stream_event_streams` is set) first prefetches up to the
-/// 64 KiB hoist bound (`MAX_HOIST_BODY_BYTES`): a small one is materialised
-/// so `validation_errors` hoisting is preserved byte-for-byte, and a larger
-/// one is written directly, unhoisted.  The prefetch reads before the `out`
-/// size is checked, so a `422` can read up to that bound from its body before
-/// the call returns.  Every other response streams status + headers + body
+/// hoist bound (`MAX_HOIST_BODY_BYTES`, 64 KiB; the prefetch overshoots it by
+/// at most one frame, see `bounded::prefetch_422_body`): a small one is
+/// materialised so `validation_errors` hoisting is preserved byte-for-byte,
+/// and a larger one is written directly, unhoisted.  The prefetch reads before
+/// the `out` size is checked, so a `422` can read up to the hoist bound plus at
+/// most one frame from its body before the call returns.  Every other response streams status + headers + body
 /// frames straight into `out` and, the moment a frame does not fit (or up
 /// front, when the body's exact size hint already exceeds `out`), stops and
 /// returns the response as a [`PendingDirectResponse`] — at most the one frame
