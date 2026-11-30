@@ -169,8 +169,11 @@ fn alias_candidate(ty: &Type) -> Option<String> {
     let segment = type_path.path.segments.last()?;
     let ident = IdentExt::unraw(&segment.ident).to_string();
     if ident == "Result" {
-        // `Result<T, E>` is std's; only a single-argument `Result<T>` can be a
-        // user alias (axum's own `Result<T>` simply finds no alias).
+        // `Result<T>` and `Result<T, E>` can name a user alias (`type
+        // Result<T, E = AppError> = ..`). `expand_alias` rejects an argument
+        // count the definition does not take, so std's `Result<T, E>` stays as
+        // written unless a two-parameter alias is in scope. Axum's own
+        // `Result<T>` simply finds no alias.
         let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
             return None;
         };
@@ -179,7 +182,7 @@ fn alias_candidate(ty: &Type) -> Option<String> {
             .iter()
             .filter(|arg| matches!(arg, syn::GenericArgument::Type(_)))
             .count();
-        return (type_args == 1).then_some(ident);
+        return (1..=2).contains(&type_args).then_some(ident);
     }
     // Every other name is a candidate, axum's wrappers (`Json`, `Response`,
     // `Html`, ...) included: a `type Response<T> = Json<Envelope<T>>;` in scope
@@ -981,3 +984,6 @@ mod tests_wrappers;
 
 #[cfg(test)]
 mod tests_raw_idents;
+
+#[cfg(test)]
+mod tests_result_arity;

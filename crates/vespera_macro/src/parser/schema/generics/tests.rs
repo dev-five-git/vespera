@@ -218,6 +218,14 @@ fn parameter_bounds_keeps_every_trait_bound() {
     "Foo",
     "<Foo as Tr>::Out"
 )]
+// A supertrait of another declaring bound is not a second candidate: the
+// projection comes from the subtrait (`DerefMut: Deref`, both `Target`).
+#[case::subtrait_bound_wins_over_its_supertrait(
+    "struct Wrap<T: Deref + DerefMut> { x: T::Target }",
+    "T::Target",
+    "Foo",
+    "<Foo as DerefMut>::Target"
+)]
 fn projection_is_qualified_by_the_bound_declaring_it(
     #[case] src: &str,
     #[case] projection: &str,

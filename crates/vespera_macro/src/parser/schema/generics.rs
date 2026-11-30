@@ -171,6 +171,36 @@ const KNOWN_PROJECTIONS: &[(&str, &[&str])] = &[
     ("Shr", &["Output"]),
 ];
 
+/// `(sub, sup)` pairs of std traits where `sup` is a supertrait of `sub`: a
+/// bound list naming both reaches the one associated type of `sup`, so
+/// `T: Fn() + FnOnce()` has one `FnOnce::Output` (rustc accepts it).
+const SUPERTRAITS: &[(&str, &str)] = &[
+    ("Fn", "FnMut"),
+    ("Fn", "FnOnce"),
+    ("FnMut", "FnOnce"),
+    ("DerefMut", "Deref"),
+];
+
+/// The last path segment's ident of a bound, unraw'd.
+fn trait_name(bound: &syn::Path) -> Option<String> {
+    bound
+        .segments
+        .last()
+        .map(|segment| segment.ident.unraw().to_string())
+}
+
+/// Whether another bound of `bounds` has `bound`'s trait as a supertrait
+/// (`FnOnce` next to `Fn`): the projection then comes from the subtrait.
+fn has_subtrait_in(bounds: &[syn::Path], bound: &syn::Path) -> bool {
+    trait_name(bound).is_some_and(|sup| {
+        bounds.iter().filter_map(trait_name).any(|sub| {
+            SUPERTRAITS
+                .iter()
+                .any(|(known_sub, known_sup)| *known_sub == sub && *known_sup == sup)
+        })
+    })
+}
+
 /// Whether `bound` is a std trait of [`KNOWN_PROJECTIONS`] declaring the
 /// associated type `projection`.
 fn declares_projection(bound: &syn::Path, projection: &syn::Ident) -> bool {
@@ -235,7 +265,7 @@ fn bound_of_projection<'a>(
                 .iter()
                 .filter(|bound| {
                     if declared {
-                        declares_projection(bound, projection)
+                        declares_projection(bound, projection) && !has_subtrait_in(bounds, bound)
                     } else {
                         !is_known_trait(bound)
                     }

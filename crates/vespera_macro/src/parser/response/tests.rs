@@ -696,7 +696,7 @@ fn response_helpers_cover_non_string_tuple_and_reference_fallbacks() {
     assert!(body_element(&metadata_only, shadows).is_none());
 
     let reference_to_tuple: Type = syn::parse_quote!(&(String, i32));
-    assert!(result_args(&reference_to_tuple).is_none());
+    assert!(result_args(&reference_to_tuple, shadows).is_none());
 
     let content = content_for_type(
         &syn::parse_quote!(String),
@@ -813,6 +813,7 @@ fn opaque_and_raw_bodies(
 #[case::bytes_mut("-> BytesMut")]
 #[case::html("-> Html")]
 #[case::sse("-> Sse")]
+#[case::result("-> Result<User>")]
 fn user_types_named_like_axum_wrappers_are_documented(#[case] return_type: &str) {
     let known_schemas: HashSet<&str> = HashSet::from([
         "Body",
@@ -822,6 +823,7 @@ fn user_types_named_like_axum_wrappers_are_documented(#[case] return_type: &str)
         "BytesMut",
         "Html",
         "Sse",
+        "Result",
     ]);
     let struct_definitions: HashMap<&str, &str> = HashMap::from([
         ("Body", "pub struct Body { pub id: u32 }"),
@@ -831,6 +833,10 @@ fn user_types_named_like_axum_wrappers_are_documented(#[case] return_type: &str)
         ("BytesMut", "pub struct BytesMut { pub len: u32 }"),
         ("Html", "pub struct Html { pub title: String }"),
         ("Sse", "pub struct Sse { pub seq: u64 }"),
+        (
+            "Result",
+            "pub struct Result<T> { pub ok: bool, pub data: T }",
+        ),
     ]);
     let responses = parse_return_type(
         &parse_return_type_str(return_type),
@@ -898,7 +904,11 @@ fn user_type_named_like_a_response_part_keeps_its_body() {
 #[case::plain_path("i32")]
 fn result_args_ignores_non_result_types(#[case] ty: &str) {
     let ty: Type = syn::parse_str(ty).unwrap();
-    assert!(result_args(&ty).is_none());
+    let shadows = Shadows {
+        known_schemas: &HashSet::new(),
+        struct_definitions: &HashMap::new(),
+    };
+    assert!(result_args(&ty, shadows).is_none());
 }
 
 /// `bytes::Bytes` is raw bytes even when this crate defines a `Bytes` struct;

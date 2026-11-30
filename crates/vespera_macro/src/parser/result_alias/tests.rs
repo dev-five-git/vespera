@@ -58,11 +58,8 @@ fn expand(file_src: &str, ret: &str) -> String {
     "-> ApiResult<Json<u8>>",
     "-> Result < Json < u8 > , AppError >"
 )]
-#[case::std_result_untouched(
-    "type Result<T> = std::result::Result<T, AppError>;",
-    "-> Result<Json<i32>, String>",
-    "-> Result < Json < i32 > , String >"
-)]
+// A two-argument `Result` against a one-parameter alias: `std_result_untouched`
+// in `tests_result_arity.rs`.
 // Aliases in the response positions nested in a `Result` or a tuple are
 // expanded too: `Created<User>`'s `Json` body is what the response documents.
 #[case::alias_in_result_ok(
@@ -756,8 +753,9 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     for _ in 0..3 {
         assert_eq!(expand_in(), "-> Result < Json < u8 > , AppError >");
     }
-    // One scan for `ApiResult`, one for the nested `AppError` error position.
-    assert_eq!(scans() - before, 2);
+    // One scan for `ApiResult`, one for the body's two-argument `Result` (an
+    // alias candidate now), one for the nested `AppError` error position.
+    assert_eq!(scans() - before, 3);
 
     std::fs::write(
         src.join("error.rs"),
@@ -765,7 +763,7 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     )
     .unwrap();
     assert_eq!(expand_in(), "-> Result < Json < u8 > , ChangedError >");
-    assert_eq!(scans() - before, 4);
+    assert_eq!(scans() - before, 6);
 
     std::fs::write(
         src.join("other.rs"),
@@ -774,7 +772,7 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     .unwrap();
     // Two different definitions: ambiguous, left unexpanded.
     assert_eq!(expand_in(), "-> ApiResult < u8 >");
-    assert_eq!(scans() - before, 5);
+    assert_eq!(scans() - before, 7);
 }
 
 #[test]
@@ -887,11 +885,11 @@ fn imported_alias_resolves_its_module_and_same_named_chains_follow() {
     };
     assert_eq!(
         expand_in("use crate::api::v2::ApiResult;", "-> ApiResult<u8>"),
-        "-> Result < Json < u8 > , V2Error >"
+        "-> std :: result :: Result < Json < u8 > , V2Error >"
     );
     assert_eq!(
         expand_in("use crate::v1::{ApiResult, Other};", "-> ApiResult<u8>"),
-        "-> Result < Json < u8 > , V1Error >"
+        "-> std :: result :: Result < Json < u8 > , V1Error >"
     );
     // Not declared in the imported module (a re-export): still ambiguous.
     assert_eq!(
@@ -904,7 +902,7 @@ fn imported_alias_resolves_its_module_and_same_named_chains_follow() {
             "type ApiResult<T> = Result<T, Parent>; mod m { use super::ApiResult; pub fn h() {} }",
             "-> ApiResult<u8>"
         ),
-        "-> Result < u8 , Parent >"
+        "-> std :: result :: Result < u8 , Parent >"
     );
     // `type Result<T> = crate::error::Result<Json<T>>;` in the handler's
     // module is followed into `error.rs`'s own `Result`.

@@ -40,7 +40,11 @@ fn unwrap_json<'a>(ty: &'a Type, shadows: Shadows<'_>) -> &'a Type {
 /// expanded before this point (see [`super::result_alias`]).
 #[cfg(test)]
 fn extract_result_types(ty: &Type) -> Option<(Type, Type)> {
-    let (ok_ty, err_ty) = result_args(ty)?;
+    let shadows = Shadows {
+        known_schemas: &HashSet::new(),
+        struct_definitions: &HashMap::new(),
+    };
+    let (ok_ty, err_ty) = result_args(ty, shadows)?;
     let err_ty = err_ty.cloned().unwrap_or_else(axum_error_response);
     Some((ok_ty.clone(), err_ty))
 }
@@ -140,7 +144,7 @@ fn body_element<'a>(ty: &'a Type, shadows: Shadows<'_>) -> Option<&'a Type> {
             shadows,
         ),
         _ if is_non_body_type(ty, shadows) => None,
-        _ => result_args(ty).map_or(Some(ty), |(ok, _)| body_element(ok, shadows)),
+        _ => result_args(ty, shadows).map_or(Some(ty), |(ok, _)| body_element(ok, shadows)),
     }
 }
 
@@ -157,7 +161,7 @@ fn result_errors(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
             .rev()
             .find(|elem| !is_non_body_type(elem, shadows))
             .map_or_else(Vec::new, |elem| result_errors(elem, shadows)),
-        _ => result_args(ty).map_or_else(Vec::new, |(ok, err)| {
+        _ => result_args(ty, shadows).map_or_else(Vec::new, |(ok, err)| {
             let err = err.cloned().unwrap_or_else(axum_error_response);
             let mut errors = result_errors(&err, shadows);
             errors.insert(0, err);
@@ -172,7 +176,7 @@ fn result_errors(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
 fn has_header_map(ty: &Type, shadows: Shadows<'_>) -> bool {
     match ty {
         Type::Tuple(tuple) => tuple.elems.iter().any(|elem| has_header_map(elem, shadows)),
-        _ => result_args(ty).map_or_else(
+        _ => result_args(ty, shadows).map_or_else(
             || is_keyword_type(ty, &KeywordType::HeaderMap) && !shadows.names_user_type(ty),
             |(ok, _)| has_header_map(ok, shadows),
         ),
@@ -324,15 +328,18 @@ fn body_content_type(ty: &Type, shadows: Shadows<'_>) -> Option<&'static str> {
 /// The original `(Ok, Err)` argument types of a `Result<Ok, Err>` return type
 /// (no `Json` unwrapping). `Err` is `None` for axum's one-argument
 /// `Result<T>`, whose error (`ErrorResponse`) is opaque.
-fn result_args(ty: &Type) -> Option<(&Type, Option<&Type>)> {
+fn result_args<'a>(ty: &'a Type, shadows: Shadows<'_>) -> Option<(&'a Type, Option<&'a Type>)> {
     // `Json<Result<A, B>>` is NOT a result: it is one `200` body, serde's
-    // externally tagged `{"Ok": A}` / `{"Err": B}` (see the type schema).
+    // externally tagged `{"Ok": A}` / `{"Err": B}` (see the type schema). A
+    // user type named `Result` (`pub struct Result<T> { .. }`) is that struct,
+    // not axum's `Result`, so it is not split either.
     let mut inner = ty;
     if let Type::Reference(type_ref) = inner {
         inner = type_ref.elem.as_ref();
     }
     if let Type::Path(type_path) = inner
         && is_keyword_type_by_type_path(type_path, &KeywordType::Result)
+        && !shadows.names_user_type(inner)
         && let Some(segment) = type_path.path.segments.last()
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
     {
