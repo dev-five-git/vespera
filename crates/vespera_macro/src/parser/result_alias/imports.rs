@@ -36,6 +36,38 @@ pub(super) fn glob_declares_module(name: &str, scope: &Scope<'_>, src_dir: Optio
         .any(|parent| any_module_items(parent, scope, src_dir, &|items| declares_mod(items, name)))
 }
 
+/// Whether a local glob of `scope` may bring the crate's `Result` alias into
+/// scope: a module it imports from declares `type Result`, or imports `Result`
+/// from this crate (a re-export), or is itself a glob of such a module (see
+/// [`supplies_result_in`]). A glob whose module supplies no `Result` brings
+/// nothing that a bare `Result` could name.
+pub(super) fn local_glob_supplies_result(scope: &Scope<'_>, src_dir: Option<&Path>) -> bool {
+    glob_parents(scope.items())
+        .iter()
+        .any(|parent| supplies_result_in(parent, scope, src_dir, 0))
+}
+
+/// [`local_glob_supplies_result`] for the module `parent` names, followed
+/// through its own local globs up to [`MAX_ALIAS_DEPTH`] levels (a chain that
+/// long supplies nothing new).
+fn supplies_result_in(
+    parent: &Qualifier,
+    scope: &Scope<'_>,
+    src_dir: Option<&Path>,
+    depth: usize,
+) -> bool {
+    depth <= MAX_ALIAS_DEPTH
+        && any_module_items(parent, scope, src_dir, &|items| {
+            items
+                .iter()
+                .any(|item| alias_item(item, "Result").is_some())
+                || import_kind(items, "Result") == Some(Import::Local)
+                || glob_parents(items)
+                    .iter()
+                    .any(|glob| supplies_result_in(glob, scope, src_dir, depth + 1))
+        })
+}
+
 /// Whether the module a `use` imports `name` from ([`super::import_parent`])
 /// declares a struct / enum / union `name`, or re-exports one: a named module
 /// (see [`module_items`]), the crate root (the top level of `lib.rs` /

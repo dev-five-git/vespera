@@ -220,7 +220,7 @@ fn decompose_all_of_members() {
         all_of: Some(vec![reference]),
         ..Schema::default()
     };
-    assert!(decompose(&described_ref, &known, &definitions).is_none());
+    assert!(decompose(&described_ref, &known, &definitions, &[]).is_none());
 
     let member = SchemaRef::Inline(Box::new(Schema::string()));
     let object_then_inline = Schema {
@@ -230,7 +230,7 @@ fn decompose_all_of_members() {
         ]),
         ..Schema::default()
     };
-    let parts = decompose(&object_then_inline, &known, &definitions).unwrap();
+    let parts = decompose(&object_then_inline, &known, &definitions, &[]).unwrap();
     assert_eq!(parts.opaque.len(), 1);
     assert!(matches!(
         &parts.opaque[0],
@@ -464,4 +464,21 @@ fn deny_required_struct_over_an_optional_enum_rejects_its_keys() {
     assert!(object["properties"].get("Text").is_none(), "{json}");
     assert!(object["properties"].get("Bytes").is_none(), "{json}");
     assert_eq!(object["properties"]["id"]["format"], "int32", "{json}");
+}
+
+/// A newtype that reaches itself (`struct S(Box<S>)`, an uninhabited type) or
+/// a pair that does (`A(Box<B>)`, `B(Box<A>)`) is an opaque flattened member:
+/// the walk stops at the repeated `$ref` instead of recursing until the macro
+/// overflows its stack.
+#[rstest]
+#[case::self_reference("S", &[("S", "struct S(Box<S>);")])]
+#[case::mutual_pair("A", &[("A", "struct A(Box<B>);"), ("B", "struct B(Box<A>);")])]
+fn cyclic_wrapper_member_is_opaque(#[case] root: &str, #[case] defs: &[(&str, &str)]) {
+    let known: HashSet<String> = defs.iter().map(|(name, _)| name.to_string()).collect();
+    let definitions: HashMap<String, String> = defs
+        .iter()
+        .map(|(name, src)| (name.to_string(), src.to_string()))
+        .collect();
+    let schema = resolve_name(root, &known, &definitions).unwrap();
+    assert!(decompose(&schema, &known, &definitions, &[]).is_none());
 }

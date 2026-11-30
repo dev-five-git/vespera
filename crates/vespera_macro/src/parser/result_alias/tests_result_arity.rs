@@ -200,3 +200,66 @@ pub async fn get() {}",
         "-> Result < User , AppError >"
     );
 }
+
+// A local glob whose module neither declares nor re-exports `Result` brings
+// nothing in: the handler's `Result<User, String>` is std's, and the crate's
+// two-argument alias (declared in `error.rs`) does not rewrite it.
+#[test]
+fn two_argument_result_through_a_glob_without_result_stays_std() {
+    let (_dir, src) = crate_with_src(&[
+        ("error.rs", CRATE_RESULT),
+        ("models.rs", "pub struct User;"),
+    ]);
+    assert_eq!(
+        expand_in_crate(
+            &src,
+            "use crate::models::*;
+pub async fn get() {}",
+            "-> Result<User, String>"
+        ),
+        "-> Result < User , String >"
+    );
+}
+
+// A local glob whose module re-exports the crate's alias (`pub use
+// crate::error::Result;`) does bring it in, so the alias still applies.
+#[test]
+fn two_argument_result_through_a_glob_reexporting_the_alias_uses_it() {
+    let (_dir, src) = crate_with_src(&[
+        ("error.rs", CRATE_RESULT),
+        ("models.rs", "pub use crate::error::Result;"),
+    ]);
+    assert_eq!(
+        expand_in_crate(
+            &src,
+            "use crate::models::*;
+pub async fn get() {}",
+            "-> Result<User, AppError>"
+        ),
+        "-> std :: result :: Result < Json < User > , AppError >"
+    );
+}
+
+// With an external glob next to a local glob that does not supply `Result`,
+// the external one is what may bring it in: the crate's one-argument alias
+// does not rewrite axum's `Result<Json<u8>>`.
+#[test]
+fn one_argument_result_beside_an_unrelated_local_glob_stays_as_written() {
+    let (_dir, src) = crate_with_src(&[
+        (
+            "error.rs",
+            "pub type Result<T> = std::result::Result<T, AppError>;",
+        ),
+        ("models.rs", "pub struct User;"),
+    ]);
+    assert_eq!(
+        expand_in_crate(
+            &src,
+            "use crate::models::*;
+use axum::response::*;
+pub async fn get() {}",
+            "-> Result<Json<u8>>"
+        ),
+        "-> Result < Json < u8 > >"
+    );
+}

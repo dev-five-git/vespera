@@ -10,7 +10,9 @@
 //! The component name is the base schema name followed by every type
 //! argument, flattened and joined with `_`: `Tree<i32>` → `Tree_i32`,
 //! `Tree<Vec<User>>` → `Tree_Vec_User`, `Pair<A, Option<B>>` →
-//! `Pair_A_Option_B` (see [`instance_name_with`] for how `_` in identifiers,
+//! `Pair_A_Option.g1_B` (a generic argument of a list with several arguments
+//! carries its argument count after its name; see [`instance_name_with`] for
+//! how `_` in identifiers,
 //! arrays, slices and tuples are spelled so that different types never share
 //! a name). Non-recursive generics stay inline.
 //!
@@ -79,8 +81,10 @@ pub fn instance_name_with<'a>(
     component: &dyn Fn(&syn::Path) -> Option<String>,
 ) -> String {
     let mut name = escape_name(base);
+    let args: Vec<&Type> = args.into_iter().collect();
+    let in_list = args.len() >= 2;
     for arg in args {
-        push_type_segments(&mut name, arg, component);
+        push_type_segments(&mut name, arg, component, in_list);
     }
     name
 }
@@ -124,25 +128,49 @@ fn escape_name(name: &str) -> String {
 /// Any other type (`fn(u8)`, `*const T`, `dyn Trait`, `impl Trait`, `_`, …)
 /// shares `_.Value`: all of them are documented as any-value, so they need no
 /// distinct instance.
+///
+/// `in_list` tells whether another item follows `ty` in its list (a sibling
+/// argument, the path after a qualified self type, a tuple element). A generic
+/// segment with arguments then carries its argument count (`.g<n>`), as does
+/// any generic segment with two or more arguments: without it a flat list
+/// cannot tell where the arguments of `Wrap` end (`Pair<Wrap<Inner>, Leaf>`
+/// and `Pair<Wrap, Inner<Leaf>>` would spell alike). A lone argument of a lone
+/// argument (`Tree<Vec<User>>`) is unambiguous and keeps its plain spelling.
 fn push_type_segments(
     name: &mut String,
     ty: &Type,
     component: &dyn Fn(&syn::Path) -> Option<String>,
+    in_list: bool,
 ) {
     match ty {
         Type::Path(type_path) => {
             if let Some(segment) = type_path.path.segments.last() {
                 if let Some(qself) = &type_path.qself {
-                    // `<T as Tr>::Out`: the self type leads the spelling.
+                    // `<T as Tr>::Out`: the self type leads the spelling, and
+                    // the path that follows it is a sibling.
                     name.push_str("_.Qself");
-                    push_type_segments(name, &qself.ty, component);
+                    push_type_segments(name, &qself.ty, component, true);
                 }
                 name.push('_');
                 name.push_str(&path_spelling(&type_path.path, component));
                 if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
+                    let spelled = args
+                        .args
+                        .iter()
+                        .filter(|arg| {
+                            matches!(
+                                arg,
+                                syn::GenericArgument::Type(_) | syn::GenericArgument::Const(_)
+                            )
+                        })
+                        .count();
+                    if spelled > 0 && (in_list || spelled >= 2) {
+                        name.push_str(".g");
+                        name.push_str(&spelled.to_string());
+                    }
                     for arg in &args.args {
                         if let syn::GenericArgument::Type(inner) = arg {
-                            push_type_segments(name, inner, component);
+                            push_type_segments(name, inner, component, spelled >= 2);
                         } else if let syn::GenericArgument::Const(expr) = arg {
                             // A nested const argument (`Tree<Buf<u8, 4>>`) is
                             // spelled as a top-level one is
@@ -158,23 +186,24 @@ fn push_type_segments(
                 }
             }
         }
-        Type::Reference(reference) => push_type_segments(name, &reference.elem, component),
-        Type::Paren(paren) => push_type_segments(name, &paren.elem, component),
-        Type::Group(group) => push_type_segments(name, &group.elem, component),
+        Type::Reference(reference) => push_type_segments(name, &reference.elem, component, in_list),
+        Type::Paren(paren) => push_type_segments(name, &paren.elem, component, in_list),
+        Type::Group(group) => push_type_segments(name, &group.elem, component, in_list),
         Type::Array(array) => {
             name.push_str("_Array.");
             push_array_len(name, &array.len);
-            push_type_segments(name, &array.elem, component);
+            // The element is the array's only item: its list is a lone one.
+            push_type_segments(name, &array.elem, component, false);
         }
         Type::Slice(slice) => {
             name.push_str("_Slice.");
-            push_type_segments(name, &slice.elem, component);
+            push_type_segments(name, &slice.elem, component, false);
         }
         Type::Tuple(tuple) => {
             name.push_str("_Tuple.");
             name.push_str(&tuple.elems.len().to_string());
             for elem in &tuple.elems {
-                push_type_segments(name, elem, component);
+                push_type_segments(name, elem, component, tuple.elems.len() >= 2);
             }
         }
         _ => name.push_str("_.Value"),
@@ -531,7 +560,7 @@ mod tests {
     #[rstest]
     #[case::scalar("Tree", &["i32"], "Tree_i32")]
     #[case::nested("Tree", &["Vec<crate::User>"], "Tree_Vec_User")]
-    #[case::two_args("Pair", &["A", "Option<B>"], "Pair_A_Option_B")]
+    #[case::two_args("Pair", &["A", "Option<B>"], "Pair_A_Option.g1_B")]
     #[case::reference("Page", &["&'static str"], "Page_str")]
     #[case::paren("Page", &["(u8)"], "Page_u8")]
     #[case::array_slice("Page", &["[u8; 4]", "&[u8]"], "Page_Array.4_u8_Slice._u8")]
@@ -546,8 +575,8 @@ mod tests {
     #[case::underscore_ident("Pair", &["A_B", "C"], "Pair_A-B_C")]
     // A const argument of a nested type is spelled like a top-level one; a
     // bare identifier in that slot spells as the type it parses as.
-    #[case::nested_const_argument("Tree", &["Buf<u8, 4>"], "Tree_Buf_u8_Const.4")]
-    #[case::nested_bare_const_argument("Tree", &["Buf<u8, LEN>"], "Tree_Buf_u8_LEN")]
+    #[case::nested_const_argument("Tree", &["Buf<u8, 4>"], "Tree_Buf.g2_u8_Const.4")]
+    #[case::nested_bare_const_argument("Tree", &["Buf<u8, LEN>"], "Tree_Buf.g2_u8_LEN")]
     // Round 11: the base is escaped like an argument.
     #[case::underscore_base("My_Tree", &["i32"], "My-Tree_i32")]
     #[case::dash_dot_base("My-Tree.v1", &["i32"], "My.hTree.dv1_i32")]
@@ -579,6 +608,12 @@ mod tests {
     #[case::nested_const_len(&["Tree<Buf<u8, 4>>"], &["Tree<Buf<u8, 8>>"])]
     #[case::nested_const_vs_bare_const(&["Tree<Buf<u8, 4>>"], &["Tree<Buf<u8, LEN>>"])]
     #[case::nested_const_vs_type(&["Tree<Buf<u8, 4>>"], &["Tree<Buf<u8, Four>>"])]
+    // Round 65: a bare generic (its defaults) and one with arguments, and the
+    // two ways a flat argument list splits between nested generics, never
+    // spell alike.
+    #[case::bare_vs_argumented_generic(&["Wrap"], &["Wrap<u8>"])]
+    #[case::argument_split(&["Wrap<Inner>", "Leaf"], &["Wrap", "Inner<Leaf>"])]
+    #[case::argument_count(&["Wrap<A, B>", "C"], &["Wrap<A>", "B<C>"])]
     fn instance_names_are_injective(#[case] left: &[&str], #[case] right: &[&str]) {
         let parse = |args: &[&str]| -> Vec<Type> {
             args.iter()

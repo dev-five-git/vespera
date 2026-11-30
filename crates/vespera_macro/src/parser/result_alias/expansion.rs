@@ -5,6 +5,7 @@ use proc_macro2::Span;
 use syn::ext::IdentExt;
 use syn::visit_mut::VisitMut;
 
+use super::imports::local_glob_supplies_result;
 use super::{
     Cow, DefinitionKey, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
     alias_candidate, alias_qualifier, definition_key, find_alias, fn_module, glob_parents,
@@ -18,6 +19,21 @@ use crate::{
 /// The prefix of the placeholder idents an alias body's parameters stand for
 /// while the body is expanded (see [`expand_alias`]).
 const PARAM_PREFIX: &str = "__vespera_alias_param_";
+
+/// Whether the bare `Result` `ty` (in `scope`, a handler's file) may name the
+/// crate's `Result` alias. A `use` naming `Result` decides: a local one may be
+/// the alias, another crate's never is. Without one, a local glob
+/// (`use crate::error::*;`) must supply the alias; a one-argument `Result<T>`
+/// with no glob at all keeps the crate-wide lookup.
+fn bare_result_may_be_alias(ty: &Type, scope: &Scope<'_>, src_dir: Option<&Path>) -> bool {
+    import_kind(scope.items(), "Result").map_or_else(
+        || {
+            local_glob_supplies_result(scope, src_dir)
+                || (type_argument_count(ty) != 2 && glob_parents(scope.items()).is_empty())
+        },
+        |named| named == Import::Local,
+    )
+}
 
 /// Whether an alias can apply to `ty` or to a response position nested in it
 /// (a tuple element, a `Result` argument or a `Json` body, as
@@ -263,14 +279,8 @@ fn expand_alias(
     let crate_src = src_dir.filter(|_| {
         if name == "Result" {
             qualifier.is_some()
-                || type_argument_count(ty) != 2
-                || here.as_ref().is_some_and(|scope| {
-                    // A local glob (`use crate::error::*;`) may bring the alias in,
-                    // unless a use names `Result` from another crate.
-                    match import_kind(scope.items(), "Result") {
-                        None => !glob_parents(scope.items()).is_empty(),
-                        named => named == Some(Import::Local),
-                    }
+                || here.as_ref().map_or(type_argument_count(ty) != 2, |scope| {
+                    bare_result_may_be_alias(ty, scope, src_dir)
                 })
         } else {
             !is_builtin_openapi_type(&name)
