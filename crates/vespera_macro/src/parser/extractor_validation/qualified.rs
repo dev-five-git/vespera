@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use syn::Type;
+use syn::{Type, ext::IdentExt};
 
 use super::{AstLookup, record_route_type, resolve_use_prefix};
 
@@ -46,7 +46,7 @@ fn collect_module_aliases(
 ) {
     match tree {
         syn::UseTree::Path(path) => {
-            segments.push(path.ident.to_string());
+            segments.push(path.ident.unraw().to_string());
             collect_module_aliases(&path.tree, segments, route_module_files, out);
             segments.pop();
         }
@@ -87,8 +87,8 @@ fn bind_route_module(
     let leaf_name = if ident == "self" {
         module.last().cloned().unwrap_or_default()
     } else {
-        module.push(ident.to_string());
-        ident.to_string()
+        module.push(ident.unraw().to_string());
+        ident.unraw().to_string()
     };
     if route_module_files.contains_key(module.join("::").as_str()) {
         out.insert(rename.map_or(leaf_name, ToString::to_string), module);
@@ -192,7 +192,7 @@ fn module_of(
     aliases: &HashMap<String, Vec<String>>,
 ) -> Option<Vec<String>> {
     let (head, rest) = prefix.split_first()?;
-    let mut module: Vec<String> = match head.to_string().as_str() {
+    let mut module: Vec<String> = match head.unraw().to_string().as_str() {
         "crate" => Vec::new(),
         "self" => current_module.split("::").map(str::to_owned).collect(),
         "super" => {
@@ -203,7 +203,7 @@ fn module_of(
         name => aliases.get(name)?.clone(),
     };
     for segment in rest {
-        match segment.to_string().as_str() {
+        match segment.unraw().to_string().as_str() {
             "super" => {
                 module.pop()?;
             }

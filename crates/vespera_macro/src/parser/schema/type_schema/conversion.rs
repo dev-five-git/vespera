@@ -712,7 +712,7 @@ fn parse_type_impl(
                             .type_params()
                             .map(|param| {
                                 let default = param.default.as_ref().map(|(_, ty)| ty.clone());
-                                (param.ident.to_string(), default)
+                                (param.ident.unraw().to_string(), default)
                             })
                             .unzip();
 

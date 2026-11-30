@@ -31,7 +31,7 @@
 use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Span, TokenTree};
-use syn::Type;
+use syn::{Type, ext::IdentExt};
 
 use super::extractors::request_extractor;
 use crate::collector::test_scope::attrs_test_only;
@@ -415,7 +415,7 @@ fn names_module_item(path: &syn::Path, module_path: &str) -> bool {
     let segments: Vec<String> = path
         .segments
         .iter()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| segment.ident.unraw().to_string())
         .collect();
     match segments.as_slice() {
         [_] => path.leading_colon.is_none(),
@@ -501,7 +501,7 @@ fn walk_module_path(
 ) {
     match tree {
         syn::UseTree::Path(path) => {
-            module_segments.push(path.ident.to_string());
+            module_segments.push(path.ident.unraw().to_string());
             walk_module_path(
                 &path.tree,
                 module_segments,

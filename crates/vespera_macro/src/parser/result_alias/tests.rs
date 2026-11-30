@@ -80,7 +80,15 @@ fn expand(file_src: &str, ret: &str) -> String {
     "-> Result<Json<User>, Failure>",
     "-> Result < Json < User > , (StatusCode , Json < Problem >) >"
 )]
-#[case::wrapper_untouched("type Json = Bad;", "-> Json<u8>", "-> Json < u8 >")]
+// `Json` is an alias candidate like any other name: a bare `Json` expands to
+// the user alias, and only the arity guard keeps `Json<u8>` (one argument for
+// a parameterless alias) as written.
+#[case::arity_mismatch_leaves_a_wrapper_named_alias_untouched(
+    "type Json = Bad;",
+    "-> Json<u8>",
+    "-> Json < u8 >"
+)]
+#[case::bare_wrapper_named_alias_expands("type Json = Bad;", "-> Json", "-> Bad")]
 #[case::too_many_args("type R<T> = Result<T, E>;", "-> R<A, B>", "-> R < A , B >")]
 #[case::missing_arg_without_default("type R<T, E> = Result<T, E>;", "-> R<A>", "-> R < A >")]
 // A const parameter takes its argument's slot, even when the argument is a

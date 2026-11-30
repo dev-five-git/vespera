@@ -2,6 +2,7 @@
 //! (the lookup rules are in the parent module's docs).
 
 use proc_macro2::Span;
+use syn::ext::IdentExt;
 use syn::visit_mut::VisitMut;
 
 use super::{
@@ -65,9 +66,9 @@ fn nested_args_have_alias(segment: &syn::PathSegment) -> bool {
 /// path. Other wrappers (`Html`, `Sse`, `Bytes`, `Response`, ...) carry no
 /// schema of their own, so an alias inside them documents nothing.
 fn response_positions(segment: &syn::PathSegment) -> usize {
-    if segment.ident == "Json" || segment.ident == "Form" {
+    if segment.ident.unraw() == "Json" || segment.ident.unraw() == "Form" {
         1
-    } else if segment.ident == "Result" {
+    } else if segment.ident.unraw() == "Result" {
         usize::MAX
     } else {
         0

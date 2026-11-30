@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use syn::{FnArg, PatType, Type};
+use syn::{FnArg, PatType, Type, ext::IdentExt};
 use vespera_core::route::{MediaType, RequestBody};
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
@@ -13,7 +13,7 @@ fn is_string_like(ty: &Type) -> bool {
             .path
             .segments
             .last()
-            .is_some_and(|seg| seg.ident == "String" || seg.ident == "str"),
+            .is_some_and(|seg| seg.ident.unraw() == "String" || seg.ident.unraw() == "str"),
         Type::Reference(type_ref) => is_string_like(&type_ref.elem),
         _ => false,
     }
@@ -69,7 +69,7 @@ fn first_generic_type(segment: &syn::PathSegment) -> Option<&Type> {
 fn is_bytes_extractor(segment: &syn::PathSegment) -> bool {
     matches!(segment.arguments, syn::PathArguments::None)
         && matches!(
-            segment.ident.to_string().as_str(),
+            segment.ident.unraw().to_string().as_str(),
             "Bytes" | "BytesMut" | "Body"
         )
 }
@@ -115,7 +115,7 @@ fn body_for_type(
         // Json<T> / Form<T> / TypedMultipart<T> → single media-type request body
         if let Some(media_type) = GENERIC_BODY_EXTRACTORS
             .iter()
-            .find_map(|(name, media_type)| (ident == name).then_some(*media_type))
+            .find_map(|(name, media_type)| (ident.unraw() == name).then_some(*media_type))
             && let Some(inner_ty) = first_generic_type(segment)
             && !shadows.names_user_type(ty)
         {
@@ -128,7 +128,7 @@ fn body_for_type(
         }
 
         // Raw Multipart extractor (untyped) → multipart/form-data with generic object schema
-        if ident == "Multipart"
+        if ident.unraw() == "Multipart"
             && matches!(segment.arguments, syn::PathArguments::None)
             && !shadows.names_user_type(ty)
         {
@@ -336,3 +336,6 @@ mod tests {
         assert!(first_generic_type(lifetime_path.path.segments.last().unwrap()).is_none());
     }
 }
+
+#[cfg(test)]
+mod tests_raw_idents;

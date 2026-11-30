@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use proc_macro2::{TokenStream, TokenTree};
-use syn::Type;
+use syn::{Type, ext::IdentExt};
 
 use super::super::super::generics::substitute_checked;
 
@@ -137,7 +137,7 @@ pub(super) fn const_argument_exprs(
                 }),
                 Some(_) => return None,
             };
-            Some((param.ident.to_string(), expr))
+            Some((param.ident.unraw().to_string(), expr))
         })
         .collect()
 }
@@ -246,7 +246,7 @@ impl SchemaDef {
         scope.extend(
             self.generics_mut()
                 .const_params()
-                .map(|param| param.ident.to_string()),
+                .map(|param| param.ident.unraw().to_string()),
         );
         super::super::generic_instances::body_literals(self.field_types(), &scope)
     }

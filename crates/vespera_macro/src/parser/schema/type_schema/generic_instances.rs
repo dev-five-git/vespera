@@ -379,7 +379,7 @@ fn definition_instance(
 fn default_filled_params(generics: &syn::Generics, params: &[Type]) -> Vec<Type> {
     let names: Vec<String> = generics
         .type_params()
-        .map(|param| param.ident.to_string())
+        .map(|param| param.ident.unraw().to_string())
         .collect();
     let mut filled: Vec<Type> = Vec::with_capacity(params.len());
     for (index, (param, own)) in generics.type_params().zip(params).enumerate() {

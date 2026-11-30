@@ -30,3 +30,47 @@ fn raw_crate_root_documents_the_plain_shape(#[case] plain: &str) {
     assert_ne!(expected, serde_json::json!({}), "{plain}: {expected}");
     assert_eq!(actual, expected, "{raw}");
 }
+
+/// The schema of `use_site` (a generic instance of the definition `defs`).
+fn instance_schema(
+    use_site: &str,
+    known: &HashSet<String>,
+    defs: &HashMap<String, String>,
+) -> Schema {
+    let ty: Type = syn::parse_str(use_site).unwrap();
+    match parse_type_to_schema_ref(&ty, known, defs) {
+        SchemaRef::Inline(schema) => *schema,
+        SchemaRef::Ref(reference) => panic!("expected an inline schema: {reference:?}"),
+    }
+}
+
+/// A raw type parameter (`struct W<r#T> { a: T }`) is substituted for the
+/// plain `T` its body spells: `W<u8>` documents `a` as `uint8`, never `{}`.
+#[test]
+fn raw_type_parameter_is_substituted_for_its_plain_use() {
+    let known: HashSet<String> = HashSet::from(["W".to_string()]);
+    let defs = HashMap::from([("W".to_string(), "struct W<r#T> { a: T }".to_string())]);
+    let schema = instance_schema("W<u8>", &known, &defs);
+    let properties = schema.properties.expect("the struct's fields");
+    let field = serde_json::to_value(&properties["a"]).unwrap();
+    let expected = parse_type_to_schema_ref(&syn::parse_str("u8").unwrap(), &known, &defs);
+    assert_eq!(field, serde_json::to_value(expected).unwrap(), "{field}");
+}
+
+/// A raw const parameter (`struct B<const r#N: usize> { d: [u8; N] }`) pins
+/// the array length of `B<4>` like its plain spelling does.
+#[test]
+fn raw_const_parameter_pins_the_inlined_array_length() {
+    let known: HashSet<String> = HashSet::from(["B".to_string()]);
+    let defs = HashMap::from([(
+        "B".to_string(),
+        "struct B<const r#N: usize> { d: [u8; N] }".to_string(),
+    )]);
+    let schema = instance_schema("B<4>", &known, &defs);
+    let properties = schema.properties.expect("the struct's fields");
+    let SchemaRef::Inline(data) = &properties["d"] else {
+        panic!("the array is inline");
+    };
+    assert_eq!(data.min_items, Some(4));
+    assert_eq!(data.max_items, Some(4));
+}
