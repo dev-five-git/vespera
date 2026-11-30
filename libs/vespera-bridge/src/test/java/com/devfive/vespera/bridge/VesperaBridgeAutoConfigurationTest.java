@@ -383,7 +383,7 @@ class VesperaBridgeAutoConfigurationTest {
         // native dispatch future — a Rust Tokio worker. CallerRunsPolicy would
         // run the heavy wire-response build on that worker under saturation,
         // stealing native dispatch capacity; AbortPolicy rejects instead and the
-        // proxy maps the rejection to a 503 (see VesperaProxyController
+        // proxy maps the rejection to a 503 (see AsyncProxyResponses
         // .asyncFailureToResponse). The bounded queue still absorbs bursts.
         runner.run(ctx -> {
             ThreadPoolExecutor executor = (ThreadPoolExecutor) ctx.getBean(
