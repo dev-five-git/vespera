@@ -177,13 +177,21 @@ pub fn inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) -> Op
     let fn_name = fn_name.strip_prefix("r#").unwrap_or(fn_name);
     let path = std::path::Path::new(file?);
     let content = crate::schema_macro::file_cache::get_file_content(path)?;
+    let content = without_bom(&content);
     // No `mod` anywhere: every item is top-level — skip the index, but only
     // when the file really names the function at `at` (an IDE buffer that
     // differs from the disk file must not place a job at file level).
     if !content.contains("mod") {
-        return name_starts_at(&content, at, fn_name).then(String::new);
+        return name_starts_at(content, at, fn_name).then(String::new);
     }
     fn_index(path)?.module_of(fn_name, at)
+}
+
+/// `content` without the leading byte order mark. rustc drops the BOM before
+/// it counts columns, so a `#[cron]` on line 1 sits at column 0 of the BOM-free
+/// text; the raw text would be one column further along.
+fn without_bom(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
 }
 
 /// Whether the identifier `fn_name` (unraw) starts at `at` in `content`, as a
@@ -256,7 +264,9 @@ struct CachedFnIndex(Option<Rc<FnIndex>>);
 fn fn_index(file: &std::path::Path) -> Option<Rc<FnIndex>> {
     use crate::schema_macro::file_cache;
     let cached = file_cache::derived(file, |content| {
-        CachedFnIndex(file_cache::with_fallback_parse(content, build_fn_index).map(Rc::new))
+        CachedFnIndex(
+            file_cache::with_fallback_parse(without_bom(content), build_fn_index).map(Rc::new),
+        )
     })?;
     cached.0.clone()
 }
@@ -335,6 +345,14 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
         fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
             self.record(&function.sig);
             self.nested(|this| syn::visit::visit_trait_item_fn(this, function));
+        }
+        // An `impl` / `trait` item macro (`impl S { job!(tick); }`) generates
+        // associated items: its identifiers are nested like a fn body's.
+        fn visit_impl_item_macro(&mut self, item: &'ast syn::ImplItemMacro) {
+            self.nested(|this| syn::visit::visit_impl_item_macro(this, item));
+        }
+        fn visit_trait_item_macro(&mut self, item: &'ast syn::TraitItemMacro) {
+            self.nested(|this| syn::visit::visit_trait_item_macro(this, item));
         }
         fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
             self.nested(|this| syn::visit::visit_item_const(this, item));
@@ -562,6 +580,7 @@ pub fn process_cron_attribute(
         validate_timezone(timezone)?;
     }
     let item_fn: syn::ItemFn = syn::parse2(item.clone()).map_err(|e| syn::Error::new(e.span(), "#[cron] attribute: can only be applied to functions, not other items. Move or remove the attribute."))?;
+    reject_stacked_cron(&item_fn)?;
     validate_cron_fn(&item_fn)?;
 
     // Unraw: the module-tree scan and the stored-job dedup key on
@@ -584,6 +603,26 @@ pub fn process_cron_attribute(
     let mut output = item;
     output.extend(send_assertion(&item_fn.sig.ident));
     Ok(output)
+}
+
+/// Reject a second `#[cron]` on one function (R61-MR5-M1). The first
+/// attribute's expansion sees the others on the item: each `#[cron]` registers
+/// its own entry under the same function, so the store kept one schedule and
+/// the module-tree scan the other. Recognised by the last path segment, so
+/// `#[vespera::cron]` and `#[cron]` both count (a renamed import does not).
+fn reject_stacked_cron(item_fn: &syn::ItemFn) -> syn::Result<()> {
+    let repeated = item_fn.attrs.iter().find(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|last| last.ident == "cron")
+    });
+    repeated.map_or(Ok(()), |attr| {
+        Err(syn::Error::new_spanned(
+            attr,
+            "#[cron] attribute: a function takes one #[cron] schedule; remove this repeated `#[cron]` (one job per function).",
+        ))
+    })
 }
 
 /// A never-called check that the job's future is `Send`, spanned at the job:

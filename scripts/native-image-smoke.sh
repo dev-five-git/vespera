@@ -88,8 +88,10 @@ run_round() { # <label> [extra app args...]
   # (its lookup recursed until the request thread's stack overflowed).
   head -c 1048576 /dev/urandom >"$WORK/upload"
   for i in 1 2 3; do
-    curl -sS --max-time 60 -o "$WORK/echoed" -H 'Content-Type: application/octet-stream' \
-      --data-binary "@$WORK/upload" "$BASE/echo/stream" || fail "POST /echo/stream #$i: curl failed"
+    got=$(curl -sS --max-time 60 -o "$WORK/echoed" -w '%{http_code}' \
+      -H 'Content-Type: application/octet-stream' \
+      --data-binary "@$WORK/upload" "$BASE/echo/stream") || fail "POST /echo/stream #$i: curl failed"
+    [ "$got" = 200 ] || fail "POST /echo/stream #$i: HTTP $got (want 200): $(head -c 400 "$WORK/echoed")"
     cmp -s "$WORK/upload" "$WORK/echoed" || fail "POST /echo/stream #$i: 1 MiB echo differs"
   done
   echo "ok   POST /echo/stream (bidirectional, 1 MiB, x3)"
