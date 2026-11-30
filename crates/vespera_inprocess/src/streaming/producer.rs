@@ -262,9 +262,12 @@ impl ChannelBody {
     ) -> Poll<Result<(), StreamAbort>> {
         if self.rx.is_none() && self.pull_chunk.is_some() {
             let Poll::Ready(permit) = self.poll_producer_slot(cx) else {
-                // Still waiting for a slot.  A dispatch that finished meanwhile
-                // will never read this body: stop waiting for a slot that
-                // another upload may hold for good.
+                // Still waiting for a slot.  A dispatch that finishes while
+                // this body waits wakes it (`InlineState::finish`), and the
+                // re-check below then fails the body: it will never read the
+                // source, so it must not wait for a slot that another upload
+                // may hold for good.  The waker is parked before the check.
+                self.inline.park_slot_waiter(cx.waker());
                 if self.inline.finished() {
                     return self.abandon();
                 }

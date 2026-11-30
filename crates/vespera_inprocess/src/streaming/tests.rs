@@ -600,6 +600,55 @@ async fn a_dispatch_finished_while_waiting_never_starts_the_producer() {
     assert_eq!(slots.available_permits(), 1, "the freed slot was returned");
 }
 
+/// Counts the wake-ups a parked body receives.
+struct CountingWake(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for CountingWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A dispatch that finishes while its body is parked for a producer slot
+/// wakes that body, which then fails — no slot is ever freed here, so the
+/// finish itself must be what resolves the wait.
+#[test]
+fn a_dispatch_finishing_wakes_a_body_parked_for_a_slot() {
+    let inline = InlineState::new(false);
+    let mut body = ChannelBody::new(
+        || crate::RequestChunk::End,
+        Arc::new(Mutex::new(None)),
+        0,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::clone(&inline),
+    );
+    // Every slot is held by another upload, and none is released.
+    body.slots = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    let counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(Arc::clone(&counter));
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        Pin::new(&mut body).poll_frame(&mut cx).is_pending(),
+        "parked for a slot"
+    );
+    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    inline.finish();
+    assert_eq!(
+        counter.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the finish woke the parked body"
+    );
+    let aborted = Pin::new(&mut body).poll_frame(&mut cx);
+    assert!(
+        matches!(aborted, Poll::Ready(Some(Err(_)))),
+        "the woken body fails without a slot: {aborted:?}"
+    );
+}
+
 #[rstest::rstest]
 #[case::unlimited(0, tokio::sync::Semaphore::MAX_PERMITS)]
 #[case::capped(8, 8)]

@@ -5,8 +5,9 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::get;
@@ -16,9 +17,23 @@ use vespera_inprocess::ffi::{
 };
 use vespera_inprocess::runtime::RUNTIME_SHUT_DOWN_MSG;
 
+/// Set by `slow` the moment its handler runs.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 async fn slow() -> &'static str {
+    STARTED.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(30)).await;
     "late"
+}
+
+/// Waits (bounded) until the handler is running, so the dispatch is really
+/// in flight when shutdown drops it.
+fn wait_started() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !STARTED.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the handler never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn app() -> Router {
@@ -65,7 +80,7 @@ fn shutdown_drops_pending_work_and_refuses_new_dispatches() {
     assert_eq!(vespera_init(), VESPERA_OK);
     let slow = request("/slow");
     let pending = start_async(&slow);
-    std::thread::sleep(Duration::from_millis(100));
+    wait_started();
 
     assert_eq!(vespera_shutdown(50), VESPERA_OK);
     let (status, body) = parse(&pending.recv_timeout(Duration::from_secs(10)).unwrap());
