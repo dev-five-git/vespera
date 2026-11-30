@@ -51,3 +51,21 @@ fn lookup_trims_only_ascii_whitespace() {
     let nbsp = dispatch_from_bytes(request("\u{a0}trim_lookup"), &rt);
     assert_eq!(status(&nbsp), 400);
 }
+
+#[test]
+fn padded_registration_is_stored_under_its_trimmed_name() {
+    // Registered padded; the store must key it by the trimmed name, so both
+    // the bare and the padded wire forms resolve to the app.
+    assert!(try_register_app_named(" \t trim_stored_pad\n", Router::new).unwrap());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for name in ["trim_stored_pad", " \t trim_stored_pad\n"] {
+        let wire = dispatch_from_bytes(request(name), &rt);
+        assert_eq!(status(&wire), 404);
+        assert!(
+            !String::from_utf8_lossy(&wire).contains("no app registered"),
+            "app {name:?} must resolve to the trimmed registration"
+        );
+    }
+}
