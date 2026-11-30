@@ -559,7 +559,7 @@ public class VesperaProxyController {
         }
         // Spring's FormContentFilter / an earlier getParameter() call may have
         // consumed a form-urlencoded body into request parameters already.
-        byte[] body = FormBodySupport.recoverConsumedBody(request, raw, contentLength);
+        byte[] body = FormBodySupport.recoverConsumedBody(request, raw, contentLength, drainedBeforeRead);
         // A multipart body parsed into parts cannot be rebuilt: fail loudly.
         MultipartBodySupport.rejectIfConsumed(request, shape, body, drainedBeforeRead);
         // The container ended a body of known length early (client gone, or a
