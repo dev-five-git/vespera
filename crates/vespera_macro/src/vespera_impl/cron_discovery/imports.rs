@@ -88,7 +88,13 @@ pub(super) struct CronImports {
     /// `use <root>::{self as v};` at depth one, as `(root, v)`: the vespera
     /// crate under another name when `<root>` is vespera or one of its aliases,
     /// decided in [`CronImports::inheriting`] like `cron_renames` (R53-MR5-L2).
+    /// A `self` rename of a foreign alias names that alias's crate too.
     crate_renames: Vec<(String, String)>,
+    /// `use <src> as <local>;` with no path root, as `(src, local)`: `local`
+    /// names whatever `src` names, so an alias of the vespera crate or of
+    /// another crate reaches `local` through it (`use vespera as v; use v as w;`,
+    /// R65-MR5-L1). Resolved in [`CronImports::inheriting`].
+    module_renames: Vec<(String, String)>,
     /// Local names bound to another crate or a module of one (`use other as v;`,
     /// `use other::{self as v};`, `use other::sub as v;`), own and inherited.
     /// `use v::cron as job;` through one names that crate's `cron`, so the
@@ -123,7 +129,7 @@ struct NameScope {
 impl NameScope {
     /// The scope of the `use` items of `items` (one module's items).
     fn of(items: &[syn::Item]) -> Self {
-        let declared = items
+        let mut declared: Vec<String> = items
             .iter()
             .filter_map(|item| match item {
                 syn::Item::Mod(module) => Some(module.ident.unraw().to_string()),
@@ -136,6 +142,23 @@ impl NameScope {
                 _ => None,
             })
             .collect();
+        // `use v as w;` of a name already declared as vespera's alias (or a
+        // module) declares `w` too, so `use w::cron;` is not another crate's
+        // with no `--extern` list (R65-MR5-L1). Resolved to a fixed point.
+        loop {
+            let before = declared.len();
+            for item in items {
+                if let syn::Item::Use(item) = item
+                    && let syn::UseTree::Rename(rename) = &item.tree
+                    && declared.contains(&rename.ident.unraw().to_string())
+                {
+                    push_unique(&mut declared, &rename.rename.unraw().to_string());
+                }
+            }
+            if declared.len() == before {
+                break;
+            }
+        }
         Self {
             externs: extern_crates(),
             declared,
@@ -194,6 +217,22 @@ impl CronImports {
             self.conditional_foreign |= foreign;
         } else {
             self.explicit_foreign |= foreign;
+        }
+    }
+
+    /// Records an explicit `cron` import with a path root (`use <root>::cron;`,
+    /// `use <root>::job as cron;`) that is not another crate's directly. It is
+    /// stored as a rename whose local name is `cron`, so [`CronImports::inheriting`]
+    /// decides it by the root's alias state: a root that is an alias of another
+    /// crate is foreign (R65-MR5-L1). A root-less import binds nothing here.
+    fn note_explicit_cron_path(&mut self, root: Option<&syn::Ident>, depth: usize, foreign: bool) {
+        if let Some(root) = root.filter(|_| !foreign) {
+            self.cron_renames.push(CronRename {
+                root: root.unraw().to_string(),
+                local: "cron".to_owned(),
+                deep: depth > 1,
+                foreign,
+            });
         }
     }
 
@@ -284,18 +323,30 @@ impl CronImports {
             }
         }
         // `use v::{self as w};` binds the crate under `w` once `v` is the vespera
-        // crate or an alias of it. Aliases chain through each other whatever the
-        // source order (rustc accepts `use v::{self as w};` before the
-        // `use vespera::{self as v};` it needs), so resolve them to a fixed point
-        // before the cron renames read them (R60-MR5-L1).
+        // crate or an alias of it, and `use v as w;` binds `w` to whatever `v`
+        // names (a foreign alias stays foreign). Aliases chain through each other
+        // whatever the source order (rustc accepts `use v::{self as w};` before
+        // the `use vespera::{self as v};` it needs), so resolve them to a fixed
+        // point before the cron renames read them (R60-MR5-L1, R65-MR5-L1).
         loop {
-            let before = effective.crate_aliases.len();
+            let before = effective.crate_aliases.len() + effective.foreign_crate_aliases.len();
             for (root, local) in &self.crate_renames {
                 if root == "vespera" || effective.crate_aliases.contains(root) {
                     push_unique(&mut effective.crate_aliases, local);
                 }
+                if effective.foreign_crate_aliases.contains(root) {
+                    push_unique(&mut effective.foreign_crate_aliases, local);
+                }
             }
-            if effective.crate_aliases.len() == before {
+            for (source, local) in &self.module_renames {
+                if source == "vespera" || effective.crate_aliases.contains(source) {
+                    push_unique(&mut effective.crate_aliases, local);
+                }
+                if effective.foreign_crate_aliases.contains(source) {
+                    push_unique(&mut effective.foreign_crate_aliases, local);
+                }
+            }
+            if effective.crate_aliases.len() + effective.foreign_crate_aliases.len() == before {
                 break;
             }
         }
@@ -304,10 +355,21 @@ impl CronImports {
         // through one (`vespera::inner::cron`); any other root binds it unless it
         // is another crate's.
         for rename in &self.cron_renames {
-            let vespera_path =
-                rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
             let foreign_root =
                 rename.foreign || effective.foreign_crate_aliases.contains(&rename.root);
+            if rename.local == "cron" {
+                // `use v::cron;` / `use v::job as cron;` is an explicit `cron`
+                // import (it shadows the globs), vespera's or another crate's by
+                // the same root test (R65-MR5-L1).
+                if foreign_root {
+                    effective.explicit_foreign = true;
+                } else {
+                    effective.explicit_vespera = true;
+                }
+                continue;
+            }
+            let vespera_path =
+                rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
             let is_cron = if vespera_path {
                 !rename.deep
             } else {
@@ -481,13 +543,18 @@ fn collect(
                 from_root: from_parent_or_root == Some(true),
             });
         }
+        // `use <root>::cron;` / `use <root>::job as cron;`: an explicit `cron`
+        // import whose root is vespera, a local module, or a crate alias. A
+        // foreign root is recorded now (conditional or not); the other roots are
+        // recorded as a `cron` rename and decided in `inheriting`, since an alias
+        // of another crate inherited through `use super::v;` looks local here.
         syn::UseTree::Name(name) if name.ident.unraw() == "cron" => {
             out.note_explicit_foreign(foreign, conditional);
-            out.explicit_vespera |= root.is_some() && !foreign;
+            out.note_explicit_cron_path(root, depth, foreign);
         }
         syn::UseTree::Rename(rename) if rename.rename.unraw() == "cron" => {
             out.note_explicit_foreign(foreign, conditional);
-            out.explicit_vespera |= root.is_some() && !foreign;
+            out.note_explicit_cron_path(root, depth, foreign);
         }
         // `use <root>::cron as job;`: recorded for any path with a root, and
         // `inheriting` decides it (R51-MR5-L1, R53-MR5-L1), since an alias of
@@ -509,6 +576,14 @@ fn collect(
         }
         syn::UseTree::Rename(rename) if rename.ident.unraw() == "vespera" && root.is_none() => {
             out.crate_aliases.push(rename.rename.unraw().to_string());
+        }
+        // `use <src> as <local>;`: `local` is whatever `src` names (resolved in
+        // `inheriting`, so `use vespera as v; use v as w;` chains).
+        syn::UseTree::Rename(rename) if root.is_none() => {
+            out.module_renames.push((
+                rename.ident.unraw().to_string(),
+                rename.rename.unraw().to_string(),
+            ));
         }
         syn::UseTree::Group(group) => {
             for tree in &group.items {
@@ -584,6 +659,14 @@ pub(super) fn cron_imports(items: &[syn::Item]) -> ModuleImports {
                     &mut imports.public,
                 );
             }
+        }
+    }
+    // A renamed vespera dependency (`v = { package = "vespera" }`) is in the
+    // extern prelude of every module, so `#[v::cron(..)]` names vespera's cron
+    // with no `use` item; a local binding of the same name shadows it.
+    for (name, krate) in &scope.externs {
+        if krate == "vespera" && !imports.all.bound.contains(name) {
+            push_unique(&mut imports.all.crate_aliases, name);
         }
     }
     imports

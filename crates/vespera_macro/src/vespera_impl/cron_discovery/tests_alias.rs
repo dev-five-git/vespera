@@ -604,7 +604,47 @@ fn local_module_root_under_the_extern_list_is_the_crate() {
     &[("", "tick", "1 * * * * *")]
 )]
 #[case::chain_through_a_foreign_crate_stays_foreign(
+    r#"use other::{self as o}; use o::{self as p}; use p::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+#[case::chain_through_a_foreign_crate_stays_foreign_bare(
+    r#"use other::{self as o}; use o::{self as p}; use p::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+#[case::path_through_a_foreign_crate_alias_is_not_a_job(
     r#"use other::{self as o}; use o::{self as p}; #[p::cron("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+#[case::foreign_alias_of_alias_renamed_cron_is_not_vespera(
+    r#"use other as v; use v as w; use w::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+#[case::foreign_alias_of_alias_bare_cron_is_foreign(
+    r#"use other as v; use v as w; use w::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+#[case::foreign_alias_of_alias_path_is_not_a_job(
+    r#"use other as v; use v as w; #[w::cron("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+#[case::crate_alias_of_alias_path_is_a_job(
+    r#"use vespera as v; use v as w; #[w::cron("1 * * * * *")] pub async fn tick() {}"#,
+    false,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::crate_alias_of_alias_bare_cron_is_a_job(
+    r#"use vespera as v; use v as w; use w::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    false,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::self_rename_of_a_foreign_alias_is_not_vespera(
+    r#"use other as v; use v::{self as w}; use w::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
     true,
     &[]
 )]
@@ -617,5 +657,36 @@ fn crate_alias_chains_resolve_in_any_use_order(
     let krate = crate_with(&[("lib.rs", source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}
+
+/// `v = { package = "vespera" }`: the compiler gets `--extern v=libvespera`, so
+/// `#[v::cron(..)]` in a module the scan reads is vespera's `cron` with no `use`
+/// item binding `v` (R65-MR5-L2). A `v` that is not the vespera crate is not.
+#[rstest]
+#[case::renamed_vespera_dependency("v=/deps/libvespera.rlib", true)]
+#[case::renamed_foreign_dependency("v=/deps/libother.rlib", false)]
+fn renamed_vespera_dependency_names_the_cron_macro(
+    #[case] extern_arg: &str,
+    #[case] vespera: bool,
+) {
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        format!("rustc\n--extern\n{extern_arg}"),
+    );
+    let krate = crate_with(&[
+        ("lib.rs", "mod jobs;\n"),
+        (
+            "jobs.rs",
+            "#[v::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    let expected_jobs: &[(&str, &str, &str)] = if vespera {
+        &[("jobs", "tick", "1 * * * * *")]
+    } else {
+        &[]
+    };
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }

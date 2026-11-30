@@ -130,6 +130,7 @@ fn retain_declared_keeps_entries_a_fragment_built_name_may_have(#[case] source: 
 #[case::bracket_invocation("gen![list];", true)]
 #[case::brace_invocation("gen! { list }", true)]
 #[case::space_before_group("gen! (list);", true)]
+#[case::space_before_bang("gen ! (list);", true)]
 #[case::nested_group("gen!(a(list));", true)]
 #[case::group_running_past_the_line("gen!(list,", true)]
 #[case::negated_group("if !(list()) {}", false)]

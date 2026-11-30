@@ -354,7 +354,9 @@ fn may_come_from_macro(content: &str, name: &str) -> bool {
     code.match_indices('!').any(|(bang, _)| {
         // `ident!(`: the `!` follows a name, so `if !(x)` and `a != (b)`
         // are not invocations, and neither is a keyword's `if!(x)`.
-        let word = &code[code[..bang].trim_end_matches(is_ident_char).len()..bang];
+        // Whitespace may sit between the name and the `!` (`gen ! (list);`).
+        let before = code[..bang].trim_end();
+        let word = &before[before.trim_end_matches(is_ident_char).len()..];
         let follows_name = !word.is_empty() && !RUST_KEYWORDS.contains(&word);
         let rest = code[bang + 1..].trim_start();
         follows_name
