@@ -31,6 +31,11 @@ struct __Vespera15_ArticleResponse_user_Proxy {
     #[serde(default)]
     display_name: String,
 }
+#[allow(dead_code)]
+fn __vespera_default___Vespera15_ArticleResponse_user_Proxy_display_name() {
+    fn assert_default<T: ::core::default::Default>() {}
+    assert_default::<String>();
+}
 impl<'de> serde::Deserialize<'de> for __Vespera15_ArticleResponse_user_Relation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

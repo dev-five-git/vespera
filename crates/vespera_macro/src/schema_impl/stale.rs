@@ -31,6 +31,7 @@ use std::{
 };
 
 use crate::metadata::StructMetadata;
+use crate::schema_macro::cfg_eval::compiled_out;
 use crate::schema_macro::file_cache::{
     FileFingerprint, get_file_content, get_file_fingerprint, with_fallback_parse,
 };
@@ -143,6 +144,70 @@ fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
                 ident_lines(mac.tokens.clone(), self.ident, &mut self.lines);
             }
             syn::visit::visit_macro(self, mac);
+        }
+        // A `#[cfg]` that is false on an item (or on the fn / impl / trait /
+        // const / static holding it) hides every invocation inside it, as
+        // `count_named_with` does: a disabled `schema_type!` names no DTO
+        // (R58-SMB0-L1).
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_fn(self, item);
+            }
+        }
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_impl(self, item);
+            }
+        }
+        fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_trait(self, item);
+            }
+        }
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_const(self, item);
+            }
+        }
+        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_static(self, item);
+            }
+        }
+        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_item_macro(self, item);
+            }
+        }
+        fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
+            if !compiled_out(&stmt.attrs) {
+                syn::visit::visit_stmt_macro(self, stmt);
+            }
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_impl_item_fn(self, item);
+            }
+        }
+        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_trait_item_fn(self, item);
+            }
+        }
+        fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_impl_item_const(self, item);
+            }
+        }
+        fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+            if !compiled_out(&item.attrs) {
+                syn::visit::visit_trait_item_const(self, item);
+            }
         }
     }
     let mut found = Invocations {

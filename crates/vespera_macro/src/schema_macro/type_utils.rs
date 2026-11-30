@@ -13,7 +13,9 @@ use super::module_scope::{
 };
 
 mod nested;
+mod std_names;
 mod type_default;
+pub use std_names::is_std_resolved;
 pub use type_default::get_type_default;
 
 /// SeaORM relation wrapper kind.
@@ -570,7 +572,10 @@ impl TypeResolver<'_> {
         // A bare name the SeaORM prelude exports (`Value`) is the prelude's,
         // not the std / serde_json name the shortcut below would give it
         // (SM4-M1, round 38): the glob path comes first for those.
-        if is_primitive_or_known_type(&name) && !sea_orm_prelude_name {
+        // A std-prelude trait in a bound (`dyn Send`, `dyn Fn(u8)`) is the std
+        // one in every module: re-rooting it under the module names a trait
+        // that does not exist (R58-SM4-M1).
+        if (is_primitive_or_known_type(&name) || is_std_resolved(&name)) && !sea_orm_prelude_name {
             return quote! { #ident #args };
         }
         // Any other name the module neither defines nor imports comes from

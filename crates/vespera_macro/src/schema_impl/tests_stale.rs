@@ -261,6 +261,36 @@ fn schema_type_entry_is_left_only_when_its_invocation_is_gone() {
     assert!(super::stale::left_its_file(&stored));
 }
 
+/// R58-SMB0-L1: a `schema_type!` inside a statically disabled item names no DTO
+/// (the clean build does not see it), so it does not keep a stored entry alive;
+/// an enabled one still does.
+#[test]
+fn disabled_schema_type_invocation_does_not_keep_its_entry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("dto.rs");
+    std::fs::write(&file, "schema_type!(UserDto from Model);\n").unwrap();
+    bump_epoch();
+    let identity = format!("{}::UserDto@1:14", file.display());
+    super::stale::record(Some(&identity));
+    let stored = StructMetadata {
+        source_identity: Some(identity),
+        ..StructMetadata::new("UserDto".to_string(), String::new())
+    };
+
+    // Same line, so only the `cfg` decides whether the invocation still names it.
+    std::fs::write(
+        &file,
+        "#[cfg(any())] mod api { schema_type!(UserDto from Model); }\n",
+    )
+    .unwrap();
+    bump_epoch();
+    assert!(super::stale::left_its_file(&stored));
+
+    std::fs::write(&file, "mod api { schema_type!(UserDto from Model); }\n").unwrap();
+    bump_epoch();
+    assert!(!super::stale::left_its_file(&stored));
+}
+
 /// SM0-L2 (IDE-only): every re-expansion of a moved `schema_type!` replaces its
 /// record, so the fingerprint map holds one entry for the DTO, not one per edit.
 #[test]
