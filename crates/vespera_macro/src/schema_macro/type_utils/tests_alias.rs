@@ -98,3 +98,34 @@ fn local_type_alias_takes_the_aliased_default() {
     // An alias of a non-path type names no ecosystem type.
     assert_eq!(get_type_default(&ty("Pair"), &root), None);
 }
+
+/// R64-SM4-1: a type alias of `chrono::DateTime<Zone>` keeps the zone argument
+/// it names, so its default is the zone's epoch (`Z` / `+00:00`), not the naive
+/// one a bare `DateTime` gets; a chain of aliases keeps it too.
+#[test]
+fn zoned_datetime_alias_keeps_its_zone_argument() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub type Stamp = chrono::DateTime<chrono::Utc>;\n\
+         pub type Local = chrono::DateTime<chrono::FixedOffset>;\n\
+         pub type Chained = Stamp;\n",
+    )
+    .unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let root = vec!["crate".to_string()];
+    let ty = |source: &str| -> syn::Type { syn::parse_str(source).unwrap() };
+    assert_eq!(
+        get_type_default(&ty("Stamp"), &root),
+        Some(serde_json::json!("1970-01-01T00:00:00Z"))
+    );
+    assert_eq!(
+        get_type_default(&ty("Local"), &root),
+        Some(serde_json::json!("1970-01-01T00:00:00+00:00"))
+    );
+    assert_eq!(
+        get_type_default(&ty("Chained"), &root),
+        Some(serde_json::json!("1970-01-01T00:00:00Z"))
+    );
+}
