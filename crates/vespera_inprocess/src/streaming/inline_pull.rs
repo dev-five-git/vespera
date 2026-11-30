@@ -214,7 +214,10 @@ impl InlineState {
         self.open.store(false, Ordering::Release);
         self.finished.store(true, Ordering::Release);
         self.finished_notify.notify_waiters();
-        if let Some(waiter) = self.lock_slot_waiter().take() {
+        // Take the waker in its own statement: an `if let` scrutinee's guard
+        // would live through the body, so `wake()` would run under the lock.
+        let waiter = self.lock_slot_waiter().take();
+        if let Some(waiter) = waiter {
             waiter.wake();
         }
     }
@@ -253,5 +256,40 @@ impl InlineState {
     /// closes it after the response like a started producer's source.
     pub(super) fn touched(&self) -> bool {
         self.touched.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, task::Wake, time::Duration};
+
+    use super::*;
+
+    /// A waker that re-enters the slot-waiter lock when woken, the way a
+    /// task re-parking itself from inside its own wake would.
+    struct ReparkOnWake(Arc<InlineState>);
+
+    impl Wake for ReparkOnWake {
+        fn wake(self: Arc<Self>) {
+            self.0.park_slot_waiter(Waker::noop());
+        }
+    }
+
+    #[test]
+    fn finish_wakes_the_parked_waiter_outside_the_slot_waiter_lock() {
+        let state = InlineState::new(true);
+        state.park_slot_waiter(&Waker::from(Arc::new(ReparkOnWake(Arc::clone(&state)))));
+        // Without the fix `finish` wakes under the slot-waiter lock, so the
+        // re-park deadlocks; the worker thread then never reports back.
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = Arc::clone(&state);
+        std::thread::spawn(move || {
+            worker.finish();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("finish must not deadlock when the waker re-parks");
+        assert!(state.finished());
     }
 }
