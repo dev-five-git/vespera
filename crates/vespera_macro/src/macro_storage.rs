@@ -76,7 +76,7 @@ fn single_declaration_in_ide<T: SourceIdentified>(info: &T) -> bool {
     in_long_lived_server()
         && info.file_path().is_some_and(|file| {
             crate::schema_macro::file_cache::get_file_content(std::path::Path::new(file))
-                .is_some_and(|content| count_fn_declarations(&content, info.fn_name()) == 1)
+                .is_some_and(|content| count_free_fn_declarations(&content, info.fn_name()) == 1)
         })
 }
 
@@ -238,7 +238,7 @@ fn retain_declared_if<T: Clone + SourceIdentified>(
 /// between inline modules in the IDE buffer). A name declared twice, or one
 /// whose module is unknown, never counts as moved (round-37 MR2-L3).
 fn moved_away(content: &str, name: &str, scope: &str) -> bool {
-    count_fn_declarations(content, name) == 1
+    count_free_fn_declarations(content, name) == 1
         && declaring_module(content, name).is_some_and(|module| module != scope)
         && !invoked_in_module(content, name, scope)
 }
@@ -569,6 +569,38 @@ fn block_comment_end(chars: &[char], start: usize) -> usize {
         }
     }
     chars.len()
+}
+
+/// How many free `fn <name>` declarations `content` holds (R63-MR2-L1): its
+/// module-level fn items, inline modules included, plus the `fn <name>` text
+/// of a `macro_rules!` body, which may expand to a second declaration. An
+/// impl method, a trait item or a nested fn of the same name is not one of
+/// them. Textual ([`count_fn_declarations`]) when the text does not parse.
+fn count_free_fn_declarations(content: &str, name: &str) -> usize {
+    let Ok(file) = syn::parse_file(content) else {
+        return count_fn_declarations(content, name);
+    };
+    let mut found = Vec::new();
+    collect_fn_modules(&file.items, "", name, &mut found);
+    found.len() + macro_rules_mentions(&file.items, name)
+}
+
+/// The `fn <name>` declarations in the `macro_rules!` bodies among `items`
+/// (inline modules included).
+fn macro_rules_mentions(items: &[syn::Item], name: &str) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            syn::Item::Macro(made) if made.mac.path.is_ident("macro_rules") => {
+                count_fn_declarations(&made.mac.tokens.to_string(), name)
+            }
+            syn::Item::Mod(syn::ItemMod {
+                content: Some((_, inner)),
+                ..
+            }) => macro_rules_mentions(inner, name),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// How many times `text` spells `fn <name>` as a declaration: the matching
