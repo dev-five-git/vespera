@@ -57,3 +57,26 @@ fn expand_in(file_src: &str, ret: &str) -> String {
 fn two_argument_result_alias(#[case] file_src: &str, #[case] ret: &str, #[case] expected: &str) {
     assert_eq!(expand_in(file_src, ret), expected);
 }
+
+// A lifetime argument before the type arguments is skipped when the response
+// positions of `Result` are searched for an alias (the `Alias<u8>` after it
+// is still found and expanded).
+#[rstest]
+#[case::lifetime_argument_is_skipped(
+    "type Alias<T> = Json<T>;",
+    "-> Result<'static, Alias<u8>>",
+    "-> Result < 'static , Json < u8 > >"
+)]
+fn lifetime_argument_before_an_alias_is_skipped(
+    #[case] file_src: &str,
+    #[case] ret: &str,
+    #[case] expected: &str,
+) {
+    assert_eq!(expand_in(file_src, ret), expected);
+}
+
+#[test]
+fn lifetime_argument_does_not_hide_a_nested_alias() {
+    let sig: syn::Signature = syn::parse_str("fn h() -> Result<'static, Alias<u8>>").unwrap();
+    assert!(needs_alias_expansion(&sig));
+}
