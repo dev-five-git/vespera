@@ -95,3 +95,19 @@ fn invisible_group_type_is_re_rooted_inside() {
     let tokens = resolve_type_to_absolute_path(&ty, &module(&["crate", "models"])).to_string();
     assert!(tokens.contains("crate :: models :: Status"), "{tokens}");
 }
+
+/// R58-SM4-M1: a std-prelude trait in a bound is the std trait in every module,
+/// so the copied type keeps it bare (`crate::models::Send` names nothing). The
+/// module's own items still re-root (the cases above).
+#[rstest]
+#[case::send(syn::parse_quote!(Box<dyn Send>), "dyn Send")]
+#[case::fn_trait(syn::parse_quote!(Box<dyn Fn(u8)>), "dyn Fn")]
+#[case::iterator_item_bound(syn::parse_quote!(Box<dyn Iterator<Item: Send>>), "Item : Send")]
+#[case::iterator_item_type(syn::parse_quote!(Box<dyn Iterator<Item = u8>>), "Item = u8")]
+fn std_prelude_traits_in_bounds_stay_bare(#[case] ty: syn::Type, #[case] expected: &str) {
+    let (_dir, _guard) = local_items_crate();
+    let _call_site = set_test_call_site_module("crate::routes");
+    let tokens = resolve_type_to_absolute_path(&ty, &module(&["crate", "models"])).to_string();
+    assert!(tokens.contains(expected), "{tokens}");
+    assert!(!tokens.contains("models"), "{tokens}");
+}

@@ -8,6 +8,7 @@ use syn::punctuated::Punctuated;
 
 use crate::schema_macro::cfg_eval::{Predicate, statically_active};
 use crate::schema_macro::module_scope::readable_from;
+use crate::schema_macro::type_utils::is_std_resolved;
 
 use super::adapter_ref::cfg_attr_items;
 
@@ -68,58 +69,15 @@ impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
         }
         syn::visit::visit_expr_path(self, expr);
     }
-}
 
-/// A root or prelude name every module resolves the way the std library does,
-/// with no import at the call site (R25-SM3-01): the std crates and the
-/// `std` prelude's traits and functions a serde path names (`Default::default`).
-fn is_std_resolved(name: &str) -> bool {
-    matches!(
-        name,
-        "std"
-            | "core"
-            | "alloc"
-            | "Default"
-            | "Clone"
-            | "Copy"
-            | "Drop"
-            | "From"
-            | "Into"
-            | "TryFrom"
-            | "TryInto"
-            | "AsRef"
-            | "AsMut"
-            | "Iterator"
-            | "IntoIterator"
-            | "Extend"
-            | "FromIterator"
-            | "ToOwned"
-            | "ToString"
-            | "PartialEq"
-            | "PartialOrd"
-            | "Eq"
-            | "Ord"
-            | "Send"
-            | "Sync"
-            | "Sized"
-            | "Unpin"
-            | "Fn"
-            | "FnMut"
-            | "FnOnce"
-            | "drop"
-            | "String"
-            | "Some"
-            | "None"
-            | "Ok"
-            | "Err"
-            // The std prelude's const fns since Rust 1.80 (the MSRV is 1.88):
-            // `[u8; size_of::<u64>()]` names nothing the call site must import
-            // (SM4-L2, round 38).
-            | "size_of"
-            | "size_of_val"
-            | "align_of"
-            | "align_of_val"
-    )
+    /// A trait named in a bound (`dyn Lookup`, `Iterator<Item: Lookup>`,
+    /// `impl Lookup`) is a path the call site must resolve too. The default
+    /// walk reaches it only through `visit_path`, so it was never judged
+    /// (R58-SM4-L1).
+    fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
+        self.judge(&bound.path, bound.path.segments.len());
+        syn::visit::visit_trait_bound(self, bound);
+    }
 }
 
 /// The `Meta` items of a comma-separated list (`tokens` of a `serde(..)`).

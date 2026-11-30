@@ -9,6 +9,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::{
+    default_checks::default_check,
     field_attrs::{carried_field_attrs, reroot_schema_attr},
     file_cache::{get_circular_analysis, get_module_path_from_schema_path},
     file_lookup::{call_site_module, find_model_from_schema_path},
@@ -372,12 +373,21 @@ pub fn generate_inline_type_definition(inline_type: &InlineRelationType) -> Toke
         })
         .collect();
 
+    // The derived `Deserialize` fills a `skip_deserializing` / `default` field
+    // with `Default::default()` (R58-SM3-L1).
+    let default_checks: Vec<TokenStream> = inline_type
+        .fields
+        .iter()
+        .filter_map(|f| default_check(type_name, &f.name, &f.attrs, &f.ty))
+        .collect();
+
     quote! {
         #[derive(Clone, serde::Serialize, serde::Deserialize, vespera::Schema)]
         #rename_all
         pub struct #type_name {
             #(#field_tokens),*
         }
+        #(#default_checks)*
     }
 }
 

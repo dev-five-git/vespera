@@ -9,3 +9,8 @@ pub struct MultiAttrType {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: String,
 }
+#[allow(dead_code)]
+fn __vespera_default_MultiAttrType_field() {
+    fn assert_default<T: ::core::default::Default>() {}
+    assert_default::<String>();
+}

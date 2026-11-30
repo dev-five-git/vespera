@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use proc_macro2::TokenStream;
 use quote::quote;
 
+use super::default_checks::default_check;
 use super::field_attrs::field_cfgs;
 use super::file_cache;
 use super::seaorm::RelationFieldInfo;
@@ -358,6 +359,24 @@ fn explicit_adapter_model_type(
     related_model_type_from_schema_path(&rel_info.schema_path).ok_or_else(|| syn::Error::new_spanned(adapter_name, format!("schema_type!: relation field `{field_name}` explicitly requested adapter `{dto_name}`, but the related model type could not be resolved from its schema path")))
 }
 
+/// One [`default_check`] per field the proxy's `Deserialize` fills with
+/// `Default::default()`: a Serialize-only adapter never had to provide `Default`
+/// for it (R58-SM3-L1).
+fn default_checks(fields: &[&syn::Field], proxy_ident: &syn::Ident) -> Vec<TokenStream> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            let ty = &field.ty;
+            default_check(
+                proxy_ident,
+                field.ident.as_ref()?,
+                &field.attrs,
+                &quote!(#ty),
+            )
+        })
+        .collect()
+}
+
 /// The wrapper's `Deserialize` body (and the proxy items it needs).
 fn deserialize_items(
     dto_ident: &syn::Ident,
@@ -406,6 +425,7 @@ fn deserialize_items(
     let default_attr = default_items
         .is_some()
         .then(|| quote! { #[serde(default)] });
+    let checks = default_checks(fields, proxy_ident);
     let proxy = quote! {
         #[derive(serde::Deserialize)]
         #(#proxy_attrs)*
@@ -415,6 +435,7 @@ fn deserialize_items(
         }
 
         #default_items
+        #(#checks)*
     };
     let body = quote! {
         let proxy = <Option<#proxy_ident> as serde::Deserialize>::deserialize(deserializer)?;
@@ -533,3 +554,5 @@ mod tests;
 mod tests_round48;
 #[cfg(test)]
 mod tests_round57;
+#[cfg(test)]
+mod tests_round58;
