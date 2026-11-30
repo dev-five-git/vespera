@@ -44,7 +44,15 @@ final class AppHeaderSelection {
         Set<String> allowed = new LinkedHashSet<>();
         for (String app : exposedApps) {
             if (app != null && !app.isBlank()) {
-                allowed.add(AppNames.trimAscii(app));
+                String name = AppNames.trimAscii(app);
+                if (!AppNames.isAccepted(name)) {
+                    // Rust rejects such a name with 400, which would bypass the
+                    // documented proxy 404 for a non-allowlisted app.
+                    throw new IllegalArgumentException(
+                        "vespera.bridge.exposed-apps entry '" + name + "' is not a valid app name "
+                            + "(ASCII letters, digits, '_' and '-', 1 to 64 characters)");
+                }
+                allowed.add(name);
             }
         }
         if (allowed.isEmpty()) {

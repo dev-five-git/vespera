@@ -48,10 +48,15 @@ final class AppNames {
      * placeholder that reports only its length.
      */
     static String loggable(String app) {
-        if (ACCEPTED.matcher(app).matches()) {
+        if (isAccepted(app)) {
             return app;
         }
         return "<invalid app name of " + app.length() + " chars>";
+    }
+
+    /** Whether {@code app} (already trimmed) is a name Rust accepts. */
+    static boolean isAccepted(String app) {
+        return ACCEPTED.matcher(app).matches();
     }
 
     private static boolean isAsciiWhitespace(char c) {

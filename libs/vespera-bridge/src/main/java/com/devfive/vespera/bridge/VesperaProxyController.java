@@ -561,7 +561,7 @@ public class VesperaProxyController {
         // consumed a form-urlencoded body into request parameters already.
         byte[] body = FormBodySupport.recoverConsumedBody(request, raw, contentLength);
         // A multipart body parsed into parts cannot be rebuilt: fail loudly.
-        MultipartBodySupport.rejectIfConsumed(request, shape, body);
+        MultipartBodySupport.rejectIfConsumed(request, shape, body, drainedBeforeRead);
         // The container ended a body of known length early (client gone, or a
         // truncated upload). forwardedContentLength would rewrite the length to
         // the short size, so Rust would see a complete-looking request: refuse it.

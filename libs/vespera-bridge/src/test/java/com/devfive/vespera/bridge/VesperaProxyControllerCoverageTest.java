@@ -106,7 +106,7 @@ class VesperaProxyControllerCoverageTest {
     }
 
     @Test
-    void declaredLengthAtTheSingleArrayBoundIsRejectedBeforeReading() {
+    void declaredLengthAboveTheSingleArrayBoundIsRejectedBeforeReading() {
         long maxBufferedBody = Integer.MAX_VALUE - 8L;
         AtomicBoolean read = new AtomicBoolean();
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/upload") {
@@ -159,6 +159,55 @@ class VesperaProxyControllerCoverageTest {
 
         assertEquals(413, exception.getStatusCode().value());
         assertFalse(read.get());
+    }
+
+    @Test
+    void declaredLengthExactlyAtTheFrameBoundIsAcceptedAndReadNotRejected() throws Exception {
+        // contentLength == MAX_FRAME_BODY is the largest body that can be framed: the guard
+        // is `>`, so it must reach the read. A `>=` regression would answer 413 before it.
+        // The stream holds 9 bytes only, and readNBytes allocates as bytes arrive, so the
+        // huge declared length costs nothing here.
+        long declared = VesperaWireCodec.MAX_FRAME_BODY;
+        java.io.ByteArrayInputStream nine = new java.io.ByteArrayInputStream(new byte[9]);
+        ServletInputStream shortStream = new ServletInputStream() {
+            @Override
+            public int read() {
+                return nine.read();
+            }
+
+            @Override
+            public boolean isFinished() {
+                return nine.available() == 0;
+            }
+
+            @Override
+            public boolean isReady() {
+                return true;
+            }
+
+            @Override
+            public void setReadListener(ReadListener readListener) {
+            }
+        };
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/upload") {
+            @Override
+            public long getContentLengthLong() {
+                return declared;
+            }
+
+            @Override
+            public ServletInputStream getInputStream() {
+                return shortStream;
+            }
+        };
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> VesperaProxyController.readBody(request, 0));
+
+        assertEquals(400, exception.getStatusCode().value());
+        assertEquals("request body ended after 9 of the declared " + declared + " bytes",
+                exception.getReason());
     }
 
     @Test

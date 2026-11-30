@@ -75,7 +75,8 @@ public class VesperaBridgeProperties {
      * rules, and the proxy logs a one-time WARN on the first non-default
      * selection.  When set, any other app name is answered with {@code 404}
      * without dispatching.  A value that names no app (an empty list, or only
-     * blank entries such as {@code ${ADMIN_APPS:}} unset) fails startup.  Only the
+     * blank entries such as {@code ${ADMIN_APPS:}} unset) fails startup, and so does
+     * an entry Rust would never accept as an app name (after ASCII trimming).  Only the
      * default {@link HeaderAppNameResolver} /
      * {@link ReactiveHeaderAppNameResolver} honours it; a custom resolver
      * enforces its own policy.

@@ -123,6 +123,31 @@ class ReactiveFormBodyTest {
         assertEquals("", transport.lastBody());
     }
 
+    /**
+     * A chunked multipart POST whose body is just the terminating zero chunk: no declared
+     * length to fall short of, so it is the client's own empty body and is forwarded, not
+     * answered as consumed (500). The same declared-length rule keeps the 500 above.
+     */
+    @Test
+    void anEmptyChunkedMultipartBodyIsForwardedNotRejectedAsConsumed() throws Exception {
+        start(false);
+        String raw = rawChunkedPost("/form?q=1", MULTIPART, "0\r\n\r\n");
+        assertTrue(raw.startsWith("HTTP/1.1 200 "), raw);
+        assertEquals(1, transport.requests.size(), "forwarded to Rust");
+        assertEquals("", transport.lastBody());
+    }
+
+    private String rawChunkedPost(String target, String contentType, String chunkedBody) throws IOException {
+        try (Socket socket = new Socket("127.0.0.1", server.port())) {
+            socket.setSoTimeout(10_000);
+            String head = "POST " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: " + contentType
+                    + "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            socket.getOutputStream().write((head + chunkedBody).getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
     /** Writes a POST with exactly these headers (no Content-Length, no Transfer-Encoding) and no body. */
     private String rawPostWithoutFraming(String target, String contentType) throws IOException {
         try (Socket socket = new Socket("127.0.0.1", server.port())) {

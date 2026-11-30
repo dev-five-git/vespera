@@ -68,6 +68,22 @@ final class MultipartBodySupport {
     }
 
     /**
+     * Buffered modes, with the servlet stream's state from before the read: an
+     * unknown-length (chunked) body whose stream had not ended before the proxy read
+     * it is the client's own, even when it is empty, so it is forwarded like the
+     * bidirectional check does. The post-read rule above would otherwise call that
+     * empty body consumed. A drained stream, or a declared length the body falls short
+     * of, is still rejected.
+     */
+    static void rejectIfConsumed(HttpServletRequest request, RequestShape shape, byte[] body,
+            boolean drainedBeforeRead) {
+        if (shape.contentLength < 0 && !drainedBeforeRead) {
+            return;
+        }
+        rejectIfConsumed(request, shape, body);
+    }
+
+    /**
      * Bidirectional streaming: reject a multipart request whose servlet
      * stream is already finished before the proxy read a byte
      * ({@link ServletInputStream#isFinished()}: no blocking read, no

@@ -133,15 +133,20 @@ class NonHeaderStreamingE2ETest {
         }
     }
 
-    /** {@code VESPERA_STREAMING_CHUNK_BYTES} as Rust reads it ({@code usize} parse, else the default). */
+    /**
+     * {@code VESPERA_STREAMING_CHUNK_BYTES} as Rust reads it ({@code usize} parse, else the
+     * default). The value is unsigned 64-bit like {@code usize}: anything up to
+     * {@code 2^64-1} parses and is then clamped to 8 MiB, as {@code config.rs} does.
+     */
     private static long envChunkBytes(String env) {
         long fallback = 256 * 1024;
         if (env == null) {
             return fallback;
         }
         try {
-            long value = Long.parseLong(env.trim());
-            return value >= 0 ? value : fallback;
+            long value = Long.parseUnsignedLong(env.trim());
+            long max = 8L * 1024 * 1024;
+            return Long.compareUnsigned(value, max) > 0 ? max : value;
         } catch (NumberFormatException malformed) {
             return fallback;
         }
@@ -154,6 +159,10 @@ class NonHeaderStreamingE2ETest {
         assertEquals(1024, panicChunksPastOneStreamingChunk("524288", "8388608"));
         assertEquals(16384, panicChunksPastOneStreamingChunk(null, " 99999999 "));
         assertEquals(512, panicChunksPastOneStreamingChunk(null, "big"));
+        // usize accepts up to 2^64-1 and clamps to 8 MiB; a value above Long.MAX_VALUE must
+        // not fall back to the 256 KiB default (Rust gives 8 MiB here).
+        assertEquals(16384, panicChunksPastOneStreamingChunk(null, "9223372036854775808"));
+        assertEquals(16384, panicChunksPastOneStreamingChunk(null, "18446744073709551615"));
         // The bridge reads the property as decimal or 0x/#-hex: hex counts.
         assertEquals(2048, panicChunksPastOneStreamingChunk("0x100000", null));
         // A leading zero is decimal in the bridge (Long.decode would read 01000000 as octal,

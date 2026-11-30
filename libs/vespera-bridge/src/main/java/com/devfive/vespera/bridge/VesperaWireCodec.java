@@ -62,8 +62,9 @@ final class VesperaWireCodec {
      */
     private static final int MAX_HEADER_BUFFER_BYTES = 64 * 1024 * 1024;
     /**
-     * Largest wire request header the Rust side parses (mirrors
-     * {@code vespera_inprocess::wire::MAX_WIRE_HEADER_BYTES}, 1 MiB); a longer
+     * Largest wire request header the Rust side parses (mirrors the private
+     * {@code MAX_WIRE_HEADER_BYTES} const in {@code crates/vespera_inprocess/src/wire.rs},
+     * 1 MiB; it is not exported, so the value is kept in step by hand); a longer
      * one is answered {@code 400}. {@link #writePrincipal} drops principal
      * authorities and attributes that would push the header past it; the
      * principal name is written whole, so a name that alone exceeds the limit

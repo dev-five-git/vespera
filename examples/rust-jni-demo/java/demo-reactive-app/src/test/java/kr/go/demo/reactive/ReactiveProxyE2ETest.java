@@ -183,7 +183,7 @@ class ReactiveProxyE2ETest {
      * the {@code vespera.streaming.chunkBytes} property (the bridge's decimal /
      * {@code 0x}-hex rule, see {@link #parseBridgeInteger}; malformed or
      * {@code <= 0} is never forwarded), else the
-     * {@code VESPERA_STREAMING_CHUNK_BYTES} env var (non-negative decimal,
+     * {@code VESPERA_STREAMING_CHUNK_BYTES} env var (unsigned 64-bit decimal,
      * else the default), else 256 KiB; clamped to 4 KiB .. 8 MiB.
      */
     static int panicChunksPastOneStreamingChunk(String property, String env) {
@@ -199,8 +199,10 @@ class ReactiveProxyE2ETest {
             chunkBytes = 256 * 1024;
             if (env != null) {
                 try {
-                    long value = Long.parseLong(env.trim());
-                    chunkBytes = value >= 0 ? value : chunkBytes;
+                    // usize-like: unsigned 64-bit, clamped to the 8 MiB ceiling.
+                    long value = Long.parseUnsignedLong(env.trim());
+                    chunkBytes = Long.compareUnsigned(value, 8L * 1024 * 1024) > 0
+                            ? 8L * 1024 * 1024 : value;
                 } catch (NumberFormatException malformed) {
                     // Rust uses the default.
                 }
@@ -218,6 +220,10 @@ class ReactiveProxyE2ETest {
         assertEquals(2048, panicChunksPastOneStreamingChunk("0x100000", null));
         assertEquals(16384, panicChunksPastOneStreamingChunk("0", "8388608"));
         assertEquals(512, panicChunksPastOneStreamingChunk(null, "big"));
+        // usize accepts up to 2^64-1 and clamps to 8 MiB; a value above Long.MAX_VALUE must
+        // not fall back to the 256 KiB default (Rust gives 8 MiB here).
+        assertEquals(16384, panicChunksPastOneStreamingChunk(null, "9223372036854775808"));
+        assertEquals(16384, panicChunksPastOneStreamingChunk(null, "18446744073709551615"));
         assertEquals(512, panicChunksPastOneStreamingChunk(null, "-5"));
         // Leading zeros are decimal in the bridge, hex needs the 0x prefix.
         assertEquals(1953, panicChunksPastOneStreamingChunk("01000000", null));
