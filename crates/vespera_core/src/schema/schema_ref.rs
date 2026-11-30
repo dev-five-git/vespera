@@ -1,4 +1,6 @@
 use super::{Schema, SchemaType};
+use crate::extensions::UniqueMap;
+use crate::route::StrictValue;
 use serde::{
     Deserialize, Serialize,
     de::{Error as DeError, IgnoredAny, MapAccess},
@@ -397,6 +399,18 @@ impl serde::de::Visitor<'_> for SchemaFieldVisitor {
     }
 }
 
+/// Reads a JSON array of schema payload values (`examples`, `enum`) with the
+/// repeated-key refusal of [`StrictValue`] at every depth.
+fn strict_values<'de, M: MapAccess<'de>>(
+    access: &mut M,
+) -> Result<Vec<serde_json::Value>, M::Error> {
+    Ok(access
+        .next_value::<Vec<StrictValue>>()?
+        .into_iter()
+        .map(|value| value.0)
+        .collect())
+}
+
 fn apply_schema_field<'de, M>(
     field: SchemaField,
     schema: &mut Schema,
@@ -418,9 +432,9 @@ where
         SchemaField::Format => schema.format = Some(access.next_value()?),
         SchemaField::Title => schema.title = Some(access.next_value()?),
         SchemaField::Description => schema.description = Some(access.next_value()?),
-        SchemaField::Default => schema.default = Some(access.next_value()?),
-        SchemaField::Example => schema.example = Some(access.next_value()?),
-        SchemaField::Examples => schema.examples = Some(access.next_value()?),
+        SchemaField::Default => schema.default = Some(access.next_value::<StrictValue>()?.0),
+        SchemaField::Example => schema.example = Some(access.next_value::<StrictValue>()?.0),
+        SchemaField::Examples => schema.examples = Some(strict_values(access)?),
         SchemaField::Minimum => schema.minimum = Some(access.next_value()?),
         SchemaField::Maximum => schema.maximum = Some(access.next_value()?),
         SchemaField::ExclusiveMinimum => pending.exclusive_minimum = Some(access.next_value()?),
@@ -434,7 +448,9 @@ where
         SchemaField::MinItems => schema.min_items = Some(access.next_value()?),
         SchemaField::MaxItems => schema.max_items = Some(access.next_value()?),
         SchemaField::UniqueItems => schema.unique_items = Some(access.next_value()?),
-        SchemaField::Properties => schema.properties = Some(access.next_value()?),
+        SchemaField::Properties => {
+            schema.properties = Some(access.next_value::<UniqueMap<SchemaRef>>()?.0);
+        }
         SchemaField::Required => schema.required = Some(access.next_value()?),
         SchemaField::AdditionalProperties => {
             schema.additional_properties = Some(access.next_value()?);
@@ -442,7 +458,7 @@ where
         SchemaField::MinProperties => schema.min_properties = Some(access.next_value()?),
         SchemaField::MaxProperties => schema.max_properties = Some(access.next_value()?),
         SchemaField::PropertyNames => schema.property_names = Some(access.next_value()?),
-        SchemaField::Enum => schema.r#enum = Some(access.next_value()?),
+        SchemaField::Enum => schema.r#enum = Some(strict_values(access)?),
         SchemaField::AllOf => schema.all_of = Some(access.next_value()?),
         SchemaField::AnyOf => schema.any_of = Some(access.next_value()?),
         SchemaField::OneOf => schema.one_of = Some(access.next_value()?),
@@ -453,7 +469,7 @@ where
         SchemaField::WriteOnly => schema.write_only = Some(access.next_value()?),
         SchemaField::Deprecated => schema.deprecated = Some(access.next_value()?),
         SchemaField::ExternalDocs => schema.external_docs = Some(access.next_value()?),
-        SchemaField::Defs => schema.defs = Some(access.next_value()?),
+        SchemaField::Defs => schema.defs = Some(access.next_value::<UniqueMap<Schema>>()?.0),
         SchemaField::DynamicAnchor => schema.dynamic_anchor = Some(access.next_value()?),
         SchemaField::DynamicRef => schema.dynamic_ref = Some(access.next_value()?),
         SchemaField::Unknown | SchemaField::Extension => {

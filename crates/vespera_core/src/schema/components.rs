@@ -9,28 +9,60 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "camelCase")]
 pub struct Components {
     /// Schema definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub schemas: Option<BTreeMap<String, Schema>>,
     /// Response definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub responses: Option<BTreeMap<String, crate::route::Response>>,
     /// Parameter definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub parameters: Option<BTreeMap<String, crate::route::Parameter>>,
     /// Example definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub examples: Option<BTreeMap<String, crate::route::Example>>,
     /// Request body definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub request_bodies: Option<BTreeMap<String, crate::route::RequestBody>>,
     /// Header definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub headers: Option<BTreeMap<String, crate::route::Header>>,
     /// Security scheme definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub security_schemes: Option<BTreeMap<String, SecurityScheme>>,
     /// Link definitions
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub links: Option<BTreeMap<String, crate::route::Link>>,
     /// Callback definitions
     /// (each Callback Object's `x-*` extension keys are skipped on deserialize)
@@ -41,7 +73,11 @@ pub struct Components {
     )]
     pub callbacks: Option<BTreeMap<String, crate::route::Callback>>,
     /// Reusable Path Item definitions (OpenAPI 3.1)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub path_items: Option<BTreeMap<String, crate::route::PathItem>>,
 }
 

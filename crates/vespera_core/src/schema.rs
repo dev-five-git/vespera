@@ -321,7 +321,11 @@ pub struct Discriminator {
     /// The name of the property in the payload that will hold the discriminator value
     pub property_name: String,
     /// An object to hold mappings between payload values and schema names or references
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+    )]
     pub mapping: Option<BTreeMap<String, String>>,
 }
 
@@ -329,3 +333,5 @@ pub struct Discriminator {
 mod tests;
 #[cfg(test)]
 mod tests_deserialize;
+#[cfg(test)]
+mod tests_duplicate_maps;
