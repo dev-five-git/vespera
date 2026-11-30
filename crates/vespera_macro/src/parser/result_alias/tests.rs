@@ -753,9 +753,9 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     for _ in 0..3 {
         assert_eq!(expand_in(), "-> Result < Json < u8 > , AppError >");
     }
-    // One scan for `ApiResult`, one for the body's two-argument `Result` (an
-    // alias candidate now), one for the nested `AppError` error position.
-    assert_eq!(scans() - before, 3);
+    // One scan for `ApiResult`, one for the nested `AppError` error position: the
+    // body's prelude two-argument `Result` is std's, never a crate-wide lookup.
+    assert_eq!(scans() - before, 2);
 
     std::fs::write(
         src.join("error.rs"),
@@ -763,7 +763,7 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     )
     .unwrap();
     assert_eq!(expand_in(), "-> Result < Json < u8 > , ChangedError >");
-    assert_eq!(scans() - before, 6);
+    assert_eq!(scans() - before, 4);
 
     std::fs::write(
         src.join("other.rs"),
@@ -772,7 +772,7 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     .unwrap();
     // Two different definitions: ambiguous, left unexpanded.
     assert_eq!(expand_in(), "-> ApiResult < u8 >");
-    assert_eq!(scans() - before, 7);
+    assert_eq!(scans() - before, 5);
 }
 
 #[test]
@@ -885,11 +885,11 @@ fn imported_alias_resolves_its_module_and_same_named_chains_follow() {
     };
     assert_eq!(
         expand_in("use crate::api::v2::ApiResult;", "-> ApiResult<u8>"),
-        "-> std :: result :: Result < Json < u8 > , V2Error >"
+        "-> Result < Json < u8 > , V2Error >"
     );
     assert_eq!(
         expand_in("use crate::v1::{ApiResult, Other};", "-> ApiResult<u8>"),
-        "-> std :: result :: Result < Json < u8 > , V1Error >"
+        "-> Result < Json < u8 > , V1Error >"
     );
     // Not declared in the imported module (a re-export): still ambiguous.
     assert_eq!(
@@ -902,7 +902,7 @@ fn imported_alias_resolves_its_module_and_same_named_chains_follow() {
             "type ApiResult<T> = Result<T, Parent>; mod m { use super::ApiResult; pub fn h() {} }",
             "-> ApiResult<u8>"
         ),
-        "-> std :: result :: Result < u8 , Parent >"
+        "-> Result < u8 , Parent >"
     );
     // `type Result<T> = crate::error::Result<Json<T>>;` in the handler's
     // module is followed into `error.rs`'s own `Result`.

@@ -43,6 +43,8 @@ pub fn parse_enum_to_schema(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
+    // `Self` in a variant names this enum (see `self_type`).
+    let enum_item = &*super::self_type::enum_with_self_named(enum_item);
     // `List<T>` inside the generic `List<T>` refers back to `List`.
     super::generic_instances::with_definition(
         &enum_item.ident,

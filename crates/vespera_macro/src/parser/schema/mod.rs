@@ -36,6 +36,7 @@ mod generics;
 pub mod request_view;
 pub mod schema_attrs;
 mod scoped_ident;
+mod self_type;
 mod serde_attrs;
 mod struct_schema;
 mod type_schema;
@@ -46,7 +47,7 @@ pub use enum_schema::{
     internally_tagged_non_object_message, parse_enum_to_schema, validate_enum_for_schema,
 };
 pub use generics::substitute_type;
-pub use generics::{parameter_bounds, substitute_checked};
+pub use generics::{declared_projection_error, parameter_bounds, substitute_checked};
 pub use scoped_ident::{definition_key, lookup_key, registry_keys};
 pub use serde_attrs::{
     SerdeSide, derives_serialize, extract_aliases, extract_default, extract_deny_unknown_fields,

@@ -6,8 +6,9 @@ use syn::ext::IdentExt;
 use syn::visit_mut::VisitMut;
 
 use super::{
-    Cow, DefinitionKey, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type, alias_candidate,
-    alias_qualifier, definition_key, find_alias, fn_module, is_external_path, source_key,
+    Cow, DefinitionKey, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
+    alias_candidate, alias_qualifier, definition_key, find_alias, fn_module, import_kind,
+    is_external_path, source_key,
 };
 use crate::{
     parser::schema::{is_builtin_openapi_type, substitute_type},
@@ -205,6 +206,19 @@ fn expand_position(
     }
 }
 
+/// The number of type arguments of `ty`'s last segment (`Result<A, B>` has 2;
+/// lifetimes and const arguments are not counted).
+fn type_argument_count(ty: &Type) -> usize {
+    last_path_segment(ty).map_or(0, |segment| match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) => args
+            .args
+            .iter()
+            .filter(|arg| matches!(arg, syn::GenericArgument::Type(_)))
+            .count(),
+        _ => 0,
+    })
+}
+
 /// `ty` (written in `scope`) with the alias it names applied and fully
 /// expanded, or `None` when no alias applies to it.
 ///
@@ -243,7 +257,20 @@ fn expand_alias(
     // A builtin OpenAPI name is looked up in the handler's own file only (the
     // crate-wide scan would run for every `String` / `u8` position), except
     // `Result<T>`, the error alias a crate usually declares once in its src.
-    let crate_src = src_dir.filter(|_| name == "Result" || !is_builtin_openapi_type(&name));
+    // A bare `Result<A, B>` is std's unless this file imports `Result` (a
+    // crate-wide `type Result<T, E>` would otherwise rewrite the prelude's
+    // `Result` in every file that never names it).
+    let crate_src = src_dir.filter(|_| {
+        if name == "Result" {
+            qualifier.is_some()
+                || type_argument_count(ty) != 2
+                || here.as_ref().is_some_and(|scope| {
+                    import_kind(scope.items(), "Result") == Some(Import::Local)
+                })
+        } else {
+            !is_builtin_openapi_type(&name)
+        }
+    });
     let (alias, alias_scope) = find_alias(&name, qualifier.as_ref(), here.as_ref(), crate_src, 0)?;
     let key = definition_key(&alias, &alias_scope);
     if active.contains(&key) {
@@ -340,3 +367,6 @@ fn type_arguments(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests_arg_count;

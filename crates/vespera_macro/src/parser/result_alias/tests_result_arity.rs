@@ -85,3 +85,85 @@ fn rooted_paths_search_their_response_positions(#[case] sig: &str, #[case] expec
     let sig: syn::Signature = syn::parse_str(sig).unwrap();
     assert_eq!(needs_alias_expansion(&sig), expected);
 }
+
+/// A crate with the given `src/` files, and its `src` directory.
+fn crate_with_src(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    for (name, body) in files {
+        let path = src.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    crate::schema_macro::file_cache::bump_epoch();
+    (dir, src)
+}
+
+/// `handler_src`'s `fn handler() {ret}` expanded against the crate under `src`.
+fn expand_in_crate(src: &std::path::Path, handler_src: &str, ret: &str) -> String {
+    let file: syn::File = syn::parse_str(handler_src).unwrap();
+    let mut sig: syn::Signature = syn::parse_str(&format!("fn handler() {ret}")).unwrap();
+    expand_return_type_alias(&mut sig, None, Some(&file), Some(src));
+    let output = &sig.output;
+    quote::quote!(#output).to_string()
+}
+
+const CRATE_RESULT: &str = "pub type Result<T, E = AppError> = std::result::Result<Json<T>, E>;";
+
+// A file that never names `Result` gets the prelude's two-argument `Result`:
+// the crate's `type Result<T, E>` (declared in another file) does not rewrite
+// it, while the one-argument `Result<T>` of the same file still uses the alias.
+#[test]
+fn prelude_two_argument_result_is_not_rewritten_by_a_crate_alias() {
+    let (_dir, src) = crate_with_src(&[("error.rs", CRATE_RESULT)]);
+    let handler = "pub async fn ping() {}";
+    assert_eq!(
+        expand_in_crate(&src, handler, "-> Result<String, AppError>"),
+        "-> Result < String , AppError >"
+    );
+    assert_eq!(
+        expand_in_crate(&src, handler, "-> Result<String>"),
+        "-> std :: result :: Result < Json < String > , AppError >"
+    );
+}
+
+// An alias body in another file (`ApiResult` in `v2.rs`, `Result<T, V2Error>`)
+// names the prelude `Result` there: it is std's, not the crate's `error.rs` alias.
+#[test]
+fn prelude_result_in_an_alias_body_is_not_rewritten_by_a_crate_alias() {
+    let (_dir, src) = crate_with_src(&[
+        ("error.rs", CRATE_RESULT),
+        ("v2.rs", "pub type ApiResult<T> = Result<T, V2Error>;"),
+    ]);
+    assert_eq!(
+        expand_in_crate(&src, "use crate::v2::ApiResult;", "-> ApiResult<u8>"),
+        "-> Result < u8 , V2Error >"
+    );
+}
+
+// A two-argument `Result` the handler's file imports from the module that
+// declares the alias is the alias: the import is what names it.
+#[test]
+fn imported_two_argument_result_still_uses_its_crate_alias() {
+    let (_dir, src) = crate_with_src(&[("error.rs", CRATE_RESULT)]);
+    assert_eq!(
+        expand_in_crate(
+            &src,
+            "use crate::error::Result;",
+            "-> Result<String, AppError>"
+        ),
+        "-> std :: result :: Result < Json < String > , AppError >"
+    );
+}
+
+// Std's bare two-argument `Result<String, E>` in a file with no import stays as
+// written, even when the crate declares an alias of the same name elsewhere.
+#[test]
+fn crate_wide_alias_leaves_std_result_with_a_custom_error_as_written() {
+    let (_dir, src) = crate_with_src(&[("error.rs", CRATE_RESULT)]);
+    assert_eq!(
+        expand_in_crate(&src, "pub async fn ping() {}", "-> Result<String, Problem>"),
+        "-> Result < String , Problem >"
+    );
+}

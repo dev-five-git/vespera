@@ -34,3 +34,73 @@ fn re_exported_crate_type_documents_its_body(
         .map(|content| content.keys().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(content, content_types);
 }
+
+/// Round-63 P1-L1: a one-parameter `pub struct Result<T>` of this crate does
+/// not shadow the prelude's two-argument `Result<Json<User>, AppError>` in
+/// another file: it documents exactly what it documents with no such struct
+/// (the `AppError` error side is kept, the 200 body is `User`).
+#[test]
+fn one_parameter_user_result_does_not_shadow_a_two_argument_result() {
+    let ret = return_type("-> Result<Json<User>, AppError>");
+    let user = "pub struct User { pub id: u32 }";
+    let with_struct = parse_return_type(
+        &ret,
+        &HashSet::from(["User", "Result"]),
+        &HashMap::from([
+            ("User", user),
+            (
+                "Result",
+                "pub struct Result<T> { pub ok: bool, pub data: T }",
+            ),
+        ]),
+    );
+    let without_struct = parse_return_type(
+        &ret,
+        &HashSet::from(["User"]),
+        &HashMap::from([("User", user)]),
+    );
+    assert_eq!(
+        serde_json::to_value(&with_struct).unwrap(),
+        serde_json::to_value(&without_struct).unwrap(),
+    );
+    let body = &with_struct["200"].content.as_ref().expect("200 body")["application/json"];
+    let schema = serde_json::to_value(&body.schema).unwrap();
+    assert_eq!(
+        schema,
+        serde_json::json!({"$ref": "#/components/schemas/User"}),
+        "{schema}"
+    );
+}
+
+/// The shadow still holds for a struct that takes the parameters the path
+/// gives: `pub struct Result<T, E>` is the path's own type.
+#[test]
+fn two_parameter_user_result_still_shadows_the_path() {
+    let responses = parse_return_type(
+        &return_type("-> Result<User, AppError>"),
+        &HashSet::from(["User", "Result"]),
+        &HashMap::from([
+            ("User", "pub struct User { pub id: u32 }"),
+            (
+                "Result",
+                "pub struct Result<T, E> { pub ok: T, pub err: E }",
+            ),
+        ]),
+    );
+    assert!(
+        responses
+            .get("200")
+            .is_some_and(|response| response.content.is_some())
+    );
+}
+
+/// A non-path type (a tuple) names no user type, whatever its arity.
+#[test]
+fn a_non_path_type_names_no_user_type() {
+    let shadows = Shadows {
+        known_schemas: &HashSet::new(),
+        struct_definitions: &HashMap::new(),
+    };
+    let ty: Type = syn::parse_quote!((u8, u8));
+    assert!(!shadows.names_user_type_taking(&ty, 2));
+}

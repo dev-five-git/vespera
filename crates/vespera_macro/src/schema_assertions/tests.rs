@@ -823,3 +823,18 @@ fn supertrait_bounds_are_not_an_ambiguous_projection() {
     let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
     assert!(!out.contains("compile_error"), "{out}");
 }
+
+// rustc accepts each of these (the bounds elaborate to one associated type, or
+// a user supertrait declares it), so the derive must not refuse them.
+#[rstest::rstest]
+#[case::shared_iterator_root(
+    "struct Page<I: DoubleEndedIterator + ExactSizeIterator> { next: I::Item }"
+)]
+#[case::fused_and_exact_size("struct Page<I: FusedIterator + ExactSizeIterator> { next: I::Item }")]
+#[case::two_user_traits_one_declares("struct W<T: Tr1 + Tr2> { x: T::Out }")]
+#[case::enum_variant_shared_root("enum E<I: FusedIterator + ExactSizeIterator> { A(I::Item) }")]
+fn accepted_projection_is_not_refused_by_the_derive(#[case] src: &str) {
+    let input: syn::DeriveInput = syn::parse_str(src).unwrap();
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(!out.contains("compile_error"), "{out}");
+}

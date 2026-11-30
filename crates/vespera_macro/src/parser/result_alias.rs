@@ -172,7 +172,8 @@ fn alias_candidate(ty: &Type) -> Option<String> {
         // `Result<T>` and `Result<T, E>` can name a user alias (`type
         // Result<T, E = AppError> = ..`). `expand_alias` rejects an argument
         // count the definition does not take, so std's `Result<T, E>` stays as
-        // written unless a two-parameter alias is in scope. Axum's own
+        // written unless a two-parameter alias is in scope (declared by the
+        // handler's file, or imported by it: see `expand_alias`). Axum's own
         // `Result<T>` simply finds no alias.
         let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
             return None;

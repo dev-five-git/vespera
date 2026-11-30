@@ -47,9 +47,9 @@ use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::schema::{
-    SerdeSide, extract_field_codec, extract_skip, is_builtin_openapi_type,
-    is_chrono_time_delta_path, parameter_bounds, schema_attrs::SchemaConstraints,
-    substitute_checked, wire_override::container_override_type,
+    SerdeSide, declared_projection_error, extract_field_codec, extract_skip,
+    is_builtin_openapi_type, is_chrono_time_delta_path, parameter_bounds,
+    schema_attrs::SchemaConstraints, wire_override::container_override_type,
 };
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
@@ -89,12 +89,15 @@ pub fn emit_schema_supplements(
     }
 }
 
-/// The error of the first field projection of a generic parameter that no
-/// bound qualifies (`struct Wrap<T: Iterator + IntoIterator> { x: T::Item }`):
-/// the same spanned error `schema!` / `schema_type!` report for these bounds
-/// (`instantiate_with_bindings`), so the derive refuses them too instead of
-/// silently documenting the field as `{}` wherever `Wrap` is a response. The
-/// ambiguity depends on the bounds alone, so the parameters stand for
+/// The error of the first field projection of a generic parameter that the
+/// bounds refuse (`struct Wrap<T: Iterator + IntoIterator> { x: T::Item }`:
+/// two known declarers of different roots): the same spanned error `schema!` /
+/// `schema_type!` report for these bounds (`instantiate_with_bindings`), so the
+/// derive refuses them too instead of silently documenting the field as `{}`
+/// wherever `Wrap` is a response. A projection only non-std bounds could
+/// declare is not refused here: a user supertrait may declare it, which the
+/// derive cannot see, and rustc judges it (see `declared_projection_error`).
+/// The ambiguity depends on the bounds alone, so the parameters stand for
 /// themselves here.
 fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
     let names: Vec<String> = input
@@ -124,7 +127,7 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
     };
     field_types
         .into_iter()
-        .find_map(|ty| substitute_checked(ty, &names, &concrete, &bounds).1)
+        .find_map(|ty| declared_projection_error(ty, &names, &concrete, &bounds))
 }
 
 /// Emit `impl ::vespera::Schema for #Ident {}`, preserving every
