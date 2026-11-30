@@ -598,6 +598,15 @@ pub fn collect_metadata(
     )
 }
 
+/// The ROUTE_STORAGE index key of a route file: its canonical path when the
+/// file exists (`file_cache::canonicalize_cached`, memoised per invocation),
+/// else the lexical [`normalize_path_key`]. The stored `#[route]` path and the
+/// walked path may spell one file differently, so both sides go through here.
+fn route_file_key(path: &Path, cwd: &Path) -> String {
+    let canonical = crate::schema_macro::file_cache::canonicalize_cached(path);
+    normalize_path_key(&canonical.as_deref().unwrap_or(path).to_string_lossy(), cwd)
+}
+
 /// [`collect_metadata`] over a **pre-scanned** file list — lets
 /// `vespera!` reuse the single directory walk it already performed
 /// for cache fingerprinting instead of walking the folder twice.
@@ -622,14 +631,15 @@ pub fn collect_metadata_from_files<'a>(
     // `{CARGO_MANIFEST_DIR}/src/{folder}` producing absolute paths with
     // platform separators.  Comparing the raw strings never matches —
     // silently disabling the fast path and re-parsing every route file
-    // on each cache miss.  Canonicalizing both sides makes the keys
-    // comparable regardless of cwd-relativity or separator style.
+    // on each cache miss.  `route_file_key` resolves both sides, so the keys
+    // match regardless of cwd-relativity, separator style, or a symlink /
+    // junction / short name that spells the same file.
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut storage_by_file: HashMap<String, Vec<&StoredRouteInfo>> = HashMap::new();
     for stored in route_storage {
         if let Some(ref fp) = stored.file_path {
             storage_by_file
-                .entry(normalize_path_key(fp, &cwd))
+                .entry(route_file_key(Path::new(fp), &cwd))
                 .or_default()
                 .push(stored);
         }
@@ -646,11 +656,8 @@ pub fn collect_metadata_from_files<'a>(
         }
 
         let mut file_path = normalize_display_path(file);
-        // Fast-path lookup key, computed once and reused below.  Feeding the
-        // already-built `file_path` borrow (not a fresh `file.to_string_lossy()`)
-        // avoids an extra owned-string allocation; `normalize_path_key` does its
-        // own separator + component folding, so the key is identical either way.
-        let file_key = normalize_path_key(&file_path, &cwd);
+        // Fast-path lookup key, computed once and reused below.
+        let file_key = route_file_key(file, &cwd);
 
         let segments = file
             .strip_prefix(folder_path)
@@ -784,6 +791,8 @@ mod tests_inner_cfg;
 mod tests_not_test;
 #[cfg(test)]
 mod tests_read_errors;
+#[cfg(test)]
+mod tests_storage_key;
 #[cfg(test)]
 mod tests_twins;
 
