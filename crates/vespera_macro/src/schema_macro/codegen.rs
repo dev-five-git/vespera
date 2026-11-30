@@ -20,7 +20,8 @@ use vespera_core::schema::Schema;
 
 use super::SchemaInput;
 use super::field_selection::{Refusal, SourceField, resolve_name, select, source_fields};
-use crate::{metadata::StructMetadata, parser::parse_struct_to_schema};
+use crate::parser::schema::generic_instances::{merge_materialized, take_materialized};
+use crate::{error::err_call_site, metadata::StructMetadata, parser::parse_struct_to_schema};
 
 /// Generate a `schema!` expression: a runtime [`Schema`] identical to the
 /// OpenAPI component schema for `struct_item`, after applying `pick`/`omit`.
@@ -29,6 +30,10 @@ use crate::{metadata::StructMetadata, parser::parse_struct_to_schema};
 /// serialized at compile time, and reconstructed at runtime via
 /// [`Schema::from_compiled_json`] — so the `schema!` result and the
 /// generated OpenAPI component schema can never diverge.
+///
+/// Refused when the build materialises a recursive generic instance (a field
+/// `Tree<u8>` of a `Tree<T>` that refers back to itself): its component is
+/// only emitted by `vespera!`, and the `$ref` to it would dangle (R63-P4-L2).
 pub fn generate_filtered_schema(
     struct_item: &syn::ItemStruct,
     omit_set: &HashSet<String>,
@@ -36,8 +41,19 @@ pub fn generate_filtered_schema(
     schema_storage: &HashMap<String, StructMetadata>,
     field_defaults: &BTreeMap<String, serde_json::Value>,
     source_module: &[String],
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
+    // The components another build left on this thread belong to the
+    // document of a `vespera!` run: they are set aside while this schema is
+    // built, so only the instances it materialises are checked, then put back.
+    let earlier = take_materialized();
     let mut schema = build_filtered_schema(struct_item, omit_set, pick_set, schema_storage);
+    let materialized = take_materialized();
+    merge_materialized(earlier);
+    if let Some(name) = materialized.into_keys().next() {
+        return Err(err_call_site(format!(
+            "schema!: this type references the recursive generic instance `{name}`, whose component only `vespera!` emits; generate the document with `vespera!`"
+        )));
+    }
     // The same `default` post-processing the component schema gets (the
     // derive's pre-extracted `field_defaults`, `#[schema(default)]`, type
     // defaults); filtered-out fields have no property to receive one.
@@ -52,9 +68,9 @@ pub fn generate_filtered_schema(
     // Serialize at compile time; the runtime value is reconstructed from
     // this spec so it cannot diverge from the OpenAPI component schema.
     let json = serde_json::to_string(&schema).expect("Schema serialization is infallible");
-    quote! {
+    Ok(quote! {
         vespera::schema::Schema::from_compiled_json(#json)
-    }
+    })
 }
 
 /// Build the filtered [`Schema`] value for `schema!` — the OpenAPI
@@ -370,6 +386,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
         )
+        .unwrap()
         .to_string();
         assert!(
             output.contains("from_compiled_json"),
@@ -378,6 +395,44 @@ mod tests {
         // The serialized spec carries the property + required set.
         assert!(output.contains("properties"), "spec must carry properties");
         assert!(output.contains("required"), "spec must carry required");
+    }
+
+    /// R63-P4-L2: `Holder`'s `Tree<u8>` field instantiates the recursive
+    /// `Tree<T>`, whose component `Tree_u8` only `vespera!` emits: `schema!`
+    /// refuses it instead of returning a `$ref` that dangles. A non-recursive
+    /// generic instance is inlined and accepted.
+    #[test]
+    fn recursive_generic_instance_is_refused() {
+        let storage = HashMap::from([
+            (
+                "Tree".to_string(),
+                StructMetadata::new(
+                    "Tree".to_string(),
+                    "pub struct Tree<T> { pub value: T, pub kids: Vec<Tree<T>> }".to_string(),
+                ),
+            ),
+            (
+                "Wrap".to_string(),
+                StructMetadata::new(
+                    "Wrap".to_string(),
+                    "pub struct Wrap<T> { pub value: T }".to_string(),
+                ),
+            ),
+        ]);
+        let generate = |src: &str| {
+            generate_filtered_schema(
+                &parse(src),
+                &HashSet::new(),
+                &HashSet::new(),
+                &storage,
+                &BTreeMap::new(),
+                &[],
+            )
+        };
+        let error = generate("pub struct Holder { pub t: Tree<u8> }").unwrap_err();
+        assert!(error.to_string().contains("`Tree_u8`"), "{error}");
+        assert!(error.to_string().contains("`vespera!`"), "{error}");
+        assert!(generate("pub struct Plain { pub w: Wrap<u8> }").is_ok());
     }
 
     /// `schema!` carries the same `default`s as the component schema: the
@@ -405,7 +460,8 @@ mod tests {
             &empty_storage(),
             &defaults,
             &[],
-        );
+        )
+        .unwrap();
         let syn::Expr::Call(call) = syn::parse2::<syn::Expr>(output).unwrap() else {
             panic!("a call");
         };

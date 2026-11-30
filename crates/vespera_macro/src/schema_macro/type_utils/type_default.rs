@@ -22,8 +22,8 @@ const ECOSYSTEM_DEFAULT_NAMES: &[&str] = &[
 ];
 
 /// The path `segments`, written in the module `source_module`, resolves to
-/// once a crate-internal re-export chain is followed; `None` when the module
-/// scope cannot name it (prelude / unknown).
+/// once crate-internal re-export chains and module-local `type` aliases are
+/// followed; `None` when the module scope cannot name it (prelude / unknown).
 fn resolved_path(segments: &[String], source_module: &[String]) -> Option<Vec<String>> {
     use crate::schema_macro::module_scope::{Resolved, resolve_name};
     let mut path = match resolve_name(segments, source_module) {
@@ -32,20 +32,66 @@ fn resolved_path(segments: &[String], source_module: &[String]) -> Option<Vec<St
     };
     // A crate-internal re-export (`pub use rust_decimal::Decimal;` in
     // `crate::types`, reached through `use crate::types::Decimal;`) names the
-    // external root one module further in: follow the chain (R34-SM4-L2).
+    // external root one module further in, and a module-local `type` alias
+    // (`pub type UserId = uuid::Uuid;`) names its target: follow both, one
+    // step at a time (R34-SM4-L2, R63-SM4-L2).
     for _ in 0..8 {
-        let Some((name, module)) = path
-            .split_last()
-            .filter(|(_, module)| module.first().map(String::as_str) == Some("crate"))
-        else {
-            break;
-        };
-        match resolve_name(std::slice::from_ref(name), module) {
-            Resolved::Path(next) if next != path => path = next,
+        // A local item resolves to itself, so an unchanged re-export step
+        // falls through to the alias step.
+        let next = reexport_target(&path)
+            .filter(|next| *next != path)
+            .or_else(|| alias_target(&path));
+        match next {
+            Some(next) if next != path => path = next,
             _ => break,
         }
     }
     Some(path)
+}
+
+/// The path a crate-internal re-export of `path` names, when the module of
+/// `path` re-exports it.
+fn reexport_target(path: &[String]) -> Option<Vec<String>> {
+    use crate::schema_macro::module_scope::{Resolved, resolve_name};
+    let (name, module) = path
+        .split_last()
+        .filter(|(_, module)| module.first().map(String::as_str) == Some("crate"))?;
+    match resolve_name(std::slice::from_ref(name), module) {
+        Resolved::Path(next) => Some(next),
+        Resolved::Unknown => None,
+    }
+}
+
+/// The path a module-local `type Alias = a::b::Target;` names, the target
+/// resolved in the module the alias is written in. A target the module scope
+/// cannot name (an external crate's path such as `uuid::Uuid`) is kept as
+/// written.
+fn alias_target(path: &[String]) -> Option<Vec<String>> {
+    use crate::schema_macro::module_scope::{Resolved, module_items, resolve_name};
+    let (name, module) = path.split_last()?;
+    let target = module_items(module)?.iter().find_map(|item| match item {
+        syn::Item::Type(alias)
+            if alias.ident == name.as_str()
+                && !crate::schema_macro::cfg_eval::compiled_out(&alias.attrs) =>
+        {
+            let syn::Type::Path(target) = alias.ty.as_ref() else {
+                return None;
+            };
+            Some(
+                target
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
+                    .collect::<Vec<String>>(),
+            )
+        }
+        _ => None,
+    })?;
+    match resolve_name(&target, module) {
+        Resolved::Path(next) => Some(next),
+        Resolved::Unknown => Some(target),
+    }
 }
 
 /// Whether a resolved `path` is an ecosystem crate's item.
@@ -60,25 +106,6 @@ fn is_ecosystem_path(path: &[String]) -> bool {
         segments,
         ["sea_orm" | "chrono" | "rust_decimal" | "uuid" | "time", ..] | ["vespera", "chrono", ..]
     )
-}
-
-/// Whether the path `segments`, written in the module `source_module` (the
-/// module of the struct the field is declared in), names an ecosystem type.
-/// A crate-local type of the same name (`struct Decimal(i64)`) advertised
-/// `"0"` / `"1970-01-01"` before. Without a known module (`source_module` is
-/// empty) the name is taken as the ecosystem type, as before.
-fn names_ecosystem_type(segments: &[String], source_module: &[String]) -> bool {
-    resolved_path(segments, source_module).is_none_or(|path| is_ecosystem_path(&path))
-}
-
-/// The ecosystem type `segments` names under another written name, an alias
-/// (`use uuid::Uuid as Id;` gives `Uuid`): its own name, when the resolved
-/// path is one of the default-bearing ecosystem types.
-fn aliased_ecosystem_name(segments: &[String], source_module: &[String]) -> Option<String> {
-    let path = resolved_path(segments, source_module)?;
-    let last = path.last()?;
-    (is_ecosystem_path(&path) && ECOSYSTEM_DEFAULT_NAMES.contains(&last.as_str()))
-        .then(|| last.clone())
 }
 
 /// Get type-specific default value for simple #[serde(default)].
@@ -97,13 +124,15 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
                 .iter()
                 .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
                 .collect();
-            let name = if ECOSYSTEM_DEFAULT_NAMES.contains(&written.as_str()) {
-                if !names_ecosystem_type(&segments, source_module) {
-                    return None;
-                }
-                written
-            } else {
-                aliased_ecosystem_name(&segments, source_module).unwrap_or(written)
+            // The name is the one the path resolves to, not the written one: an
+            // ecosystem type under an alias is that type (`use chrono::NaiveDate
+            // as Time;` is `NaiveDate`). A crate-local type of an ecosystem name
+            // (`struct Decimal(i64)`) has no ecosystem default; an unresolved
+            // name is taken as written, as before (R63-SM4-L1).
+            let name = match resolved_path(&segments, source_module) {
+                Some(path) if is_ecosystem_path(&path) => path.last().cloned().unwrap_or(written),
+                Some(_) if ECOSYSTEM_DEFAULT_NAMES.contains(&written.as_str()) => return None,
+                _ => written,
             };
             match name.as_str() {
                 "String" => Some(serde_json::Value::String(String::new())),

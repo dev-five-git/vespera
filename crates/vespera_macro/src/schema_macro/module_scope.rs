@@ -32,7 +32,9 @@ mod reroot;
 pub use declared::declared_module_of;
 use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
-pub(in crate::schema_macro) use visibility::{path_readable_from, readable_from};
+pub(in crate::schema_macro) use visibility::{
+    first_unreadable_segment, path_readable_from, readable_from,
+};
 
 /// Items of one module plus the location state needed to descend further.
 #[derive(Clone)]

@@ -184,7 +184,12 @@ fn pub_enum_of_a_private_module_reached_through_an_import_is_refused() {
     ]);
     let dsl = "UserDto from crate::models::user::Model";
     let error = dto_tokens(&dir, "crate::routes", dsl).unwrap();
-    assert!(error.contains("is private to"), "{error}");
+    // The private module `enums` holds `Status`, so it is the item to change
+    // (R63-SM3-L1), not `Status` (which is `pub`).
+    assert!(
+        error.contains("`enums` is private to `crate::models`"),
+        "{error}"
+    );
     // The same type named in full is refused the same way.
     let written = crate_with(&[
         ("models.rs", "mod enums;\npub mod user;\n"),
@@ -195,7 +200,10 @@ fn pub_enum_of_a_private_module_reached_through_an_import_is_refused() {
         ),
     ]);
     let written = dto_tokens(&written, "crate::routes", dsl).unwrap();
-    assert!(written.contains("is private to"), "{written}");
+    assert!(
+        written.contains("`enums` is private to `crate::models`"),
+        "{written}"
+    );
 }
 
 /// SM4-01 (local): a `pub` enum of a private `mod user;` (named by its own
@@ -211,10 +219,13 @@ fn pub_local_of_a_private_module_is_refused() {
     ]);
     let dsl = "UserDto from crate::models::user::Model";
     let error = dto_tokens(&dir, "crate::routes", dsl).unwrap();
+    // `user` is the private module the `pub enum` sits in: making `Status`
+    // `pub(crate)` would not help (R63-SM3-L1).
     assert!(
-        error.contains("`Status` is private to `crate::models::user`"),
+        error.contains("`user` is private to `crate::models`"),
         "{error}"
     );
+    assert!(!error.contains("`Status`"), "{error}");
     // Readable from the module that holds it.
     assert!(dto_tokens(&dir, "crate::models", dsl).is_ok());
 }

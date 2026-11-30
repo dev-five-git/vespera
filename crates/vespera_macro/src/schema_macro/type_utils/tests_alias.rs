@@ -17,7 +17,8 @@ fn ecosystem_alias_takes_the_aliased_default() {
          use rust_decimal::Decimal as Money;\n\
          use my_crate::Thing as Other;\n\
          pub struct Own(pub i64);\n\
-         use crate::Own as Mine;\n",
+         use crate::Own as Mine;\n\
+         use crate::nothing::Missing as Ghost;\n",
     )
     .unwrap();
     let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
@@ -37,4 +38,63 @@ fn ecosystem_alias_takes_the_aliased_default() {
     );
     assert_eq!(get_type_default(&ty("Other"), &root), None);
     assert_eq!(get_type_default(&ty("Mine"), &root), None);
+    // A path into a module the scope cannot read is taken as written.
+    assert_eq!(get_type_default(&ty("Ghost"), &root), None);
+}
+
+/// R63-SM4-L1: the default follows the resolved item, not the written name. An
+/// ecosystem type written under another ecosystem name (`Time` for chrono's
+/// `NaiveDate`) takes its own default, and `DateTime` for `time::OffsetDateTime`
+/// (no default the macro names) is not chrono's naive epoch.
+#[test]
+fn ecosystem_name_under_another_ecosystem_alias_takes_the_resolved_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "use chrono::NaiveDate as Time;\n\
+         use time::OffsetDateTime as DateTime;\n",
+    )
+    .unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let root = vec!["crate".to_string()];
+    let ty = |source: &str| -> syn::Type { syn::parse_str(source).unwrap() };
+    assert_eq!(
+        get_type_default(&ty("Time"), &root),
+        Some(serde_json::json!("1970-01-01"))
+    );
+    assert_eq!(get_type_default(&ty("DateTime"), &root), None);
+}
+
+/// R63-SM4-L2: a module-local `type` alias of an ecosystem type takes that
+/// type's default, a chain of local aliases included; a local alias of a
+/// crate-local type gets none.
+#[test]
+fn local_type_alias_takes_the_aliased_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "use chrono::NaiveDate as Day;\n\
+         pub type UserId = uuid::Uuid;\n\
+         pub type Stamp = Day;\n\
+         pub type Plain = Own;\n\
+         pub type Pair = (u8, u8);\n\
+         pub struct Own(pub i64);\n",
+    )
+    .unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let root = vec!["crate".to_string()];
+    let ty = |source: &str| -> syn::Type { syn::parse_str(source).unwrap() };
+    assert_eq!(
+        get_type_default(&ty("UserId"), &root),
+        Some(serde_json::json!("00000000-0000-0000-0000-000000000000"))
+    );
+    assert_eq!(
+        get_type_default(&ty("Stamp"), &root),
+        Some(serde_json::json!("1970-01-01"))
+    );
+    assert_eq!(get_type_default(&ty("Plain"), &root), None);
+    // An alias of a non-path type names no ecosystem type.
+    assert_eq!(get_type_default(&ty("Pair"), &root), None);
 }
