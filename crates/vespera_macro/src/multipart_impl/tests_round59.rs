@@ -31,4 +31,5 @@ fn supported_shapes_are_not_refused(#[case] ty: &str) {
         syn::parse_str(&format!("struct MyForm {{ pub parts: {ty} }}")).unwrap();
     let code = process_derive(&input).to_string();
     assert!(!code.contains("is not supported"), "{ty}: {code}");
+    assert!(!code.contains("compile_error"), "{ty}: {code}");
 }
