@@ -5,13 +5,13 @@ plugins {
     // the bridge's own unit tests cannot reach. libs/vespera-bridge merges this
     // `build/jacoco/test.exec` and `isolatedJvmTest.exec` into its report.
     jacoco
-    id("org.springframework.boot") version "4.1.2"
+    id("org.springframework.boot") version "4.2.0"
     id("io.spring.dependency-management") version "1.1.7"
     // GraalVM native image, opt-in: `./gradlew -PnativeImage :demo-app:nativeCompile`
     // with GraalVM for JDK 25 as JAVA_HOME. Applied (below) only with -PnativeImage,
     // so the regular JVM build and the E2E suite never run Spring AOT. The version is
     // the one Spring Boot 4.1 manages. CI: .github/workflows/native-image.yml.
-    id("org.graalvm.buildtools.native") version "1.1.19" apply false
+    id("org.graalvm.buildtools.native") version "1.1.20" apply false
     // ───────────────────────────────────────────────────────────────────
     // Vespera bridge plugin — auto-wires:
     //   - bundleNativeLib task (cdylib → resources/native/<os>-<arch>/)
@@ -59,7 +59,7 @@ dependencies {
     // Swagger UI at /swagger-ui.html: the bridge's springdoc integration adds the
     // Rust apps' documents (vespera!(spec_url = "/openapi.json")) next to the
     // Java one. Optional for vespera-bridge users (springdoc 3.x for Boot 4).
-    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0")
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.1")
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     // The `vespera` Actuator health indicator (BridgeHardeningHttpTest).
     testImplementation("org.springframework.boot:spring-boot-starter-actuator")
