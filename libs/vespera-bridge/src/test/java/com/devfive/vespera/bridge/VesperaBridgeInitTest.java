@@ -158,9 +158,40 @@ class VesperaBridgeInitTest {
         assertFalse(knob.apply(3, value -> false));
         assertFalse(assertDoesNotThrow(
                 () -> knob.apply(3, value -> { throw new UnsatisfiedLinkError("old"); })));
-        assertFalse(assertDoesNotThrow(
-                () -> knob.apply(-1, value -> { throw new UnsatisfiedLinkError("old"); })),
-                "an unset value on an old native library is a quiet no-op");
+        // An unset (-1) value on an old native library is a quiet no-op: not applied, and no WARNING.
+        java.util.concurrent.atomic.AtomicBoolean unsetApplied =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.List<String> quietWarnings = warningsDuring(() -> unsetApplied.set(assertDoesNotThrow(
+                () -> knob.apply(-1, value -> { throw new UnsatisfiedLinkError("old"); }))));
+        assertFalse(unsetApplied.get(), "an unset value on an old native library is a quiet no-op");
+        assertTrue(quietWarnings.isEmpty(), "an unset value must not warn: " + quietWarnings);
+    }
+
+    /** The WARNING messages {@link VesperaBridge}'s logger emits while {@code action} runs. */
+    private static java.util.List<String> warningsDuring(Runnable action) {
+        java.util.logging.Logger jul = java.util.logging.Logger.getLogger(VesperaBridge.class.getName());
+        java.util.List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.logging.Handler capture = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                if (record.getLevel() == java.util.logging.Level.WARNING) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        jul.addHandler(capture);
+        try {
+            action.run();
+        } finally {
+            jul.removeHandler(capture);
+        }
+        return warnings;
     }
 
     @Test
