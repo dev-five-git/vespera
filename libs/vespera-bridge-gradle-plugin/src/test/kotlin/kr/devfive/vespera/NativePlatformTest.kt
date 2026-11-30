@@ -353,6 +353,17 @@ class NativePlatformTest {
         }
     }
 
+    /** An empty triple gets its own message (not the whitespace one), still naming the key. */
+    @Test
+    fun anEmptyTripleIsRejectedWithItsOwnMessage() {
+        val empty = assertThrows<IllegalArgumentException> {
+            NativePlatform.plannedBuilds("linux-x86_64", "demo", "release", mapOf("linux-aarch64" to ""))
+        }
+        assertTrue(empty.message!!.startsWith("vespera.targets['linux-aarch64']"), empty.message)
+        assertTrue(empty.message!!.contains("empty value"), empty.message)
+        assertFalse(empty.message!!.contains("whitespace"), empty.message)
+    }
+
     /**
      * A padded triple passes the arch and OS checks (they read its leading and
      * dash-separated segments), then reaches `cargo --target` with the spaces and

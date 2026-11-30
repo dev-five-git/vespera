@@ -329,9 +329,8 @@ final class WireHeaderReader {
      * one canonical key String instead of allocating a fresh one each call —
      * the allocation Jackson's symbol table used to elide.  Plain ASCII by
      * construction (HTTP field names + the fixed metadata / validation keys).
-     */
-    /**
-     * If the upcoming quoted member key is a plain-ASCII canonical-key entry,
+     *
+     * <p>If the upcoming quoted member key is a plain-ASCII canonical-key entry,
      * consume it (key + closing quote) and return the shared instance;
      * otherwise leave {@code pos} untouched and return {@code null} so the
      * caller falls back to {@link #readString()} — escaped / non-ASCII /
