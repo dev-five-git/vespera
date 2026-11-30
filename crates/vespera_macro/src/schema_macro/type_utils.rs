@@ -538,8 +538,11 @@ impl TypeResolver<'_> {
         // prelude name, comes from one of its external glob imports (it
         // compiled there): emitted through that glob, not as a bare alias
         // (`use toml::*;` `Value` was `serde_json::Value`) (R20-S4-L1, round 20).
+        // A std-resolved name (`dyn Send`, `dyn Fn(u8)`) is the std one whatever
+        // the globs export, so it never goes through a glob (R59-SM4-L1).
         if let Some(glob) = self.scope.and_then(external_glob)
             && !is_prelude_name(&name)
+            && !is_std_resolved(&name)
             && !sea_orm_prelude_name
             && !chrono_only
         {

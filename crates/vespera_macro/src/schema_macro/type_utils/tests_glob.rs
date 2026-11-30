@@ -231,3 +231,40 @@ fn sea_orm_prelude_and_external_glob_together(#[case] ty: &str, #[case] expected
         expected
     );
 }
+
+/// R59-SM4-L1: a std-resolved trait in a bound (`Box<dyn Send>`, `Box<dyn Fn(u8)>`) stays
+/// bare in a module with an external glob, whatever globs it has; it is never
+/// emitted through them (`std::collections::Send`) nor refused as ambiguous.
+#[rstest]
+#[case::one_std_glob("use std::collections::*;", "dyn Send", "dyn Send")]
+#[case::one_std_glob_fn("use std::collections::*;", "dyn Fn(u8) + Send", "dyn Fn (u8) + Send")]
+#[case::two_external_globs("use std::collections::*;\nuse toml::*;", "dyn Send", "dyn Send")]
+#[case::two_external_globs_fn(
+    "use std::collections::*;\nuse toml::*;",
+    "dyn Fn(u8) + Send",
+    "dyn Fn (u8) + Send"
+)]
+fn std_resolved_trait_in_a_bound_stays_bare_with_an_external_glob(
+    #[case] imports: &str,
+    #[case] ty: &str,
+    #[case] expected: &str,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("models")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod models;").unwrap();
+    std::fs::write(src.join("models.rs"), "pub mod marked;").unwrap();
+    std::fs::write(
+        src.join("models").join("marked.rs"),
+        format!("{imports}\npub struct Holder {{ pub marker: u8 }}"),
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "marked"].map(String::from);
+    let ty: syn::Type = syn::parse_str(&format!("Box<{ty}>")).unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        format!("Box < {expected} >")
+    );
+}

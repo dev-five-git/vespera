@@ -1,5 +1,7 @@
 //! Spanned `Default` checks for the fields a serde `Deserialize` derive fills
-//! with `Default::default()` (`skip` / `skip_deserializing`, a bare `default`).
+//! with `Default::default()` (`skip` / `skip_deserializing`, a bare `default`),
+//! unless a plain item of the field also names `default = "path"`: serde then
+//! calls that path and never `Default::default()` (R59-SM5-H1).
 //!
 //! A `schema_type!` proxy or inline type derives `Deserialize` next to a source
 //! that may only be `Serialize`, so such a field of a non-`Default` type needs
@@ -13,10 +15,13 @@ use syn::spanned::Spanned;
 
 use super::field_attrs::field_cfgs;
 
-/// Whether a plain `serde(..)` item of `attrs` makes serde's derive fill the
-/// field with `Default::default()`. A `cfg_attr`-wrapped item is not read here.
+/// Whether serde's derive fills the field with `Default::default()`: some plain
+/// `serde(..)` item of `attrs` is `skip` / `skip_deserializing` / a bare
+/// `default`, and no plain item is `default = "path"` (serde calls that path
+/// instead, whatever else the field says; R59-SM5-H1). A `cfg_attr`-wrapped item
+/// is not read here.
 fn serde_defaults(attrs: &[syn::Attribute]) -> bool {
-    attrs
+    let items: Vec<syn::Meta> = attrs
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
         .filter_map(|attr| {
@@ -24,8 +29,13 @@ fn serde_defaults(attrs: &[syn::Attribute]) -> bool {
                 .ok()
         })
         .flatten()
-        .any(|meta| {
-            matches!(&meta, syn::Meta::Path(path)
+        .collect();
+    let names_path = items
+        .iter()
+        .any(|meta| matches!(meta, syn::Meta::NameValue(item) if item.path.is_ident("default")));
+    !names_path
+        && items.iter().any(|meta| {
+            matches!(meta, syn::Meta::Path(path)
                 if path.is_ident("skip_deserializing") || path.is_ident("default")
                     || path.is_ident("skip"))
         })
@@ -96,13 +106,19 @@ mod tests {
     }
 
     /// Fields serde fills from elsewhere (a `default = "path"`, a plain rename)
-    /// need no `Default`.
+    /// need no `Default`. R59-SM5-H1: a `default = "path"` next to `skip` /
+    /// `skip_deserializing` / a bare `default`, in the same or another
+    /// `serde(..)` attribute, wins too, so the field gets no check either.
     #[test]
     fn other_fields_get_no_check() {
         for source in [
             "pub id: i32",
             "#[serde(default = \"make\")] pub secret: Secret",
             "#[serde(rename = \"x\")] pub secret: Secret",
+            "#[serde(skip, default = \"make\")] pub secret: Secret",
+            "#[serde(skip_deserializing, default = \"make\")] pub secret: Secret",
+            "#[serde(default = \"make\", skip)] pub secret: Secret",
+            "#[serde(skip)] #[serde(default = \"make\")] pub secret: Secret",
         ] {
             assert!(field_check(source).is_none(), "{source}");
         }
@@ -114,5 +130,6 @@ mod tests {
         let check =
             field_check("#[cfg(feature = \"x\")] #[serde(skip)] pub secret: Secret").unwrap();
         assert!(check.contains("cfg"), "{check}");
+        assert!(check.contains("feature = \"x\""), "{check}");
     }
 }

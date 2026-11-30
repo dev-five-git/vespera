@@ -400,7 +400,10 @@ pub(super) fn is_parseable_type(ty: &syn::Type, module: &[String]) -> bool {
 /// Returns `Err(msg)` when the literal cannot parse to the concrete field
 /// type, so the caller emits a `compile_error!` (pointing at the field)
 /// instead of generating a `.parse().unwrap()` that panics the first time
-/// serde fills a missing field.  Types whose `FromStr` cannot be faithfully
+/// serde fills a missing field.  A non-finite float (`NaN`, `inf`, `-inf`, or a
+/// literal overflowing `f32` / `f64` such as `1e400`) is refused too: the
+/// schema would advertise `"NaN"` as a string and the value serializes as
+/// `null` (R59-SMB1-L1).  Types whose `FromStr` cannot be faithfully
 /// reproduced here return `Ok(())`:
 /// - `String` — its `FromStr` is infallible.
 /// - `Decimal` — needs the `rust_decimal` runtime crate; left to runtime.
@@ -428,6 +431,18 @@ fn validate_literal_default(value: &str, ty: &syn::Type) -> Result<(), String> {
         };
     }
 
+    // A float must parse to a finite value (see the doc comment above).
+    macro_rules! check_finite {
+        ($t:ty) => {
+            check!($t).and_then(|()| match value.parse::<$t>() {
+                Ok(parsed) if parsed.is_finite() => Ok(()),
+                _ => Err(format!(
+                    "invalid default_value {value:?} for `{type_name}`: not a finite number"
+                )),
+            })
+        };
+    }
+
     match type_name.as_str() {
         "i8" => check!(i8),
         "i16" => check!(i16),
@@ -441,8 +456,8 @@ fn validate_literal_default(value: &str, ty: &syn::Type) -> Result<(), String> {
         "u64" => check!(u64),
         "u128" => check!(u128),
         "usize" => check!(usize),
-        "f32" => check!(f32),
-        "f64" => check!(f64),
+        "f32" => check_finite!(f32),
+        "f64" => check_finite!(f64),
         "bool" => check!(bool),
         // `String::FromStr` is infallible; `Decimal` needs the runtime crate.
         // Everything else is gated out by `is_parseable_type` before this call.
@@ -499,3 +514,5 @@ mod tests;
 mod tests_alias;
 #[cfg(test)]
 mod tests_allow;
+#[cfg(test)]
+mod tests_round59;
