@@ -646,11 +646,15 @@ fn send_assertion(ident: &syn::Ident) -> proc_macro2::TokenStream {
 fn validate_cron_expression(expression: &syn::LitStr) -> syn::Result<()> {
     let expr = expression.value();
     vespera_core::cron::parse(&expr).map(drop).map_err(|e| {
+        // croner's message may end in its own period; the sentence below
+        // adds one, so the inner one is trimmed (no doubled "..").
+        let reason = e.to_string();
         syn::Error::new_spanned(
             expression,
             format!(
-                "#[cron] invalid cron expression `{expr}`: {e}. Expected a 6-field \
-                 expression `sec min hour day month weekday`, e.g. \"0 */5 * * * *\"."
+                "#[cron] invalid cron expression `{expr}`: {}. Expected a 6-field \
+                 expression `sec min hour day month weekday`, e.g. \"0 */5 * * * *\".",
+                reason.trim_end_matches('.')
             ),
         )
     })

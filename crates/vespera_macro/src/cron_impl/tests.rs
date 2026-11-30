@@ -714,13 +714,13 @@ fn test_process_cron_attribute_invalid_cron_syntax_is_compile_error() {
         );
         let result = process_cron_attribute(bad.clone(), item);
         assert!(result.is_err(), "expected invalid cron `{bad}` to error");
+        let message = result.unwrap_err().to_string();
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("invalid cron expression"),
+            message.contains("invalid cron expression"),
             "expected `invalid cron expression` message for `{bad}`"
         );
+        // croner's own period is not doubled before the "Expected ..." sentence.
+        assert!(!message.contains(".."), "doubled period in `{message}`");
     }
 }
 

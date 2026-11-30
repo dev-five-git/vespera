@@ -96,3 +96,32 @@ fn count_free_fn_declarations_counts_module_level_fns(
 fn declaring_module_needs_exactly_one_free_fn(#[case] text: &str, #[case] expected: Option<&str>) {
     assert_eq!(declaring_module(text, "ide_list").as_deref(), expected);
 }
+
+/// R64-MR2-M1 / L1: a raw-named handler is stored with its `r#` (`route_impl`
+/// stores `to_string()`), and the AST ident is unraw. Both spellings count the
+/// same declaration, and the module of a raw name is found.
+#[rstest::rstest]
+#[case::raw_stored_name("pub async fn r#type() {}", "r#type", 1)]
+#[case::plain_name_of_raw_fn("pub async fn r#type() {}", "type", 1)]
+#[case::raw_name_of_plain_fn("pub async fn type_of() {}", "r#type_of", 1)]
+#[case::raw_name_in_two_modules(
+    "mod a { pub fn r#type() {} } mod b { pub fn r#type() {} }",
+    "r#type",
+    2
+)]
+#[case::raw_name_absent("pub async fn plain() {}", "r#type", 0)]
+fn count_free_fn_declarations_reads_raw_and_plain_names(
+    #[case] content: &str,
+    #[case] name: &str,
+    #[case] expected: usize,
+) {
+    assert_eq!(count_free_fn_declarations(content, name), expected);
+}
+
+#[test]
+fn declaring_module_reads_a_raw_stored_name() {
+    assert_eq!(
+        declaring_module("mod kw { pub fn r#type() {} }", "r#type").as_deref(),
+        Some("kw")
+    );
+}

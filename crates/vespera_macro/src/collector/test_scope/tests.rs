@@ -213,13 +213,6 @@ fn same_named_route_twins_are_told_apart_by_method_and_signature() {
     assert!(route_test_only(&defs, "list", "get", &signature, false));
     // A method or signature no definition has is not a test-only route.
     assert!(!route_test_only(&defs, "list", "put", &signature, false));
-    assert!(!route_test_only(
-        &defs,
-        "list",
-        "post",
-        "async fn list (x : u8)",
-        false
-    ));
     assert!(!route_test_only(&defs, "missing", "get", &signature, false));
     // A name whose only definitions are test-only needs no method match.
     assert!(route_test_only(&defs, "other", "put", "anything", false));
@@ -243,10 +236,11 @@ fn vespera_route_twins_are_told_apart_by_method() {
     assert!(route_test_only(&defs, "list", "get", &signature, false));
 }
 
-/// The stored signature of an alias-expanded return type differs from the
-/// source text; the one same-method definition still matches it.
+/// With one same-method candidate the verdict does not look at the signature
+/// at all (the signature only tells same-method twins apart; those, alias
+/// expanded or not, are covered by `tests_alias_twin` and `tests_signature_twin`).
 #[test]
-fn alias_expanded_signature_matches_its_single_method_twin() {
+fn single_method_candidate_verdict_ignores_the_signature() {
     let krate = crate_with(&[(
         "aliased.rs",
         "#[cfg(test)]\n#[route(get)]\npub async fn list() -> Page {}\n#[route(post)]\npub async fn list() -> Page {}\n",

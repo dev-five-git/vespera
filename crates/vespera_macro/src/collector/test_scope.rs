@@ -983,6 +983,9 @@ mod tests_cfg_twin;
 mod tests_alias_twin;
 
 #[cfg(test)]
+mod tests_signature_twin;
+
+#[cfg(test)]
 mod tests_harness;
 
 #[cfg(test)]

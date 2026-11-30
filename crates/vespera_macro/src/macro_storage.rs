@@ -294,7 +294,11 @@ fn declaring_module(content: &str, name: &str) -> Option<String> {
 fn collect_fn_modules(items: &[syn::Item], module: &str, name: &str, found: &mut Vec<String>) {
     for item in items {
         match item {
-            syn::Item::Fn(function) if function.sig.ident.unraw() == name => {
+            // A stored name keeps its `r#` (`route_impl` stores `to_string()`),
+            // while the AST ident is unraw: compare both without the prefix.
+            syn::Item::Fn(function)
+                if function.sig.ident.unraw() == name.strip_prefix("r#").unwrap_or(name) =>
+            {
                 found.push(module.to_owned());
             }
             syn::Item::Mod(syn::ItemMod {
