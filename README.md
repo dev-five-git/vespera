@@ -1172,9 +1172,7 @@ Schedule background tasks with `#[vespera::cron]`. A tiny built-in tokio schedul
 vespera = { version = "0.8", features = ["cron"] }
 ```
 
-`cron` pulls in croner, whose `derive_builder` dependency builds `syn` 2 (vespera's own
-macros use `syn` 3), so it adds a second `syn` to clean builds — noticeably slower the
-first time; incremental builds are unaffected.
+`cron` pulls in croner 5, which has no proc-macro dependencies (no `derive_builder`, no second `syn`), so it adds little to clean builds.
 
 ### Define Cron Jobs
 
@@ -1224,8 +1222,8 @@ Uses 6-field cron expressions (`sec min hour day month weekday`):
 | `0 30 9 * * Mon-Fri` | Weekdays at 9:30 AM |
 
 Expressions are validated at compile time by the very parser the runtime
-scheduler uses ([croner](https://crates.io/crates/croner) 4: `L`, `W`, `#`,
-`?`, names and an optional trailing year are supported), so an accepted
+scheduler uses ([croner](https://crates.io/crates/croner) 5: `L`, `W`, `#`,
+`?`, names and an optional trailing year are supported; each name only in its own field, `MON` in the weekday field and `JAN` in the month field, and a bare `L` in the weekday field is rejected), so an accepted
 expression can never fail at startup. When both day-of-month and
 day-of-week are restricted, **both** must match (AND, not the classic cron OR).
 
@@ -1251,7 +1249,7 @@ The name is checked at compile time (exact, case-sensitive IANA names such as
 `cron-tz` feature is a compile error. Daylight-saving transitions follow
 croner: a fixed-time job whose time falls into a spring-forward gap runs right
 after the gap (a 02:30 job runs at 03:00 when 02:00 jumps to 03:00), and runs
-once in a fall-back overlap (at the first 01:30).
+once in a fall-back overlap (at the first 01:30). The first valid time after a gap counts only if it still matches the job's day, month and year fields. When the gap ends at midnight (the whole day is skipped, as in `America/Nuuk` on 30 March 2024), a daily job runs at 00:00 on the next day, and a job restricted to the skipped day has no run that month.
 
 ### Overlapping Runs
 

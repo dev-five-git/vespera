@@ -33,7 +33,7 @@ mimalloc = { version = "0.1.52", optional = true }
 # Shared-runtime regression test routes (test-only, never in the cdylib).
 axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time"] }
-rstest = "0.28"
+rstest = "0.29"
 
 [features]
 # Use mimalloc as the global allocator inside the JNI cdylib.  The

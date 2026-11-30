@@ -88,7 +88,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Case-table unit tests (the repo-wide convention, already used by
 # vespera_core / vespera_macro).  Test-only: never linked into the cdylib.
-rstest = "0.28"
+rstest = "0.29"
 # Span/event capture for `tests/tracing_instrumentation.rs` (feature
 # `tracing`): a `Registry` + a tiny collecting `Layer`.  Test-only.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }

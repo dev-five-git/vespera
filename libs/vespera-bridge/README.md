@@ -19,7 +19,7 @@ dependencies {
 ### Version compatibility
 
 - **Bridge ↔ Rust crate:** the `vespera-bridge` version must match the **minor** version of the `vespera` crate your cdylib is built with (bridge `X.Y.z` ↔ `vespera = "X.Y"`). The JNI symbol set and the binary wire format are only guaranteed stable within a minor line. Since 0.6 this is **checked at `VesperaBridge.init`**: the native library reports its crate version (`nativeVersion0`) and a different `major.minor` fails the init with an `IllegalStateException` naming both versions (patch levels may differ). `-Dvespera.native.versionCheck=warn` downgrades the failure to a WARNING, `off` skips the check; a native library built before 0.6 (no version symbol) only logs a WARNING.
-- **Spring Boot:** compiled against Spring Boot 4.1 / Spring Framework 7.0; supported on **Spring Boot 3.5.x and 4.x** (Spring Framework 6.2 / 7.0, Jakarta Servlet 6.0+). The Boot 3.5 runtime is verified by the `testBoot3` Gradle task (run automatically after `./gradlew test`), which runs the unit suite against a Spring Boot 3.5 classpath. Spring Boot ≤ 3.4 / `javax.servlet` is not supported.
+- **Spring Boot:** compiled against Spring Boot 4.2 / Spring Framework 7.1; supported on **Spring Boot 3.5.x and 4.x** (Spring Framework 6.2 / 7.x, Jakarta Servlet 6.0+). The Boot 3.5 runtime is verified by the `testBoot3` Gradle task (run automatically after `./gradlew test`), which runs the unit suite against a Spring Boot 3.5 classpath. Spring Boot ≤ 3.4 / `javax.servlet` is not supported.
 - **Java:** 17+.
 
 ### Dependencies — Spring is provided by your app
@@ -1412,7 +1412,7 @@ With Spring Boot, the autoconfigurations also contribute Spring AOT hints via `@
 
 ```kotlin
 plugins {
-    id("org.springframework.boot") version "4.1.2"
+    id("org.springframework.boot") version "4.2.0"
     id("org.graalvm.buildtools.native") version "1.1.14"   // the version Spring Boot manages
     id("kr.devfive.vespera-bridge") version "0.8.0"
 }
@@ -1433,7 +1433,7 @@ The repository's demo app builds the same way (`./gradlew -PnativeImage :demo-ap
 - **Same release for both halves**, as on the JVM: the metadata matches the JNI lookups of the `vespera_jni` version from the same release. A cdylib from another release may look up something that is not registered, which fails only inside the image (a JNI lookup error, a streaming callback falling back to a slower path, or a `StackOverflowError` from the `jni` crate's recursive lookup).
 - **Charsets.** `VesperaResponse.bodyString()` and form decoding honour the `charset` parameter; a native image only contains the charsets GraalVM includes by default, so add `-H:+AddAllCharsets` if your Rust handlers answer in charsets other than UTF-8 / ISO-8859-1 / US-ASCII.
 - **Your own app's reflection** (DTOs Jackson binds in Java code, and so on) is outside this metadata; vespera's DTOs live in Rust and need none.
-- Tested with GraalVM CE 25 and Spring Boot 4.1; the metadata uses the classic `*-config.json` format, which GraalVM 22.3 and later read.
+- Tested with GraalVM CE 25 and Spring Boot 4.2; the metadata uses the classic `*-config.json` format, which GraalVM 22.3 and later read.
 
 ## SBOM and provenance
 
