@@ -796,3 +796,11 @@ fn union_projection_is_not_checked_here() {
     let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
     assert!(!out.contains("compile_error"), "{out}");
 }
+
+#[test]
+fn supertrait_bounds_are_not_an_ambiguous_projection() {
+    let input: syn::DeriveInput =
+        parse_quote! { struct Wrap<T: Fn() -> u8 + FnOnce() -> u8> { x: T::Output } };
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(!out.contains("compile_error"), "{out}");
+}
