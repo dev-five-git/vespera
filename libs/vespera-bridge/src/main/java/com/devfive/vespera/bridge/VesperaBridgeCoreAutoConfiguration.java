@@ -1,10 +1,7 @@
 package com.devfive.vespera.bridge;
 
-import java.time.Duration;
-import org.springframework.beans.factory.DisposableBean;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 
@@ -18,8 +15,6 @@ import org.springframework.context.annotation.Bean;
  *   <li>{@code vesperaBridgeNativeSettings} — forwards
  *       {@code vespera.bridge.native.*} to the native side and, with
  *       {@code vespera.bridge.library-name}, initialises the library;</li>
- *   <li>{@code vesperaBridgeShutdown} —
- *       {@code vespera.bridge.shutdown-on-close=true};</li>
  *   <li>{@code vesperaClient} — the programmatic in-process
  *       {@link VesperaClient}.</li>
  * </ul>
@@ -28,9 +23,8 @@ import org.springframework.context.annotation.Bean;
  * ({@link VesperaBridgeReactiveAutoConfiguration}) proxies run after it and
  * depend on the native settings bean, so the settings are applied before the
  * proxy (or the client) dispatches anything. Every bean except
- * {@code vesperaBridgeShutdown} (property-gated only: a
- * {@code DisposableBean} gate would match unrelated beans) is
- * {@code @ConditionalOnMissingBean}.
+ * {@code vesperaBridgeNativeSettings} is {@code @ConditionalOnMissingBean};
+ * its destroy method releases the context's lease on the native runtime.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(VesperaBridgeProperties.class)
@@ -42,34 +36,18 @@ public class VesperaBridgeCoreAutoConfiguration {
      * serves its first request or the client dispatches (both depend on it),
      * so the values land before the first dispatch fixes the native
      * runtime/limits.
+     *
+     * <p>The destroy method is {@link VesperaBridgeNativeSettings#close()}:
+     * every context releases its lease on the shared runtime when it closes.
+     * With {@code vespera.bridge.shutdown-on-close=true} the library this
+     * autoconfiguration initialised (via {@code library-name}) is stopped once
+     * the last live context has closed; an application-initialised library may
+     * outlive this context. Destroyed after the proxy that depends on it.
      */
-    @Bean
+    @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean
     public VesperaBridgeNativeSettings vesperaBridgeNativeSettings(VesperaBridgeProperties props) {
         return VesperaBridgeNativeSettings.apply(props);
-    }
-
-    /**
-     * {@code vespera.bridge.shutdown-on-close=true}: shut the native runtime
-     * down when the context closes — only when the autoconfiguration
-     * initialised the library itself (an application-initialised library may
-     * outlive this context). Destroyed after a web server stopped serving.
-     */
-    @Bean
-    @ConditionalOnProperty(prefix = "vespera.bridge", name = "shutdown-on-close", havingValue = "true")
-    public DisposableBean vesperaBridgeShutdown(
-            VesperaBridgeNativeSettings nativeSettings, VesperaBridgeProperties props) {
-        return shutdownOnClose(nativeSettings, props, timeout -> VesperaBridge.shutdown(timeout));
-    }
-
-    /** {@link #vesperaBridgeShutdown} with the shutdown action as a test seam. */
-    static DisposableBean shutdownOnClose(VesperaBridgeNativeSettings nativeSettings,
-            VesperaBridgeProperties props, java.util.function.Consumer<Duration> shutdown) {
-        return () -> {
-            if (nativeSettings.autoInitialized()) {
-                shutdown.accept(props.getShutdownTimeout());
-            }
-        };
     }
 
     /**

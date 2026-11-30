@@ -1,0 +1,77 @@
+package com.devfive.vespera.bridge;
+
+import java.time.Duration;
+import java.util.function.Consumer;
+
+/**
+ * Per-JVM reference count of the Spring contexts that use the native runtime.
+ *
+ * <p>The native library is initialised once per JVM and
+ * {@link VesperaBridge#shutdown(Duration)} stops the one shared runtime for
+ * every context in it, while {@code shutdown-on-close} is decided per context.
+ * A context that auto-initialised the library and asked for the shutdown must
+ * therefore not stop a runtime another live context still dispatches through:
+ * the stop is deferred until the last live context releases its lease, and
+ * then runs once.
+ */
+final class VesperaBridgeNativeLifecycle {
+
+    private static final Object LOCK = new Object();
+    /** Leases acquired and not yet released. Guarded by {@link #LOCK}. */
+    private static int liveLeases;
+    /**
+     * Timeout of the stop an auto-initialising owner requested with
+     * {@code shutdown-on-close=true}, or null when none is pending. Guarded by
+     * {@link #LOCK}.
+     */
+    private static Duration pendingStopTimeout;
+
+    private VesperaBridgeNativeLifecycle() {
+    }
+
+    /** One context's hold on the runtime; {@link #release} is idempotent per lease. */
+    static final class Lease {
+        private boolean held = true;
+    }
+
+    /** Takes a lease for a context that applied the native settings. */
+    static Lease acquire() {
+        synchronized (LOCK) {
+            liveLeases++;
+            return new Lease();
+        }
+    }
+
+    /**
+     * A context closed. {@code requestStop} is true when this context owns the
+     * library and has {@code shutdown-on-close=true}; its {@code timeout} is
+     * then the one the stop uses. The runtime is stopped once no lease is live
+     * and a stop was requested by any context; a null or already released
+     * lease is ignored.
+     */
+    static void release(Lease lease, boolean requestStop, Duration timeout,
+            Consumer<Duration> shutdown) {
+        synchronized (LOCK) {
+            if (lease == null || !lease.held) {
+                return;
+            }
+            lease.held = false;
+            liveLeases--;
+            if (requestStop) {
+                pendingStopTimeout = timeout;
+            }
+            if (liveLeases == 0 && pendingStopTimeout != null) {
+                Duration stopTimeout = pendingStopTimeout;
+                pendingStopTimeout = null;
+                shutdown.accept(stopTimeout);
+            }
+        }
+    }
+
+    /** Leases currently held by live contexts (tests and diagnostics). */
+    static int liveLeases() {
+        synchronized (LOCK) {
+            return liveLeases;
+        }
+    }
+}

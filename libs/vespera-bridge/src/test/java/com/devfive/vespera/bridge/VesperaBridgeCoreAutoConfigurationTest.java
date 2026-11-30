@@ -50,7 +50,6 @@ class VesperaBridgeCoreAutoConfigurationTest {
                     assertThat(ctx).hasSingleBean(VesperaBridgeNativeSettings.class);
                     assertThat(ctx).hasBean("vesperaClient");
                     assertThat(ctx).hasBean("vesperaBridgeNativeSettings");
-                    assertThat(ctx).hasBean("vesperaBridgeShutdown");
                     assertEquals(3L, pending(VesperaNativeConfig.RUNTIME_WORKER_THREADS),
                             "vespera.bridge.native.* forwarded without a web stack");
                     // No proxy in a non-web application.
