@@ -63,7 +63,7 @@ pub(super) fn non_schema_type_names(ast: &syn::File) -> HashSet<String> {
             syn::Item::Enum(e) => (&e.ident, &e.attrs),
             _ => continue,
         };
-        *has_schema.entry(ident.to_string()).or_insert(false) |= declares_schema(attrs);
+        *has_schema.entry(ident.unraw().to_string()).or_insert(false) |= declares_schema(attrs);
     }
     let use_bound = use_bound_names(ast);
     has_schema
@@ -82,7 +82,7 @@ fn use_bound_names(ast: &syn::File) -> HashSet<String> {
                 out.insert(name.ident.unraw().to_string());
             }
             syn::UseTree::Rename(rename) => {
-                out.insert(rename.rename.to_string());
+                out.insert(rename.rename.unraw().to_string());
             }
             syn::UseTree::Group(group) => {
                 for item in &group.items {

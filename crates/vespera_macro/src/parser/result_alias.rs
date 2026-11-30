@@ -119,7 +119,7 @@ fn module_items<'a>(items: &'a [syn::Item], path: &[String]) -> Option<&'a [syn:
 fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
     if items
         .iter()
-        .any(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident.unraw() == *name))
+        .any(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident.unraw() == name.unraw()))
     {
         return Some(Vec::new());
     }

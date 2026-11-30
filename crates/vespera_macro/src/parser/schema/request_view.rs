@@ -722,14 +722,14 @@ fn type_param_index(ty: &syn::Type, generics: &syn::Generics) -> Option<usize> {
         .params
         .iter()
         .filter(|param| !matches!(param, syn::GenericParam::Lifetime(_)))
-        .position(|param| matches!(param, syn::GenericParam::Type(param) if param.ident.unraw() == *ident))
+        .position(|param| matches!(param, syn::GenericParam::Type(param) if param.ident.unraw() == ident.unraw()))
 }
 
 /// `ty` is one of `generics`' type parameters (`T`).
 fn is_type_param(ty: &syn::Type, generics: &syn::Generics) -> bool {
     matches!(ty, syn::Type::Path(path) if path.qself.is_none()
     && path.path.get_ident().is_some_and(|ident| {
-        generics.type_params().any(|param| param.ident.unraw() == *ident)
+        generics.type_params().any(|param| param.ident.unraw() == ident.unraw())
     }))
 }
 
@@ -966,6 +966,8 @@ mod tests;
 mod tests_external;
 #[cfg(test)]
 mod tests_groups;
+#[cfg(test)]
+mod tests_raw;
 
 #[cfg(test)]
 mod tests_field_type;

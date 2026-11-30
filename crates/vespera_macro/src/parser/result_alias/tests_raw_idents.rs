@@ -52,6 +52,21 @@ fn raw_identifiers_match_their_plain_spelling(
     assert_eq!(expand_in(file_src, ret), expected);
 }
 
+/// `fn_module` finds a handler by its name whether the fn or the call site
+/// spells it raw: the route's `handler` ident is raw for `fn r#handler`.
+#[rstest]
+#[case::raw_fn_raw_lookup("mod inner { pub fn r#handler() {} }", "r#handler")]
+#[case::plain_fn_raw_lookup("mod inner { pub fn handler() {} }", "r#handler")]
+#[case::raw_fn_plain_lookup("mod inner { pub fn r#handler() {} }", "handler")]
+fn fn_module_matches_raw_and_plain_handler_names(#[case] file_src: &str, #[case] name: &str) {
+    let file: syn::File = syn::parse_str(file_src).unwrap();
+    let name: syn::Ident = syn::parse_str(name).unwrap();
+    assert_eq!(
+        fn_module(&file.items, &name),
+        Some(vec!["inner".to_string()])
+    );
+}
+
 /// `alias_candidate` names the alias by its unraw'd ident, so a raw `Result`
 /// with one argument is the alias candidate a plain `Result<T>` is.
 #[test]

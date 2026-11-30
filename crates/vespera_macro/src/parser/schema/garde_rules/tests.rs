@@ -443,6 +443,45 @@ fn parenthesised_garde_bounds_are_documented(
     assert_eq!(length_and_minimum(&item), expected);
 }
 
+/// `prefix` / `suffix` / `contains` / `pattern` take a string literal through a
+/// `macro_rules!` `$s:expr` (an invisible group) like the bare literal, so the
+/// pattern is documented. A static regex (`pattern(RE)`) has no literal value
+/// and stays undocumented.
+#[rstest]
+#[case::prefix("prefix", "\"ab\"", Some("^ab"))]
+#[case::suffix("suffix", "\"ab\"", Some("ab$"))]
+#[case::contains("contains", "\"ab\"", Some("ab"))]
+#[case::pattern("pattern", "\"^ab$\"", Some("^ab$"))]
+#[case::static_regex_skipped("pattern", "RE", None)]
+fn invisible_group_string_rules_are_documented(
+    #[case] rule: &str,
+    #[case] arg: &str,
+    #[case] expected: Option<&str>,
+) {
+    let rule = syn::Ident::new(rule, proc_macro2::Span::call_site());
+    let group = invisible_group(arg);
+    let item: syn::ItemStruct = syn::parse_quote!(
+        struct S {
+            #[garde(#rule(#group))]
+            value: String,
+        }
+    );
+    assert_eq!(pattern_of(&item).as_deref(), expected);
+}
+
+/// The `pattern` of the `value` property of `item`.
+fn pattern_of(item: &syn::ItemStruct) -> Option<String> {
+    let schema = parse_struct_to_schema(
+        item,
+        &HashSet::<String>::new(),
+        &HashMap::<String, String>::new(),
+    );
+    let SchemaRef::Inline(property) = &schema.properties.as_ref().unwrap()["value"] else {
+        panic!("inline property");
+    };
+    property.pattern.clone()
+}
+
 /// A `None`-delimited group holding `inner`: the shape `macro_rules!` gives a
 /// `$n:expr` argument.
 fn invisible_group(inner: &str) -> TokenTree {

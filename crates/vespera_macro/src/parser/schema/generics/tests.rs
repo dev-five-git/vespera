@@ -43,6 +43,16 @@ fn tokens(ty: &impl quote::ToTokens) -> String {
     Some("IntoIterator<Item = u8>"),
     "u8"
 )]
+// Raw-identifier projections and bindings name the same associated type as
+// their plain spellings: `T::r#Item` with `IntoIterator<r#Item = u8>` is `u8`.
+#[case::raw_projection_raw_binding("T::r#Item", "Vec<u8>", Some("IntoIterator<r#Item = u8>"), "u8")]
+#[case::raw_projection_plain_binding("T::r#Item", "Vec<u8>", Some("IntoIterator<Item = u8>"), "u8")]
+#[case::raw_projection_fn_binding(
+    "T::r#Output",
+    "Foo",
+    Some("FnOnce<(u8,), r#Output = u16>"),
+    "u16"
+)]
 // A binding of another associated type does not pin this one, and the
 // bound's bindings stay off the qualified trait (E0229 otherwise).
 #[case::leading_param_drops_other_binding(
@@ -83,6 +93,24 @@ fn substitutes_projections_and_bindings(
     assert!(error.is_none(), "{error:?}");
     let expected: Type = syn::parse_str(expected).unwrap();
     assert_eq!(tokens(&substituted), tokens(&expected));
+}
+
+/// A `Fn(A) -> R` bound declares `Output` as `R`, and a raw `r#Output`
+/// projection names that same associated type.
+#[test]
+fn raw_fn_sugar_output_names_the_return_type() {
+    let item: syn::ItemStruct =
+        syn::parse_str("struct H<F: Fn(u8) -> u16> { x: F::r#Output }").unwrap();
+    let ty: Type = syn::parse_str("F::r#Output").unwrap();
+    let concrete: Type = syn::parse_str("Foo").unwrap();
+    let (substituted, error) = substitute_checked(
+        &ty,
+        &["F".to_string()],
+        &[&concrete],
+        &parameter_bounds(&item.generics),
+    );
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(tokens(&substituted), "u16");
 }
 
 /// A call-site argument of a projection is inserted unchanged, so a name it

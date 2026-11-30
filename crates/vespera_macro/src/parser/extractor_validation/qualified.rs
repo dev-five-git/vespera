@@ -91,7 +91,10 @@ fn bind_route_module(
         ident.unraw().to_string()
     };
     if route_module_files.contains_key(module.join("::").as_str()) {
-        out.insert(rename.map_or(leaf_name, ToString::to_string), module);
+        out.insert(
+            rename.map_or(leaf_name, |rename| rename.unraw().to_string()),
+            module,
+        );
     }
 }
 
