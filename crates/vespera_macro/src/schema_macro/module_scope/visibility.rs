@@ -57,15 +57,22 @@ impl ModuleScope {
     }
 }
 
-/// Whether every item along the crate-absolute `path` (`crate::models::memo::
-/// Status`: each segment after the first, in the module before it) is
-/// readable from `call_site`. A module that cannot be found is readable: the
+/// The first item along the crate-absolute `path` (`crate::models::memo::
+/// Status`: each segment after the first, in the module before it) that is not
+/// readable from `call_site`, as its index `end`: the item is `path[end]` and
+/// its module `path[..end]`. A module that cannot be found is readable: the
 /// compiler reports it.
-pub fn path_readable_from(path: &[String], call_site: Option<&[String]>) -> bool {
-    (1..path.len()).all(|end| {
+pub fn first_unreadable_segment(path: &[String], call_site: Option<&[String]>) -> Option<usize> {
+    (1..path.len()).find(|&end| {
         module_scope(&path[..end])
-            .is_none_or(|scope| scope.item_readable_from(&path[end], call_site))
+            .is_some_and(|scope| !scope.item_readable_from(&path[end], call_site))
     })
+}
+
+/// Whether every item along `path` is readable from `call_site`
+/// ([`first_unreadable_segment`]).
+pub fn path_readable_from(path: &[String], call_site: Option<&[String]>) -> bool {
+    first_unreadable_segment(path, call_site).is_none()
 }
 
 #[cfg(test)]

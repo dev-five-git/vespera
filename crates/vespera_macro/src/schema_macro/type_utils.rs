@@ -8,7 +8,7 @@ use syn::{GenericArgument, PathArguments, Type};
 
 use super::file_lookup::call_site_module;
 use super::module_scope::{
-    ModuleScope, Resolved, module_scope, path_readable_from, path_tokens, resolve_name,
+    ModuleScope, Resolved, first_unreadable_segment, module_scope, path_tokens, resolve_name,
     segment_ident,
 };
 
@@ -460,10 +460,9 @@ impl TypeResolver<'_> {
         }
         let names: Vec<String> = segments.iter().map(|(name, _)| name.clone()).collect();
         if names.first().is_some_and(|first| first == "crate")
-            && !path_readable_from(&names, self.call_site.as_deref())
+            && let Some(refusal) = refuse_unreadable(&last.ident, &names, self.call_site.as_deref())
         {
-            let owner = &names[..names.len() - 1];
-            return Some(unreadable(&last.ident, owner));
+            return Some(refusal);
         }
         Some(render_segments(&segments))
     }
@@ -780,20 +779,30 @@ fn refuse_unreadable(
     path: &[String],
     call_site: Option<&[String]>,
 ) -> Option<TokenStream> {
-    (!path_readable_from(path, call_site)).then(|| {
-        let owner = &path[..path.len().saturating_sub(1)];
-        unreadable(ident, owner)
+    let end = first_unreadable_segment(path, call_site)?;
+    // The item to make readable is the written name's own item or, when a
+    // private module on the way holds it (`mod user;` above a `pub enum`), that
+    // module: naming the written item would point at an item that is fine
+    // (R63-SM3-L1).
+    Some(if end + 1 == path.len() {
+        unreadable(ident, &path[..end])
+    } else {
+        unreadable_named(ident.span(), &path[end], &path[..end])
     })
 }
 
 /// The error for a name the emitted type cannot read: an item of `owner` that
 /// is private there, named from the call site (`E0603`).
 fn unreadable(ident: &syn::Ident, owner: &[String]) -> TokenStream {
+    unreadable_named(ident.span(), &strip_raw(ident), owner)
+}
+
+/// [`unreadable`] for the item `name` of `owner`, reported at `span`.
+fn unreadable_named(span: proc_macro2::Span, name: &str, owner: &[String]) -> TokenStream {
     syn::Error::new(
-        ident.span(),
+        span,
         format!(
-            "schema_type!: `{}` is private to `{}`, so the DTO emitted elsewhere cannot name it: make it `pub(crate)` or declare the DTO in that module",
-            strip_raw(ident),
+            "schema_type!: `{name}` is private to `{}`, so the DTO emitted elsewhere cannot name it: make it `pub(crate)` or declare the DTO in that module",
             owner.join("::"),
         ),
     )

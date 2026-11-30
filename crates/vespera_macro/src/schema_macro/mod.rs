@@ -205,7 +205,7 @@ pub fn generate_schema_code(
         schema_storage,
         &struct_def.field_defaults,
         &source_module,
-    );
+    )?;
 
     Ok(schema_tokens)
 }
