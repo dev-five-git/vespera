@@ -658,8 +658,8 @@ impl CfgGate {
 type CronJob = (String, crate::metadata::CronOptions, Vec<String>);
 
 /// What the module-tree walk reads off one file: its items (cron functions
-/// only when the file can hold jobs: the name `cron` occurs in it).  Plain data
-/// derived from one parse, kept while the file is unchanged
+/// only when the file can hold jobs: the name `cron` or a `use` occurs in it).
+/// Plain data derived from one parse, kept while the file is unchanged
 /// (`file_cache::derived`): every `vespera!` walks the whole crate,
 /// route-cache hits included.
 struct FileSummary {

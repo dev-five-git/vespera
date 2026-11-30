@@ -393,6 +393,60 @@ fn ide_entry_of_the_module_a_handler_left_is_dropped() {
     assert_eq!(kept, vec!["new"]);
 }
 
+/// `mod b { job!(sweep); }` generates `b::sweep` while the one textual
+/// `fn sweep` sits in `a`: both known entries stay in the IDE, the `b` one
+/// is the macro's output, not a stale view (R58-MR2-2).
+#[test]
+fn ide_macro_generated_entry_of_the_invoking_module_stays() {
+    let (_temp, path) = write_source(
+        "ide_macro_sweep.rs",
+        "macro_rules! job { ($n:ident) => { pub async fn $n() {} } }
+mod a { pub async fn macro_sweep() {} }
+mod b { job!(macro_sweep); }",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("macro_sweep", &path, Some("a"), "in-a"),
+    );
+    register(
+        &TEST_STORAGE,
+        located("macro_sweep", &path, Some("b"), "generated-in-b"),
+    );
+    let items = current_crate_items(&TEST_STORAGE);
+    let kept: Vec<&str> = retain_declared(items.as_slice())
+        .iter()
+        .filter(|found| found.fn_name == "macro_sweep")
+        .map(|found| found.payload)
+        .collect();
+    assert_eq!(kept, vec!["in-a", "generated-in-b"]);
+}
+
+/// The invocation sits in module `c`, not in `b`: the `b` entry is still a
+/// stale view of the function that moved to `a` (R58-MR2-2 keeps it narrow).
+#[test]
+fn ide_entry_is_dropped_when_only_another_module_invokes_the_name() {
+    let (_temp, path) = write_source(
+        "ide_other_invoker.rs",
+        "macro_rules! job { ($n:ident) => { pub async fn $n() {} } }
+mod a { pub async fn elsewhere_sweep() {} }
+mod b {}
+mod c { job!(elsewhere_sweep); }",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("elsewhere_sweep", &path, Some("b"), "stale-b"),
+    );
+    let items = current_crate_items(&TEST_STORAGE);
+    let kept: Vec<&str> = retain_declared(items.as_slice())
+        .iter()
+        .filter(|found| found.fn_name == "elsewhere_sweep")
+        .map(|found| found.payload)
+        .collect();
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
 /// The same name declared in two modules is not a move: both known scopes
 /// stay, and so does a top-level entry of a top-level declaration.
 #[test]

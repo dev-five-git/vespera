@@ -1,6 +1,8 @@
 //! Ambiguous-alias checks against `#[route]` fns with cfg twins of the same name
 //! (R56-MR2-L1): the stored route signature wins over a file twin.
 
+use rstest::rstest;
+
 use super::*;
 
 /// A `cfg(test)` stub of a stored route, written before the production
@@ -69,6 +71,53 @@ fn ambiguous_alias_skips_a_statically_inactive_twin_of_a_parsed_route() {
         syn::parse_file(
             "#[cfg(any())] pub async fn list(Json(b): Json<Foo>) {}\n\
              pub async fn list(Json(b): Json<Bar>) {}",
+        )
+        .unwrap(),
+    )]);
+    assert!(check_ambiguous_aliases(&metadata, &file_cache, &[]).is_ok());
+}
+
+/// Two cfg-undecided twins of a parsed route fn, `cfg(not(test))` (`Foo`) and
+/// `cfg(test)` (`Bar`): the compiler keeps the production one, so the `Foo`
+/// signature must still be read in either order (R58-MR2-1). Dropping both
+/// twins made the check pass and bare `Foo` silently resolved to one rename.
+#[rstest]
+#[case::production_twin_first(
+    "#[cfg(not(test))] pub async fn list(Json(b): Json<Foo>) {}\n\
+     #[cfg(test)] pub async fn list(Json(b): Json<Bar>) {}"
+)]
+#[case::test_twin_first(
+    "#[cfg(test)] pub async fn list(Json(b): Json<Bar>) {}\n\
+     #[cfg(not(test))] pub async fn list(Json(b): Json<Foo>) {}"
+)]
+fn ambiguous_alias_keeps_undecided_cfg_twins_in_either_order(#[case] source: &str) {
+    let mut metadata = CollectedMetadata::new();
+    metadata.structs = vec![
+        renamed("A", "Foo", "struct Foo { a: i32 }"),
+        renamed("B", "Foo", "struct Foo { b: i32 }"),
+    ];
+    metadata.routes.push(route_meta("/list", "list", "list.rs"));
+    let file_cache = HashMap::from([("list.rs".to_string(), syn::parse_file(source).unwrap())]);
+    let err = check_ambiguous_aliases(&metadata, &file_cache, &[]).unwrap_err();
+    assert!(err.to_string().contains("ambiguous type `Foo`"), "{err}");
+}
+
+/// An ungated fn wins over an undecided `cfg(test)` stub that names `Foo`,
+/// wherever the stub is written, so the stub adds no false ambiguity
+/// (R58-MR2-1 keeps the R57-MR2-L1 behaviour).
+#[test]
+fn ambiguous_alias_prefers_an_ungated_fn_over_an_undecided_stub() {
+    let mut metadata = CollectedMetadata::new();
+    metadata.structs = vec![
+        renamed("A", "Foo", "struct Foo { a: i32 }"),
+        renamed("B", "Foo", "struct Foo { b: i32 }"),
+    ];
+    metadata.routes.push(route_meta("/list", "list", "list.rs"));
+    let file_cache = HashMap::from([(
+        "list.rs".to_string(),
+        syn::parse_file(
+            "pub async fn list(Json(b): Json<Bar>) {}\n\
+             #[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}",
         )
         .unwrap(),
     )]);

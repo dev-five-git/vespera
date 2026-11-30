@@ -48,8 +48,9 @@ pub struct StoredCronInfo {
     pub file_path: Option<String>,
     /// Inline `mod` path inside `file_path` that encloses the function
     /// (`""` = file level, `"a::b"` = `mod a { mod b { … } }`), or `None`
-    /// when it could not be located (no file, macro-generated function, an
-    /// IDE buffer that differs from the file on disk).  Part of the storage
+    /// when it could not be located (no file, an IDE buffer that differs from
+    /// the file on disk, or no module-level `fn` or macro invocation in the file
+    /// names the function).  Part of the storage
     /// key, so same-named jobs in different inline modules of one file do
     /// not replace each other.
     pub inline_module: Option<String>,

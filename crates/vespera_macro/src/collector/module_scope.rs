@@ -268,7 +268,7 @@ pub(super) fn stored_inline_mod_route(
     inline_stored: &[&str],
 ) -> Option<(String, String)> {
     let content = file_cache::get_file_content(file)?;
-    if !content.contains("mod ") || !content.contains("#[") {
+    if !content.contains("mod") || !content.contains("#[") {
         return None;
     }
     // [`inline_mod_route_where`] with `include` = `accept` = stored: a gated
@@ -334,7 +334,7 @@ fn own_cfg_inline(items: &[Item]) -> Option<(String, String)> {
 /// file with no inline module.
 fn own_cfg_inline_module(file: &Path) -> Option<(String, String)> {
     let content = file_cache::get_file_content(file)?;
-    if !content.contains("mod ") || !content.contains("#[") {
+    if !content.contains("mod") || !content.contains("#[") {
         return None;
     }
     file_routes(file)?.own_cfg.clone()

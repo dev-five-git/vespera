@@ -23,12 +23,14 @@
 //!
 //! What counts as another crate's path is decided by the compiler's `--extern`
 //! list (R50-MR5-M1): a first segment is foreign only when the compiler was
-//! given it as an extern crate other than vespera. A local module (`use
-//! macros::cron;`) is this crate's, and a glob of a path of this crate
-//! (`use crate::prelude::*;`, `use super::super::*;`, `use self::x::*;`, a local
-//! `use prelude::*;`) takes the state of the module it names, resolved through
-//! the walked tree (`module_index`) and falling back to this crate's own when
-//! the tree does not declare it.
+//! given it as an extern crate other than vespera. With no `--extern` list at
+//! all, any first segment this module does not declare and that is not
+//! `vespera` / `crate` / `self` / `super` is foreign (`names_foreign_crate`).
+//! A local module (`use macros::cron;`) is this crate's, and a glob of a path
+//! of this crate (`use crate::prelude::*;`, `use super::super::*;`,
+//! `use self::x::*;`, a local `use prelude::*;`) takes the state of the module it
+//! names, resolved through the walked tree (`module_index`) and falling back to
+//! this crate's own when the tree does not declare it.
 
 use std::collections::HashMap;
 

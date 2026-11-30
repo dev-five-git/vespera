@@ -45,7 +45,7 @@ pub(super) struct VesperaCache {
     /// [`compute_macro_dev_fingerprint`].
     #[serde(default)]
     pub(super) macro_dev_fingerprint: u64,
-    /// File path → modification time (secs since UNIX_EPOCH)
+    /// File path → combined mtime (ns) + size fingerprint (`file_utils::file_fingerprint`)
     pub(super) file_fingerprints: HashMap<String, u64>,
     /// Hash of SCHEMA_STORAGE contents
     pub(super) schema_hash: u64,
