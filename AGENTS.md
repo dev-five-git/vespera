@@ -546,7 +546,7 @@ runs the same commands (`cargo fmt --all --check`, both clippy sets,
 - **NEVER** write JNI boilerplate in examples - use `vespera::jni_app!` macro
 - **NEVER** parse domain JSON in Java - Spring is a proxy, Rust owns business logic
 - **NEVER** depend on axum directly in examples - use `vespera::axum`
-- **NEVER** depend on `vespera_jni` or `vespera_inprocess` directly - use `vespera` features
+- **NEVER** depend on `vespera_jni` or `vespera_inprocess` directly - use `vespera` features (examples and user crates; the unpublished `fuzz/` harness depends on `vespera_inprocess` for its `bench_support` oracle)
 - **NEVER** put transport logic in vespera core - use `vespera_inprocess` / `vespera_jni`
 - Route functions **MUST** be `pub async fn`
 

@@ -272,8 +272,10 @@ fn push_parsed_routes(
     file_ast: &syn::File,
     module_cfg: &[String],
 ) {
-    // The production routes behind a `not(test)` gate are documented too (see
-    // `not_test_twin_routes`); they are never mounted, so they stay out of `routes`.
+    // The `not(test)`-only routes of this file are documented too (see
+    // `not_test_twin_routes`). They stay out of `routes`: a build that compiles
+    // one in mounts it through `cfg_routes` (gated `cfg(all(not(test)))`), and a
+    // test build does not compile it, so it is documented exactly once, here.
     metadata.documented_twins.extend(not_test_twin_routes(
         file_ast,
         (file_path.as_str(), base_path, module_path.as_str()),

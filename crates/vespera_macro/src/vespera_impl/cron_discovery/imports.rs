@@ -283,11 +283,26 @@ impl CronImports {
                 }
             }
         }
+        // `use v::{self as w};` binds the crate under `w` once `v` is the vespera
+        // crate or an alias of it. Aliases chain through each other whatever the
+        // source order (rustc accepts `use v::{self as w};` before the
+        // `use vespera::{self as v};` it needs), so resolve them to a fixed point
+        // before the cron renames read them (R60-MR5-L1).
+        loop {
+            let before = effective.crate_aliases.len();
+            for (root, local) in &self.crate_renames {
+                if root == "vespera" || effective.crate_aliases.contains(root) {
+                    push_unique(&mut effective.crate_aliases, local);
+                }
+            }
+            if effective.crate_aliases.len() == before {
+                break;
+            }
+        }
         // `use v::cron as job;` binds vespera's `cron` when `v` is the vespera
         // crate or an alias of it (own or inherited), but not a deeper path
         // through one (`vespera::inner::cron`); any other root binds it unless it
-        // is another crate's. `use v::{self as w};` binds the crate under `w` once
-        // `v` is the vespera crate or an alias of it.
+        // is another crate's.
         for rename in &self.cron_renames {
             let vespera_path =
                 rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
@@ -300,11 +315,6 @@ impl CronImports {
             };
             if is_cron {
                 push_unique(&mut effective.cron_aliases, &rename.local);
-            }
-        }
-        for (root, local) in &self.crate_renames {
-            if root == "vespera" || effective.crate_aliases.contains(root) {
-                push_unique(&mut effective.crate_aliases, local);
             }
         }
         effective

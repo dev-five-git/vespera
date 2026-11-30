@@ -25,8 +25,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# `bench-support` exposes the private serde_json twins (`bench_support::*`)
-# that `wire_header_parse` uses as its differential oracle.
+# This isolated, unpublished fuzz workspace depends on vespera_inprocess
+# directly: its differential oracle uses the #[doc(hidden)] `bench_support` API
+# that vespera does not re-export. `bench-support` exposes the private serde_json
+# twins (`bench_support::*`) that `wire_header_parse` uses as that oracle.
 # `connect-info`: the `remote_addr` wire field becomes `ConnectInfo`, as in
 # every real host build (`vespera` enables it with `inprocess`).
 vespera_inprocess = { path = "../crates/vespera_inprocess", features = ["bench-support", "connect-info"] }

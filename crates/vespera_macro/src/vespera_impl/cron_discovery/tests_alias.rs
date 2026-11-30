@@ -526,3 +526,40 @@ fn local_module_root_under_the_extern_list_is_the_crate() {
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(&[("", "tick", "1 * * * * *")]));
 }
+
+/// R60-MR5-L1: a crate alias chained through another one is bound whatever the
+/// `use` order (rustc accepts both). The reversed chain used to drop the job
+/// from the scan, and so did the IDE variant (no `--extern` list) of a cron
+/// alias of a crate alias defined by a later `use`.
+#[rstest]
+#[case::reversed_crate_alias_chain(
+    r#"use v::{self as w}; use vespera::{self as v}; #[w::cron("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::cron_alias_of_a_later_crate_alias(
+    r#"use vespera::{self as v}; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    false,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::cron_alias_of_a_later_crate_alias_under_externs(
+    r#"use vespera::{self as v}; use v::cron as job; #[job("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::chain_through_a_foreign_crate_stays_foreign(
+    r#"use other::{self as o}; use o::{self as p}; #[p::cron("1 * * * * *")] pub async fn tick() {}"#,
+    true,
+    &[]
+)]
+fn crate_alias_chains_resolve_in_any_use_order(
+    #[case] source: &str,
+    #[case] under_externs: bool,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let _externs = under_externs.then(with_other_extern);
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}

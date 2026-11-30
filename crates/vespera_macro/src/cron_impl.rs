@@ -177,11 +177,26 @@ pub fn inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) -> Op
     let fn_name = fn_name.strip_prefix("r#").unwrap_or(fn_name);
     let path = std::path::Path::new(file?);
     let content = crate::schema_macro::file_cache::get_file_content(path)?;
-    // No `mod` anywhere: every item is top-level — skip the index.
+    // No `mod` anywhere: every item is top-level — skip the index, but only
+    // when the file really names the function at `at` (an IDE buffer that
+    // differs from the disk file must not place a job at file level).
     if !content.contains("mod") {
-        return Some(String::new());
+        return name_starts_at(&content, at, fn_name).then(String::new);
     }
     fn_index(path)?.module_of(fn_name, at)
+}
+
+/// Whether the identifier `fn_name` (unraw) starts at `at` in `content`, as a
+/// whole token (`tick` does not match `ticker`). `r#` before the name is
+/// accepted for raw identifiers.
+fn name_starts_at(content: &str, at: LineColumn, fn_name: &str) -> bool {
+    let Some(line) = at.line.checked_sub(1).and_then(|n| content.lines().nth(n)) else {
+        return false;
+    };
+    let rest: String = line.chars().skip(at.column).collect();
+    let rest = rest.strip_prefix("r#").unwrap_or(&rest);
+    rest.strip_prefix(fn_name)
+        .is_some_and(|after| !after.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
 }
 
 /// Plain-data summary of one file's functions, derived from a parse with

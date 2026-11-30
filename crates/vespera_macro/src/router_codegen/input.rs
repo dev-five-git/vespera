@@ -605,12 +605,22 @@ fn validate_security_scheme_fields(
                 }
                 Some(_) => {}
             }
-        }
-        SecuritySchemeType::Http => match scheme.scheme.as_deref() {
-            None => return Err(missing("scheme", "e.g. \"bearer\" or \"basic\"")),
-            Some(http)
-                if scheme.bearer_format.is_some() && !http.eq_ignore_ascii_case("bearer") =>
+            // A `header` / `cookie` key is sent as a header name; a query key
+            // may hold any character.
+            if let Some(header) = scheme
+                .name
+                .as_deref()
+                .filter(|_| matches!(scheme.r#in.as_deref(), Some("header" | "cookie")))
             {
+                super::security_dsl::require_token(name, "header_name", header, span)?;
+            }
+        }
+        SecuritySchemeType::Http => {
+            let Some(http) = scheme.scheme.as_deref() else {
+                return Err(missing("scheme", "e.g. \"bearer\" or \"basic\""));
+            };
+            super::security_dsl::require_token(name, "scheme", http, span)?;
+            if scheme.bearer_format.is_some() && !http.eq_ignore_ascii_case("bearer") {
                 return Err(syn::Error::new(
                     span,
                     format!(
@@ -618,8 +628,7 @@ fn validate_security_scheme_fields(
                     ),
                 ));
             }
-            Some(_) => {}
-        },
+        }
         SecuritySchemeType::OpenIdConnect => {
             if scheme.open_id_connect_url.is_none() {
                 return Err(missing(

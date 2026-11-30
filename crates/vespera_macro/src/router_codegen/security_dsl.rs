@@ -226,6 +226,36 @@ pub(super) fn require_non_empty(field: &str, value: &LitStr) -> syn::Result<()> 
     Ok(())
 }
 
+/// Whether `value` is an RFC 9110 `token` (non-empty, `tchar`s only): the
+/// shape of a header field name and of an HTTP authentication scheme.
+pub(super) fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Fails unless the scheme field `field` (`header_name` or `scheme`) of the
+/// security scheme `name` is an RFC 9110 token: a value no client can send
+/// (`X API Key`, `Bear er`) is emitted into `components.securitySchemes` as is
+/// otherwise. A query-string key may hold any character, so it is not checked.
+pub(super) fn require_token(
+    name: &str,
+    field: &str,
+    value: &str,
+    span: proc_macro2::Span,
+) -> syn::Result<()> {
+    if is_token(value) {
+        return Ok(());
+    }
+    Err(syn::Error::new(
+        span,
+        format!(
+            "vespera! macro: security scheme `{name}` has invalid `{field}` \"{value}\"; it must be an RFC 9110 token (letters, digits, and !#$%&'*+-.^_`|~)"
+        ),
+    ))
+}
+
 /// A security scheme name becomes a `components.securitySchemes` key, which
 /// OpenAPI 3.1 requires to match `^[a-zA-Z0-9\.\-_]+$`.
 pub(super) fn require_component_key(name: &LitStr) -> syn::Result<()> {
