@@ -43,8 +43,10 @@ final class AppHeaderSelection {
         }
         Set<String> allowed = new LinkedHashSet<>();
         for (String app : exposedApps) {
-            if (app != null && !app.isBlank()) {
-                String name = AppNames.trimAscii(app);
+            // Blank means empty after ASCII trimming (as Rust trims): a Unicode
+            // blank such as U+3000 is not skipped, so it fails the check below.
+            String name = app == null ? "" : AppNames.trimAscii(app);
+            if (!name.isEmpty()) {
                 if (!AppNames.isAccepted(name)) {
                     // Rust rejects such a name with 400, which would bypass the
                     // documented proxy 404 for a non-allowlisted app.

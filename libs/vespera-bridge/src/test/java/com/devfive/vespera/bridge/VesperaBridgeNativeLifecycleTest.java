@@ -2,6 +2,7 @@ package com.devfive.vespera.bridge;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -21,8 +22,19 @@ class VesperaBridgeNativeLifecycleTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(3);
 
+    /**
+     * The stop fires only when no lease is live at all ({@code liveLeases == 0}),
+     * so a test that expects it must start from zero: a lease another test in
+     * this JVM leaked would otherwise hide the stop (or consume a pending one).
+     */
+    private static void requireNoLeakedLeases() {
+        assumeTrue(VesperaBridgeNativeLifecycle.liveLeases() == 0,
+                "another test left a live lease on the shared lifecycle");
+    }
+
     @Test
     void ownerClosingWhileAnotherContextIsLiveDoesNotStopTheRuntime() {
+        requireNoLeakedLeases();
         int base = VesperaBridgeNativeLifecycle.liveLeases();
         List<Duration> stops = new ArrayList<>();
         VesperaBridgeNativeLifecycle.Lease owner = VesperaBridgeNativeLifecycle.acquire();
@@ -44,6 +56,7 @@ class VesperaBridgeNativeLifecycleTest {
 
     @Test
     void lastCloseOfTheOwnerStopsWithItsTimeout() {
+        requireNoLeakedLeases();
         List<Duration> stops = new ArrayList<>();
         VesperaBridgeNativeLifecycle.Lease owner = VesperaBridgeNativeLifecycle.acquire();
         VesperaBridgeNativeLifecycle.release(owner, true, TIMEOUT, stops::add);
@@ -60,6 +73,7 @@ class VesperaBridgeNativeLifecycleTest {
 
     @Test
     void releaseIsIdempotentAndIgnoresMissingLeases() {
+        requireNoLeakedLeases();
         int base = VesperaBridgeNativeLifecycle.liveLeases();
         List<Duration> stops = new ArrayList<>();
         VesperaBridgeNativeLifecycle.Lease lease = VesperaBridgeNativeLifecycle.acquire();

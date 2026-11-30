@@ -62,14 +62,17 @@ final class DirectModeDispatcher {
     }
 
     /**
-     * "Safe" per RFC 9110 (GET/HEAD/OPTIONS) and retry enabled — the DIRECT
-     * overflow retry is allowed even though the replayed response may differ
-     * (timestamps, random IDs). Idempotent-but-unsafe methods (PUT/DELETE)
-     * are excluded: their second run can return a different response
-     * (e.g. DELETE → 204 then 404), so on overflow the proxy answers
-     * {@code 500} (the dispatch layer throws
-     * {@link VesperaBridge.BufferTooSmallException}) instead of silently
-     * double-executing.
+     * Whether a stash-less response overflow may re-run the handler: "safe"
+     * per RFC 9110 (GET/HEAD/OPTIONS) and retry enabled. The replayed response
+     * may differ (timestamps, random IDs). Idempotent-but-unsafe methods
+     * (PUT/DELETE) are excluded: their second run can return a different
+     * response (e.g. DELETE → 204 then 404). This gates only that legacy
+     * re-run. The proxy's pooled dispatch keeps the native overflow stash, so
+     * an overflow is fetched into a grown buffer for every method without
+     * re-running the handler; only an overflow with no stash handle falls
+     * back to this policy, where a re-run that is not allowed (a non-safe
+     * method, or retry disabled) makes the proxy answer {@code 500} (the
+     * dispatch layer throws {@link VesperaBridge.BufferTooSmallException}).
      */
     static boolean shouldRetry(boolean retryOnOverflow, String method) {
         return retryOnOverflow && HttpMethods.isSafe(method);
