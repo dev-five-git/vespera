@@ -333,6 +333,53 @@ fn route_attribute_spellings_pick_the_handler(
     assert_eq!(check_with(&metadata, &src).is_err(), checked, "{handler}");
 }
 
+/// The stored `function_name` of a raw-identifier handler keeps its `r#`
+/// (`route_impl` records `ident.to_string()`), while the parsed signature
+/// names it unraw. The handler is still matched, so its non-`Schema`
+/// `Json<Local>` is flagged, exactly like the plain `create` control.
+#[rstest]
+#[case::raw_handler_stored_with_r_hash(
+    "r#create",
+    "#[route(post)] pub async fn r#create(Json(l): Json<Local>) {}",
+    true,
+    false
+)]
+#[case::raw_handler_documented_twin(
+    "r#create",
+    "#[route(post)] pub async fn r#create(Json(l): Json<Local>) {}",
+    true,
+    true
+)]
+#[case::plain_handler_control(
+    "create",
+    "#[route(post)] pub async fn create(Json(l): Json<Local>) {}",
+    true,
+    false
+)]
+#[case::raw_handler_value_extractor_ok(
+    "r#create",
+    "#[route(post)] pub async fn r#create(Json(l): Json<serde_json::Value>) {}",
+    false,
+    false
+)]
+fn raw_identifier_handlers_are_matched_by_their_unraw_name(
+    #[case] stored_name: &str,
+    #[case] handler: &str,
+    #[case] flagged: bool,
+    #[case] documented_twin: bool,
+) {
+    let mut metadata = CollectedMetadata::new();
+    let mut route = handler_route("post");
+    route.function_name = stored_name.to_string();
+    if documented_twin {
+        metadata.documented_twins.push(route);
+    } else {
+        metadata.routes.push(route);
+    }
+    let src = format!("pub struct Local {{ pub a: i32 }} {handler}");
+    assert_eq!(check_with(&metadata, &src).is_err(), flagged, "{handler}");
+}
+
 /// Two route files: the handler `x.rs` (`routes::x`) and the sibling `other.rs`
 /// (`routes::other`) with `sibling_src`.
 fn check_with_sibling(handler_src: &str, sibling_src: &str) -> syn::Result<()> {
