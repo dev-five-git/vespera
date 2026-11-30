@@ -93,3 +93,14 @@ fn two_parameter_user_result_still_shadows_the_path() {
             .is_some_and(|response| response.content.is_some())
     );
 }
+
+/// A non-path type (a tuple) names no user type, whatever its arity.
+#[test]
+fn a_non_path_type_names_no_user_type() {
+    let shadows = Shadows {
+        known_schemas: &HashSet::new(),
+        struct_definitions: &HashMap::new(),
+    };
+    let ty: Type = syn::parse_quote!((u8, u8));
+    assert!(!shadows.names_user_type_taking(&ty, 2));
+}

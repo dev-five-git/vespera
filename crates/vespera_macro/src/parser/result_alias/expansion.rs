@@ -367,3 +367,6 @@ fn type_arguments(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests_arg_count;

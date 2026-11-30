@@ -55,18 +55,21 @@ fn own_path(ident: &syn::Ident, generics: &syn::Generics) -> syn::PathSegment {
 /// Whether a type path in `types` starts with `Self` (`Self`, `Option<Self>`,
 /// `Box<Self>`: every position is visited).
 fn mentions_self<'a>(types: impl Iterator<Item = &'a syn::Type>) -> bool {
-    struct Finder(bool);
-    impl Visit<'_> for Finder {
-        fn visit_type_path(&mut self, ty: &syn::TypePath) {
-            self.0 |= is_self_path(ty);
-            syn::visit::visit_type_path(self, ty);
-        }
-    }
-    let mut finder = Finder(false);
+    let mut finder = SelfFinder(false);
     for ty in types {
         finder.visit_type(ty);
     }
     finder.0
+}
+
+/// Records whether any visited type path is a `Self` path.
+struct SelfFinder(bool);
+
+impl Visit<'_> for SelfFinder {
+    fn visit_type_path(&mut self, ty: &syn::TypePath) {
+        self.0 |= is_self_path(ty);
+        syn::visit::visit_type_path(self, ty);
+    }
 }
 
 /// Whether `ty` is a plain `Self` path (no qualified self, no leading `::`).
