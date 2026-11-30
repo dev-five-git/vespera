@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 
 use crate::collector::test_scope::attrs_test_only;
+use syn::ext::IdentExt;
 
 /// The names `items` bind (a `use` leaf or a rename) or declare (a struct,
 /// enum, union or type alias), searched through inline modules, to something
@@ -46,16 +47,16 @@ fn collect_items(items: &[syn::Item], names: &mut HashSet<String>) {
                 bindings(&item_use.tree, &mut Vec::new(), names);
             }
             syn::Item::Struct(item) if !attrs_test_only(&item.attrs) => {
-                names.insert(item.ident.to_string());
+                names.insert(item.ident.unraw().to_string());
             }
             syn::Item::Enum(item) if !attrs_test_only(&item.attrs) => {
-                names.insert(item.ident.to_string());
+                names.insert(item.ident.unraw().to_string());
             }
             syn::Item::Union(item) if !attrs_test_only(&item.attrs) => {
-                names.insert(item.ident.to_string());
+                names.insert(item.ident.unraw().to_string());
             }
             syn::Item::Type(item) if !attrs_test_only(&item.attrs) => {
-                names.insert(item.ident.to_string());
+                names.insert(item.ident.unraw().to_string());
             }
             syn::Item::Mod(item) if !attrs_test_only(&item.attrs) => {
                 if let Some((_, inner)) = &item.content {
@@ -73,19 +74,20 @@ fn collect_items(items: &[syn::Item], names: &mut HashSet<String>) {
 fn bindings(tree: &syn::UseTree, prefix: &mut Vec<String>, names: &mut HashSet<String>) {
     match tree {
         syn::UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
+            prefix.push(path.ident.unraw().to_string());
             bindings(&path.tree, prefix, names);
             prefix.pop();
         }
         syn::UseTree::Name(name) => {
             if !is_std_path(prefix) {
-                names.insert(name.ident.to_string());
+                names.insert(name.ident.unraw().to_string());
             }
         }
         syn::UseTree::Rename(rename) => {
-            let same_std_item = is_std_path(prefix) && rename.rename == rename.ident;
+            let same_std_item =
+                is_std_path(prefix) && rename.rename.unraw() == rename.ident.unraw();
             if !same_std_item {
-                names.insert(rename.rename.to_string());
+                names.insert(rename.rename.unraw().to_string());
             }
         }
         syn::UseTree::Glob(_) => {}
@@ -132,6 +134,10 @@ mod tests {
     #[case::module_without_body("mod a;", &[])]
     #[case::local_enum("enum Cow { A }", &["Cow"])]
     #[case::local_union("union Slot { a: u8 }", &["Slot"])]
+    // A raw declaration or binding (`r#Vec`) is the name `Vec` (R59-P5-L5).
+    #[case::raw_local_struct("struct r#Vec { pub len: u32 }", &["Vec"])]
+    #[case::raw_user_use("use graph::r#LinkedList;", &["LinkedList"])]
+    #[case::raw_std_path_is_still_std("use r#std::collections::LinkedList;", &[])]
     #[case::other_items_declare_nothing("fn helper() {}", &[])]
     #[case::cfg_test_use("#[cfg(test)] use graph::Vec;", &[])]
     #[case::cfg_test_struct("#[cfg(test)] struct VecDeque;", &[])]

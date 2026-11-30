@@ -74,3 +74,25 @@ fn raw_const_parameter_pins_the_inlined_array_length() {
     assert_eq!(data.min_items, Some(4));
     assert_eq!(data.max_items, Some(4));
 }
+
+/// A raw use site of a const parameter (`[u8; r#N]`) is the parameter: the
+/// instantiation `B<4>` pins the array length to four, as the plain `[u8; N]`
+/// does, instead of leaving the array unbounded.
+#[test]
+fn raw_const_parameter_use_site_pins_the_array_length() {
+    let known: HashSet<String> = ["B"].into_iter().map(String::from).collect();
+    let defs = HashMap::from([(
+        "B".to_string(),
+        "struct B<const N: usize> { d: [u8; r#N] }".to_string(),
+    )]);
+    let ty: Type = syn::parse_str("B<4>").unwrap();
+    let SchemaRef::Inline(schema) = parse_type_to_schema_ref(&ty, &known, &defs) else {
+        panic!("B<4> is inlined");
+    };
+    let properties = schema.properties.expect("the struct's fields");
+    let SchemaRef::Inline(array) = &properties["d"] else {
+        panic!("the array is inline");
+    };
+    assert_eq!(array.min_items, Some(4));
+    assert_eq!(array.max_items, Some(4));
+}

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use syn::ext::IdentExt;
 
 use syn::Type;
 use vespera_core::schema::SchemaRef;
@@ -40,7 +41,7 @@ pub(super) fn is_known_type(
         let Some(segment) = type_path.path.segments.last() else {
             return false;
         };
-        let ident_str = segment.ident.to_string();
+        let ident_str = segment.ident.unraw().to_string();
         if struct_definitions.contains_key(ident_str.as_str())
             || known_schemas.contains(ident_str.as_str())
         {
@@ -102,7 +103,7 @@ pub(super) fn struct_definition_keyed(
     let names: Vec<String> = struct_item
         .generics
         .type_params()
-        .map(|param| param.ident.to_string())
+        .map(|param| param.ident.unraw().to_string())
         .collect();
     if names.is_empty() {
         return Some((key, struct_item));

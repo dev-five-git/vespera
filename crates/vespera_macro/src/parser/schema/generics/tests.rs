@@ -497,3 +497,30 @@ fn fn_sugar_bound_projections(
     let expected: Type = syn::parse_str(expected).unwrap();
     assert_eq!(tokens(&substituted), tokens(&expected));
 }
+
+/// A binding that leads back to the projection it pins (`T: Iterator<Item =
+/// T::Item>`, also when wrapped) has no finite type: it is an error and reads
+/// as `_`, instead of recursing until the stack overflows.
+#[rstest]
+#[case::binding_is_the_projection("T::Item", "Iterator<Item = T::Item>", "_")]
+#[case::binding_wraps_the_projection("T::Item", "Iterator<Item = Vec<T::Item>>", "Vec<_>")]
+fn self_referential_binding_is_an_error_not_a_recursion(
+    #[case] projection: &str,
+    #[case] bound: &str,
+    #[case] expected: &str,
+) {
+    let item: syn::ItemStruct =
+        syn::parse_str(&format!("struct Wrap<T: {bound}> {{ x: T::Item }}")).unwrap();
+    let ty: Type = syn::parse_str(projection).unwrap();
+    let concrete: Type = syn::parse_str("Vec<u8>").unwrap();
+    let (substituted, error) = substitute_checked(
+        &ty,
+        &["T".to_string()],
+        &[&concrete],
+        &parameter_bounds(&item.generics),
+    );
+    let expected: Type = syn::parse_str(expected).unwrap();
+    assert_eq!(tokens(&substituted), tokens(&expected));
+    let error = error.expect("a cycle must be reported").to_string();
+    assert!(error.contains("bound to itself"), "{error}");
+}

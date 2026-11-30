@@ -68,6 +68,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use syn::ext::IdentExt;
 
 use quote::ToTokens;
 
@@ -468,8 +469,8 @@ fn claim(claims: &mut BTreeMap<String, Option<usize>>, key: &str, index: usize) 
 /// The Rust ident of a struct or enum (the only items that read keys).
 fn item_ident(item: &syn::Item) -> Option<String> {
     match item {
-        syn::Item::Struct(item) => Some(item.ident.to_string()),
-        syn::Item::Enum(item) => Some(item.ident.to_string()),
+        syn::Item::Struct(item) => Some(item.ident.unraw().to_string()),
+        syn::Item::Enum(item) => Some(item.ident.unraw().to_string()),
         _ => None,
     }
 }
@@ -524,7 +525,7 @@ impl FlatKinds {
             if is_external_crate_path(path) {
                 return None;
             }
-            let ident = path.segments.last()?.ident.to_string();
+            let ident = path.segments.last()?.ident.unraw().to_string();
             self.bare.get(&ident).copied().flatten()
         })
     }
@@ -534,10 +535,9 @@ impl FlatKinds {
     fn claims(&self, path: &syn::Path) -> bool {
         lookup_key(path).is_some_and(|key| self.scoped.contains_key(&key))
             || (!is_external_crate_path(path)
-                && path
-                    .segments
-                    .last()
-                    .is_some_and(|segment| self.bare.contains_key(&segment.ident.to_string())))
+                && path.segments.last().is_some_and(|segment| {
+                    self.bare.contains_key(&segment.ident.unraw().to_string())
+                }))
     }
 
     /// An item's kind: a struct is a map when any flattened member reads
@@ -722,21 +722,21 @@ fn type_param_index(ty: &syn::Type, generics: &syn::Generics) -> Option<usize> {
         .params
         .iter()
         .filter(|param| !matches!(param, syn::GenericParam::Lifetime(_)))
-        .position(|param| matches!(param, syn::GenericParam::Type(param) if param.ident == *ident))
+        .position(|param| matches!(param, syn::GenericParam::Type(param) if param.ident.unraw() == *ident))
 }
 
 /// `ty` is one of `generics`' type parameters (`T`).
 fn is_type_param(ty: &syn::Type, generics: &syn::Generics) -> bool {
     matches!(ty, syn::Type::Path(path) if path.qself.is_none()
     && path.path.get_ident().is_some_and(|ident| {
-        generics.type_params().any(|param| param.ident == *ident)
+        generics.type_params().any(|param| param.ident.unraw() == *ident)
     }))
 }
 
 /// A map type serde reads through `deserialize_map` (by its last segment).
 fn is_map_type(ty: &syn::Type) -> bool {
     matches!(ty, syn::Type::Path(path) if path.path.segments.last().is_some_and(|segment| {
-        ["HashMap", "BTreeMap", "IndexMap", "Map"].iter().any(|name| segment.ident == name)
+        ["HashMap", "BTreeMap", "IndexMap", "Map"].iter().any(|name| segment.ident.unraw() == name)
     }))
 }
 
@@ -839,7 +839,7 @@ pub fn type_view_differs(ty: &syn::Type, local: &dyn Fn(&syn::Path) -> bool) -> 
             let std_name = path.segments.last().is_some_and(|segment| {
                 ["HashSet", "BTreeSet", "Decimal"]
                     .iter()
-                    .any(|name| segment.ident == name)
+                    .any(|name| segment.ident.unraw() == name)
             });
             self.differs |=
                 (std_name && !(self.local)(path)) || super::type_schema::is_std_duration_path(path);

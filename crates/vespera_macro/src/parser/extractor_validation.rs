@@ -184,13 +184,13 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
             .sig
             .generics
             .type_params()
-            .map(|param| param.ident.to_string())
+            .map(|param| param.ident.unraw().to_string())
             .chain(
                 fn_item
                     .sig
                     .generics
                     .const_params()
-                    .map(|param| param.ident.to_string()),
+                    .map(|param| param.ident.unraw().to_string()),
             )
             .collect();
 
@@ -287,7 +287,7 @@ fn handler_fn<'a>(
         let syn::Item::Fn(f) = item else {
             continue;
         };
-        if f.sig.ident != route.function_name
+        if f.sig.ident.unraw() != route.function_name
             || attrs_test_only(&f.attrs)
             || !is_handler_of(f, &route.method)
         {
@@ -358,7 +358,7 @@ fn request_extractor_inner(ty: &Type) -> Option<(&'static str, &Type)> {
     let segment = type_path.path.segments.last()?;
     let extractor = REQUEST_EXTRACTORS
         .into_iter()
-        .find(|name| segment.ident == name)?;
+        .find(|name| segment.ident.unraw() == name)?;
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
         return None;
     };
@@ -381,7 +381,7 @@ fn collect_custom_type_idents(ty: &Type, module_path: &str, out: &mut Vec<String
         Type::Path(type_path) => {
             if let Some(segment) = type_path.path.segments.last() {
                 if type_path.qself.is_none() && names_module_item(&type_path.path, module_path) {
-                    out.push(segment.ident.to_string());
+                    out.push(segment.ident.unraw().to_string());
                 }
                 if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
                     for arg in &args.args {
@@ -463,7 +463,7 @@ fn resolve_use_prefix<'a>(
     let syn::UseTree::Path(first) = tree else {
         return None;
     };
-    match first.ident.to_string().as_str() {
+    match first.ident.unraw().to_string().as_str() {
         "crate" => Some((Vec::new(), first.tree.as_ref())),
         "self" => Some((
             current.iter().map(|s| (*s).to_string()).collect(),
@@ -473,7 +473,7 @@ fn resolve_use_prefix<'a>(
             let mut supers = 1usize;
             let mut node: &syn::UseTree = first.tree.as_ref();
             while let syn::UseTree::Path(next) = node {
-                if next.ident == "super" {
+                if next.ident.unraw() == "super" {
                     supers += 1;
                     node = next.tree.as_ref();
                 } else {

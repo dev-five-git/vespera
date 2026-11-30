@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::Hash,
 };
+use syn::ext::IdentExt;
 
 use syn::Fields;
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
@@ -151,7 +152,9 @@ fn parse_struct_body(
             // see `request_view::struct_differs`) leaves it out.
             if !request && let Some(tag) = extract_tag(&struct_item.attrs) {
                 let serde_name = extract_field_rename_for(&struct_item.attrs, SerdeSide::Serialize)
-                    .unwrap_or_else(|| strip_raw_prefix_owned(struct_item.ident.to_string()));
+                    .unwrap_or_else(|| {
+                        strip_raw_prefix_owned(struct_item.ident.unraw().to_string())
+                    });
                 insert_tag_key(&mut fields, tag, &serde_name);
             }
 
@@ -371,7 +374,7 @@ fn is_phantom_data(ty: &syn::Type) -> bool {
             .path
             .segments
             .last()
-            .is_some_and(|segment| segment.ident == "PhantomData"),
+            .is_some_and(|segment| segment.ident.unraw() == "PhantomData"),
         _ => false,
     }
 }

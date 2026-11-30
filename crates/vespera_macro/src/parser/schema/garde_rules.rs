@@ -40,6 +40,7 @@
 //! Unparseable `#[garde]` attributes are ignored — garde's own derive reports
 //! them.
 
+use syn::ext::IdentExt;
 use syn::{Attribute, Expr, ExprLit, ExprUnary, Lit, Type, meta::ParseNestedMeta};
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
@@ -446,9 +447,9 @@ fn inner_target(ty: &Type) -> Option<(&Type, bool)> {
     }
     let segment = last_path_segment(ty)?;
     let elem = first_generic_type_arg(segment)?;
-    if segment.ident == "Vec" {
+    if segment.ident.unraw() == "Vec" {
         Some((elem, true))
-    } else if segment.ident == "Box" {
+    } else if segment.ident.unraw() == "Box" {
         slice_elem(elem)
     } else {
         None

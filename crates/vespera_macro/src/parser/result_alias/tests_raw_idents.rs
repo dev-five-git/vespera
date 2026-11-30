@@ -59,3 +59,38 @@ fn raw_single_argument_result_is_an_alias_candidate() {
     let ty: Type = syn::parse_str("r#Result<u8>").unwrap();
     assert_eq!(alias_candidate(&ty).as_deref(), Some("Result"));
 }
+
+/// A raw inline module (`mod r#api`) scopes its own alias: the handler `list`
+/// in it expands the module's `ApiResult`, not the crate's top-level one
+/// (R59-P2-L2).
+#[test]
+fn raw_inline_module_scopes_its_own_alias() {
+    let file: syn::File = syn::parse_str(
+        "type ApiResult<T> = Result<Json<T>, RootErr>; \
+         mod r#api { pub type ApiResult<T> = Result<Json<T>, ApiErr>; \
+         pub fn list() -> ApiResult<u8> { todo!() } }",
+    )
+    .unwrap();
+    let mut sig: syn::Signature = syn::parse_str("fn list() -> ApiResult<u8>").unwrap();
+    assert!(expand_return_type_alias(&mut sig, None, Some(&file), None));
+    let output = &sig.output;
+    assert_eq!(
+        quote::quote!(#output).to_string(),
+        "-> Result < Json < u8 > , ApiErr >"
+    );
+}
+
+/// A generic parameter spelled raw (`fn h<r#Item>() -> Json<Item>`) shadows
+/// the file's `Item` alias the same way the plain spelling does: the body
+/// keeps the parameter, it is not expanded to `Widget` (R59-P4-L4 (b)).
+#[rstest]
+#[case::plain_parameter("fn h<Item>() -> Json<Item>")]
+#[case::raw_parameter("fn h<r#Item>() -> Json<Item>")]
+fn generic_parameter_shadows_the_alias_in_either_spelling(#[case] src: &str) {
+    let file: syn::File = syn::parse_str("pub type Item = Widget;").unwrap();
+    let mut sig: syn::Signature = syn::parse_str(src).unwrap();
+    expand_return_type_alias(&mut sig, None, Some(&file), None);
+    let output = &sig.output;
+    let rendered = quote::quote!(#output).to_string();
+    assert!(!rendered.contains("Widget"), "{rendered}");
+}

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use syn::ext::IdentExt;
 
 use syn::Type;
 use vespera_core::{
@@ -350,7 +351,7 @@ fn path_collection_element(ty: &Type) -> Option<&Type> {
         types.nth(1)
     } else if ["Vec", "VecDeque", "HashSet", "BTreeSet"]
         .iter()
-        .any(|name| segment.ident == name)
+        .any(|name| segment.ident.unraw() == name)
     {
         // A sequence of `(key, value)` pairs (`Path<Vec<(String, V)>>`) gets
         // one pair per segment: the segment itself is the `V`.
@@ -373,7 +374,7 @@ pub(super) fn parse_path_extractor(
         return None;
     };
     let segment = type_path.path.segments.last()?;
-    if segment.ident != "Path" {
+    if segment.ident.unraw() != "Path" {
         return None;
     }
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {

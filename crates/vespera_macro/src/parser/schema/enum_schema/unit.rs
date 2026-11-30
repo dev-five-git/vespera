@@ -1,3 +1,4 @@
+use syn::ext::IdentExt;
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
 use super::super::{
@@ -96,7 +97,7 @@ pub(super) fn other_tag_schema(known: Vec<serde_json::Value>) -> Schema {
 /// Get the variant key (name after rename transformations) on the serde side
 /// of the view being built.
 pub(super) fn get_variant_key(variant: &syn::Variant, rename_all: Option<&str>) -> String {
-    let variant_name = strip_raw_prefix_owned(variant.ident.to_string());
+    let variant_name = strip_raw_prefix_owned(variant.ident.unraw().to_string());
 
     extract_field_rename_for(&variant.attrs, current_side())
         .unwrap_or_else(|| rename_variant(&variant_name, rename_all))
@@ -133,7 +134,7 @@ pub fn derives_serde_repr(attrs: &[syn::Attribute], side: SerdeSide) -> bool {
                     .path
                     .segments
                     .last()
-                    .is_some_and(|seg| seg.ident == wanted);
+                    .is_some_and(|seg| seg.ident.unraw() == wanted);
                 Ok(())
             });
             found

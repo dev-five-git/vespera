@@ -24,7 +24,7 @@ fn parameter_index(segment: &syn::PathSegment, generic_params: &[String]) -> Opt
 fn assoc_binding(bound: &syn::Path, projection: &syn::Ident) -> Option<Type> {
     match &bound.segments.last()?.arguments {
         syn::PathArguments::AngleBracketed(args) => args.args.iter().find_map(|arg| match arg {
-            syn::GenericArgument::AssocType(assoc) if assoc.ident == *projection => {
+            syn::GenericArgument::AssocType(assoc) if assoc.ident.unraw() == *projection => {
                 Some(assoc.ty.clone())
             }
             _ => None,
@@ -94,7 +94,8 @@ fn without_bindings(segment: &syn::PathSegment) -> syn::PathSegment {
 
 /// Whether `ty` is the plain path `ident` (a type parameter's name).
 fn is_parameter_type(ty: &Type, ident: &syn::Ident) -> bool {
-    matches!(ty, Type::Path(type_path) if type_path.qself.is_none() && type_path.path.is_ident(ident))
+    matches!(ty, Type::Path(type_path) if type_path.qself.is_none()
+        && type_path.path.get_ident().is_some_and(|name| name.unraw() == ident.unraw()))
 }
 
 /// The trait bounds each type parameter of `generics` carries: every non-`?`
@@ -175,7 +176,7 @@ const KNOWN_PROJECTIONS: &[(&str, &[&str])] = &[
 fn declares_projection(bound: &syn::Path, projection: &syn::Ident) -> bool {
     bound.segments.last().is_some_and(|trait_segment| {
         KNOWN_PROJECTIONS.iter().any(|(name, projections)| {
-            trait_segment.ident == *name && projections.iter().any(|p| projection == *p)
+            trait_segment.ident.unraw() == *name && projections.iter().any(|p| projection == *p)
         })
     })
 }
@@ -204,10 +205,10 @@ fn is_known_trait(bound: &syn::Path) -> bool {
         "Deserialize",
     ];
     bound.segments.last().is_some_and(|trait_segment| {
-        STD_TRAITS.contains(&trait_segment.ident.to_string().as_str())
+        STD_TRAITS.contains(&trait_segment.ident.unraw().to_string().as_str())
             || KNOWN_PROJECTIONS
                 .iter()
-                .any(|(name, _)| trait_segment.ident == *name)
+                .any(|(name, _)| trait_segment.ident.unraw() == *name)
     })
 }
 
@@ -275,6 +276,9 @@ struct Subst<'a> {
     /// The first projection no bound could be picked for (see
     /// [`bound_of_projection`]); the projection is left as `_` (any value).
     ambiguous: RefCell<Option<syn::Error>>,
+    /// The projections (parameter index, unraw name) whose bound is being
+    /// expanded: a bound that leads back to one of them has no finite type.
+    expanding: RefCell<Vec<(usize, String)>>,
 }
 
 impl Subst<'_> {
@@ -293,6 +297,28 @@ impl Subst<'_> {
                 None
             }
         }
+    }
+
+    /// The type a bound pins the projection `projection` of the parameter at
+    /// `index` to, walked. A binding that leads back to the projection being
+    /// expanded (`T: Iterator<Item = T::Item>`) would recurse without end: it is
+    /// recorded as an error and read as `_`, like an ambiguous projection.
+    fn binding_of(&self, index: usize, projection: &syn::Ident, binding: &Type) -> Type {
+        let key = (index, projection.unraw().to_string());
+        if self.expanding.borrow().contains(&key) {
+            self.ambiguous.borrow_mut().get_or_insert(syn::Error::new(
+                projection.span(),
+                format!("`{projection}` is bound to itself through its own bound"),
+            ));
+            return Type::Infer(syn::TypeInfer {
+                attrs: Vec::new(),
+                underscore_token: syn::token::Underscore::default(),
+            });
+        }
+        self.expanding.borrow_mut().push(key);
+        let ty = self.ty(binding);
+        self.expanding.borrow_mut().pop();
+        ty
     }
 
     /// Walks one `syn::Type` shape by shape.
@@ -400,7 +426,7 @@ impl Subst<'_> {
         if path.segments.len() == 2
             && let Some(binding) = trait_path.and_then(|bound| assoc_binding(bound, projection))
         {
-            return self.ty(&binding);
+            return self.binding_of(index, projection, &binding);
         }
         let Some(trait_path) = trait_path.map(|bound| self.path(bound)) else {
             return Type::Infer(syn::TypeInfer {
@@ -573,6 +599,7 @@ pub fn substitute_checked(
         concrete: concrete_types,
         bounds,
         ambiguous: RefCell::new(None),
+        expanding: RefCell::new(Vec::new()),
     };
     let ty = subst.ty(ty);
     (ty, subst.ambiguous.into_inner())

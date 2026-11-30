@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use syn::ext::IdentExt;
 
 use syn::Type;
 use vespera_core::{
@@ -17,10 +18,10 @@ pub(super) fn parse_typed_header(ty: &Type) -> Option<Vec<Parameter>> {
         return None;
     };
     let segment = type_path.path.segments.last()?;
-    if segment.ident == "TypedHeader" {
+    if segment.ident.unraw() == "TypedHeader" {
         return typed_header_parameter(segment, true).map(|param| vec![param]);
     }
-    if segment.ident != "Option" {
+    if segment.ident.unraw() != "Option" {
         return None;
     }
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
@@ -33,7 +34,7 @@ pub(super) fn parse_typed_header(ty: &Type) -> Option<Vec<Parameter>> {
         return None;
     };
     let inner_segment = inner_type_path.path.segments.last()?;
-    if inner_segment.ident != "TypedHeader" {
+    if inner_segment.ident.unraw() != "TypedHeader" {
         return None;
     }
     typed_header_parameter(inner_segment, false).map(|param| vec![param])
@@ -53,7 +54,7 @@ pub(super) fn parse_header_extractor(
         return None;
     };
     let segment = type_path.path.segments.last()?;
-    if segment.ident != "Header" {
+    if segment.ident.unraw() != "Header" {
         return None;
     }
     parse_header(param_name, segment, known_schemas, struct_definitions)
@@ -190,7 +191,10 @@ fn typed_header_parameter(typed_header: &syn::PathSegment, required: bool) -> Op
         && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
         && let Type::Path(path) = strip_type_groups(inner)
     {
-        path.path.segments.last().map(|seg| seg.ident.to_string())
+        path.path
+            .segments
+            .last()
+            .map(|seg| seg.ident.unraw().to_string())
     } else {
         None
     };

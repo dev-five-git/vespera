@@ -4,6 +4,7 @@
 //! to properly generate `OpenAPI` schemas that respect serialization rules.
 
 use super::extract::{walk_attr_keys, walk_serde_keys};
+use syn::ext::IdentExt;
 
 /// Extract doc comments from attributes.
 /// Returns the doc comment text or `None` if there are no doc comments.
@@ -119,7 +120,7 @@ pub fn extract_schema_name_from_entity(ty: &syn::Type) -> Option<String> {
 
             // Check if last segment is "Entity"
             let last = segments.last()?;
-            if last.ident != "Entity" {
+            if last.ident.unraw() != "Entity" {
                 return None;
             }
 
@@ -129,13 +130,13 @@ pub fn extract_schema_name_from_entity(ty: &syn::Type) -> Option<String> {
             // module that `self::Entity` or `super::Entity` means is not the
             // one spelled, so there is no name to derive.
             if matches!(
-                module_segment.ident.to_string().as_str(),
+                module_segment.ident.unraw().to_string().as_str(),
                 "self" | "super" | "crate"
             ) {
                 return None;
             }
             // A raw module name (`super::r#type::Entity`) loses its `r#`.
-            let module_name = strip_raw_prefix_owned(module_segment.ident.to_string());
+            let module_name = strip_raw_prefix_owned(module_segment.ident.unraw().to_string());
 
             // Convert to PascalCase (capitalize first letter)
             // Rust identifiers are guaranteed non-empty, so chars().next() always returns Some

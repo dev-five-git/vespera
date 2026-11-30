@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use syn::{FnArg, PatType, Type};
+use syn::{FnArg, PatType, Type, ext::IdentExt};
 use vespera_core::route::{MediaType, Operation, Parameter, ParameterLocation, Response};
 use vespera_core::schema::{Reference, Schema, SchemaRef, SchemaType};
 
@@ -54,7 +54,7 @@ fn form_as_query(input: &FnArg) -> Option<FnArg> {
     };
     let mut query = type_path.clone();
     let segment = query.path.segments.last_mut()?;
-    if segment.ident != "Form" {
+    if segment.ident.unraw() != "Form" {
         return None;
     }
     segment.ident = syn::Ident::new("Query", segment.ident.span());
@@ -107,7 +107,7 @@ pub fn build_operation_from_function(
             && let Type::Path(type_path) = path_candidate(ty)
             // A segment-less path names no extractor: skip it instead of panicking.
             && let Some(segment) = type_path.path.segments.last()
-            && segment.ident == "Path"
+            && segment.ident.unraw() == "Path"
             && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
             && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
         {
@@ -156,7 +156,7 @@ pub fn build_operation_from_function(
                 && let Type::Path(type_path) = path_candidate(ty)
                 && let Some(segment) = type_path.path.segments.last()
             {
-                segment.ident == "Path"
+                segment.ident.unraw() == "Path"
             } else {
                 false
             };

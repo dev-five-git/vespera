@@ -1,3 +1,4 @@
+use syn::ext::IdentExt;
 use syn::{Type, TypePath};
 
 pub enum KeywordType {
@@ -33,7 +34,7 @@ pub fn is_keyword_type_by_type_path(ty: &TypePath, keyword: &KeywordType) -> boo
     let Some(segment) = ty.path.segments.last() else {
         return false;
     };
-    segment.ident == keyword.as_str()
+    segment.ident.unraw() == keyword.as_str()
 }
 
 #[cfg(test)]

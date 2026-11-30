@@ -260,6 +260,34 @@ fn expands_in_crate(files: &[(&str, &str)], handler: &str, ret: &str) -> bool {
     "crate::v2::ApiResponse<User>",
     false
 )]
+// Raw spellings of an inline module (`pub mod r#models`) and of an imported
+// rename (`as r#ApiResponse`) are the same names as their plain spellings: the
+// raw module's struct is nominal (not the crate-wide alias), and the raw rename
+// is followed like the plain one.
+#[case::plain_inline_module_struct_is_nominal(
+    &[("lib.rs", "mod legacy; pub mod models { pub struct ApiResponse<T>(pub T); }"), LEGACY],
+    "use crate::models; pub fn h() {}",
+    "models::ApiResponse<User>",
+    false
+)]
+#[case::raw_inline_module_struct_is_nominal(
+    &[("lib.rs", "mod legacy; pub mod r#models { pub struct ApiResponse<T>(pub T); }"), LEGACY],
+    "use crate::models; pub fn h() {}",
+    "models::ApiResponse<User>",
+    false
+)]
+#[case::plain_rename_import_is_followed(
+    &[("error.rs", "pub type AppResult<T> = Result<Json<T>, AppError>;")],
+    "use crate::error::AppResult as ApiResponse; pub fn h() {}",
+    "ApiResponse<User>",
+    true
+)]
+#[case::raw_rename_import_is_followed(
+    &[("error.rs", "pub type AppResult<T> = Result<Json<T>, AppError>;")],
+    "use crate::error::AppResult as r#ApiResponse; pub fn h() {}",
+    "ApiResponse<User>",
+    true
+)]
 fn reexports_decide_the_nominal_lookup(
     #[case] files: &[(&str, &str)],
     #[case] handler: &str,

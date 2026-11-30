@@ -208,7 +208,7 @@ fn is_string_like(ty: &Type) -> bool {
                 .is_some_and(|seg| seg.ident.unraw() == "String" || seg.ident.unraw() == "str")
                 || ["Box", "Cow"].iter().any(|wrapper| {
                     type_arg_of(ty, wrapper).is_some_and(
-                        |inner| matches!(inner, Type::Path(p) if p.path.is_ident("str")),
+                        |inner| matches!(inner, Type::Path(p) if p.path.get_ident().is_some_and(|name| name.unraw() == "str")),
                     )
                 })
         }
@@ -257,7 +257,7 @@ fn is_byte_buffer(ty: &Type) -> bool {
 }
 
 fn is_u8(ty: &Type) -> bool {
-    matches!(ty, Type::Path(type_path) if type_path.path.is_ident("u8"))
+    matches!(ty, Type::Path(type_path) if type_path.path.get_ident().is_some_and(|name| name.unraw() == "u8"))
 }
 
 /// True for bodies whose shape the signature does not reveal: `impl
