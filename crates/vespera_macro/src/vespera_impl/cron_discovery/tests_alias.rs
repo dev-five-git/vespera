@@ -362,6 +362,48 @@ fn renamed_parent_import_of_a_foreign_cron_is_not_vespera(
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }
 
+/// R63-MR5-L1: a raw spelling of the `cron` name (`as r#cron`) is the same
+/// name as the plain one, so each guard compares the unraw identifier.
+#[rstest]
+#[case::raw_rename_of_vespera_cron(
+    r#"use vespera::cron as r#cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::raw_rename_of_foreign_cron_claims_nothing(
+    r#"use other::cron as r#cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::raw_rename_of_foreign_cron_beats_a_vespera_glob(
+    r#"use vespera::*; use other::cron as r#cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
+#[case::child_raw_super_cron_inherits_vespera(
+    r#"use vespera::cron; mod jobs { use super::cron as r#cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::child_raw_crate_cron_inherits_vespera(
+    r#"use vespera::cron; mod jobs { use crate::cron as r#cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::child_raw_super_cron_of_a_foreign_cron_claims_nothing(
+    r#"use other::cron; mod jobs { use super::cron as r#cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+#[case::child_raw_super_job_beats_a_foreign_glob(
+    r#"use vespera::cron as job; mod jobs { use super::job as r#cron; use other::*; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+fn raw_spelled_cron_imports_match_the_plain_spelling(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}
+
 /// R48-MR5-L1: a `use` item under a `#[cfg]` decides what a bare `#[cron]`
 /// names only where that gate can compile it. A statically false gate binds
 /// nothing; an undecided one loses to a vespera `cron` import in effect.

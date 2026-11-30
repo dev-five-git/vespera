@@ -451,7 +451,7 @@ fn collect(
             out.inherited_cron = from_parent_or_root;
         }
         syn::UseTree::Rename(rename)
-            if rename.rename == "cron" && from_parent_or_root.is_some() =>
+            if rename.rename.unraw() == "cron" && from_parent_or_root.is_some() =>
         {
             if rename.ident.unraw() == "cron" {
                 out.inherited_cron = from_parent_or_root;
@@ -485,7 +485,7 @@ fn collect(
             out.note_explicit_foreign(foreign, conditional);
             out.explicit_vespera |= root.is_some() && !foreign;
         }
-        syn::UseTree::Rename(rename) if rename.rename == "cron" => {
+        syn::UseTree::Rename(rename) if rename.rename.unraw() == "cron" => {
             out.note_explicit_foreign(foreign, conditional);
             out.explicit_vespera |= root.is_some() && !foreign;
         }

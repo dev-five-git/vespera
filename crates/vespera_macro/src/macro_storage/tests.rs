@@ -497,6 +497,54 @@ fn ide_entry_is_kept_when_the_declaring_module_is_unknown(#[case] text: &str) {
     assert!(kept.iter().any(|found| found.fn_name == name), "{name}");
 }
 
+/// R63-MR2-L1: an impl method of the handler's name is not a second
+/// declaration of the handler, so the saved file still declares it once and
+/// the IDE's stale unknown-scope entry is not kept beside the saved one.
+#[test]
+fn ide_stale_entry_is_dropped_beside_an_impl_method_of_the_same_name() {
+    let (_temp, path) = write_source(
+        "ide_impl_twin.rs",
+        "pub struct Repo;\nimpl Repo { fn impl_list(&self) {} }\n#[route(get)]\npub async fn impl_list() {}\n",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("impl_list", &path, None, "stale-buffer"),
+    );
+    register(
+        &TEST_STORAGE,
+        located("impl_list", &path, Some(""), "saved"),
+    );
+    assert_eq!(payloads_for("impl_list"), vec!["saved"]);
+}
+
+/// R63-MR2-L1: the same for a moved handler: an impl method of the name in
+/// the module the handler left does not make the stale entry of that module
+/// a live one, so `retain_declared` drops it.
+#[test]
+fn ide_moved_entry_is_dropped_when_an_impl_method_shares_the_name() {
+    let (_temp, path) = write_source(
+        "ide_moved_impl.rs",
+        "mod b { pub struct Repo;\nimpl Repo { fn moved_impl(&self) {} }\npub async fn moved_impl() {} }\n",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("moved_impl", &path, Some("a"), "old"),
+    );
+    register(
+        &TEST_STORAGE,
+        located("moved_impl", &path, Some("b"), "new"),
+    );
+    let items = current_crate_items(&TEST_STORAGE);
+    let kept: Vec<&str> = retain_declared(items.as_slice())
+        .iter()
+        .filter(|found| found.fn_name == "moved_impl")
+        .map(|found| found.payload)
+        .collect();
+    assert_eq!(kept, vec!["new"]);
+}
+
 #[test]
 fn current_crate_items_is_empty_for_unused_storage() {
     static EMPTY_STORAGE: CrateStorage<TestEntry> = LazyLock::new(|| Mutex::new(HashMap::new()));

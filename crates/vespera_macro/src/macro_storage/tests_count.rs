@@ -47,3 +47,42 @@ fn count_fn_declarations_counts_code_only(#[case] content: &str, #[case] expecte
 fn strip_string_literals_reads_c_raw_strings(#[case] line: &str, #[case] expected: &str) {
     assert_eq!(strip_string_literals(line), expected);
 }
+
+/// R63-MR2-L1: only free fns count as declarations of the handler. An impl
+/// method, a trait item or a nested fn of the same name is not one, while a
+/// `macro_rules!` body's `fn` (it may expand to a second one) is, at any
+/// inline-module depth. Text that does not parse falls back to the textual count.
+#[rstest::rstest]
+#[case::impl_method_beside_the_free_fn(
+    "pub struct R;\nimpl R { fn ide_list(&self) {} }\npub async fn ide_list() {}",
+    1
+)]
+#[case::trait_item_beside_the_free_fn(
+    "pub trait T { fn ide_list(&self); }\npub fn ide_list() {}",
+    1
+)]
+#[case::nested_fn_beside_the_free_fn("fn host() { fn ide_list() {} }\npub fn ide_list() {}", 1)]
+#[case::free_fns_in_two_modules(
+    "mod a { pub fn ide_list() {} }\nmod b { pub fn ide_list() {} }",
+    2
+)]
+#[case::macro_rules_body_beside_the_free_fn(
+    "macro_rules! make { () => { pub fn ide_list() {} } }\npub fn ide_list() {}",
+    2
+)]
+#[case::macro_rules_body_in_an_inline_module(
+    "mod a { macro_rules! make { () => { fn ide_list() {} } } }\npub fn ide_list() {}",
+    2
+)]
+#[case::macro_rules_body_with_a_commented_fn(
+    "macro_rules! make { () => { /* fn ide_list */ } }\npub fn ide_list() {}",
+    1
+)]
+#[case::unparsable_text_counts_textually("pub fn ide_list() {} broken(", 1)]
+#[case::unparsable_impl_method_counts_textually("impl R { fn ide_list(&self) {} } broken(", 1)]
+fn count_free_fn_declarations_counts_module_level_fns(
+    #[case] content: &str,
+    #[case] expected: usize,
+) {
+    assert_eq!(count_free_fn_declarations(content, "ide_list"), expected);
+}
