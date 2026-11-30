@@ -1384,7 +1384,7 @@ the overlap panics when the merged router is built (a documented limit).
 | `Decimal` | `string` with `format: decimal` |
 | `NaiveDate` | `string` with `format: date` |
 | `NaiveTime`, `NaiveDateTime`, bare sea-orm `DateTime` / `Time` | `string` (no offset, so no `time` / `date-time` format) |
-| `PrimitiveDateTime`, `OffsetDateTime`, `time::Date`, `time::Time` | `string` with no `format` (the `time` crate's own encoding, not RFC 3339; the description says so) |
+| `PrimitiveDateTime`, `OffsetDateTime`, `time::Date`, `time::Time` | `string` with no `format` (the `time` crate's own encoding, not RFC 3339) when the `time` crate has its `serde-human-readable` feature; otherwise an array of numbers (its tuple encoding). The description says which applies |
 | `DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal` | `string` with `format: date-time` |
 | `FieldData<NamedTempFile>` | `string` with `format: binary` |
 | `Ipv4Addr` / `Ipv6Addr` | `string` with `format: ipv4` / `ipv6` |
