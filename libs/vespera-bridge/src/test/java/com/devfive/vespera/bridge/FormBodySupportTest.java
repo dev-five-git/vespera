@@ -122,15 +122,15 @@ class FormBodySupportTest {
         MockHttpServletRequest req = form("POST");
         req.addParameter("a", "1");
         byte[] full = "a=1".getBytes(StandardCharsets.US_ASCII);
-        assertSame(full, FormBodySupport.recoverConsumedBody(req, full, 3));
+        assertSame(full, FormBodySupport.recoverConsumedBody(req, full, 3, false));
         // Unknown length with bytes present: not a short read.
-        assertSame(full, FormBodySupport.recoverConsumedBody(req, full, -1));
+        assertSame(full, FormBodySupport.recoverConsumedBody(req, full, -1, false));
 
         MockHttpServletRequest json = new MockHttpServletRequest("POST", "/json");
         json.setContentType("application/json");
         json.addParameter("a", "1");
         byte[] empty = new byte[0];
-        assertSame(empty, FormBodySupport.recoverConsumedBody(json, empty, 10));
+        assertSame(empty, FormBodySupport.recoverConsumedBody(json, empty, 10, false));
     }
 
     @Test
@@ -139,8 +139,35 @@ class FormBodySupportTest {
         MockHttpServletRequest req = form("POST");
         req.addParameter("role", "admin");
         byte[] empty = new byte[0];
-        assertSame(empty, FormBodySupport.recoverConsumedBody(req, empty, 0));
-        assertSame(empty, FormBodySupport.recoverConsumedBody(consumed(req, 0), empty, 0));
+        assertSame(empty, FormBodySupport.recoverConsumedBody(req, empty, 0, false));
+        assertSame(empty, FormBodySupport.recoverConsumedBody(consumed(req, 0), empty, 0, false));
+    }
+
+    /**
+     * An HTTP/1.1 request with neither Content-Length nor Transfer-Encoding has no
+     * body (RFC 9112 6.3), even when a filter drained its (empty) stream or injected
+     * a parameter: the injected role=admin must not become a body the client never sent.
+     */
+    @Test
+    void aBodylessHttp1FormRequestIsNotRebuiltFromInjectedParameters() throws IOException {
+        MockHttpServletRequest req = form("POST");
+        req.addParameter("role", "admin");
+        assertEquals(0, VesperaProxyController.readBody(withStream(req, -1, emptyStream(true)), 0).length);
+        assertEquals(0, VesperaProxyController.readBody(withStream(req, -1, emptyStream(false)), 0).length);
+    }
+
+    /**
+     * A chunked form body a filter drained before the proxy read it is rebuilt from the
+     * parameters the filter parsed. The same body the stream had not drained is the
+     * client's own empty chunked body and is not rebuilt.
+     */
+    @Test
+    void aFilterDrainedChunkedFormBodyIsRebuiltButAnUndrainedOneIsNot() throws IOException {
+        MockHttpServletRequest req = form("POST");
+        req.addHeader("Transfer-Encoding", "chunked");
+        req.addParameter("name", "Jane");
+        assertEquals("name=Jane", text(VesperaProxyController.readBody(withStream(req, -1, emptyStream(true)), 0)));
+        assertEquals(0, VesperaProxyController.readBody(withStream(req, -1, emptyStream(false)), 0).length);
     }
 
     @Test
@@ -150,7 +177,7 @@ class FormBodySupportTest {
         req.addParameter("only", "query");
         byte[] partial = "x".getBytes(StandardCharsets.US_ASCII);
 
-        assertSame(partial, FormBodySupport.recoverConsumedBody(req, partial, 10));
+        assertSame(partial, FormBodySupport.recoverConsumedBody(req, partial, 10, false));
     }
 
     @Test
@@ -191,7 +218,7 @@ class FormBodySupportTest {
         req.addParameter("x", "y");
         HttpServletRequest request = consumed(req, 3);
 
-        assertEquals("x=y", text(FormBodySupport.recoverConsumedBody(request, new byte[0], 3)));
+        assertEquals("x=y", text(FormBodySupport.recoverConsumedBody(request, new byte[0], 3, false)));
     }
 
     @Test

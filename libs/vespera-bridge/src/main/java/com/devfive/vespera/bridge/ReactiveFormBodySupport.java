@@ -79,12 +79,13 @@ final class ReactiveFormBodySupport {
      * When no longer form can be rebuilt, a short body with a declared
      * {@code contentLength > 0} fails with a proxy {@code 500} (the body
      * was consumed server-side, {@link #FORM_CONSUMED_MSG}); an unknown or
-     * zero length is forwarded as it came.
+     * zero length is forwarded as it came. An HTTP/1.x request with neither Content-Length nor
+     * Transfer-Encoding has no body (RFC 9112 6.3), so an empty one is never rebuilt.
      */
     static Mono<byte[]> recoverConsumedBody(ServerWebExchange exchange, byte[] body, long contentLength) {
         boolean shortRead = contentLength != 0
                 && (body.length == 0 || (contentLength > 0 && body.length < contentLength));
-        MediaType form = shortRead ? formContentType(exchange) : null;
+        MediaType form = shortRead && !framedBodyless(exchange, contentLength) ? formContentType(exchange) : null;
         if (form == null) {
             return Mono.just(body);
         }

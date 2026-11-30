@@ -99,12 +99,18 @@ final class FormBodySupport {
      * (empty, or shorter than the declared {@code contentLength}) and body
      * parameters are available. A declared {@code Content-Length: 0} is never
      * recovered: the client sent no body, so an injected parameter must not
-     * become one.
+     * become one. An empty body with no declared length is recovered only when
+     * a filter drained the stream before the proxy read it ({@code
+     * drainedBeforeRead}), and never for an HTTP/1.x request with neither
+     * Content-Length nor Transfer-Encoding: the framing says it has no body.
      */
-    static byte[] recoverConsumedBody(HttpServletRequest request, byte[] body, long contentLength) {
+    static byte[] recoverConsumedBody(
+            HttpServletRequest request, byte[] body, long contentLength, boolean drainedBeforeRead) {
         boolean shortRead = contentLength != 0
                 && (body.length == 0 || (contentLength > 0 && body.length < contentLength));
-        if (!shortRead || !isFormUrlEncoded(request)) {
+        boolean mayBeConsumed = contentLength >= 0
+                || (drainedBeforeRead && !MultipartBodySupport.framedBodyless(request, RequestShape.from(request)));
+        if (!shortRead || !mayBeConsumed || !isFormUrlEncoded(request)) {
             return body;
         }
         byte[] rebuilt = rebuildFromParameters(request);

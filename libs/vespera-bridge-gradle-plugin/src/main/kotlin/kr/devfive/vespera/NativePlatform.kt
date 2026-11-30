@@ -375,7 +375,9 @@ internal object NativePlatform {
         targets: Map<String, String>,
     ): List<NativeBuild> {
         val builds = targets.toSortedMap().map { (key, triple) ->
-            require(triple.isNotBlank()) { "vespera.targets['$key'] must name a Rust target triple." }
+            require(triple.isNotEmpty() && triple == triple.trim()) {
+                "vespera.targets['$key'] must name a Rust target triple without surrounding whitespace (got '$triple')."
+            }
             val platform = bundlePlatform(key, triple)
             requireTripleArch(key, triple)
             requireTripleOs(key, triple)

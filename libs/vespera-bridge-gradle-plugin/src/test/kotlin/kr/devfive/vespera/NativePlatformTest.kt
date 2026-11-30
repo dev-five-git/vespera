@@ -354,6 +354,22 @@ class NativePlatformTest {
     }
 
     /**
+     * A padded triple passes the arch and OS checks (they read its leading and
+     * dash-separated segments), then reaches `cargo --target` with the spaces and
+     * fails as an unknown target. The key is named instead.
+     */
+    @Test
+    fun aTripleWithSurroundingWhitespaceIsRejectedNamingTheKey() {
+        for (padded in listOf(" aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu ")) {
+            val rejected = assertThrows<IllegalArgumentException> {
+                NativePlatform.plannedBuilds("linux-x86_64", "demo", "release", mapOf("linux-aarch64" to padded))
+            }
+            assertTrue(rejected.message!!.startsWith("vespera.targets['linux-aarch64']"), rejected.message)
+            assertTrue(rejected.message!!.contains("whitespace"), rejected.message)
+        }
+    }
+
+    /**
      * The key's arch is validated alone; the triple must build that arch too,
      * or an x86_64 library is bundled as `native/linux-aarch64/`.
      */

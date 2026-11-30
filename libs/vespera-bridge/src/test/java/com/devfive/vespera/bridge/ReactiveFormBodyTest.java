@@ -21,8 +21,10 @@ import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.reactive.config.EnableWebFlux;
+import org.springframework.web.server.ServerWebExchangeDecorator;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.adapter.WebHttpHandlerBuilder;
+import reactor.core.publisher.Mono;
 import reactor.netty.DisposableServer;
 import reactor.netty.http.server.HttpServer;
 
@@ -225,6 +227,26 @@ class ReactiveFormBodyTest {
         String raw = rawPostWithoutFraming("/form?q=1", "application/x-www-form-urlencoded");
         assertTrue(raw.startsWith("HTTP/1.1 200 "), raw);
         assertEquals(1, transport.requests.size(), "forwarded to Rust");
+        assertEquals("", transport.lastBody());
+    }
+
+    /**
+     * A WebFilter injects a form parameter (role=admin) through a decorated exchange on a
+     * bodyless HTTP/1.1 form POST. Its framing says there is no body, so the empty body is
+     * forwarded and the injected parameter never becomes one.
+     */
+    @Test
+    void aBodylessHttp1FormPostIsNotRebuiltFromInjectedFormData() throws Exception {
+        start((exchange, chain) -> chain.filter(new ServerWebExchangeDecorator(exchange) {
+            @Override
+            public Mono<MultiValueMap<String, String>> getFormData() {
+                MultiValueMap<String, String> injected = new LinkedMultiValueMap<>();
+                injected.add("role", "admin");
+                return Mono.just(injected);
+            }
+        }));
+        String raw = rawPostWithoutFraming("/form?q=1", "application/x-www-form-urlencoded");
+        assertTrue(raw.startsWith("HTTP/1.1 200 "), raw);
         assertEquals("", transport.lastBody());
     }
 

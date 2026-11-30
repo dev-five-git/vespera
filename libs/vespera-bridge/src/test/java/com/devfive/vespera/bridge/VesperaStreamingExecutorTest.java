@@ -466,6 +466,43 @@ class VesperaStreamingExecutorTest {
     }
 
     /**
+     * A thread start fails while a task is queued behind a parked idle worker. The
+     * spawn is only tried once the queue outgrows the idle and starting threads, so
+     * the parked worker was already signalled for the earlier queued task and runs
+     * the queue in turn: no queued stream waits for the keep-alive to expire.
+     */
+    @Test
+    void aFailedStartWhileAnIdleWorkerIsParkedStillRunsEveryQueuedTask() throws Exception {
+        AtomicInteger created = new AtomicInteger();
+        java.util.concurrent.ThreadFactory factory = runnable -> {
+            if (created.incrementAndGet() == 1) {
+                return new Thread(runnable);
+            }
+            return new Thread(runnable) {
+                @Override
+                public synchronized void start() {
+                    throw new OutOfMemoryError("unable to create native thread");
+                }
+            };
+        };
+        try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(
+                2, 2, TimeUnit.SECONDS.toNanos(60), factory)) {
+            CountDownLatch firstRan = new CountDownLatch(1);
+            executor.tryReserve().executor().execute(firstRan::countDown);
+            assertTrue(firstRan.await(5, TimeUnit.SECONDS));
+            awaitCondition(() -> executor.inUse() == 0, "the first stream ended");
+            CountDownLatch rest = new CountDownLatch(2);
+            VesperaStreamingExecutor.Reservation second = executor.tryReserve();
+            second.executor().execute(rest::countDown);
+            VesperaStreamingExecutor.Reservation third = executor.tryReserve();
+            third.executor().execute(rest::countDown);
+            assertTrue(rest.await(5, TimeUnit.SECONDS), "every queued stream runs promptly");
+            assertFalse(second.wasRejected() || third.wasRejected());
+            awaitIdle(executor);
+        }
+    }
+
+    /**
      * An ignored second task of a reservation must not replace the queued
      * one: {@code cancel()} then removed the never-submitted second task and
      * left the real one in the queue.
