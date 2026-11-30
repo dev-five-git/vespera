@@ -13,7 +13,6 @@ import java.lang.reflect.Field;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.springframework.beans.factory.DisposableBean;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
@@ -109,20 +108,17 @@ class ObservabilityAutoConfigurationTest {
 
     @Test
     void shutdownOnCloseIsOptInAndOnlyForAutoInitialisedLibraries() throws Exception {
-        runner.run(ctx -> {
-            assertThat(ctx).doesNotHaveBean("vesperaBridgeShutdown");
-            assertFalse(ctx.getBean(VesperaBridgeNativeSettings.class).autoInitialized());
-        });
+        runner.run(ctx -> assertFalse(ctx.getBean(VesperaBridgeNativeSettings.class).autoInitialized()));
         runner.withPropertyValues("vespera.bridge.shutdown-on-close=true",
                         "vespera.bridge.shutdown-timeout=2s")
                 .run(ctx -> {
                     assertEquals(Duration.ofSeconds(2),
                             ctx.getBean(VesperaBridgeProperties.class).getShutdownTimeout());
-                    // The bean exists and destroys cleanly. Whether it reaches the
-                    // native side cannot be observed here (shutdown is a no-op
-                    // without a loaded library): the guard is asserted below
-                    // through a recording consumer.
-                    ((DisposableBean) ctx.getBean("vesperaBridgeShutdown")).destroy();
+                    // The settings bean's destroy releases its lease; the stop
+                    // decision itself (owner, last live context, timeout) is
+                    // asserted in VesperaBridgeNativeLifecycleTest.
+                    assertFalse(ctx.getBean(VesperaBridgeNativeSettings.class)
+                            .autoInitialized());
                 });
         VesperaBridgeProperties props = new VesperaBridgeProperties();
         props.setShutdownTimeout(null);
@@ -132,20 +128,11 @@ class ObservabilityAutoConfigurationTest {
         assertEquals("demo", props.getLibraryName());
         assertTrue(props.isShutdownOnClose());
         assertTrue(new VesperaBridgeNativeSettings(true).autoInitialized());
-        // Exercises the bean factory method only (no library is loaded, so the
-        // real shutdown is a no-op); the guard is asserted just below.
-        new VesperaBridgeCoreAutoConfiguration()
-                .vesperaBridgeShutdown(new VesperaBridgeNativeSettings(true), props).destroy();
-        // The guard itself: an application-initialised library is never shut
-        // down by the context, an auto-initialised one is, with the timeout.
-        props.setShutdownTimeout(Duration.ofSeconds(3));
+        // A settings instance without a lease (a user-supplied bean) closes
+        // without touching the runtime.
         java.util.List<Duration> shutdowns = new java.util.ArrayList<>();
-        VesperaBridgeCoreAutoConfiguration
-                .shutdownOnClose(new VesperaBridgeNativeSettings(false), props, shutdowns::add).destroy();
+        new VesperaBridgeNativeSettings(true).close(shutdowns::add);
         assertEquals(java.util.List.of(), shutdowns);
-        VesperaBridgeCoreAutoConfiguration
-                .shutdownOnClose(new VesperaBridgeNativeSettings(true), props, shutdowns::add).destroy();
-        assertEquals(java.util.List.of(Duration.ofSeconds(3)), shutdowns);
     }
 
     @Test

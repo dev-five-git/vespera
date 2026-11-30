@@ -627,13 +627,15 @@ public class VesperaProxyController {
                 // length above the built-in bound (the frame bound is that bound).
                 throw declaredAboveFrameBound(contentLength, cap, frameBound);
             }
-            // Known length, cap or not: one exact allocation filled in
-            // place, skipping readAllBytes()'s grow-by-doubling and
-            // its final trim copy.  readNBytes blocks until the
-            // buffer is full or EOF; the servlet container caps the
-            // stream at Content-Length, so a well-formed request
-            // returns exactly contentLength bytes (a short read
-            // yields a correctly-sized smaller array). readBody has
+            // Known length, cap or not: readNBytes(int) stops at
+            // contentLength bytes or EOF, so it never reads past the
+            // declared length. It is not a single in-place allocation:
+            // InputStream's implementation reads in chunks of up to 8 KiB
+            // and copies them once into the result, and
+            // ByteArrayInputStream does not override it. The
+            // servlet container caps the stream at Content-Length, so a
+            // well-formed request returns exactly contentLength bytes (a
+            // short read yields a correctly-sized smaller array). readBody has
             // already refused a length above MAX_FRAME_BODY, so the
             // array always fits. With cap=0 and a length above
             // MAX_FIXED_BODY this is the documented unlimited read.
