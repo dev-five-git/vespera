@@ -110,6 +110,27 @@ where
     Option::<UniqueMap<V>>::deserialize(deserializer).map(|unique| unique.map(|map| map.0))
 }
 
+/// `deserialize_with` for the document-level `security` list: every Security
+/// Requirement Object is read with the [`UniqueMap`] guard, so a repeated
+/// scheme name is refused (`duplicate field`) instead of the last one winning.
+/// (The Operation's own `security` list is read inside its buffered,
+/// inline-only object, which already refuses a repeated key.)
+pub fn refuse_duplicate_requirements<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::schema::SecurityRequirement>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Vec<UniqueMap<Vec<String>>>>::deserialize(deserializer).map(|list| {
+        list.map(|requirements| {
+            requirements
+                .into_iter()
+                .map(|requirement| requirement.0)
+                .collect()
+        })
+    })
+}
+
 /// A JSON object read entry by entry into `BTreeMap<String, V>` with every
 /// key kept: a repeated key is refused, the value is read as `V`.
 pub struct UniqueMap<V>(pub BTreeMap<String, V>);
