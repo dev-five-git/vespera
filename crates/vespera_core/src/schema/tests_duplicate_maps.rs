@@ -27,6 +27,11 @@ fn load_components(json: &str) -> Result<Components, String> {
 #[case::request_bodies(r#"{"requestBodies":{"b":{"content":{}},"b":{"content":{}}}}"#, "b")]
 #[case::headers(r#"{"headers":{"h":{},"h":{}}}"#, "h")]
 #[case::links(r#"{"links":{"l":{"operationId":"a"},"l":{"operationId":"b"}}}"#, "l")]
+#[case::link_nested_key(
+    r#"{"links":{"l":{"operationId":"a","operationId":"b"}}}"#,
+    "operationId"
+)]
+#[case::link_nested_parameters(r#"{"links":{"l":{"parameters":{"p":1,"p":2}}}}"#, "p")]
 #[case::security_schemes(
     r#"{"securitySchemes":{"s":{"type":"http","scheme":"bearer"},"s":{"type":"http","scheme":"basic"}}}"#,
     "s"
@@ -75,6 +80,19 @@ fn duplicate_component_schema_name_is_refused() {
     let json = r#"{"schemas":{"A":{"type":"string"},"A":{"type":"integer"}}}"#;
     let error = load_components(json).expect_err("a repeated schema name must be refused");
     assert!(error.contains("duplicate field `A`"), "{error}");
+}
+
+/// A repeated `$ref` inside a Link Object is the one exemption (kept as the last
+/// value, as `StrictValue` reads every object), and a link without repeats loads.
+#[test]
+fn link_repeated_ref_is_kept_and_plain_link_loads() {
+    let components = load_components(
+        r##"{"links":{"l":{"$ref":"#/components/links/a","$ref":"#/components/links/b"},"m":{"operationId":"a"}}}"##,
+    )
+    .expect("a repeated $ref inside a link loads");
+    let links = components.links.expect("links");
+    assert_eq!(links["l"], json!({"$ref": "#/components/links/b"}));
+    assert_eq!(links["m"], json!({"operationId": "a"}));
 }
 
 /// Keys that do not repeat load exactly as before, `x-*` names included, and

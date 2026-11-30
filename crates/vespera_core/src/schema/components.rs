@@ -61,7 +61,7 @@ pub struct Components {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
+        deserialize_with = "crate::extensions::refuse_duplicate_link_keys"
     )]
     pub links: Option<BTreeMap<String, crate::route::Link>>,
     /// Callback definitions

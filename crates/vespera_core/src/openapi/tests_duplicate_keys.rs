@@ -123,6 +123,23 @@ fn flattened_extensions_refuse_a_repeated_key(#[case] json: String) {
     assert!(error.contains("duplicate field `x-a`"), "{error}");
 }
 
+/// A repeated key inside an `x-*` value is refused on every flattened
+/// extension map (its value is read as a `StrictValue`), as an Operation's
+/// extension already refused it: the last duplicate is never kept silently.
+#[rstest]
+#[case::top_level(
+    r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"x-a":{"k":1,"k":2}}"#.to_owned()
+)]
+#[case::path_item(document_with_paths(r#"{"/x":{"x-a":{"k":1,"k":2}}}"#))]
+#[case::operation(document_with_paths(
+    r#"{"/x":{"get":{"responses":{"200":{"description":"ok"}},"x-a":{"k":1,"k":2}}}}"#
+))]
+fn flattened_extension_values_refuse_a_repeated_nested_key(#[case] json: String) {
+    let error =
+        load_document(&json).expect_err("a repeated key inside an x-* value must be refused");
+    assert!(error.contains("duplicate field `k`"), "{error}");
+}
+
 /// Accepted input is unchanged for the flattened map: `x-*` values are kept
 /// as JSON, and unknown non-`x-*` keys are still ignored.
 #[test]
