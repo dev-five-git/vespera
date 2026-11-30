@@ -48,8 +48,8 @@ use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::schema::{
     SerdeSide, extract_field_codec, extract_skip, is_builtin_openapi_type,
-    is_chrono_time_delta_path, schema_attrs::SchemaConstraints,
-    wire_override::container_override_type,
+    is_chrono_time_delta_path, parameter_bounds, schema_attrs::SchemaConstraints,
+    substitute_checked, wire_override::container_override_type,
 };
 use crate::schema_macro::is_extern_crate;
 
@@ -80,10 +80,51 @@ pub fn emit_schema_supplements(
 ) -> TokenStream {
     let marker = emit_marker_impl(input);
     let assertions = emit_field_assertions(input, field_constraints);
+    let ambiguous =
+        ambiguous_projection(input).map_or_else(TokenStream::new, |error| error.to_compile_error());
     quote! {
         #marker
         #assertions
+        #ambiguous
     }
+}
+
+/// The error of the first field projection of a generic parameter that no
+/// bound qualifies (`struct Wrap<T: Iterator + IntoIterator> { x: T::Item }`):
+/// the same spanned error `schema!` / `schema_type!` report for these bounds
+/// (`instantiate_with_bindings`), so the derive refuses them too instead of
+/// silently documenting the field as `{}` wherever `Wrap` is a response. The
+/// ambiguity depends on the bounds alone, so the parameters stand for
+/// themselves here.
+fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
+    let names: Vec<String> = input
+        .generics
+        .type_params()
+        .map(|param| param.ident.to_string())
+        .collect();
+    let params: Vec<Type> = input
+        .generics
+        .type_params()
+        .map(|param| {
+            let ident = &param.ident;
+            syn::parse_quote!(#ident)
+        })
+        .collect();
+    let concrete: Vec<&Type> = params.iter().collect();
+    let bounds = parameter_bounds(&input.generics);
+    let field_types: Vec<&Type> = match &input.data {
+        syn::Data::Struct(data) => data.fields.iter().map(|field| &field.ty).collect(),
+        syn::Data::Enum(data) => data
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter())
+            .map(|field| &field.ty)
+            .collect(),
+        syn::Data::Union(_) => Vec::new(),
+    };
+    field_types
+        .into_iter()
+        .find_map(|ty| substitute_checked(ty, &names, &concrete, &bounds).1)
 }
 
 /// Emit `impl ::vespera::Schema for #Ident {}`, preserving every

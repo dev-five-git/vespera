@@ -766,3 +766,33 @@ fn user_module_path_is_decided_by_origin(#[case] src: &str, #[case] user: bool) 
     let _externs = with_externs(&LINKED_CRATES);
     assert_eq!(is_user_module_path(&parse_ty(src)), user, "{src}");
 }
+
+// An ambiguous projection of a generic parameter is refused by the derive as
+// `schema!` refuses it, wherever it is written (fields of a struct or variants
+// of an enum); an unambiguous one is not.
+#[rstest::rstest]
+#[case::struct_field("struct Wrap<T: Iterator + IntoIterator> { x: T::Item }")]
+#[case::enum_variant("enum Wrap<T: Iterator + IntoIterator> { A(T::Item) }")]
+fn ambiguous_projection_is_a_compile_error(#[case] src: &str) {
+    let input: syn::DeriveInput = syn::parse_str(src).unwrap();
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(
+        out.contains("compile_error") && out.contains("`T::Item` is ambiguous"),
+        "{out}"
+    );
+}
+
+#[test]
+fn unambiguous_projection_is_no_compile_error() {
+    let input: syn::DeriveInput = parse_quote! { struct Wrap<T: Iterator> { x: T::Item } };
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(!out.contains("compile_error"), "{out}");
+}
+
+#[test]
+fn union_projection_is_not_checked_here() {
+    let input: syn::DeriveInput =
+        parse_quote! { union Wrap<T: Iterator + IntoIterator> { a: u32, b: T::Item } };
+    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    assert!(!out.contains("compile_error"), "{out}");
+}
