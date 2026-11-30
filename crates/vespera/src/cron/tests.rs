@@ -392,7 +392,11 @@ async fn shutdown_stops_scheduling_and_drains_in_flight_runs() {
     assert!(wait_for_async(&DRAIN_STARTED, 1).await, "job never started");
     controller.shutdown();
     assert!(controller.wait_idle(Duration::from_secs(5)).await);
-    assert_eq!(DRAIN_FINISHED.load(Ordering::SeqCst), 1);
+    // The job ticks every second, so a stalled poll loop can start a second
+    // run before `shutdown`; compare against what actually started instead of
+    // a fixed count.
+    let started = DRAIN_STARTED.load(Ordering::SeqCst);
+    assert_eq!(DRAIN_FINISHED.load(Ordering::SeqCst), started);
     tokio::time::timeout(Duration::from_secs(5), scheduler)
         .await
         .expect("scheduler exits on shutdown")
@@ -400,7 +404,7 @@ async fn shutdown_stops_scheduling_and_drains_in_flight_runs() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
         DRAIN_STARTED.load(Ordering::SeqCst),
-        1,
+        started,
         "ran after shutdown"
     );
 }
