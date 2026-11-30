@@ -225,3 +225,30 @@ fn stored_file_rejects_an_own_cfg_handler_in_a_module_with_any_whitespace() {
         );
     }
 }
+
+/// Rust accepts whitespace between `#` and `[`: the spaced attributes of an
+/// inline module's own-cfg handler are read like the unspaced ones, so the
+/// fast path (a stored `list`) rejects it in every build (R59-MR1-L1).
+#[test]
+fn stored_file_rejects_an_own_cfg_handler_with_a_spaced_attribute() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = create_temp_file(
+        &temp_dir,
+        "users.rs",
+        "#[route(get)] pub async fn list() {}\nmod v2 { # [cfg(feature = \"beta\")] # [route(post)] pub async fn create() {} }\n",
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = crate::route_impl::StoredRouteInfo {
+        fn_name: "list".to_string(),
+        file_path: Some(file.display().to_string()),
+        ..Default::default()
+    };
+
+    let error = collect_metadata(temp_dir.path(), "routes", &[stored]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`create` is declared inside the inline module `mod v2 { .. }`"),
+        "{error}"
+    );
+}

@@ -502,10 +502,11 @@ fn only_maximum_set_emits_none_for_min_bound() {
 
 #[test]
 fn minimum_on_non_primitive_field_falls_back_to_range_bound() {
-    // Field type is a user-defined `Money` newtype — peel_option
-    // returns None and rust_numeric_kind returns None.  A fractional
-    // bound goes through `RangeBound`, which rounds it toward the valid
-    // range for an integer alias instead of truncating it with `as _`.
+    // Field type is a user-defined `Money` newtype — the `Option` peel
+    // (`type_utils::option_inner`) returns None and rust_numeric_kind returns
+    // None.  A fractional bound goes through `RangeBound`, which rounds it
+    // toward the valid range for an integer alias instead of truncating it
+    // with `as _`.
     let s: DeriveInput = parse_quote! {
         struct Order {
             #[schema(minimum = 0.5)]

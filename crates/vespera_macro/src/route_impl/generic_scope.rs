@@ -31,11 +31,15 @@ impl Params {
                     params.names.push(param.lifetime.ident.to_string());
                 }
                 syn::GenericParam::Type(param) => {
-                    let name = param.ident.to_string();
+                    let name = syn::ext::IdentExt::unraw(&param.ident).to_string();
                     params.types.push(name.clone());
                     params.names.push(name);
                 }
-                syn::GenericParam::Const(param) => params.names.push(param.ident.to_string()),
+                syn::GenericParam::Const(param) => {
+                    params
+                        .names
+                        .push(syn::ext::IdentExt::unraw(&param.ident).to_string());
+                }
             }
         }
         params
@@ -52,7 +56,7 @@ impl Params {
             let trees: Vec<TokenTree> = stream.into_iter().collect();
             trees.iter().enumerate().any(|(index, tree)| match tree {
                 TokenTree::Ident(ident) => {
-                    let name = ident.to_string();
+                    let name = syn::ext::IdentExt::unraw(ident).to_string();
                     let qualified = index >= 2
                         && is_colon(trees.get(index - 2))
                         && is_colon(trees.get(index - 1));
@@ -99,6 +103,7 @@ mod tests {
     #[case::lifetime_is_not_a_path_head("a::NotFound", &["a"], &[], false)]
     #[case::const_is_not_a_path_head("N::Assoc", &["N"], &[], false)]
     #[case::no_params("Vec<u8>", &[], &[], false)]
+    #[case::raw_mention_of_plain_name("Vec<r#Foo>", &["Foo"], &["Foo"], true)]
     fn mentions_matches_whole_idents(
         #[case] ty: &str,
         #[case] names: &[&str],
@@ -111,5 +116,16 @@ mod tests {
             types: types.iter().map(|name| (*name).to_owned()).collect(),
         };
         assert_eq!(params.mentions(&ty), expected);
+    }
+
+    /// A raw parameter (`<r#Foo>`) and a plain mention (`Foo`) name the same
+    /// type, and the reverse; both directions are matched.
+    #[rstest]
+    #[case::raw_declaration_plain_mention("<r#Foo>", "Foo")]
+    #[case::plain_declaration_raw_mention("<Foo>", "r#Foo")]
+    fn raw_and_plain_parameter_names_match(#[case] generics: &str, #[case] mention: &str) {
+        let generics: syn::Generics = syn::parse_str(generics).unwrap();
+        let mention: syn::Type = syn::parse_str(mention).unwrap();
+        assert!(Params::of(&generics).mentions(&mention));
     }
 }

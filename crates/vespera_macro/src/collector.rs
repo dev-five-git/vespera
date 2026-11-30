@@ -174,6 +174,7 @@ fn record_test_only_routes(
     (file_path, base_path, module_path): (&str, &str, &str),
     file_test_only: bool,
     stored_routes: &[&StoredRouteInfo],
+    module_cfg: &[String],
 ) {
     let defs = test_scope::fn_definitions(file);
     metadata.test_only_routes.extend(stored_test_only_routes(
@@ -192,6 +193,12 @@ fn record_test_only_routes(
             stored_routes,
         ));
     }
+    metadata.documented_twins.extend(unstored_not_test_routes(
+        file,
+        (file_path, base_path, module_path),
+        module_cfg,
+        stored_routes,
+    ));
 }
 
 /// Fast path: push one file's routes straight from its `ROUTE_STORAGE`
@@ -265,6 +272,14 @@ fn push_parsed_routes(
     file_ast: &syn::File,
     module_cfg: &[String],
 ) {
+    // The production routes behind a `not(test)` gate are documented too (see
+    // `not_test_twin_routes`); they are never mounted, so they stay out of `routes`.
+    metadata.documented_twins.extend(not_test_twin_routes(
+        file_ast,
+        (file_path.as_str(), base_path, module_path.as_str()),
+        module_cfg,
+        &[],
+    ));
     // Pre-collect (fn_item, owned RouteInfo) pairs so we can
     //   1. detect the last route up-front (symmetric with fast path),
     //   2. MOVE owned RouteInfo fields (method / error_status / tags /
@@ -432,6 +447,112 @@ fn has_production_twin(defs: &[test_scope::FnDefinition], stored: &StoredRouteIn
     defs.iter().any(|def| !def.test_only && def.name == name)
 }
 
+/// Whether `cfg` (the predicates gating one route, its module chain's and its
+/// own) holds in every build but a test build: `not(test)` and nothing else.
+/// An undecided predicate (`feature = ..`) or a test-only one makes it false.
+fn only_outside_test(cfg: &[String]) -> bool {
+    !cfg.is_empty() && cfg.iter().all(|predicate| is_not_test(predicate))
+}
+
+fn is_not_test(predicate: &str) -> bool {
+    matches!(
+        syn::parse_str::<syn::Meta>(predicate),
+        Ok(syn::Meta::List(list))
+            if list.path.is_ident("not")
+                && list.parse_args::<syn::Ident>().is_ok_and(|ident| ident == "test")
+    )
+}
+
+/// The `not(test)`-only routes of `file_ast` that `stored_names` does not name,
+/// as documented route metadata. A route behind such a gate is compiled out of
+/// the test build, so no stored entry records it, while `cargo build` documents
+/// it. A fn named by a stored entry is the twin case (`production_twin_routes`)
+/// or a feature-gated alternative (a documented gap), so it is skipped here.
+fn not_test_twin_routes(
+    file_ast: &syn::File,
+    (file_path, base_path, module_path): (&str, &str, &str),
+    module_cfg: &[String],
+    stored_names: &[&str],
+) -> Vec<RouteMetadata> {
+    file_ast
+        .items
+        .iter()
+        .filter_map(|item| {
+            let Item::Fn(fn_item) = item else {
+                return None;
+            };
+            let name = fn_item.sig.ident.to_string();
+            if stored_names.contains(&name.trim_start_matches("r#"))
+                || test_scope::attrs_test_harness(&fn_item.attrs)
+            {
+                return None;
+            }
+            let mut cfg = module_cfg.to_vec();
+            cfg.extend(module_scope::cfg_predicates(&fn_item.attrs));
+            if !only_outside_test(&cfg) {
+                return None;
+            }
+            let route_info = extract_route_info(&fn_item.attrs)?;
+            let route_path = build_route_path(base_path, route_info.path.as_deref());
+            Some(parsed_route_metadata(
+                fn_item,
+                route_info,
+                route_path,
+                module_path.to_owned(),
+                file_path.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// `not_test_twin_routes` of a fast-path `file`; its stored entries name the
+/// routes the test build kept. Only a file whose text mentions `not` can hold
+/// such a gate, so any other file is not parsed.
+fn unstored_not_test_routes(
+    file: &Path,
+    (file_path, base_path, module_path): (&str, &str, &str),
+    module_cfg: &[String],
+    stored_routes: &[&StoredRouteInfo],
+) -> Vec<RouteMetadata> {
+    if !crate::schema_macro::file_cache::get_file_content(file)
+        .is_some_and(|content| content.contains("not"))
+    {
+        return Vec::new();
+    }
+    let stored_names: Vec<&str> = stored_routes
+        .iter()
+        .map(|stored| stored.fn_name.trim_start_matches("r#"))
+        .collect();
+    crate::schema_macro::file_cache::get_parsed_file(file).map_or_else(Vec::new, |file_ast| {
+        not_test_twin_routes(
+            &file_ast,
+            (file_path, base_path, module_path),
+            module_cfg,
+            &stored_names,
+        )
+    })
+}
+
+/// The compile error of a route file the collector cannot load: an unreadable
+/// file (named with its I/O error) or a file that does not parse (with syn's
+/// error text and the syntax hint).
+fn unloadable_route_file(file: &Path) -> String {
+    let display = file.display();
+    match std::fs::read_to_string(file) {
+        Err(error) => format!(
+            "vespera! macro: cannot read '{display}': {error}. Verify the file exists and is readable."
+        ),
+        Ok(content) => {
+            let syntax = syn::parse_file(&content)
+                .err()
+                .map_or_else(String::new, |error| format!(": {error}"));
+            format!(
+                "vespera! macro: cannot parse '{display}'{syntax}. Fix the Rust syntax errors in this file."
+            )
+        }
+    }
+}
+
 /// The hash of the `mod` table of the route folder `folder_path` (see
 /// `ModuleTable::digest`), which the route-cache key covers.
 pub fn module_table_hash(folder_path: &Path) -> u64 {
@@ -578,6 +699,7 @@ pub fn collect_metadata_from_files<'a>(
                 (&file_path, &base_path, &module_path),
                 file_test_only,
                 stored_routes,
+                &module_cfg,
             );
             push_stored_routes(
                 &mut metadata,
@@ -617,7 +739,7 @@ pub fn collect_metadata_from_files<'a>(
                 }
                 continue;
             }
-            let file_ast = parsed.ok_or_else(|| err_call_site(format!("vespera! macro: cannot read or parse '{}'. Fix the Rust syntax errors in this file.", file.display())))?;
+            let file_ast = parsed.ok_or_else(|| err_call_site(unloadable_route_file(file)))?;
 
             // `entry` hashes and probes `file_path` ONCE and hands back a
             // borrow of the slot it just filled; the previous
@@ -656,6 +778,10 @@ mod tests;
 mod tests_inline_cfg;
 #[cfg(test)]
 mod tests_inner_cfg;
+#[cfg(test)]
+mod tests_not_test;
+#[cfg(test)]
+mod tests_read_errors;
 #[cfg(test)]
 mod tests_twins;
 
