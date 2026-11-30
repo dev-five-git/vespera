@@ -58,9 +58,8 @@ fn two_argument_result_alias(#[case] file_src: &str, #[case] ret: &str, #[case] 
     assert_eq!(expand_in(file_src, ret), expected);
 }
 
-// A lifetime argument before the type arguments is skipped when the response
-// positions of `Result` are searched for an alias (the `Alias<u8>` after it
-// is still found and expanded).
+// A lifetime argument before the type arguments of `Result` is skipped: the
+// `Alias<u8>` after it is still found and expanded.
 #[rstest]
 #[case::lifetime_argument_is_skipped(
     "type Alias<T> = Json<T>;",
@@ -75,8 +74,14 @@ fn lifetime_argument_before_an_alias_is_skipped(
     assert_eq!(expand_in(file_src, ret), expected);
 }
 
-#[test]
-fn lifetime_argument_does_not_hide_a_nested_alias() {
-    let sig: syn::Signature = syn::parse_str("fn h() -> Result<'static, Alias<u8>>").unwrap();
-    assert!(needs_alias_expansion(&sig));
+// A `::`-rooted path is never an alias itself, so its response positions are
+// searched; a lifetime argument there is skipped and does not hide the
+// `Alias<u8>` after it. A path with no response position finds nothing.
+#[rstest]
+#[case::lifetime_before_a_nested_alias("fn h() -> ::std::result::Result<'static, Alias<u8>>", true)]
+#[case::json_body_alias("fn h() -> ::axum::Json<Alias<u8>>", true)]
+#[case::no_response_position("fn h() -> ::axum::response::Html<String>", false)]
+fn rooted_paths_search_their_response_positions(#[case] sig: &str, #[case] expected: bool) {
+    let sig: syn::Signature = syn::parse_str(sig).unwrap();
+    assert_eq!(needs_alias_expansion(&sig), expected);
 }
