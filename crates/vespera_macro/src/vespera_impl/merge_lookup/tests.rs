@@ -658,3 +658,56 @@ fn export_crate_and_key() {
     assert_ne!(export_key("a", "App"), export_key("b", "App"));
     assert_eq!(export_key("a", "App"), export_key("a", "App"));
 }
+
+/// A `use` under a gated `mod` / `fn` / `impl` / `trait` / method takes the
+/// gate of its enclosing item: a statically false one binds nothing and an
+/// undecided one never makes a name ambiguous (R62-MR5-M1).
+#[test]
+fn a_use_under_a_gated_item_takes_the_item_gate() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("app.rs");
+    std::fs::write(
+        &file,
+        "#[cfg(any())] mod off { use other::ChildApp as Admin; }\n\
+         use child::ChildApp as Admin;\n\
+         #[cfg(test)] mod tests { use mocks::ChildApp as Admin; }\n\
+         #[cfg(any())] fn off_fn() { use other::ChildApp as Admin; }\n\
+         #[cfg(test)] fn gated_fn() { use mocks::ChildApp as Admin; }\n\
+         #[cfg(any())] impl Off { fn f() { use other::ChildApp as Admin; } }\n\
+         #[cfg(test)] impl Gated { fn f() { use mocks::ChildApp as Admin; } }\n\
+         #[cfg(test)] trait Gate { fn f() { use mocks::ChildApp as Admin; } }\n\
+         struct Plain;\n\
+         impl Plain { #[cfg(test)] fn gated_method() { use mocks::ChildApp as Admin; } }\n\
+         trait Plainer { #[cfg(test)] fn gated_default() { use mocks::ChildApp as Admin; } }\n\
+         #[cfg(any())] impl Plainer for Plain { fn g() { use other::ChildApp as Admin; } }\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let aliases = use_aliases(Some(&file));
+    assert!(!aliases.ambiguous.contains("Admin"), "{aliases:?}");
+    assert_eq!(
+        aliases.paths.get("Admin"),
+        Some(&vec!["child".to_string(), "ChildApp".to_string()])
+    );
+}
+
+/// A gated item's `use` alone (no ungated one of the name) still binds the
+/// name, and the first gated path in source order wins.
+#[test]
+fn a_gated_item_use_only_fills_an_unbound_name() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("app.rs");
+    std::fs::write(
+        &file,
+        "#[cfg(test)] mod tests { use mocks::ChildApp as Admin; }\n\
+         #[cfg(feature = \"mock\")] fn build() { use other::ChildApp as Admin; }\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let aliases = use_aliases(Some(&file));
+    assert!(!aliases.ambiguous.contains("Admin"));
+    assert_eq!(
+        aliases.paths.get("Admin"),
+        Some(&vec!["mocks".to_string(), "ChildApp".to_string()])
+    );
+}

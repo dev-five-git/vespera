@@ -710,8 +710,9 @@ fn gated_items(file: &Path) -> std::rc::Rc<GatedItems> {
         // body without any `cfg`.
         if content.contains("test") {
             // Only fallback spans carry real line numbers (see `cron_impl`);
-            // nothing parsed here leaves the closure.
-            file_cache::with_fallback_parse(content, |ast| {
+            // nothing parsed here leaves the closure. The BOM is dropped first:
+            // rustc's columns (the schema identity) do not count it.
+            file_cache::with_fallback_parse(crate::cron_impl::without_bom(content), |ast| {
                 let mut collector = GatedCollector {
                     gated: false,
                     out: &mut gated,
@@ -986,3 +987,6 @@ mod tests_harness;
 
 #[cfg(test)]
 mod tests_inner_attr;
+
+#[cfg(test)]
+mod tests_bom;

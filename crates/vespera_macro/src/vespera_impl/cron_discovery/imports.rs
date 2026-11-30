@@ -128,8 +128,8 @@ impl NameScope {
             .filter_map(|item| match item {
                 syn::Item::Mod(module) => Some(module.ident.unraw().to_string()),
                 syn::Item::Use(item) => match &item.tree {
-                    syn::UseTree::Rename(rename) if rename.ident == "vespera" => {
-                        Some(rename.rename.to_string())
+                    syn::UseTree::Rename(rename) if rename.ident.unraw() == "vespera" => {
+                        Some(rename.rename.unraw().to_string())
                     }
                     _ => None,
                 },
@@ -355,7 +355,7 @@ fn push_unique(names: &mut Vec<String>, name: &str) {
 /// `Some(false)` for a direct child of `super` (`use super::X;`), `Some(true)`
 /// for one of `crate` (`use crate::X;`), `None` for anything else.
 fn parent_or_root(root: Option<&syn::Ident>, depth: usize) -> Option<bool> {
-    match root.filter(|_| depth == 1)?.to_string().as_str() {
+    match root.filter(|_| depth == 1)?.unraw().to_string().as_str() {
         "super" => Some(false),
         "crate" => Some(true),
         _ => None,
@@ -373,7 +373,7 @@ fn parent_or_root(root: Option<&syn::Ident>, depth: usize) -> Option<bool> {
 /// as) nor spells `vespera` / `crate` / `self` / `super` is another crate's
 /// (R51-MR5-L2).
 fn names_foreign_crate(root: &syn::Ident, scope: &NameScope) -> bool {
-    let root = root.to_string();
+    let root = root.unraw().to_string();
     if scope.externs.is_empty() {
         return !matches!(root.as_str(), "vespera" | "crate" | "self" | "super")
             && !scope.declared.contains(&root);
@@ -382,6 +382,30 @@ fn names_foreign_crate(root: &syn::Ident, scope: &NameScope) -> bool {
         .externs
         .get(&root)
         .is_some_and(|krate| krate != "vespera")
+}
+
+/// `use other as v;` / `use other::{self as v};` / `use other::sub as v;`:
+/// `v` is a module of another crate (R54-MR5-L1). `under_root` is whether the
+/// tree has a path root, and `foreign` whether that root names another crate.
+fn note_foreign_alias(
+    tree: &syn::UseTree,
+    under_root: bool,
+    foreign: bool,
+    scope: &NameScope,
+    out: &mut CronImports,
+) {
+    let syn::UseTree::Rename(rename) = tree else {
+        return;
+    };
+    let names_foreign = if under_root {
+        foreign
+    } else {
+        names_foreign_crate(&rename.ident, scope)
+    };
+    if names_foreign {
+        out.foreign_crate_aliases
+            .push(rename.rename.unraw().to_string());
+    }
 }
 
 // `depth` counts the path segments above `tree`: 1 is a direct child of
@@ -397,21 +421,10 @@ fn collect(
     out: &mut CronImports,
 ) {
     let foreign = root.is_some_and(|root| names_foreign_crate(root, scope));
-    // `use other as v;` / `use other::{self as v};` / `use other::sub as v;`:
-    // `v` is a module of another crate (R54-MR5-L1).
-    if let syn::UseTree::Rename(rename) = tree {
-        let names_foreign = if root.is_some() {
-            foreign
-        } else {
-            names_foreign_crate(&rename.ident, scope)
-        };
-        if names_foreign {
-            out.foreign_crate_aliases.push(rename.rename.to_string());
-        }
-    }
+    note_foreign_alias(tree, root.is_some(), foreign, scope, out);
     let bound = match tree {
-        syn::UseTree::Name(name) => Some(name.ident.to_string()),
-        syn::UseTree::Rename(rename) => Some(rename.rename.to_string()),
+        syn::UseTree::Name(name) => Some(name.ident.unraw().to_string()),
+        syn::UseTree::Rename(rename) => Some(rename.rename.unraw().to_string()),
         _ => None,
     };
     out.bound.extend(bound);
@@ -421,7 +434,7 @@ fn collect(
     match tree {
         syn::UseTree::Path(path) => {
             let mut prefix = segments.to_vec();
-            prefix.push(path.ident.to_string());
+            prefix.push(path.ident.unraw().to_string());
             collect(
                 &path.tree,
                 root.or(Some(&path.ident)),
@@ -432,13 +445,15 @@ fn collect(
                 out,
             );
         }
-        syn::UseTree::Name(name) if name.ident == "cron" && from_parent_or_root.is_some() => {
+        syn::UseTree::Name(name)
+            if name.ident.unraw() == "cron" && from_parent_or_root.is_some() =>
+        {
             out.inherited_cron = from_parent_or_root;
         }
         syn::UseTree::Rename(rename)
             if rename.rename == "cron" && from_parent_or_root.is_some() =>
         {
-            if rename.ident == "cron" {
+            if rename.ident.unraw() == "cron" {
                 out.inherited_cron = from_parent_or_root;
             } else {
                 // `use super::job as cron;` / `use crate::job as cron;` is
@@ -446,7 +461,7 @@ fn collect(
                 // (R46-MR5-M1). Which macro it binds is the parent's or the
                 // root's `job`, so it is resolved in `inheriting`.
                 out.inherited_names.push(InheritedName {
-                    source: rename.ident.to_string(),
+                    source: rename.ident.unraw().to_string(),
                     local: "cron".to_owned(),
                     from_root: from_parent_or_root == Some(true),
                 });
@@ -454,19 +469,19 @@ fn collect(
         }
         syn::UseTree::Name(name) if from_parent_or_root.is_some() => {
             out.inherited_names.push(InheritedName {
-                source: name.ident.to_string(),
-                local: name.ident.to_string(),
+                source: name.ident.unraw().to_string(),
+                local: name.ident.unraw().to_string(),
                 from_root: from_parent_or_root == Some(true),
             });
         }
         syn::UseTree::Rename(rename) if from_parent_or_root.is_some() => {
             out.inherited_names.push(InheritedName {
-                source: rename.ident.to_string(),
-                local: rename.rename.to_string(),
+                source: rename.ident.unraw().to_string(),
+                local: rename.rename.unraw().to_string(),
                 from_root: from_parent_or_root == Some(true),
             });
         }
-        syn::UseTree::Name(name) if name.ident == "cron" => {
+        syn::UseTree::Name(name) if name.ident.unraw() == "cron" => {
             out.note_explicit_foreign(foreign, conditional);
             out.explicit_vespera |= root.is_some() && !foreign;
         }
@@ -477,22 +492,23 @@ fn collect(
         // `use <root>::cron as job;`: recorded for any path with a root, and
         // `inheriting` decides it (R51-MR5-L1, R53-MR5-L1), since an alias of
         // vespera inherited through `use super::v;` looks foreign in this module.
-        syn::UseTree::Rename(rename) if rename.ident == "cron" && root.is_some() => {
+        syn::UseTree::Rename(rename) if rename.ident.unraw() == "cron" && root.is_some() => {
             out.cron_renames.push(CronRename {
-                root: root.map_or_else(String::new, ToString::to_string),
-                local: rename.rename.to_string(),
+                root: root.map_or_else(String::new, |root| root.unraw().to_string()),
+                local: rename.rename.unraw().to_string(),
                 deep: depth > 1,
                 foreign,
             });
         }
         // `use <root>::{self as v};`: the vespera crate under `v` when `<root>` is
         // vespera or one of its aliases, decided in `inheriting` (R53-MR5-L2).
-        syn::UseTree::Rename(rename) if rename.ident == "self" && depth == 1 => {
-            let root = root.map_or_else(String::new, ToString::to_string);
-            out.crate_renames.push((root, rename.rename.to_string()));
+        syn::UseTree::Rename(rename) if rename.ident.unraw() == "self" && depth == 1 => {
+            let root = root.map_or_else(String::new, |root| root.unraw().to_string());
+            out.crate_renames
+                .push((root, rename.rename.unraw().to_string()));
         }
-        syn::UseTree::Rename(rename) if rename.ident == "vespera" && root.is_none() => {
-            out.crate_aliases.push(rename.rename.to_string());
+        syn::UseTree::Rename(rename) if rename.ident.unraw() == "vespera" && root.is_none() => {
+            out.crate_aliases.push(rename.rename.unraw().to_string());
         }
         syn::UseTree::Group(group) => {
             for tree in &group.items {

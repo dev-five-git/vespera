@@ -36,5 +36,9 @@ fn name_value_route_argument_is_rejected_at_expansion() {
     let item = quote!(
         pub async fn create() {}
     );
-    assert!(process_route_attribute(quote!(= "post"), item).is_err());
+    let error = process_route_attribute(quote!(= "post"), item)
+        .unwrap_err()
+        .to_string();
+    // `RouteArgs` expects a method or option identifier where `=` stands.
+    assert!(error.contains("expected identifier"), "{error}");
 }

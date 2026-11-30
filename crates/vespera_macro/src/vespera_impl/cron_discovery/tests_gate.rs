@@ -153,3 +153,22 @@ fn inner_cfg_of_a_file_gates_every_job_in_it() {
         )]
     );
 }
+
+/// A raw module name (`mod r#gen;`) is stored unraw, so the glob naming it
+/// (`use crate::r#gen::*;`) inherits its foreign `cron` re-export exactly as
+/// the plain spelling does (R62-MR5-L1): the bare `#[cron]` is another crate's
+/// and is not scheduled.
+#[rstest]
+#[case::raw_module("mod r#gen;\nuse crate::r#gen::*;\n")]
+#[case::plain_module("mod gen;\nuse crate::gen::*;\n")]
+fn glob_of_a_raw_module_inherits_its_foreign_cron(#[case] declarations: &str) {
+    let lib = format!("{declarations}#[cron(\"1 * * * * *\")]\npub async fn tick() {{}}\n");
+    let krate = crate_with(&[
+        ("lib.rs", lib.as_str()),
+        ("gen.rs", "pub use other::cron;\n"),
+    ]);
+    crate::schema_macro::file_cache::bump_epoch();
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), Some(&src.join("lib.rs")));
+    assert!(jobs.is_empty(), "{jobs:?}");
+}
