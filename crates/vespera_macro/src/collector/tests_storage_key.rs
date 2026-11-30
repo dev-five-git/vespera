@@ -2,6 +2,8 @@
 //! path, so a stored `#[route]` file path spelled through a symlink still
 //! takes the storage fast path instead of silently re-parsing the file.
 
+#![cfg(unix)]
+
 use std::fs;
 
 use tempfile::TempDir;
