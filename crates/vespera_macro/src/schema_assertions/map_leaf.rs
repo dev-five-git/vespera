@@ -107,12 +107,22 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> boo
     if segments.len() == 1 {
         **bare_map
     } else {
-        segments
-            .iter()
-            .rev()
-            .skip(1)
-            .any(|segment| segment.ident == "serde_json")
+        !segments
+            .first()
+            .is_some_and(|root| is_crate_local(&root.ident.to_string()))
+            && segments
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|segment| segment.ident == "serde_json")
     }
+}
+
+/// Whether a path root names a module of the call-site crate (`crate`, `self`,
+/// `super`): `crate::serde_json::Map` is the crate's own module, never the
+/// external crate.
+fn is_crate_local(root: &str) -> bool {
+    matches!(root, "crate" | "self" | "super")
 }
 
 /// The call-site file's crate aliases (see [`CrateAliasImport`]).
@@ -219,10 +229,7 @@ impl UseCollector {
             .iter()
             .filter_map(|(path, binding)| match binding {
                 Binding::Rename { name, alias }
-                    if (name == "serde_json" || is_extern_crate(name))
-                        && path.first().is_none_or(|root| {
-                            !matches!(root.as_str(), "crate" | "self" | "super")
-                        }) =>
+                    if (name == "serde_json" || is_extern_crate(name)) && !crate_rooted(path) =>
                 {
                     Some((alias.clone(), name.clone()))
                 }
@@ -236,8 +243,12 @@ impl UseCollector {
         serde_json_names.extend(
             self.bindings
                 .iter()
-                .filter_map(|(_, binding)| match binding {
-                    Binding::Rename { name, alias } if name == "serde_json" => Some(alias.as_str()),
+                .filter_map(|(path, binding)| match binding {
+                    Binding::Rename { name, alias }
+                        if name == "serde_json" && !crate_rooted(path) =>
+                    {
+                        Some(alias.as_str())
+                    }
                     _ => None,
                 }),
         );
@@ -250,11 +261,18 @@ impl UseCollector {
                 Binding::Rename { .. } => return false,
             };
             bound == "Map"
+                && !crate_rooted(path)
                 && path
                     .iter()
                     .any(|segment| serde_json_names.contains(&segment.as_str()))
         })
     }
+}
+
+/// Whether a `use` path starts at `crate` / `self` / `super` (a module of this
+/// crate, see [`is_crate_local`]).
+fn crate_rooted(path: &[String]) -> bool {
+    path.first().is_some_and(|root| is_crate_local(root))
 }
 
 impl<'ast> Visit<'ast> for UseCollector {
@@ -359,6 +377,8 @@ mod tests {
     #[case::crate_rooted_alias("use crate::serde_json as sj;", &[])]
     #[case::user_module_alias("use vespera::models as m;", &[])]
     #[case::plain_import("use serde_json::Map;", &[])]
+    #[case::crate_rooted_serde_json_alias("use crate::serde_json as sj;", &[])]
+    #[case::self_rooted_extern_alias("use self::serde_json::{self as sj};", &[])]
     fn crate_aliases_bind_serde_json_and_extern_crates(
         #[case] src: &str,
         #[case] expected: &[(&str, &str)],
@@ -415,6 +435,20 @@ mod tests {
             &unread
         ));
         assert!(!is_serde_json_map_leaf(&parse_ty("foo::Map"), &unread));
+        // A `serde_json` segment under `crate` / `self` / `super` is a module of
+        // the call-site crate, not the external crate.
+        assert!(!is_serde_json_map_leaf(
+            &parse_ty("crate::serde_json::Map<String, u8>"),
+            &unread
+        ));
+        assert!(!is_serde_json_map_leaf(
+            &parse_ty("self::serde_json::Map"),
+            &unread
+        ));
+        assert!(!is_serde_json_map_leaf(
+            &parse_ty("super::serde_json::Map"),
+            &unread
+        ));
         assert!(!is_serde_json_map_leaf(
             &parse_ty("&serde_json::Map"),
             &unread
@@ -501,6 +535,16 @@ mod tests {
     #[case::crate_alias_of_other_name("use serde_json as sj; use sj::Value;", false)]
     #[case::unknown_alias("use sj::Map;", false)]
     #[case::extern_crate_without_alias("extern crate serde_json;", false)]
+    #[case::crate_rooted_map("use crate::serde_json::Map;", false)]
+    #[case::crate_rooted_group("use crate::serde_json::{Map, Value};", false)]
+    #[case::self_rooted_map("use self::serde_json::Map;", false)]
+    #[case::super_rooted_map("mod m { use super::serde_json::Map; }", false)]
+    #[case::crate_rooted_same_name_rename("use crate::serde_json::Map as Map;", false)]
+    #[case::crate_rooted_self_alias_then_map(
+        "use crate::serde_json::{self as sj}; use sj::Map;",
+        false
+    )]
+    #[case::crate_rooted_crate_alias_then_map("use crate::serde_json as sj; use sj::Map;", false)]
     #[case::fn_body("fn build() { use serde_json::Map; }", true)]
     #[case::block_body("fn build() { { use serde_json::Map; } }", true)]
     #[case::declared_out_of_line("mod models;", false)]

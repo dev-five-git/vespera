@@ -146,6 +146,17 @@ fn test_check_free_function(#[case] line: usize, #[case] nth: usize, #[case] fre
     assert!(check_free_function(None, &item, at).is_ok());
 }
 
+/// R61-MR5-M1: a function takes one `#[cron]`. The attribute that repeats is
+/// rejected; other attributes (and no attribute) are left alone.
+#[rstest::rstest]
+#[case::repeated_vespera_cron(syn::parse_quote! { #[vespera::cron("0 30 * * * *")] pub async fn tick() {} }, true)]
+#[case::repeated_bare_cron(syn::parse_quote! { #[cron("0 30 * * * *")] pub async fn tick() {} }, true)]
+#[case::other_attribute(syn::parse_quote! { #[inline] pub async fn tick() {} }, false)]
+#[case::no_attribute(syn::parse_quote! { pub async fn tick() {} }, false)]
+fn test_reject_stacked_cron(#[case] item: syn::ItemFn, #[case] rejected: bool) {
+    assert_eq!(reject_stacked_cron(&item).is_err(), rejected);
+}
+
 /// The fixture of [`test_check_free_function`]; `tick` is declared on the
 /// lines the cases name.
 const FREE_FN_FILE: &str = "\npub async fn tick() {}\nmod a { pub async fn tick() {} }\nimpl S {\n    pub async fn tick() {}\n}\ntrait T {\n    async fn tick() {}\n}\npub fn outer() {\n    let _x = 1; pub async fn tick() {}\n}\nimpl S {\n    pub fn method() {\n        pub async fn tick() {}\n    }\n}\ntrait U {\n    fn provided() {\n        pub async fn tick() {}\n    }\n    fn required();\n}\npub struct S;\nconst _: () = { pub async fn tick() {} };\nstatic X: () = { pub async fn tick() {} };\npub fn closure() { let _c = || { pub async fn tick() {} }; }\npub fn blocky() { { pub async fn tick() {} } }\npub fn asyncb() { let _f = async { pub async fn tick() {} }; }\nmod late { pub async fn tick() {} }\npub async fn tick() {} pub fn one_line() { pub async fn tick() {} }\nimpl S { const X: () = { pub async fn tick() {} }; }\ntrait W { const Y: () = { pub async fn tick() {} }; }\n";
@@ -429,6 +440,24 @@ fn test_inline_module_of_same_line_by_column() {
     );
 }
 
+/// A BOM on line 1 of a file with `mod`s: the index's columns and the caller's
+/// (rustc's, BOM-free) agree, so the function inside `mod a` is found at 25.
+#[test]
+fn test_inline_module_of_bom_on_line_one_in_a_module_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("jobs.rs");
+    std::fs::write(&file, "\u{feff}pub mod a { pub async fn tick() {} }\n").unwrap();
+    let file = file.display().to_string();
+    let at = LineColumn {
+        line: 1,
+        column: 25,
+    };
+    assert_eq!(
+        inline_module_of(Some(&file), "tick", at).as_deref(),
+        Some("a")
+    );
+}
+
 #[rstest::rstest]
 #[case::no_file(None)]
 #[case::missing_file(Some("/definitely/not/here/jobs.rs"))]
@@ -448,6 +477,8 @@ fn test_inline_module_of_without_a_readable_file(#[case] file: Option<&str>) {
 #[case::wrong_line("\npub async fn tick() {}\n", 1, 13, "tick", None)]
 #[case::past_the_end("pub async fn tick() {}\n", 1, 99, "tick", None)]
 #[case::line_zero("pub async fn tick() {}\n", 0, 13, "tick", None)]
+#[case::bom_named_at_rustc_column("\u{feff}pub async fn tick() {}\n", 1, 13, "tick", Some(""))]
+#[case::bom_is_not_a_column_of_its_own("\u{feff}pub async fn tick() {}\n", 1, 14, "tick", None)]
 fn test_inline_module_of_mod_free_file_names_the_function(
     #[case] content: &str,
     #[case] line: usize,
@@ -528,6 +559,26 @@ fn macro_generated_fn_inside_a_fn_body_is_not_a_free_function() {
     };
     assert!(check_free_function(Some(&file), &item, in_main).is_err());
     assert!(check_free_function(Some(&file), &item, in_mod).is_ok());
+}
+
+/// R61-MR1-L2: a macro invocation in an `impl` / `trait` block generates an
+/// associated function, so its identifier is not a free function even when a
+/// free `tick` of the same name exists in the file.
+#[test]
+fn macro_generated_fn_in_an_impl_or_trait_block_is_not_a_free_function() {
+    let content = "macro_rules! job { ($n:ident) => { #[cron(\"0 * * * * *\")] pub async fn $n() {} } }\npub async fn tick() {}\nimpl S { job!(tick); }\ntrait T { job!(tick); }\n";
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("jobs.rs");
+    std::fs::write(&file, content).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let file = file.display().to_string();
+    let item: syn::ItemFn = syn::parse_quote!(
+        pub async fn tick() {}
+    );
+    let in_impl = name_position(content, 3, 0, "tick");
+    let in_trait = name_position(content, 4, 0, "tick");
+    assert!(check_free_function(Some(&file), &item, in_impl).is_err());
+    assert!(check_free_function(Some(&file), &item, in_trait).is_err());
 }
 
 /// R52-MR5-M1: a macro-generated function takes the module its invocation sits
