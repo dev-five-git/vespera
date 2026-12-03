@@ -335,3 +335,5 @@ mod tests;
 mod tests_deserialize;
 #[cfg(test)]
 mod tests_duplicate_maps;
+#[cfg(test)]
+mod tests_null_admission;
