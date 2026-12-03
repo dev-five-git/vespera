@@ -51,20 +51,20 @@ pub struct AutoRouterInput {
     pub merge: Option<Vec<syn::Path>>,
     /// `info` object fields (`description`, `summary`, `license`, ...).
     pub info: InfoArgs,
-    /// Hash of the macro arguments as written, before any environment
-    /// fallback (see `vespera_impl::invocation::invocation_tag`).
+    /// Hash of the macro arguments' token text (`TokenStream::to_string`, the
+    /// compiler's rendering rather than the source bytes), before any
+    /// environment fallback (see `vespera_impl::invocation::invocation_tag`).
+    /// Fixed FNV-1a, so the file names it feeds survive a toolchain upgrade
+    /// (R70-M5-L1).
     pub literal_hash: u64,
 }
 
 impl Parse for AutoRouterInput {
     #[allow(clippy::too_many_lines)]
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let literal_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            input.cursor().token_stream().to_string().hash(&mut hasher);
-            hasher.finish()
-        };
+        let literal_hash = crate::vespera_impl::stable_hash::stable_str_hash(
+            &input.cursor().token_stream().to_string(),
+        );
         let mut dir = None;
         let mut openapi = None;
         let mut title = None;

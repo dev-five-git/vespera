@@ -44,8 +44,8 @@ fn count_fn_declarations_counts_code_only(#[case] content: &str, #[case] expecte
 #[case::c_raw_string_backslash(r#"let p = cr"C:\"; gen!(list);"#, r#"let p = cr""; gen!(list);"#)]
 #[case::c_raw_string_hashes(r##"cr#"a"b"# x"##, "cr#\"\"# x")]
 #[case::ident_ending_in_c_is_not_a_prefix(r#"ncr"x" y"#, r#"ncr"" y"#)]
-fn strip_string_literals_reads_c_raw_strings(#[case] line: &str, #[case] expected: &str) {
-    assert_eq!(strip_string_literals(line), expected);
+fn code_only_reads_c_raw_strings(#[case] line: &str, #[case] expected: &str) {
+    assert_eq!(code_only(line), expected);
 }
 
 /// R63-MR2-L1: only free fns count as declarations of the handler. An impl

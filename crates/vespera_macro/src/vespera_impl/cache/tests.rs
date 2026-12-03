@@ -115,6 +115,16 @@ fn file_name_hashes_are_pinned_to_the_fixed_fnv1a_stream() {
     );
 }
 
+/// The literal-argument hash (R70-M5-L1) is this same fixed stream over the
+/// token text, so the pinned value covers the tag's file names too.
+#[test]
+fn literal_arguments_hash_is_pinned_to_the_fixed_fnv1a_stream() {
+    assert_eq!(
+        crate::vespera_impl::stable_hash::stable_str_hash("routes, title = \"T\""),
+        0x1223_e418_d56f_39bd
+    );
+}
+
 #[test]
 fn sidecar_matches_accepts_matching_fingerprint_without_hash_miss() {
     let dir = tempfile::TempDir::new().unwrap();

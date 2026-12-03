@@ -64,7 +64,7 @@ impl Hasher for StableHasher {
 }
 
 /// Hash of one string, the same byte stream `str::hash` feeds a hasher.
-pub(super) fn stable_str_hash(value: &str) -> u64 {
+pub fn stable_str_hash(value: &str) -> u64 {
     use std::hash::Hash as _;
     let mut hasher = StableHasher::new();
     value.hash(&mut hasher);

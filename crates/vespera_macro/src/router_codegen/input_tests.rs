@@ -969,3 +969,17 @@ fn declared_tags_keep_order_and_descriptionless_entries() {
 fn missing_comma_between_entries_is_a_compile_error(#[case] tokens: proc_macro2::TokenStream) {
     assert!(syn::parse2::<AutoRouterInput>(tokens).is_err());
 }
+
+/// R70-M5-L1: the literal hash is the fixed FNV-1a stream over the token text
+/// (not `DefaultHasher`), so the invocation tag's file names survive a
+/// toolchain upgrade.
+#[test]
+fn test_auto_router_input_literal_hash_is_fixed_fnv1a() {
+    let tokens = quote::quote!(title = "T");
+    let input: AutoRouterInput = syn::parse2(tokens).unwrap();
+    assert_eq!(
+        input.literal_hash,
+        crate::vespera_impl::stable_hash::stable_str_hash("title = \"T\"")
+    );
+    assert_eq!(input.literal_hash, 0x4d60_4300_8cfc_e633);
+}
