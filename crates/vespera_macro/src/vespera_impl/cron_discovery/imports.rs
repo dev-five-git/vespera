@@ -491,6 +491,10 @@ fn collect(
 ) {
     let foreign = root.is_some_and(|root| names_foreign_crate(root, scope));
     note_foreign_alias(tree, root.is_some(), foreign, scope, out);
+    // `use <root>::{self as cron};` binds a module (type namespace), not the
+    // macro: it takes the module-alias arms only, never the `cron` arms.
+    let module_self =
+        matches!(tree, syn::UseTree::Rename(rename) if rename.ident.unraw() == "self");
     let bound = match tree {
         syn::UseTree::Name(name) => Some(name.ident.unraw().to_string()),
         syn::UseTree::Rename(rename) => Some(rename.rename.unraw().to_string()),
@@ -520,7 +524,7 @@ fn collect(
             out.inherited_cron = from_parent_or_root;
         }
         syn::UseTree::Rename(rename)
-            if rename.rename.unraw() == "cron" && from_parent_or_root.is_some() =>
+            if !module_self && rename.rename.unraw() == "cron" && from_parent_or_root.is_some() =>
         {
             if rename.ident.unraw() == "cron" {
                 out.inherited_cron = from_parent_or_root;
@@ -543,7 +547,7 @@ fn collect(
                 from_root: from_parent_or_root == Some(true),
             });
         }
-        syn::UseTree::Rename(rename) if from_parent_or_root.is_some() => {
+        syn::UseTree::Rename(rename) if !module_self && from_parent_or_root.is_some() => {
             out.inherited_names.push(InheritedName {
                 source: rename.ident.unraw().to_string(),
                 local: rename.rename.unraw().to_string(),
@@ -558,7 +562,7 @@ fn collect(
         syn::UseTree::Name(name) if name.ident.unraw() == "cron" => {
             out.note_explicit_cron_path(root, depth, foreign, conditional);
         }
-        syn::UseTree::Rename(rename) if rename.rename.unraw() == "cron" => {
+        syn::UseTree::Rename(rename) if !module_self && rename.rename.unraw() == "cron" => {
             out.note_explicit_cron_path(root, depth, foreign, conditional);
         }
         // `use <root>::cron as job;`: recorded for any path with a root, and

@@ -132,8 +132,10 @@ impl ModuleTable {
 
     /// The call-path names and the predicates of the route file `segments`.
     fn resolve(&self, segments: &[String]) -> (Vec<String>, Vec<String>) {
-        // The rest of `segments` past the loaded run keep their own names and
-        // carry no predicates.
+        // The rest of `segments` past the loaded run keep their own names. They
+        // sit inside the loaded module (a file no `mod` names under a gated
+        // module is still that module's child), so they carry its predicates:
+        // a route file the walk cannot see is compiled out with its parent.
         let Some((depth, chains)) = self.loaded_chains(segments) else {
             return (segments.to_vec(), Vec::new());
         };
@@ -428,6 +430,13 @@ mod tests {
     #[case::path_without_stem("#[cfg(unix)] #[path = \"\"] mod admin;", &["admin"], &["unix"])]
     #[case::non_literal_path("#[cfg(unix)] #[path = concat!(\"a\", \".rs\")] mod admin;", &["admin"], &["unix"])]
     #[case::undeclared_module("mod other;", &["admin"], &[])]
+    // A file under a gated module that no `mod` names inherits the module's
+    // gate (R67-MR1-L1): it is a child of `admin`, which exists only under it.
+    #[case::undeclared_child_of_gated_module(
+        "#[cfg(feature = \"admin\")] mod admin;",
+        &["admin", "users"],
+        &["feature = \"admin\""]
+    )]
     // A `mod` inside an inline block loads `<dir>/<block>/<name>` (round-40
     // MR1-L1), under the block's own cfg chain as well as its own.
     #[case::inline_block_module("mod v1 { #[cfg(unix)] pub mod users; }", &["v1", "users"], &["unix"])]

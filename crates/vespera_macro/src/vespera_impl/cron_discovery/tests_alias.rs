@@ -709,3 +709,25 @@ fn renamed_vespera_dependency_names_the_cron_macro(
     };
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }
+
+/// R67-M5-L1: `use <root>::{self as cron};` binds a module named `cron` (the
+/// type namespace), not the `cron` macro, so it neither shadows a glob's
+/// `cron` nor makes a bare `#[cron]` vespera's.
+#[rstest]
+#[case::inherited_module_alias_keeps_the_glob_cron(
+    "use vespera::cron;\nmod jobs {\n    use super::{self as cron};\n    use super::*;\n    #[cron(\"1 * * * * *\")]\n    pub async fn tick() {}\n}\n",
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::vespera_module_alias_keeps_a_foreign_glob_cron(
+    "use other::*;\nuse vespera::{self as cron};\n#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+fn self_module_alias_named_cron_is_not_a_cron_import(
+    #[case] source: &str,
+    #[case] expected_rows: &[(&str, &str, &str)],
+) {
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_rows));
+}
