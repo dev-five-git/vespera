@@ -206,7 +206,11 @@ final class AsyncProxyResponses {
                 LOG.error("vespera: settling the async response failed", settleFailure);
                 return null;
             });
-            result.setResult(ProxyErrors.entity(500, "vespera: async response failed"));
+            // A settle that failed before completing the exchange still reports its 500 once;
+            // complete() is idempotent, and a result that was already set is not reported again.
+            if (result.setResult(ProxyErrors.entity(500, "vespera: async response failed"))) {
+                exchange.complete(500, response.panicked());
+            }
         } finally {
             admission.release();
         }

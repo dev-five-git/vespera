@@ -1124,7 +1124,8 @@ byte[] wireResponse = future.get();
 
 Always-complete contract: the future is **always** completed with a
 valid wire response, even on Rust panics or JNI conversion failures.
-You will never see a dangling future.
+You will never see a dangling future (except when the VM refuses the
+completing thread's attachment during VM shutdown, which no retry can fix).
 
 **Cancellation propagates to Rust.** When the future completes
 exceptionally — `future.cancel(..)`, `future.orTimeout(..)`, or your own

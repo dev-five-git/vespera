@@ -190,15 +190,58 @@ class AsyncAdmissionTest {
         DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
                 nativeResult, Runnable::run, admission, proxied(), exchange, "POST",
                 Long.MAX_VALUE);
-        nativeResult.complete(wire("created"));
-        ILoggingEvent error = errors(log).stream().findFirst()
+        List<ILoggingEvent> logged;
+        try {
+            nativeResult.complete(wire("created"));
+            logged = errors(log);
+        } finally {
+            releaseAsyncErrors(log);
+        }
+        ILoggingEvent error = logged.stream().findFirst()
                 .orElseThrow(() -> new AssertionError("the settle failure was dropped silently"));
-        releaseAsyncErrors(log);
 
         assertEquals("java.lang.AssertionError", error.getThrowableProxy().getClassName());
         assertEquals("rid-9", error.getMDCPropertyMap().get(VesperaProxyController.MDC_REQUEST_ID),
                 "the ERROR carries the request id");
         assertEquals(200, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertTrue(admission.tryAcquire(), "the permit is released once the settle failed");
+        assertFalse(admission.tryAcquire(), "and no second permit appeared");
+    }
+
+    /**
+     * R75-J2: a settle that throws before it completes the exchange still reports its
+     * 500 exactly once (one DispatchEvent), and the admitted permit is released.
+     */
+    @Test
+    void settleFailureBeforeTheExchangeCompletesIsReportedOnce() {
+        AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
+        assertTrue(admission.tryAcquire());
+        List<DispatchEvent> events = new java.util.ArrayList<>();
+        ProxyExchange exchange = new ProxyExchange(
+                LoggerFactory.getLogger(AsyncAdmissionTest.class), List.of(events::add), "POST",
+                "rid-9");
+        // getCause() throws while settle maps the failure, before settle completes the exchange.
+        IllegalStateException unmappable = new IllegalStateException("boom") {
+            @Override
+            public synchronized Throwable getCause() {
+                throw new AssertionError("cause boom");
+            }
+        };
+        ListAppender<ILoggingEvent> log = captureAsyncErrors();
+        CompletableFuture<byte[]> nativeResult = new CompletableFuture<>();
+
+        DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
+                nativeResult, Runnable::run, admission, proxied(), exchange, "POST",
+                Long.MAX_VALUE);
+        try {
+            nativeResult.completeExceptionally(unmappable);
+        } finally {
+            releaseAsyncErrors(log);
+        }
+
+        assertEquals(500, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertEquals(1, events.size(), "the failed settle reports its 500 exactly once");
+        assertEquals(500, events.get(0).status());
         assertTrue(admission.tryAcquire(), "the permit is released once the settle failed");
         assertFalse(admission.tryAcquire(), "and no second permit appeared");
     }
@@ -238,9 +281,13 @@ class AsyncAdmissionTest {
         DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
                 nativeResult, runsThenThrows, admission, proxied(), exchange(), "POST",
                 Long.MAX_VALUE);
-        nativeResult.complete(wire("created"));
-        List<ILoggingEvent> logged = errors(log);
-        releaseAsyncErrors(log);
+        List<ILoggingEvent> logged;
+        try {
+            nativeResult.complete(wire("created"));
+            logged = errors(log);
+        } finally {
+            releaseAsyncErrors(log);
+        }
 
         assertEquals(1, logged.size(), "the throw is reported once");
         assertEquals("java.lang.IllegalStateException",
