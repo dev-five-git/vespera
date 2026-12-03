@@ -14,9 +14,12 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -36,6 +39,12 @@ class AsyncAdmissionTest {
     private static ThreadPoolExecutor bounded(int threads, int queue) {
         return new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS,
                 new LinkedBlockingQueue<>(queue), new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    /** A pool with no queue: its admission capacity is exactly {@code threads}. */
+    private static ThreadPoolExecutor syncPool(int threads) {
+        return new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS,
+                new java.util.concurrent.SynchronousQueue<>(), new ThreadPoolExecutor.AbortPolicy());
     }
 
     private static ProxyServletResponse proxied() {
@@ -89,7 +98,8 @@ class AsyncAdmissionTest {
 
     @Test
     void executorRefusalAfterAdmissionBuildsTheExecutedResponseInline() {
-        AsyncAdmission admission = AsyncAdmission.of(bounded(1, 1));
+        // Capacity 1: a leaked permit is visible as a refused tryAcquire().
+        AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
         assertTrue(admission.tryAcquire());
         java.util.concurrent.Executor refusing = task -> {
             throw new RejectedExecutionException("full");
@@ -98,11 +108,76 @@ class AsyncAdmissionTest {
 
         DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
                 nativeResult, refusing, admission, proxied(), exchange(), "POST", Long.MAX_VALUE);
+        assertFalse(admission.tryAcquire(), "the permit is held until the dispatch settles");
         nativeResult.complete(wire("created"));
 
         ResponseEntity<?> entity = (ResponseEntity<?>) result.getResult();
         assertEquals(200, entity.getStatusCode().value(),
                 "the executed response is kept, not replaced by a 503");
         assertTrue(admission.tryAcquire(), "the admitted permit is released once settled");
+    }
+
+    /** R67-J1-M1: an Error from the executor settles the request and frees its permit. */
+    @Test
+    void executorErrorAfterAdmissionSettlesTheResultAndReleasesThePermit() {
+        AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
+        assertTrue(admission.tryAcquire());
+        java.util.concurrent.Executor oom = task -> {
+            throw new OutOfMemoryError("unable to create native thread");
+        };
+        CompletableFuture<byte[]> nativeResult = new CompletableFuture<>();
+
+        DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
+                nativeResult, oom, admission, proxied(), exchange(), "POST", Long.MAX_VALUE);
+        nativeResult.complete(wire("created"));
+
+        assertNotNull(result.getResult(), "the DeferredResult settles instead of hanging");
+        assertEquals(500, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertTrue(admission.tryAcquire(), "the permit is released after the Error");
+        assertFalse(admission.tryAcquire(), "and no second permit appeared");
+    }
+
+    /**
+     * R67-J1-M1: a queued task whose submitting call then threw an Error is
+     * claimed by the caller, so the build never runs a second time (no second
+     * release of the permit).
+     */
+    @Test
+    void queuedTaskAfterExecutorErrorDoesNotBuildOrReleaseTwice() {
+        AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
+        assertTrue(admission.tryAcquire());
+        AtomicReference<Runnable> queued = new AtomicReference<>();
+        java.util.concurrent.Executor queueThenThrow = task -> {
+            queued.set(task);
+            throw new OutOfMemoryError("unable to create native thread");
+        };
+        CompletableFuture<byte[]> nativeResult = new CompletableFuture<>();
+
+        DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
+                nativeResult, queueThenThrow, admission, proxied(), exchange(), "POST",
+                Long.MAX_VALUE);
+        nativeResult.complete(wire("created"));
+        queued.get().run();
+
+        assertEquals(500, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertTrue(admission.tryAcquire());
+        assertFalse(admission.tryAcquire(), "a double release would admit a second permit");
+    }
+
+    /** R67-J1-M1: a build that throws an Error still reports exactly one failure. */
+    @Test
+    void buildErrorIsReportedAsTheFailure() {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicInteger calls = new AtomicInteger();
+
+        AsyncProxyResponses.buildThenDone(() -> {
+            throw new AssertionError("boom");
+        }, (built, cause) -> {
+            calls.incrementAndGet();
+            failure.set(cause);
+        });
+
+        assertEquals(1, calls.get());
+        assertTrue(failure.get() instanceof AssertionError);
     }
 }

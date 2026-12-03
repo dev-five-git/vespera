@@ -231,8 +231,10 @@ public class VesperaBridgeAutoConfiguration {
                 // ASYNC request against this pool's capacity (max threads +
                 // queue, AsyncAdmission) BEFORE the Rust handler runs, so a
                 // saturated pool answers 503 without executing the request;
-                // an admitted completion is therefore never refused after
-                // execution.
+                // an admitted completion is not answered 503 for capacity: the
+                // permit is released inside the pool task, so a completion can
+                // still hit a full pool in that instant and is then built on
+                // the completing thread (AsyncProxyResponses.buildOn).
                 new ThreadPoolExecutor.AbortPolicy()));
     }
 
