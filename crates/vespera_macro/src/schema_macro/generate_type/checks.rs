@@ -311,6 +311,10 @@ mod tests {
             source,
             "UserPatch from crate::models::user::Model, partial = [\"role\"]",
         );
-        assert!(error.is_err(), "{error:?}");
+        let message = error.err().map(|err| err.to_string()).unwrap_or_default();
+        assert!(
+            message.contains("serde path `private` names an item private to its module"),
+            "{message}"
+        );
     }
 }

@@ -258,13 +258,15 @@ fn literal_kind(ty: &syn::Type) -> LiteralKind {
 /// equal text, or, for a float field, two numbers equal as f64 (`5.0` = `5`,
 /// `0.70` = `0.7`, `1e3` = `1000`), or, for a `Decimal`, the same decimal
 /// value spelled differently (R71-SMD-L1). A string or integer field compares as written.
+#[allow(clippy::float_cmp)]
 fn same_default_literal(documented: &str, value: &str, kind: LiteralKind) -> bool {
     documented == value
         || match kind {
             LiteralKind::Text => false,
+            // IEEE equality, so `-0.0` and `0.0` are one value (R74-SMD-L1).
             LiteralKind::Float => matches!(
                 (documented.parse::<f64>(), value.parse::<f64>()),
-                (Ok(a), Ok(b)) if a.total_cmp(&b).is_eq()
+                (Ok(a), Ok(b)) if a == b
             ),
             LiteralKind::Decimal => matches!(
                 (normalised_decimal(documented), normalised_decimal(value)),
