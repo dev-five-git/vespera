@@ -41,7 +41,7 @@ fn compiled_out_extern_crate_alias_does_not_shadow_an_import(#[case] source: &st
     let scope = module_scope(&segments("crate::models::user")).expect("scope");
     assert_eq!(
         scope.imports.get("sj"),
-        Some(&segments("crate::compat::json")),
+        Some(&vec![segments("crate::compat::json")]),
         "{:?}",
         scope.imports
     );

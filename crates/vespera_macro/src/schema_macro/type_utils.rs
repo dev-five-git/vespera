@@ -506,7 +506,7 @@ impl TypeResolver<'_> {
             return quote! { #ident #args };
         }
         if let Some(scope) = self.scope {
-            if let Some(import) = scope.imports.get(&name) {
+            if let Some(import) = scope.import_in(&name, Namespace::Type) {
                 if first_named(import) == Some("sea_orm")
                     && let Some(converted) = self.alias(&name, &segment.arguments, true)
                 {

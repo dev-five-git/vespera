@@ -169,7 +169,13 @@ macro_rules! m { () => {} }
 fn module_scope_collects_imports_locals_and_globs() {
     let (_dir, _guard) = temp_crate(&[("models/memo.rs", SCOPE_FILE)]);
     let scope = module_scope(&segs("crate::models::memo")).expect("scope");
-    let import = |name: &str| scope.imports.get(name).map(|p| p.join("::"));
+    let import = |name: &str| {
+        scope
+            .imports
+            .get(name)
+            .and_then(|paths| paths.last())
+            .map(|p| p.join("::"))
+    };
     assert_eq!(import("Map").as_deref(), Some("std::collections::HashMap"));
     assert_eq!(import("enums").as_deref(), Some("crate::models::enums"));
     assert_eq!(
@@ -227,8 +233,8 @@ fn use_self_rename_and_group_self() {
         "use super::b::{self as bee}; use crate::c::{self}; use self as _;",
     )]);
     let scope = module_scope(&segs("crate::a")).unwrap();
-    assert_eq!(scope.imports["bee"].join("::"), "crate::b");
-    assert_eq!(scope.imports["c"].join("::"), "crate::c");
+    assert_eq!(scope.imports["bee"][0].join("::"), "crate::b");
+    assert_eq!(scope.imports["c"][0].join("::"), "crate::c");
 }
 
 const RESOLVE_TREE: &[(&str, &str)] = &[
@@ -389,9 +395,9 @@ fn glob_private_names_are_visible_to_descendants() {
 fn cyclic_import_chain_terminates() {
     let (_dir, _guard) = temp_crate(&[("c.rs", "use foo::foo; use x::y as z; use z::w as x;")]);
     let scope = module_scope(&segs("crate::c")).unwrap();
-    assert_eq!(scope.imports["foo"].join("::"), "foo::foo");
-    assert_eq!(scope.imports["x"], segs("x::y::w"));
-    assert_eq!(scope.imports["z"], segs("x::y"));
+    assert_eq!(scope.imports["foo"][0].join("::"), "foo::foo");
+    assert_eq!(scope.imports["x"], vec![segs("x::y::w")]);
+    assert_eq!(scope.imports["z"], vec![segs("x::y")]);
 }
 
 /// A `#[cfg]`-dropped `#[path]` module twin is not descended into.

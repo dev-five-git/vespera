@@ -26,6 +26,7 @@ use quote::quote;
 use super::file_cache;
 
 mod declared;
+mod import_namespace;
 mod module_items;
 mod reroot;
 mod tokens;
@@ -550,8 +551,13 @@ pub fn unique_nested_struct(items: &[syn::Item], name: &str) -> Option<(String, 
 /// The names visible inside one module.
 #[derive(Debug, Default)]
 pub struct ModuleScope {
-    /// `use` imports: local name -> normalized path.
-    pub imports: HashMap<String, Vec<String>>,
+    /// `use` imports: local name -> the normalized path of every import of that
+    /// name, in source order. One name may import a struct and a fn (or a
+    /// module and a fn), one per namespace (R72-SM4-L1); [`Self::import_in`]
+    /// picks the one a namespace uses. The chained-import rerooting and the
+    /// glob heads read the last import of a name, so a name imported twice
+    /// through another import's head keeps the last one (a documented limit).
+    pub imports: HashMap<String, Vec<Vec<String>>>,
     /// Items defined in the module (types, fns, consts, statics, traits, mods).
     pub locals: HashSet<String>,
     /// The items a type / module path segment names (every item but the value
@@ -620,18 +626,24 @@ impl ModuleScope {
                 }
                 _ => continue,
             };
-            for (key, path) in added {
+            for (key, paths) in added {
                 // A private import is not nameable from outside its module
                 // either (`crate::models::Status` through `use enums::Status;`).
                 scope
                     .read_scopes
                     .entry(key.clone())
                     .or_insert_with(|| visibility::read_scope(vis, module_path));
-                scope.imports.insert(key, path);
+                scope.imports.entry(key).or_default().extend(paths);
             }
         }
         scope.reroot_chained_imports();
         scope
+    }
+
+    /// Records one import of `name`: a name may be imported more than once, in
+    /// different namespaces (R72-SM4-L1).
+    fn add_import(&mut self, name: String, path: Vec<String>) {
+        self.imports.entry(name).or_default().push(path);
     }
 
     fn collect_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, module: &[String]) {
@@ -646,13 +658,13 @@ impl ModuleScope {
                 if ident == "self" {
                     if let Some(last) = prefix.last().cloned() {
                         let path = normalize_use_path(prefix, module, &self.locals);
-                        self.imports.insert(last, path);
+                        self.add_import(last, path);
                     }
                 } else {
                     prefix.push(ident.clone());
                     let path = normalize_use_path(prefix, module, &self.locals);
                     prefix.pop();
-                    self.imports.insert(ident, path);
+                    self.add_import(ident, path);
                 }
             }
             syn::UseTree::Rename(rename) => {
@@ -661,12 +673,12 @@ impl ModuleScope {
                     let ident = ident_name(&rename.ident);
                     if ident == "self" {
                         let path = normalize_use_path(prefix, module, &self.locals);
-                        self.imports.insert(alias, path);
+                        self.add_import(alias, path);
                     } else {
                         prefix.push(ident);
                         let path = normalize_use_path(prefix, module, &self.locals);
                         prefix.pop();
-                        self.imports.insert(alias, path);
+                        self.add_import(alias, path);
                     }
                 }
             }
@@ -694,7 +706,7 @@ impl ModuleScope {
     /// The crate-wide path of `name`, named in `ns`, when this module (at
     /// `module_path`) imports it or defines it in that namespace.
     fn lookup(&self, name: &str, module_path: &[String], ns: Namespace) -> Option<Vec<String>> {
-        if let Some(import) = self.imports.get(name) {
+        if let Some(import) = self.import_in(name, ns) {
             return Some(import.clone());
         }
         self.defines(name, ns).then(|| {
@@ -941,3 +953,5 @@ mod tests;
 
 #[cfg(test)]
 mod tests_round71;
+#[cfg(test)]
+mod tests_round72;

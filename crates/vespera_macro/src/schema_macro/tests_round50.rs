@@ -40,9 +40,12 @@ fn extern_crate_alias_is_an_import_of_its_crate() {
     let scope = module_scope(&segments("crate::models::user")).expect("scope");
     assert_eq!(
         scope.imports.get("sj"),
-        Some(&vec!["serde_json".to_string()])
+        Some(&vec![vec!["serde_json".to_string()]])
     );
-    assert_eq!(scope.imports.get("me"), Some(&vec!["crate".to_string()]));
+    assert_eq!(
+        scope.imports.get("me"),
+        Some(&vec![vec!["crate".to_string()]])
+    );
     assert!(!scope.imports.contains_key("serde"), "{:?}", scope.imports);
     assert!(!scope.imports.contains_key("_"), "{:?}", scope.imports);
     // Private to `models::user`: a glob of another module cannot bring it in.
