@@ -95,6 +95,13 @@ describe('rewriteDocSamples', () => {
     )
   })
 
+  it('skips an empty participating capture', () => {
+    const patterns: [RegExp, 'VESPERA_VERSION'][] = [
+      [/v(\d*)/g, 'VESPERA_VERSION'],
+    ]
+    expect(rewriteDocSamples('v', V08, patterns)).toBe('v')
+  })
+
   it('rewrites only the first match of a non-global pattern and skips an empty capture', () => {
     const patterns: [RegExp, 'VESPERA_VERSION'][] = [
       [/x = "(\d)"/, 'VESPERA_VERSION'],

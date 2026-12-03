@@ -93,7 +93,7 @@ function replaceCapture(
   let last = 0
   for (const match of matches) {
     const span = match.indices?.[1]
-    if (!span) continue
+    if (!span || span[0] === span[1]) continue
     out += content.slice(last, span[0]) + value
     last = span[1]
   }
