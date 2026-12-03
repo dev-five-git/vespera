@@ -5,21 +5,32 @@ use std::path::Path;
 
 use crate::schema_macro::file_cache;
 
-/// A file under `src/bin/` is the root of a binary target, a crate of its own,
-/// not a module of this library: it is one only when it is the binary being
-/// built (`CARGO_BIN_NAME`) or the crate root declares `mod bin;`.
+/// A file that is a Cargo binary root is a crate of its own, not a module of
+/// the library: it is one only when it is the binary being built
+/// (`CARGO_BIN_NAME`) or the crate root declares `mod bin;`. Every file under
+/// `src/bin/` belongs to the binary named by its first component after `bin`
+/// (`bin/x.rs` -> `x`, `bin/tool/report.rs` -> `tool`). The package's own
+/// `src/main.rs` is the binary named after the package, and it is a root
+/// beside a `src/lib.rs` (a second root would join the library's `crate::`
+/// lookup).
 pub(super) fn is_other_binary_root(path: &Path, src_dir: &Path) -> bool {
     let names: Vec<&str> = path.strip_prefix(src_dir).map_or_else(
         |_| Vec::new(),
         |rest| rest.iter().filter_map(|part| part.to_str()).collect(),
     );
-    let target = match names.as_slice() {
-        ["bin", file] => Path::new(file).file_stem().and_then(|stem| stem.to_str()),
-        ["bin", dir, "main.rs"] => Some(*dir),
-        _ => return false,
-    };
     let built = crate::env_access::var("CARGO_BIN_NAME").ok();
-    built.as_deref() != target && !root_declares_bin(src_dir)
+    match names.as_slice() {
+        ["main.rs"] if src_dir.join("lib.rs").is_file() => {
+            let package = crate::env_access::var("CARGO_PKG_NAME").ok();
+            !(built.is_some() && built == package)
+        }
+        ["bin", file] => {
+            let target = Path::new(file).file_stem().and_then(|stem| stem.to_str());
+            built.as_deref() != target && !root_declares_bin(src_dir)
+        }
+        ["bin", dir, ..] => built.as_deref() != Some(*dir) && !root_declares_bin(src_dir),
+        _ => false,
+    }
 }
 
 /// Whether the crate root (`lib.rs`, else `main.rs`) of `src_dir` declares a
