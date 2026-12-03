@@ -520,7 +520,7 @@ impl Schema {
     ///
     /// Serialization only (deciding the `anyOf [.., {type: null}]` wrapper,
     /// which is always correct for a nullable schema): deserialization asks
-    /// the finer [`Schema::composition_admits_null`].
+    /// the finer [`Schema::composition_null_admission`].
     pub(super) fn composition_rejects_null(&self) -> bool {
         self.one_of.is_some()
             || self.all_of.is_some()
@@ -531,34 +531,68 @@ impl Schema {
                 .is_some_and(|members| !has_null_branch(members))
     }
 
-    /// Whether every composition keyword admits `null` — deciding whether a
-    /// deserialized `type: [T, "null"]` keeps its `null`: an `anyOf` with a
-    /// member that admits `null` (see [`admits_null`]), a `oneOf` with
-    /// exactly one such member and no `$ref` member (the other branches are
-    /// taken to reject `null`, the shape a nullable composition is written
-    /// in; two admitting branches make `oneOf` reject it, and a `$ref` may
-    /// admit `null` too, so it is no proof either), an `allOf` whose every
-    /// member admits `null`, and a `not` whose subschema provably rejects
-    /// `null` (see [`rejects_null`]).  A schema without composition keywords trivially
-    /// admits it.
-    pub(super) fn composition_admits_null(&self) -> bool {
-        self.any_of
+    /// Whether `null` validates against the composition keywords, as a
+    /// three-valued judgement (see [`NullAdmission`]).  Deciding whether a
+    /// deserialized `type: [T, "null"]` keeps its `null`: only `Admits` keeps
+    /// it (as `nullable`), `Rejects` drops it, and `Unknown` (a `$ref` that
+    /// cannot be resolved here is involved) keeps the type array as written.
+    /// A schema without composition keywords trivially admits it.
+    pub(super) fn composition_null_admission(&self) -> NullAdmission {
+        let any_of = self
+            .any_of
             .as_deref()
-            .is_none_or(|members| members.iter().any(admits_null))
-            && self.one_of.as_deref().is_none_or(|members| {
-                members.iter().filter(|m| admits_null(m)).count() == 1
-                    && !members.iter().any(member_mentions_ref)
-            })
-            && self
-                .all_of
-                .as_deref()
-                .is_none_or(|members| members.iter().all(admits_null))
-            && self.not.as_ref().is_none_or(rejects_null)
+            .map_or(NullAdmission::Admits, |members| {
+                NullAdmission::any(members.iter().map(member_null_admission))
+            });
+        let one_of = self
+            .one_of
+            .as_deref()
+            .map_or(NullAdmission::Admits, |members| {
+                NullAdmission::one_of(members.iter().map(member_null_admission))
+            });
+        let all_of = self
+            .all_of
+            .as_deref()
+            .map_or(NullAdmission::Admits, |members| {
+                NullAdmission::all(members.iter().map(member_null_admission))
+            });
+        let not = self.not.as_ref().map_or(NullAdmission::Admits, |member| {
+            member_null_admission(member).negate()
+        });
+        NullAdmission::all([any_of, one_of, all_of, not])
+    }
+
+    /// Whether `null` validates against this inline schema as a whole: its
+    /// `nullable`, `type`, `enum`, its own `$ref` (not resolvable here) and
+    /// its composition keywords, all ANDed.
+    fn null_admission(&self) -> NullAdmission {
+        if self.nullable == Some(true) {
+            return NullAdmission::Admits;
+        }
+        let type_admission = match self.schema_type {
+            None | Some(SchemaType::Null) => NullAdmission::Admits,
+            Some(_) => NullAdmission::Rejects,
+        };
+        let enum_admission = match &self.r#enum {
+            Some(values) if !values.contains(&serde_json::Value::Null) => NullAdmission::Rejects,
+            _ => NullAdmission::Admits,
+        };
+        let reference = if self.ref_path.is_some() {
+            NullAdmission::Unknown
+        } else {
+            NullAdmission::Admits
+        };
+        NullAdmission::all([
+            type_admission,
+            enum_admission,
+            reference,
+            self.composition_null_admission(),
+        ])
     }
 
     /// Whether a `$ref` sits in this schema's own composition keywords, at
     /// any depth (`allOf` / `anyOf` / `oneOf` / `not`, nested or not).  Such a
-    /// `$ref` cannot be resolved here, so [`composition_admits_null`] is not
+    /// `$ref` cannot be resolved here, so [`composition_null_admission`] is not
     /// provable for it.
     pub(super) fn composition_mentions_ref(&self) -> bool {
         [
@@ -583,24 +617,78 @@ fn member_mentions_ref(member: &SchemaRef) -> bool {
     }
 }
 
-/// Whether the composition member `member` admits `null`: an inline
-/// `{type: null}`, a nullable schema (`type: [T, "null"]`, a nullable
-/// `$ref`), or a type-less, `$ref`-less schema whose `enum` (if any) names
-/// `null` and whose own composition admits it (`{}` included).  A plain
-/// `$ref` is not resolvable here and counts as rejecting `null`.
-fn admits_null(member: &SchemaRef) -> bool {
-    let SchemaRef::Inline(schema) = member else {
-        return false;
-    };
-    schema.nullable == Some(true)
-        || schema.schema_type == Some(SchemaType::Null)
-        || (schema.schema_type.is_none()
-            && schema.ref_path.is_none()
-            && schema
-                .r#enum
-                .as_ref()
-                .is_none_or(|values| values.contains(&serde_json::Value::Null))
-            && schema.composition_admits_null())
+/// Whether `null` validates against a composition member, as far as it is
+/// provable here: a plain `$ref` is not resolvable and is [`NullAdmission::Unknown`].
+fn member_null_admission(member: &SchemaRef) -> NullAdmission {
+    match member {
+        SchemaRef::Inline(schema) => schema.null_admission(),
+        SchemaRef::Ref(_) => NullAdmission::Unknown,
+    }
+}
+
+/// Whether `null` validates against a schema, judged without resolving `$ref`s.
+/// `Admits` / `Rejects` are proofs; `Unknown` covers what this cannot decide
+/// (a `$ref`), and is never treated as either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NullAdmission {
+    Admits,
+    Rejects,
+    Unknown,
+}
+
+impl NullAdmission {
+    /// Every member must admit (`allOf`, and the conjunction of keywords):
+    /// one rejecting member rejects, otherwise any unknown member makes it
+    /// unknown, and an empty set admits.
+    fn all(items: impl IntoIterator<Item = Self>) -> Self {
+        let items: Vec<Self> = items.into_iter().collect();
+        if items.contains(&Self::Rejects) {
+            Self::Rejects
+        } else if items.contains(&Self::Unknown) {
+            Self::Unknown
+        } else {
+            Self::Admits
+        }
+    }
+
+    /// Some member must admit (`anyOf`): one proven admit admits, all
+    /// rejecting rejects (an empty set rejects), otherwise unknown.
+    fn any(items: impl IntoIterator<Item = Self>) -> Self {
+        let items: Vec<Self> = items.into_iter().collect();
+        if items.contains(&Self::Admits) {
+            Self::Admits
+        } else if items.iter().all(|item| *item == Self::Rejects) {
+            Self::Rejects
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Exactly one member must admit (`oneOf`).  Two proven admits reject
+    /// (the count is at least two whatever the unknown members do); with an
+    /// unknown member and fewer than two admits the outcome is unknown.
+    fn one_of(items: impl IntoIterator<Item = Self>) -> Self {
+        let items: Vec<Self> = items.into_iter().collect();
+        let admits = items.iter().filter(|item| **item == Self::Admits).count();
+        if admits >= 2 {
+            Self::Rejects
+        } else if items.contains(&Self::Unknown) {
+            Self::Unknown
+        } else if admits == 1 {
+            Self::Admits
+        } else {
+            Self::Rejects
+        }
+    }
+
+    /// `not`: the negation, unknown stays unknown.
+    fn negate(self) -> Self {
+        match self {
+            Self::Admits => Self::Rejects,
+            Self::Rejects => Self::Admits,
+            Self::Unknown => Self::Unknown,
+        }
+    }
 }
 
 /// `{type: null}` (inline).
@@ -611,41 +699,6 @@ fn is_null_schema(member: &SchemaRef) -> bool {
 /// Whether one of `members` is `{type: null}`.
 fn has_null_branch(members: &[SchemaRef]) -> bool {
     members.iter().any(is_null_schema)
-}
-
-/// Whether `schema` provably rejects `null`: an inline, non-nullable schema
-/// with a non-`null` `type` or an `enum` without `null`, an `allOf` with one
-/// rejecting member, an `anyOf` / `oneOf` whose members all reject (a `oneOf`
-/// with no admitting member rejects too), or a `not` whose subschema admits
-/// `null`.  The recursion follows inline members only (a `$ref` is never
-/// followed), so it is bounded by the document's nesting.  A `$ref` (not
-/// resolvable here) and anything else is not provable.
-fn rejects_null(schema: &SchemaRef) -> bool {
-    let SchemaRef::Inline(schema) = schema else {
-        return false;
-    };
-    schema.nullable != Some(true)
-        && (schema
-            .schema_type
-            .as_ref()
-            .is_some_and(|ty| *ty != SchemaType::Null)
-            || schema
-                .r#enum
-                .as_ref()
-                .is_some_and(|values| !values.contains(&serde_json::Value::Null))
-            || schema
-                .all_of
-                .as_deref()
-                .is_some_and(|members| members.iter().any(rejects_null))
-            || schema
-                .any_of
-                .as_deref()
-                .is_some_and(|members| members.iter().all(rejects_null))
-            || schema
-                .one_of
-                .as_deref()
-                .is_some_and(|members| members.iter().all(rejects_null))
-            || schema.not.as_ref().is_some_and(admits_null))
 }
 
 impl Serialize for Schema {

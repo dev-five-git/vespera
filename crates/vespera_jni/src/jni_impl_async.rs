@@ -499,14 +499,17 @@ mod tests {
         assert!(header.contains(r#""panicked":"true""#), "{header}");
     }
 
-    /// A missing runtime answers the runtime-unavailable wire, and its status
-    /// is pinned to the literal `500` (the runtime could not be built; the
-    /// `503` after a shutdown is pinned by `shutdown_tests`).
+    /// An unscheduled `Ok(false)` (no runtime) answers the runtime-unavailable
+    /// wire through `unscheduled_wire`, and while the runtime is not shut down
+    /// that wire is the literal `500` (the runtime could not be built; the
+    /// `503` after a shutdown is pinned by `shutdown_tests`).  This does NOT
+    /// exercise the `runtime()`-is-`None` branch inside `dispatch0` itself:
+    /// that needs a live JVM and a missing runtime, which no unit test here has.
     ///
     /// Other unit tests of this binary shut the shared runtime down, so this
     /// runs in a child process where nothing has shut it down yet.
     #[test]
-    fn a_missing_runtime_answers_the_unavailable_wire() {
+    fn an_unscheduled_ok_answers_the_unavailable_wire_while_open() {
         const CHILD_ENV: &str = "VESPERA_JNI_ASYNC_MISSING_RUNTIME_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
             let output = std::process::Command::new(
@@ -514,7 +517,7 @@ mod tests {
             )
             .args([
                 "--exact",
-                "jni_impl::async_dispatch::tests::a_missing_runtime_answers_the_unavailable_wire",
+                "jni_impl::async_dispatch::tests::an_unscheduled_ok_answers_the_unavailable_wire_while_open",
                 "--nocapture",
             ])
             .env(CHILD_ENV, "1")
