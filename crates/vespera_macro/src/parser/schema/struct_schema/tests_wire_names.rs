@@ -260,3 +260,32 @@ fn opaque_member_carrying_the_tag_key_leaves_it_unconstrained(
         "{name}: {schema}"
     );
 }
+
+/// A known required member and an opaque member both carry the tag key: the
+/// known member writes `kind: u8`, and the opaque one may write its own value
+/// after it (a reader keeps the last). The key is the union of the two, so it
+/// stays unconstrained (`{}`) and required, whichever member is merged first
+/// (R67-P3-L1).
+#[test]
+fn known_and_opaque_members_carrying_the_tag_key_leave_it_unconstrained() {
+    let item: syn::ItemStruct = syn::parse_str(
+        r#"#[serde(tag = "kind")] struct Ev { id: u32, #[serde(flatten)] meta: Meta, #[serde(flatten)] inner: Inner }"#,
+    )
+    .unwrap();
+    let known = HashSet::from(["Meta".to_string(), "Inner".to_string()]);
+    let defs = HashMap::from([
+        ("Meta".to_string(), "struct Meta { kind: u8 }".to_string()),
+        (
+            "Inner".to_string(),
+            r#"#[serde(tag = "type")] enum Inner { A { x: u8 } }"#.to_string(),
+        ),
+    ]);
+    let schema = serde_json::to_value(parse_struct_to_schema(&item, &known, &defs)).unwrap();
+    let object = &schema["allOf"][0];
+    assert_eq!(object["required"][0], serde_json::json!("kind"), "{schema}");
+    assert_eq!(
+        object["properties"]["kind"],
+        serde_json::json!({}),
+        "{schema}"
+    );
+}

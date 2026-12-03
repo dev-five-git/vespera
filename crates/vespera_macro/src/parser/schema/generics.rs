@@ -421,12 +421,15 @@ struct Subst<'a> {
 }
 
 impl Subst<'_> {
-    /// The trait a projection `param::projection` is qualified by.
+    /// The trait a projection `param::projection` is qualified by. `pinned`
+    /// (a `projection = ..` binding names it) makes a projection only unknown
+    /// bounds could declare fine: the binding is the answer, not a trait.
     fn projection_trait(
         &self,
         index: usize,
         param: &syn::Ident,
         projection: &syn::Ident,
+        pinned: bool,
     ) -> Option<Cow<'_, syn::Path>> {
         let bounds = self.bounds.get(index)?;
         match bound_of_projection(bounds, param, projection) {
@@ -434,7 +437,7 @@ impl Subst<'_> {
             Ok(Pick::Root(root)) => Some(Cow::Owned(root)),
             Ok(Pick::Undeclared) => None,
             Ok(Pick::Unknown) => {
-                if self.strict {
+                if self.strict && !pinned {
                     self.ambiguous
                         .borrow_mut()
                         .get_or_insert_with(|| projection_error(bounds, param, projection, false));
@@ -582,10 +585,16 @@ impl Subst<'_> {
     /// reads it as any value.
     fn projection(&self, index: usize, concrete: &Type, path: &syn::Path) -> Type {
         let projection = &path.segments[1].ident;
-        let trait_path = self.projection_trait(index, &path.segments[0].ident, projection);
-        if path.segments.len() == 2
-            && let Some(binding) = self.binding_in(index, projection)
-        {
+        let binding = (path.segments.len() == 2)
+            .then(|| self.binding_in(index, projection))
+            .flatten();
+        let trait_path = self.projection_trait(
+            index,
+            &path.segments[0].ident,
+            projection,
+            binding.is_some(),
+        );
+        if let Some(binding) = binding {
             return self.binding_of(index, projection, &binding);
         }
         let Some(trait_path) = trait_path.map(|bound| self.path(&bound)) else {

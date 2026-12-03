@@ -81,16 +81,21 @@ fn crate_wide_lookup_reads_a_raw_alias_declaration() {
 /// Cargo's binary roots under `src/bin/` are separate crates: a same-named
 /// alias there does not join the library's lookup. The binary being built
 /// (`CARGO_BIN_NAME`) keeps its own, and a crate root declaring `mod bin;`
-/// makes `src/bin/` part of the crate.
+/// makes `src/bin/` part of the crate. A file in a binary's subdirectory
+/// (`bin/tool/report.rs`) belongs to the binary named by the directory
+/// (R67-P1-M1).
 #[rstest]
-#[case::other_binary_skipped("bin/admin.rs", "other", "", 1)]
-#[case::built_binary_kept("bin/admin.rs", "admin", "", 2)]
-#[case::other_binary_main_skipped("bin/admin/main.rs", "other", "", 1)]
-#[case::built_binary_main_kept("bin/admin/main.rs", "admin", "", 2)]
-#[case::declared_bin_module_kept("bin/admin.rs", "other", "mod bin;", 2)]
+#[case::other_binary_skipped("bin/admin.rs", Some("other"), "", 1)]
+#[case::built_binary_kept("bin/admin.rs", Some("admin"), "", 2)]
+#[case::other_binary_main_skipped("bin/admin/main.rs", Some("other"), "", 1)]
+#[case::built_binary_main_kept("bin/admin/main.rs", Some("admin"), "", 2)]
+#[case::other_binary_module_skipped("bin/tool/report.rs", Some("other"), "", 1)]
+#[case::built_binary_module_kept("bin/tool/report.rs", Some("tool"), "", 2)]
+#[case::library_build_module_skipped("bin/tool/report.rs", None, "", 1)]
+#[case::declared_bin_module_kept("bin/admin.rs", Some("other"), "mod bin;", 2)]
 fn crate_wide_lookup_skips_other_binary_roots(
     #[case] bin_file: &str,
-    #[case] built: &str,
+    #[case] built: Option<&str>,
     #[case] lib_rs: &str,
     #[case] expected: usize,
 ) {
@@ -105,8 +110,50 @@ fn crate_wide_lookup_skips_other_binary_roots(
     )
     .unwrap();
     std::fs::write(src.join("lib.rs"), lib_rs).unwrap();
-    let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", built);
+    let _bin = built.map_or_else(
+        || crate::env_access::test_env::remove_var("CARGO_BIN_NAME"),
+        |name| crate::env_access::test_env::set_var("CARGO_BIN_NAME", name),
+    );
     let found = scan_src_definitions(src, "ApiResult");
-    assert_eq!(found.len(), expected, "{bin_file} {built} {lib_rs}");
+    assert_eq!(found.len(), expected, "{bin_file} {built:?} {lib_rs}");
+    assert!(found.iter().any(|def| def.file.ends_with("api.rs")));
+}
+
+/// Beside a `src/lib.rs`, `src/main.rs` is the package's own binary crate (named
+/// after the package): its alias does not join the library's `crate::` lookup,
+/// and only the build of that binary keeps it. A crate with no library keeps
+/// its `main.rs` as the crate root (R67-P1-L1).
+#[rstest]
+#[case::library_build_skips_main(true, None, 1)]
+#[case::other_binary_skips_main(true, Some("other"), 1)]
+#[case::own_binary_keeps_main(true, Some("vespera_app"), 2)]
+#[case::main_only_crate_keeps_main(false, None, 2)]
+fn crate_wide_lookup_skips_main_beside_lib(
+    #[case] has_lib: bool,
+    #[case] built: Option<&str>,
+    #[case] expected: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(
+        src.join("main.rs"),
+        "pub type ApiResult<T> = Result<T, CliError>;",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("api.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, ApiErr>;",
+    )
+    .unwrap();
+    if has_lib {
+        std::fs::write(src.join("lib.rs"), "").unwrap();
+    }
+    let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "vespera_app");
+    let _bin = built.map_or_else(
+        || crate::env_access::test_env::remove_var("CARGO_BIN_NAME"),
+        |name| crate::env_access::test_env::set_var("CARGO_BIN_NAME", name),
+    );
+    let found = scan_src_definitions(src, "ApiResult");
+    assert_eq!(found.len(), expected, "{has_lib} {built:?}");
     assert!(found.iter().any(|def| def.file.ends_with("api.rs")));
 }

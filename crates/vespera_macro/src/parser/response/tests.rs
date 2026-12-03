@@ -176,7 +176,7 @@ fn assert_schema_matches(schema_ref: &SchemaRef, expected: &ExpectedSchema) {
         Some(ExpectedResponse { status: "400", schema: ExpectedSchema { schema_type: SchemaType::String, nullable: false, items_schema_type: None } }),
         None
     )]
-// Non-Result: StatusCode alone → no content (covers line 155)
+// Non-Result: StatusCode alone → no content
 #[case("-> StatusCode", None, None, None)]
 // Non-Result: Json<T> wrapper → unwraps to T
 #[case(
@@ -305,7 +305,7 @@ fn response_content_type_matches_body_kind(
 
 #[test]
 fn test_extract_result_types_non_path_non_ref() {
-    // Test line 43: type that's neither Path nor Reference returns None
+    // A type that is neither a Path nor a Reference returns None
     // Tuple type is neither Path nor Reference
     let ty: syn::Type = syn::parse_str("(i32, String)").unwrap();
     let result = extract_result_types(&ty);
@@ -324,18 +324,16 @@ fn test_extract_result_types_non_path_non_ref() {
 
 #[test]
 fn test_extract_result_types_ref_to_non_path() {
-    // Test line 43: &(Tuple) - Reference to non-Path type
-    // Tests: else branch
+    // &(Tuple): a Reference to a non-Path type
     let ty: syn::Type = syn::parse_str("&(i32, String)").unwrap();
     let result = extract_result_types(&ty);
-    // The Reference's elem is a Tuple, not a Path, so line 39 condition fails
-    // Falls through to line 43
+    // The Reference's elem is a Tuple, not a Path, so the Path arm does not match
     assert!(result.is_none());
 }
 
 #[test]
 fn test_extract_result_types_empty_path_segments() {
-    // Test line 48: path.segments.is_empty() returns None
+    // An empty path (no segments) returns None
     // Create a Type::Path programmatically with empty segments
     use syn::punctuated::Punctuated;
 
@@ -351,15 +349,12 @@ fn test_extract_result_types_empty_path_segments() {
 
     // Tests: path.segments.is_empty() is true
     let result = extract_result_types(&ty);
-    assert!(
-        result.is_none(),
-        "Empty path segments should return None (line 48)"
-    );
+    assert!(result.is_none(), "Empty path segments should return None");
 }
 
 #[test]
 fn test_extract_result_types_empty_path_via_reference() {
-    // Test line 48 via reference path: &Type::Path with empty segments
+    // The same empty path behind a reference
     use syn::punctuated::Punctuated;
 
     // Create inner Type::Path with empty segments
@@ -386,7 +381,7 @@ fn test_extract_result_types_empty_path_via_reference() {
     let result = extract_result_types(&ty);
     assert!(
         result.is_none(),
-        "Empty path segments via reference should return None (line 48)"
+        "Empty path segments via reference should return None"
     );
 }
 
@@ -457,7 +452,7 @@ fn test_unwrap_json_with_json() {
 
 #[test]
 fn test_parse_return_type_tuple() {
-    // Test parse_return_type with tuple type (exercises line 43 via extract_result_types)
+    // Test parse_return_type with tuple type (via extract_result_types)
     let known_schemas = HashSet::new();
     let struct_definitions = HashMap::new();
     let return_type = parse_return_type_str("-> (i32, String)");
@@ -471,7 +466,7 @@ fn test_parse_return_type_tuple() {
 
 #[test]
 fn test_extract_ok_payload_and_headers_tuple_without_headermap() {
-    // Test line 95: tuple without HeaderMap returns None for headers
+    // A tuple without HeaderMap returns None for headers
     let ty: syn::Type = syn::parse_str("(StatusCode, String)").unwrap();
     let (payload, headers) = extract_ok_payload_and_headers(&ty);
     let payload = payload.expect("body payload");
@@ -484,13 +479,13 @@ fn test_extract_ok_payload_and_headers_tuple_without_headermap() {
         type_path.path.segments.last().unwrap().ident.to_string(),
         "String"
     );
-    // Headers should be None (no HeaderMap in tuple) - this is line 95
+    // Headers should be None (no HeaderMap in tuple)
     assert!(headers.is_none());
 }
 
 #[test]
 fn test_parse_return_type_result_with_ok_tuple_no_headermap() {
-    // Test line 95 via full parse_return_type: Result<(StatusCode, Json<T>), E>
+    // Via full parse_return_type: Result<(StatusCode, Json<T>), E>
     let known_schemas = HashSet::new();
     let struct_definitions = HashMap::new();
     let return_type = parse_return_type_str("-> Result<(StatusCode, Json<String>), String>");

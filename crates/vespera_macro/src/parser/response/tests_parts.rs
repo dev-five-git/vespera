@@ -222,10 +222,10 @@ fn grouped_return_type_documents_its_wrapped_body() {
     );
 }
 
-/// A nested `Result` whose `Ok` side is `()` answers an empty success: its
-/// error type is still documented as the `400` body, with no `200` content.
+/// A nested `Result` whose `Ok` side is `()` keeps the outer `Ok` body on `200`:
+/// its error type is documented as the `400` body.
 #[test]
-fn err_nested_result_with_unit_ok_documents_no_success_body() {
+fn err_nested_result_with_unit_ok_keeps_outer_ok_body() {
     let sig: syn::Signature =
         syn::parse_str("fn handler() -> Result<i32, Result<(), AppError>>").unwrap();
     let known: HashSet<&str> = HashSet::from(["AppError"]);

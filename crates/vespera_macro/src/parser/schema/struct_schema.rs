@@ -324,7 +324,11 @@ pub fn single_emitted_field<'a>(
 /// the tag alone: the placeholder stays, and the member's own schema joins it
 /// (`anyOf`) for the `Some` case. An OPAQUE member (a flattened enum, or a type
 /// whose keys are unknown) may write the key itself, so the key is left
-/// unconstrained rather than documented as the placeholder alone.
+/// unconstrained rather than documented as the placeholder alone. That holds
+/// beside a known required member that also carries the key: a reader keeps
+/// the last value written, which is the known member's `u8` or the opaque
+/// member's own value, so the key's union is unconstrained (`{}`, which
+/// subsumes the known member's schema; the merge keeps this entry first).
 fn insert_tag_key(fields: &mut NamedFields, tag: String, serde_name: &str) {
     let placeholder = || {
         SchemaRef::Inline(Box::new(Schema {

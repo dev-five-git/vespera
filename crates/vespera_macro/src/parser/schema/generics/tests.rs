@@ -134,6 +134,25 @@ fn projection_keeps_call_site_argument_names() {
     assert_eq!(tokens(&substituted), tokens(&expected));
 }
 
+/// A binding (`Tr<Out = u8>`) pins the projection even when another bound is
+/// a trait the derive cannot see (`Other`): rustc accepts the struct, so no
+/// strict "no bound declares `Out`" error is recorded (R67-P2-1).
+#[test]
+fn binding_pins_a_projection_beside_an_unknown_bound() {
+    let item: syn::ItemStruct =
+        syn::parse_str("struct Wrap<T: Tr<Out = u8> + Other> { x: T::Out }").unwrap();
+    let ty: Type = syn::parse_str("T::Out").unwrap();
+    let concrete: Type = syn::parse_str("Foo").unwrap();
+    let (substituted, error) = substitute_checked(
+        &ty,
+        &["T".to_string()],
+        &[&concrete],
+        &parameter_bounds(&item.generics),
+    );
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(tokens(&substituted), "u8");
+}
+
 #[test]
 fn parameter_bounds_reads_inline_and_where_bounds() {
     // A lifetime bound before the trait, a `?Sized` bound, and a where
