@@ -111,7 +111,10 @@ pub(super) fn generate_sea_orm_default_attrs_in(
             // The serde default is this literal, so an unconditional documented
             // value that differs would advertise a default serde does not fill
             // (R65-SMD-L1): a compile error at the field, and no serde default.
-            if documented_default(original_attrs).is_some_and(|documented| documented != *value) {
+            let float = is_float_type(original_ty);
+            if documented_default(original_attrs)
+                .is_some_and(|documented| !same_default_literal(&documented, value, float))
+            {
                 default_functions.push(
                     syn::Error::new_spanned(
                         original_ty,
@@ -200,6 +203,23 @@ pub(super) fn generate_sea_orm_default_attrs_in(
 /// The value an unconditional `#[schema(default = X)]` of a field documents, as
 /// text: a string literal's value, else the expression's tokens. `None` without
 /// one (a bare `#[schema(default)]` documents the serde default instead).
+/// Whether the documented and the SeaORM literal name one value (R67-SM1-L1):
+/// equal text, or, for a float field, two numbers equal as f64 (`5.0` = `5`,
+/// `0.70` = `0.7`, `1e3` = `1000`). A string or integer field compares as written.
+fn same_default_literal(documented: &str, value: &str, float: bool) -> bool {
+    documented == value
+        || (float
+            && matches!(
+                (documented.parse::<f64>(), value.parse::<f64>()),
+                (Ok(a), Ok(b)) if a == b
+            ))
+}
+
+/// Whether `ty` is the primitive `f32` or `f64`.
+fn is_float_type(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Path(path) if path.path.is_ident("f32") || path.path.is_ident("f64"))
+}
+
 fn documented_default(attrs: &[syn::Attribute]) -> Option<String> {
     attrs
         .iter()
