@@ -324,7 +324,8 @@ vespera!(
 - Compile errors: unknown scheme, `oauth2` without `flows`, missing flow URL,
   a scope no flow of that `oauth2` scheme declares.
 - Runtime (feature `inprocess`): `principal.require_scopes(&["read:users"])?`
-  → `403` + `WWW-Authenticate: Bearer error="insufficient_scope"`.
+  → `403` + `WWW-Authenticate: Bearer error="insufficient_scope", scope="read:users"`
+  (the `scope` parameter lists the required scopes, RFC 6750 §3).
 
 ---
 
