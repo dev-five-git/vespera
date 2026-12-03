@@ -242,3 +242,31 @@ fn err_nested_result_with_unit_ok_documents_no_success_body() {
         serde_json::json!({"$ref": "#/components/schemas/AppError"})
     );
 }
+
+/// A nested `Result` whose body is the first body on its success status
+/// (`Result<(), Result<Json<User>, AppError>>`: the `()` success is empty) takes
+/// the nested `Ok` body as the `200` content.
+#[test]
+fn err_nested_result_fills_an_empty_success_body() {
+    let sig: syn::Signature =
+        syn::parse_str("fn handler() -> Result<(), Result<Json<User>, AppError>>").unwrap();
+    let known: HashSet<&str> = HashSet::from(["User", "AppError"]);
+    let defs: HashMap<&str, &str> = HashMap::from([
+        ("User", "pub struct User { pub id: i32 }"),
+        ("AppError", "pub struct AppError { pub msg: String }"),
+    ]);
+    let responses = parse_return_type(&sig.output, &known, &defs);
+    let ok = serde_json::to_value(
+        &responses["200"].content.as_ref().expect("200 body")["application/json"].schema,
+    )
+    .unwrap();
+    assert_eq!(ok, serde_json::json!({"$ref": "#/components/schemas/User"}));
+    let error = serde_json::to_value(
+        &responses["400"].content.as_ref().expect("400 body")["application/json"].schema,
+    )
+    .unwrap();
+    assert_eq!(
+        error,
+        serde_json::json!({"$ref": "#/components/schemas/AppError"})
+    );
+}
