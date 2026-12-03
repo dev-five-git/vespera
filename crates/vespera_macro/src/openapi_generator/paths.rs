@@ -625,10 +625,7 @@ fn parallel_filter_map_on<T: Sync, R: Send>(
         // A worker's error was built under the forced fallback, so its span is
         // a fallback span. `run_parallel` has dropped its guard by now: rebuild
         // it on a call-site span that `to_compile_error()` accepts.
-        Ok(Err(error)) => Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            error.to_string(),
-        )),
+        Ok(Err(error)) => Err(worker_error(&error)),
         Err(message) => Err(worker_panic_error(&message)),
     }
 }
@@ -715,6 +712,18 @@ fn worker_panic_error(message: &str) -> syn::Error {
         proc_macro2::Span::call_site(),
         format!("vespera: parallel OpenAPI worker failed: {message}"),
     )
+}
+
+/// Rebuilds a worker's own error on a call-site span. Must run with the
+/// fallback no longer forced: the worker built `error` under the forced
+/// fallback, so its span is a fallback span.
+fn worker_error(error: &syn::Error) -> syn::Error {
+    #[cfg(test)]
+    assert!(
+        !FallbackGuard::is_forced(),
+        "worker error rebuilt while the fallback is forced"
+    );
+    syn::Error::new(proc_macro2::Span::call_site(), error.to_string())
 }
 
 #[cfg(test)]

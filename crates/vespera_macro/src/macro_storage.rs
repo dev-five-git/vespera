@@ -401,7 +401,8 @@ fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
 /// of `#`s) as `(open_end, close_start, end)`: `chars[..open_end]` is the
 /// opening quote, `chars[close_start..end]` the closing one, and the body
 /// between them is dropped. An unterminated literal runs to the end of the
-/// line (nothing after its opening quote is kept).
+/// text, newlines included (rustc reads it the same way and rejects the file;
+/// nothing after its opening quote is kept).
 fn string_literal_span(chars: &[char], start: usize) -> Option<(usize, usize, usize)> {
     let (open_end, hashes) = match chars.get(start)? {
         '"' => (start + 1, None),

@@ -141,13 +141,15 @@ pub use vespera_macro::MultipartFeatureDisabled as Multipart;
 /// The derive macro auto-implements this trait, which is intentionally
 /// empty — it carries no methods.  Its purpose is to anchor the
 /// compile-time leaf-type assertions emitted by `#[derive(Schema)]`:
-/// for every field whose type is not a builtin OpenAPI primitive,
-/// not `serde_json::Value`, and not marked `#[schema(any)]`, the
+/// for every named field of a struct whose type is not a builtin OpenAPI
+/// primitive, not `serde_json::Value`, and not marked `#[schema(any)]`, the
 /// derive emits a `T: ::vespera::Schema` bound assertion against the
 /// field's leaf type.  An unbound leaf — typically a custom struct
 /// that forgot its own `#[derive(Schema)]` — becomes a compile error
 /// at the field site instead of silently emitting `{type:object}`
-/// into the OpenAPI document.
+/// into the OpenAPI document.  Enum variant fields and tuple-struct
+/// fields are not asserted: a struct's unnamed fields and an enum's
+/// variant fields get no such compile-time check.
 ///
 /// Users normally never name this trait directly — `#[derive(Schema)]`
 /// is the entire user surface.  If you intentionally want a field to

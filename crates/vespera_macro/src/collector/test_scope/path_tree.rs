@@ -31,7 +31,8 @@ use std::path::{Path, PathBuf};
 
 use syn::Item;
 
-use super::{attrs_test_only, lexical, path_attr, same_spelling_key};
+use super::path_variants::{definite_path, path_variants};
+use super::{attrs_test_only, lexical, same_spelling_key};
 use crate::schema_macro::file_cache;
 
 /// Which edges of a `#[path]` target's module tree a walk follows.
@@ -122,7 +123,7 @@ impl Collector {
             let Item::Mod(module) = item else { continue };
             let name = syn::ext::IdentExt::unraw(&module.ident).to_string();
             let gated = within_gated || attrs_test_only(&module.attrs);
-            let path = path_attr(&module.attrs);
+            let path = definite_path(&module.attrs);
             match &module.content {
                 Some((_, nested)) => {
                     let id = self.blocks;
@@ -138,12 +139,18 @@ impl Collector {
                     self.items(nested, inline, gated);
                     inline.pop();
                 }
-                None => self.decls.push(ModDecl {
-                    inline: inline.clone(),
-                    name,
-                    path,
-                    gated,
-                }),
+                // One declaration per variant: an undecided `cfg_attr` path
+                // also keeps the file under the module's own name (R71-MR1-L1).
+                None => {
+                    for variant in path_variants(&module.attrs) {
+                        self.decls.push(ModDecl {
+                            inline: inline.clone(),
+                            name: name.clone(),
+                            path: variant.path,
+                            gated: gated || variant.test_only,
+                        });
+                    }
+                }
             }
         }
     }

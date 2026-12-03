@@ -29,8 +29,9 @@ fn parallel_workers_see_the_callers_call_site_module() {
 }
 
 /// R33-MR3-02: an error a worker returns is rebuilt after the fallback guard
-/// drops, so the error the caller compiles carries a span that
-/// `to_compile_error()` accepts (a worker's fallback span would panic there).
+/// drops. The invariant is the `cfg(test)` assert on that branch in
+/// `parallel_filter_map_on`, which this run exercises (a rebuild made while
+/// the fallback is still forced would panic here).
 #[test]
 fn parallel_worker_error_is_rebuilt_for_compile_error() {
     let jobs: Vec<usize> = (0..(PARALLEL_THRESHOLD * 2)).collect();
@@ -46,7 +47,6 @@ fn parallel_worker_error_is_rebuilt_for_compile_error() {
     };
     let error = parallel_filter_map_on(&jobs, &failing, 2).expect_err("the worker error");
     assert_eq!(error.to_string(), "worker boom");
-    let _ = error.to_compile_error();
 }
 
 /// R69-MR3-L2: a worker's error is rebuilt after the fan-out, which drops its
@@ -88,5 +88,4 @@ fn parallel_route_error_names_its_handler() {
     assert!(message.contains("return type cannot carry the declared status"));
     assert!(message.contains("`rejected_handler`"), "{message}");
     assert!(message.contains("src/routes/x.rs"), "{message}");
-    let _ = error.to_compile_error();
 }
