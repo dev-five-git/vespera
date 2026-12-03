@@ -921,3 +921,43 @@ async fn a_shutdown_keeps_the_claim_of_a_finished_job() {
         "a finished job frees its claim"
     );
 }
+
+static UNPOLLED_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+fn unpolled_tick() -> JobFuture {
+    Box::pin(async {
+        UNPOLLED_TICKS.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+/// A runtime that is dropped before it ever polls the spawned scheduler (a
+/// current-thread `block_on` that returns right after `start`) must still
+/// release the claim, so a later call on a live runtime starts the job again.
+#[test]
+fn a_claim_is_released_when_the_runtime_drops_the_job_before_its_first_poll() {
+    static ONCE: Once = Once::new();
+    let job = |run| CronJob::new("* * * * * *", run).with_name("jobs::__unpolled_probe");
+    let first = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    first.block_on(async { start_once_for_crate(&ONCE, "unpolled_crate", [job(unpolled_tick)]) });
+    let claimed = STARTED_JOBS
+        .lock()
+        .unwrap()
+        .get(&("unpolled_crate", "jobs::__unpolled_probe"))
+        .is_some_and(|flag| flag.load(Ordering::SeqCst));
+    assert!(claimed, "the spawn must have claimed the job");
+    drop(first);
+    assert!(
+        wait_for_claim_release("unpolled_crate", "jobs::__unpolled_probe"),
+        "an unpolled job dropped with its runtime must release its claim"
+    );
+
+    let second = tokio::runtime::Runtime::new().unwrap();
+    second.block_on(async { start_once_for_crate(&ONCE, "unpolled_crate", [job(unpolled_tick)]) });
+    assert!(
+        wait_for(&UNPOLLED_TICKS, 1),
+        "the job was not started again on the live runtime"
+    );
+}

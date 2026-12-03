@@ -721,11 +721,21 @@ impl Drop for ClaimGuard {
     }
 }
 
-async fn run_job(job: CronJob, controller: &'static Controller) -> JobEnd {
-    let _claim = ClaimGuard {
+/// The scheduler future of `job`.  The claim guard is built here, before the
+/// future exists, and moved into it: a runtime that drops the task before its
+/// first poll drops the captured guard with it, so the claim is still released.
+fn run_job(job: CronJob, controller: &'static Controller) -> impl Future<Output = JobEnd> {
+    let claim = ClaimGuard {
         claim: job.claim,
         controller,
     };
+    async move {
+        let _claim = claim;
+        run_job_body(job, controller).await
+    }
+}
+
+async fn run_job_body(job: CronJob, controller: &'static Controller) -> JobEnd {
     let schedule = match Schedule::new(&job) {
         Ok(schedule) => schedule,
         Err(error) => {
