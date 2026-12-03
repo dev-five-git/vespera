@@ -97,8 +97,7 @@ fn type_arguments_at<'a>(
             _ => None,
         })
         .enumerate()
-        .filter(|(index, _)| indices.contains(index))
-        .map(|(_, ty)| ty)
+        .filter_map(|(index, ty)| indices.contains(&index).then_some(ty))
 }
 
 /// Which type arguments of a path segment named `name` with `count` type
