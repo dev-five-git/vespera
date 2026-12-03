@@ -633,7 +633,7 @@ pub struct Model {
     pub user_id: i32,
     pub status: MemoStatus,                      // Custom enum
     pub user: BelongsTo<super::user::Entity>,    // → Option<Box<UserSchema>>
-    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema>
+    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema> only when picked
     pub created_at: DateTimeWithTimeZone,        // → chrono::DateTime<FixedOffset>
 }
 
@@ -658,7 +658,7 @@ vespera::schema_type!(Schema from Model, name = "MemoSchema");
 |-------------|---------------|-------|
 | `HasOne<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` | Based on FK nullability |
 | `BelongsTo<Entity>` | `Option<Box<Schema>>` | Always optional |
-| `HasMany<Entity>` | `Vec<Schema>` | |
+| `HasMany<Entity>` | `Vec<Schema>` | Only when `pick`ed; excluded otherwise |
 | `DateTimeWithTimeZone` | `vespera::chrono::DateTime<FixedOffset>` | No SeaORM import needed |
 | Custom enums | `crate::module::EnumName` | Auto-resolved to absolute path |
 
