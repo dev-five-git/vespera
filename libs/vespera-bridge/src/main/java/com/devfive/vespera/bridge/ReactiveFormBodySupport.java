@@ -118,7 +118,8 @@ final class ReactiveFormBodySupport {
             + "the vespera proxy ran, and no form data is cached to rebuild it, so it cannot be forwarded to Rust; "
             + "answering 500. Check for a WebFilter reading the request body and exclude the proxied paths from it.";
 
-    private static final AtomicBoolean FORM_CONSUMED_WARNED = new AtomicBoolean();
+    /** One-time WARN latch; package-private so a test can re-arm it. */
+    static final AtomicBoolean FORM_CONSUMED_WARNED = new AtomicBoolean();
 
     /** The message of reactor-netty's second-read rejection (see {@link #secondMultipartRead}). */
     private static final String SECOND_READ_REJECTED = "Rejecting additional inbound receiver";

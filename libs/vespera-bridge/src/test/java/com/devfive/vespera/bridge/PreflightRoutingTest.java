@@ -90,6 +90,10 @@ class PreflightRoutingTest {
     }
 
     private MockMvc mvc(ProxyPathPatterns patterns, boolean subclassWithOwnMethod) {
+        // Close the previous context so a second call in one test does not leak it.
+        if (ctx != null) {
+            ctx.close();
+        }
         ctx = new GenericWebApplicationContext();
         AnnotationConfigUtils.registerAnnotationConfigProcessors(ctx);
         ctx.setServletContext(new MockServletContext());

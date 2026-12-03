@@ -13,6 +13,11 @@ import java.util.function.Consumer;
  * therefore not stop a runtime another live context still dispatches through:
  * the stop is deferred until the last live context releases its lease, and
  * then runs once.
+ *
+ * <p>The stop itself (which may drain in-flight dispatches for a long time) runs
+ * outside {@link #LOCK}, so a context starting in the meantime never waits for
+ * the drain; it fails fast in {@link #acquire()} instead, because a runtime that
+ * is stopping or stopped cannot serve it.
  */
 final class VesperaBridgeNativeLifecycle {
 
@@ -25,6 +30,8 @@ final class VesperaBridgeNativeLifecycle {
      * {@link #LOCK}.
      */
     private static Duration pendingStopTimeout;
+    /** True while a decided stop runs outside {@link #LOCK}. Guarded by {@link #LOCK}. */
+    private static boolean stopping;
 
     private VesperaBridgeNativeLifecycle() {
     }
@@ -34,9 +41,18 @@ final class VesperaBridgeNativeLifecycle {
         private boolean held = true;
     }
 
-    /** Takes a lease for a context that applied the native settings. */
+    /**
+     * Takes a lease for a context that applied the native settings.
+     *
+     * @throws IllegalStateException when the shared runtime is stopping or was
+     *     stopped: such a context would answer {@code 503} to every request
+     */
     static Lease acquire() {
         synchronized (LOCK) {
+            if (stopping || VesperaBridge.isShutdown()) {
+                throw new IllegalStateException("the native runtime of this JVM is shut down"
+                        + " or shutting down; a Spring context started now cannot dispatch");
+            }
             liveLeases++;
             return new Lease();
         }
@@ -51,6 +67,7 @@ final class VesperaBridgeNativeLifecycle {
      */
     static void release(Lease lease, boolean requestStop, Duration timeout,
             Consumer<Duration> shutdown) {
+        Duration stopTimeout = null;
         synchronized (LOCK) {
             if (lease == null || !lease.held) {
                 return;
@@ -61,9 +78,18 @@ final class VesperaBridgeNativeLifecycle {
                 pendingStopTimeout = timeout;
             }
             if (liveLeases == 0 && pendingStopTimeout != null) {
-                Duration stopTimeout = pendingStopTimeout;
+                stopTimeout = pendingStopTimeout;
                 pendingStopTimeout = null;
+                stopping = true;
+            }
+        }
+        if (stopTimeout != null) {
+            try {
                 shutdown.accept(stopTimeout);
+            } finally {
+                synchronized (LOCK) {
+                    stopping = false;
+                }
             }
         }
     }

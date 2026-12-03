@@ -3,6 +3,10 @@ package com.devfive.vespera.bridge;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.devfive.vespera.bridge.ReactiveTestSupport.FakeTransport;
 import java.io.IOException;
 import java.net.Socket;
@@ -13,8 +17,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
@@ -208,11 +214,27 @@ class ReactiveFormBodyTest {
      */
     @Test
     void formDrainedByAFilterWithoutFormDataAnswers500NotA400() throws Exception {
-        start((exchange, chain) -> exchange.getRequest().getBody().then(chain.filter(exchange)));
-        HttpResponse<String> response = send("application/x-www-form-urlencoded", "a=1&b=2");
-        assertEquals(500, response.statusCode());
-        assertEquals(ReactiveFormBodySupport.FORM_CONSUMED_MSG, response.body());
-        assertEquals(0, transport.requests.size(), "never forwarded to Rust");
+        Logger logger = (Logger) LoggerFactory.getLogger(ReactiveFormBodySupport.class);
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        logger.addAppender(logged);
+        // The WARN is one-time per JVM: re-arm the latch so this request is the one that logs.
+        ReactiveFormBodySupport.FORM_CONSUMED_WARNED.set(false);
+        try {
+            start((exchange, chain) -> exchange.getRequest().getBody().then(chain.filter(exchange)));
+            HttpResponse<String> response = send("application/x-www-form-urlencoded", "a=1&b=2");
+            assertEquals(500, response.statusCode());
+            assertEquals(ReactiveFormBodySupport.FORM_CONSUMED_MSG, response.body());
+            assertEquals(0, transport.requests.size(), "never forwarded to Rust");
+            List<ILoggingEvent> warnings = logged.list.stream()
+                    .filter(event -> event.getLevel() == Level.WARN)
+                    .collect(Collectors.toList());
+            assertEquals(1, warnings.size(), "exactly one WARN for the consumed body");
+            assertTrue(warnings.get(0).getFormattedMessage().contains("already consumed by a WebFilter"),
+                    warnings.get(0).getFormattedMessage());
+        } finally {
+            logger.detachAppender(logged);
+        }
     }
 
     /**
