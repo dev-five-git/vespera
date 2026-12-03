@@ -125,6 +125,11 @@ fn expands_aliases_inside_json_bodies(
 #[case::form_body("-> Form<UserList>", true)]
 #[case::json_of_container("-> Json<Vec<Row>>", true)]
 #[case::json_of_map_value("-> Json<HashMap<String, Row>>", true)]
+// A `Result` with three type arguments is no alias candidate (its arity is
+// not 1 or 2), so its arguments are searched as response positions; a lifetime
+// argument among them is skipped.
+#[case::result_of_three_arguments("-> Result<UserList, AppError, u8>", true)]
+#[case::result_of_three_arguments_with_lifetime("-> Result<'static, UserList, AppError, u8>", true)]
 #[case::html_body("-> Html<Page>", true)]
 #[case::axum_response_name("-> Response<User>", true)]
 #[case::no_alias_position("-> ()", false)]
