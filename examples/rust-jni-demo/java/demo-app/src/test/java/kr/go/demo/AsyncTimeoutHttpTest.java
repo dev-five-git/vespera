@@ -11,6 +11,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
@@ -75,6 +76,7 @@ class AsyncTimeoutHttpTest extends AbstractVesperaHttpIntegrationTest {
     private HttpResponse<String> get(String path, String requestId) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .header("X-Request-Id", requestId)
+                .timeout(Duration.ofSeconds(30))
                 .GET()
                 .build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());

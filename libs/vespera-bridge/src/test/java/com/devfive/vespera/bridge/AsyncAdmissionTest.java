@@ -1,5 +1,9 @@
 package com.devfive.vespera.bridge;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
@@ -117,7 +121,7 @@ class AsyncAdmissionTest {
         assertTrue(admission.tryAcquire(), "the admitted permit is released once settled");
     }
 
-    /** R67-J1-M1: an Error from the executor settles the request and frees its permit. */
+    /** R67-J1-M1: an Error from the executor builds the executed response and frees the permit. */
     @Test
     void executorErrorAfterAdmissionSettlesTheResultAndReleasesThePermit() {
         AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
@@ -132,7 +136,8 @@ class AsyncAdmissionTest {
         nativeResult.complete(wire("created"));
 
         assertNotNull(result.getResult(), "the DeferredResult settles instead of hanging");
-        assertEquals(500, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertEquals(200, ((ResponseEntity<?>) result.getResult()).getStatusCode().value(),
+                "the executed response is built inline, not answered 500");
         assertTrue(admission.tryAcquire(), "the permit is released after the Error");
         assertFalse(admission.tryAcquire(), "and no second permit appeared");
     }
@@ -159,9 +164,90 @@ class AsyncAdmissionTest {
         nativeResult.complete(wire("created"));
         queued.get().run();
 
-        assertEquals(500, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertEquals(200, ((ResponseEntity<?>) result.getResult()).getStatusCode().value(),
+                "the executed response is built once, not answered 500");
         assertTrue(admission.tryAcquire());
         assertFalse(admission.tryAcquire(), "a double release would admit a second permit");
+    }
+
+    /**
+     * R68-J1-L1: an inline executor runs the settle inside {@code execute}; an Error
+     * thrown there (here by an observer, which only RuntimeExceptions are contained
+     * from) must not escape, the settled answer stays, and the permit is released once.
+     */
+    @Test
+    void failureInSettleOnAnInlineExecutorIsContainedAndTheResultStaysSettled() {
+        AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
+        assertTrue(admission.tryAcquire());
+        DispatchObserver failing = event -> {
+            throw new AssertionError("observer boom");
+        };
+        ProxyExchange exchange = new ProxyExchange(
+                LoggerFactory.getLogger(AsyncAdmissionTest.class), List.of(failing), "POST", "rid-9");
+        ListAppender<ILoggingEvent> log = captureAsyncErrors();
+        CompletableFuture<byte[]> nativeResult = new CompletableFuture<>();
+
+        DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
+                nativeResult, Runnable::run, admission, proxied(), exchange, "POST",
+                Long.MAX_VALUE);
+        nativeResult.complete(wire("created"));
+        ILoggingEvent error = errors(log).stream().findFirst()
+                .orElseThrow(() -> new AssertionError("the settle failure was dropped silently"));
+        releaseAsyncErrors(log);
+
+        assertEquals("java.lang.AssertionError", error.getThrowableProxy().getClassName());
+        assertEquals("rid-9", error.getMDCPropertyMap().get(VesperaProxyController.MDC_REQUEST_ID),
+                "the ERROR carries the request id");
+        assertEquals(200, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertTrue(admission.tryAcquire(), "the permit is released once the settle failed");
+        assertFalse(admission.tryAcquire(), "and no second permit appeared");
+    }
+
+    /** The ERROR events logged by the async response builder while a test runs. */
+    private static ListAppender<ILoggingEvent> captureAsyncErrors() {
+        Logger logger = (Logger) LoggerFactory.getLogger(AsyncProxyResponses.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        return appender;
+    }
+
+    private static void releaseAsyncErrors(ListAppender<ILoggingEvent> appender) {
+        ((Logger) LoggerFactory.getLogger(AsyncProxyResponses.class)).detachAppender(appender);
+    }
+
+    private static List<ILoggingEvent> errors(ListAppender<ILoggingEvent> appender) {
+        return appender.list.stream().filter(event -> event.getLevel() == Level.ERROR).toList();
+    }
+
+    /**
+     * R68-J1-L1: an inline executor that runs the task and then throws keeps the
+     * built response (never rebuilt) and reports the throw rather than dropping it.
+     */
+    @Test
+    void inlineExecutorThrowingAfterRunningKeepsTheBuiltResponse() {
+        AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
+        assertTrue(admission.tryAcquire());
+        java.util.concurrent.Executor runsThenThrows = task -> {
+            task.run();
+            throw new IllegalStateException("thrown after the task ran");
+        };
+        ListAppender<ILoggingEvent> log = captureAsyncErrors();
+        CompletableFuture<byte[]> nativeResult = new CompletableFuture<>();
+
+        DeferredResult<ResponseEntity<?>> result = AsyncProxyResponses.awaitNative(
+                nativeResult, runsThenThrows, admission, proxied(), exchange(), "POST",
+                Long.MAX_VALUE);
+        nativeResult.complete(wire("created"));
+        List<ILoggingEvent> logged = errors(log);
+        releaseAsyncErrors(log);
+
+        assertEquals(1, logged.size(), "the throw is reported once");
+        assertEquals("java.lang.IllegalStateException",
+                logged.get(0).getThrowableProxy().getClassName());
+        assertEquals(200, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
+        assertTrue(admission.tryAcquire(), "the permit is released exactly once");
+        assertFalse(admission.tryAcquire(), "and no second permit appeared");
     }
 
     /** R67-J1-M1: a build that throws an Error still reports exactly one failure. */

@@ -136,11 +136,30 @@ final class VesperaNativeConfig {
          * Whether a value was configured explicitly: a programmatic value is
          * pending, the native side already confirmed applying one (a
          * {@code configure*} call after {@link VesperaBridge#init(String)}),
-         * or the system property is set.
+         * or the system property holds a value {@link #longProperty} accepts.
+         * A malformed or blank property is ignored (with its WARN), so it does
+         * not count as configured.
          */
         boolean explicitlyConfigured() {
-            return pending != null || applied != Long.MIN_VALUE
-                    || System.getProperty(property) != null;
+            return pending != null || applied != Long.MIN_VALUE || propertyParses();
+        }
+
+        private boolean propertyParses() {
+            String raw;
+            try {
+                raw = System.getProperty(property);
+            } catch (SecurityException denied) {
+                return false;
+            }
+            if (raw == null) {
+                return false;
+            }
+            try {
+                parseIntegerProperty(raw.trim());
+                return true;
+            } catch (NumberFormatException malformed) {
+                return false;
+            }
         }
 
         /**

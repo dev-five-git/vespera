@@ -19,7 +19,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.Principal;
+import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -65,10 +68,13 @@ class ReactiveProxyE2ETest {
     @Autowired
     ApplicationContext context;
 
+    /** Bounds every call: an HTTP timeout covers the response headers, so a hung CI run fails instead. */
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
+
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
     private HttpResponse<String> get(String path, String... headers) throws Exception {
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path));
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).timeout(REQUEST_TIMEOUT);
         if (headers.length > 0) {
             request.headers(headers);
         }
@@ -122,7 +128,7 @@ class ReactiveProxyE2ETest {
         assertTrue(health.headers().firstValue("x-request-id").isPresent());
 
         HttpResponse<String> echo = http.send(HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:" + port + "/echo"))
+                        URI.create("http://127.0.0.1:" + port + "/echo")).timeout(REQUEST_TIMEOUT)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString("{\"hello\":\"webflux\"}")).build(),
                 HttpResponse.BodyHandlers.ofString());
@@ -134,7 +140,7 @@ class ReactiveProxyE2ETest {
     @Test
     void oversizedRequestBodyIs413() throws Exception {
         HttpResponse<String> response = http.send(HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:" + port + "/echo"))
+                        URI.create("http://127.0.0.1:" + port + "/echo")).timeout(REQUEST_TIMEOUT)
                 .POST(HttpRequest.BodyPublishers.ofString("x".repeat(70_000))).build(),
                 HttpResponse.BodyHandlers.ofString());
         assertEquals(413, response.statusCode());
@@ -233,7 +239,7 @@ class ReactiveProxyE2ETest {
 
     private HttpResponse<InputStream> streamPanic(int chunks) throws Exception {
         return http.send(HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:" + port + "/diag/panic-mid-body/" + chunks))
+                        URI.create("http://127.0.0.1:" + port + "/diag/panic-mid-body/" + chunks)).timeout(REQUEST_TIMEOUT)
                 .header("Accept", "text/event-stream")
                 .POST(HttpRequest.BodyPublishers.noBody()).build(),
                 HttpResponse.BodyHandlers.ofInputStream());
@@ -311,22 +317,22 @@ class ReactiveProxyE2ETest {
     @Test
     void eventStreamArrivesIncrementally() throws Exception {
         HttpResponse<InputStream> response = http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/stream/events"))
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/stream/events")).timeout(REQUEST_TIMEOUT)
                         .header("Accept", "text/event-stream").build(),
                 HttpResponse.BodyHandlers.ofInputStream());
         assertEquals(200, response.statusCode());
         assertEquals("text/event-stream", response.headers().firstValue("content-type").orElseThrow());
         try (BufferedReader lines = new BufferedReader(
                 new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
-            assertEquals("data: event-0", lines.readLine());
+            assertEquals("data: event-0", readLine(lines));
             // Measured from the first event, not from the request: a cold runner may take
             // long to start the stream, but a buffered response would deliver all three
             // events together, while the handler spaces them 300 ms apart (~600 ms from event-0 to event-2).
             long firstEvent = System.nanoTime();
-            assertEquals("", lines.readLine());
-            assertEquals("data: event-1", lines.readLine());
-            assertEquals("", lines.readLine());
-            assertEquals("data: event-2", lines.readLine());
+            assertEquals("", readLine(lines));
+            assertEquals("data: event-1", readLine(lines));
+            assertEquals("", readLine(lines));
+            assertEquals("data: event-2", readLine(lines));
             long spreadMillis = Duration.ofNanos(System.nanoTime() - firstEvent).toMillis();
             assertTrue(spreadMillis >= 300, "events arrived together (" + spreadMillis + " ms apart)");
         }
@@ -336,21 +342,21 @@ class ReactiveProxyE2ETest {
     @Test
     void eventStreamWithAWildcardAcceptStillStreams() throws Exception {
         HttpResponse<InputStream> response = http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/stream/events"))
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/stream/events")).timeout(REQUEST_TIMEOUT)
                         .header("Accept", "*/*").build(),
                 HttpResponse.BodyHandlers.ofInputStream());
         assertEquals(200, response.statusCode());
         assertEquals("text/event-stream", response.headers().firstValue("content-type").orElseThrow());
         try (BufferedReader lines = new BufferedReader(
                 new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
-            assertEquals("data: event-0", lines.readLine());
+            assertEquals("data: event-0", readLine(lines));
             // Same timing check as eventStreamArrivesIncrementally: a buffered response
             // would deliver all three events together (the handler spaces them 300 ms apart).
             long firstEvent = System.nanoTime();
-            assertEquals("", lines.readLine());
-            assertEquals("data: event-1", lines.readLine());
-            assertEquals("", lines.readLine());
-            assertEquals("data: event-2", lines.readLine());
+            assertEquals("", readLine(lines));
+            assertEquals("data: event-1", readLine(lines));
+            assertEquals("", readLine(lines));
+            assertEquals("data: event-2", readLine(lines));
             long spreadMillis = Duration.ofNanos(System.nanoTime() - firstEvent).toMillis();
             assertTrue(spreadMillis >= 300, "events arrived together (" + spreadMillis + " ms apart)");
         }
@@ -361,8 +367,23 @@ class ReactiveProxyE2ETest {
         assertEquals("2", health.headers().firstValue("content-length").orElseThrow());
     }
 
+    /**
+     * The next line of a streamed body, bounded: the request timeout covers only the
+     * response headers, so a stalled stream fails the test here instead of hanging.
+     */
+    private static String readLine(BufferedReader lines) throws Exception {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return lines.readLine();
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }).get(REQUEST_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+    }
+
     private static Socket rawGet(int port, String path, String... headerLines) throws IOException {
         Socket socket = new Socket(InetAddress.getLoopbackAddress(), port);
+        socket.setSoTimeout((int) REQUEST_TIMEOUT.toMillis());
         StringBuilder request = new StringBuilder("GET " + path + " HTTP/1.1\r\nHost: localhost\r\n");
         for (String line : headerLines) {
             request.append(line).append("\r\n");
