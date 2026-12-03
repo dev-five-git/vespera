@@ -40,7 +40,7 @@ proc-macro = true
 
 [dependencies]
 quote = "1.0.47"
-syn = { version = "3.0.8", features = ["full", "visit", "visit-mut"] }
+syn = { version = "3.0.10", features = ["full", "visit", "visit-mut"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 vespera_core = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -56,7 +56,7 @@ regex-syntax = { version = "0.8.12", optional = true }
 # the unit tests that `assert_eq!` on `syn::Type`. Declaring it here keeps the
 # feature out of the proc-macro's release build while cargo's feature
 # unification turns it on for every test build.
-syn = { version = "3.0.8", features = ["full", "extra-traits"] }
+syn = { version = "3.0.10", features = ["full", "extra-traits"] }
 rstest = "0.29"
 insta = "1.49"
 prettyplease = "0.3"
