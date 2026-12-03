@@ -426,9 +426,9 @@ public class VesperaBridge {
      * wire-format response bytes from a runtime worker thread.
      *
      * <p>Contract (always-complete): the future is always completed
-     * with a valid wire response.  Panics in the Rust handler are
-     * converted to a `500` wire response; JNI conversion failures to
-     * a `400` wire response.  The future is never left dangling.
+     * with a valid wire response, unless the VM refuses the completing
+     * thread's attachment during VM shutdown.  Panics in the Rust handler
+     * are converted to a `500` wire response; JNI conversion failures to a `400` wire response.
      *
      * <p>Cancellation propagates to Rust: when {@code future} completes
      * exceptionally ({@code cancel(..)}, {@code orTimeout(..)}, an external
