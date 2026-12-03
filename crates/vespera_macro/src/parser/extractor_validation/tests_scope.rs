@@ -299,9 +299,12 @@ fn production_twin_non_schema_extractor_is_flagged() {
     "post",
     true
 )]
+// The route method is `post`, not `get`: a name-value attribute read as
+// `#[route(get)]` would be a GET route and miss this POST, so `true` holds
+// only when the fn matches any method.
 #[case::name_value_is_no_route(
     "#[route = \"put\"] pub fn handler(Json(l): Json<Local>) {}",
-    "get",
+    "post",
     true
 )]
 #[case::other_method_ignored("#[route(put)] pub fn handler(Json(l): Json<Local>) {}", "get", false)]

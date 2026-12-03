@@ -6,6 +6,7 @@ pub mod nullable;
 
 pub(in crate::parser) use conversion::is_external_crate_root;
 pub use conversion::{attribute_types, rewrite_attribute_types};
+pub(in crate::parser) use conversion::{const_argument_exprs, substitute_const_type};
 pub use conversion::{
     is_builtin_openapi_type, is_chrono_time_delta_path, is_primitive_type, is_std_duration_path,
     parse_type_to_schema_ref,

@@ -113,3 +113,69 @@ fn own_parameter_is_not_a_documented_item_of_its_name() {
     assert!(!directly_differs(&items[5], &flat));
     assert!(!directly_differs(&items[6], &flat));
 }
+
+/// `Holds<T>` flattens a `Base` beside its parameter: `Base` takes its own key
+/// and the parameter reads the rest, so the map argument still reads every
+/// key of `Outer` (serde routes `page` into the `HashMap`, which rejects an
+/// integer). The parameter member is found among the flattened ones, not as
+/// the only one.
+#[test]
+fn flattened_parameter_beside_another_flattened_member_reads_every_key() {
+    let items = items(&[
+        "struct Base { id: u8 }",
+        "struct Holds<T> { #[serde(flatten)] base: Base, #[serde(flatten)] x: T }",
+        "struct Page { page: u32 }",
+        "struct Outer { #[serde(flatten)] h: Holds<HashMap<String, String>>, #[serde(flatten)] p: Page }",
+    ]);
+    let flat = FlatKinds::of(&sources_of(&items));
+    assert_eq!(
+        kind_of(&flat, "Holds<HashMap<String, String>>"),
+        Some(FlatKind::Map)
+    );
+    assert!(directly_differs(&items[3], &flat));
+}
+
+/// Serde agrees with the classification above: the integer `page` is rejected
+/// by the map that `Holds`' parameter flattens beside `Base`.
+#[test]
+fn serde_rejects_the_key_read_by_a_parameter_beside_another_flattened_member() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct SerdeBase {
+        id: u8,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct SerdeHolds<T> {
+        #[serde(flatten)]
+        base: SerdeBase,
+        #[serde(flatten)]
+        x: T,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct SerdePage {
+        page: u32,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct SerdeOuter {
+        #[serde(flatten)]
+        h: SerdeHolds<HashMap<String, String>>,
+        #[serde(flatten)]
+        p: SerdePage,
+    }
+    assert!(serde_json::from_str::<SerdeOuter>(r#"{"id":1,"page":2}"#).is_err());
+}
+
+/// Two parameter members have no single map argument, so the item keeps its
+/// own (documented limit) kind rather than a per-member guess.
+#[test]
+fn two_flattened_parameters_have_no_single_argument() {
+    let items = items(&["struct Two<A, T> { #[serde(flatten)] a: A, #[serde(flatten)] x: T }"]);
+    let flat = FlatKinds::of(&sources_of(&items));
+    assert_eq!(
+        kind_of(&flat, "Two<u8, HashMap<String, u8>>"),
+        Some(FlatKind::Leaves { known_keys: true })
+    );
+}
