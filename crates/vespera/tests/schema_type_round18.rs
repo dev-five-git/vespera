@@ -33,16 +33,17 @@ mod m {
     pub struct Signup {
         #[garde(length(min = 2))]
         pub password: String,
-        #[garde(matches(password), custom(differs_from(&self.password)))]
+        #[garde(matches(password), custom(equals_peer(&self.password)))]
         pub confirm: String,
     }
 
-    pub fn differs_from(other: &str) -> impl FnOnce(&str, &()) -> garde::Result + '_ {
+    /// Accepts only a value equal to `other` (the renamed `password` peer).
+    pub fn equals_peer(other: &str) -> impl FnOnce(&str, &()) -> garde::Result + '_ {
         move |value, ()| {
             if value == other {
                 Ok(())
             } else {
-                Err(garde::Error::new("differs"))
+                Err(garde::Error::new("does not match"))
             }
         }
     }
