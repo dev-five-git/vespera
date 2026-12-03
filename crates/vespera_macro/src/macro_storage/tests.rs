@@ -151,6 +151,12 @@ fn retain_declared_keeps_entries_a_fragment_built_name_may_have(#[case] source: 
 #[case::char_paren_then_call("log!('('); list();", false)]
 #[case::line_comment_before_list("gen!( // )\n list);", true)]
 #[case::line_comment_after_group("gen!(x); // list", false)]
+// R70-MR2-L1: a block comment is no code (rustc drops it), so a stale
+// invocation left inside one does not keep the removed handler's entry.
+#[case::block_comment("/* gen!(list); */", false)]
+#[case::nested_block_comment("/* a /* gen!(list); */ */", false)]
+#[case::block_comment_over_lines("/* gen!(\n    list,\n); */", false)]
+#[case::invocation_after_block_comment("/* x */ gen!(list);", true)]
 fn may_come_from_macro_names_only_invocation_arguments(#[case] line: &str, #[case] expected: bool) {
     assert_eq!(may_come_from_macro(line, "list"), expected);
 }
@@ -178,8 +184,8 @@ fn may_come_from_macro_names_only_invocation_arguments(#[case] line: &str, #[cas
 #[case::raw_ident(r"let r#type = 1;", r"let r#type = 1;")]
 #[case::r_inside_word(r"for x in y {}", r"for x in y {}")]
 #[case::unterminated(r#"say("list"#, r#"say(""#)]
-fn strip_string_literals_keeps_code_and_quotes(#[case] line: &str, #[case] expected: &str) {
-    assert_eq!(strip_string_literals(line), expected);
+fn code_only_keeps_code_and_quotes(#[case] line: &str, #[case] expected: &str) {
+    assert_eq!(code_only(line), expected);
 }
 
 #[rstest::rstest]

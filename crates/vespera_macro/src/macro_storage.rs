@@ -344,13 +344,10 @@ const RUST_KEYWORDS: &[&str] = &[
 /// an `ident!(` / `ident![` / `ident!{` invocation count, outside string
 /// literals: `tracing::info!("list called")` does not keep `list`.
 fn may_come_from_macro(content: &str, name: &str) -> bool {
-    // The whole text, not line by line: an invocation's argument group may
-    // run over several lines (`gen!(` / `list,` / `);`).
-    let code = content
-        .lines()
-        .map(strip_string_literals)
-        .collect::<Vec<_>>()
-        .join("\n");
+    // The whole text as code (R70-MR2-L1: block comments too, as rustc reads
+    // them): an invocation's argument group may run over several lines
+    // (`gen!(` / `list,` / `);`), and a `/* gen!(list); */` is no invocation.
+    let code = code_only(content);
     code.match_indices('!').any(|(bang, _)| {
         // `ident!(`: the `!` follows a name, so `if !(x)` and `a != (b)`
         // are not invocations, and neither is a keyword's `if!(x)`.
@@ -380,35 +377,6 @@ fn invocation_arguments(rest: &str) -> &str {
         }
     }
     rest
-}
-
-/// `line` as code: the contents of its string literals removed (the quotes,
-/// and a raw string's `#`s, stay), the body of each char literal removed too
-/// (`')'` becomes `''`, so its `)` closes no group) and a `//` line comment
-/// cut off (round-40 MR2-L1). The `"` of `'"'` opens no string, and a string
-/// literal spanning lines is not seen as one.
-fn strip_string_literals(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
-            break;
-        }
-        if let Some(end) = char_literal_end(&chars, i) {
-            out.push('\'');
-            out.push('\'');
-            i = end;
-        } else if let Some((open_end, close_start, end)) = string_literal_span(&chars, i) {
-            out.extend(&chars[i..open_end]);
-            out.extend(&chars[close_start..end]);
-            i = end;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 /// The end (exclusive) of the char literal starting at `start` (`'x'`,
