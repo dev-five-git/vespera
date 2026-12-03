@@ -89,6 +89,41 @@ pub(super) fn parse_cfg_attr_args(
     Ok((predicate, metas))
 }
 
+/// The `(predicate, path)` of every `cfg_attr(predicate, path = "..")` of
+/// `attrs`, in source order (R72-MR1-L1: a `mod` may carry several, as
+/// `cfg_attr(unix, path = ..)` beside `cfg_attr(not(unix), path = ..)`). A
+/// statically false predicate names nothing and is left out.
+pub(super) fn cfg_attr_paths(attrs: &[syn::Attribute]) -> Vec<(Predicate, String)> {
+    let mut paths = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("cfg_attr") {
+            continue;
+        }
+        let Ok((predicate, metas)) = attr
+            .meta
+            .require_list()
+            .and_then(|list| list.parse_args_with(parse_cfg_attr_args))
+        else {
+            continue;
+        };
+        if statically_false(&predicate) {
+            continue;
+        }
+        for meta in &metas {
+            if let syn::Meta::NameValue(named) = meta
+                && named.path.is_ident("path")
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(text),
+                    ..
+                }) = &named.value
+            {
+                paths.push((predicate.clone(), text.value()));
+            }
+        }
+    }
+    paths
+}
+
 /// Pushes the `cfg(q)` predicates of `cfg_attr(predicate, metas..)` into
 /// `out`, nested `cfg_attr(inner, ..)`s included (under `all(predicate,
 /// inner)`).

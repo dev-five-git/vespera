@@ -4,6 +4,7 @@
 
 use std::fs;
 
+use rstest::rstest;
 use tempfile::TempDir;
 
 use super::*;
@@ -114,4 +115,49 @@ fn conjoined_not_test_gate_is_not_documented() {
     let (metadata, _) = collect_metadata(temp_dir.path(), "routes", &[stored_list(&file)]).unwrap();
 
     assert!(metadata.documented_twins.is_empty());
+}
+
+/// Each cfg predicate is classified on its own: `not(test)` and the
+/// `all` / `any` combinations whose every member is production-only count;
+/// a feature, a bare `test` or an empty combinator never does.
+#[rstest]
+#[case::bare_not_test("not(test)", true)]
+#[case::all_of_not_test("all(not(test))", true)]
+#[case::any_of_not_test("any(not(test))", true)]
+#[case::nested_combinators("all(any(not(test)), not(test))", true)]
+#[case::all_with_feature("all(not(test), feature = \"x\")", false)]
+#[case::any_with_test("any(not(test), test)", false)]
+#[case::bare_test("test", false)]
+#[case::bare_feature("feature = \"x\"", false)]
+#[case::empty_all("all()", false)]
+#[case::empty_any("any()", false)]
+#[case::unparsable("not(", false)]
+fn production_only_predicates(#[case] predicate: &str, #[case] expected: bool) {
+    assert_eq!(is_production_only(predicate), expected);
+}
+
+/// A route whose gate is an `all(..)` / `any(..)` of `not(test)` is documented
+/// as a production twin exactly like a bare `not(test)` one; one that a test
+/// build can satisfy is not.
+#[rstest]
+#[case::all_of_not_test("all(not(test))", &["/users/legacy"])]
+#[case::any_of_not_test("any(not(test))", &["/users/legacy"])]
+#[case::any_with_test("any(not(test), test)", &[])]
+fn combinator_not_test_gate_is_documented_as_twin(#[case] gate: &str, #[case] documented: &[&str]) {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = create_temp_file(
+        &temp_dir,
+        "users.rs",
+        &format!(
+            "#[route(get)] pub async fn list() {{}}\n\
+             #[cfg({gate})]\n\
+             #[route(get, path = \"/legacy\")]\n\
+             pub async fn legacy() {{}}\n"
+        ),
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+
+    let (metadata, _) = collect_metadata(temp_dir.path(), "routes", &[stored_list(&file)]).unwrap();
+
+    assert_eq!(paths(&metadata.documented_twins), documented);
 }

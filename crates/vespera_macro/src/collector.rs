@@ -450,19 +450,39 @@ fn has_production_twin(defs: &[test_scope::FnDefinition], stored: &StoredRouteIn
 }
 
 /// Whether `cfg` (the predicates gating one route, its module chain's and its
-/// own) holds in every build but a test build: `not(test)` and nothing else.
-/// An undecided predicate (`feature = ..`) or a test-only one makes it false.
+/// own) holds in every build but a test build: each predicate is
+/// production-only (see [`is_production_only`]). An undecided predicate
+/// (`feature = ..`) or a test-only one makes it false.
 fn only_outside_test(cfg: &[String]) -> bool {
-    !cfg.is_empty() && cfg.iter().all(|predicate| is_not_test(predicate))
+    !cfg.is_empty() && cfg.iter().all(|predicate| is_production_only(predicate))
 }
 
-fn is_not_test(predicate: &str) -> bool {
-    matches!(
-        syn::parse_str::<syn::Meta>(predicate),
-        Ok(syn::Meta::List(list))
-            if list.path.is_ident("not")
-                && list.parse_args::<syn::Ident>().is_ok_and(|ident| ident == "test")
-    )
+/// Whether the cfg predicate `predicate` holds in every non-test build and
+/// never in a test build: `not(test)`; `all(..)` / `any(..)` over a non-empty
+/// list of such predicates (an `all` is false in a test build when one member
+/// is, an `any` only when every member is, so each member must be
+/// production-only). Anything else (a feature, a bare `test`, an unparsable
+/// predicate) is not.
+fn is_production_only(predicate: &str) -> bool {
+    syn::parse_str::<syn::Meta>(predicate).is_ok_and(|meta| production_only_meta(&meta))
+}
+
+fn production_only_meta(meta: &syn::Meta) -> bool {
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if list.path.is_ident("not") {
+        return list
+            .parse_args::<syn::Ident>()
+            .is_ok_and(|ident| ident == "test");
+    }
+    let is_combinator = list.path.is_ident("all") || list.path.is_ident("any");
+    is_combinator
+        && list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|members| !members.is_empty() && members.iter().all(production_only_meta))
 }
 
 /// The `not(test)`-only routes of `file_ast` that `stored_names` does not name,

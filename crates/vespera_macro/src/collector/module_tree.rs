@@ -22,13 +22,10 @@ use std::path::{Path, PathBuf};
 
 use quote::ToTokens;
 
-use super::module_scope::{cfg_predicates, parse_cfg_attr_args, sibling_rs_file};
+use super::module_scope::{cfg_attr_paths, cfg_predicates, sibling_rs_file};
 use crate::{
     file_utils::file_to_segments,
-    schema_macro::{
-        cfg_eval::{Predicate, statically_active, statically_false},
-        file_cache,
-    },
+    schema_macro::{cfg_eval::statically_active, file_cache},
 };
 
 /// One `mod` declaration on the way to a route file: the Rust name it is
@@ -377,42 +374,29 @@ fn declared_variants(module: &syn::ItemMod) -> Vec<DeclaredMod> {
     if module.attrs.iter().any(|attr| attr.path().is_ident("path")) {
         return vec![declare(declared_path(module), cfgs)];
     }
-    match conditional_path(module) {
-        Some((predicate, path)) if statically_active(&predicate) => {
-            vec![declare(Some(path), cfgs)]
-        }
-        Some((predicate, path)) if !statically_false(&predicate) => {
-            let text = predicate.to_token_stream().to_string();
-            vec![
-                declare(Some(path), [cfgs.clone(), vec![text.clone()]].concat()),
-                declare(None, [cfgs, vec![format!("not({text})")]].concat()),
-            ]
-        }
-        _ => vec![declare(None, cfgs)],
+    // Every `cfg_attr(p, path = ..)` names a file under its own `p`; a
+    // statically true one is the only path (the others, and the own-name
+    // file, drop out). Otherwise each undecided `p` gets its path, and the
+    // own-name file is gated by the negation of all of them.
+    let live = cfg_attr_paths(&module.attrs);
+    if let Some((_, path)) = live
+        .iter()
+        .find(|(predicate, _)| statically_active(predicate))
+    {
+        return vec![declare(Some(path.clone()), cfgs)];
     }
-}
-
-/// The `(predicate, path)` of the first `cfg_attr(predicate, path = "..")` of
-/// `module`.
-fn conditional_path(module: &syn::ItemMod) -> Option<(Predicate, String)> {
-    module.attrs.iter().find_map(|attr| {
-        if !attr.path().is_ident("cfg_attr") {
-            return None;
-        }
-        let (predicate, metas) = attr
-            .meta
-            .require_list()
-            .ok()?
-            .parse_args_with(parse_cfg_attr_args)
-            .ok()?;
-        let path = metas.iter().find_map(|meta| match meta {
-            syn::Meta::NameValue(named) if named.path.is_ident("path") => {
-                literal_string(&named.value)
-            }
-            _ => None,
-        })?;
-        Some((predicate, path))
-    })
+    let mut own_name_cfgs = cfgs.clone();
+    let mut variants = Vec::new();
+    for (predicate, path) in &live {
+        let text = predicate.to_token_stream().to_string();
+        variants.push(declare(
+            Some(path.clone()),
+            [cfgs.clone(), vec![text.clone()]].concat(),
+        ));
+        own_name_cfgs.push(format!("not({text})"));
+    }
+    variants.push(declare(None, own_name_cfgs));
+    variants
 }
 
 /// The string literal value of `expr`.

@@ -26,6 +26,24 @@ fn summary(source: &str) -> Vec<(Option<String>, bool)> {
 #[case::no_path("mod m;", &[(None, false)])]
 #[case::statically_true("#[cfg_attr(all(), path = \"x.rs\")] mod m;", &[(Some("x.rs"), false)])]
 #[case::statically_false("#[cfg_attr(false, path = \"x.rs\")] mod m;", &[(None, false)])]
+// R72-MR1-L1: every `cfg_attr(p, path)` of the `mod` counts, in source order.
+#[case::two_undecided_paths(
+    "#[cfg_attr(unix, path = \"a.rs\")] #[cfg_attr(not(unix), path = \"b.rs\")] mod m;",
+    &[(Some("a.rs"), false), (Some("b.rs"), false), (None, false)]
+)]
+#[case::two_paths_one_test_only(
+    "#[cfg_attr(test, path = \"a.rs\")] #[cfg_attr(not(test), path = \"b.rs\")] mod m;",
+    &[(Some("a.rs"), true), (Some("b.rs"), false), (None, false)]
+)]
+#[case::false_then_undecided(
+    "#[cfg_attr(false, path = \"a.rs\")] #[cfg_attr(unix, path = \"b.rs\")] mod m;",
+    &[(Some("b.rs"), false), (None, false)]
+)]
+#[case::undecided_then_true(
+    "#[cfg_attr(unix, path = \"a.rs\")] #[cfg_attr(all(), path = \"b.rs\")] mod m;",
+    &[(Some("b.rs"), false)]
+)]
+#[case::bare_cfg_attr_is_not_a_path("#[cfg_attr] mod m;", &[(None, false)])]
 #[case::undecided_non_test(
     "#[cfg_attr(unix, path = \"x.rs\")] mod m;",
     &[(Some("x.rs"), false), (None, false)]
@@ -47,6 +65,10 @@ fn path_variants_by_predicate(#[case] source: &str, #[case] expected: &[(Option<
 #[rstest]
 #[case::definite("#[cfg_attr(all(), path = \"x.rs\")] mod m;", Some("x.rs"))]
 #[case::undecided("#[cfg_attr(unix, path = \"x.rs\")] mod m;", None)]
+#[case::definite_after_undecided(
+    "#[cfg_attr(unix, path = \"a.rs\")] #[cfg_attr(all(), path = \"b.rs\")] mod m;",
+    Some("b.rs")
+)]
 #[case::own_name("mod m;", None)]
 fn definite_path_needs_one_variant(#[case] source: &str, #[case] expected: Option<&str>) {
     let file: syn::File = syn::parse_str(source).expect("source parses");
