@@ -33,7 +33,7 @@ pub use declared::declared_module_of;
 use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
 pub(in crate::schema_macro) use visibility::{
-    first_unreadable_segment, path_readable_from, readable_from,
+    Namespace, first_unreadable_segment, path_readable_from, readable_from,
 };
 
 /// Items of one module plus the location state needed to descend further.
@@ -749,13 +749,27 @@ pub enum Resolved {
 /// imports explicitly (std prelude types, glob imports that cannot be
 /// pinned down) and for every name when the module cannot be located.
 pub fn resolve_name(segments: &[String], module_path: &[String]) -> Resolved {
+    resolve_name_in(segments, module_path, Namespace::Type)
+}
+
+/// [`resolve_name`] for a path whose last segment is a value (a serde
+/// `default` / `with` path): a glob import brings in the value of that name,
+/// so a glob's private type of the same name does not hide a later glob's
+/// value (R70-SM3-L1).
+pub fn resolve_value_name(segments: &[String], module_path: &[String]) -> Resolved {
+    resolve_name_in(segments, module_path, Namespace::Value)
+}
+
+/// [`resolve_name`] with the namespace of the path's last segment (`ns`); the
+/// segments before it are modules or types.
+fn resolve_name_in(segments: &[String], module_path: &[String], ns: Namespace) -> Resolved {
     let Some(first) = segments.first() else {
         return Resolved::Unknown;
     };
     match first.as_str() {
         "crate" | "" => return Resolved::Path(segments.to_vec()),
         "self" | "super" if module_path.first().is_some_and(|s| s == "crate") => {
-            return Resolved::Path(relative_path(segments, module_path));
+            return Resolved::Path(relative_path(segments, module_path, ns));
         }
         _ => {}
     }
@@ -763,12 +777,18 @@ pub fn resolve_name(segments: &[String], module_path: &[String]) -> Resolved {
         return Resolved::Unknown;
     };
     let rest = segments[1..].iter().cloned();
+    // `first` is the last segment only for a one-segment path.
+    let first_ns = if segments.len() == 1 {
+        ns
+    } else {
+        Namespace::Type
+    };
     if let Some(mut path) = scope.lookup(first, module_path) {
         // `use enums::Status;` where `enums` came in through a glob.
         if let Some(head) = path.first().filter(|head| !is_path_root(head))
             && !scope.imports.contains_key(head)
             && !scope.locals.contains(head)
-            && let Some(base) = glob_lookup(&scope, head, module_path)
+            && let Some(base) = glob_lookup(&scope, head, module_path, Namespace::Type)
         {
             path = base.into_iter().chain(path.into_iter().skip(1)).collect();
         }
@@ -776,7 +796,7 @@ pub fn resolve_name(segments: &[String], module_path: &[String]) -> Resolved {
     }
     // Crate-internal glob imports: the first glob module naming `first`
     // (`kinds::Kind` through `use super::*;` too).
-    glob_lookup(&scope, first, module_path).map_or(Resolved::Unknown, |path| {
+    glob_lookup(&scope, first, module_path, first_ns).map_or(Resolved::Unknown, |path| {
         Resolved::Path(path.into_iter().chain(rest).collect())
     })
 }
@@ -787,7 +807,7 @@ pub fn resolve_name(segments: &[String], module_path: &[String]) -> Resolved {
 /// `use super::enums::Status;` is `crate::models::enums::Status`, the path
 /// `memo::Status` would be E0603); a local item, or a name the module does
 /// not know, keeps the normalized module path.
-fn relative_path(segments: &[String], module_path: &[String]) -> Vec<String> {
+fn relative_path(segments: &[String], module_path: &[String], ns: Namespace) -> Vec<String> {
     let prefix = segments
         .iter()
         .take_while(|s| *s == "self" || *s == "super")
@@ -796,13 +816,15 @@ fn relative_path(segments: &[String], module_path: &[String]) -> Vec<String> {
     let Some((name, tail)) = segments[prefix..].split_first() else {
         return target;
     };
+    // Only the last segment is named in `ns`; the ones before it are modules.
+    let name_ns = if tail.is_empty() { ns } else { Namespace::Type };
     module_scope(&target)
         // A glob import of the target names it too (R30-SM3-L1): `self::X`
         // is the target's own scope, globs included, as `resolve_name` sees it.
         .and_then(|scope| {
             scope
                 .lookup(name, &target)
-                .or_else(|| glob_lookup(&scope, name, &target))
+                .or_else(|| glob_lookup(&scope, name, &target, name_ns))
         })
         .unwrap_or_else(|| target.iter().chain([name]).cloned().collect())
         .into_iter()
@@ -819,8 +841,13 @@ fn is_path_root(segment: &str) -> bool {
 /// `module_path`): the first glob module that imports or defines it, skipping
 /// a name the importer cannot read (a glob import only brings in the names
 /// visible to the importer: private, `pub(self)`, narrower `pub(in ..)`).
-fn glob_lookup(scope: &ModuleScope, name: &str, module_path: &[String]) -> Option<Vec<String>> {
-    glob_lookup_through(scope, name, module_path, &mut Vec::new())
+fn glob_lookup(
+    scope: &ModuleScope,
+    name: &str,
+    module_path: &[String],
+    ns: Namespace,
+) -> Option<Vec<String>> {
+    glob_lookup_through(scope, name, module_path, ns, &mut Vec::new())
 }
 
 /// [`glob_lookup`] with the glob modules already being searched (`chain`):
@@ -831,6 +858,7 @@ fn glob_lookup_through(
     scope: &ModuleScope,
     name: &str,
     module_path: &[String],
+    ns: Namespace,
     chain: &mut Vec<Vec<String>>,
 ) -> Option<Vec<String>> {
     for glob in &scope.globs {
@@ -841,13 +869,14 @@ fn glob_lookup_through(
             continue;
         };
         // Any item or import the importer cannot read (private, `pub(self)`,
-        // a narrower `pub(in ..)` / `pub(super)`) is not brought in (R68-SM3-L1).
-        if !target.any_item_readable_from(name, Some(module_path)) {
+        // a narrower `pub(in ..)` / `pub(super)`) in the namespace the name is
+        // used in is not brought in (R68-SM3-L1, R70-SM3-L1).
+        if !target.item_readable_in(name, ns, Some(module_path)) {
             continue;
         }
         let found = target.lookup(name, glob).or_else(|| {
             chain.push(glob.clone());
-            let nested = glob_lookup_through(&target, name, module_path, chain);
+            let nested = glob_lookup_through(&target, name, module_path, ns, chain);
             chain.pop();
             nested
         });

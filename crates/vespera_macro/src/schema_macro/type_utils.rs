@@ -8,11 +8,13 @@ use syn::{GenericArgument, PathArguments, Type};
 
 use super::file_lookup::call_site_module;
 use super::module_scope::{
-    ModuleScope, Resolved, first_unreadable_segment, module_scope, path_tokens, resolve_name,
+    ModuleScope, Namespace, Resolved, module_scope, path_tokens, resolve_name, resolve_value_name,
     segment_ident,
 };
+use refusal::{refuse_unreadable, unreadable};
 
 mod nested;
+mod refusal;
 mod std_names;
 mod type_default;
 pub use std_names::is_std_resolved;
@@ -366,14 +368,20 @@ impl TypeResolver<'_> {
             .iter()
             .map(|segment| strip_raw(&segment.ident))
             .collect();
-        match resolve_name(&segments, self.module) {
+        match resolve_value_name(&segments, self.module) {
             // A const the call site cannot read is refused like a private type
-            // is, not left for an E0603 in the emitted DTO (R43-SM4-L2).
+            // is, not left for an E0603 in the emitted DTO (R43-SM4-L2). The
+            // length is a value (R70-SM3-L1): its value namespace decides.
             Resolved::Path(resolved) => {
                 let ident = &path.path.segments.last()?.ident;
                 Some(
-                    refuse_unreadable(ident, &resolved, self.call_site.as_deref())
-                        .unwrap_or_else(|| path_tokens(&resolved)),
+                    refuse_unreadable(
+                        ident,
+                        &resolved,
+                        Namespace::Value,
+                        self.call_site.as_deref(),
+                    )
+                    .unwrap_or_else(|| path_tokens(&resolved)),
                 )
             }
             Resolved::Unknown => None,
@@ -478,7 +486,12 @@ impl TypeResolver<'_> {
         }
         let names: Vec<String> = segments.iter().map(|(name, _)| name.clone()).collect();
         if names.first().is_some_and(|first| first == "crate")
-            && let Some(refusal) = refuse_unreadable(&last.ident, &names, self.call_site.as_deref())
+            && let Some(refusal) = refuse_unreadable(
+                &last.ident,
+                &names,
+                Namespace::Type,
+                self.call_site.as_deref(),
+            )
         {
             return Some(refusal);
         }
@@ -508,7 +521,9 @@ impl TypeResolver<'_> {
         // A crate-internal glob naming it (`use crate::types::*;` defining
         // `Value`) wins over the alias, like an explicit import does.
         if let Resolved::Path(path) = resolve_name(std::slice::from_ref(&name), self.module) {
-            if let Some(refusal) = refuse_unreadable(ident, &path, self.call_site.as_deref()) {
+            if let Some(refusal) =
+                refuse_unreadable(ident, &path, Namespace::Type, self.call_site.as_deref())
+            {
                 return refusal;
             }
             if first_named(&path) == Some("sea_orm")
@@ -642,7 +657,8 @@ impl TypeResolver<'_> {
     ) -> TokenStream {
         let resolved = resolve_name(&[name.to_string()], self.module);
         if let Resolved::Path(path) = &resolved
-            && let Some(refusal) = refuse_unreadable(ident, path, self.call_site.as_deref())
+            && let Some(refusal) =
+                refuse_unreadable(ident, path, Namespace::Type, self.call_site.as_deref())
         {
             return refusal;
         }
@@ -670,7 +686,7 @@ impl TypeResolver<'_> {
         }
         let mut item = self.module.to_vec();
         item.push(name.to_string());
-        refuse_unreadable(ident, &item, self.call_site.as_deref())
+        refuse_unreadable(ident, &item, Namespace::Type, self.call_site.as_deref())
             .unwrap_or_else(|| self.module_qualified(ident, args))
     }
 
@@ -787,41 +803,6 @@ const SEA_ORM_PRELUDE_NAMES: &[&str] = &[
     "IpNetwork",
     "PgVector",
 ];
-
-/// The spanned refusal for a one-name type that resolved to the crate path
-/// `path` (through an import, a glob or the module's own items) when the call
-/// site cannot read every item along it (R41-SM3-02, R41-SM4-01): the
-/// `path()` rule, which checks each module the path crosses.
-fn refuse_unreadable(
-    ident: &syn::Ident,
-    path: &[String],
-    call_site: Option<&[String]>,
-) -> Option<TokenStream> {
-    let end = first_unreadable_segment(path, call_site)?;
-    // The item to make readable is the resolved item `path[end]` or, when a
-    // private module on the way holds it (`mod user;` above a `pub enum`), that
-    // module (R63-SM3-L1). The written name is not named: under an alias
-    // (`use ...::Status as S;`) no item `S` exists (R64-TU-1).
-    Some(unreadable_named(ident.span(), &path[end], &path[..end]))
-}
-
-/// The error for a name the emitted type cannot read: an item of `owner` that
-/// is private there, named from the call site (`E0603`).
-fn unreadable(ident: &syn::Ident, owner: &[String]) -> TokenStream {
-    unreadable_named(ident.span(), &strip_raw(ident), owner)
-}
-
-/// [`unreadable`] for the item `name` of `owner`, reported at `span`.
-fn unreadable_named(span: proc_macro2::Span, name: &str, owner: &[String]) -> TokenStream {
-    syn::Error::new(
-        span,
-        format!(
-            "schema_type!: `{name}` is private to `{}`, so the DTO emitted elsewhere cannot name it: make it `pub(crate)` or declare the DTO in that module",
-            owner.join("::"),
-        ),
-    )
-    .to_compile_error()
-}
 
 /// Re-roots every path of an array length expression ([`TypeResolver::len_path`]),
 /// and every type a path inside it names (`size_of::<Hash>()`, R53-SM4-L2).

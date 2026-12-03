@@ -51,7 +51,7 @@ impl LookupError {
             Self::ExternalCrate { path } => syn::Error::new_spanned(
                 span,
                 format!(
-                    "schema_type! source module `{path}` is in another crate: only structs of this crate can be read (declare the DTO in that crate, or copy the struct here)"
+                    "schema_type! source `::{path}` is in another crate: a leading `::` names an item of an extern crate, and only structs of this crate can be read (declare the DTO in that crate, or copy the struct here)"
                 ),
             ),
             Self::BareNotFound { struct_name } => syn::Error::new_spanned(

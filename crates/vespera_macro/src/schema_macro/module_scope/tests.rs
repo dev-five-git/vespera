@@ -701,8 +701,72 @@ fn value_name_does_not_decide_a_module_visibility(#[case] models: &str, #[case] 
     assert_eq!(
         path_readable_from(
             &segs("crate::models::helper::Thing"),
+            Namespace::Type,
             Some(&segs("crate::routes"))
         ),
         readable
+    );
+}
+
+/// R70-SM3-L1: a private named-field `struct Status` and a same-named `pub fn
+/// Status()` are legal together (types and values are separate namespaces). A
+/// type path to the struct is refused from another module, whichever item comes
+/// first; the value path to the fn is readable.
+#[rstest]
+#[case::fn_then_struct("pub fn Status() {}\nstruct Status { pub a: i32 }", false, true)]
+#[case::struct_then_fn("struct Status { pub a: i32 }\npub fn Status() {}", false, true)]
+#[case::private_fn_pub_struct("fn Status() {}\npub struct Status { pub a: i32 }", true, false)]
+fn type_and_value_namespaces_do_not_decide_each_other(
+    #[case] memo: &str,
+    #[case] type_readable: bool,
+    #[case] value_readable: bool,
+) {
+    let (_dir, _guard) = temp_crate(&[
+        ("lib.rs", "pub mod models;\npub mod routes;"),
+        ("models.rs", "pub mod memo;"),
+        ("models/memo.rs", memo),
+        ("routes.rs", ""),
+    ]);
+    let path = segs("crate::models::memo::Status");
+    let call_site = segs("crate::routes");
+    assert_eq!(
+        path_readable_from(&path, Namespace::Type, Some(&call_site)),
+        type_readable
+    );
+    assert_eq!(
+        path_readable_from(&path, Namespace::Value, Some(&call_site)),
+        value_readable
+    );
+    // Inside its own module the private struct is readable.
+    assert!(path_readable_from(
+        &path,
+        Namespace::Type,
+        Some(&segs("crate::models::memo"))
+    ));
+}
+
+/// R70-SM3-L1 glob variant: a private struct `S` in the first glob target does
+/// not shadow the public struct `S` of the second one (the type namespace), and
+/// the value path `S` takes the public fn of its own namespace.
+#[test]
+fn glob_target_private_type_does_not_shadow_a_later_public_type() {
+    let (_dir, _guard) = temp_crate(&[
+        ("lib.rs", "pub mod models;\npub mod routes;"),
+        ("models.rs", "pub mod a;\npub mod b;"),
+        ("models/a.rs", "pub fn S() {}\nstruct S { pub x: i32 }"),
+        ("models/b.rs", "pub struct S { pub y: i32 }"),
+        (
+            "routes.rs",
+            "use crate::models::a::*;\nuse crate::models::b::*;",
+        ),
+    ]);
+    let call_site = segs("crate::routes");
+    assert_eq!(
+        resolve_name(&segs("S"), &call_site),
+        Resolved::Path(segs("crate::models::b::S"))
+    );
+    assert_eq!(
+        resolve_value_name(&segs("S"), &call_site),
+        Resolved::Path(segs("crate::models::a::S"))
     );
 }

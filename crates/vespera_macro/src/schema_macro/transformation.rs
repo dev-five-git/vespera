@@ -36,7 +36,10 @@ use syn::punctuated::Punctuated;
 use super::cfg_eval::{cfg_attr_metas, statically_false};
 use super::file_lookup::is_extern_crate;
 use super::input::PartialMode;
-use super::module_scope::{Resolved, module_scope, path_readable_from, path_tokens, resolve_name};
+use super::module_scope::{
+    Namespace, Resolved, module_scope, path_readable_from, path_tokens, resolve_name,
+    resolve_value_name,
+};
 use super::type_utils::{external_globs, is_prelude_name, is_std_resolved};
 use crate::parser::extract_rename_all_for;
 use crate::parser::schema::{SerdeSide, extract_field_rename_for, rename_field};
@@ -905,10 +908,10 @@ fn unreadable_serde_item(
             .iter()
             .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
             .collect();
-        let Resolved::Path(resolved) = resolve_name(&names, module_path) else {
+        let Resolved::Path(resolved) = resolve_value_name(&names, module_path) else {
             return None;
         };
-        (!path_readable_from(&resolved, call_site)).then(|| {
+        (!path_readable_from(&resolved, Namespace::Value, call_site)).then(|| {
             syn::Error::new_spanned(
                 lit,
                 format!(
