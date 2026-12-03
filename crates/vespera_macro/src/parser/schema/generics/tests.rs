@@ -260,11 +260,19 @@ fn parameter_bounds_keeps_every_trait_bound() {
 )]
 // A supertrait of another declaring bound is not a second candidate: the
 // projection comes from the subtrait (`DerefMut: Deref`, both `Target`).
+// `DerefMut` declares no `Target` itself (its supertrait `Deref` does), so the
+// qualified form is `Deref`'s: `<Foo as DerefMut>::Target` is E0576.
 #[case::subtrait_bound_wins_over_its_supertrait(
     "struct Wrap<T: Deref + DerefMut> { x: T::Target }",
     "T::Target",
     "Foo",
-    "<Foo as DerefMut>::Target"
+    "<Foo as ::core::ops::Deref>::Target"
+)]
+#[case::deref_mut_bound_qualifies_by_deref(
+    "struct Wrap<T: DerefMut> { x: T::Target }",
+    "T::Target",
+    "Foo",
+    "<Foo as ::core::ops::Deref>::Target"
 )]
 // A binding written on a subtrait pins the `Item` its root declares, even
 // though the projection is qualified by that root (`::core::iter::Iterator`).

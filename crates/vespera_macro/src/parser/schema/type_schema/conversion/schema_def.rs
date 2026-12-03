@@ -106,7 +106,7 @@ pub(super) fn ref_override_of(def: &str) -> Option<(String, bool)> {
 /// (`Buf<u8, LEN>`, parsed as a type) is the path expression it spells. A
 /// parameter with no argument takes its declared default (`const N: usize =
 /// 4`), if it has one.
-pub(super) fn const_argument_exprs(
+pub(in crate::parser) fn const_argument_exprs(
     generics: &syn::Generics,
     args: &syn::AngleBracketedGenericArguments,
 ) -> Vec<(String, syn::Expr)> {
@@ -314,7 +314,7 @@ impl SchemaDef {
 
 /// `ty` with the const parameters `consts` replaced by their argument
 /// expressions (see [`SchemaDef::substitute_consts`]).
-pub(super) fn substitute_const_type(ty: &Type, consts: &[(String, syn::Expr)]) -> Type {
+pub(in crate::parser) fn substitute_const_type(ty: &Type, consts: &[(String, syn::Expr)]) -> Type {
     let mut ty = ty.clone();
     syn::visit_mut::VisitMut::visit_type_mut(&mut ConstArgs { consts }, &mut ty);
     ty

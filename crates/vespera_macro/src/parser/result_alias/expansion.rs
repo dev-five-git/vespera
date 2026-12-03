@@ -12,7 +12,9 @@ use super::{
     import_kind, is_external_path, source_key,
 };
 use crate::{
-    parser::schema::{is_builtin_openapi_type, substitute_type},
+    parser::schema::{
+        const_argument_exprs, is_builtin_openapi_type, substitute_const_type, substitute_type,
+    },
     schema_macro::type_utils::last_path_segment,
 };
 
@@ -250,6 +252,12 @@ fn type_argument_count(ty: &Type) -> usize {
 ///   result is not expanded again, so an argument's names never meet the
 ///   body's scope.
 ///
+/// The const parameters take their use-site values after the body's nested
+/// aliases are expanded: `Digest<32>` for `type Digest<const N: usize> =
+/// Json<[u8; N]>` gives `Json<[u8; 32]>`, so the length is documented like a
+/// written one. A const parameter the use site leaves out takes its default
+/// when it has one, else keeps its name.
+///
 /// An alias already in `active` (its body is being expanded around `ty`) is
 /// not applied again: a cycle stops where it closes.
 fn expand_alias(
@@ -292,10 +300,18 @@ fn expand_alias(
         return None;
     }
     let segment = last_path_segment(ty)?;
-    let mut args: Vec<Type> = match &segment.arguments {
-        syn::PathArguments::AngleBracketed(args) => type_arguments(&alias.generics, args),
-        // `None` (and the `Fn(..)` sugar, which never reaches a return type).
-        _ => Vec::new(),
+    let no_arguments: syn::AngleBracketedGenericArguments = syn::parse_quote!(<>);
+    let (mut args, consts): (Vec<Type>, Vec<(String, syn::Expr)>) = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) => (
+            type_arguments(&alias.generics, args),
+            const_argument_exprs(&alias.generics, args),
+        ),
+        // `None` (and the `Fn(..)` sugar, which never reaches a return type):
+        // no argument, so a const parameter takes its default only.
+        _ => (
+            Vec::new(),
+            const_argument_exprs(&alias.generics, &no_arguments),
+        ),
     };
     let params: Vec<&syn::TypeParam> = alias.generics.type_params().collect();
     if args.len() > params.len() {
@@ -351,6 +367,9 @@ fn expand_alias(
         depth + 1,
         &body_active,
     );
+    // The const parameters become their values after the body's nested aliases
+    // are expanded, so an alias that takes this one's `N` is substituted too.
+    let body = substitute_const_type(&body, &consts);
     let concrete: Vec<&Type> = values.iter().collect();
     Some(substitute_type(&body, &names, &concrete))
 }
