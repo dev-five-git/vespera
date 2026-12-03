@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 
 /// `OpenAPI` document version
 ///
-/// Deserializing maps every `3.0.x` to [`OpenApiVersion::V3_1_0`]: the
-/// document body is read into OpenAPI 3.1 shapes (`nullable` →
-/// `type: [T, "null"]`, `example` → `examples`, boolean
+/// Deserializing maps `3.0.0` through `3.0.4` (the published 3.0 patches) to
+/// [`OpenApiVersion::V3_1_0`]: the document body is read into OpenAPI 3.1
+/// shapes (`nullable` → `type: [T, "null"]`, `example` → `examples`, boolean
 /// `exclusiveMinimum` → a number), so a kept `3.0.x` would label 3.1-only
-/// output as 3.0.  The `3.0.x` variants still serialize as written.
+/// output as 3.0.  Any other string (for example `3.0.5`) is rejected with an
+/// unknown-variant error.  The `3.0.x` variants still serialize as written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(from = "OpenApiVersionWire")]
 pub enum OpenApiVersion {

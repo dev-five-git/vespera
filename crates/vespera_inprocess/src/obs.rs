@@ -295,7 +295,9 @@ pub fn error_response(status: u16, detail: &str) {
             "vespera dispatch: request exceeds size limit"
         ),
         431 => tracing::warn!(status, detail, "vespera dispatch: too many request headers"),
-        503 => tracing::warn!(status, detail, "vespera dispatch: runtime unavailable"),
+        // 503 covers shutdown, the async in-flight cap and the DIRECT stash
+        // ceiling: the message stays neutral, `detail` names the cause.
+        503 => tracing::warn!(status, detail, "vespera dispatch: service unavailable"),
         504 => tracing::warn!(status, detail, "vespera dispatch: deadline exceeded"),
         0..500 => tracing::warn!(status, detail, "vespera dispatch: request rejected"),
         _ => tracing::error!(status, detail, "vespera dispatch: internal error"),

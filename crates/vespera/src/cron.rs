@@ -32,11 +32,12 @@
 //! `jni_app!`, several `serve` calls) never stacks duplicate schedulers, and
 //! neither do several `vespera!` invocations of one crate (every invocation
 //! hands over all of the crate's jobs; each job has at most one live scheduler
-//! at a time).  A job whose scheduler ended without a process-wide
-//! [`shutdown`] (its runtime was dropped, e.g. the end of a `#[tokio::test]`)
-//! releases its claim, so the next factory call on a live runtime starts it
-//! again.  Scheduling
-//! works with or without an ambient Tokio runtime: inside one the jobs are
+//! at a time).  A job whose scheduler was dropped with its runtime before it
+//! finished (e.g. the end of a `#[tokio::test]`) releases its claim, so the next
+//! factory call on a live runtime starts it again.  A scheduler that finished
+//! on its own (no occurrence left, or an unschedulable expression) keeps its
+//! claim for the life of the process, so later factory calls do not repeat its
+//! diagnostic.  Scheduling works with or without an ambient Tokio runtime: inside one the jobs are
 //! spawned onto it.  In a JNI library (the factory runs inside `JNI_OnLoad`,
 //! with no runtime — likewise `vespera_init` from `ffi_app!`) they are handed
 //! to the shared host runtime (`vespera_inprocess::runtime`), so
@@ -135,7 +136,8 @@ pub struct CronJob {
     timezone: Option<&'static str>,
     overlap: Overlap,
     /// The [`start_once_for_crate`] claim this job's scheduler releases when
-    /// it ends without a shutdown; `None` for jobs started by [`start`].
+    /// it is dropped unfinished (its runtime ended); `None` for jobs started
+    /// by [`start`].
     claim: Option<&'static AtomicBool>,
 }
 
@@ -237,10 +239,13 @@ fn start_once_with(
 /// A job is claimed only while its start succeeds: when no scheduler thread
 /// can be started (its runtime cannot be built, or the OS refuses the thread)
 /// the claims are released, so a later call retries them.
-/// A claim is also released when the job's scheduler ends without a
-/// process-wide [`shutdown`] (its runtime was dropped, so the task was
-/// cancelled), so a later call on a live runtime starts the job again; while
-/// a scheduler is alive, or after a shutdown, a repeat call does not start it.
+/// A claim is also released when the job's scheduler is dropped unfinished
+/// (its runtime was dropped, so the task was cancelled) without a process-wide
+/// [`shutdown`], so a later call on a live runtime starts the job again.  A
+/// scheduler that finished on its own (no occurrence left, or an unschedulable
+/// expression) keeps its claim, so repeat calls do not restart it and repeat its
+/// diagnostic; while a scheduler is alive, or after a shutdown, a repeat call
+/// does not start it.
 /// The `guard` is no longer the dedup mechanism (the per-job claims are), so
 /// it is accepted for the generated code's `static` but not used.
 #[doc(hidden)]
@@ -700,20 +705,24 @@ enum JobEnd {
     Exhausted,
 }
 
-/// Releases a [`start_once_for_crate`] claim when its scheduler future ends:
-/// finished, or dropped with its runtime.  Skipped after [`shutdown`], so a
-/// stopped job is never started again by a later factory call.  Clearing a
-/// flag is a plain atomic store, so a drop inside `start_crate_jobs`'s lock
-/// (a runtime that is already shut down drops the task on spawn) cannot
-/// deadlock.
+/// Releases a [`start_once_for_crate`] claim when its scheduler future is
+/// dropped before it finished (its runtime was dropped, so the task was
+/// cancelled).  A future that ran to its end keeps the claim (`finished`):
+/// a job with no occurrence left, or an unschedulable one, is not started
+/// again by a later factory call.  Skipped after [`shutdown`], so a stopped
+/// job is never started again either.  Clearing a flag is a plain atomic
+/// store, so a drop inside `start_crate_jobs`'s lock (a runtime that is
+/// already shut down drops the task on spawn) cannot deadlock.
 struct ClaimGuard {
     claim: Option<&'static AtomicBool>,
     controller: &'static Controller,
+    finished: bool,
 }
 
 impl Drop for ClaimGuard {
     fn drop(&mut self) {
         if let Some(claim) = self.claim
+            && !self.finished
             && !self.controller.stopped.load(Ordering::SeqCst)
         {
             claim.store(false, Ordering::SeqCst);
@@ -724,14 +733,21 @@ impl Drop for ClaimGuard {
 /// The scheduler future of `job`.  The claim guard is built here, before the
 /// future exists, and moved into it: a runtime that drops the task before its
 /// first poll drops the captured guard with it, so the claim is still released.
+/// Once the body returns, the guard is marked finished and keeps the claim.
 fn run_job(job: CronJob, controller: &'static Controller) -> impl Future<Output = JobEnd> {
     let claim = ClaimGuard {
         claim: job.claim,
         controller,
+        finished: false,
     };
     async move {
-        let _claim = claim;
-        run_job_body(job, controller).await
+        // Rebinding the whole guard moves it into the future; a bare
+        // `claim.finished = true` would capture only that field and drop the
+        // guard here, before the future is ever polled.
+        let mut claim = claim;
+        let end = run_job_body(job, controller).await;
+        claim.finished = true;
+        end
     }
 }
 

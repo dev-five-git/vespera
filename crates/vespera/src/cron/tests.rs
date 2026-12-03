@@ -900,10 +900,11 @@ fn a_job_is_started_again_once_its_runtime_is_dropped() {
     assert_eq!(REVIVE_SHADOW_TICKS.load(Ordering::SeqCst), 0);
 }
 
-/// After a process-wide shutdown a finished job keeps its claim, so a later
-/// factory call does not start it again; without shutdown the claim is freed.
+/// A finished job keeps its claim: after a process-wide shutdown, and also
+/// when the scheduler ended on its own (no occurrence left), so a later factory
+/// call does not start it again.
 #[tokio::test]
-async fn a_shutdown_keeps_the_claim_of_a_finished_job() {
+async fn a_finished_job_keeps_its_claim() {
     let job_with = |flag| CronJob {
         claim: Some(flag),
         ..CronJob::new("0 0 0 1 1 * 1970", tick)
@@ -914,12 +915,41 @@ async fn a_shutdown_keeps_the_claim_of_a_finished_job() {
     run_job(job_with(kept), stopped).await;
     assert!(kept.load(Ordering::SeqCst), "a shutdown keeps the claim");
 
-    let released: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
-    run_job(job_with(released), controller()).await;
+    let finished: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
+    run_job(job_with(finished), controller()).await;
     assert!(
-        !released.load(Ordering::SeqCst),
-        "a finished job frees its claim"
+        finished.load(Ordering::SeqCst),
+        "an exhausted job keeps its claim"
     );
+}
+
+static EXHAUSTED_RESTARTS: AtomicUsize = AtomicUsize::new(0);
+
+/// An exhausted job (no occurrence left) started by one factory call is not
+/// started again by a later call on the same live runtime: its claim survives
+/// the natural end of its scheduler.
+#[tokio::test]
+async fn an_exhausted_job_is_not_restarted_by_a_later_factory_call() {
+    static ONCE: Once = Once::new();
+    let job = || CronJob::new("0 0 0 1 1 * 1970", tick).with_name("jobs::__exhausted_keep_probe");
+    start_once_for_crate(&ONCE, "exhausted_keep_crate", [job()]);
+    // The scheduler has no occurrence to wait for: it ends on its first poll.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    start_crate_jobs(&STARTED_JOBS, "exhausted_keep_crate", vec![job()], |_| {
+        EXHAUSTED_RESTARTS.fetch_add(1, Ordering::SeqCst);
+        true
+    });
+    assert_eq!(
+        EXHAUSTED_RESTARTS.load(Ordering::SeqCst),
+        0,
+        "a later call must not restart an exhausted job"
+    );
+    let claim = STARTED_JOBS
+        .lock()
+        .unwrap()
+        .get(&("exhausted_keep_crate", "jobs::__exhausted_keep_probe"))
+        .map(|flag| flag.load(Ordering::SeqCst));
+    assert_eq!(claim, Some(true), "the exhausted job keeps its claim");
 }
 
 static UNPOLLED_TICKS: AtomicUsize = AtomicUsize::new(0);
