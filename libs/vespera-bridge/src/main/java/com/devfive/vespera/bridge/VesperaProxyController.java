@@ -814,7 +814,9 @@ public class VesperaProxyController {
         CompletableFuture<byte[]> nativeResult;
         try {
             nativeResult = VesperaBridge.dispatch(wireReq);
-        } catch (RuntimeException failure) {
+        } catch (Throwable failure) {
+            // An Error (OutOfMemoryError, LinkageError, ...) releases the
+            // permit too: no native result will ever settle it.
             asyncAdmission.release();
             throw failure;
         }

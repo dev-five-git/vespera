@@ -61,8 +61,10 @@ final class AsyncProxyResponses {
      * {@link #awaitNative(CompletableFuture, Executor, ProxyServletResponse, ProxyExchange, String, long)}
      * for a dispatch whose permit the caller already holds: {@code admission}
      * is released exactly once, when the dispatch settles (answered, timed out,
-     * disconnected or cancelled), so the executor never refuses an admitted
-     * completion.
+     * disconnected or cancelled). The release runs inside the pool task, just
+     * before the worker returns, so a completion admitted in that window can
+     * still be refused: it is then built on the completing thread (see
+     * {@link #buildOn}), never answered {@code 503}.
      */
     static DeferredResult<ResponseEntity<?>> awaitNative(CompletableFuture<byte[]> nativeResult,
             Executor executor, AsyncAdmission admission, ProxyServletResponse response,
@@ -118,19 +120,38 @@ final class AsyncProxyResponses {
      */
     private static void buildOn(Executor executor, Supplier<ResponseEntity<?>> build,
             BiConsumer<ResponseEntity<?>, Throwable> done) {
+        // Exactly one path runs the build: the task and this caller both try to
+        // claim it, so a throw from execute() after the task was queued can
+        // never build (and release the permit) a second time.
+        AtomicBoolean claimed = new AtomicBoolean();
         try {
-            executor.execute(() -> buildThenDone(build, done));
-        } catch (RejectedExecutionException rejected) {
-            buildThenDone(build, done);
+            executor.execute(() -> {
+                if (claimed.compareAndSet(false, true)) {
+                    buildThenDone(build, done);
+                }
+            });
+        } catch (Throwable refused) {
+            if (claimed.compareAndSet(false, true)) {
+                if (refused instanceof RejectedExecutionException) {
+                    buildThenDone(build, done);
+                } else {
+                    done.accept(null, refused);
+                }
+            }
         }
     }
 
-    private static void buildThenDone(Supplier<ResponseEntity<?>> build,
+    /**
+     * Runs {@code build} and reports its outcome exactly once. Every throwable
+     * is a failure, Errors included: one that escaped would leave the ASYNC
+     * result unsettled and its admitted permit unreleased.
+     */
+    static void buildThenDone(Supplier<ResponseEntity<?>> build,
             BiConsumer<ResponseEntity<?>, Throwable> done) {
         ResponseEntity<?> built;
         try {
             built = build.get();
-        } catch (RuntimeException failure) {
+        } catch (Throwable failure) {
             done.accept(null, failure);
             return;
         }
