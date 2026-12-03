@@ -921,3 +921,29 @@ fn local_import_named_like_an_extern_crate_is_not_external() {
     let err = lookup("entity::user::Model", Some(&call_site)).unwrap_err();
     assert!(matches!(err, LookupError::NotFound { .. }), "{err:?}");
 }
+
+/// R69-SM2-L1: `::Model` (no module segments) names an extern crate's item, so
+/// it is refused as external and never read as the call-site file's own
+/// `Model`; the bare `Model` still reads that file.
+#[test]
+fn leading_colon_bare_name_never_reads_the_call_site_struct() {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let call_site = dir.path().join("src/routes.rs");
+    std::fs::write(&call_site, "pub struct Model { pub id: i32 }").unwrap();
+    bump_epoch();
+    let Err(err) = lookup("::Model", Some(&call_site)) else {
+        panic!("a leading-colon bare name must not read the call-site struct");
+    };
+    assert!(
+        matches!(&err, LookupError::ExternalCrate { path } if path == "Model"),
+        "{err:?}"
+    );
+    let ty: syn::Type = syn::parse_str("::Model").unwrap();
+    let module = ["crate", "routes"].map(String::from);
+    assert!(matches!(
+        requested_module_path_in(&ty, Some(&module)),
+        Err(LookupError::ExternalCrate { path }) if path == "Model"
+    ));
+    let (found, _) = lookup("Model", Some(&call_site)).unwrap();
+    assert_eq!(found.name, "Model");
+}

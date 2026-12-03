@@ -45,15 +45,40 @@ pub(in crate::schema_macro) fn readable_from(
     }
 }
 
+/// Whether an item whose readable scope is `scope` (`None`: `pub`) can be named
+/// from `call_site` (`None`: unknown, taken as readable).
+fn scope_admits(scope: Option<&Vec<String>>, call_site: Option<&[String]>) -> bool {
+    match (call_site, scope) {
+        (Some(call_site), Some(scope)) => call_site.starts_with(scope),
+        _ => true,
+    }
+}
+
 impl ModuleScope {
-    /// Whether the item `name` this module defines is readable from
-    /// `call_site`. Names it does not define (imports, prelude) are taken as
-    /// readable: their own module decides.
+    /// Whether the type, module or import `name` this module defines is readable
+    /// from `call_site` (the type namespace). Names it does not define (prelude)
+    /// are taken as readable: their own module decides.
     pub fn item_readable_from(&self, name: &str, call_site: Option<&[String]>) -> bool {
-        match (call_site, self.read_scopes.get(name)) {
-            (Some(call_site), Some(Some(scope))) => call_site.starts_with(scope),
-            _ => true,
-        }
+        self.read_scopes
+            .get(name)
+            .is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
+    }
+
+    /// Whether `name` is readable from `call_site` in at least one namespace it
+    /// is defined in: a path's last segment (a fn, a const or a type) and a glob
+    /// import bring in whichever namespace names it (R69-SM3-L1). Undefined
+    /// names are readable, as in [`Self::item_readable_from`].
+    pub fn any_item_readable_from(&self, name: &str, call_site: Option<&[String]>) -> bool {
+        let defined: Vec<Option<&Vec<String>>> =
+            [self.read_scopes.get(name), self.value_read_scopes.get(name)]
+                .into_iter()
+                .flatten()
+                .map(Option::as_ref)
+                .collect();
+        defined.is_empty()
+            || defined
+                .into_iter()
+                .any(|scope| scope_admits(scope, call_site))
     }
 }
 
@@ -61,11 +86,18 @@ impl ModuleScope {
 /// Status`: each segment after the first, in the module before it) that is not
 /// readable from `call_site`, as its index `end`: the item is `path[end]` and
 /// its module `path[..end]`. A module that cannot be found is readable: the
-/// compiler reports it.
+/// compiler reports it. An intermediate segment is a module or a type; the last
+/// one may also be a value (a serde default fn, a const), so either namespace
+/// may make it readable.
 pub fn first_unreadable_segment(path: &[String], call_site: Option<&[String]>) -> Option<usize> {
     (1..path.len()).find(|&end| {
-        module_scope(&path[..end])
-            .is_some_and(|scope| !scope.item_readable_from(&path[end], call_site))
+        module_scope(&path[..end]).is_some_and(|scope| {
+            if end + 1 == path.len() {
+                !scope.any_item_readable_from(&path[end], call_site)
+            } else {
+                !scope.item_readable_from(&path[end], call_site)
+            }
+        })
     })
 }
 

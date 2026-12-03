@@ -683,3 +683,26 @@ fn nested_main_rs_is_not_a_mod_rs() {
     let items = module_items(&segs("crate::models::main::inner::y")).unwrap();
     assert_eq!(struct_names(&items), ["Y"]);
 }
+
+/// R69-SM3-L1: a `fn` named like a module does not decide the module's
+/// visibility, in either item order (the value namespace never names a path
+/// segment). A private `mod helper` stays unreadable, a pub one readable.
+#[rstest]
+#[case::private_mod_then_pub_fn("mod helper;\npub fn helper() {}", false)]
+#[case::pub_fn_then_private_mod("pub fn helper() {}\nmod helper;", false)]
+#[case::pub_mod_then_private_fn("pub mod helper;\nfn helper() {}", true)]
+#[case::private_fn_then_pub_mod("fn helper() {}\npub mod helper;", true)]
+fn value_name_does_not_decide_a_module_visibility(#[case] models: &str, #[case] readable: bool) {
+    let (_dir, _guard) = temp_crate(&[
+        ("lib.rs", "pub mod models;"),
+        ("models.rs", models),
+        ("models/helper.rs", "pub struct Thing;"),
+    ]);
+    assert_eq!(
+        path_readable_from(
+            &segs("crate::models::helper::Thing"),
+            Some(&segs("crate::routes"))
+        ),
+        readable
+    );
+}

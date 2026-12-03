@@ -524,8 +524,13 @@ pub struct ModuleScope {
     pub locals: HashSet<String>,
     /// Normalized bases of `use base::*` imports.
     pub globs: Vec<Vec<String>>,
-    /// Each item's readable scope (`visibility.rs`): `None` for a `pub` item.
+    /// Each type / module / import's readable scope (`visibility.rs`): `None`
+    /// for a `pub` item.
     read_scopes: HashMap<String, Option<Vec<String>>>,
+    /// The same for the value namespace (`fn` / `const` / `static`): a name
+    /// there never decides a module or type segment of the same name
+    /// (R69-SM3-L1).
+    value_read_scopes: HashMap<String, Option<Vec<String>>>,
 }
 
 impl ModuleScope {
@@ -536,11 +541,23 @@ impl ModuleScope {
             .iter()
             .filter(|item| !super::cfg_eval::compiled_out(item_attrs(item)))
             .collect();
-        for (ident, vis) in items.iter().filter_map(|item| item_ident(item)) {
+        for item in &items {
+            let Some((ident, vis)) = item_ident(item) else {
+                continue;
+            };
             let name = ident_name(ident);
-            scope
-                .read_scopes
-                .insert(name.clone(), visibility::read_scope(vis, module_path));
+            // A `fn` / `const` / `static` lives in the value namespace, apart
+            // from the types and modules a path segment names: its visibility
+            // must not overwrite a same-named `mod` / type entry (R69-SM3-L1).
+            let namespace = if matches!(
+                item,
+                syn::Item::Fn(_) | syn::Item::Const(_) | syn::Item::Static(_)
+            ) {
+                &mut scope.value_read_scopes
+            } else {
+                &mut scope.read_scopes
+            };
+            namespace.insert(name.clone(), visibility::read_scope(vis, module_path));
             scope.locals.insert(name);
         }
         for item in &items {
@@ -825,7 +842,7 @@ fn glob_lookup_through(
         };
         // Any item or import the importer cannot read (private, `pub(self)`,
         // a narrower `pub(in ..)` / `pub(super)`) is not brought in (R68-SM3-L1).
-        if !target.item_readable_from(name, Some(module_path)) {
+        if !target.any_item_readable_from(name, Some(module_path)) {
             continue;
         }
         let found = target.lookup(name, glob).or_else(|| {
