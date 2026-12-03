@@ -23,7 +23,8 @@ use crate::{
     file_utils::normalize_path_key,
     metadata::CollectedMetadata,
     parser::{
-        OperationRouteConfig, build_operation_from_function, openapi_path_template,
+        OperationRouteConfig, build_operation_from_function, check_declared_success_status,
+        openapi_path_template,
         schema::{generic_instances, request_view},
     },
     route_impl::StoredRouteInfo,
@@ -178,6 +179,7 @@ pub(super) fn build_path_items(
                 crate::method::unsupported_method_message(&route_meta.path, &route_meta.method),
             ));
         };
+        check_route_status(route_meta, fn_sig, known_schema_names, struct_definitions)?;
         let mut operation = build_operation_from_function(
             fn_sig,
             &route_meta.path,
@@ -278,6 +280,22 @@ fn assemble_path_items(
 
 /// Make every operationId unique (OpenAPI: "operationId MUST be unique").
 ///
+/// Refuses a route's declared `status = N` that its success response cannot
+/// carry (`check_declared_success_status`), spanned at the return type.
+fn check_route_status(
+    route_meta: &crate::metadata::RouteMetadata,
+    fn_sig: &syn::Signature,
+    known_schema_names: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> syn::Result<()> {
+    check_declared_success_status(
+        fn_sig,
+        route_meta.success_status,
+        known_schema_names,
+        struct_definitions,
+    )
+}
+
 /// The id defaults to the handler's fn ident, and file-based routing routinely
 /// produces `routes/users.rs::list` + `routes/posts.rs::list`.  When DEFAULT
 /// ids collide, every colliding default is qualified with its module path

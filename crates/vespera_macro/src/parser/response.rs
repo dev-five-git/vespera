@@ -530,6 +530,20 @@ fn success_key(
     }
 }
 
+/// The status key [`parse_return_type`] documents the success response of
+/// `output` under (see [`success_key`]): `200` for a handler with no return
+/// type.
+pub fn inferred_success_key(
+    output: &ReturnType,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> &'static str {
+    match ungroup_return(output) {
+        ReturnType::Type(_, ty) => success_key(&ty, known_schemas, struct_definitions),
+        ReturnType::Default => "200",
+    }
+}
+
 /// An error type that documents no error response: `std::convert::Infallible`
 /// (by its last segment) or the never type `!` (no value inhabits it), and the
 /// unit type `()`, which axum answers as an empty `200 OK` (`IntoResponse for

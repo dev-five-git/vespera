@@ -106,8 +106,10 @@ pub use crate::schema_macro::type_utils::capitalize_first;
 /// - `super::user::Entity` -> "User"
 /// - `crate::models::memo::Entity` -> "Memo"
 ///
-/// The schema name is derived from the module containing Entity,
-/// converted to `PascalCase` (first letter uppercase).
+/// The schema name is derived from the module containing Entity by
+/// uppercasing its first letter only (`capitalize_first`): `user_profile`
+/// gives `User_profile`, not `UserProfile`. The `PascalCase` spelling is
+/// one of the candidates [`entity_candidates`] looks up.
 pub fn extract_schema_name_from_entity(ty: &syn::Type) -> Option<String> {
     match ty {
         syn::Type::Path(type_path) => {

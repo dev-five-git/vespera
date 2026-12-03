@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use syn::{FnArg, PatType, Type, ext::IdentExt};
 use vespera_core::route::{MediaType, Operation, Parameter, ParameterLocation, Response};
@@ -15,7 +15,7 @@ use super::{
     },
     path::extract_path_parameters,
     request_body::parse_request_body,
-    response::parse_return_type,
+    response::{inferred_success_key, parse_return_type},
     schema::request_view::with_request_view,
 };
 
@@ -362,6 +362,34 @@ pub fn build_operation_from_function(
 /// Object, `in: header`) says tools SHALL ignore such parameters, so
 /// document authentication through `security = [...]` and media types
 /// through the request body / responses instead.
+/// Refuses a declared `status = N` the success response cannot carry. axum
+/// answers a `NoContent` with `204` and a `Redirect` with a `3XX` whatever the
+/// handler declares, so documenting `N` would describe a status the route never
+/// returns. `200` (the default, which `N` re-keys) and a `N` equal to the
+/// inferred key (`status = 204` for `NoContent`) are allowed.
+pub fn check_declared_success_status(
+    sig: &syn::Signature,
+    success_status: Option<u16>,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> syn::Result<()> {
+    let Some(declared) = success_status else {
+        return Ok(());
+    };
+    let inferred = inferred_success_key(&sig.output, known_schemas, struct_definitions);
+    if inferred == "200" || inferred == declared.to_string() {
+        return Ok(());
+    }
+    Err(syn::Error::new_spanned(
+        &sig.output,
+        format!(
+            "`status = {declared}` cannot be documented for this return type: its success \
+             response is always `{inferred}` (`NoContent` answers 204, `Redirect` a 3xx). \
+             Remove `status`, or return a type whose status it describes."
+        ),
+    ))
+}
+
 fn header_parameter(header: &HeaderParam) -> Parameter {
     Parameter {
         name: header.name.clone(),
@@ -587,6 +615,8 @@ fn validation_error_response() -> Response {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_bare_path;
 #[cfg(test)]
 mod tests_extractor_wrappers;
 #[cfg(test)]

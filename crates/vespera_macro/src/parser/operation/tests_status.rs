@@ -166,3 +166,50 @@ fn declared_status_descriptions(
     );
     assert_eq!(op.responses[code].description, description);
 }
+
+/// R68-P0-L1: a declared `status = N` is refused when the success response is
+/// `NoContent` (always 204) or `Redirect` (always 3XX) and `N` is not that
+/// key; the 200 default and a matching key are accepted. A user type named
+/// like the axum one is an ordinary body.
+#[rstest]
+#[case::no_content_201("fn f() -> NoContent", 201, false, true)]
+#[case::no_content_205("fn f() -> NoContent", 205, false, true)]
+#[case::no_content_204_matches("fn f() -> NoContent", 204, false, false)]
+#[case::no_content_in_result("fn f() -> Result<NoContent, Json<User>>", 201, false, true)]
+#[case::redirect_201("fn f() -> Redirect", 201, false, true)]
+#[case::redirect_in_tuple("fn f() -> (StatusCode, Redirect)", 202, false, true)]
+#[case::json_201_re_keys("fn f() -> Json<User>", 201, false, false)]
+#[case::no_return_type_keeps_status("fn f()", 201, false, false)]
+#[case::user_type_named_no_content("fn f() -> NoContent", 201, true, false)]
+fn declared_status_must_match_axum_success(
+    #[case] sig: &str,
+    #[case] declared: u16,
+    #[case] user_type: bool,
+    #[case] refused: bool,
+) {
+    let sig: syn::Signature = syn::parse_str(sig).unwrap();
+    let mut known = HashSet::from(["User"]);
+    let mut definitions = HashMap::from([("User", "pub struct User { pub id: u32 }")]);
+    if user_type {
+        known.insert("NoContent");
+        definitions.insert("NoContent", "pub struct NoContent;");
+    }
+    let checked = check_declared_success_status(&sig, Some(declared), &known, &definitions);
+    assert_eq!(checked.is_err(), refused, "{checked:?}");
+    if let Err(error) = checked {
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("`status = {declared}`"))
+        );
+    }
+}
+
+/// Without a declared status there is nothing to refuse.
+#[test]
+fn undeclared_status_is_never_refused() {
+    let sig: syn::Signature = syn::parse_str("fn f() -> NoContent").unwrap();
+    let known = HashSet::new();
+    let definitions = HashMap::new();
+    assert!(check_declared_success_status(&sig, None, &known, &definitions).is_ok());
+}

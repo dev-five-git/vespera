@@ -13,7 +13,9 @@ pub use extractor_validation::validate_schema_backed_extractors_with_cache;
 pub use extractors::request_extractor;
 #[cfg(feature = "validation")]
 pub use extractors::validated_payload_type;
-pub use operation::{OperationRouteConfig, build_operation_from_function};
+pub use operation::{
+    OperationRouteConfig, build_operation_from_function, check_declared_success_status,
+};
 pub use path::{extract_path_parameters, normalize_route_path, openapi_path_template};
 pub use result_alias::{expand_return_type_alias, needs_alias_expansion};
 pub use schema::{

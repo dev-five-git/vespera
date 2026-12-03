@@ -4,7 +4,7 @@ use syn::ext::IdentExt;
 use syn::Type;
 use vespera_core::{
     route::{Parameter, ParameterLocation},
-    schema::{Schema, SchemaRef},
+    schema::{Schema, SchemaRef, SchemaType},
 };
 
 use super::shared::{
@@ -413,14 +413,57 @@ pub(super) fn parse_bare_path_parameter(
     if !path_param_set.contains(param_name) {
         return None;
     }
-    let schema = parse_type_to_schema_ref(segment_type(ty), known_schemas, struct_definitions);
-    // A type with no known shape (a custom extractor such as `org: OrgCtx`)
-    // says nothing about the segment: keep its `{type: string}` placeholder
-    // rather than widening it to any value (`{}`).
-    if is_any_value_schema(&schema) {
+    let ty = segment_type(ty);
+    let schema = parse_type_to_schema_ref(ty, known_schemas, struct_definitions);
+    // A type that does not describe one segment says nothing about it: a
+    // custom extractor such as `org: OrgCtx` or `session: Session` (a struct
+    // the segment is not) keeps the `{type: string}` placeholder.
+    if !is_segment_schema(&schema, ty, struct_definitions) {
         return None;
     }
     Some(vec![path_parameter(param_name, schema)])
+}
+
+/// Whether the schema of a bare path argument of type `ty` describes one path
+/// segment: an inline scalar, or a `$ref` to a unit-variant enum (a string on
+/// the wire). An inline `{}`, object or array, and a `$ref` to a struct or any
+/// other definition, is not a segment's value.
+fn is_segment_schema(
+    schema: &SchemaRef,
+    ty: &Type,
+    struct_definitions: &HashMap<&str, &str>,
+) -> bool {
+    match schema {
+        SchemaRef::Ref(_) => is_unit_enum(ty, struct_definitions),
+        SchemaRef::Inline(inline) => {
+            !is_any_value_schema(schema)
+                && matches!(
+                    inline.schema_type,
+                    Some(
+                        SchemaType::String
+                            | SchemaType::Number
+                            | SchemaType::Integer
+                            | SchemaType::Boolean
+                    )
+                )
+        }
+    }
+}
+
+/// Whether `ty` names a declared enum whose variants are all unit variants.
+fn is_unit_enum(ty: &Type, struct_definitions: &HashMap<&str, &str>) -> bool {
+    last_path_segment(strip_type_groups(ty))
+        .and_then(|segment| {
+            struct_definitions
+                .get(segment.ident.unraw().to_string().as_str())
+                .copied()
+        })
+        .and_then(|source| syn::parse_str::<syn::Item>(source).ok())
+        .is_some_and(|item| {
+            matches!(item, syn::Item::Enum(item)
+                if !item.variants.is_empty()
+                    && item.variants.iter().all(|variant| matches!(variant.fields, syn::Fields::Unit)))
+        })
 }
 
 #[cfg(test)]
