@@ -162,6 +162,28 @@ fn declared_module_names(#[case] segments: &[&str], #[case] expected: &[&str]) {
     "#[cfg_attr(unix, allow(dead_code))] pub mod users;",
     &["users"], &["users"], &[]
 )]
+// R72-MR1-L1: every `cfg_attr(p, path)` of the `mod` is read, not only the
+// first: the second arm's file is declared under the module's name too.
+#[case::second_of_two_paths(
+    "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(not(unix), path = \"users_win.rs\")] pub mod users;",
+    &["users_win"], &["users"], &["not (unix)"]
+)]
+#[case::first_of_two_paths(
+    "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(not(unix), path = \"users_win.rs\")] pub mod users;",
+    &["users_unix"], &["users"], &["unix"]
+)]
+#[case::own_name_of_two_paths(
+    "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(not(unix), path = \"users_win.rs\")] pub mod users;",
+    &["users"], &["users"], &["not(unix)", "not(not (unix))"]
+)]
+#[case::false_then_true(
+    "#[cfg_attr(false, path = \"users_dead.rs\")] #[cfg_attr(unix, path = \"users_unix.rs\")] pub mod users;",
+    &["users_unix"], &["users"], &["unix"]
+)]
+#[case::true_after_undecided(
+    "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(all(), path = \"users_all.rs\")] pub mod users;",
+    &["users_all"], &["users"], &[]
+)]
 fn cfg_attr_path_module(
     #[case] mod_rs: &str,
     #[case] segments: &[&str],

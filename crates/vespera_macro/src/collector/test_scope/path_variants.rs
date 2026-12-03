@@ -1,19 +1,18 @@
 //! The file a `mod` declaration loads, as its `#[path]` variants (R71-MR1-L1).
 //!
 //! A direct `#[path = ".."]` and a `cfg_attr(p, path = "..")` whose `p` is
-//! statically true name the file. A `cfg_attr` whose `p` is statically false
-//! contributes nothing. An undecided `p` makes two declarations, as the
-//! cfg-disjoint twins `#[cfg(p)] #[path]` and `#[cfg(not(p))]` would: the file
-//! under the path while `p` holds (test-only when `p` is), the file under the
-//! module's own name otherwise.
+//! statically true name the file (the first such one is the only path). A
+//! `cfg_attr` whose `p` is statically false contributes nothing. Each
+//! undecided `p` makes a declaration, as the cfg-disjoint twins
+//! `#[cfg(p)] #[path]` and `#[cfg(not(p))]` would: the file under its path
+//! while `p` holds (test-only when `p` is). The file under the module's own
+//! name is the one left over, while no undecided `p` holds (R72-MR1-L1: every
+//! `cfg_attr` of the `mod` counts, not only the first).
 
 use quote::ToTokens;
 
 use super::is_test_only_predicate;
-use crate::{
-    collector::module_scope::parse_cfg_attr_args,
-    schema_macro::cfg_eval::{Predicate, statically_active, statically_false},
-};
+use crate::{collector::module_scope::cfg_attr_paths, schema_macro::cfg_eval::statically_active};
 
 /// One way a `mod` loads its file: `path` names the file (`None` = the
 /// module's own name, or a non-literal `#[path]` that names nothing), and
@@ -27,27 +26,32 @@ pub(super) struct PathVariant {
 /// The variants of a `mod` carrying `attrs` (see the module docs).
 pub(super) fn path_variants(attrs: &[syn::Attribute]) -> Vec<PathVariant> {
     if let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("path")) {
-        return vec![plain(
-            attr.meta
-                .require_name_value()
-                .ok()
-                .and_then(|named| literal(&named.value)),
-        )];
+        return vec![plain(attr.meta.require_name_value().ok().and_then(
+            |named| match &named.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(text),
+                    ..
+                }) => Some(text.value()),
+                _ => None,
+            },
+        ))];
     }
-    match conditional_path(attrs) {
-        Some((predicate, path)) if statically_active(&predicate) => vec![plain(Some(path))],
-        Some((predicate, path)) if !statically_false(&predicate) => {
-            let test_only = is_test_only_predicate(&predicate.to_token_stream().to_string());
-            vec![
-                PathVariant {
-                    path: Some(path),
-                    test_only,
-                },
-                plain(None),
-            ]
-        }
-        _ => vec![plain(None)],
+    let live = cfg_attr_paths(attrs);
+    if let Some((_, path)) = live
+        .iter()
+        .find(|(predicate, _)| statically_active(predicate))
+    {
+        return vec![plain(Some(path.clone()))];
     }
+    let mut variants: Vec<PathVariant> = live
+        .into_iter()
+        .map(|(predicate, path)| PathVariant {
+            path: Some(path),
+            test_only: is_test_only_predicate(&predicate.to_token_stream().to_string()),
+        })
+        .collect();
+    variants.push(plain(None));
+    variants
 }
 
 /// The file a `mod` definitely names: its only variant's path. `None` when
@@ -64,36 +68,5 @@ fn plain(path: Option<String>) -> PathVariant {
     PathVariant {
         path,
         test_only: false,
-    }
-}
-
-/// The `(predicate, path)` of the first `cfg_attr(predicate, path = "..")`.
-fn conditional_path(attrs: &[syn::Attribute]) -> Option<(Predicate, String)> {
-    attrs.iter().find_map(|attr| {
-        if !attr.path().is_ident("cfg_attr") {
-            return None;
-        }
-        let (predicate, metas) = attr
-            .meta
-            .require_list()
-            .ok()?
-            .parse_args_with(parse_cfg_attr_args)
-            .ok()?;
-        let path = metas.iter().find_map(|meta| match meta {
-            syn::Meta::NameValue(named) if named.path.is_ident("path") => literal(&named.value),
-            _ => None,
-        })?;
-        Some((predicate, path))
-    })
-}
-
-/// The string value of a `path = ".."` expression.
-fn literal(value: &syn::Expr) -> Option<String> {
-    match value {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(text),
-            ..
-        }) => Some(text.value()),
-        _ => None,
     }
 }
