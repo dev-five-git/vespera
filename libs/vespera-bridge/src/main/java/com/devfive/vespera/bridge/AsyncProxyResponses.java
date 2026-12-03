@@ -75,9 +75,18 @@ final class AsyncProxyResponses {
             ProxyExchange exchange, String method, long cap) {
         DeferredResult<ResponseEntity<?>> result = newAsyncResult(response);
         AtomicBoolean ended = new AtomicBoolean();
+        // The build claim, shared with buildOn: whoever wins it owns the single
+        // release of the admitted permit (see end below and finish).
+        AtomicBoolean claimed = new AtomicBoolean();
         Runnable end = () -> {
             ended.set(true);
             response.closeAsync();
+            // A build that will never run (a discarding executor dropped the task, or
+            // it is still queued behind a request that already ended) would hold the
+            // permit forever: the request's end claims the build and returns the permit.
+            if (claimed.compareAndSet(false, true)) {
+                admission.release();
+            }
             nativeResult.cancel(false);
         };
         result.onTimeout(() -> {
@@ -92,10 +101,13 @@ final class AsyncProxyResponses {
         result.onCompletion(end);
         nativeResult.whenComplete((wireResp, failure) -> {
             if (failure != null) {
-                finish(result, exchange, response, ended, admission, null, failure);
+                // An ended request already returned the permit (it claimed first).
+                if (claimed.compareAndSet(false, true)) {
+                    finish(result, exchange, response, ended, admission, null, failure);
+                }
                 return;
             }
-            buildOn(executor,
+            buildOn(executor, claimed,
                     () -> ProxyExchange.withMdc(exchange.requestId,
                             () -> buildCappedAsyncResponseEntity(wireResp, method, cap, response)),
                     (built, buildFailure) -> finish(
@@ -122,14 +134,14 @@ final class AsyncProxyResponses {
      * task has claimed the build (a refusal, or an Error such as a failed thread
      * start, after which the task was never enqueued) build it on the calling
      * thread instead, so an executed Rust response is never answered with a
-     * {@code 503} or a {@code 500}.
+     * {@code 503} or a {@code 500}. {@code claimed} is shared with the request's
+     * end (see awaitNative): a build the request already gave up on is never run.
      */
-    private static void buildOn(Executor executor, Supplier<ResponseEntity<?>> build,
-            BiConsumer<ResponseEntity<?>, Throwable> done) {
-        // Exactly one path runs the build: the task and this caller both try to
-        // claim it, so a throw from execute() after the task was queued (or run
-        // inline) can never build (and release the permit) a second time.
-        AtomicBoolean claimed = new AtomicBoolean();
+    private static void buildOn(Executor executor, AtomicBoolean claimed,
+            Supplier<ResponseEntity<?>> build, BiConsumer<ResponseEntity<?>, Throwable> done) {
+        // Exactly one path runs the build: the task, this caller and the request's end
+        // all try to claim it, so a throw from execute() after the task was queued (or
+        // run inline) can never build (and release the permit) a second time.
         try {
             executor.execute(() -> {
                 if (claimed.compareAndSet(false, true)) {

@@ -416,6 +416,13 @@ with a bounded queue gets that capacity as its admission limit; any other
 executor has none, and if it refuses a completion the response is built on the
 completing thread instead of being dropped.
 
+An executor that **silently drops** a task (a `ThreadPoolExecutor` with
+`DiscardPolicy` / `DiscardOldestPolicy`) never builds the completed response,
+so such a completion is answered only by Spring's async timeout (a `503` saying the dispatch timed
+out). The request's end returns its admitted permit, so later requests are not
+refused, but the discarded response is never delivered; prefer `AbortPolicy`
+or `CallerRunsPolicy` on the wrapped pool.
+
 A plain `Executor` bean under that name is still accepted, but then Boot does
 not create `applicationTaskExecutor`.
 

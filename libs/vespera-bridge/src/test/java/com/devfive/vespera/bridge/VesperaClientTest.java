@@ -273,6 +273,37 @@ class VesperaClientTest {
         assertTrue(again.getMessage().contains("already sent"), again.getMessage());
     }
 
+    /**
+     * A RuntimeException from the caller's stream (here UncheckedIOException) is a
+     * request-body failure like an IOException: the native pull turns it into a
+     * body error, and the handler may still answer (400 here), so the send must
+     * fail instead of returning that answer.
+     */
+    @Test
+    void aStreamThrowingARuntimeExceptionFailsTheSend() {
+        InputStream broken = new InputStream() {
+            @Override
+            public int read() {
+                throw new java.io.UncheckedIOException(new IOException("disk gone"));
+            }
+        };
+        VesperaClient nativeLike = new VesperaClient(new FakeTransport() {
+            @Override
+            public byte[] dispatchStreaming(byte[] header, InputStream in, OutputStream out) {
+                try {
+                    in.readAllBytes();
+                } catch (IOException | RuntimeException e) {
+                    // The native pull maps the Java exception to RequestChunk::Error.
+                }
+                return responseWire(400, "{\"content-type\":\"text/plain\"}", null, "bad body");
+            }
+        }, null);
+        VesperaClientException failure = assertThrows(VesperaClientException.class,
+                () -> nativeLike.post("/s").body(broken, null).send());
+        assertEquals("reading the request body InputStream failed", failure.getMessage());
+        assertInstanceOf(java.io.UncheckedIOException.class, failure.getCause());
+    }
+
     @Test
     void appSelectionFromClientAndRequest() throws IOException {
         VesperaClient admin = client.forApp("  admin ");
