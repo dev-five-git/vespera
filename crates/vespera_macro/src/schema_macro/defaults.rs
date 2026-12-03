@@ -237,18 +237,20 @@ enum LiteralKind {
 }
 
 fn literal_kind(ty: &syn::Type) -> LiteralKind {
-    let syn::Type::Path(path) = ty else {
-        return LiteralKind::Text;
-    };
-    let Some(last) = path.path.segments.last() else {
-        return LiteralKind::Text;
-    };
-    if last.ident == "Decimal" {
-        LiteralKind::Decimal
-    } else if path.path.is_ident("f32") || path.path.is_ident("f64") {
-        LiteralKind::Float
-    } else {
-        LiteralKind::Text
+    match ty {
+        syn::Type::Path(path)
+            if path
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| last.ident == "Decimal") =>
+        {
+            LiteralKind::Decimal
+        }
+        syn::Type::Path(path) if path.path.is_ident("f32") || path.path.is_ident("f64") => {
+            LiteralKind::Float
+        }
+        _ => LiteralKind::Text,
     }
 }
 
