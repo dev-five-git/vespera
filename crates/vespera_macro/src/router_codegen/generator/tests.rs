@@ -666,14 +666,18 @@ fn test_generate_router_code_with_docs_and_merge() {
         code.contains("OnceLock"),
         "Should use OnceLock for merged docs, got: {code}"
     );
-    assert!(
-        code.contains("MERGED_SPEC"),
-        "Should have MERGED_SPEC, got: {code}"
-    );
     // quote! generates "merged . merge" with spaces
     assert!(
         code.contains("merged . merge") || code.contains("merged.merge"),
         "Should call merge on spec, got: {code}"
+    );
+    // The docs handler serves the merged spec. The helper's own definition
+    // also contains the name, so count the call sites apart from it.
+    assert_eq!(
+        code.matches("__vespera_merged_spec ()").count()
+            - code.matches("fn __vespera_merged_spec ()").count(),
+        1,
+        "{code}"
     );
 }
 

@@ -632,7 +632,10 @@ fn test_security_scheme_http_missing_scheme_rejected() {
     ]);
     let result: syn::Result<AutoRouterInput> = syn::parse2(tokens);
     assert!(result.is_err(), "http without `scheme` must be rejected");
-    assert!(result.err().unwrap().to_string().contains("scheme"));
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "vespera! macro: security scheme `bearerAuth` of type `http` is missing required field `scheme` (e.g. \"bearer\" or \"basic\")"
+    );
 }
 
 #[test]
@@ -651,7 +654,10 @@ fn test_security_scheme_oauth2_without_flows_rejected() {
     ]);
     let result: syn::Result<AutoRouterInput> = syn::parse2(tokens);
     assert!(result.is_err(), "oauth2 without flows must be rejected");
-    assert!(result.err().unwrap().to_string().contains("flows"));
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "vespera! macro: security scheme `oauth` of type `oauth2` is missing required field `flows` (e.g. `flows = { client_credentials = { token_url = \"...\", scopes = { ... } } }`)"
+    );
 }
 
 #[test]

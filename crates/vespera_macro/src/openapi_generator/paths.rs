@@ -556,29 +556,44 @@ fn run_route_jobs_parallel(
     jobs: &[RouteJob<'_>],
     build_one: &OperationBuilder<'_>,
 ) -> syn::Result<Vec<BuiltOperation>> {
-    parallel_filter_map(jobs, &|&(idx, route_meta, fn_sig_str): &RouteJob<'_>| {
-        let fn_sig = syn::parse_str::<syn::Signature>(fn_sig_str).map_err(|err| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "vespera: failed to parse stored signature for route '{}': {err}",
-                    route_meta.path
-                ),
-            )
-        })?;
-        let built = build_one(route_meta, &fn_sig).map_err(|error| {
-            // A worker's error loses its span when `parallel_filter_map`
-            // rebuilds it, so the message names the handler it came from.
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "{error} (in handler `{}` of `{}`)",
-                    route_meta.function_name, route_meta.file_path
-                ),
-            )
-        })?;
-        Ok(built.map(|(m, op)| (idx, m, op)))
-    })
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    run_route_jobs_parallel_on(jobs, build_one, cores)
+}
+
+/// [`run_route_jobs_parallel`] on `cores` available threads (tests pass a
+/// fixed count, so a 1-vCPU runner still covers the rebuilt-error path).
+fn run_route_jobs_parallel_on(
+    jobs: &[RouteJob<'_>],
+    build_one: &OperationBuilder<'_>,
+    cores: usize,
+) -> syn::Result<Vec<BuiltOperation>> {
+    parallel_filter_map_on(
+        jobs,
+        &|&(idx, route_meta, fn_sig_str): &RouteJob<'_>| {
+            let fn_sig = syn::parse_str::<syn::Signature>(fn_sig_str).map_err(|err| {
+                syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    format!(
+                        "vespera: failed to parse stored signature for route '{}': {err}",
+                        route_meta.path
+                    ),
+                )
+            })?;
+            let built = build_one(route_meta, &fn_sig).map_err(|error| {
+                // A worker's error loses its span when `parallel_filter_map`
+                // rebuilds it, so the message names the handler it came from.
+                syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    format!(
+                        "{error} (in handler `{}` of `{}`)",
+                        route_meta.function_name, route_meta.file_path
+                    ),
+                )
+            })?;
+            Ok(built.map(|(m, op)| (idx, m, op)))
+        },
+        cores,
+    )
 }
 
 /// `filter_map` across worker threads for compile-time job fan-out.
