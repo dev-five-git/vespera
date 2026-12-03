@@ -1,9 +1,22 @@
 use jni::sys::jint;
 
 use super::{
-    DIRECT_UNREPRESENTABLE, direct_complete_code, direct_overflow_code, undersized_out_code,
-    write_error_to_out, write_response_to_out,
+    DIRECT_UNREPRESENTABLE, direct_complete_code, direct_overflow_code, ranges_overlap,
+    undersized_out_code, write_error_to_out, write_response_to_out,
 };
+
+#[test]
+fn overlap_rules_match_the_c_abi() {
+    assert!(ranges_overlap(10, 5, 14, 1));
+    assert!(!ranges_overlap(10, 5, 15, 1));
+    assert!(!ranges_overlap(10, 0, 10, 5));
+    assert!(!ranges_overlap(10, 5, 12, 0));
+    // An empty range whose address lies strictly inside the other range is
+    // not an overlap: `dispatchDirect(in, 0, out)` must reach the normal
+    // malformed-request answer, not the aliasing 400.
+    assert!(!ranges_overlap(12, 0, 10, 5));
+    assert!(ranges_overlap(usize::MAX - 4, 2, usize::MAX - 5, 4));
+}
 
 // SAFETY (all tests below): each `out` is a live, writable `Vec<u8>`; the
 // `(out.as_mut_ptr(), out.len())` pair describes exactly its allocation, and
