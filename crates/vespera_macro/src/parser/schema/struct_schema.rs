@@ -322,7 +322,9 @@ pub fn single_emitted_field<'a>(
 /// value after the tag, and a reader keeps it. An OPTIONAL member (a flattened
 /// `Option`, or one skipped when it serializes nothing) may be absent, leaving
 /// the tag alone: the placeholder stays, and the member's own schema joins it
-/// (`anyOf`) for the `Some` case.
+/// (`anyOf`) for the `Some` case. An OPAQUE member (a flattened enum, or a type
+/// whose keys are unknown) may write the key itself, so the key is left
+/// unconstrained rather than documented as the placeholder alone.
 fn insert_tag_key(fields: &mut NamedFields, tag: String, serde_name: &str) {
     let placeholder = || {
         SchemaRef::Inline(Box::new(Schema {
@@ -330,12 +332,26 @@ fn insert_tag_key(fields: &mut NamedFields, tag: String, serde_name: &str) {
             ..Schema::string()
         }))
     };
+    // An opaque member's keys are unknown, so it may write the tag key itself
+    // (after the tag, which a reader then keeps): the key is left unconstrained
+    // and the placeholder is not documented as its only value.
+    let opaque = fields
+        .flattened
+        .iter()
+        .any(|part| matches!(part, FlatPart::Opaque { .. }));
     match (
+        opaque,
         flattened_key_schema(&fields.flattened, &tag, false),
         flattened_key_schema(&fields.flattened, &tag, true),
     ) {
-        (Some(_), _) => {}
-        (None, Some(member)) => {
+        (true, _, _) => {
+            fields
+                .properties
+                .entry(tag.clone())
+                .or_insert_with(|| SchemaRef::Inline(Box::default()));
+        }
+        (false, Some(_), _) => {}
+        (false, None, Some(member)) => {
             fields.properties.entry(tag.clone()).or_insert_with(|| {
                 SchemaRef::Inline(Box::new(Schema {
                     any_of: Some(vec![placeholder(), member]),
@@ -343,7 +359,7 @@ fn insert_tag_key(fields: &mut NamedFields, tag: String, serde_name: &str) {
                 }))
             });
         }
-        (None, None) => {
+        (false, None, None) => {
             fields
                 .properties
                 .entry(tag.clone())

@@ -166,10 +166,10 @@ fn error_bodies_of_different_media_types_are_kept_apart() {
 }
 
 /// An error that is itself a `Result` (`Result<i32, Result<Json<User>, AppError>>`)
-/// documents its body and its own error type under the same status: `User`
-/// and `AppError` are alternatives (`oneOf`), not one of them lost.
+/// answers its `Ok` body as a success: `Err(Ok(Json(user)))` is a `200 User`,
+/// not a `400`. The nested `Result`'s own error type is the only `400` body.
 #[test]
-fn err_nested_result_documents_both_error_types() {
+fn err_nested_result_documents_its_ok_body_as_success() {
     let sig: syn::Signature =
         syn::parse_str("fn handler() -> Result<i32, Result<Json<User>, AppError>>").unwrap();
     let known: HashSet<&str> = HashSet::from(["User", "AppError"]);
@@ -178,11 +178,15 @@ fn err_nested_result_documents_both_error_types() {
         ("AppError", "pub struct AppError { pub msg: String }"),
     ]);
     let responses = parse_return_type(&sig.output, &known, &defs);
-    let content = responses["400"].content.as_ref().expect("400 body");
-    let schema = serde_json::to_string(&content["application/json"].schema).unwrap();
-    assert!(schema.contains("oneOf"), "{schema}");
-    assert!(schema.contains("#/components/schemas/User"), "{schema}");
-    assert!(schema.contains("#/components/schemas/AppError"), "{schema}");
+    let error = responses["400"].content.as_ref().expect("400 body");
+    let error = serde_json::to_value(&error["application/json"].schema).unwrap();
+    assert_eq!(
+        error,
+        serde_json::json!({"$ref": "#/components/schemas/AppError"})
+    );
+    let ok = responses["200"].content.as_ref().expect("200 body");
+    let ok = serde_json::to_string(&ok["application/json"].schema).unwrap();
+    assert!(ok.contains("#/components/schemas/User"), "{ok}");
 }
 
 #[test]
@@ -215,5 +219,26 @@ fn grouped_return_type_documents_its_wrapped_body() {
     assert_eq!(
         value["200"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/User",
         "{value}"
+    );
+}
+
+/// A nested `Result` whose `Ok` side is `()` answers an empty success: its
+/// error type is still documented as the `400` body, with no `200` content.
+#[test]
+fn err_nested_result_with_unit_ok_documents_no_success_body() {
+    let sig: syn::Signature =
+        syn::parse_str("fn handler() -> Result<i32, Result<(), AppError>>").unwrap();
+    let known: HashSet<&str> = HashSet::from(["AppError"]);
+    let defs: HashMap<&str, &str> =
+        HashMap::from([("AppError", "pub struct AppError { pub msg: String }")]);
+    let responses = parse_return_type(&sig.output, &known, &defs);
+    assert!(responses["200"].content.is_some(), "the i32 body stays");
+    let error = serde_json::to_value(
+        &responses["400"].content.as_ref().unwrap()["application/json"].schema,
+    )
+    .unwrap();
+    assert_eq!(
+        error,
+        serde_json::json!({"$ref": "#/components/schemas/AppError"})
     );
 }

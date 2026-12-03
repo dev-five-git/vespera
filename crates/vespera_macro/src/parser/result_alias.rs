@@ -137,6 +137,7 @@ fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
     })
 }
 
+mod binary_roots;
 mod expansion;
 mod imports;
 pub use expansion::expand_return_type_alias;
@@ -306,7 +307,8 @@ fn scan_src_definitions(src_dir: &Path, name: &str) -> Rc<[SrcDefinition]> {
     let mut test_scope = TestScope::new(Some(src_dir));
     let mut definitions = Vec::new();
     for path in file_cache::list_rs_files(src_dir).iter() {
-        if let Some(file) = parsed_declaring_type(path, name)
+        if !binary_roots::is_other_binary_root(path, src_dir)
+            && let Some(file) = parsed_declaring_type(path, name)
             && !test_scope.file_test_only(path)
         {
             let module = file_module(path, src_dir);

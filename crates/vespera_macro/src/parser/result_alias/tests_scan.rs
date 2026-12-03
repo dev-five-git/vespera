@@ -77,3 +77,36 @@ fn crate_wide_lookup_reads_a_raw_alias_declaration() {
         "-> Result < Json < User > , AppError >"
     );
 }
+
+/// Cargo's binary roots under `src/bin/` are separate crates: a same-named
+/// alias there does not join the library's lookup. The binary being built
+/// (`CARGO_BIN_NAME`) keeps its own, and a crate root declaring `mod bin;`
+/// makes `src/bin/` part of the crate.
+#[rstest]
+#[case::other_binary_skipped("bin/admin.rs", "other", "", 1)]
+#[case::built_binary_kept("bin/admin.rs", "admin", "", 2)]
+#[case::other_binary_main_skipped("bin/admin/main.rs", "other", "", 1)]
+#[case::built_binary_main_kept("bin/admin/main.rs", "admin", "", 2)]
+#[case::declared_bin_module_kept("bin/admin.rs", "other", "mod bin;", 2)]
+fn crate_wide_lookup_skips_other_binary_roots(
+    #[case] bin_file: &str,
+    #[case] built: &str,
+    #[case] lib_rs: &str,
+    #[case] expected: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    let bin = src.join(bin_file);
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, "pub type ApiResult<T> = Result<T, String>;").unwrap();
+    std::fs::write(
+        src.join("api.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, ApiErr>;",
+    )
+    .unwrap();
+    std::fs::write(src.join("lib.rs"), lib_rs).unwrap();
+    let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", built);
+    let found = scan_src_definitions(src, "ApiResult");
+    assert_eq!(found.len(), expected, "{bin_file} {built} {lib_rs}");
+    assert!(found.iter().any(|def| def.file.ends_with("api.rs")));
+}

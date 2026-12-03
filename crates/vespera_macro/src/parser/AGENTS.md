@@ -23,7 +23,8 @@ parser/
 ├── path.rs                         # Path parameter extraction
 ├── extractors.rs                   # Validated<T> / Result / WithRejection / Cached unwrapping
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check
-│                                   #   (extractor_validation/{declaration,qualified,tests_scope}.rs)
+│                                   #   (extractor_validation/{declaration,qualified,tests,tests_scope}.rs)
+├── tests_raw_sweep.rs              # Raw-identifier spellings of extractor and keyword names (tests only)
 ├── is_keyword_type.rs              # Response keyword types (HeaderMap / StatusCode / CookieJar / Result; used by response.rs)
 ├── type_groups.rs                  # Looks through Type::Group / Type::Paren (strip_type_groups, unwrap_option, ungroup_return)
 └── snapshots/                      # insta test snapshots

@@ -1,6 +1,6 @@
 ---
 source: crates/vespera_macro/src/parser/schema/struct_schema/tests_wire_names.rs
-assertion_line: 64
+assertion_line: 65
 expression: "format!(\"response:\\n{}\\nrequest:\\n{}\", render(src, false), render(src, true))"
 ---
 response:
@@ -15,12 +15,7 @@ response:
           "minimum": 0,
           "maximum": 4294967295
         },
-        "type": {
-          "type": "string",
-          "enum": [
-            "Created"
-          ]
-        }
+        "type": {}
       },
       "required": [
         "type",

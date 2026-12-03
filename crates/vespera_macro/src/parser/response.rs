@@ -175,8 +175,9 @@ fn body_element<'a>(ty: &'a Type, shadows: Shadows<'_>) -> Option<&'a Type> {
 /// The error types of the `Result`s on the body path of `ty`
 /// (`Result<Result<Json<T>, E1>, E2>`, `(StatusCode, Result<Json<T>, E>)`),
 /// outermost first: each is an error response. An error that is itself a
-/// `Result` (`Result<i32, Result<Json<User>, AppError>>`) is an error response
-/// too, and its own error types follow it (`AppError` here).
+/// `Result` (`Result<i32, Result<Json<User>, AppError>>`) is not one: its
+/// `Ok` body is a success response ([`nested_results`]), and its own error
+/// types are the errors (`AppError` here).
 fn result_errors(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
     match ty {
         Type::Tuple(tuple) => tuple
@@ -187,10 +188,40 @@ fn result_errors(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
             .map_or_else(Vec::new, |elem| result_errors(elem, shadows)),
         _ => result_args(ty, shadows).map_or_else(Vec::new, |(ok, err)| {
             let err = err.cloned().unwrap_or_else(axum_error_response);
-            let mut errors = result_errors(&err, shadows);
-            errors.insert(0, err);
+            // A nested `Result` answers its own `Ok` body as a success status
+            // (see [`nested_results`]): only its error types are errors here.
+            let mut errors = Vec::new();
+            if result_args(&err, shadows).is_none() {
+                errors.push(err.clone());
+            }
+            errors.extend(result_errors(&err, shadows));
             errors.extend(result_errors(ok, shadows));
             errors
+        }),
+    }
+}
+
+/// The `Result`s that are error types of the `Result`s on the body path of
+/// `ty` (`Result<i32, Result<Json<User>, AppError>>` → `Result<Json<User>,
+/// AppError>`), outermost first. axum's `IntoResponse for Result` answers such
+/// an error with its own `Ok` body, a success response, so each one is
+/// documented by [`insert_nested_success_response`] rather than as an error.
+fn nested_results(ty: &Type, shadows: Shadows<'_>) -> Vec<Type> {
+    match ty {
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .rev()
+            .find(|elem| !is_non_body_type(elem, shadows))
+            .map_or_else(Vec::new, |elem| nested_results(elem, shadows)),
+        _ => result_args(ty, shadows).map_or_else(Vec::new, |(ok, err)| {
+            let mut nested = Vec::new();
+            if let Some(err) = err.filter(|err| result_args(err, shadows).is_some()) {
+                nested.push(err.clone());
+                nested.extend(nested_results(err, shadows));
+            }
+            nested.extend(nested_results(ok, shadows));
+            nested
         }),
     }
 }
@@ -535,6 +566,46 @@ fn insert_success_response(
     );
 }
 
+/// Document the `Ok` body of a `Result` nested as an error type
+/// ([`nested_results`]): it is a success response, keyed like the success side
+/// (`200`, `204`, `3XX`) and merged into that entry (several bodies on one
+/// media type are `oneOf`, see [`merge_error_bodies`]).
+fn insert_nested_success_response(
+    responses: &mut BTreeMap<String, Response>,
+    ty: &Type,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) {
+    let shadows = Shadows {
+        known_schemas,
+        struct_definitions,
+    };
+    let key = success_key(ty, known_schemas, struct_definitions);
+    let response = responses
+        .entry(key.to_string())
+        .or_insert_with(|| Response {
+            description: if key == "3XX" {
+                "Redirect".to_string()
+            } else {
+                "Successful response".to_string()
+            },
+            headers: None,
+            content: None,
+            ..Default::default()
+        });
+    response.headers = response
+        .headers
+        .take()
+        .or_else(|| has_header_map(ty, shadows).then(BTreeMap::new));
+    let Some(content) = response_content(ty, known_schemas, struct_definitions) else {
+        return;
+    };
+    match &mut response.content {
+        None => response.content = Some(content),
+        Some(existing) => merge_error_bodies(existing, content),
+    }
+}
+
 /// Analyze return type and convert to Responses map
 pub fn parse_return_type(
     return_type: &ReturnType,
@@ -563,6 +634,9 @@ pub fn parse_return_type(
     };
     for err_ty in result_errors(ty, shadows) {
         insert_error_response(&mut responses, &err_ty, known_schemas, struct_definitions);
+    }
+    for nested in nested_results(ty, shadows) {
+        insert_nested_success_response(&mut responses, &nested, known_schemas, struct_definitions);
     }
     responses
 }

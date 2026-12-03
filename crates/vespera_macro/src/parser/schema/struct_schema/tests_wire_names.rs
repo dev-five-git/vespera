@@ -41,7 +41,8 @@ fn render(src: &str, request: bool) -> String {
     "flatten",
     r#"#[serde(tag = "type")] struct Created { id: u32, #[serde(flatten)] meta: Meta }"#
 )]
-// A flattened member whose keys are unknown cannot clash with the tag.
+// A flattened member whose keys are unknown may carry the tag key too: the
+// key is left unconstrained (see `opaque_member_carrying_the_tag_key_*`).
 #[case::flatten_unknown(
     "flatten_unknown",
     r#"#[serde(tag = "type")] struct Created { id: u32, #[serde(flatten)] extra: Unknown }"#
@@ -218,5 +219,44 @@ fn optional_flattened_member_documents_the_tag_serde_writes() {
     assert_eq!(
         schema["properties"]["kind"]["anyOf"][1]["type"],
         serde_json::json!("integer")
+    );
+}
+
+/// An internally tagged flattened enum writes its own `type` after the outer
+/// struct's `type` (`{"type":"Ev","id":1,"type":"A","x":1}`); a reader keeps
+/// the last value, so the outer placeholder (`enum: ["Ev"]`) must not be the
+/// only thing documented for the key. The member is opaque (its keys are not
+/// listed), so the key is left unconstrained, optional member or not.
+#[rstest]
+#[case::flattened_enum(
+    "flattened_enum",
+    r#"#[serde(tag = "type")] struct Ev { id: u32, #[serde(flatten)] inner: Inner }"#
+)]
+#[case::optional_flattened_enum(
+    "optional_flattened_enum",
+    r#"#[serde(tag = "type")] struct Ev { id: u32, #[serde(flatten)] inner: Option<Inner> }"#
+)]
+fn opaque_member_carrying_the_tag_key_leaves_it_unconstrained(
+    #[case] name: &str,
+    #[case] src: &str,
+) {
+    let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+    let known = HashSet::from(["Inner".to_string()]);
+    let defs = HashMap::from([(
+        "Inner".to_string(),
+        r#"#[serde(tag = "type")] enum Inner { A { x: u8 } }"#.to_string(),
+    )]);
+    let schema = serde_json::to_value(parse_struct_to_schema(&item, &known, &defs)).unwrap();
+    // The outer object joins the opaque member as `allOf` branch 0.
+    let object = &schema["allOf"][0];
+    assert_eq!(
+        object["required"][0],
+        serde_json::json!("type"),
+        "{name}: {schema}"
+    );
+    assert_eq!(
+        object["properties"]["type"],
+        serde_json::json!({}),
+        "{name}: {schema}"
     );
 }
