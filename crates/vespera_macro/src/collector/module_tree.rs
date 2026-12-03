@@ -20,13 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use quote::ToTokens;
-
-use super::module_scope::{cfg_attr_paths, cfg_predicates, sibling_rs_file};
-use crate::{
-    file_utils::file_to_segments,
-    schema_macro::{cfg_eval::statically_active, file_cache},
-};
+use super::module_scope::{cfg_predicates, path_arms, sibling_rs_file};
+use crate::{file_utils::file_to_segments, schema_macro::file_cache};
 
 /// One `mod` declaration on the way to a route file: the Rust name it is
 /// declared under and its own `#[cfg(..)]` predicates.
@@ -374,28 +369,19 @@ fn declared_variants(module: &syn::ItemMod) -> Vec<DeclaredMod> {
     if module.attrs.iter().any(|attr| attr.path().is_ident("path")) {
         return vec![declare(declared_path(module), cfgs)];
     }
-    // Every `cfg_attr(p, path = ..)` names a file under its own `p`; a
-    // statically true one is the only path (the others, and the own-name
-    // file, drop out). Otherwise each undecided `p` gets its path, and the
-    // own-name file is gated by the negation of all of them.
-    let live = cfg_attr_paths(&module.attrs);
-    if let Some((_, path)) = live
-        .iter()
-        .find(|(predicate, _)| statically_active(predicate))
-    {
-        return vec![declare(Some(path.clone()), cfgs)];
+    // rustc loads the first `path` its `cfg_attr`s leave (R73-MR1-L1): each
+    // arm's file carries the negations of the undecided arms before it, and
+    // the own-name file (present only with no statically true arm) is gated
+    // by the negation of every undecided one.
+    let arms = path_arms(&module.attrs);
+    let mut variants: Vec<DeclaredMod> = arms
+        .arms
+        .into_iter()
+        .map(|arm| declare(Some(arm.path), [cfgs.clone(), arm.cfgs].concat()))
+        .collect();
+    if let Some(own_name) = arms.own_name {
+        variants.push(declare(None, [cfgs, own_name].concat()));
     }
-    let mut own_name_cfgs = cfgs.clone();
-    let mut variants = Vec::new();
-    for (predicate, path) in &live {
-        let text = predicate.to_token_stream().to_string();
-        variants.push(declare(
-            Some(path.clone()),
-            [cfgs.clone(), vec![text.clone()]].concat(),
-        ));
-        own_name_cfgs.push(format!("not({text})"));
-    }
-    variants.push(declare(None, own_name_cfgs));
     variants
 }
 

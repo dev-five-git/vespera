@@ -684,6 +684,8 @@ fn ambiguous_alias_used_by_a_parsed_route_file() {
 // A generic use (`Foo<i32>`) is still a use of the bare ident.
 #[case::bare_generic("Foo<i32>", true)]
 #[case::qualified_generic("crate::b::Foo<i32>", false)]
+// R73-MR2-L1: the outer head decides, so a bare head with a qualified argument is a use.
+#[case::bare_head_qualified_argument("Foo<crate::b::Bar>", true)]
 fn ambiguous_alias_used_by_a_typed_response(#[case] path: &str, #[case] ambiguous: bool) {
     let mut metadata = CollectedMetadata::new();
     metadata.structs = vec![

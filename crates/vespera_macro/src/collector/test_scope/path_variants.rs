@@ -7,12 +7,12 @@
 //! `#[cfg(p)] #[path]` and `#[cfg(not(p))]` would: the file under its path
 //! while `p` holds (test-only when `p` is). The file under the module's own
 //! name is the one left over, while no undecided `p` holds (R72-MR1-L1: every
-//! `cfg_attr` of the `mod` counts, not only the first).
+//! `cfg_attr` of the `mod` counts, not only the first). R73-MR1-L1: an arm
+//! after an undecided one only loads while that one does not hold, so it is
+//! never definite; the arms come from [`path_arms`], shared with the
+//! declaration walk.
 
-use quote::ToTokens;
-
-use super::is_test_only_predicate;
-use crate::{collector::module_scope::cfg_attr_paths, schema_macro::cfg_eval::statically_active};
+use crate::collector::module_scope::path_arms;
 
 /// One way a `mod` loads its file: `path` names the file (`None` = the
 /// module's own name, or a non-literal `#[path]` that names nothing), and
@@ -36,26 +36,24 @@ pub(super) fn path_variants(attrs: &[syn::Attribute]) -> Vec<PathVariant> {
             },
         ))];
     }
-    let live = cfg_attr_paths(attrs);
-    if let Some((_, path)) = live
-        .iter()
-        .find(|(predicate, _)| statically_active(predicate))
-    {
-        return vec![plain(Some(path.clone()))];
-    }
-    let mut variants: Vec<PathVariant> = live
+    let arms = path_arms(attrs);
+    let mut variants: Vec<PathVariant> = arms
+        .arms
         .into_iter()
-        .map(|(predicate, path)| PathVariant {
-            path: Some(path),
-            test_only: is_test_only_predicate(&predicate.to_token_stream().to_string()),
+        .map(|arm| PathVariant {
+            path: Some(arm.path),
+            test_only: arm.test_only,
         })
         .collect();
-    variants.push(plain(None));
+    if arms.own_name.is_some() {
+        variants.push(plain(None));
+    }
     variants
 }
 
 /// The file a `mod` definitely names: its only variant's path. `None` when
-/// the module loads its own name or its path depends on an undecided `cfg`.
+/// the module loads its own name or its path depends on an undecided `cfg`
+/// (an undecided arm followed by a true one has two variants).
 pub(super) fn definite_path(attrs: &[syn::Attribute]) -> Option<String> {
     let mut variants = path_variants(attrs);
     match variants.len() {
