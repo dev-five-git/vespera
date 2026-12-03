@@ -546,8 +546,12 @@ impl ModuleTree {
                     let gate = gate.inside(&scope.gate);
                     if let Some(inner) = inline {
                         // rustc: `#[path = "dir"] mod m { .. }` resolves the
-                        // block's file modules under `dir`, not `m`.
-                        let child_dir = scope.mod_dir.join(path.as_deref().unwrap_or(name));
+                        // block's file modules under `dir`, not `m`; `dir` is
+                        // relative to the declaring file's directory at file level.
+                        let child_dir = path.as_deref().map_or_else(
+                            || scope.mod_dir.join(name),
+                            |path| path_attr_base(scope).join(path),
+                        );
                         let inline = join_module(scope.inline, name);
                         let child = Scope {
                             mod_dir: &child_dir,
@@ -560,14 +564,8 @@ impl ModuleTree {
                         };
                         self.visit(inner, &child);
                     } else if let Some(path) = path {
-                        // rustc: relative to the declaring file's directory at
-                        // file level, to the inline modules' directory inside
-                        // them; the loaded file's children resolve next to it.
-                        let base = if scope.inline.is_empty() {
-                            Path::new(scope.file).parent().unwrap_or(scope.mod_dir)
-                        } else {
-                            scope.mod_dir
-                        };
+                        // The loaded file's children resolve next to it.
+                        let base = path_attr_base(scope);
                         // `..` is folded lexically: a verbatim-prefixed base is not
                         // normalised by the filesystem, so `is_file` would miss it.
                         let child = fold_parent_dirs(&base.join(path));
@@ -886,6 +884,17 @@ fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
     })
 }
 
+/// The directory a `#[path]` attribute on a `mod` of `scope` is relative to:
+/// the declaring file's directory at file level, the inline module's directory
+/// inside another inline module (rustc's rule, for file and inline `mod`s alike).
+fn path_attr_base<'a>(scope: &Scope<'a>) -> &'a Path {
+    if scope.inline.is_empty() {
+        Path::new(scope.file).parent().unwrap_or(scope.mod_dir)
+    } else {
+        scope.mod_dir
+    }
+}
+
 /// `path` with its `.` segments dropped and each `..` popping the segment
 /// before it (lexical: the file need not exist). Absolute bases only: a `..`
 /// with nothing left to pop is dropped, so it never escapes the base.
@@ -966,3 +975,5 @@ mod tests_extern;
 mod tests_gate;
 #[cfg(test)]
 mod tests_index;
+#[cfg(test)]
+mod tests_inline_path;

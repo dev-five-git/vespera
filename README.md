@@ -991,7 +991,10 @@ Fields with database defaults automatically get `default` values in the generate
 |-----------------|-----------------|
 | `primary_key` (i32/i64, single key) | `0` |
 | `primary_key, auto_increment = true` (Uuid) | `"00000000-0000-0000-0000-000000000000"` |
-| `default_value = "NOW()"` | `"1970-01-01T00:00:00+00:00"` |
+| `default_value = "NOW()"` on `DateTimeWithTimeZone` / `DateTime<FixedOffset>` | `"1970-01-01T00:00:00+00:00"` |
+| `default_value = "NOW()"` on `DateTimeUtc` / `DateTime<Utc>` | `"1970-01-01T00:00:00Z"` |
+| `default_value = "NOW()"` on `NaiveDateTime` / bare `DateTime` | `"1970-01-01T00:00:00"` |
+| `default_value = "NOW()"` on `DateTimeLocal` / `DateTime<Local>` | no `default` (depends on the machine's zone) |
 | `default_value = "gen_random_uuid()"` | `"00000000-0000-0000-0000-000000000000"` |
 | `default_value = "true"` | `true` (literal passthrough) |
 

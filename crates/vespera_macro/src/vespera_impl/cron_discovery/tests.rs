@@ -272,8 +272,12 @@ fn inline_path_module_resolves_its_children_under_the_path() {
         ),
         ("nested.rs", r#"#[path = "inner"] mod n { mod deep; }"#),
         (
-            "nested/inner/deep.rs",
+            "inner/deep.rs",
             r#"#[cron("2 * * * * *")] pub async fn deep() {}"#,
+        ),
+        (
+            "nested/inner/deep.rs",
+            r#"#[cron("3 * * * * *")] pub async fn wrong() {}"#,
         ),
     ]);
     crate::schema_macro::file_cache::bump_epoch();
@@ -356,7 +360,7 @@ fn same_named_jobs_in_inline_modules_do_not_clash() {
     );
 }
 
-fn summary(jobs: &[CronMetadata]) -> Vec<(String, String, String)> {
+pub(super) fn summary(jobs: &[CronMetadata]) -> Vec<(String, String, String)> {
     let mut rows: Vec<_> = jobs
         .iter()
         .map(|job| {
@@ -765,7 +769,7 @@ fn inherited_foreign_cron_reaches_a_file_module() {
     assert_eq!(summary(&jobs), rows(&[("", "root", "1 * * * * *")]));
 }
 
-fn rows(rows: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+pub(super) fn rows(rows: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
     let mut rows: Vec<_> = rows
         .iter()
         .map(|(module, name, expr)| ((*module).to_owned(), (*name).to_owned(), (*expr).to_owned()))
