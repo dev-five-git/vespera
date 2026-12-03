@@ -330,14 +330,26 @@ pub fn reroot_serde_metas<'a>(
     for meta in items {
         if let syn::Meta::NameValue(nv) = meta
             && SERDE_PATH_KEYS.contains(&serde_key_of(&nv.path).as_str())
+            && let ns = serde_path_namespace(&serde_key_of(&nv.path))
             && let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(lit),
                 ..
             }) = &mut nv.value
-            && let Some(rerooted) = reroot_path(&lit.value(), module_path)
+            && let Some(rerooted) = reroot_path(&lit.value(), module_path, ns)
         {
             *lit = syn::LitStr::new(&rerooted, lit.span());
         }
+    }
+}
+
+/// The namespace of a serde path's last segment: `with = ".."` names a module
+/// (its `serialize` / `deserialize`), every other key names a fn, a value
+/// (R71-SM4-L1).
+fn serde_path_namespace(key: &str) -> Namespace {
+    if key == "with" {
+        Namespace::Type
+    } else {
+        Namespace::Value
     }
 }
 
@@ -348,10 +360,10 @@ fn serde_key_of(path: &syn::Path) -> String {
 }
 
 /// `path` resolved in `module_path` (`None` when it is not a path or not
-/// known there).
-pub(super) fn reroot_path(path: &str, module_path: &[String]) -> Option<String> {
+/// known there), its last segment in `ns` (R71-SM4-L1).
+pub(super) fn reroot_path(path: &str, module_path: &[String], ns: Namespace) -> Option<String> {
     let path: syn::Path = syn::parse_str(path).ok()?;
-    Some(path_text(&reroot_syn_path(&path, module_path)?))
+    Some(path_text(&reroot_syn_path(&path, module_path, ns)?))
 }
 
 /// `path` as a serde path string: `a::b::f`, the spaces generic arguments
@@ -392,11 +404,18 @@ fn glob_supplied(segments: &[String], module_path: &[String]) -> Option<Vec<Stri
 }
 
 /// `path` resolved in `module_path` (`None` when it has a leading `::` or
-/// the module does not know it). Generic arguments (`Limit::<u8>::get`, or
+/// the module does not know it). `ns` is the namespace of its last segment: a
+/// value (a fn, a const) for a serde / garde expression path, a type or module
+/// otherwise, so a same-named item of the other namespace is not the one named
+/// (R71-SM4-L1). Generic arguments (`Limit::<u8>::get`, or
 /// `Page::<User>::size` from a `Self::` of an instantiated source) stay on
 /// their segment as written: the resolution replaces the leading
 /// segment(s) only, so the written segments keep their place at the end.
-pub(super) fn reroot_syn_path(path: &syn::Path, module_path: &[String]) -> Option<syn::Path> {
+pub(super) fn reroot_syn_path(
+    path: &syn::Path,
+    module_path: &[String],
+    ns: Namespace,
+) -> Option<syn::Path> {
     if path.leading_colon.is_some() {
         return None;
     }
@@ -406,7 +425,11 @@ pub(super) fn reroot_syn_path(path: &syn::Path, module_path: &[String]) -> Optio
         // Unraw, like every scope key: `r#type::de` names the `type` module.
         .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
         .collect();
-    let resolved = match resolve_name(&segments, module_path) {
+    let resolved = match ns {
+        Namespace::Type => resolve_name(&segments, module_path),
+        Namespace::Value => resolve_value_name(&segments, module_path),
+    };
+    let resolved = match resolved {
         Resolved::Path(resolved) => resolved,
         Resolved::Unknown => glob_supplied(&segments, module_path)?,
     };
@@ -908,10 +931,17 @@ fn unreadable_serde_item(
             .iter()
             .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
             .collect();
-        let Resolved::Path(resolved) = resolve_value_name(&names, module_path) else {
+        // The same namespace the reroot resolves this key in (R71-SM4-L1): a
+        // `with` module is a type, the other keys are values.
+        let ns = serde_path_namespace(&key);
+        let resolved = match ns {
+            Namespace::Type => resolve_name(&names, module_path),
+            Namespace::Value => resolve_value_name(&names, module_path),
+        };
+        let Resolved::Path(resolved) = resolved else {
             return None;
         };
-        (!path_readable_from(&resolved, Namespace::Value, call_site)).then(|| {
+        (!path_readable_from(&resolved, ns, call_site)).then(|| {
             syn::Error::new_spanned(
                 lit,
                 format!(
@@ -932,3 +962,5 @@ mod schema_type_option_tests;
 mod tests_round57;
 #[cfg(test)]
 mod tests_round66;
+#[cfg(test)]
+mod tests_round71;

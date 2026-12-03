@@ -514,7 +514,7 @@ impl TypeResolver<'_> {
                 }
                 return self.imported(ident, &name, import, &args);
             }
-            if scope.locals.contains(&name) {
+            if scope.defines(&name, Namespace::Type) {
                 return self.local_item(scope, &name, ident, &args);
             }
         }

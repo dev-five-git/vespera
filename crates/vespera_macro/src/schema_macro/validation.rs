@@ -25,8 +25,9 @@
 //!   that reuses another field's name in the generated type
 //! - [`validate_included`] - Ensure `rename` / `partial` /
 //!   `relation_adapters` name fields the DTO keeps
-//! - [`validate_emitted`] - Ensure `rename` / `partial` /
-//!   `relation_adapters` name fields the DTO emits
+//! - [`validate_emitted`] - Ensure `rename` / `partial` / `pick` name fields
+//!   the DTO emits (`relation_adapters` is covered by `used_adapters` in
+//!   `checks.rs`, R71-SM5-L1)
 //! - [`extract_source_field_names`] - Extract all field names from a struct
 //!
 //! # Example

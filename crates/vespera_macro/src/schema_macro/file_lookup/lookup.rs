@@ -22,8 +22,11 @@ pub enum LookupError {
     },
     /// A bare source name was not found in the macro call-site file.
     BareNotFound { struct_name: String },
-    /// The source module path goes through an import of another crate.
-    ExternalCrate { path: String },
+    /// The source goes through an import of another crate. `path` is the
+    /// source as resolved (the module, or the item too when the source named
+    /// one); `rooted` is whether the source was written with a leading `::`
+    /// (R71-SM2-L1: only that spelling renders the `::`).
+    ExternalCrate { path: String, rooted: bool },
 }
 
 impl LookupError {
@@ -48,12 +51,15 @@ impl LookupError {
                     render_paths(searched)
                 ),
             ),
-            Self::ExternalCrate { path } => syn::Error::new_spanned(
-                span,
-                format!(
-                    "schema_type! source `::{path}` is in another crate: a leading `::` names an item of an extern crate, and only structs of this crate can be read (declare the DTO in that crate, or copy the struct here)"
-                ),
-            ),
+            Self::ExternalCrate { path, rooted } => {
+                let prefix = if *rooted { "::" } else { "" };
+                syn::Error::new_spanned(
+                    span,
+                    format!(
+                        "schema_type! source `{prefix}{path}` is in another crate: only structs of this crate can be read (declare the DTO in that crate, or copy the struct here)"
+                    ),
+                )
+            }
             Self::BareNotFound { struct_name } => syn::Error::new_spanned(
                 span,
                 format!(
@@ -181,6 +187,7 @@ pub(super) fn find_struct_with_call_site(
     if type_path.path.leading_colon.is_some() {
         return Err(LookupError::ExternalCrate {
             path: segments.join("::"),
+            rooted: true,
         });
     }
 
@@ -277,6 +284,7 @@ fn absolute_module_path(
             if full[0] != "crate" {
                 return Err(LookupError::ExternalCrate {
                     path: full.join("::"),
+                    rooted: false,
                 });
             }
             return Ok(full);
@@ -288,6 +296,7 @@ fn absolute_module_path(
         if is_extern_crate(first) {
             return Err(LookupError::ExternalCrate {
                 path: module_part.join("::"),
+                rooted: false,
             });
         }
     }
@@ -433,10 +442,11 @@ fn imported_struct(
     let Resolved::Path(mut path) = resolve_name(&[struct_name.to_string()], module) else {
         return Ok(None);
     };
+    // The item is part of the source (`other_crate::Foreign`), so it is named.
     if path.first().is_some_and(|root| root != "crate") {
-        path.pop();
         return Err(LookupError::ExternalCrate {
             path: path.join("::"),
+            rooted: false,
         });
     }
     // A single segment names no module item: the last segment is the item
@@ -712,6 +722,7 @@ fn requested_module_path_in(
         // of that name (R49-SM2-L1); `::Model` likewise (R69-SM2-L1).
         Some(_) if type_path.path.leading_colon.is_some() => Err(LookupError::ExternalCrate {
             path: segments.join("::"),
+            rooted: true,
         }),
         Some((_, module_part)) if !module_part.is_empty() => {
             absolute_module_path(module_part, call_site_module).map(Some)
