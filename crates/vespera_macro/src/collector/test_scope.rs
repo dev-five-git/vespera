@@ -31,6 +31,7 @@ use super::module_scope::{cfg_predicates, sibling_rs_file};
 use crate::{metadata::CollectedMetadata, schema_macro::file_cache};
 
 mod path_tree;
+mod path_variants;
 
 /// Whether the `#[cfg(..)]` predicate `predicate` (token text) can only hold
 /// in a `cfg(test)` build.
@@ -403,27 +404,6 @@ struct GatedMods {
     inner_test_only: bool,
 }
 
-/// The `#[path = ".."]` value of `attrs`.
-fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("path"))
-        .find_map(|attr| attr.meta.require_name_value().ok())
-        .and_then(|named| string_literal(&named.value))
-}
-
-/// The value of a string literal expression.
-fn string_literal(expr: &syn::Expr) -> Option<String> {
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Str(value),
-        ..
-    }) = expr
-    else {
-        return None;
-    };
-    Some(value.value())
-}
-
 /// Collect the `mod`s loaded by their own name among `items` (prefixed by
 /// `prefix`), recursing into every inline module. A gated inline module gates
 /// everything it nests: its own name goes in as a chain. `within_gated` says
@@ -434,7 +414,7 @@ fn string_literal(expr: &syn::Expr) -> Option<String> {
 fn gated_mod_paths(items: &[Item], prefix: &str, within_gated: bool, out: &mut GatedMods) {
     for item in items {
         let Item::Mod(module) = item else { continue };
-        if path_attr(&module.attrs).is_some() {
+        if path_variants::definite_path(&module.attrs).is_some() {
             continue;
         }
         let name = syn::ext::IdentExt::unraw(&module.ident).to_string();
@@ -996,3 +976,6 @@ mod tests_inner_attr;
 
 #[cfg(test)]
 mod tests_bom;
+
+#[cfg(test)]
+mod tests_path_variants;

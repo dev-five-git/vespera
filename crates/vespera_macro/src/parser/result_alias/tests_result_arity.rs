@@ -263,3 +263,43 @@ pub async fn get() {}",
         "-> Result < Json < u8 > >"
     );
 }
+
+// A const parameter takes its use-site value in the alias body, so an array
+// length written through it is the literal the use site gives (`Json<[u8;
+// 32]>` documents `minItems` / `maxItems` 32 like the written form). The
+// value is paired by position, past any type parameter, and a bare identifier
+// (`LEN`, parsed as a type) names a const path.
+#[rstest]
+#[case::literal_value(
+    "pub type Digest<const N: usize> = Json<[u8; N]>;",
+    "-> Digest<32>",
+    "-> Json < [u8 ; 32] >"
+)]
+#[case::const_path_value(
+    "pub const LEN: usize = 32; pub type Digest<const N: usize> = Json<[u8; N]>;",
+    "-> Digest<LEN>",
+    "-> Json < [u8 ; LEN] >"
+)]
+#[case::block_value(
+    "pub type Digest<const N: usize> = Json<[u8; N]>;",
+    "-> Digest<{ 2 + 4 }>",
+    "-> Json < [u8 ; { 2 + 4 }] >"
+)]
+#[case::paired_past_a_type_parameter(
+    "pub type Sized<T, const N: usize> = Json<(T, [u8; N])>;",
+    "-> Sized<String, 8>",
+    "-> Json < (String , [u8 ; 8]) >"
+)]
+// Omitted, the const parameter takes its declared default.
+#[case::default_when_omitted(
+    "pub type Digest<const N: usize = 16> = Json<[u8; N]>;",
+    "-> Digest",
+    "-> Json < [u8 ; 16] >"
+)]
+fn const_parameter_takes_its_use_site_value(
+    #[case] file_src: &str,
+    #[case] ret: &str,
+    #[case] expected: &str,
+) {
+    assert_eq!(expand_in(file_src, ret), expected);
+}

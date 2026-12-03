@@ -186,6 +186,8 @@ const PROJECTION_ROOTS: &[(&str, &[&str])] = &[
     ("DoubleEndedIterator", &["core", "iter", "Iterator"]),
     ("ExactSizeIterator", &["core", "iter", "Iterator"]),
     ("FusedIterator", &["core", "iter", "Iterator"]),
+    // `DerefMut` declares no `Target` itself: its supertrait `Deref` does.
+    ("DerefMut", &["core", "ops", "Deref"]),
 ];
 
 /// The root trait path of a subtrait in [`PROJECTION_ROOTS`] (`::core::iter::Iterator`).

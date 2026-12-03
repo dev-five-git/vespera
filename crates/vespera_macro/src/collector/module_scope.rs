@@ -80,7 +80,7 @@ pub(super) fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<String> {
 }
 
 /// The `(predicate, metas)` of a `cfg_attr(predicate, meta, ..)` argument list.
-fn parse_cfg_attr_args(
+pub(super) fn parse_cfg_attr_args(
     input: syn::parse::ParseStream<'_>,
 ) -> syn::Result<(Predicate, Punctuated<syn::Meta, syn::Token![,]>)> {
     let predicate = input.parse()?;

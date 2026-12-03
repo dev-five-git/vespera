@@ -578,8 +578,9 @@ impl FlatKinds {
 }
 
 /// The type parameter a generic item's flattened read goes through: the field
-/// of a newtype / transparent wrapper, or the one flattened member of a named
-/// struct (`struct Holds<T> { id: u8, #[serde(flatten)] x: T }`).
+/// of a newtype / transparent wrapper, or the one flattened member typed by a
+/// parameter of a named struct (`struct Holds<T> { id: u8, #[serde(flatten)] x:
+/// T }`, also with another flattened member beside it).
 fn own_param(item: &syn::Item) -> Option<ParamUse> {
     let syn::Item::Struct(definition) = item else {
         return None;
@@ -592,17 +593,22 @@ fn own_param(item: &syn::Item) -> Option<ParamUse> {
             })
         }
         FlatRead::Leaves { known_keys: true } => {
-            let flattened: Vec<_> = definition
+            // The one flattened member typed by a parameter. Other read members
+            // (`Base` beside `T`) take their own keys, and the parameter reads
+            // the rest; two parameter members have no single argument.
+            let mut params = definition
                 .fields
                 .iter()
                 .filter(|field| reads_on_input(field) && extract_flatten(&field.attrs))
-                .collect();
-            let [field] = flattened.as_slice() else {
+                .filter_map(|field| {
+                    let constraints = extract_schema_constraints(&field.attrs);
+                    let ty = flattened_member(field, &constraints).0;
+                    type_param_index(ty, &definition.generics)
+                });
+            let (Some(position), None) = (params.next(), params.next()) else {
                 return None;
             };
-            let constraints = extract_schema_constraints(&field.attrs);
-            let ty = flattened_member(field, &constraints).0;
-            type_param_index(ty, &definition.generics).map(|position| ParamUse {
+            Some(ParamUse {
                 position,
                 named: true,
             })
