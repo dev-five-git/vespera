@@ -16,6 +16,15 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
+/**
+ * An ASYNC request whose response executor refuses the completion. A plain
+ * (non-pool) executor has no capacity to reserve, so the request is admitted and
+ * the Rust handler runs; the refused completion is then built on the completing
+ * thread, and the client gets the executed {@code 200} rather than a
+ * {@code 503} that would discard it. The saturated-pool {@code 503} (refused
+ * before any dispatch, so the handler never runs) is covered by the unit test
+ * {@code AsyncAdmissionTest} in the bridge.
+ */
 @SpringBootTest(
         classes = {
             VesperaHttpTestApplication.class,
@@ -40,12 +49,10 @@ class VesperaProxyControllerAsyncRejectedHttpTest extends AbstractVesperaHttpInt
     }
 
     @Test
-    void rejectedAsyncResponseBuildReturnsBackpressureResponse() {
+    void refusedAsyncCompletionIsBuiltInlineAndKeepsTheExecutedResponse() {
         ResponseEntity<byte[]> response = exchange(HttpMethod.GET, "/health", null, null);
 
-        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, response.getStatusCode());
-        assertEquals(
-                "vespera: async response executor saturated",
-                new String(response.getBody(), StandardCharsets.UTF_8));
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        assertEquals("ok", new String(response.getBody(), StandardCharsets.UTF_8));
     }
 }

@@ -2,7 +2,6 @@ package com.devfive.vespera.bridge;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -28,7 +27,9 @@ class VesperaBridgeNativeLifecycleTest {
      * this JVM leaked would otherwise hide the stop (or consume a pending one).
      */
     private static void requireNoLeakedLeases() {
-        assumeTrue(VesperaBridgeNativeLifecycle.liveLeases() == 0,
+        // An assertion, not an assumption: a leaked lease must FAIL these tests,
+        // never skip them (a skipped lifecycle test proves nothing).
+        assertEquals(0, VesperaBridgeNativeLifecycle.liveLeases(),
                 "another test left a live lease on the shared lifecycle");
     }
 
