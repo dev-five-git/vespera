@@ -35,6 +35,7 @@ fn summary(source: &str) -> Vec<(Option<String>, bool)> {
     &[(Some("x.rs"), true), (None, false)]
 )]
 #[case::cfg_attr_without_path("#[cfg_attr(unix, allow(dead_code))] mod m;", &[(None, false)])]
+#[case::other_attribute_before_path("#[allow(dead_code)] #[cfg_attr(unix, path = \"x.rs\")] mod m;", &[(Some("x.rs"), false), (None, false)])]
 fn path_variants_by_predicate(#[case] source: &str, #[case] expected: &[(Option<&str>, bool)]) {
     let expected: Vec<(Option<String>, bool)> = expected
         .iter()
