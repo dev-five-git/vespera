@@ -625,10 +625,17 @@ fn parallel_filter_map_on<T: Sync, R: Send>(
         // A worker's error was built under the forced fallback, so its span is
         // a fallback span. `run_parallel` has dropped its guard by now: rebuild
         // it on a call-site span that `to_compile_error()` accepts.
-        Ok(Err(error)) => Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            error.to_string(),
-        )),
+        Ok(Err(error)) => {
+            #[cfg(test)]
+            assert!(
+                !FallbackGuard::is_forced(),
+                "worker error rebuilt while the fallback is forced"
+            );
+            Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                error.to_string(),
+            ))
+        }
         Err(message) => Err(worker_panic_error(&message)),
     }
 }
