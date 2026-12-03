@@ -95,7 +95,11 @@ final class AppTags {
      * Whether a status proves the app was resolved and its handler ran (or
      * panicked). The statuses Rust answers before app lookup are excluded:
      * {@code 400}, {@code 404}, {@code 408}, {@code 413}, {@code 431} and
-     * {@code 503}.
+     * {@code 503}. The trade-off: a pre-lookup answer cannot be told apart from
+     * a handler's by its status alone, so these statuses are excluded even
+     * though a handler can answer with them too (e.g. a {@code 404} for a
+     * missing row). An app whose handler answers only with excluded statuses
+     * therefore stays {@link #UNKNOWN}, until a non-excluded status arrives.
      */
     static boolean answeredByHandler(int status, boolean panicked) {
         if (panicked) {

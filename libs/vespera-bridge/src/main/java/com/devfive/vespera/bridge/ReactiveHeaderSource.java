@@ -105,11 +105,15 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
             return only == null ? "" : only;
         }
         String separator = lowerName.equals("cookie") ? "; " : ", ";
+        // Separator before every value after the first, even when the leading
+        // values are empty (HeaderPolicy.joinHeaderValues does the same).
         StringBuilder sb = new StringBuilder();
+        boolean first = true;
         for (String value : values) {
-            if (sb.length() > 0) {
+            if (!first) {
                 sb.append(separator);
             }
+            first = false;
             sb.append(value == null ? "" : value);
         }
         return sb.toString();

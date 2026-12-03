@@ -489,7 +489,7 @@ public final class VesperaRequest {
             releaseUnreadStream(tracked);
             throw e;
         }
-        IOException readFailure = tracked.readFailure;
+        Exception readFailure = tracked.readFailure;
         if (readFailure != null) {
             // The native side turned it into a request-body error and the
             // handler answered something (400 / 500 / even 200): the response
@@ -564,14 +564,16 @@ public final class VesperaRequest {
 
     /**
      * Remembers whether the transport touched the request body stream at all,
-     * and the first {@link IOException} reading it threw: the native side
-     * swallows that exception (it only ends the request body with an error),
-     * so {@link #sendStreaming()} rethrows it after the dispatch.
+     * and the first failure reading it threw (an {@link IOException} or any
+     * {@link RuntimeException}, e.g. {@code UncheckedIOException}): the native
+     * side swallows that exception (it only ends the request body with an
+     * error, and the handler may still answer 200/400), so
+     * {@link #sendStreaming()} rethrows it after the dispatch.
      */
     static final class ReadTracking extends java.io.FilterInputStream {
         /** Set by any read, skip or close (a close by the native side is a use too). */
         volatile boolean touched;
-        volatile IOException readFailure;
+        volatile Exception readFailure;
         /**
          * Set by {@link #close()} BEFORE the delegate closes. The native side
          * closes the source once the response drained (the handler will not
@@ -590,7 +592,7 @@ public final class VesperaRequest {
             touched = true;
             try {
                 return super.read();
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 recordFailure(e);
                 throw e;
             }
@@ -601,13 +603,13 @@ public final class VesperaRequest {
             touched = true;
             try {
                 return in.read(b, off, len);
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 recordFailure(e);
                 throw e;
             }
         }
 
-        private void recordFailure(IOException e) {
+        private void recordFailure(Exception e) {
             if (readFailure == null && !closed) {
                 readFailure = e;
             }
@@ -616,7 +618,12 @@ public final class VesperaRequest {
         @Override
         public long skip(long n) throws IOException {
             touched = true;
-            return super.skip(n);
+            try {
+                return super.skip(n);
+            } catch (IOException | RuntimeException e) {
+                recordFailure(e);
+                throw e;
+            }
         }
 
         @Override

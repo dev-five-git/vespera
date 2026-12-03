@@ -102,8 +102,9 @@ class VesperaReactiveProxyHandlerCancelTest {
     /**
      * Rust rejected an unregistered app name before lookup (its 404 header
      * reached the proxy), then the client went away mid-body. The reported
-     * outcome is 499, but 404 is a pre-lookup status that proves no handler ran,
-     * so the name must not be learned from the cancel.
+     * outcome is 499. 404 is one of the statuses AppTags excludes because a
+     * pre-lookup answer cannot be told apart by status from a handler's, so the
+     * name stays unknown here (the conservative choice, see AppTags).
      */
     @Test
     void streamCancelledAfterRustRejectedTheAppKeepsItUnknown() throws Exception {

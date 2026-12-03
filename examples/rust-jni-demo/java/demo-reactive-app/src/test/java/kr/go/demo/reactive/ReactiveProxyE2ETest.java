@@ -22,7 +22,10 @@ import java.security.Principal;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -325,7 +328,8 @@ class ReactiveProxyE2ETest {
         // The stream itself is the resource: closing the BufferedReader would wait on the
         // reader lock held by a stalled readLine (see readLine), so close the body directly.
         try (InputStream body = response.body()) {
-            BufferedReader lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
+            Lines lines = new Lines(body,
+                    new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8)));
             assertEquals("data: event-0", readLine(lines));
             // Measured from the first event, not from the request: a cold runner may take
             // long to start the stream, but a buffered response would deliver all three
@@ -352,7 +356,8 @@ class ReactiveProxyE2ETest {
         // The stream itself is the resource: closing the BufferedReader would wait on the
         // reader lock held by a stalled readLine (see readLine), so close the body directly.
         try (InputStream body = response.body()) {
-            BufferedReader lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
+            Lines lines = new Lines(body,
+                    new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8)));
             assertEquals("data: event-0", readLine(lines));
             // Same timing check as eventStreamArrivesIncrementally: a buffered response
             // would deliver all three events together (the handler spaces them 300 ms apart).
@@ -371,18 +376,37 @@ class ReactiveProxyE2ETest {
         assertEquals("2", health.headers().firstValue("content-length").orElseThrow());
     }
 
+    /** A streamed body and its line reader; the body is what a timed-out read closes. */
+    private record Lines(InputStream body, BufferedReader reader) {
+    }
+
     /**
      * The next line of a streamed body, bounded: the request timeout covers only the
      * response headers, so a stalled stream fails the test here instead of hanging.
+     * The blocking read runs on a daemon thread owned by this call, not on the common
+     * pool; on timeout the body is closed, which ends the stalled read, and the thread
+     * is shut down either way.
      */
-    private static String readLine(BufferedReader lines) throws Exception {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return lines.readLine();
-            } catch (IOException failure) {
-                throw new UncheckedIOException(failure);
-            }
-        }).get(REQUEST_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+    private static String readLine(Lines lines) throws Exception {
+        ExecutorService reader = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "sse-line-reader");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            return CompletableFuture.supplyAsync(() -> {
+                try {
+                    return lines.reader().readLine();
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }, reader).get(REQUEST_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } catch (TimeoutException timeout) {
+            lines.body().close();
+            throw timeout;
+        } finally {
+            reader.shutdownNow();
+        }
     }
 
     private static Socket rawGet(int port, String path, String... headerLines) throws IOException {
