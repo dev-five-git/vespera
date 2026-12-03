@@ -385,6 +385,19 @@ pub fn validate_route_fn(item_fn: &RouteFnHead) -> Result<(), syn::Error> {
             "#[route] attribute: a test harness (`#[test]` / `#[tokio::test]`) cannot be a route handler. Move the route out of the test fn, or drop `#[route]`.",
         ));
     }
+    // R68-MR3-M1: the expansion keeps every later attribute on the item, so a
+    // second `#[route]` would replace this route's storage entry (same fn,
+    // same file) and silently drop it. The slow path cannot pick one either.
+    if let Some(extra) = item_fn
+        .attrs
+        .iter()
+        .find(|attr| crate::route::check_route_by_meta(&attr.meta))
+    {
+        return Err(syn::Error::new_spanned(
+            extra,
+            "#[route] attribute: a handler takes one `#[route]`. Merge the two into one attribute, or remove the extra one.",
+        ));
+    }
     Ok(())
 }
 
@@ -630,6 +643,49 @@ mod tests {
         };
         let result = validate_route_fn(&item);
         assert!(result.is_ok());
+    }
+
+    /// R68-MR3-M1: a second `#[route]` (either spelling) is rejected at the
+    /// attribute, and a `#[route = ..]` name-value is no route, so it passes.
+    #[rstest]
+    #[case::second_route(quote!(#[route(post, path = "/second")]), true)]
+    #[case::second_vespera_route(quote!(#[vespera::route]), true)]
+    #[case::name_value_is_no_route(quote!(#[route = "post"]), false)]
+    #[case::other_attribute(quote!(#[doc = "x"]), false)]
+    fn second_route_attribute_is_rejected(
+        #[case] extra: proc_macro2::TokenStream,
+        #[case] rejected: bool,
+    ) {
+        let item: RouteFnHead = syn::parse_quote! {
+            #extra
+            pub async fn handler() -> String {
+                "ok".to_string()
+            }
+        };
+        match validate_route_fn(&item) {
+            Ok(()) => assert!(!rejected, "must be rejected: {extra}"),
+            Err(err) => {
+                assert!(rejected, "must be accepted: {extra}: {err}");
+                assert!(err.to_string().contains("takes one `#[route]`"), "{err}");
+            }
+        }
+    }
+
+    /// Expansion of the first `#[route]` fails, and the handler is kept next to
+    /// the error, so the second attribute's own expansion is the only storage
+    /// entry it can leave (the build fails either way).
+    #[test]
+    fn second_route_attribute_fails_the_first_expansion() {
+        let attr = quote!(get, path = "/first");
+        let item = quote!(
+            #[route(post, path = "/second")]
+            pub async fn handler() -> String {
+                "ok".to_string()
+            }
+        );
+        let output = route_attribute(attr, item).to_string();
+        assert!(output.contains("compile_error"), "{output}");
+        assert!(output.contains("takes one"), "{output}");
     }
 
     // ========== Tests for process_route_attribute ==========

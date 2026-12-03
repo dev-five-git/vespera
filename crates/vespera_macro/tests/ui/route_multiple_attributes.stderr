@@ -1,0 +1,5 @@
+error: #[route] attribute: a handler takes one `#[route]`. Merge the two into one attribute, or remove the extra one.
+ --> tests/ui/route_multiple_attributes.rs:4:1
+  |
+4 | #[route(post, path = "/second")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

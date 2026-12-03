@@ -185,15 +185,16 @@ pub fn check_route_by_meta(meta: &syn::Meta) -> bool {
     }
 }
 
+/// The route of a handler. A handler with more than one `#[route]` has none:
+/// the expansion rejects the second attribute (R68-MR3-M1), so no route is
+/// documented or mounted for it here either.
 pub fn extract_route_info(attrs: &[syn::Attribute]) -> Option<RouteInfo> {
-    for attr in attrs {
-        // Check if attribute path is "vespera" or "route"
-        let is_route_meta = check_route_by_meta(&attr.meta);
-        if is_route_meta && let Some(info) = try_extract_from_meta(&attr.meta) {
-            return Some(info);
-        }
+    let mut routes = attrs.iter().filter(|attr| check_route_by_meta(&attr.meta));
+    let first = routes.next()?;
+    if routes.next().is_some() {
+        return None;
     }
-    None
+    try_extract_from_meta(&first.meta)
 }
 
 /// Translate a single `#[route(...)]` / `#[vespera::route(...)]` meta into
@@ -339,8 +340,12 @@ mod tests {
     #[case("#[route = true] fn test() {}", None)]
     // Multiple attributes - should find route attribute
     #[case("#[derive(Debug)] #[route(get, path = \"/api\")] #[test] fn test() {}", Some(("get".to_string(), Some("/api".to_string()), None)))]
-    // Multiple route attributes - first one wins
-    #[case("#[route(get, path = \"/first\")] #[route(post, path = \"/second\")] fn test() {}", Some(("get".to_string(), Some("/first".to_string()), None)))]
+    // Multiple route attributes - no route (the expansion rejects the second, R68-MR3-M1)
+    #[case(
+        "#[route(get, path = \"/first\")] #[route(post, path = \"/second\")] fn test() {}",
+        None
+    )]
+    #[case("#[route(get)] #[vespera::route] fn test() {}", None)]
     // Explicit tests for method.as_ref() and path.as_ref().map() coverage
     #[case("#[route(path = \"/test\")] fn test() {}", Some(("get".to_string(), Some("/test".to_string()), None)))] // method None, path Some
     #[case("#[route()] fn test() {}", Some(("get".to_string(), None, None)))] // method None, path None

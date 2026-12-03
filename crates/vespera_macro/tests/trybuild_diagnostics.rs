@@ -16,6 +16,7 @@ fn ui_diagnostics() {
     t.compile_fail("tests/ui/route_headers_invalid.rs");
     t.compile_fail("tests/ui/route_path_invalid.rs");
     t.compile_fail("tests/ui/route_path_extractor_mismatch.rs");
+    t.compile_fail("tests/ui/route_multiple_attributes.rs");
     // `vespera!`
     t.compile_fail("tests/ui/vespera_args_invalid.rs");
     t.compile_fail("tests/ui/export_app_dir_invalid.rs");
