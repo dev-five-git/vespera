@@ -267,22 +267,28 @@ fn find_workspace_root_uncached(manifest_path: &Path, ceiling: Option<&Path>) ->
 fn declares_workspace(cargo_toml: &str) -> bool {
     let mut top_level = true;
     let mut open = None;
+    // Bracket depth of a multi-line array value: its continuation lines are
+    // values, so a `[1, 2],` line there is no table header (R68-MR6-L1).
+    let mut depth = 0_usize;
     for raw in cargo_toml.lines() {
         let code = code_of_line(raw, &mut open);
         let line = code.split('#').next().unwrap_or_default().trim();
-        if let Some(header) = line.strip_prefix('[') {
-            let name = header.split(']').next().unwrap_or_default();
-            if top_level_key_is_workspace(name) {
+        if depth == 0 {
+            if let Some(header) = line.strip_prefix('[') {
+                let name = header.split(']').next().unwrap_or_default();
+                if top_level_key_is_workspace(name) {
+                    return true;
+                }
+                top_level = false;
+            } else if top_level
+                && line
+                    .split_once('=')
+                    .is_some_and(|(key, _)| top_level_key_is_workspace(key))
+            {
                 return true;
             }
-            top_level = false;
-        } else if top_level
-            && line
-                .split_once('=')
-                .is_some_and(|(key, _)| top_level_key_is_workspace(key))
-        {
-            return true;
         }
+        depth = (depth + line.matches('[').count()).saturating_sub(line.matches(']').count());
     }
     false
 }
@@ -572,6 +578,14 @@ mod tests {
     #[case::escaped_quote_in_basic_string("d = \"a \\\" '''\"\n[workspace]", true)]
     #[case::unterminated_basic_string_is_one_line("d = \"x '''\n[workspace]", true)]
     #[case::empty("", false)]
+    // R68-MR6-L1: a multi-line array's continuation line is a value, not a header.
+    #[case::array_continuation_is_no_header(
+        "a = [\n  [1, 2],\n]\nworkspace = { members = [] }\n",
+        true
+    )]
+    #[case::array_continuation_header_shape("a = [\n  [workspace],\n]\n[package]", false)]
+    #[case::array_closed_then_header("a = [\n  1,\n]\n[workspace]", true)]
+    #[case::nested_array_depth("a = [[1], [\n 2]]\n[workspace]", true)]
     fn declares_workspace_is_line_anchored(#[case] toml: &str, #[case] expected: bool) {
         assert_eq!(declares_workspace(toml), expected);
     }
