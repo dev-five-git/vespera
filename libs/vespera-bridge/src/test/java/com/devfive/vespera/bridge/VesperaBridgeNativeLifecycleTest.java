@@ -2,10 +2,18 @@ package com.devfive.vespera.bridge;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -90,6 +98,47 @@ class VesperaBridgeNativeLifecycleTest {
         List<Duration> stops = new ArrayList<>();
         new VesperaBridgeNativeSettings(true, null, true, TIMEOUT).close(stops::add);
         assertEquals(List.of(), stops);
+    }
+
+    /**
+     * A stop runs outside the lifecycle lock: while a slow drain is in progress a
+     * context starting on another thread fails fast in {@code acquire()} rather
+     * than waiting for the drain, and once the stop has returned acquisition works
+     * again (the native side decides whether the runtime is really gone).
+     */
+    @Test
+    void acquireDuringAStopFailsFastInsteadOfWaitingForTheDrain() throws Exception {
+        requireNoLeakedLeases();
+        CountDownLatch draining = new CountDownLatch(1);
+        CountDownLatch drained = new CountDownLatch(1);
+        VesperaBridgeNativeLifecycle.Lease owner = VesperaBridgeNativeLifecycle.acquire();
+        Thread closer = new Thread(() -> VesperaBridgeNativeLifecycle.release(owner, true, TIMEOUT,
+                timeout -> {
+                    draining.countDown();
+                    try {
+                        drained.await();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }));
+        closer.start();
+        ExecutorService starter = Executors.newSingleThreadExecutor();
+        try {
+            assertTrue(draining.await(5, TimeUnit.SECONDS), "the stop never started");
+            Future<VesperaBridgeNativeLifecycle.Lease> attempt =
+                    starter.submit(VesperaBridgeNativeLifecycle::acquire);
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> attempt.get(5, TimeUnit.SECONDS),
+                    "acquire() must fail fast, not time out waiting for the drain");
+            assertTrue(failure.getCause() instanceof IllegalStateException, failure.toString());
+        } finally {
+            drained.countDown();
+            starter.shutdownNow();
+            closer.join(5_000);
+        }
+        assertEquals(0, VesperaBridgeNativeLifecycle.liveLeases());
+        VesperaBridgeNativeLifecycle.release(VesperaBridgeNativeLifecycle.acquire(), false,
+                Duration.ZERO, timeout -> { });
     }
 
     @Test

@@ -114,9 +114,12 @@ class ObservabilityAutoConfigurationTest {
                 .run(ctx -> {
                     assertEquals(Duration.ofSeconds(2),
                             ctx.getBean(VesperaBridgeProperties.class).getShutdownTimeout());
-                    // The settings bean's destroy releases its lease; the stop
-                    // decision itself (owner, last live context, timeout) is
-                    // asserted in VesperaBridgeNativeLifecycleTest.
+                    // No library-name here, so this context does not own the
+                    // library: the block only checks the property binding and
+                    // that the context is not an owner. The owner's stop path
+                    // (last live context, timeout) is asserted below and in
+                    // VesperaBridgeNativeLifecycleTest; this block never stops
+                    // the runtime.
                     assertFalse(ctx.getBean(VesperaBridgeNativeSettings.class)
                             .autoInitialized());
                 });

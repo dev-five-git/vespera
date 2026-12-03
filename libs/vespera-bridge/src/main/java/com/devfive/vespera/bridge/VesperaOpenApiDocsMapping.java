@@ -5,6 +5,8 @@ import java.util.Map;
 import java.util.Objects;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.RequestMethod;
@@ -30,6 +32,7 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
 final class VesperaOpenApiDocsMapping implements SmartInitializingSingleton {
 
     private static final String DEFAULT_MAPPING_BEAN = "requestMappingHandlerMapping";
+    private static final Logger log = LoggerFactory.getLogger(VesperaOpenApiDocsMapping.class);
 
     private final ListableBeanFactory beans;
     private final ObjectProvider<VesperaOpenApiDocsController> controller;
@@ -59,8 +62,21 @@ final class VesperaOpenApiDocsMapping implements SmartInitializingSingleton {
     @Override
     public void afterSingletonsInstantiated() {
         VesperaOpenApiDocsController handler = controller.getIfUnique();
+        if (handler == null) {
+            log.warn("vespera.bridge springdoc docs endpoint {}/{app} was not mapped: no unique "
+                    + "VesperaOpenApiDocsController bean; the Swagger UI definitions for it will answer 404",
+                    basePath);
+            return;
+        }
         RequestMappingHandlerMapping mapping = handlerMapping();
-        if (handler == null || mapping == null || alreadyMapped(mapping)) {
+        if (mapping == null) {
+            log.warn("vespera.bridge springdoc docs endpoint {}/{app} was not mapped: no unique "
+                    + "RequestMappingHandlerMapping bean (none named requestMappingHandlerMapping); "
+                    + "the Swagger UI definitions for it will answer 404", basePath);
+            return;
+        }
+        if (alreadyMapped(mapping)) {
+            log.debug("vespera.bridge springdoc docs endpoint {}/{app} is already mapped", basePath);
             return;
         }
         RequestMappingInfo info = RequestMappingInfo.paths(basePath + "/{app}")
