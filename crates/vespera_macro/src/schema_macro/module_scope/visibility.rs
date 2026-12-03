@@ -7,6 +7,16 @@ use crate::parser::strip_raw_prefix_owned;
 
 use super::{ModuleScope, module_scope};
 
+/// The namespace a path segment is named in. A type path's last segment is a
+/// type or module; a serde `default` / `with` path's last segment is a value
+/// (`fn` / `const` / `static`). Two items of one name in different namespaces
+/// do not decide each other's visibility (R69-SM3-L1, R70-SM3-L1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::schema_macro) enum Namespace {
+    Type,
+    Value,
+}
+
 /// The module path an item of visibility `vis` declared in `source_module` can
 /// be named from (its descendants included): `None` when it is `pub`.
 pub(super) fn read_scope(vis: &syn::Visibility, source_module: &[String]) -> Option<Vec<String>> {
@@ -64,21 +74,26 @@ impl ModuleScope {
             .is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
     }
 
-    /// Whether `name` is readable from `call_site` in at least one namespace it
-    /// is defined in: a path's last segment (a fn, a const or a type) and a glob
-    /// import bring in whichever namespace names it (R69-SM3-L1). Undefined
-    /// names are readable, as in [`Self::item_readable_from`].
-    pub fn any_item_readable_from(&self, name: &str, call_site: Option<&[String]>) -> bool {
-        let defined: Vec<Option<&Vec<String>>> =
-            [self.read_scopes.get(name), self.value_read_scopes.get(name)]
-                .into_iter()
-                .flatten()
-                .map(Option::as_ref)
-                .collect();
-        defined.is_empty()
-            || defined
-                .into_iter()
-                .any(|scope| scope_admits(scope, call_site))
+    /// Whether `name`, named in `ns`, is readable from `call_site`. The value
+    /// namespace uses the value entry of that name (a fn, a const, a static),
+    /// or its type entry when it defines no value of that name (a tuple struct,
+    /// a `use` import). A same-named item of the other namespace never counts
+    /// (R70-SM3-L1). Undefined names are readable, as in
+    /// [`Self::item_readable_from`].
+    pub(in crate::schema_macro) fn item_readable_in(
+        &self,
+        name: &str,
+        ns: Namespace,
+        call_site: Option<&[String]>,
+    ) -> bool {
+        let scope = match ns {
+            Namespace::Type => self.read_scopes.get(name),
+            Namespace::Value => self
+                .value_read_scopes
+                .get(name)
+                .or_else(|| self.read_scopes.get(name)),
+        };
+        scope.is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
     }
 }
 
@@ -86,14 +101,18 @@ impl ModuleScope {
 /// Status`: each segment after the first, in the module before it) that is not
 /// readable from `call_site`, as its index `end`: the item is `path[end]` and
 /// its module `path[..end]`. A module that cannot be found is readable: the
-/// compiler reports it. An intermediate segment is a module or a type; the last
-/// one may also be a value (a serde default fn, a const), so either namespace
-/// may make it readable.
-pub fn first_unreadable_segment(path: &[String], call_site: Option<&[String]>) -> Option<usize> {
+/// compiler reports it. An intermediate segment is always a module or a type
+/// (the type namespace); the last one is named in `ns`, so a value of that name
+/// (a fn, a const) never stands in for a private type, or the reverse.
+pub fn first_unreadable_segment(
+    path: &[String],
+    ns: Namespace,
+    call_site: Option<&[String]>,
+) -> Option<usize> {
     (1..path.len()).find(|&end| {
         module_scope(&path[..end]).is_some_and(|scope| {
             if end + 1 == path.len() {
-                !scope.any_item_readable_from(&path[end], call_site)
+                !scope.item_readable_in(&path[end], ns, call_site)
             } else {
                 !scope.item_readable_from(&path[end], call_site)
             }
@@ -101,10 +120,10 @@ pub fn first_unreadable_segment(path: &[String], call_site: Option<&[String]>) -
     })
 }
 
-/// Whether every item along `path` is readable from `call_site`
+/// Whether every item along `path` is readable from `call_site` in `ns`
 /// ([`first_unreadable_segment`]).
-pub fn path_readable_from(path: &[String], call_site: Option<&[String]>) -> bool {
-    first_unreadable_segment(path, call_site).is_none()
+pub fn path_readable_from(path: &[String], ns: Namespace, call_site: Option<&[String]>) -> bool {
+    first_unreadable_segment(path, ns, call_site).is_none()
 }
 
 #[cfg(test)]

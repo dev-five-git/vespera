@@ -200,6 +200,16 @@ fn lookup_errors_render_each_diagnostic_and_empty_search_set() {
             .contains("CARGO_MANIFEST_DIR is not set")
     );
     assert_eq!(render_paths(&[]), "<none>");
+    // `::Model` names the struct, not a module: the diagnostic names the path
+    // with its leading `::` and never calls it a module (R70-SM2-L1).
+    let leading: Type = syn::parse_str("::Model").unwrap();
+    let rendered = LookupError::ExternalCrate {
+        path: "Model".to_string(),
+    }
+    .to_syn_error(&leading)
+    .to_string();
+    assert!(rendered.contains("source `::Model` is in another crate"));
+    assert!(!rendered.contains("module"));
 }
 
 #[test]
