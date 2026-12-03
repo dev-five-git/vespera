@@ -106,6 +106,24 @@ fn expand_return(file_src: &str, ret: &str) -> String {
     "-> Page<Vec<Row>>",
     "-> Json < Vec < User > >"
 )]
+// A defaulted parameter is spliced into the body the same way, so the alias
+// inside a default is a body position too (the use site leaves it out).
+#[case::container_default_of_alias(
+    "type Row = User; type Page<T, U = Vec<Row>> = Json<U>;",
+    "-> Page<Foo>",
+    "-> Json < Vec < User > >"
+)]
+#[case::alias_default_of_alias(
+    "type Row = User; type Users = Vec<Row>; type Page<T, U = Users> = Json<U>;",
+    "-> Page<Foo>",
+    "-> Json < Vec < User > >"
+)]
+// A default that names an earlier parameter still resolves through it.
+#[case::default_naming_earlier_parameter(
+    "type Row = User; type Users<T> = Vec<T>; type Page<T, U = Users<T>> = Json<U>;",
+    "-> Page<Row>",
+    "-> Json < Vec < User > >"
+)]
 fn expands_aliases_inside_json_bodies(
     #[case] file_src: &str,
     #[case] ret: &str,
