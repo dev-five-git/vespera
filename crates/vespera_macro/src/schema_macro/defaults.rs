@@ -211,7 +211,7 @@ fn same_default_literal(documented: &str, value: &str, float: bool) -> bool {
         || (float
             && matches!(
                 (documented.parse::<f64>(), value.parse::<f64>()),
-                (Ok(a), Ok(b)) if a == b
+                (Ok(a), Ok(b)) if a.total_cmp(&b).is_eq()
             ))
 }
 
