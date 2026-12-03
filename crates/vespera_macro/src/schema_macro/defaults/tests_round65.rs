@@ -85,6 +85,16 @@ pub(super) fn generated(field: &str) -> String {
     "#[sea_orm(default_value = 5)] #[schema(value_type = Vec<i32>, default = 5)] pub n: i32",
     false
 )]
+// R74-SMD-L1: `-0.0` and `0.0` are one f64 value (IEEE equal), so the
+// documented zero compiles whichever sign the SeaORM literal carries.
+#[case::float_negative_zero_equal(
+    "#[sea_orm(default_value = -0.0)] #[schema(default = 0.0)] pub n: f64",
+    false
+)]
+#[case::float_zero_equal_negative_zero(
+    "#[sea_orm(default_value = 0.0)] #[schema(default = -0.0)] pub n: f32",
+    false
+)]
 // R67-SM1-L1: a float field's two spellings of one number are one value, so
 // the equal values compile whatever the digits (`5.0` kept its written digits).
 #[case::float_integral_spelling_equal(
