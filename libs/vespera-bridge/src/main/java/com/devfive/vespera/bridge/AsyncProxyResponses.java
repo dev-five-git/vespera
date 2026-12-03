@@ -139,11 +139,17 @@ final class AsyncProxyResponses {
      */
     private static void buildOn(Executor executor, AtomicBoolean claimed,
             Supplier<ResponseEntity<?>> build, BiConsumer<ResponseEntity<?>, Throwable> done) {
+        // The request already ended and returned the permit: nothing is submitted.
+        if (claimed.get()) {
+            return;
+        }
         // Exactly one path runs the build: the task, this caller and the request's end
         // all try to claim it, so a throw from execute() after the task was queued (or
         // run inline) can never build (and release the permit) a second time.
+        AtomicBoolean taskRan = new AtomicBoolean();
         try {
             executor.execute(() -> {
+                taskRan.set(true);
                 if (claimed.compareAndSet(false, true)) {
                     buildThenDone(build, done);
                 }
@@ -151,11 +157,15 @@ final class AsyncProxyResponses {
         } catch (Throwable thrown) {
             if (claimed.compareAndSet(false, true)) {
                 buildThenDone(build, done);
-            } else {
-                // The task already ran and reported (an inline executor, or a queued
-                // task another thread took): nothing is rebuilt, but the throw is
-                // logged rather than dropped.
+            } else if (taskRan.get()) {
+                // The task already ran (an inline executor, or a queued task another
+                // thread took): nothing is rebuilt, but the throw is logged, not dropped.
                 LOG.error("vespera: async response executor threw after accepting the response",
+                        thrown);
+            } else {
+                // The request ended while the executor refused the task: its end already
+                // returned the permit, so this is expected and not an error.
+                LOG.debug("vespera: async response executor refused a build for an ended request",
                         thrown);
             }
         }
