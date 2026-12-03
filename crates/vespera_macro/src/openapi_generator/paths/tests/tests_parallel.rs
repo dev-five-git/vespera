@@ -1,7 +1,8 @@
 //! Parallel worker plumbing of the path jobs.
 
 use crate::openapi_generator::paths::{
-    OperationBuilder, PARALLEL_THRESHOLD, RouteJob, parallel_filter_map_on, run_route_jobs_parallel,
+    OperationBuilder, PARALLEL_THRESHOLD, RouteJob, parallel_filter_map_on,
+    run_route_jobs_parallel_on,
 };
 
 /// R32-MR3-01: a parallel worker reads the call-site module its caller read
@@ -83,7 +84,9 @@ fn parallel_route_error_names_its_handler() {
             Ok(None)
         }
     };
-    let error = run_route_jobs_parallel(&jobs, build).expect_err("the rejected route");
+    // Two threads, so the parallel path (and its rebuilt error) runs even on a
+    // 1-vCPU runner.
+    let error = run_route_jobs_parallel_on(&jobs, build, 2).expect_err("the rejected route");
     let message = error.to_string();
     assert!(message.contains("return type cannot carry the declared status"));
     assert!(message.contains("`rejected_handler`"), "{message}");
