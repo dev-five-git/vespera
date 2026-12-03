@@ -176,14 +176,17 @@ fn parse_rule(rules: &mut GardeRules, meta: &ParseNestedMeta<'_>) -> syn::Result
 }
 
 fn parse_length_arg(length: &mut LengthRule, arg: &ParseNestedMeta<'_>) -> syn::Result<()> {
+    // A non-literal bound leaves an earlier literal one alone, as in
+    // `parse_range_arg`: `min = 2, equal = CONST` still documents `minLength: 2`.
     if arg.path.is_ident("min") {
-        length.min = usize_arg(arg)?;
+        length.min = usize_arg(arg)?.or(length.min);
     } else if arg.path.is_ident("max") {
-        length.max = usize_arg(arg)?;
+        length.max = usize_arg(arg)?.or(length.max);
     } else if arg.path.is_ident("equal") {
-        let equal = usize_arg(arg)?;
-        length.min = equal;
-        length.max = equal;
+        if let Some(equal) = usize_arg(arg)? {
+            length.min = Some(equal);
+            length.max = Some(equal);
+        }
     } else if arg.path.is_ident("chars") {
         length.mode = LengthMode::Chars;
     } else if !arg.path.is_ident("simple") {
