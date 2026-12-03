@@ -29,9 +29,12 @@
 //!
 //! The response positions nested in the return type are expanded as well:
 //! tuple elements, `Result` arguments and the body of a `Json` (`Json<UserList>`
-//! with `type UserList = Vec<User>`). Request bodies are not: the expansion
-//! only ever sees the return type, so `Json<UserList>` in a parameter is
-//! documented as written.
+//! with `type UserList = Vec<User>`). Inside a `Json` / `Form` body the
+//! containers the schema unwraps (`Vec`, `Option`, `Box`, the value of a map,
+//! ...) are walked too, so `Json<Vec<Row>>` with `type Row = User;` documents
+//! the same items as `Json<Page<Row>>` with `type Page<T> = Vec<T>;`. Request
+//! bodies are not: the expansion only ever sees the return type, so
+//! `Json<UserList>` in a parameter is documented as written.
 //!
 //! Test-only code (`#[cfg(test)]` modules, items and files) never defines a
 //! handler's alias. Generic parameters (including defaults such as `type R<T,
@@ -68,7 +71,7 @@ const MAX_RENAME_DEPTH: usize = 32;
 /// Whether `sig`'s return type could name a user alias (so looking one up is
 /// worth reading the source file).
 pub fn needs_alias_expansion(sig: &syn::Signature) -> bool {
-    matches!(&sig.output, ReturnType::Type(_, ty) if has_alias_position(ty))
+    matches!(&sig.output, ReturnType::Type(_, ty) if has_alias_position(ty, false))
 }
 
 /// Where a name is resolved: a parsed file and the inline module path of the

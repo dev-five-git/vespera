@@ -39,22 +39,26 @@ fn bare_result_may_be_alias(ty: &Type, scope: &Scope<'_>, src_dir: Option<&Path>
 
 /// Whether an alias can apply to `ty` or to a response position nested in it
 /// (a tuple element, a `Result` argument or a `Json` body, as
-/// [`expand_position`] walks them).
-pub(super) fn has_alias_position(ty: &Type) -> bool {
+/// [`expand_position`] walks them). `body` is whether `ty` sits in a `Json` /
+/// `Form` body already; the top-level return type does not.
+pub(super) fn has_alias_position(ty: &Type, body: bool) -> bool {
     if alias_candidate(ty).is_some() {
         return true;
     }
     match ty {
-        Type::Tuple(tuple) => tuple.elems.iter().any(has_alias_position),
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|elem| has_alias_position(elem, body)),
         Type::Path(type_path) => type_path
             .path
             .segments
             .last()
-            .is_some_and(nested_args_have_alias),
+            .is_some_and(|segment| nested_args_have_alias(segment, body)),
         // `(T)` and a `$t:ty` fragment are the type they wrap (see
         // `type_groups`), so an alias inside them is one of the positions.
         Type::Paren(syn::TypeParen { elem, .. }) | Type::Group(syn::TypeGroup { elem, .. }) => {
-            has_alias_position(elem)
+            has_alias_position(elem, body)
         }
         _ => false,
     }
@@ -62,35 +66,70 @@ pub(super) fn has_alias_position(ty: &Type) -> bool {
 
 /// Whether one of the response positions of `segment` (see
 /// [`response_positions`]) has an alias position.
-fn nested_args_have_alias(segment: &syn::PathSegment) -> bool {
+fn nested_args_have_alias(segment: &syn::PathSegment, body: bool) -> bool {
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
         return false;
     };
-    args.args
-        .iter()
-        .filter_map(|arg| {
-            if let syn::GenericArgument::Type(inner) = arg {
-                Some(inner)
-            } else {
-                None
-            }
-        })
-        .take(response_positions(segment))
-        .any(has_alias_position)
+    let count = type_argument_count_of(args);
+    let (indices, inner_body) = response_positions(&segment.ident, count, body);
+    type_arguments_at(args, &indices).any(|inner| has_alias_position(inner, inner_body))
 }
 
-/// How many leading type arguments of `segment` are response positions an
-/// alias can name: every argument of a `Result`, the body of a `Json` or a
-/// `Form` (its first argument, the body axum documents), none for any other
-/// path. Other wrappers (`Html`, `Sse`, `Bytes`, `Response`, ...) carry no
-/// schema of their own, so an alias inside them documents nothing.
-fn response_positions(segment: &syn::PathSegment) -> usize {
-    if segment.ident.unraw() == "Json" || segment.ident.unraw() == "Form" {
-        1
-    } else if segment.ident.unraw() == "Result" {
-        usize::MAX
-    } else {
-        0
+/// The number of type arguments in `args` (lifetimes and const arguments are
+/// not counted).
+fn type_argument_count_of(args: &syn::AngleBracketedGenericArguments) -> usize {
+    args.args
+        .iter()
+        .filter(|arg| matches!(arg, syn::GenericArgument::Type(_)))
+        .count()
+}
+
+/// The type arguments of `args` at the given positions (counted among the
+/// type arguments only, see [`type_argument_count_of`]).
+fn type_arguments_at<'a>(
+    args: &'a syn::AngleBracketedGenericArguments,
+    indices: &'a [usize],
+) -> impl Iterator<Item = &'a Type> + 'a {
+    args.args
+        .iter()
+        .filter_map(|arg| match arg {
+            syn::GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        })
+        .enumerate()
+        .filter(|(index, _)| indices.contains(index))
+        .map(|(_, ty)| ty)
+}
+
+/// Which type arguments of a path segment named `name` with `count` type
+/// arguments are response positions an alias can name, and whether those
+/// positions are `Json` / `Form` body positions (`body`, the caller's flag, is
+/// kept for a `Result`'s arguments, which document their body the same way):
+///
+/// - every argument of a `Result`;
+/// - the body of a `Json` or a `Form` (its first argument, the body axum
+///   documents), which turns the flag on;
+/// - inside a body, the value a transparent container hands on: the element of
+///   `Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` / `HashSet` / `BTreeSet`,
+///   the payload of `Option` / `Box` / `Arc` / `Rc` / `Cow`, and the value of
+///   `HashMap` / `BTreeMap` (the schema layer unwraps each one, see
+///   `type_schema/conversion.rs`). These only count in a body: a top-level
+///   `Vec<UserList>` is not a response, so it is left as written.
+///
+/// Other wrappers (`Html`, `Sse`, `Bytes`, `Response`, ...) carry no schema of
+/// their own, so an alias inside them documents nothing.
+fn response_positions(ident: &syn::Ident, count: usize, body: bool) -> (Vec<usize>, bool) {
+    match ident.unraw().to_string().as_str() {
+        "Json" | "Form" => (vec![0], true),
+        "Result" => ((0..count).collect(), body),
+        "HashMap" | "BTreeMap" if body => (vec![1], true),
+        "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet" | "Option"
+        | "Box" | "Arc" | "Rc" | "Cow"
+            if body =>
+        {
+            (vec![0], true)
+        }
+        _ => (Vec::new(), body),
     }
 }
 
@@ -103,7 +142,10 @@ fn response_positions(segment: &syn::PathSegment) -> usize {
 /// (`Result<Created<User>, AppError>` with `type Created<T> = (StatusCode,
 /// Json<T>)` documents the `Json<User>` body) and the body of a `Json`
 /// (`Json<UserList>` with `type UserList = Vec<User>` documents the array).
-/// Request bodies are not expanded: this function only sees the return type.
+/// Inside a body, the containers the schema unwraps (`Json<Vec<Row>>`,
+/// `Json<Option<Row>>`, a map's value) are walked too; a top-level `Vec<Row>`
+/// is not a response and stays as written. Request bodies are not expanded:
+/// this function only sees the return type.
 /// Each nested position is looked up in the scope its type is written in, so
 /// the names of an alias defined in another file resolve there. The nesting is bounded by
 /// [`MAX_ALIAS_DEPTH`], and an alias that is already being expanded is not
@@ -141,7 +183,7 @@ pub fn expand_return_type_alias(
         })
     });
     rename_idents(ty, &params, &placeholders);
-    expand_position(ty, handler_scope.as_ref(), src_dir, 0, &[]);
+    expand_position(ty, handler_scope.as_ref(), src_dir, 0, &[], false);
     rename_idents(ty, &placeholders, &params);
     quote::quote!(#ty).to_string() != before
 }
@@ -176,47 +218,48 @@ fn rename_idents(ty: &mut Type, from: &[syn::Ident], to: &[syn::Ident]) {
 
 /// Expands `ty`, written in `scope` (`None`: no file known): through the
 /// alias it names when one applies ([`expand_alias`]), else the response
-/// positions nested in it (tuple elements, `Result` arguments). `depth`
+/// positions nested in it (tuple elements, `Result` arguments, and inside a
+/// body the transparent containers, see [`response_positions`]). `depth`
 /// levels deep at most. `active` are the alias definitions being expanded
-/// around `ty`.
+/// around `ty`. `body` is whether `ty` sits in a `Json` / `Form` body.
 fn expand_position(
     ty: &mut Type,
     scope: Option<&NextScope<'_>>,
     src_dir: Option<&Path>,
     depth: usize,
     active: &[DefinitionKey],
+    body: bool,
 ) {
     if depth >= MAX_ALIAS_DEPTH {
         return;
     }
-    if let Some(expanded) = expand_alias(ty, scope, src_dir, depth, active) {
+    if let Some(expanded) = expand_alias(ty, scope, src_dir, depth, active, body) {
         *ty = expanded;
         return;
     }
     match ty {
         Type::Tuple(tuple) => {
             for elem in &mut tuple.elems {
-                expand_position(elem, scope, src_dir, depth + 1, active);
+                expand_position(elem, scope, src_dir, depth + 1, active, body);
             }
         }
         Type::Paren(syn::TypeParen { elem, .. }) | Type::Group(syn::TypeGroup { elem, .. }) => {
-            expand_position(elem, scope, src_dir, depth + 1, active);
+            expand_position(elem, scope, src_dir, depth + 1, active, body);
         }
         Type::Path(type_path) => {
             if let Some(segment) = type_path.path.segments.last_mut()
-                && let limit = response_positions(segment)
-                && limit > 0
                 && let syn::PathArguments::AngleBracketed(args) = &mut segment.arguments
             {
-                let types = args.args.iter_mut().filter_map(|arg| {
+                let count = type_argument_count_of(args);
+                let (indices, inner_body) = response_positions(&segment.ident, count, body);
+                let mut index = 0;
+                for arg in &mut args.args {
                     if let syn::GenericArgument::Type(inner) = arg {
-                        Some(inner)
-                    } else {
-                        None
+                        if indices.contains(&index) {
+                            expand_position(inner, scope, src_dir, depth + 1, active, inner_body);
+                        }
+                        index += 1;
                     }
-                });
-                for inner in types.take(limit) {
-                    expand_position(inner, scope, src_dir, depth + 1, active);
                 }
             }
         }
@@ -266,6 +309,7 @@ fn expand_alias(
     src_dir: Option<&Path>,
     depth: usize,
     active: &[DefinitionKey],
+    in_body: bool,
 ) -> Option<Type> {
     let name = alias_candidate(ty)?;
     if name.starts_with(PARAM_PREFIX) || depth + 1 >= MAX_ALIAS_DEPTH {
@@ -330,9 +374,12 @@ fn expand_alias(
         .collect::<Option<Vec<Type>>>()?;
     let placeholder_refs: Vec<&Type> = placeholders.iter().collect();
     // The use-site arguments are not inside this alias's body: they expand
-    // under the caller's active set.
+    // under the caller's active set. An argument may be spliced into a `Json`
+    // body by the alias (`type Page<T> = Json<T>`), and the alias's own body
+    // is not known until it is expanded, so every argument is a body position
+    // (only a transparent container inside one is walked further).
     for arg in &mut args {
-        expand_position(arg, scope, src_dir, depth + 1, active);
+        expand_position(arg, scope, src_dir, depth + 1, active, true);
     }
     let mut body_active = active.to_vec();
     body_active.push(key);
@@ -353,6 +400,7 @@ fn expand_alias(
                 src_dir,
                 depth + 1,
                 &body_active,
+                in_body,
             );
             let earlier: Vec<&Type> = values.iter().collect();
             substitute_type(&default, &names[..index], &earlier)
@@ -366,6 +414,7 @@ fn expand_alias(
         src_dir,
         depth + 1,
         &body_active,
+        in_body,
     );
     // The const parameters become their values after the body's nested aliases
     // are expanded, so an alias that takes this one's `N` is substituted too.
