@@ -389,7 +389,9 @@ fn expand_alias(
         } else {
             // A default may name earlier parameters (`type R<T, E =
             // Wrapper<T>>`): it is written in the alias's scope, so it is
-            // expanded there while those are still placeholders.
+            // expanded there while those are still placeholders. Like a
+            // use-site argument, it may be spliced into a `Json` body by the
+            // alias, so it is a body position too.
             let default = &param.default.as_ref()?.1;
             let mut default =
                 substitute_type(default, &param_names[..index], &placeholder_refs[..index]);
@@ -399,7 +401,7 @@ fn expand_alias(
                 src_dir,
                 depth + 1,
                 &body_active,
-                in_body,
+                true,
             );
             let earlier: Vec<&Type> = values.iter().collect();
             substitute_type(&default, &names[..index], &earlier)

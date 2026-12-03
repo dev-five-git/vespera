@@ -40,7 +40,7 @@ use quote::ToTokens;
 use syn::{Type, ext::IdentExt};
 use vespera_core::schema::{Reference, Schema, SchemaRef};
 
-use crate::parser::schema::substitute_type;
+use crate::parser::{schema::substitute_type, type_groups::strip_expr_groups};
 
 thread_local! {
     /// Instantiation names currently being inlined (outermost first).
@@ -238,7 +238,9 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// const path as its (qualified, escaped) spelling, and any other expression
 /// as the hex bytes of its tokens (`.e`), so distinct lengths stay distinct.
 fn push_array_len(name: &mut String, len: &syn::Expr) {
-    match len {
+    // A `$n:expr` macro fragment (a group) or parentheses name the same length
+    // as the bare expression, as the schema layer reads them.
+    match strip_expr_groups(len) {
         syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Int(int),
             ..
@@ -648,6 +650,26 @@ mod tests {
             elem: Box::new(syn::parse_str("u8").unwrap()),
         });
         assert_eq!(instance_name("Page", [&group]), "Page_u8");
+    }
+
+    /// A `[u8; $n]` whose length is a macro fragment (a group around the
+    /// literal) is the component of `[u8; 4]`, not a separate one.
+    #[test]
+    fn group_wrapped_array_length_is_named_like_the_literal() {
+        let plain: Type = syn::parse_str("[u8; 4]").unwrap();
+        let mut grouped = plain.clone();
+        if let Type::Array(array) = &mut grouped {
+            array.len = syn::Expr::Group(syn::ExprGroup {
+                attrs: Vec::new(),
+                group_token: syn::token::Group::default(),
+                expr: Box::new(array.len.clone()),
+            });
+        }
+        assert_eq!(
+            instance_name("Tree", [&grouped]),
+            instance_name("Tree", [&plain])
+        );
+        assert!(!instance_name("Tree", [&grouped]).contains(".e"));
     }
 
     #[test]
