@@ -78,9 +78,10 @@ fn one_parameter_user_result_does_not_shadow_a_two_argument_result() {
 fn two_parameter_user_result_still_shadows_the_path() {
     let responses = parse_return_type(
         &return_type("-> Result<User, AppError>"),
-        &HashSet::from(["User", "Result"]),
+        &HashSet::from(["User", "AppError", "Result"]),
         &HashMap::from([
             ("User", "pub struct User { pub id: u32 }"),
+            ("AppError", "pub struct AppError { pub msg: String }"),
             (
                 "Result",
                 "pub struct Result<T, E> { pub ok: T, pub err: E }",
@@ -88,8 +89,8 @@ fn two_parameter_user_result_still_shadows_the_path() {
         ]),
     );
     // Only the path's own struct: no 400 (the std split would add one), and
-    // the 200 body is that struct's own object (`ok` takes the `User`
-    // argument, `err` is the unconstrained parameter), not a `User` `$ref`.
+    // the 200 body is that struct's own object: `ok` takes the `User`
+    // argument and `err` takes the path's second argument `AppError`.
     assert_eq!(responses.len(), 1, "{responses:?}");
     let body = &responses["200"].content.as_ref().expect("200 body")["application/json"];
     let schema = serde_json::to_value(&body.schema).unwrap();
@@ -99,7 +100,7 @@ fn two_parameter_user_result_still_shadows_the_path() {
             "type": "object",
             "properties": {
                 "ok": {"$ref": "#/components/schemas/User"},
-                "err": {}
+                "err": {"$ref": "#/components/schemas/AppError"}
             },
             "required": ["ok", "err"]
         }),
