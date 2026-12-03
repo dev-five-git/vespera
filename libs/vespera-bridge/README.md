@@ -1262,7 +1262,7 @@ Larger chunks reduce the per-chunk JNI crossing cost (one
 price of per-stream memory — 256 KiB is a reasonable ceiling for
 throughput-oriented deployments.
 
-### Server-side response streaming (Spring `StreamingResponseBody`)
+### Server-side response streaming (servlet `OutputStream`)
 
 Stream the Rust body straight into the servlet response with
 `dispatchStreamingWithHeader`. Its header callback runs exactly once,
