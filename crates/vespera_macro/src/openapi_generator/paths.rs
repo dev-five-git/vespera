@@ -278,8 +278,6 @@ fn assemble_path_items(
     Ok(())
 }
 
-/// Make every operationId unique (OpenAPI: "operationId MUST be unique").
-///
 /// Refuses a route's declared `status = N` that its success response cannot
 /// carry (`check_declared_success_status`), spanned at the return type.
 fn check_route_status(
@@ -296,6 +294,8 @@ fn check_route_status(
     )
 }
 
+/// Make every operationId unique (OpenAPI: "operationId MUST be unique").
+///
 /// The id defaults to the handler's fn ident, and file-based routing routinely
 /// produces `routes/users.rs::list` + `routes/posts.rs::list`.  When DEFAULT
 /// ids collide, every colliding default is qualified with its module path
@@ -566,7 +566,18 @@ fn run_route_jobs_parallel(
                 ),
             )
         })?;
-        Ok(build_one(route_meta, &fn_sig)?.map(|(m, op)| (idx, m, op)))
+        let built = build_one(route_meta, &fn_sig).map_err(|error| {
+            // A worker's error loses its span when `parallel_filter_map`
+            // rebuilds it, so the message names the handler it came from.
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "{error} (in handler `{}` of `{}`)",
+                    route_meta.function_name, route_meta.file_path
+                ),
+            )
+        })?;
+        Ok(built.map(|(m, op)| (idx, m, op)))
     })
 }
 
