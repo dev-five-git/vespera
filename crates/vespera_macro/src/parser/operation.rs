@@ -356,8 +356,10 @@ pub fn build_operation_from_function(
 /// Refuses a declared `status = N` the success response cannot carry. axum
 /// answers a `NoContent` with `204` and a `Redirect` with a `3XX` whatever the
 /// handler declares, so documenting `N` would describe a status the route never
-/// returns. `200` (the default, which `N` re-keys) and a `N` equal to the
-/// inferred key (`status = 204` for `NoContent`) are allowed.
+/// returns. When the inferred success key is `200` (the default, which `N`
+/// re-keys) any `N` is allowed; otherwise only `N` equal to the inferred key
+/// is (`status = 204` for `NoContent`), so `status = 200` on `NoContent` is
+/// refused.
 pub fn check_declared_success_status(
     sig: &syn::Signature,
     success_status: Option<u16>,

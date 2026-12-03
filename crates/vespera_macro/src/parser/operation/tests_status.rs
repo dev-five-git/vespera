@@ -175,6 +175,7 @@ fn declared_status_descriptions(
 #[case::no_content_201("fn f() -> NoContent", 201, false, true)]
 #[case::no_content_205("fn f() -> NoContent", 205, false, true)]
 #[case::no_content_204_matches("fn f() -> NoContent", 204, false, false)]
+#[case::no_content_200("fn f() -> NoContent", 200, false, true)]
 #[case::no_content_in_result("fn f() -> Result<NoContent, Json<User>>", 201, false, true)]
 #[case::redirect_201("fn f() -> Redirect", 201, false, true)]
 #[case::redirect_in_tuple("fn f() -> (StatusCode, Redirect)", 202, false, true)]
