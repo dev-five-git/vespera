@@ -35,7 +35,8 @@ use syn::punctuated::Punctuated;
 
 use super::cfg_eval::{cfg_attr_metas, statically_false};
 use super::input::PartialMode;
-use super::module_scope::{Resolved, path_readable_from, path_tokens, resolve_name};
+use super::module_scope::{Resolved, module_scope, path_readable_from, path_tokens, resolve_name};
+use super::type_utils::{external_globs, is_prelude_name};
 use crate::parser::extract_rename_all_for;
 use crate::parser::schema::{SerdeSide, extract_field_rename_for, rename_field};
 
@@ -297,7 +298,8 @@ const SERDE_PATH_KEYS: &[&str] = &[
 /// at the `schema_type!` call site, where `default_name` /
 /// `codecs::as_string` of another module did not resolve. Paths the source
 /// module does not define or import (`Option::is_none`, `String::is_empty`)
-/// are kept as written.
+/// are kept as written; a name only an external glob import supplies is that
+/// glob's (R66-SM4-L3).
 pub fn reroot_serde_paths(attrs: &[syn::Attribute], module_path: &[String]) -> Vec<syn::Attribute> {
     attrs
         .iter()
@@ -359,6 +361,25 @@ fn path_text(path: &syn::Path) -> String {
     }
 }
 
+/// The path a name only one external glob import of `module_path` can supply
+/// names: the glob's base followed by `segments` (`use shared_utils::*;`
+/// supplies `helper`, R66-SM4-L3). A prelude or path-root name, and a module
+/// with several external globs (which one supplies the name is a guess), give
+/// `None`: the path stays as written.
+fn glob_supplied(segments: &[String], module_path: &[String]) -> Option<Vec<String>> {
+    let first = segments.first()?;
+    if is_prelude_name(first) || matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
+        return None;
+    }
+    let scope = module_scope(module_path)?;
+    let mut globs = external_globs(&scope);
+    let glob = globs.next()?;
+    globs
+        .next()
+        .is_none()
+        .then(|| glob.iter().chain(segments).cloned().collect())
+}
+
 /// `path` resolved in `module_path` (`None` when it has a leading `::` or
 /// the module does not know it). Generic arguments (`Limit::<u8>::get`, or
 /// `Page::<User>::size` from a `Self::` of an instantiated source) stay on
@@ -374,8 +395,9 @@ pub(super) fn reroot_syn_path(path: &syn::Path, module_path: &[String]) -> Optio
         // Unraw, like every scope key: `r#type::de` names the `type` module.
         .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
         .collect();
-    let Resolved::Path(resolved) = resolve_name(&segments, module_path) else {
-        return None;
+    let resolved = match resolve_name(&segments, module_path) {
+        Resolved::Path(resolved) => resolved,
+        Resolved::Unknown => glob_supplied(&segments, module_path)?,
     };
     // Keyword segments (`r#type`) are raw again on output.
     let mut rerooted: syn::Path = syn::parse2(path_tokens(&resolved)).ok()?;
@@ -897,3 +919,5 @@ mod tests;
 mod schema_type_option_tests;
 #[cfg(test)]
 mod tests_round57;
+#[cfg(test)]
+mod tests_round66;

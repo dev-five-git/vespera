@@ -160,11 +160,20 @@ pub fn extract_via_rel(attrs: &[syn::Attribute]) -> Option<String> {
 pub fn extract_sea_orm_default_value(attrs: &[syn::Attribute]) -> Option<String> {
     let entries = sea_orm_entries(attrs);
     let expr = entry(&entries, "default_value")?.value.as_ref()?;
+    Some(default_literal_text(expr))
+}
+
+/// The text a `default_value` / `#[schema(default = ..)]` literal stands for,
+/// one normalisation for both sides so equal values compare equal (R66-SMD-M1):
+/// a string literal's contents, a number / bool / char literal's value, any
+/// other expression's tokens without spaces.
+pub(in crate::schema_macro) fn default_literal_text(expr: &syn::Expr) -> String {
     string_value(expr)
         .or_else(|| literal_value(expr))
-        .or_else(|| {
-            let tokens = quote::ToTokens::to_token_stream(expr).to_string();
-            Some(tokens.replace(' ', ""))
+        .unwrap_or_else(|| {
+            quote::ToTokens::to_token_stream(expr)
+                .to_string()
+                .replace(' ', "")
         })
 }
 

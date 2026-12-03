@@ -578,21 +578,6 @@ fn resolve_type_without_module_keeps_shape(#[case] input: &str, #[case] expected
     );
 }
 
-#[test]
-fn parenthesized_path_arguments_are_kept_verbatim() {
-    let bound: syn::TraitBound = syn::parse_str("Fn(Local) -> String").unwrap();
-    let path = bound.path;
-    let ty = syn::Type::Path(syn::TypePath {
-        attrs: Vec::new(),
-        qself: None,
-        path,
-    });
-    assert_eq!(
-        resolve_type_to_absolute_path(&ty, &[]).to_string(),
-        "Fn (Local) -> String"
-    );
-}
-
 #[rstest]
 #[case::bare_uuid("Uuid", "Uuid")]
 #[case::date_without_sea_orm_scope("Date", "Date")]

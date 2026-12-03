@@ -45,6 +45,46 @@ fn generated(field: &str) -> String {
     "#[sea_orm(default_value = 5)] #[schema(nullable)] pub n: i32",
     false
 )]
+#[case::bare_default_flag_documents_the_serde_default(
+    "#[sea_orm(default_value = 5)] #[schema(default)] pub n: i32",
+    false
+)]
+// R66-SMD-M1: both sides are normalised the same way, so equal values compile
+// whatever the spelling (`-2` was `- 2` on the documented side).
+#[case::negative_equal(
+    "#[sea_orm(default_value = -2)] #[schema(default = -2)] pub n: i32",
+    false
+)]
+#[case::digit_separator_equal(
+    "#[sea_orm(default_value = 1_000)] #[schema(default = 1_000)] pub n: i32",
+    false
+)]
+#[case::hex_equal(
+    "#[sea_orm(default_value = 0x10)] #[schema(default = 16)] pub n: i32",
+    false
+)]
+#[case::suffix_equal(
+    "#[sea_orm(default_value = 5u32)] #[schema(default = 5)] pub n: u32",
+    false
+)]
+// A documented value that is no literal (a path) is its tokens, which differ.
+#[case::non_literal_differs(
+    "#[sea_orm(default_value = 5)] #[schema(default = FIVE)] pub n: i32",
+    true
+)]
+#[case::negative_differs(
+    "#[sea_orm(default_value = -2)] #[schema(default = 2)] pub n: i32",
+    true
+)]
+// R66-SMD-L1: a `value_type = <generic>` item does not hide the `default`.
+#[case::default_after_generic_value_type(
+    "#[sea_orm(default_value = 5)] #[schema(value_type = Vec<i32>, default = 7)] pub n: i32",
+    true
+)]
+#[case::generic_value_type_equal(
+    "#[sea_orm(default_value = 5)] #[schema(value_type = Vec<i32>, default = 5)] pub n: i32",
+    false
+)]
 fn documented_default_must_be_the_sea_orm_literal(#[case] field: &str, #[case] refused: bool) {
     let output = generated(field);
     assert_eq!(

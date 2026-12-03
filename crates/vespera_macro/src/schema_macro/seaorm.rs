@@ -4,6 +4,7 @@ mod attrs;
 mod conversion;
 mod relations;
 
+pub(super) use attrs::default_literal_text;
 pub use attrs::{
     extract_belongs_to_from_field, extract_belongs_to_to_raw, extract_relation_enum,
     extract_sea_orm_default_expr_sql, extract_sea_orm_default_value, has_sea_orm_database_default,

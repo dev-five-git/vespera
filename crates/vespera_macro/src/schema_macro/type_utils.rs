@@ -396,8 +396,26 @@ impl TypeResolver<'_> {
                 let colon = &angle.colon2_token;
                 quote! { #colon <#(#items),*> }
             }
-            // `Fn(A) -> B` bounds: not a serializable field type.
-            PathArguments::Parenthesized(_) => quote! { #args },
+            // `Fn(A) -> B` bounds: not a serializable field type, but their
+            // inputs and output are types the DTO must name (R66-SM4-L2).
+            PathArguments::Parenthesized(fn_args) => {
+                let inputs = fn_args.inputs.iter().map(|input| {
+                    let name = input
+                        .name
+                        .as_ref()
+                        .map(|(ident, colon)| quote! { #ident #colon });
+                    let ty = self.ty(&input.ty);
+                    quote! { #name #ty }
+                });
+                let output = match &fn_args.output {
+                    syn::ReturnType::Default => TokenStream::new(),
+                    syn::ReturnType::Type(arrow, output) => {
+                        let output = self.ty(output);
+                        quote! { #arrow #output }
+                    }
+                };
+                quote! { (#(#inputs),*) #output }
+            }
         }
     }
 
@@ -842,7 +860,7 @@ fn leading_run_len(segments: &[(String, TokenStream)]) -> usize {
 /// The external glob imports of `scope`, in source order: not `crate` /
 /// `self` / `super` (resolved by name) and not a crate [`ALIAS_CRATES`] names
 /// (its aliases).
-fn external_globs(scope: &ModuleScope) -> impl Iterator<Item = &Vec<String>> {
+pub(super) fn external_globs(scope: &ModuleScope) -> impl Iterator<Item = &Vec<String>> {
     scope.globs.iter().filter(|glob| {
         first_named(glob).is_some_and(|root| {
             !matches!(root, "crate" | "self" | "super") && !ALIAS_CRATES.contains(&root)
@@ -967,3 +985,5 @@ mod tests_alias;
 mod tests_glob;
 #[cfg(test)]
 mod tests_round57;
+#[cfg(test)]
+mod tests_round66;
