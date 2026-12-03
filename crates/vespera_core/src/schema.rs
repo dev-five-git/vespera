@@ -50,6 +50,11 @@ fn is_empty_required(value: &Option<Vec<String>>) -> bool {
 /// JSON Schema definition
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
+/// So is every other keyword this model does not represent, for example
+/// `const`, `contains`, `patternProperties`, `if` / `then` / `else`,
+/// `dependentRequired`, `contentMediaType`, `$id`, `$anchor` or `$comment`.
+/// Re-serialising a loaded document therefore loosens any constraint carried
+/// only by such a keyword; only the keywords modelled here round-trip.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
     /// Schema reference (`$ref`).
@@ -300,7 +305,8 @@ fn schema_parse_failure_sentinel(error: &serde_json::Error) -> Schema {
 
 /// External documentation reference
 ///
-/// `x-*` extension keys are dropped on load (see the `extensions` module docs).
+/// `x-*` extension keys are dropped on load (see the `extensions` module docs),
+/// and so is any key other than `description` and `url`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalDocumentation {

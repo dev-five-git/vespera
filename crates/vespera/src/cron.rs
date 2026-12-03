@@ -31,7 +31,11 @@
 //! [`start_once_for_crate`], so calling the factory repeatedly (tests,
 //! `jni_app!`, several `serve` calls) never stacks duplicate schedulers, and
 //! neither do several `vespera!` invocations of one crate (every invocation
-//! hands over all of the crate's jobs; each job starts once per process).  Scheduling
+//! hands over all of the crate's jobs; each job has at most one live scheduler
+//! at a time).  A job whose scheduler ended without a process-wide
+//! [`shutdown`] (its runtime was dropped, e.g. the end of a `#[tokio::test]`)
+//! releases its claim, so the next factory call on a live runtime starts it
+//! again.  Scheduling
 //! works with or without an ambient Tokio runtime: inside one the jobs are
 //! spawned onto it.  In a JNI library (the factory runs inside `JNI_OnLoad`,
 //! with no runtime — likewise `vespera_init` from `ffi_app!`) they are handed
@@ -44,7 +48,7 @@
 
 use std::{
     any::Any,
-    collections::BTreeSet,
+    collections::BTreeMap,
     future::{Future, poll_fn},
     pin::{Pin, pin},
     sync::{
@@ -130,6 +134,9 @@ pub struct CronJob {
     name: &'static str,
     timezone: Option<&'static str>,
     overlap: Overlap,
+    /// The [`start_once_for_crate`] claim this job's scheduler releases when
+    /// it ends without a shutdown; `None` for jobs started by [`start`].
+    claim: Option<&'static AtomicBool>,
 }
 
 impl CronJob {
@@ -143,6 +150,7 @@ impl CronJob {
             name: expression,
             timezone: None,
             overlap: Overlap::Allow,
+            claim: None,
         }
     }
 
@@ -178,7 +186,9 @@ impl CronJob {
 /// crate's jobs are scheduled once per process however many routers it builds.)
 ///
 /// The jobs run on the Tokio runtime current at the FIRST successful call (see
-/// [`start`]) and are never restarted: if that runtime is short-lived — a
+/// [`start`]) and are never restarted: the guard stays latched, so unlike
+/// [`start_once_for_crate`] a later call does not revive jobs whose runtime was
+/// dropped.  If that runtime is short-lived — a
 /// `#[tokio::test]`, or a temporary `Runtime::new()?.block_on(create_app())`
 /// used only to dump the OpenAPI document or warm up — the jobs stop with it.
 /// Build the app first on the runtime that serves it (or outside any runtime,
@@ -227,6 +237,10 @@ fn start_once_with(
 /// A job is claimed only while its start succeeds: when no scheduler thread
 /// can be started (its runtime cannot be built, or the OS refuses the thread)
 /// the claims are released, so a later call retries them.
+/// A claim is also released when the job's scheduler ends without a
+/// process-wide [`shutdown`] (its runtime was dropped, so the task was
+/// cancelled), so a later call on a live runtime starts the job again; while
+/// a scheduler is alive, or after a shutdown, a repeat call does not start it.
 /// The `guard` is no longer the dedup mechanism (the per-job claims are), so
 /// it is accepted for the generated code's `static` but not used.
 #[doc(hidden)]
@@ -239,32 +253,45 @@ pub fn start_once_for_crate(
     start_crate_jobs(&STARTED_JOBS, krate, jobs.into_iter().collect(), start_jobs);
 }
 
-/// `(crate, job name)` of every job [`start_once_for_crate`] started.
-static STARTED_JOBS: Mutex<BTreeSet<(&'static str, &'static str)>> = Mutex::new(BTreeSet::new());
+/// Claim flag of every job [`start_once_for_crate`] has started, keyed by
+/// `(crate, job name)`.  `true` while a scheduler holds the claim.  The flags
+/// are leaked once per key (a handful of bytes per job) so a scheduler can
+/// hold its flag as a `Copy` field of its [`CronJob`] and clear it without a
+/// lock, which matters when the runtime drops the task inside the lock.
+type Claims = BTreeMap<(&'static str, &'static str), &'static AtomicBool>;
 
-/// Claims the `jobs` of `krate` not yet recorded in `started` and starts them
+static STARTED_JOBS: Mutex<Claims> = Mutex::new(BTreeMap::new());
+
+/// Claims the `jobs` of `krate` whose claim is not held and starts them
 /// through `start`.  The lock is held across `start`, so a concurrent call
 /// cannot skip jobs that are still being started.  When `start` reports
 /// failure the new claims are released, so a later call retries them.
 fn start_crate_jobs(
-    started: &Mutex<BTreeSet<(&'static str, &'static str)>>,
+    started: &Mutex<Claims>,
     krate: &'static str,
     jobs: Vec<CronJob>,
     start: impl FnOnce(Vec<CronJob>) -> bool,
 ) {
     let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
-    let claimed: Vec<CronJob> = jobs
-        .into_iter()
-        .filter(|job| started.insert((krate, job.name)))
-        .collect();
+    let mut claimed: Vec<CronJob> = Vec::new();
+    for job in jobs {
+        let flag = *started
+            .entry((krate, job.name))
+            .or_insert_with(|| Box::leak(Box::new(AtomicBool::new(false))));
+        if !flag.swap(true, Ordering::SeqCst) {
+            claimed.push(CronJob {
+                claim: Some(flag),
+                ..job
+            });
+        }
+    }
     if claimed.is_empty() {
         return;
     }
-    let names: Vec<(&'static str, &'static str)> =
-        claimed.iter().map(|job| (krate, job.name)).collect();
+    let flags: Vec<&'static AtomicBool> = claimed.iter().filter_map(|job| job.claim).collect();
     if !start(claimed) {
-        for name in &names {
-            started.remove(name);
+        for flag in flags {
+            flag.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -673,7 +700,32 @@ enum JobEnd {
     Exhausted,
 }
 
+/// Releases a [`start_once_for_crate`] claim when its scheduler future ends:
+/// finished, or dropped with its runtime.  Skipped after [`shutdown`], so a
+/// stopped job is never started again by a later factory call.  Clearing a
+/// flag is a plain atomic store, so a drop inside `start_crate_jobs`'s lock
+/// (a runtime that is already shut down drops the task on spawn) cannot
+/// deadlock.
+struct ClaimGuard {
+    claim: Option<&'static AtomicBool>,
+    controller: &'static Controller,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim
+            && !self.controller.stopped.load(Ordering::SeqCst)
+        {
+            claim.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 async fn run_job(job: CronJob, controller: &'static Controller) -> JobEnd {
+    let _claim = ClaimGuard {
+        claim: job.claim,
+        controller,
+    };
     let schedule = match Schedule::new(&job) {
         Ok(schedule) => schedule,
         Err(error) => {

@@ -383,3 +383,20 @@ fn repeatable_schema_keys_still_load() {
         matches!(reference, SchemaRef::Inline(schema) if schema.ref_path.as_deref() == Some("#/b"))
     );
 }
+
+#[test]
+fn unmodelled_schema_keywords_are_dropped_on_load() {
+    // Keywords the model does not represent are ignored on load, so a
+    // re-serialised spec loses them. Pinned so a change to that is deliberate.
+    let schema: Schema = serde_json::from_value(json!({
+        "type": "string",
+        "const": "a",
+        "contentMediaType": "text/plain",
+        "$comment": "note",
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&schema).unwrap(),
+        json!({"type": "string"})
+    );
+}
