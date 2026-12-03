@@ -351,8 +351,12 @@ impl TypeResolver<'_> {
 
     /// One path of an array length, resolved in the source module.
     fn len_path(&self, path: &syn::ExprPath) -> Option<TokenStream> {
-        let plain = path.qself.is_none()
-            && path.path.leading_colon.is_none()
+        // R76-SM4-M1: `<Sha as keys::Digest>::LEN` re-roots its self type and
+        // its trait path like a qualified type path (`qself_path`).
+        if let Some(qself) = &path.qself {
+            return Some(self.qself_path(qself, &path.path));
+        }
+        let plain = path.path.leading_colon.is_none()
             && path.path.segments.iter().all(|s| s.arguments.is_none());
         if !plain
             || path

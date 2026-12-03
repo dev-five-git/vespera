@@ -263,6 +263,7 @@ pub use inner::role as reexported_role;",
 #[case::out_of_line_child("A", Some("child"))]
 #[case::super_past_file("B", Some("parent"))]
 #[case::imported_name("C", Some("imported"))]
+#[case::glob_imported_name("F", Some("glob"))]
 #[case::missing("D", None)]
 #[case::external_crate("E", None)]
 fn default_fn_is_resolved_through_the_module_tree(
@@ -275,7 +276,8 @@ fn default_fn_is_resolved_through_the_module_tree(
         ("lib.rs", "pub mod models;\npub mod shared;"),
         (
             "shared.rs",
-            "pub fn imported_role() -> String { \"imported\".to_string() }",
+            "pub fn imported_role() -> String { \"imported\".to_string() }\n\
+             pub fn glob_role() -> String { \"glob\".to_string() }",
         ),
         (
             "models/mod.rs",
@@ -290,10 +292,11 @@ fn default_fn_is_resolved_through_the_module_tree(
         std::fs::create_dir_all(src.join(path).parent().unwrap()).unwrap();
         std::fs::write(src.join(path), content).unwrap();
     }
-    let user = "mod defaults;\nuse crate::shared::imported_role;\nuse other_crate::role as foreign_role;\n\
+    let user = "mod defaults;\nuse crate::shared::imported_role;\nuse crate::shared::*;\nuse other_crate::role as foreign_role;\n\
         pub struct A { #[serde(default = \"defaults::role\")] role: String }\n\
         pub struct B { #[serde(default = \"super::parent_role\")] role: String }\n\
         pub struct C { #[serde(default = \"imported_role\")] role: String }\n\
+        pub struct F { #[serde(default = \"glob_role\")] role: String }\n\
         pub struct D { #[serde(default = \"nowhere::role\")] role: String }\n\
         pub struct E { #[serde(default = \"foreign_role\")] role: String }\n";
     let file_path = src.join("models/user.rs");

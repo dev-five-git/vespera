@@ -821,6 +821,13 @@ pub struct Id;",
     &[],
     "crate :: models :: file :: Digest < { size_of :: < crate :: models :: file :: LocalTy > () } >"
 )]
+// R76-SM4-M1: a qualified self in a length re-roots its trait path too
+// (`keys::Digest` is copied as `crate :: keys :: Digest`, not left for E0433).
+#[case::qself_trait_path(
+    "[u8; <LocalTy as keys::Digest>::LEN]",
+    &[],
+    "[u8 ; < crate :: models :: file :: LocalTy as crate :: keys :: Digest > :: LEN]"
+)]
 #[case::const_generic("[u8; HASH_LEN]", &["HASH_LEN"], "[u8 ; HASH_LEN]")]
 #[case::unknown("[u8; OTHER]", &[], "[u8 ; OTHER]")]
 #[case::leading_colon("[u8; ::lib::LEN]", &[], "[u8 ; :: lib :: LEN]")]
@@ -842,12 +849,21 @@ fn array_length_constant_is_rerooted(
     let dir = tempfile::TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(src.join("models")).unwrap();
-    std::fs::write(src.join("lib.rs"), "pub mod models; pub mod consts;").unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod models; pub mod consts; pub mod keys;",
+    )
+    .unwrap();
     std::fs::write(src.join("consts.rs"), "pub const SHARED_LEN: usize = 4;").unwrap();
+    std::fs::write(
+        src.join("keys.rs"),
+        "pub trait Digest { const LEN: usize; }",
+    )
+    .unwrap();
     std::fs::write(src.join("models.rs"), "pub mod file;").unwrap();
     std::fs::write(
         src.join("models").join("file.rs"),
-        "use crate::consts::SHARED_LEN; pub const HASH_LEN: usize = 32; pub struct LocalTy;",
+        "use crate::consts::SHARED_LEN; use crate::keys; pub const HASH_LEN: usize = 32; pub struct LocalTy;",
     )
     .unwrap();
     let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());

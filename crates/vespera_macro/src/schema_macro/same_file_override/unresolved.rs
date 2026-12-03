@@ -6,7 +6,7 @@
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 
-use crate::schema_macro::cfg_eval::{Predicate, statically_active};
+use crate::schema_macro::cfg_eval::{Predicate, statically_active, statically_false};
 use crate::schema_macro::module_scope::readable_from;
 use crate::schema_macro::type_utils::is_std_resolved;
 
@@ -279,7 +279,13 @@ pub(super) fn unresolved_at_call_site(
         .found
         .or_else(|| serde_check(serde_metas(&dto.attrs, &statically_active)))
         .or_else(|| {
-            live_fields().find_map(|field| serde_check(serde_metas(&field.attrs, &|_| true)))
+            // R76-SM4-L1: a statically false predicate (`cfg_attr(any(), ..)`)
+            // drops its serde item, so only the undecided and true ones are judged.
+            live_fields().find_map(|field| {
+                serde_check(serde_metas(&field.attrs, &|predicate| {
+                    !statically_false(predicate)
+                }))
+            })
         })
 }
 

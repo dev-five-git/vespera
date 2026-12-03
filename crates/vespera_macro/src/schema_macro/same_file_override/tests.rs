@@ -556,6 +556,13 @@ fn kept_cfg_attr_serde_items_are_read_and_judged() {
         unresolved::unresolved_at_call_site(&field, None).as_deref(),
         Some("nowhere_fn")
     );
+    // R76-SM4-L1: rustc drops a field serde item under a statically false
+    // predicate, so its unreadable path is not judged at the call site.
+    let dropped: syn::ItemStruct = syn::parse_str(
+        "struct Dto { #[cfg_attr(any(), serde(default = \"nowhere_fn\"))] id: i32 }",
+    )
+    .unwrap();
+    assert_eq!(unresolved::unresolved_at_call_site(&dropped, None), None);
 }
 
 /// SM4-L1 (round 38): with no call-site module (no call-site file) nothing is
