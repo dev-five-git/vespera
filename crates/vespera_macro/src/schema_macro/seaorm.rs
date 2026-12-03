@@ -3,6 +3,8 @@
 mod attrs;
 mod conversion;
 mod relations;
+#[cfg(test)]
+mod tests_round68;
 
 pub(super) use attrs::default_literal_text;
 pub use attrs::{

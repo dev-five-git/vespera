@@ -524,9 +524,6 @@ pub struct ModuleScope {
     pub locals: HashSet<String>,
     /// Normalized bases of `use base::*` imports.
     pub globs: Vec<Vec<String>>,
-    /// Imports / items declared without `pub`: a glob import only brings
-    /// them into the module's own descendants.
-    pub private: HashSet<String>,
     /// Each item's readable scope (`visibility.rs`): `None` for a `pub` item.
     read_scopes: HashMap<String, Option<Vec<String>>>,
 }
@@ -541,9 +538,6 @@ impl ModuleScope {
             .collect();
         for (ident, vis) in items.iter().filter_map(|item| item_ident(item)) {
             let name = ident_name(ident);
-            if matches!(vis, syn::Visibility::Inherited) {
-                scope.private.insert(name.clone());
-            }
             scope
                 .read_scopes
                 .insert(name.clone(), visibility::read_scope(vis, module_path));
@@ -571,11 +565,7 @@ impl ModuleScope {
                 }
                 _ => continue,
             };
-            let private = matches!(vis, syn::Visibility::Inherited);
             for (key, path) in added {
-                if private && !scope.imports.contains_key(&key) {
-                    scope.private.insert(key.clone());
-                }
                 // A private import is not nameable from outside its module
                 // either (`crate::models::Status` through `use enums::Status;`).
                 scope
@@ -810,8 +800,8 @@ fn is_path_root(segment: &str) -> bool {
 
 /// `name` through the crate-internal glob imports of `scope` (the module at
 /// `module_path`): the first glob module that imports or defines it, skipping
-/// a private name unless `module_path` lies inside that glob module (a glob
-/// import only brings in the names visible to the importer).
+/// a name the importer cannot read (a glob import only brings in the names
+/// visible to the importer: private, `pub(self)`, narrower `pub(in ..)`).
 fn glob_lookup(scope: &ModuleScope, name: &str, module_path: &[String]) -> Option<Vec<String>> {
     glob_lookup_through(scope, name, module_path, &mut Vec::new())
 }
@@ -833,7 +823,9 @@ fn glob_lookup_through(
         let Some(target) = module_scope(glob) else {
             continue;
         };
-        if target.private.contains(name) && !module_path.starts_with(glob) {
+        // Any item or import the importer cannot read (private, `pub(self)`,
+        // a narrower `pub(in ..)` / `pub(super)`) is not brought in (R68-SM3-L1).
+        if !target.item_readable_from(name, Some(module_path)) {
             continue;
         }
         let found = target.lookup(name, glob).or_else(|| {

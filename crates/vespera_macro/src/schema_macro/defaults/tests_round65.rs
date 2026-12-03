@@ -108,6 +108,24 @@ fn generated(field: &str) -> String {
     "#[sea_orm(default_value = \"1e3\")] #[schema(default = \"1000\")] pub s: String",
     true
 )]
+// R68-SMK-1: a SQL-function default (`NOW()`) and an implicit primary key
+// fill the type's own value (epoch / 0), so a documented value that differs
+// is refused the same way as a literal one.
+#[case::sql_function_default_differs(
+    "#[sea_orm(default_value = \"NOW()\")] #[schema(default = \"2020-01-01T00:00:00Z\")] pub t: DateTimeUtc",
+    true
+)]
+#[case::sql_function_default_epoch_equal(
+    "#[sea_orm(default_value = \"NOW()\")] #[schema(default = \"1970-01-01T00:00:00Z\")] pub t: DateTimeUtc",
+    false
+)]
+#[case::sql_function_default_local_refused(
+    "#[sea_orm(default_value = \"NOW()\")] #[schema(default = \"2020-01-01T00:00:00Z\")] pub t: DateTimeLocal",
+    true
+)]
+#[case::primary_key_differs("#[sea_orm(primary_key)] #[schema(default = 5)] pub id: i32", true)]
+#[case::primary_key_zero_equal("#[sea_orm(primary_key)] #[schema(default = 0)] pub id: i32", false)]
+#[case::primary_key_bare_marker("#[sea_orm(primary_key)] #[schema(default)] pub id: i32", false)]
 fn documented_default_must_be_the_sea_orm_literal(#[case] field: &str, #[case] refused: bool) {
     let output = generated(field);
     assert_eq!(
