@@ -87,6 +87,27 @@ pub(super) fn is_json_value_path(
             && !known_schemas.contains(last.ident.unraw().to_string().as_str()))
 }
 
+/// Whether `path` names `serde_json::Value` (or SeaORM's `Json` / `JsonValue`)
+/// through an external crate: `serde_json::Value`, `vespera::serde_json::Value`,
+/// `sea_orm::prelude::Json`. A bare `Value` or `Json` (`crate::models::Json`
+/// included) is a local item unless proven otherwise, so it is not. serde reads
+/// the value through `deserialize_any`, which borrows every buffered key: a
+/// flattened `Value` leaves its keys for the outer `deny_unknown_fields`.
+pub(in crate::parser::schema) fn is_external_json_value(path: &syn::Path) -> bool {
+    let Some(last) = path.segments.last() else {
+        return false;
+    };
+    let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
+    (alias || last.ident.unraw() == "Value")
+        && last.arguments.is_none()
+        && (through_serde_json(path)
+            || (alias
+                && path
+                    .segments
+                    .iter()
+                    .any(|segment| segment.ident.unraw() == "sea_orm")))
+}
+
 /// The `additionalProperties` of a `serde_json::Map<String, V>`: `V`'s schema,
 /// or `true` (any member) when `V` is `serde_json::Value` or no value type is
 /// written.

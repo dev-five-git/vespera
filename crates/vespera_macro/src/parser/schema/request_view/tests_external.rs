@@ -134,3 +134,64 @@ fn registered_scoped_key_decides_before_the_bare_ident() {
     assert!(mentions_input(&unregistered_scope));
     install(Arc::default());
 }
+
+/// R69-P2-M1: a flattened `serde_json::Value` leaves every buffered key in
+/// place (`deserialize_any` borrows them), so under the outer
+/// `deny_unknown_fields` its parent's request view differs from the response
+/// view, and a local `struct Value` is no part of that.
+#[test]
+fn flattened_serde_json_value_differs_under_deny() {
+    use super::tests::{kinds_by_ident, sources_of};
+
+    let items: Vec<syn::Item> = vec![
+        syn::parse_quote!(
+            #[serde(deny_unknown_fields)]
+            struct Req {
+                id: u32,
+                #[serde(flatten)]
+                extra: serde_json::Value,
+            }
+        ),
+        syn::parse_quote!(
+            struct Open {
+                id: u32,
+                #[serde(flatten)]
+                extra: serde_json::Value,
+            }
+        ),
+        syn::parse_quote!(
+            struct Value {
+                id: u8,
+            }
+        ),
+        syn::parse_quote!(
+            struct Wrapped(serde_json::Value);
+        ),
+    ];
+    let flat = FlatKinds::of(&sources_of(&items));
+    assert!(directly_differs(&items[0], &flat));
+    assert!(!directly_differs(&items[1], &flat));
+    let kinds = kinds_by_ident(&items);
+    assert_eq!(
+        kinds.get("Wrapped"),
+        Some(&FlatKind::Leaves { known_keys: false }),
+        "{kinds:?}"
+    );
+}
+
+/// R69-P2-M1, checked against serde itself: a `deny_unknown_fields` struct
+/// flattening a `serde_json::Value` rejects the keys the struct does not
+/// know, because the value borrows them from the buffer.
+#[test]
+#[allow(dead_code)]
+fn serde_flattened_json_value_leaves_keys_for_deny() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Req {
+        id: u32,
+        #[serde(flatten)]
+        extra: serde_json::Value,
+    }
+    assert!(serde_json::from_str::<Req>(r#"{"id":1,"x":2}"#).is_err());
+    assert!(serde_json::from_str::<Req>(r#"{"id":1}"#).is_ok());
+}

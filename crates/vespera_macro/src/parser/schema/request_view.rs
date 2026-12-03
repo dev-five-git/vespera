@@ -90,7 +90,7 @@ use super::{
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::{is_option_type, option_inner};
 
-use super::type_schema::{is_external_crate_path, is_external_crate_root};
+use super::type_schema::{is_external_crate_path, is_external_crate_root, is_external_json_value};
 
 /// The bare ident a module-qualified registry key falls back to (`b::Foo` →
 /// `Foo`). `None` for a path under an external crate: `serde_json::Value` is not
@@ -585,6 +585,11 @@ impl FlatKinds {
         // the same name (a local `struct Map` is no `HashMap`).
         if !self.claims(&path.path) && is_map_type(ty) {
             return Some(FlatKind::Map);
+        }
+        // `serde_json::Value` reads through `deserialize_any`, which leaves every
+        // buffered key in place (`FlatRead::Leaves`).
+        if is_external_json_value(&path.path) {
+            return Some(FlatKind::Leaves { known_keys: false });
         }
         let index = self.resolve(&path.path)?;
         if let Some(&position) = self.param_of.get(&index) {

@@ -36,6 +36,7 @@ use schema_def::{
 };
 pub use schema_def::{attribute_types, rewrite_attribute_types};
 mod json_paths;
+pub(in crate::parser::schema) use json_paths::is_external_json_value;
 use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_members};
 mod time_schemas;
 mod unsigned_int;

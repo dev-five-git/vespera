@@ -2,8 +2,8 @@
 //! schema of the segment is the argument's type only when that type describes
 //! one segment. A struct, an object, an array or a data enum is a custom
 //! extractor (or a value that is not a segment), so the string placeholder
-//! stays; a unit-variant enum (a string) and a scalar keep their schema
-//! (R68-P0-L2; sidecar of `operation`, `use super::*` semantics).
+//! stays; a unit-variant enum (a string), a scalar and a newtype over one keep
+//! their schema (R68-P0-L2; sidecar of `operation`, `use super::*` semantics).
 
 use std::collections::{HashMap, HashSet};
 
@@ -65,6 +65,14 @@ fn shape_of(sig_src: &str, name: &str, definitions: &[(&str, &str)]) -> Shape {
 const SESSION: (&str, &str) = ("Session", "pub struct Session { pub id: u32 }");
 const ROLE: (&str, &str) = ("Role", "pub enum Role { Admin, User }");
 const EVENT: (&str, &str) = ("Event", "pub enum Event { Login(u32), Logout }");
+const USER_ID: (&str, &str) = ("UserId", "pub struct UserId(pub u64);");
+const SLUG: (&str, &str) = ("Slug", "#[serde(transparent)] pub struct Slug(Role);");
+const OWNED: (&str, &str) = ("Owned", "pub struct Owned(Session);");
+// Two same-named declarations: the bare ident `Status` aliases the enum, and
+// `b::Status` is the struct (the scoped keys tell them apart).
+const STATUS: (&str, &str) = ("Status", "pub enum Status { Active, Inactive }");
+const A_STATUS: (&str, &str) = ("a::Status", "pub enum Status { Active, Inactive }");
+const B_STATUS: (&str, &str) = ("b::Status", "pub struct Status { pub id: u32 }");
 
 #[rstest]
 #[case::custom_struct_is_placeholder("fn get(session: Session) -> String", &[SESSION], Shape::Placeholder)]
@@ -73,6 +81,11 @@ const EVENT: (&str, &str) = ("Event", "pub enum Event { Login(u32), Logout }");
 #[case::vec_is_placeholder("fn get(session: Vec<u32>) -> String", &[], Shape::Placeholder)]
 #[case::scalar_is_kept("fn get(session: u32) -> String", &[], Shape::Integer)]
 #[case::unknown_type_is_placeholder("fn get(session: OrgCtx) -> String", &[], Shape::Placeholder)]
+#[case::newtype_over_scalar_is_ref("fn get(session: UserId) -> String", &[USER_ID], Shape::Ref)]
+#[case::transparent_over_unit_enum_is_ref("fn get(session: Slug) -> String", &[ROLE, SLUG], Shape::Ref)]
+#[case::newtype_over_struct_is_placeholder("fn get(session: Owned) -> String", &[SESSION, OWNED], Shape::Placeholder)]
+#[case::scoped_struct_is_not_the_bare_enum("fn get(session: b::Status) -> String", &[STATUS, A_STATUS, B_STATUS], Shape::Placeholder)]
+#[case::scoped_enum_is_ref("fn get(session: a::Status) -> String", &[STATUS, A_STATUS, B_STATUS], Shape::Ref)]
 fn bare_path_argument_keeps_only_segment_schemas(
     #[case] sig: &str,
     #[case] definitions: &[(&str, &str)],
