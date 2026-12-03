@@ -20,9 +20,10 @@ use bytes::Bytes;
 use rstest::rstest;
 use serde_json::{Value, json};
 use vespera_inprocess::{
-    DirectWriteResult, StreamOutcome, dispatch_from_bytes_async, dispatch_into_async,
-    dispatch_streaming_async, dispatch_streaming_with_header_async,
-    dispatch_streaming_with_outcome_async, register_app_named,
+    DirectWriteResult, RequestChunk, StreamOutcome, dispatch_bidirectional_streaming_with_header,
+    dispatch_from_bytes_async, dispatch_into_async, dispatch_streaming_async,
+    dispatch_streaming_with_header_async, dispatch_streaming_with_outcome_async,
+    register_app_named,
 };
 
 const APP: &str = "streaming_outcome";
@@ -198,6 +199,30 @@ async fn oversized_422_is_streamed_unhoisted_header_last() {
     assert_eq!(json["status"], 422);
     assert!(json.get("validation_errors").is_none(), "{json}");
     assert_eq!(streamed, BIG_422_LEN + 2);
+}
+
+/// The bidirectional header-first mode is the same contract: the oversized
+/// 422 streams in full and the header carries no `validation_errors`.
+#[tokio::test]
+async fn oversized_422_is_streamed_unhoisted_bidirectional() {
+    install();
+    let mut header = Vec::new();
+    let mut body = Vec::new();
+    let outcome = dispatch_bidirectional_streaming_with_header(
+        encode("GET", "/big422"),
+        || RequestChunk::End,
+        |c: &[u8]| {
+            body.extend_from_slice(c);
+            ControlFlow::Continue(())
+        },
+        |h: &[u8]| header.extend_from_slice(h),
+    )
+    .await;
+    assert_eq!(outcome, StreamOutcome::Complete);
+    let (json, _) = split(&header);
+    assert_eq!(json["status"], 422);
+    assert!(json.get("validation_errors").is_none(), "{json}");
+    assert_eq!(body.len(), BIG_422_LEN + 2, "prefix + rest delivered");
 }
 
 #[rstest]

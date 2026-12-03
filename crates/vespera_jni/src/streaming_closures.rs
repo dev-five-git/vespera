@@ -454,15 +454,21 @@ pub fn make_pull_closure(
         // the per-chunk frame would be pure overhead.
         let result: jni::errors::Result<RequestChunk> =
             with_cached_daemon_env_no_frame(&jvm, |env| {
-                let n = call_input_stream_read(env, &stream, &buf)?;
+                // The Java `read()` threw. Print its stack trace to System.err
+                // (`ExceptionDescribe` also clears the exception); the request
+                // body aborts either way.
+                let Ok(n) = call_input_stream_read(env, &stream, &buf) else {
+                    env.exception_describe();
+                    return Ok(RequestChunk::Error);
+                };
                 // A thrown `read()` must ABORT the request body so a truncated
                 // upload is rejected, and must never be misread as EOF
                 // (`n < 0`) or a chunk. Both paths of `call_input_stream_read`
                 // already report it as `Err(JavaException)` — jni 0.22's
                 // `call_method_unchecked` post-checks the exception like the
                 // checked `call_method` (see `call_object_arg_method`) — so the
-                // `?` above aborts (`RequestChunk::Error`) and the exception
-                // is scrubbed by `with_cached_daemon_env_no_frame`. This
+                // `Err` arm above aborts (`RequestChunk::Error`) after
+                // describing and clearing the exception. This
                 // check is defence in depth: should an `Ok(n)` ever arrive
                 // with an exception pending (a jni version whose unchecked
                 // call stops post-checking), `n` is garbage and is not

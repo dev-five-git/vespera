@@ -47,13 +47,18 @@ async fn park_until(body: Body, slot: usize, wait_second_pull: bool) -> &'static
     let (first_tx, first_rx) = oneshot::channel();
     tokio::spawn(async move {
         let mut body = body;
-        let _ = first_tx.send(body.frame().await.is_some());
+        let _ = first_tx.send(matches!(body.frame().await, Some(Ok(f)) if f.is_data()));
         release(slot).notified().await;
         drop(body);
     });
-    assert!(first_rx.await.unwrap(), "the first frame arrives");
+    assert!(
+        first_rx.await.unwrap(),
+        "the first frame is data, not an error"
+    );
     if wait_second_pull {
-        second_pull_started().notified().await;
+        tokio::time::timeout(Duration::from_secs(30), second_pull_started().notified())
+            .await
+            .expect("the producer made its second pull");
     }
     "parked"
 }
