@@ -239,11 +239,14 @@ class VesperaClientTest {
                 () -> client.post("/s").body("price: €", "text/plain; charset=ISO-8859-1"));
         assertTrue(unmappable.getMessage().contains("U+20AC at index 7"), unmappable.getMessage());
         assertTrue(unmappable.getMessage().contains("ISO-8859-1"), unmappable.getMessage());
+        assertTrue(unmappable.getMessage().contains("cannot encode it"), unmappable.getMessage());
 
         // A lone surrogate is not representable in ISO-8859-1 (UTF-8 keeps its U+FFFD rule).
         IllegalArgumentException lone = assertThrows(IllegalArgumentException.class,
                 () -> client.post("/s").body("a\ud800b", "text/plain; charset=ISO-8859-1"));
         assertTrue(lone.getMessage().contains("U+D800 at index 1"), lone.getMessage());
+        assertTrue(lone.getMessage().contains("is not a valid UTF-16 character"), lone.getMessage());
+        assertFalse(lone.getMessage().contains("cannot encode"), lone.getMessage());
 
         // Nothing was sent, and a representable text still encodes byte-exact.
         assertTrue(transport.requests.isEmpty());

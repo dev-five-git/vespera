@@ -38,10 +38,19 @@ class AsyncHeadContentLengthTest {
                     + "\"etag\":\"\\\"v1\\\"\",\"last-modified\":\"Wed, 21 Oct 2015 07:28:00 GMT\"},"
                     + "\"metadata\":{}}";
 
+    /** A Rust Content-Type Spring cannot parse ("json" has no type/subtype). */
+    private static final String RAW_HEADERS =
+            "{\"v\":1,\"status\":200,\"headers\":{\"content-type\":\"json\","
+                    + "\"etag\":\"\\\"v1\\\"\"},\"metadata\":{}}";
+
     /** The wire the axum HEAD handler produces (no body region) or a GET with an empty body. */
     private static byte[] wire(boolean withBody) {
-        byte[] header = HEADERS.getBytes(StandardCharsets.UTF_8);
-        byte[] body = withBody ? "hello".getBytes(StandardCharsets.UTF_8) : new byte[0];
+        return wire(HEADERS, withBody ? "hello" : "");
+    }
+
+    private static byte[] wire(String headers, String text) {
+        byte[] header = headers.getBytes(StandardCharsets.UTF_8);
+        byte[] body = text.getBytes(StandardCharsets.UTF_8);
         return ByteBuffer.allocate(4 + header.length + body.length)
                 .putInt(header.length).put(header).put(body).array();
     }
@@ -55,7 +64,8 @@ class AsyncHeadContentLengthTest {
             VesperaAsyncResponseBodyAdvice.markProxied(request, proxied);
             DeferredResult<Object> result = new DeferredResult<>();
             result.setResult(WireResponseWriter.buildAsyncResponseEntityFromWire(
-                    wire(kind.equals("body")), request.getMethod(), proxied));
+                    kind.equals("raw") ? wire(RAW_HEADERS, "") : wire(kind.equals("body")),
+                    request.getMethod(), proxied));
             return result;
         }
     }
@@ -73,6 +83,17 @@ class AsyncHeadContentLengthTest {
     void headWithValidatorsAndNoRustLengthSendsNoContentLength() throws Exception {
         MockHttpServletResponse response = call(request(HttpMethod.HEAD, "/doc/bare"));
         assertEquals(200, response.getStatus());
+        assertEquals("\"v1\"", response.getHeader("ETag"));
+        assertNull(response.getHeader("Content-Length"), "unknown length is not 0");
+        assertEquals("", response.getContentAsString());
+    }
+
+    /** The unparsable-Content-Type path defers the validators too (same no-length truth). */
+    @Test
+    void headWithAnUnparsableContentTypeSendsNoContentLength() throws Exception {
+        MockHttpServletResponse response = call(request(HttpMethod.HEAD, "/doc/raw"));
+        assertEquals(200, response.getStatus());
+        assertEquals("json", response.getHeader("Content-Type"));
         assertEquals("\"v1\"", response.getHeader("ETag"));
         assertNull(response.getHeader("Content-Length"), "unknown length is not 0");
         assertEquals("", response.getContentAsString());

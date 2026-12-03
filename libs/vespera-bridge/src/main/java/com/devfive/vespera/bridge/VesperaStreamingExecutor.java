@@ -38,7 +38,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * time out after {@value #KEEP_ALIVE_SECONDS} s; all are
  * daemon threads named {@code vespera-streaming-N}. {@link #close()} (called
  * by Spring when the context closes) stops accepting streams and lets the
- * running ones finish.
+ * running and queued ones finish.
  */
 public final class VesperaStreamingExecutor implements AutoCloseable {
 
