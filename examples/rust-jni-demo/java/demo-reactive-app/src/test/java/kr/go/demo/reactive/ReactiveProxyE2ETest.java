@@ -322,8 +322,10 @@ class ReactiveProxyE2ETest {
                 HttpResponse.BodyHandlers.ofInputStream());
         assertEquals(200, response.statusCode());
         assertEquals("text/event-stream", response.headers().firstValue("content-type").orElseThrow());
-        try (BufferedReader lines = new BufferedReader(
-                new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+        // The stream itself is the resource: closing the BufferedReader would wait on the
+        // reader lock held by a stalled readLine (see readLine), so close the body directly.
+        try (InputStream body = response.body()) {
+            BufferedReader lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
             assertEquals("data: event-0", readLine(lines));
             // Measured from the first event, not from the request: a cold runner may take
             // long to start the stream, but a buffered response would deliver all three
@@ -347,8 +349,10 @@ class ReactiveProxyE2ETest {
                 HttpResponse.BodyHandlers.ofInputStream());
         assertEquals(200, response.statusCode());
         assertEquals("text/event-stream", response.headers().firstValue("content-type").orElseThrow());
-        try (BufferedReader lines = new BufferedReader(
-                new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+        // The stream itself is the resource: closing the BufferedReader would wait on the
+        // reader lock held by a stalled readLine (see readLine), so close the body directly.
+        try (InputStream body = response.body()) {
+            BufferedReader lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
             assertEquals("data: event-0", readLine(lines));
             // Same timing check as eventStreamArrivesIncrementally: a buffered response
             // would deliver all three events together (the handler spaces them 300 ms apart).

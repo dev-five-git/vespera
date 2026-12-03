@@ -34,8 +34,11 @@ final class BundledNativeIndex {
 
     /**
      * The JVM {@code os.arch} values the bridge loader looks up; the same set
-     * the Gradle plugin accepts for {@code targets} keys
-     * ({@code NativePlatform.LOADER_ARCHES}). Keep the two in step.
+     * the Gradle plugin accepts for {@code targets} keys (the plugin's private
+     * {@code NativePlatform} allowlist, not importable from here). The two lists
+     * are kept in step by hand: {@code BundledNativeIndexTest}'s probe-coverage
+     * test spells out a copy of the plugin's list and checks every entry here
+     * is probed.
      */
     private static final List<String> LOADER_ARCHES = List.of(
             "x86_64", "aarch64", "x86", "arm", "riscv64", "ppc64le", "ppc64", "s390x",

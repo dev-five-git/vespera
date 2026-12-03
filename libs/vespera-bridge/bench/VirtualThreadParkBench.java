@@ -206,6 +206,9 @@ public final class VirtualThreadParkBench {
         for (Samples s : perThread) {
             total += s.n;
         }
+        if (total == 0) {
+            throw new IllegalStateException("no completed ops: the cell measured nothing");
+        }
         long[] all = new long[total];
         int k = 0;
         for (Samples s : perThread) {
