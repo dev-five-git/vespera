@@ -124,8 +124,10 @@ pub(super) fn truncate_reflected_value(value: &str) -> std::borrow::Cow<'_, str>
 /// `WrongFieldType` and `InvalidEnumValue` carry the form name the server
 /// declares (`#[form_data(name = "...")]`) of a field the derive matched by
 /// exact name, so they are escaped but never shortened: the envelope must name
-/// the field the client has to send. `FieldTooLarge` and `RequestTooLarge` can
-/// carry a part name no field matched, so they stay bounded.
+/// the field the client has to send. `FieldTooLarge` is raised only for such a
+/// matched field (its size limit), so it is declared too. `RequestTooLarge` is
+/// raised while reading whichever part crossed the aggregate cap, so it can
+/// carry a client-chosen name and stays bounded.
 pub(super) const MAX_REFLECTED_FIELD_NAME_CHARS: usize = 64;
 
 /// Whether [`write_printable`] escapes `c`: control characters, the line and
@@ -268,7 +270,7 @@ impl fmt::Display for TypedMultipartError {
                 write!(
                     f,
                     "Field `{}` exceeds size limit of {limit_bytes} bytes",
-                    Reflected(field_name)
+                    Printable(field_name)
                 )
             }
             Self::RequestTooLarge {
@@ -334,8 +336,8 @@ impl TypedMultipartError {
     }
 
     /// Whether [`Self::field_name`] is the form name the server declares
-    /// (`MissingField`, `DuplicateField`, `WrongFieldType`, `InvalidEnumValue`:
-    /// matched fields) rather than a client-chosen part name.
+    /// (`MissingField`, `DuplicateField`, `WrongFieldType`, `InvalidEnumValue`,
+    /// `FieldTooLarge`: matched fields) rather than a client-chosen part name.
     fn field_name_is_declared(&self) -> bool {
         matches!(
             self,
@@ -343,6 +345,7 @@ impl TypedMultipartError {
                 | Self::DuplicateField { .. }
                 | Self::WrongFieldType { .. }
                 | Self::InvalidEnumValue { .. }
+                | Self::FieldTooLarge { .. }
         )
     }
 
@@ -554,6 +557,10 @@ mod tests {
         source: "invalid digit".to_owned(),
     })]
     #[case::invalid_enum(TypedMultipartError::invalid_enum_value(long_name(), "bad"))]
+    #[case::field_too_large(TypedMultipartError::FieldTooLarge {
+        field_name: long_name(),
+        limit_bytes: 8,
+    })]
     fn declared_field_name_is_never_truncated(#[case] error: TypedMultipartError) {
         let name = long_name();
         assert_eq!(name.chars().count(), 70);
