@@ -314,7 +314,10 @@ fn top_level_key_is_workspace(key: &str) -> bool {
 /// removed: a `[workspace]` line inside such a string is text, not a table.
 /// `open` carries an unterminated delimiter across lines. A delimiter opens
 /// nothing inside a single-line string (`"..."` / `'...'`) or after a `#` (a
-/// comment): `description = "don't '''"` does not open a string.
+/// comment): `description = "don't '''"` does not open a string. The text of a
+/// single-line string is kept (keys are read from it) with its `[`, `]` and `#`
+/// blanked, so brackets or a `#` inside a value never change the depth or cut
+/// the line short.
 fn code_of_line(line: &str, open: &mut Option<&'static str>) -> String {
     const MULTI_LINE: [&str; 2] = ["\"\"\"", "'''"];
     let mut code = String::new();
@@ -346,7 +349,15 @@ fn code_of_line(line: &str, open: &mut Option<&'static str>) -> String {
             continue;
         }
         let after = after_single_line_string(tail);
-        code.push_str(&tail[..tail.len() - after.len()]);
+        // Keep the string (its keys are read by the caller) but blank the
+        // characters that would change the bracket depth or open a comment.
+        code.extend(tail[..tail.len() - after.len()].chars().map(|ch| {
+            if matches!(ch, '[' | ']' | '#') {
+                ' '
+            } else {
+                ch
+            }
+        }));
         rest = after;
     }
 }
@@ -586,6 +597,21 @@ mod tests {
     #[case::array_continuation_header_shape("a = [\n  [workspace],\n]\n[package]", false)]
     #[case::array_closed_then_header("a = [\n  1,\n]\n[workspace]", true)]
     #[case::nested_array_depth("a = [[1], [\n 2]]\n[workspace]", true)]
+    // R69-MR6-L1: brackets and `#` inside a single-line string are text.
+    #[case::bracket_open_in_string(
+        "[package]\ndescription = \"parses [config\"\n[workspace]\nmembers = [\"crates/*\"]",
+        true
+    )]
+    #[case::bracket_close_in_string("[package]\ndescription = \"a ] b\"\n[workspace]", true)]
+    #[case::bracket_in_string_then_header(
+        "[package]\ndescription = \"see [docs\"\n[workspace]",
+        true
+    )]
+    #[case::hash_in_array_string("a = [\"x#y\", \"z\"]\n[workspace]", true)]
+    #[case::hash_in_array_string_then_bracket("a = [\"x#y\", [\n 1]]\n[workspace]", true)]
+    #[case::bracket_in_literal_string("[package]\nd = '[x'\n[workspace]", true)]
+    #[case::bracket_in_string_key("\"a[b\" = 1\n[workspace]", true)]
+    #[case::multiline_string_open_bracket("d = \"\"\"[\n\"\"\"\n[workspace]", true)]
     fn declares_workspace_is_line_anchored(#[case] toml: &str, #[case] expected: bool) {
         assert_eq!(declares_workspace(toml), expected);
     }

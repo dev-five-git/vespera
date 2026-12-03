@@ -1,6 +1,8 @@
 //! Parallel worker plumbing of the path jobs.
 
-use crate::openapi_generator::paths::{PARALLEL_THRESHOLD, parallel_filter_map_on};
+use crate::openapi_generator::paths::{
+    OperationBuilder, PARALLEL_THRESHOLD, RouteJob, parallel_filter_map_on, run_route_jobs_parallel,
+};
 
 /// R32-MR3-01: a parallel worker reads the call-site module its caller read
 /// (a worker's own span has no file), so the parallel and the sequential path
@@ -44,5 +46,47 @@ fn parallel_worker_error_is_rebuilt_for_compile_error() {
     };
     let error = parallel_filter_map_on(&jobs, &failing, 2).expect_err("the worker error");
     assert_eq!(error.to_string(), "worker boom");
+    let _ = error.to_compile_error();
+}
+
+/// R69-MR3-L2: a worker's error is rebuilt after the fan-out, which drops its
+/// span; the message names the handler and its file so a 17+-route build still
+/// says which route was rejected.
+#[test]
+fn parallel_route_error_names_its_handler() {
+    let routes: Vec<crate::metadata::RouteMetadata> = (0..=PARALLEL_THRESHOLD)
+        .map(|n| {
+            let name = if n == 9 {
+                "rejected_handler".to_string()
+            } else {
+                format!("handler_{n}")
+            };
+            serde_json::from_value(serde_json::json!({
+                "method": "get", "path": format!("/{name}"), "function_name": name,
+                "module_path": "routes::x", "file_path": "src/routes/x.rs",
+            }))
+            .expect("route metadata")
+        })
+        .collect();
+    let jobs: Vec<RouteJob<'_>> = routes
+        .iter()
+        .enumerate()
+        .map(|(idx, route)| (idx, route, "fn handler()"))
+        .collect();
+    let build: &OperationBuilder<'_> = &|route, _sig| {
+        if route.function_name == "rejected_handler" {
+            Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "return type cannot carry the declared status",
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let error = run_route_jobs_parallel(&jobs, build).expect_err("the rejected route");
+    let message = error.to_string();
+    assert!(message.contains("return type cannot carry the declared status"));
+    assert!(message.contains("`rejected_handler`"), "{message}");
+    assert!(message.contains("src/routes/x.rs"), "{message}");
     let _ = error.to_compile_error();
 }
