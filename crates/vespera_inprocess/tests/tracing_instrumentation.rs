@@ -613,7 +613,7 @@ fn error_wire_events_by_status_outside_a_dispatch() {
             ),
             (
                 Level::WARN,
-                "vespera dispatch: runtime unavailable".to_owned()
+                "vespera dispatch: service unavailable".to_owned()
             ),
             (
                 Level::WARN,
