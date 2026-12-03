@@ -16,6 +16,8 @@ use super::seaorm::{
 use super::type_utils;
 use crate::parser::extract_default;
 
+mod instant;
+
 /// Generate `#[serde(default = "...")]` and `#[schema(default = "...")]` attributes
 /// from `#[sea_orm(default_value = ...)]` or `#[sea_orm(primary_key)]` on source fields.
 ///
@@ -108,6 +110,15 @@ pub(super) fn generate_sea_orm_default_attrs_in(
     match &default_value {
         // Literal default (e.g., "42", "draft", "0.7")
         Some(value) if !is_sql_function_default(value) => {
+            // No serde default can be generated for a non-primitive type, so
+            // the literal is not advertised either: an OpenAPI default for a
+            // field serde still requires (a missing key is a 422) was a lie
+            // (R20-L1, round 20). Checked first: the documented-vs-literal
+            // refusal below names a default serde fills, which is not the case
+            // here (R69-SMB1-L1).
+            if !is_parseable_type(original_ty, source_module) {
+                return (quote! {}, quote! {});
+            }
             // The serde default is this literal, so an unconditional documented
             // value that differs would advertise a default serde does not fill
             // (R65-SMD-L1): a compile error at the field, and no serde default.
@@ -127,14 +138,6 @@ pub(super) fn generate_sea_orm_default_attrs_in(
                 return (quote! {}, quote! {});
             }
             let schema_default_attr = quote! { #[schema(default = #value)] };
-
-            // No serde default can be generated for a non-primitive type, so
-            // the literal is not advertised either: an OpenAPI default for a
-            // field serde still requires (a missing key is a 422) was a lie
-            // (R20-L1, round 20).
-            if !is_parseable_type(original_ty, source_module) {
-                return (quote! {}, quote! {});
-            }
 
             let fn_name = default_fn_name(struct_name, field_name);
             let fn_ident = syn::Ident::new(&fn_name, proc_macro2::Span::call_site());
@@ -179,11 +182,13 @@ pub(super) fn generate_sea_orm_default_attrs_in(
             // documented value that differs is the same lie as in the literal
             // arm (R68-SMK-1); a machine-dependent value (`Local`, no text)
             // cannot be confirmed equal, so any documented value is refused.
+            // Two date-times naming one instant are one value (R69-SMB1-L2).
             let float = is_float_type(original_ty);
             if documented_default(original_attrs).is_some_and(|documented| {
-                !schema_default_str
-                    .as_deref()
-                    .is_some_and(|serde| same_default_literal(&documented, serde, float))
+                !schema_default_str.as_deref().is_some_and(|serde| {
+                    same_default_literal(&documented, serde, float)
+                        || instant::same_instant(&documented, serde)
+                })
             }) {
                 default_functions.push(
                     syn::Error::new_spanned(
@@ -589,3 +594,5 @@ mod tests_allow;
 mod tests_round59;
 #[cfg(test)]
 mod tests_round65;
+#[cfg(test)]
+mod tests_round69;
