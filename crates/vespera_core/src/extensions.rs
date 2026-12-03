@@ -45,7 +45,8 @@ where
 /// Reads the flattened entries: `x-*` keys are kept, every other key is
 /// skipped. A repeated `x-*` key is refused (`duplicate field`), as the
 /// Paths / Callback maps refuse one, and so is a repeated key inside an
-/// `x-*` value: each value is read as [`StrictValue`], as an Operation's
+/// `x-*` value (except a repeated `$ref`, which keeps the last value, see
+/// [`StrictValue`]): each value is read as [`StrictValue`], as an Operation's
 /// buffered extensions are. The flattened input still carries every entry
 /// (serde's flatten buffer keeps repeats), so the check is exact.
 pub fn deserialize<'de, D>(deserializer: D) -> Result<Extensions, D::Error>
@@ -84,7 +85,8 @@ impl<'de> Visitor<'de> for ExtensionsVisitor {
 /// `deserialize_with` for `Components.links`: each Link Object is read as a
 /// [`StrictValue`], so a key repeated at any depth is refused (`duplicate
 /// field`) as an inline-only object refuses one, instead of the last
-/// duplicate being kept by a plain `serde_json::Value`.
+/// duplicate being kept by a plain `serde_json::Value` (a repeated `$ref` is
+/// kept as the last value, as `StrictValue` reads every object).
 pub fn refuse_duplicate_link_keys<'de, D>(
     deserializer: D,
 ) -> Result<Option<BTreeMap<String, serde_json::Value>>, D::Error>

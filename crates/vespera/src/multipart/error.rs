@@ -120,10 +120,12 @@ pub(super) fn truncate_reflected_value(value: &str) -> std::borrow::Cow<'_, str>
 /// Maximum characters of a reflected, client-chosen part name echoed back in
 /// an error message or the envelope `path` (longer names end in `…`).
 ///
-/// Only client-supplied names are bounded. `MissingField` and `DuplicateField`
-/// carry the form name the server declares (`#[form_data(name = "...")]`), so
-/// they are escaped but never shortened: the envelope must name the field the
-/// client has to send.
+/// Only client-supplied names are bounded. `MissingField`, `DuplicateField`,
+/// `WrongFieldType` and `InvalidEnumValue` carry the form name the server
+/// declares (`#[form_data(name = "...")]`) of a field the derive matched by
+/// exact name, so they are escaped but never shortened: the envelope must name
+/// the field the client has to send. `FieldTooLarge` and `RequestTooLarge` can
+/// carry a part name no field matched, so they stay bounded.
 pub(super) const MAX_REFLECTED_FIELD_NAME_CHARS: usize = 64;
 
 /// Whether [`write_printable`] escapes `c`: control characters, the line and
@@ -239,7 +241,7 @@ impl fmt::Display for TypedMultipartError {
                 write!(
                     f,
                     "Wrong type for field `{}` (expected {wanted}): {}",
-                    Reflected(field_name),
+                    Printable(field_name),
                     // May quote the (bounded) client value, e.g. a bad bool.
                     Printable(source)
                 )
@@ -255,7 +257,7 @@ impl fmt::Display for TypedMultipartError {
                     f,
                     "Invalid enum value `{}` for field `{}`",
                     Printable(&truncate_reflected_value(value)),
-                    Reflected(field_name)
+                    Printable(field_name)
                 )
             }
             Self::NamelessField => write!(f, "Encountered a field without a name"),
@@ -332,11 +334,15 @@ impl TypedMultipartError {
     }
 
     /// Whether [`Self::field_name`] is the form name the server declares
-    /// (`MissingField`, `DuplicateField`) rather than a client-chosen part name.
+    /// (`MissingField`, `DuplicateField`, `WrongFieldType`, `InvalidEnumValue`:
+    /// matched fields) rather than a client-chosen part name.
     fn field_name_is_declared(&self) -> bool {
         matches!(
             self,
-            Self::MissingField { .. } | Self::DuplicateField { .. }
+            Self::MissingField { .. }
+                | Self::DuplicateField { .. }
+                | Self::WrongFieldType { .. }
+                | Self::InvalidEnumValue { .. }
         )
     }
 
@@ -542,6 +548,12 @@ mod tests {
     #[rstest::rstest]
     #[case::missing(TypedMultipartError::MissingField { field_name: long_name() })]
     #[case::duplicate(TypedMultipartError::DuplicateField { field_name: long_name() })]
+    #[case::wrong_type(TypedMultipartError::WrongFieldType {
+        field_name: long_name(),
+        wanted: std::borrow::Cow::Borrowed("u32"),
+        source: "invalid digit".to_owned(),
+    })]
+    #[case::invalid_enum(TypedMultipartError::invalid_enum_value(long_name(), "bad"))]
     fn declared_field_name_is_never_truncated(#[case] error: TypedMultipartError) {
         let name = long_name();
         assert_eq!(name.chars().count(), 70);
