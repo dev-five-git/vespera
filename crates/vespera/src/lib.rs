@@ -193,8 +193,10 @@ pub mod cron;
 #[cfg_attr(docsrs, doc(cfg(feature = "cron")))]
 pub use tokio;
 
-// `tracing` alone (no `cron`, no `inprocess`) has nothing to instrument in this
-// crate; mark the optional dependency used so the build stays warning-free.
+// Keeps the optional `tracing` dependency referenced when `cron` is off. The
+// `cron` diagnostics are the other `tracing` users here; the `multipart` error
+// reporting (default feature) also calls `::tracing` directly, so with that
+// feature enabled this line is redundant but harmless.
 #[cfg(all(feature = "tracing", not(feature = "cron")))]
 use tracing as _;
 
