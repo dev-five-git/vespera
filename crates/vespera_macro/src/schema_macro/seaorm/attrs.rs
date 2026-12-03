@@ -1,3 +1,7 @@
+use syn::parse::Parser;
+
+use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
+
 /// One `key` / `key = value` entry of a `#[sea_orm(...)]` attribute.
 struct SeaOrmEntry {
     key: String,
@@ -9,11 +13,22 @@ struct SeaOrmEntry {
 /// `0.5`, a string containing commas). A list entry (`key(..)`) is recorded
 /// by its key with no value, so it reads as present (`primary_key(..)` is a
 /// primary key); its arguments are not parsed. A malformed attribute
-/// contributes the entries parsed before the error.
+/// contributes the entries parsed before the error. A `cfg_attr(p, sea_orm(..))`
+/// counts unless `p` is statically false (R68-SM4-L2: rustc applies it in
+/// every build where `p` holds, as serde's `cfg_attr` paths are read).
 fn sea_orm_entries(attrs: &[syn::Attribute]) -> Vec<SeaOrmEntry> {
     let mut entries = Vec::new();
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("sea_orm")) {
-        let _ = attr.parse_nested_meta(|meta| {
+    let metas = attrs.iter().map(|attr| attr.meta.clone()).chain(
+        cfg_attr_metas(attrs)
+            .into_iter()
+            .filter(|(predicate, _)| !statically_false(predicate))
+            .map(|(_, meta)| meta),
+    );
+    for list in metas
+        .filter(|meta| meta.path().is_ident("sea_orm"))
+        .filter_map(|meta| meta.require_list().ok().map(|list| list.tokens.clone()))
+    {
+        let _ = syn::meta::parser(|meta| {
             let key = meta
                 .path
                 .get_ident()
@@ -30,7 +45,8 @@ fn sea_orm_entries(attrs: &[syn::Attribute]) -> Vec<SeaOrmEntry> {
             };
             entries.push(SeaOrmEntry { key, value });
             Ok(())
-        });
+        })
+        .parse2(list);
     }
     entries
 }

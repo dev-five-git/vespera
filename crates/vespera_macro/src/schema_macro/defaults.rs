@@ -175,6 +175,26 @@ pub(super) fn generate_sea_orm_default_attrs_in(
                 return (quote! {}, quote! {});
             };
 
+            // The serde default is this type's value (epoch / zero), so a
+            // documented value that differs is the same lie as in the literal
+            // arm (R68-SMK-1); a machine-dependent value (`Local`, no text)
+            // cannot be confirmed equal, so any documented value is refused.
+            let float = is_float_type(original_ty);
+            if documented_default(original_attrs).is_some_and(|documented| {
+                !schema_default_str
+                    .as_deref()
+                    .is_some_and(|serde| same_default_literal(&documented, serde, float))
+            }) {
+                default_functions.push(
+                    syn::Error::new_spanned(
+                        original_ty,
+                        "schema_type!: this field's `#[schema(default)]` value differs from the default serde fills for its SeaORM default (`default_value` / `primary_key`): make them equal",
+                    )
+                    .to_compile_error(),
+                );
+                return (quote! {}, quote! {});
+            }
+
             // A machine-dependent value (`Local`) advertises no OpenAPI
             // default, but the bare `#[schema(default)]` marker still tells
             // the DTO's `#[derive(Schema)]` the serde default is deliberate
@@ -200,9 +220,6 @@ pub(super) fn generate_sea_orm_default_attrs_in(
     }
 }
 
-/// The value an unconditional `#[schema(default = X)]` of a field documents, as
-/// text: a string literal's value, else the expression's tokens. `None` without
-/// one (a bare `#[schema(default)]` documents the serde default instead).
 /// Whether the documented and the SeaORM literal name one value (R67-SM1-L1):
 /// equal text, or, for a float field, two numbers equal as f64 (`5.0` = `5`,
 /// `0.70` = `0.7`, `1e3` = `1000`). A string or integer field compares as written.
@@ -220,6 +237,9 @@ fn is_float_type(ty: &syn::Type) -> bool {
     matches!(ty, syn::Type::Path(path) if path.path.is_ident("f32") || path.path.is_ident("f64"))
 }
 
+/// The value an unconditional `#[schema(default = X)]` of a field documents, as
+/// text: a string literal's value, else the expression's tokens. `None` without
+/// one (a bare `#[schema(default)]` documents the serde default instead).
 fn documented_default(attrs: &[syn::Attribute]) -> Option<String> {
     attrs
         .iter()

@@ -31,10 +31,12 @@ pub(super) struct Emitted<'a> {
     pub field_mappings: &'a [FieldMapping],
 }
 
-/// The source names of the emitted fields (`#[cfg]` twins share one).
+/// The source names of the emitted fields (`#[cfg]` twins share one). A
+/// `#[cfg]`-removed field is not emitted, so its name is none (R68-SM2-L1).
 pub(super) fn emitted_source_names(field_mappings: &[FieldMapping]) -> HashSet<String> {
     field_mappings
         .iter()
+        .filter(|mapping| !mapping.removed)
         .map(|mapping| strip_raw_prefix_owned(mapping.source_ident.to_string()))
         .collect()
 }

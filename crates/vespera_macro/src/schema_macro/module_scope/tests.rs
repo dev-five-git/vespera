@@ -348,6 +348,25 @@ fn unknown_name_without_sea_orm_glob_falls_back_to_module() {
     );
 }
 
+/// R68-SM3-L1: a `pub(self)` item is not glob-imported (the importer cannot
+/// read it), so the later glob's `pub` `Mystery` is the one the name means.
+#[test]
+fn glob_skips_a_restricted_name_the_importer_cannot_read() {
+    let (_dir, _guard) = temp_crate(&[
+        ("shared.rs", "pub(self) struct Mystery;"),
+        ("other.rs", "pub struct Mystery;"),
+        ("models.rs", "pub mod memo;"),
+        (
+            "models/memo.rs",
+            "use crate::shared::*;\nuse crate::other::*;\n",
+        ),
+    ]);
+    assert_eq!(
+        resolve_name(&["Mystery".to_string()], &segs("crate::models::memo")),
+        Resolved::Path(segs("crate::other::Mystery"))
+    );
+}
+
 /// Inside the glob module's own subtree, its private names are visible.
 #[test]
 fn glob_private_names_are_visible_to_descendants() {

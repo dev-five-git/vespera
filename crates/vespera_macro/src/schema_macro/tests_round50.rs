@@ -45,7 +45,8 @@ fn extern_crate_alias_is_an_import_of_its_crate() {
     assert_eq!(scope.imports.get("me"), Some(&vec!["crate".to_string()]));
     assert!(!scope.imports.contains_key("serde"), "{:?}", scope.imports);
     assert!(!scope.imports.contains_key("_"), "{:?}", scope.imports);
-    assert!(scope.private.contains("sj"), "{:?}", scope.private);
+    // Private to `models::user`: a glob of another module cannot bring it in.
+    assert!(!scope.item_readable_from("sj", Some(&segments("crate::other"))));
 }
 
 /// R50-SM3-L1: a field typed through an `extern crate` alias of its source
