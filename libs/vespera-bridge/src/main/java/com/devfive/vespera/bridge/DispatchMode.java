@@ -61,11 +61,11 @@ public enum DispatchMode {
      * Works correctly for every payload size (small requests are
      * processed as a single chunk).  Selected by
      * {@link SmartDispatchModeResolver} (the autoconfigured default
-     * since 0.2.0) for large or unknown-length bodies, and
-     * unconditionally by the conservative opt-out
-     * {@link BidirectionalStreamingDispatchModeResolver}
+     * since 0.2.0) for large or unknown-length bodies, and by the
+     * conservative opt-out {@link BidirectionalStreamingDispatchModeResolver}
      * ({@code vespera.bridge.dispatch-mode=bidirectional-streaming},
-     * pre-0.2.0 default).
+     * pre-0.2.0 default) for every request that may carry a body (provably
+     * bodyless requests take {@link #STREAMING}).
      */
     BIDIRECTIONAL_STREAMING,
 

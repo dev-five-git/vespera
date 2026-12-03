@@ -9,6 +9,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -63,6 +64,7 @@ class BufferedResponseCapIsolatedTest extends AbstractVesperaHttpIntegrationTest
     private HttpResponse<String> get(String path, DispatchMode mode) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .header(MODE_HEADER, mode.name())
+                .timeout(Duration.ofSeconds(30))
                 .GET()
                 .build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());

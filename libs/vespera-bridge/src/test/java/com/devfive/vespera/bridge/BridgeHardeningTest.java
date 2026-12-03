@@ -127,6 +127,27 @@ class BridgeHardeningTest {
         assertNull(pendingResponseCap(), "an explicit native environment value is left alone");
     }
 
+    /**
+     * R68-J3-L1: a malformed or blank {@code vespera.limits.maxBufferedResponseBytes}
+     * is ignored by the native reader (WARN + default), so it must not count as
+     * configured: the Spring cap is still forwarded, as for an absent property.
+     */
+    @Test
+    void malformedOrBlankNativeCapSysPropIsIgnoredSoTheBridgeCapIsStillForwarded() throws Exception {
+        long bridgeCap = VesperaProxyController.DEFAULT_MAX_BUFFERED_RESPONSE_BYTES;
+        for (String sysProp : new String[] {"64MB", "", "   "}) {
+            clearPendingResponseCap();
+            System.setProperty("vespera.limits.maxBufferedResponseBytes", sysProp);
+            try {
+                new VesperaBridgeProperties.Native().apply(bridgeCap, name -> null);
+            } finally {
+                System.clearProperty("vespera.limits.maxBufferedResponseBytes");
+            }
+            assertEquals(bridgeCap, pendingResponseCap(),
+                    "a sysprop='" + sysProp + "' that the native reader ignores is not explicit");
+        }
+    }
+
     @Test
     void javaPostCheckIsDroppedOnceTheNativeCapIsAtLeastAsStrict() {
         VesperaNativeConfig.Knob knob = VesperaNativeConfig.MAX_BUFFERED_RESPONSE_BYTES;

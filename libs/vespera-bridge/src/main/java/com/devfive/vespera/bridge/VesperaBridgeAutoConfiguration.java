@@ -234,7 +234,12 @@ public class VesperaBridgeAutoConfiguration {
                 // an admitted completion is not answered 503 for capacity: the
                 // permit is released inside the pool task, so a completion can
                 // still hit a full pool in that instant and is then built on
-                // the completing thread (AsyncProxyResponses.buildOn).
+                // the completing thread (AsyncProxyResponses.buildOn). That
+                // fallback is the one accepted exception to "no heavy work on
+                // Tokio workers": it runs only for a completion the pool refused
+                // after admission, and it is the cheap wire-header decode with a
+                // zero-copy body view (the body bytes are not copied), never the
+                // handler or a body copy.
                 new ThreadPoolExecutor.AbortPolicy()));
     }
 

@@ -1,5 +1,7 @@
 package com.devfive.vespera.bridge;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.context.request.async.DeferredResult;
@@ -25,6 +27,8 @@ import java.util.function.Supplier;
  * each is unit-testable without a live JNI dispatch.
  */
 final class AsyncProxyResponses {
+
+    private static final Logger LOG = LoggerFactory.getLogger(AsyncProxyResponses.class);
 
     private AsyncProxyResponses() {}
 
@@ -114,15 +118,17 @@ final class AsyncProxyResponses {
     }
 
     /**
-     * Build the response on {@code executor}; when it refuses the task (a custom
-     * executor with no admission capacity) build it on the calling thread instead,
-     * so an executed Rust response is never answered with a {@code 503}.
+     * Build the response on {@code executor}; when the executor throws before the
+     * task has claimed the build (a refusal, or an Error such as a failed thread
+     * start, after which the task was never enqueued) build it on the calling
+     * thread instead, so an executed Rust response is never answered with a
+     * {@code 503} or a {@code 500}.
      */
     private static void buildOn(Executor executor, Supplier<ResponseEntity<?>> build,
             BiConsumer<ResponseEntity<?>, Throwable> done) {
         // Exactly one path runs the build: the task and this caller both try to
-        // claim it, so a throw from execute() after the task was queued can
-        // never build (and release the permit) a second time.
+        // claim it, so a throw from execute() after the task was queued (or run
+        // inline) can never build (and release the permit) a second time.
         AtomicBoolean claimed = new AtomicBoolean();
         try {
             executor.execute(() -> {
@@ -130,13 +136,15 @@ final class AsyncProxyResponses {
                     buildThenDone(build, done);
                 }
             });
-        } catch (Throwable refused) {
+        } catch (Throwable thrown) {
             if (claimed.compareAndSet(false, true)) {
-                if (refused instanceof RejectedExecutionException) {
-                    buildThenDone(build, done);
-                } else {
-                    done.accept(null, refused);
-                }
+                buildThenDone(build, done);
+            } else {
+                // The task already ran and reported (an inline executor, or a queued
+                // task another thread took): nothing is rebuilt, but the throw is
+                // logged rather than dropped.
+                LOG.error("vespera: async response executor threw after accepting the response",
+                        thrown);
             }
         }
     }
@@ -158,7 +166,12 @@ final class AsyncProxyResponses {
         done.accept(built, null);
     }
 
-    /** Settles the result (unless the request already ended) and releases the admitted permit. */
+    /**
+     * Settles the result (unless the request already ended) and releases the admitted
+     * permit. It runs on the completing thread, and inside {@code execute} for an inline
+     * executor, so a failure here must not escape to a caller that drops it: it is logged
+     * with the request id, and a result still unsettled answers {@code 500}.
+     */
     private static void finish(DeferredResult<ResponseEntity<?>> result, ProxyExchange exchange,
             ProxyServletResponse response, AtomicBoolean ended, AsyncAdmission admission,
             ResponseEntity<?> built, Throwable failure) {
@@ -166,6 +179,12 @@ final class AsyncProxyResponses {
             if (!ended.get()) {
                 settle(result, exchange, response, built, failure);
             }
+        } catch (Throwable settleFailure) {
+            ProxyExchange.withMdc(exchange.requestId, () -> {
+                LOG.error("vespera: settling the async response failed", settleFailure);
+                return null;
+            });
+            result.setResult(ProxyErrors.entity(500, "vespera: async response failed"));
         } finally {
             admission.release();
         }
