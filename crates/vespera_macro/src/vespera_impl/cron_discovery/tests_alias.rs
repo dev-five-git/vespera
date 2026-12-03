@@ -506,6 +506,25 @@ fn cfg_gated_use_items_decide_the_bare_cron_by_their_gate(
     r#"use other::{self as o}; #[o::cron("1 * * * * *")] pub async fn tick() {}"#,
     &[]
 )]
+// R66-MR5-L1: with no `--extern` list an explicit `use v::cron;` through a
+// vespera alias (its own or inherited) is vespera's `cron`, as `use v::cron as
+// job;` already is.
+#[case::explicit_import_through_a_self_rename_of_the_crate(
+    r#"use vespera::{self as v}; use v::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::explicit_import_through_an_inherited_crate_alias(
+    r#"use vespera as v; mod jobs { use super::v; use v::cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::explicit_import_through_an_inherited_self_rename(
+    r#"use vespera::{self as v}; mod jobs { use super::v; use v::cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::explicit_import_of_a_foreign_crate_stays_foreign(
+    r#"use other::cron; #[cron("1 * * * * *")] pub async fn tick() {}"#,
+    &[]
+)]
 fn renamed_cron_import_through_a_crate_alias(
     #[case] source: &str,
     #[case] expected_jobs: &[(&str, &str, &str)],

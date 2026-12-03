@@ -926,6 +926,9 @@ pub fn verdict_hash(
 
 /// `metadata` without its test-only routes and schemas — what the OpenAPI
 /// document describes in every build.  Borrows when there is none.
+/// Documented limit (R66-MR1-L1): a `#[cfg(not(test))]` schema has no twin here.
+/// `cargo test` strips its derive, so the test build lacks that schema, and the
+/// source walk covers routes only; the two builds' documents can then differ.
 pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadata> {
     let mut scope = TestScope::current();
     let mut items = HashMap::new();

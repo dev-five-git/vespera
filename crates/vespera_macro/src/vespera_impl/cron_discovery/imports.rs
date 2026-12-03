@@ -115,6 +115,9 @@ struct CronRename {
     /// Whether `<root>` is another crate's as [`names_foreign_crate`] sees it
     /// in this module (an inherited alias of vespera looks foreign here too).
     foreign: bool,
+    /// Whether the import sits under an undecided `#[cfg]` (only an explicit
+    /// `cron` local name uses it, see [`CronImports::note_explicit_cron_path`]).
+    conditional: bool,
 }
 
 /// What the first segment of a `use` path is looked up in: the compiler's
@@ -210,28 +213,27 @@ impl CronImports {
         &self.path_globs
     }
 
-    /// Records a foreign-or-not explicit `cron` import, under an undecided gate
-    /// (`conditional`) or not.
-    fn note_explicit_foreign(&mut self, foreign: bool, conditional: bool) {
-        if conditional {
-            self.conditional_foreign |= foreign;
-        } else {
-            self.explicit_foreign |= foreign;
-        }
-    }
-
     /// Records an explicit `cron` import with a path root (`use <root>::cron;`,
-    /// `use <root>::job as cron;`) that is not another crate's directly. It is
-    /// stored as a rename whose local name is `cron`, so [`CronImports::inheriting`]
-    /// decides it by the root's alias state: a root that is an alias of another
-    /// crate is foreign (R65-MR5-L1). A root-less import binds nothing here.
-    fn note_explicit_cron_path(&mut self, root: Option<&syn::Ident>, depth: usize, foreign: bool) {
-        if let Some(root) = root.filter(|_| !foreign) {
+    /// `use <root>::job as cron;`). It is stored as a rename whose local name is
+    /// `cron`, and [`CronImports::inheriting`] decides it for every root by the
+    /// root's alias state, whatever the `--extern` list says: a root that is an
+    /// alias of the vespera crate (`use vespera::{self as v}; use v::cron;`, or
+    /// inherited through `use super::v;`) is vespera's even though no `--extern`
+    /// list shows it (R65-MR5-L1, R66-MR5-L1). A root-less import binds nothing.
+    fn note_explicit_cron_path(
+        &mut self,
+        root: Option<&syn::Ident>,
+        depth: usize,
+        foreign: bool,
+        conditional: bool,
+    ) {
+        if let Some(root) = root {
             self.cron_renames.push(CronRename {
                 root: root.unraw().to_string(),
                 local: "cron".to_owned(),
                 deep: depth > 1,
                 foreign,
+                conditional,
             });
         }
     }
@@ -355,21 +357,26 @@ impl CronImports {
         // through one (`vespera::inner::cron`); any other root binds it unless it
         // is another crate's.
         for rename in &self.cron_renames {
-            let foreign_root =
-                rename.foreign || effective.foreign_crate_aliases.contains(&rename.root);
+            let vespera_path =
+                rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
+            // A vespera path is never foreign, whatever `--extern` or the no-extern
+            // heuristic says about its root (R66-MR5-L1).
+            let foreign_root = !vespera_path
+                && (rename.foreign || effective.foreign_crate_aliases.contains(&rename.root));
             if rename.local == "cron" {
                 // `use v::cron;` / `use v::job as cron;` is an explicit `cron`
                 // import (it shadows the globs), vespera's or another crate's by
-                // the same root test (R65-MR5-L1).
-                if foreign_root {
-                    effective.explicit_foreign = true;
-                } else {
+                // the same root test. A foreign one under an undecided gate only
+                // makes the bare form foreign when nothing else decides it.
+                if !foreign_root {
                     effective.explicit_vespera = true;
+                } else if rename.conditional {
+                    effective.conditional_foreign = true;
+                } else {
+                    effective.explicit_foreign = true;
                 }
                 continue;
             }
-            let vespera_path =
-                rename.root == "vespera" || effective.crate_aliases.contains(&rename.root);
             let is_cron = if vespera_path {
                 !rename.deep
             } else {
@@ -549,12 +556,10 @@ fn collect(
         // recorded as a `cron` rename and decided in `inheriting`, since an alias
         // of another crate inherited through `use super::v;` looks local here.
         syn::UseTree::Name(name) if name.ident.unraw() == "cron" => {
-            out.note_explicit_foreign(foreign, conditional);
-            out.note_explicit_cron_path(root, depth, foreign);
+            out.note_explicit_cron_path(root, depth, foreign, conditional);
         }
         syn::UseTree::Rename(rename) if rename.rename.unraw() == "cron" => {
-            out.note_explicit_foreign(foreign, conditional);
-            out.note_explicit_cron_path(root, depth, foreign);
+            out.note_explicit_cron_path(root, depth, foreign, conditional);
         }
         // `use <root>::cron as job;`: recorded for any path with a root, and
         // `inheriting` decides it (R51-MR5-L1, R53-MR5-L1), since an alias of
@@ -565,6 +570,7 @@ fn collect(
                 local: rename.rename.unraw().to_string(),
                 deep: depth > 1,
                 foreign,
+                conditional,
             });
         }
         // `use <root>::{self as v};`: the vespera crate under `v` when `<root>` is
