@@ -66,14 +66,14 @@ fn undersized_out_code(out_len: usize) -> Option<jint> {
 }
 
 /// Whether `[a0, a0+a_len)` and `[b0, b0+b_len)` overlap (addresses as
-/// `usize`).  Used to reject aliasing `in_buf` / `out_buf` direct-buffer
-/// ranges in [`Java_..._dispatchDirect0`] before creating a shared `&[u8]`
-/// and an exclusive `&mut [u8]` over them (SEC-1).  `saturating_add`
-/// keeps the bound arithmetic panic-free for any address.
+/// `usize`; empty ranges never do).  Used to reject aliasing `in_buf` /
+/// `out_buf` direct-buffer ranges in [`Java_..._dispatchDirect0`] before
+/// creating a shared `&[u8]` and an exclusive `&mut [u8]` over them (SEC-1).
+/// `saturating_add` keeps the bound arithmetic panic-free for any address.
 fn ranges_overlap(a0: usize, a_len: usize, b0: usize, b_len: usize) -> bool {
     let a1 = a0.saturating_add(a_len);
     let b1 = b0.saturating_add(b_len);
-    a0 < b1 && b0 < a1
+    a_len != 0 && b_len != 0 && a0 < b1 && b0 < a1
 }
 
 /// Copy `response` into the caller's direct out buffer, returning the

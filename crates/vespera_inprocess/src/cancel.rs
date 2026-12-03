@@ -160,8 +160,11 @@ pub fn cancellable<F: Future>(future: F) -> (u64, impl Future<Output = Option<F:
 
 /// Cancel the future registered under `token` (see [`cancellable`]).
 ///
-/// Returns `true` when a live registration was found — its future resolves
-/// to `None` on its next poll (it is woken now) and drops the inner work.
+/// Returns `true` when the registration was still live when cancelled: its
+/// future is woken now and drops the inner work, resolving to `None` on its
+/// next poll. A cancel racing the future's own completion from another
+/// thread may still see the output delivered as `Some`; the host has given
+/// up on it either way, so that is harmless.
 /// Returns `false` for `0`, an unknown token, or one whose future already
 /// finished or was dropped: cancelling late is always harmless.
 pub fn cancel(token: u64) -> bool {
