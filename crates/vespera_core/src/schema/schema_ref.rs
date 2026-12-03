@@ -1,3 +1,4 @@
+use super::serde_impls::NullAdmission;
 use super::{Schema, SchemaType};
 use crate::extensions::UniqueMap;
 use crate::route::StrictValue;
@@ -151,7 +152,7 @@ impl PendingFlags {
         // keyword rejects it: `{type:[T,"null"], enum:[a,b]}` and
         // `{type:[T,"null"], allOf:[..]}` both reject `null`, while a
         // `oneOf` / `anyOf` with a `{type:null}` branch or a `not` of a
-        // non-null schema admits it (`Schema::composition_admits_null`).  Mapping those
+        // non-null schema admits it (`Schema::composition_null_admission`).  Mapping those
         // to `nullable` would widen them on re-serialization (`null` appended
         // to the enum / an `anyOf [.., {type:null}]` wrapper), so the type
         // array's `null` is dropped there instead — the same accepted set.
@@ -163,7 +164,8 @@ impl PendingFlags {
         // `type: T` could drop a `null` the document accepts.
         let type_kept = self.type_nullable
             && (schema.ref_path.is_some()
-                || (schema.composition_mentions_ref() && !schema.composition_admits_null()));
+                || (schema.composition_mentions_ref()
+                    && schema.composition_null_admission() != NullAdmission::Admits));
         if type_kept {
             type_array_as_any_of(schema);
         }
@@ -187,7 +189,7 @@ impl PendingFlags {
                 .r#enum
                 .as_ref()
                 .is_none_or(|values| values.contains(&serde_json::Value::Null))
-            && schema.composition_admits_null();
+            && schema.composition_null_admission() == NullAdmission::Admits;
         schema.nullable = if type_admits_null {
             Some(true)
         } else {

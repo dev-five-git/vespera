@@ -15,8 +15,8 @@
 //!
 //! The module is private (`mod streaming_closures` in `lib.rs`), so the
 //! `pub` items here are visible only inside the crate: none is re-exported
-//! from the crate root, and the JNI ABI surface (the `Java_...` symbols)
-//! lives exclusively in [`crate::jni_impl`].
+//! from the crate root.  The JNI ABI surface (the `Java_...` symbols) is
+//! spread over [`crate::jni_impl`] and its `jni_impl_*` sibling modules.
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
