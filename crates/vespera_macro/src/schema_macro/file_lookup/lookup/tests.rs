@@ -1,3 +1,5 @@
+use rstest::rstest;
+
 use std::path::Path;
 
 use syn::Type;
@@ -205,6 +207,7 @@ fn lookup_errors_render_each_diagnostic_and_empty_search_set() {
     let leading: Type = syn::parse_str("::Model").unwrap();
     let rendered = LookupError::ExternalCrate {
         path: "Model".to_string(),
+        rooted: true,
     }
     .to_syn_error(&leading)
     .to_string();
@@ -399,4 +402,29 @@ fn collect_rs_files_recursive_follows_symlinks_without_cycling() {
     names.sort();
 
     assert_eq!(names, ["extra.rs", "lib.rs", "models/user.rs"]);
+}
+
+/// R71-SM2-L1: the leading `::` of the diagnostic is printed only for a source
+/// written with one; a module-only or imported source renders as written.
+#[rstest]
+#[case::rooted("entity::user", true, "source `::entity::user` is in another crate")]
+#[case::as_written("entity::user", false, "source `entity::user` is in another crate")]
+#[case::imported_item(
+    "other_crate::Foreign",
+    false,
+    "source `other_crate::Foreign` is in another crate"
+)]
+fn external_crate_renders_the_leading_colon_only_when_written(
+    #[case] path: &str,
+    #[case] rooted: bool,
+    #[case] expected: &str,
+) {
+    let source: syn::Type = syn::parse_str("Model").unwrap();
+    let rendered = LookupError::ExternalCrate {
+        path: path.to_string(),
+        rooted,
+    }
+    .to_syn_error(&source)
+    .to_string();
+    assert!(rendered.contains(expected), "{rendered}");
 }

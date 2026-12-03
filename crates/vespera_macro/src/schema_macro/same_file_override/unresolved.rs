@@ -63,10 +63,14 @@ impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
     /// A const expression (an array length `[u8; HASH_LEN]`, a const generic
     /// argument `Digest<{ HASH_LEN }>`) names a const the call site must resolve
     /// too, judged by its root like a type path (R34-SM4-L1).
+    /// A qualified-self expression path (`<Hash as keys::Sized>::LEN`) names its
+    /// trait path the same way a qualified type path does (R71-SM4-L2).
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        if expr.qself.is_none() {
-            self.judge(&expr.path, expr.path.segments.len());
-        }
+        let len = expr
+            .qself
+            .as_ref()
+            .map_or(expr.path.segments.len(), |qself| qself.position);
+        self.judge(&expr.path, len);
         syn::visit::visit_expr_path(self, expr);
     }
 

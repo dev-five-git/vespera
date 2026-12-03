@@ -185,7 +185,7 @@ fn path_through_external_crate_import_is_an_error() {
     let Err(err) = lookup("user::Model", Some(&call_site)) else {
         panic!("an external-crate source must be rejected");
     };
-    assert!(matches!(&err, LookupError::ExternalCrate { path } if path == "entity::user"));
+    assert!(matches!(&err, LookupError::ExternalCrate { path, .. } if path == "entity::user"));
     let message = err.to_syn_error(&quote::quote!(x)).to_string();
     assert!(message.contains("another crate"), "{message}");
 }
@@ -206,7 +206,7 @@ fn unimported_dependency_path_is_external(#[case] args: &str, #[case] external: 
     );
     let err = lookup("entity::user::Model", None).unwrap_err();
     assert_eq!(
-        matches!(&err, LookupError::ExternalCrate { path } if path == "entity::user"),
+        matches!(&err, LookupError::ExternalCrate { path, .. } if path == "entity::user"),
         external,
         "{err:?}"
     );
@@ -232,7 +232,7 @@ fn unimported_extern_crate_beats_a_same_named_local_module() {
     bump_epoch();
     let err = lookup("entity::user::Model", Some(&call_site)).unwrap_err();
     assert!(
-        matches!(&err, LookupError::ExternalCrate { path } if path == "entity::user"),
+        matches!(&err, LookupError::ExternalCrate { path, .. } if path == "entity::user"),
         "{err:?}"
     );
 }
@@ -419,7 +419,7 @@ fn requested_module_path_through_external_import_is_an_error() {
     let ty: syn::Type = syn::parse_str("types::User").unwrap();
     assert!(matches!(
         requested_module_path_in(&ty, Some(&module)),
-        Err(LookupError::ExternalCrate { path }) if path == "entity::types"
+        Err(LookupError::ExternalCrate { path, .. }) if path == "entity::types"
     ));
     let local: syn::Type = syn::parse_str("models::User").unwrap();
     assert_eq!(
@@ -444,14 +444,14 @@ fn leading_colon_module_path_never_reads_a_same_named_local_module() {
         panic!("a leading-colon path must not read the local module");
     };
     assert!(
-        matches!(&err, LookupError::ExternalCrate { path } if path == "shared::user::Model"),
+        matches!(&err, LookupError::ExternalCrate { path, .. } if path == "shared::user::Model"),
         "{err:?}"
     );
     let ty: syn::Type = syn::parse_str("::shared::user::Model").unwrap();
     let module = ["crate", "routes"].map(String::from);
     assert!(matches!(
         requested_module_path_in(&ty, Some(&module)),
-        Err(LookupError::ExternalCrate { path }) if path == "shared::user::Model"
+        Err(LookupError::ExternalCrate { path, .. }) if path == "shared::user::Model"
     ));
     // The `crate::` spelling of the same module is still the local one.
     let (found, path) = lookup("crate::shared::user::Model", Some(&call_site)).unwrap();
@@ -767,7 +767,7 @@ fn call_site_definition_checks_the_inline_module_of_an_own_entry() {
 #[case::top_level_reexport("User", 1, "crate::models::user")]
 #[case::inline_reexport("User", 6, "crate::models::user")]
 #[case::reexport_missing("Gone", 1, "")]
-#[case::external_import("Foreign", 1, "other_crate")]
+#[case::external_import("Foreign", 1, "other_crate::Foreign")]
 #[case::unknown("Nothing", 1, "")]
 fn bare_lookup_follows_imports_and_reexports(
     #[case] name: &str,
@@ -811,9 +811,9 @@ fn bare_lookup_follows_imports_and_reexports(
     }
     // R36-SM2-01: a name imported from another crate is that crate's, not a
     // `BareNotFound` (which would send the caller to a qualified path).
-    if module == "other_crate" {
+    if module == "other_crate::Foreign" {
         assert!(
-            matches!(&result, Err(LookupError::ExternalCrate { path }) if path.as_str() == module),
+            matches!(&result, Err(LookupError::ExternalCrate { path, .. }) if path.as_str() == module),
             "{result:?}"
         );
         return;
@@ -900,7 +900,7 @@ fn unimported_extern_crate_beats_a_local_module_without_a_call_site() {
     bump_epoch();
     let err = lookup("entity::user::Model", None).unwrap_err();
     assert!(
-        matches!(&err, LookupError::ExternalCrate { path } if path == "entity::user"),
+        matches!(&err, LookupError::ExternalCrate { path, .. } if path == "entity::user"),
         "{err:?}"
     );
 }
@@ -935,14 +935,14 @@ fn leading_colon_bare_name_never_reads_the_call_site_struct() {
         panic!("a leading-colon bare name must not read the call-site struct");
     };
     assert!(
-        matches!(&err, LookupError::ExternalCrate { path } if path == "Model"),
+        matches!(&err, LookupError::ExternalCrate { path, .. } if path == "Model"),
         "{err:?}"
     );
     let ty: syn::Type = syn::parse_str("::Model").unwrap();
     let module = ["crate", "routes"].map(String::from);
     assert!(matches!(
         requested_module_path_in(&ty, Some(&module)),
-        Err(LookupError::ExternalCrate { path }) if path == "Model"
+        Err(LookupError::ExternalCrate { path, .. }) if path == "Model"
     ));
     let (found, _) = lookup("Model", Some(&call_site)).unwrap();
     assert_eq!(found.name, "Model");

@@ -122,9 +122,9 @@ pub(super) fn generate_sea_orm_default_attrs_in(
             // The serde default is this literal, so an unconditional documented
             // value that differs would advertise a default serde does not fill
             // (R65-SMD-L1): a compile error at the field, and no serde default.
-            let float = is_float_type(original_ty);
+            let kind = literal_kind(original_ty);
             if documented_default(original_attrs)
-                .is_some_and(|documented| !same_default_literal(&documented, value, float))
+                .is_some_and(|documented| !same_default_literal(&documented, value, kind))
             {
                 default_functions.push(
                     syn::Error::new_spanned(
@@ -183,10 +183,10 @@ pub(super) fn generate_sea_orm_default_attrs_in(
             // arm (R68-SMK-1); a machine-dependent value (`Local`, no text)
             // cannot be confirmed equal, so any documented value is refused.
             // Two date-times naming one instant are one value (R69-SMB1-L2).
-            let float = is_float_type(original_ty);
+            let kind = literal_kind(original_ty);
             if documented_default(original_attrs).is_some_and(|documented| {
                 !schema_default_str.as_deref().is_some_and(|serde| {
-                    same_default_literal(&documented, serde, float)
+                    same_default_literal(&documented, serde, kind)
                         || instant::same_instant(&documented, serde)
                 })
             }) {
@@ -225,21 +225,75 @@ pub(super) fn generate_sea_orm_default_attrs_in(
     }
 }
 
-/// Whether the documented and the SeaORM literal name one value (R67-SM1-L1):
-/// equal text, or, for a float field, two numbers equal as f64 (`5.0` = `5`,
-/// `0.70` = `0.7`, `1e3` = `1000`). A string or integer field compares as written.
-fn same_default_literal(documented: &str, value: &str, float: bool) -> bool {
-    documented == value
-        || (float
-            && matches!(
-                (documented.parse::<f64>(), value.parse::<f64>()),
-                (Ok(a), Ok(b)) if a.total_cmp(&b).is_eq()
-            ))
+/// How the documented and the SeaORM literal of a field are compared.
+#[derive(Clone, Copy)]
+enum LiteralKind {
+    /// A string or integer field: the text as written.
+    Text,
+    /// `f32` / `f64`: two numbers equal as f64.
+    Float,
+    /// `Decimal`: two decimal texts with the same value (R71-SMD-L1).
+    Decimal,
 }
 
-/// Whether `ty` is the primitive `f32` or `f64`.
-fn is_float_type(ty: &syn::Type) -> bool {
-    matches!(ty, syn::Type::Path(path) if path.path.is_ident("f32") || path.path.is_ident("f64"))
+fn literal_kind(ty: &syn::Type) -> LiteralKind {
+    match ty {
+        syn::Type::Path(path)
+            if path
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| last.ident == "Decimal") =>
+        {
+            LiteralKind::Decimal
+        }
+        syn::Type::Path(path) if path.path.is_ident("f32") || path.path.is_ident("f64") => {
+            LiteralKind::Float
+        }
+        _ => LiteralKind::Text,
+    }
+}
+
+/// Whether the documented and the SeaORM literal name one value (R67-SM1-L1):
+/// equal text, or, for a float field, two numbers equal as f64 (`5.0` = `5`,
+/// `0.70` = `0.7`, `1e3` = `1000`), or, for a `Decimal`, the same decimal
+/// value spelled differently (R71-SMD-L1). A string or integer field compares as written.
+fn same_default_literal(documented: &str, value: &str, kind: LiteralKind) -> bool {
+    documented == value
+        || match kind {
+            LiteralKind::Text => false,
+            LiteralKind::Float => matches!(
+                (documented.parse::<f64>(), value.parse::<f64>()),
+                (Ok(a), Ok(b)) if a.total_cmp(&b).is_eq()
+            ),
+            LiteralKind::Decimal => normalised_decimal(documented) == normalised_decimal(value),
+        }
+}
+
+/// `text` with the insignificant digits of a decimal removed, so one value has
+/// one spelling: `0.70` and `0.7` -> `0.7`, `5.0` and `5` -> `5`, `-0` and `0` ->
+/// `0`, `-.5` -> `-0.5`. Compared as text, so no decimal library is needed.
+fn normalised_decimal(text: &str) -> String {
+    let text = text.trim();
+    let (negative, digits) = text
+        .strip_prefix('-')
+        .map_or((false, text), |rest| (true, rest));
+    let digits = if digits.contains('.') {
+        digits.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        digits
+    };
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() || digits.starts_with('.') {
+        format!("0{digits}")
+    } else {
+        digits.to_string()
+    };
+    if negative && digits != "0" {
+        format!("-{digits}")
+    } else {
+        digits
+    }
 }
 
 /// The value an unconditional `#[schema(default = X)]` of a field documents, as

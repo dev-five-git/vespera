@@ -137,3 +137,44 @@ fn documented_default_must_be_the_sea_orm_literal(#[case] field: &str, #[case] r
         assert!(output.contains("differs"), "{output}");
     }
 }
+
+// R71-SMD-L1: a `Decimal` documented and SeaORM literal are compared by value,
+// so two spellings of one decimal (`5` / `5.0`, `0.70` / `0.7`, `0` / `0.0`)
+// are one default; a different value is still refused.
+#[rstest]
+#[case::decimal_integral_spelling_equal(
+    "#[sea_orm(default_value = \"5\")] #[schema(default = 5.0)] pub price: Decimal",
+    false
+)]
+#[case::decimal_trailing_zero_equal(
+    "#[sea_orm(default_value = \"0.70\")] #[schema(default = 0.7)] pub price: Decimal",
+    false
+)]
+#[case::decimal_zero_spelling_equal(
+    "#[sea_orm(default_value = \"0\")] #[schema(default = 0.0)] pub price: Decimal",
+    false
+)]
+#[case::decimal_negative_zero_equal(
+    "#[sea_orm(default_value = \"-0\")] #[schema(default = 0.0)] pub price: Decimal",
+    false
+)]
+#[case::decimal_fraction_differs(
+    "#[sea_orm(default_value = \"0.5\")] #[schema(default = 0.25)] pub price: Decimal",
+    true
+)]
+#[case::decimal_primary_key_zero_equal(
+    "#[sea_orm(primary_key)] #[schema(default = 0.0)] pub id: Decimal",
+    false
+)]
+#[case::decimal_primary_key_differs(
+    "#[sea_orm(primary_key)] #[schema(default = 1.0)] pub id: Decimal",
+    true
+)]
+fn decimal_default_compares_by_value(#[case] field: &str, #[case] refused: bool) {
+    let output = generated(field);
+    assert_eq!(
+        output.contains("compile_error"),
+        refused,
+        "{field}: {output}"
+    );
+}

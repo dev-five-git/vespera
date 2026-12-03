@@ -10,6 +10,7 @@ use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 
+use super::module_scope::Namespace;
 use super::transformation::reroot_syn_path as shared_reroot;
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
@@ -129,7 +130,7 @@ struct RerootType<'a>(&'a [String]);
 impl syn::visit_mut::VisitMut for RerootType<'_> {
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
         if node.qself.is_none() {
-            reroot_syn_path(&mut node.path, self.0);
+            reroot_syn_path(&mut node.path, self.0, Namespace::Type);
         }
         syn::visit_mut::visit_type_path_mut(self, node);
     }
@@ -165,7 +166,7 @@ fn reroot_rule(rule: Rule, module_path: &[String]) -> Rule {
                 // `adapt(path)` names a module (or item) of the source module,
                 // a path like `custom`'s function (R27-SM2-L2).
                 "adapt" => syn::parse2::<syn::Path>(args.clone()).ok().map(|mut path| {
-                    reroot_syn_path(&mut path, module_path);
+                    reroot_syn_path(&mut path, module_path, Namespace::Type);
                     path.into_token_stream()
                 }),
                 "context" => syn::parse::Parser::parse2(parse_context, args.clone())
@@ -174,7 +175,7 @@ fn reroot_rule(rule: Rule, module_path: &[String]) -> Rule {
                         if let syn::Type::Path(type_path) = &mut ty
                             && type_path.qself.is_none()
                         {
-                            reroot_syn_path(&mut type_path.path, module_path);
+                            reroot_syn_path(&mut type_path.path, module_path, Namespace::Type);
                         }
                         let binding = binding.map(|name| quote!(as #name));
                         quote!(#ty #binding)
@@ -217,7 +218,7 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
         match expr {
             syn::Expr::Path(path) if path.qself.is_none() && !path.path.is_ident("self") => {
-                reroot_syn_path(&mut path.path, self.0);
+                reroot_syn_path(&mut path.path, self.0, Namespace::Value);
             }
             syn::Expr::Closure(_) => {}
             _ => syn::visit_mut::visit_expr_mut(self, expr),
@@ -225,9 +226,10 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     }
 }
 
-/// `path` resolved in `module_path`, when the module knows it.
-fn reroot_syn_path(path: &mut syn::Path, module_path: &[String]) {
-    if let Some(rerooted) = shared_reroot(path, module_path) {
+/// `path` resolved in `module_path` (its last segment in `ns`), when the
+/// module knows it.
+fn reroot_syn_path(path: &mut syn::Path, module_path: &[String], ns: Namespace) {
+    if let Some(rerooted) = shared_reroot(path, module_path, ns) {
         *path = rerooted;
     }
 }

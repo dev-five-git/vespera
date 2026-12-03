@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::file_cache;
@@ -29,6 +28,7 @@ use super::file_cache;
 mod declared;
 mod module_items;
 mod reroot;
+mod tokens;
 pub use declared::declared_module_of;
 use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
@@ -69,22 +69,49 @@ fn open_file(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
     })
 }
 
+/// The file a `path = ".."` meta names (`None` for another meta or a value
+/// that is not a string literal).
+fn path_value(meta: &syn::Meta) -> Option<String> {
+    let syn::Meta::NameValue(nv) = meta else {
+        return None;
+    };
+    if !nv.path.is_ident("path") {
+        return None;
+    }
+    match &nv.value {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) => Some(lit.value()),
+        _ => None,
+    }
+}
+
+/// The `#[path]` of a module: a literal `#[path = ".."]`, else the one of a
+/// `#[cfg_attr(p, path = "..")]` whose `p` is statically true (R71-MR1-L1).
 fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
-    attrs.iter().find_map(|attr| {
-        let syn::Meta::NameValue(nv) = &attr.meta else {
-            return None;
-        };
-        if !nv.path.is_ident("path") {
-            return None;
-        }
-        match &nv.value {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(lit),
-                ..
-            }) => Some(lit.value()),
-            _ => None,
-        }
-    })
+    attrs
+        .iter()
+        .find_map(|attr| path_value(&attr.meta))
+        .or_else(|| {
+            super::cfg_eval::cfg_attr_metas(attrs)
+                .into_iter()
+                .filter(|(predicate, _)| super::cfg_eval::statically_active(predicate))
+                .find_map(|(_, meta)| path_value(&meta))
+        })
+}
+
+/// Whether a `#[cfg_attr(p, path = ..)]` of `attrs` has a `p` the macro cannot
+/// decide: the module may or may not be redirected, so it is not read
+/// (R71-MR1-L1).
+fn path_undecided(attrs: &[syn::Attribute]) -> bool {
+    super::cfg_eval::cfg_attr_metas(attrs)
+        .iter()
+        .any(|(predicate, meta)| {
+            matches!(meta, syn::Meta::NameValue(nv) if nv.path.is_ident("path"))
+                && !super::cfg_eval::statically_active(predicate)
+                && !super::cfg_eval::statically_false(predicate)
+        })
 }
 
 fn ident_name(ident: &syn::Ident) -> String {
@@ -104,6 +131,9 @@ fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
         _ => None,
     })?;
     let custom_path = path_attr(&module.attrs);
+    if custom_path.is_none() && path_undecided(&module.attrs) {
+        return None;
+    }
     if let Some((_, items)) = &module.content {
         let mut inline = cursor.inline.clone();
         inline.push(custom_path.unwrap_or_else(|| segment.to_string()));
@@ -189,7 +219,9 @@ fn redirected_mods(content: &str) -> Redirected {
 fn redirected_name(item: &syn::Item) -> Option<String> {
     match item {
         syn::Item::Mod(module)
-            if module.content.is_some() || path_attr(&module.attrs).is_some() =>
+            if module.content.is_some()
+                || path_attr(&module.attrs).is_some()
+                || path_undecided(&module.attrs) =>
         {
             Some(ident_name(&module.ident))
         }
@@ -522,6 +554,11 @@ pub struct ModuleScope {
     pub imports: HashMap<String, Vec<String>>,
     /// Items defined in the module (types, fns, consts, statics, traits, mods).
     pub locals: HashSet<String>,
+    /// The items a type / module path segment names (every item but the value
+    /// ones below).
+    type_locals: HashSet<String>,
+    /// The items a value path names: `fn` / `const` / `static` (R71-SM3-L1).
+    value_locals: HashSet<String>,
     /// Normalized bases of `use base::*` imports.
     pub globs: Vec<Vec<String>>,
     /// Each type / module / import's readable scope (`visibility.rs`): `None`
@@ -549,15 +586,16 @@ impl ModuleScope {
             // A `fn` / `const` / `static` lives in the value namespace, apart
             // from the types and modules a path segment names: its visibility
             // must not overwrite a same-named `mod` / type entry (R69-SM3-L1).
-            let namespace = if matches!(
+            let (read_scopes, names) = if matches!(
                 item,
                 syn::Item::Fn(_) | syn::Item::Const(_) | syn::Item::Static(_)
             ) {
-                &mut scope.value_read_scopes
+                (&mut scope.value_read_scopes, &mut scope.value_locals)
             } else {
-                &mut scope.read_scopes
+                (&mut scope.read_scopes, &mut scope.type_locals)
             };
-            namespace.insert(name.clone(), visibility::read_scope(vis, module_path));
+            read_scopes.insert(name.clone(), visibility::read_scope(vis, module_path));
+            names.insert(name.clone());
             scope.locals.insert(name);
         }
         for item in &items {
@@ -644,13 +682,22 @@ impl ModuleScope {
         }
     }
 
-    /// The crate-wide path of `name` when this module (at `module_path`)
-    /// imports or defines it.
-    fn lookup(&self, name: &str, module_path: &[String]) -> Option<Vec<String>> {
+    /// Whether this module defines `name` in the namespace `ns` (R71-SM3-L1): a
+    /// fn does not stand in for a type of the same name, or the reverse.
+    pub(in crate::schema_macro) fn defines(&self, name: &str, ns: Namespace) -> bool {
+        match ns {
+            Namespace::Type => self.type_locals.contains(name),
+            Namespace::Value => self.value_locals.contains(name),
+        }
+    }
+
+    /// The crate-wide path of `name`, named in `ns`, when this module (at
+    /// `module_path`) imports it or defines it in that namespace.
+    fn lookup(&self, name: &str, module_path: &[String], ns: Namespace) -> Option<Vec<String>> {
         if let Some(import) = self.imports.get(name) {
             return Some(import.clone());
         }
-        self.locals.contains(name).then(|| {
+        self.defines(name, ns).then(|| {
             module_path
                 .iter()
                 .cloned()
@@ -783,7 +830,7 @@ fn resolve_name_in(segments: &[String], module_path: &[String], ns: Namespace) -
     } else {
         Namespace::Type
     };
-    if let Some(mut path) = scope.lookup(first, module_path) {
+    if let Some(mut path) = scope.lookup(first, module_path, first_ns) {
         // `use enums::Status;` where `enums` came in through a glob.
         if let Some(head) = path.first().filter(|head| !is_path_root(head))
             && !scope.imports.contains_key(head)
@@ -823,7 +870,7 @@ fn relative_path(segments: &[String], module_path: &[String], ns: Namespace) -> 
         // is the target's own scope, globs included, as `resolve_name` sees it.
         .and_then(|scope| {
             scope
-                .lookup(name, &target)
+                .lookup(name, &target, name_ns)
                 .or_else(|| glob_lookup(&scope, name, &target, name_ns))
         })
         .unwrap_or_else(|| target.iter().chain([name]).cloned().collect())
@@ -874,7 +921,7 @@ fn glob_lookup_through(
         if !target.item_readable_in(name, ns, Some(module_path)) {
             continue;
         }
-        let found = target.lookup(name, glob).or_else(|| {
+        let found = target.lookup(name, glob, ns).or_else(|| {
             chain.push(glob.clone());
             let nested = glob_lookup_through(&target, name, module_path, ns, chain);
             chain.pop();
@@ -887,99 +934,10 @@ fn glob_lookup_through(
     None
 }
 
-/// `[crate, a, B]` -> `crate::a::B` (`""` first = leading `::`).
-pub fn path_tokens(segments: &[String]) -> TokenStream {
-    let (leading, rest) = match segments.split_first() {
-        Some((first, rest)) if first.is_empty() => (quote!(::), rest),
-        _ => (TokenStream::new(), segments),
-    };
-    let idents = rest.iter().map(|segment| segment_ident(segment));
-    quote! { #leading #(#idents)::* }
-}
-
-/// An identifier for a path segment; keywords other than the path roots
-/// become raw identifiers.
-pub fn segment_ident(segment: &str) -> syn::Ident {
-    let span = proc_macro2::Span::call_site();
-    let raw = segment.strip_prefix("r#").unwrap_or(segment);
-    if matches!(raw, "crate" | "self" | "super" | "Self") {
-        return syn::Ident::new(raw, span);
-    }
-    // A plain ASCII identifier (the common case, once per emitted segment) is
-    // built directly; anything else goes through syn's parser as before.
-    let plain = raw != "_"
-        && raw.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if plain {
-        return if is_keyword(raw) {
-            syn::Ident::new_raw(raw, span)
-        } else {
-            syn::Ident::new(raw, span)
-        };
-    }
-    syn::parse_str::<syn::Ident>(raw).unwrap_or_else(|_| syn::Ident::new_raw(raw, span))
-}
-
-/// The words `syn` refuses to parse as an identifier (its
-/// `accept_as_ident`), `_` excepted, plus `gen` (reserved in edition 2024 —
-/// `r#gen` is valid in every edition, so it is always written raw).
-fn is_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "abstract"
-            | "as"
-            | "async"
-            | "await"
-            | "become"
-            | "box"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "do"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "final"
-            | "fn"
-            | "for"
-            | "gen"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "macro"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "override"
-            | "priv"
-            | "pub"
-            | "ref"
-            | "return"
-            | "Self"
-            | "self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "try"
-            | "type"
-            | "typeof"
-            | "unsafe"
-            | "unsized"
-            | "use"
-            | "virtual"
-            | "where"
-            | "while"
-            | "yield"
-    )
-}
+pub use tokens::{path_tokens, segment_ident};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_round71;

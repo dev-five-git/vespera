@@ -157,11 +157,14 @@ fn bare_name_module(ty: &syn::Type) -> Option<Vec<String>> {
 }
 
 /// Whether the call site's module imports `name` with an explicit `use`
-/// (glob imports are not in `ModuleScope::imports`) or defines it itself.
+/// (glob imports are not in `ModuleScope::imports`) or defines it itself as a
+/// type or module (a same-named fn does not name the type, R71-SM3-L1).
 fn explicitly_named_at_call_site(name: &str) -> bool {
     file_lookup::call_site_module()
         .and_then(|call_site| module_scope::module_scope(&call_site))
-        .is_some_and(|scope| scope.imports.contains_key(name) || scope.locals.contains(name))
+        .is_some_and(|scope| {
+            scope.imports.contains_key(name) || scope.defines(name, module_scope::Namespace::Type)
+        })
 }
 
 /// Generate schema code from a struct with optional field filtering
