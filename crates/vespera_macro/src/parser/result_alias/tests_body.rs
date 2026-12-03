@@ -55,6 +55,57 @@ fn expand_return(file_src: &str, ret: &str) -> String {
     "-> Vec<UserList>",
     "-> Vec < UserList >"
 )]
+// The containers the schema unwraps inside a body are walked, so an alias
+// spelled inside them documents the same items as one spelled through an
+// alias argument (`Json<Page<Row>>` with `type Page<T> = Vec<T>`).
+#[case::json_vec_of_alias("type Row = User;", "-> Json<Vec<Row>>", "-> Json < Vec < User > >")]
+#[case::json_option_of_alias(
+    "type Row = User;",
+    "-> Json<Option<Row>>",
+    "-> Json < Option < User > >"
+)]
+#[case::json_box_of_alias("type Row = User;", "-> Json<Box<Row>>", "-> Json < Box < User > >")]
+#[case::json_nested_containers(
+    "type Row = User;",
+    "-> Json<Vec<Option<Row>>>",
+    "-> Json < Vec < Option < User > > >"
+)]
+#[case::json_map_value_of_alias(
+    "type Row = User;",
+    "-> Json<HashMap<String, Row>>",
+    "-> Json < HashMap < String , User > >"
+)]
+// A map's key is not a body position (the schema layer reads only its value).
+#[case::json_map_key_untouched(
+    "type Key = String;",
+    "-> Json<HashMap<Key, u8>>",
+    "-> Json < HashMap < Key , u8 > >"
+)]
+#[case::json_wrapper_of_alias_untouched(
+    "type Row = User;",
+    "-> Json<Html<Row>>",
+    "-> Json < Html < Row > >"
+)]
+#[case::form_vec_of_alias("type Row = User;", "-> Form<Vec<Row>>", "-> Form < Vec < User > >")]
+#[case::json_in_result_vec_of_alias(
+    "type Row = User;",
+    "-> Result<Json<Vec<Row>>, AppError>",
+    "-> Result < Json < Vec < User > > , AppError >"
+)]
+// Outside a body a container is not a response position: the top-level
+// `Vec<Row>` and `Option<Row>` keep the alias as written.
+#[case::top_level_vec_of_alias_untouched("type Row = User;", "-> Vec<Row>", "-> Vec < Row >")]
+#[case::top_level_option_of_alias_untouched(
+    "type Row = User;",
+    "-> Option<Row>",
+    "-> Option < Row >"
+)]
+// An alias argument is a body position: the alias may splice it into a `Json`.
+#[case::alias_argument_spliced_into_json(
+    "type Page<T> = Json<T>; type Row = User;",
+    "-> Page<Vec<Row>>",
+    "-> Json < Vec < User > >"
+)]
 fn expands_aliases_inside_json_bodies(
     #[case] file_src: &str,
     #[case] ret: &str,
@@ -72,6 +123,13 @@ fn expands_aliases_inside_json_bodies(
 #[case::json_in_result("-> Result<Json<UserList>, AppError>", true)]
 #[case::json_of_builtin("-> Json<u8>", true)]
 #[case::form_body("-> Form<UserList>", true)]
+#[case::json_of_container("-> Json<Vec<Row>>", true)]
+#[case::json_of_map_value("-> Json<HashMap<String, Row>>", true)]
+// A `Result` with three type arguments is no alias candidate (its arity is
+// not 1 or 2), so its arguments are searched as response positions; a lifetime
+// argument among them is skipped.
+#[case::result_of_three_arguments("-> Result<UserList, AppError, u8>", true)]
+#[case::result_of_three_arguments_with_lifetime("-> Result<'static, UserList, AppError, u8>", true)]
 #[case::html_body("-> Html<Page>", true)]
 #[case::axum_response_name("-> Response<User>", true)]
 #[case::no_alias_position("-> ()", false)]
