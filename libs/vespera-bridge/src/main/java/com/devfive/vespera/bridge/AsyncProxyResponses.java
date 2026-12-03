@@ -325,8 +325,10 @@ final class AsyncProxyResponses {
      * returning {@link DispatchMode#ASYNC} would heap-buffer an arbitrarily
      * large Rust response (retained until Spring finishes writing it),
      * defeating the cap and risking OOM / GC pressure. Runs on the async
-     * response executor (NOT the Tokio completion thread), so the cap check
-     * stays off the native worker. The body is a zero-copy view
+     * response executor (NOT the Tokio completion thread), or, when the executor
+     * refuses the task before claiming it, on the completing thread (see buildOn),
+     * so the cap check stays off the native worker on the normal path. The body
+     * is a zero-copy view
      * ({@link WireResponseWriter#buildAsyncResponseEntityFromWire}).
      */
     static ResponseEntity<?> buildCappedAsyncResponseEntity(

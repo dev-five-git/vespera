@@ -135,9 +135,10 @@ class GatedRequestInputStreamTest {
         assertEquals('x', got.get(), "the in-flight read finishes on its own");
         assertEquals(-1, gate.read(), "but no later read reaches the servlet stream");
 
+        GatedRequestInputStream drained = new GatedRequestInputStream(InputStream.nullInputStream());
+        assertEquals(-1, drained.read(), "the request body is fully drained");
         MockHttpServletResponse idle = new MockHttpServletResponse();
-        assertFalse(VesperaProxyController.detachRequestBody(
-                new GatedRequestInputStream(InputStream.nullInputStream()), idle));
+        assertFalse(VesperaProxyController.detachRequestBody(drained, idle));
         assertNull(idle.getHeader("Connection"), "a fully drained request keeps keep-alive");
     }
 

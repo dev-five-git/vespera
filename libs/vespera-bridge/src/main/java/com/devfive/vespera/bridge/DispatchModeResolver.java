@@ -49,8 +49,8 @@ public interface DispatchModeResolver {
      *
      * <p>Detection is deliberately conservative:
      * <ul>
-     *   <li>{@code Content-Length: 0} — provably empty for any method
-     *       and protocol.</li>
+     *   <li>{@code Content-Length: 0} with no {@code Transfer-Encoding} —
+     *       provably empty for any method and protocol.</li>
      *   <li>HTTP/1.x only: no {@code Content-Length}, no
      *       {@code Transfer-Encoding}, and the method is GET / HEAD /
      *       OPTIONS — per RFC 9112 §6.3 such a request has no body.
