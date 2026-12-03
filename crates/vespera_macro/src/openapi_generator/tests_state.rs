@@ -3,9 +3,11 @@
 //! (`GenerationState`), so the next `schema!` / `schema_type!` expansion on
 //! the same thread never reads a failed generation's maps.
 
+use std::cell::Cell;
+
 use serde_json::json;
 
-use super::defaults::{snapshot_stored_defaults, stored_defaults_of};
+use super::defaults::{NON_EMPTY_INSTALLS, snapshot_stored_defaults, stored_defaults_of};
 use super::tests_accuracy::{post, renamed, schema, stored_post};
 use crate::metadata::CollectedMetadata;
 use crate::openapi_generator::try_generate_openapi_doc_with_metadata;
@@ -33,6 +35,7 @@ fn failed_generation_clears_the_stored_defaults_it_installed() {
     // The premise: the defaults this generation installs are not empty.
     assert!(!stored_defaults_of(&metadata).is_empty());
 
+    let installs_before = NON_EMPTY_INSTALLS.with(Cell::get);
     let result =
         try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, None, &storage);
 
@@ -40,6 +43,12 @@ fn failed_generation_clears_the_stored_defaults_it_installed() {
     assert!(
         err.to_string().contains("ambiguous type `Foo`"),
         "failed for an unrelated reason: {err}"
+    );
+    // R73-MR3-L1: the generation installed its defaults before the ambiguity
+    // error, so the clearing below is not vacuous.
+    assert!(
+        NON_EMPTY_INSTALLS.with(Cell::get) > installs_before,
+        "the failing generation never installed its stored defaults"
     );
     assert!(
         snapshot_stored_defaults().is_empty(),

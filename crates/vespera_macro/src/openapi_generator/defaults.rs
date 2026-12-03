@@ -114,9 +114,25 @@ pub fn snapshot_stored_defaults() -> StoredDefaults {
     STORED_DEFAULTS.with(|slot| Arc::clone(&slot.borrow()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe (R73-MR3-L1): the non-empty maps this thread installed.
+    pub(super) static NON_EMPTY_INSTALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Install `defaults` on this thread; returns the previous map.
 pub fn install_stored_defaults(defaults: StoredDefaults) -> StoredDefaults {
+    #[cfg(test)]
+    note_install(&defaults);
     STORED_DEFAULTS.with(|slot| slot.replace(defaults))
+}
+
+/// Counts a non-empty install for the test probe [`NON_EMPTY_INSTALLS`].
+#[cfg(test)]
+fn note_install(defaults: &StoredDefaults) {
+    if !defaults.is_empty() {
+        NON_EMPTY_INSTALLS.with(|count| count.set(count.get() + 1));
+    }
 }
 
 /// The field defaults of a generic instantiation (`Tree<i32>`, its

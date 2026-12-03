@@ -39,9 +39,15 @@ fn summary(source: &str) -> Vec<(Option<String>, bool)> {
     "#[cfg_attr(false, path = \"a.rs\")] #[cfg_attr(unix, path = \"b.rs\")] mod m;",
     &[(Some("b.rs"), false), (None, false)]
 )]
+// R73-MR1-L1: the true arm only loads while the undecided arm above does not
+// hold, so both arms are variants and the own-name file is gone.
 #[case::undecided_then_true(
     "#[cfg_attr(unix, path = \"a.rs\")] #[cfg_attr(all(), path = \"b.rs\")] mod m;",
-    &[(Some("b.rs"), false)]
+    &[(Some("a.rs"), false), (Some("b.rs"), false)]
+)]
+#[case::test_after_undecided(
+    "#[cfg_attr(unix, path = \"a.rs\")] #[cfg_attr(test, path = \"b.rs\")] mod m;",
+    &[(Some("a.rs"), false), (Some("b.rs"), true), (None, false)]
 )]
 #[case::bare_cfg_attr_is_not_a_path("#[cfg_attr] mod m;", &[(None, false)])]
 #[case::undecided_non_test(
@@ -65,9 +71,10 @@ fn path_variants_by_predicate(#[case] source: &str, #[case] expected: &[(Option<
 #[rstest]
 #[case::definite("#[cfg_attr(all(), path = \"x.rs\")] mod m;", Some("x.rs"))]
 #[case::undecided("#[cfg_attr(unix, path = \"x.rs\")] mod m;", None)]
-#[case::definite_after_undecided(
+// R73-MR1-L1: an undecided arm before a true one leaves two variants.
+#[case::undecided_then_true_not_definite(
     "#[cfg_attr(unix, path = \"a.rs\")] #[cfg_attr(all(), path = \"b.rs\")] mod m;",
-    Some("b.rs")
+    None
 )]
 #[case::own_name("mod m;", None)]
 fn definite_path_needs_one_variant(#[case] source: &str, #[case] expected: Option<&str>) {

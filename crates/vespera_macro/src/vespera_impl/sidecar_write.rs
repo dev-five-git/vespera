@@ -42,9 +42,9 @@ use std::{
 const PRUNE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Most supersession records a `<stem>.selected` marker keeps. The oldest go
-/// first; a file without a record is dated by the marker's mtime from before
-/// the current move (the latest earlier move), which is never too early, so the
-/// log stays bounded without a premature prune.
+/// first; a file without a record is dated by the later of the marker's mtime
+/// from before the current move and the file's own mtime (R73-MR6-L1), which is
+/// never too early, so the log stays bounded without a premature prune.
 const SUPERSESSION_LOG_LIMIT: usize = 64;
 
 /// Replace `path` with `content` atomically, skipping the write when it

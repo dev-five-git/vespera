@@ -489,13 +489,14 @@ pub(super) fn check_ambiguous_aliases(
                     file_route_signatures(ast, &route.function_name)
                 })
         });
-    // `responses = [(404, Foo)]`: a one-segment type is a bare use of `Foo`
-    // (a module-qualified one names its module and is resolved through it).
+    // `responses = [(404, Foo)]`: the type is read as a return type, so
+    // `mentions_ident` decides by its outer path head (a bare `Foo<crate::b::Bar>`
+    // is a use of `Foo`; a module-qualified `crate::b::Foo<i32>` is not), not
+    // by a substring test over the whole type (R73-MR2-L1).
     let typed_responses = metadata
         .routes
         .iter()
         .flat_map(|route| route.typed_responses.iter().flatten())
-        .filter(|(_, path)| !path.contains("::"))
         .map(|(_, path)| format!("fn __vespera_response() -> {path}"));
     let sources: Vec<String> = route_storage
         .iter()

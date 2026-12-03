@@ -41,6 +41,7 @@ use std::path::Path;
 use quote::ToTokens;
 use syn::{Item, punctuated::Punctuated};
 
+use super::test_scope::is_test_only_predicate;
 use crate::{
     route::extract_route_info,
     schema_macro::{
@@ -87,6 +88,62 @@ pub(super) fn parse_cfg_attr_args(
     input.parse::<syn::Token![,]>()?;
     let metas = Punctuated::parse_terminated(input)?;
     Ok((predicate, metas))
+}
+
+/// The file arms of a `mod`'s `cfg_attr(p, path = ..)`s, in the order rustc
+/// loads them (R73-MR1-L1).
+pub(super) struct PathArms {
+    /// The arms that can load a file, in source order. The last one is the
+    /// first statically true arm, when there is one.
+    pub(super) arms: Vec<PathArm>,
+    /// The cfg texts (ANDed) of the file under the module's own name, `None`
+    /// when a statically true arm takes the path first.
+    pub(super) own_name: Option<Vec<String>>,
+}
+
+/// One file arm: the path it names, the cfg texts (ANDed) under which rustc
+/// loads that path, and whether its own predicate is test-only.
+pub(super) struct PathArm {
+    pub(super) path: String,
+    pub(super) cfgs: Vec<String>,
+    pub(super) test_only: bool,
+}
+
+/// The file arms of `attrs`. rustc expands every `cfg_attr` in source order
+/// and loads the FIRST `path` left, so an arm `i` loads its file only while
+/// every earlier undecided `p_j` is false and its own `p_i` holds: each arm
+/// carries `not(p_j)` for the earlier undecided ones. A statically true arm
+/// ends the list (its path is the one loaded, no own-name file); a statically
+/// false one was already dropped by [`cfg_attr_paths`].
+pub(super) fn path_arms(attrs: &[syn::Attribute]) -> PathArms {
+    let mut arms = Vec::new();
+    let mut earlier_negated: Vec<String> = Vec::new();
+    for (predicate, path) in cfg_attr_paths(attrs) {
+        if statically_active(&predicate) {
+            arms.push(PathArm {
+                path,
+                cfgs: earlier_negated,
+                test_only: false,
+            });
+            return PathArms {
+                arms,
+                own_name: None,
+            };
+        }
+        let text = predicate.to_token_stream().to_string();
+        let mut cfgs = earlier_negated.clone();
+        cfgs.push(text.clone());
+        arms.push(PathArm {
+            path,
+            cfgs,
+            test_only: is_test_only_predicate(&text),
+        });
+        earlier_negated.push(format!("not({text})"));
+    }
+    PathArms {
+        arms,
+        own_name: Some(earlier_negated),
+    }
 }
 
 /// The `(predicate, path)` of every `cfg_attr(predicate, path = "..")` of

@@ -166,7 +166,7 @@ fn declared_module_names(#[case] segments: &[&str], #[case] expected: &[&str]) {
 // first: the second arm's file is declared under the module's name too.
 #[case::second_of_two_paths(
     "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(not(unix), path = \"users_win.rs\")] pub mod users;",
-    &["users_win"], &["users"], &["not (unix)"]
+    &["users_win"], &["users"], &["not(unix)", "not (unix)"]
 )]
 #[case::first_of_two_paths(
     "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(not(unix), path = \"users_win.rs\")] pub mod users;",
@@ -180,9 +180,20 @@ fn declared_module_names(#[case] segments: &[&str], #[case] expected: &[&str]) {
     "#[cfg_attr(false, path = \"users_dead.rs\")] #[cfg_attr(unix, path = \"users_unix.rs\")] pub mod users;",
     &["users_unix"], &["users"], &["unix"]
 )]
+// R73-MR1-L1: the true arm loads only once the undecided arm above does not
+// hold, so its file is gated by that arm's negation; the undecided arm keeps
+// its own gate (rustc takes the first `path` left, not the last true one).
 #[case::true_after_undecided(
     "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(all(), path = \"users_all.rs\")] pub mod users;",
-    &["users_all"], &["users"], &[]
+    &["users_all"], &["users"], &["not(unix)"]
+)]
+#[case::undecided_before_true_keeps_its_gate(
+    "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(all(), path = \"users_all.rs\")] pub mod users;",
+    &["users_unix"], &["users"], &["unix"]
+)]
+#[case::second_undecided_gated_by_negated_first(
+    "#[cfg_attr(unix, path = \"users_unix.rs\")] #[cfg_attr(test, path = \"users_test.rs\")] pub mod users;",
+    &["users_test"], &["users"], &["not(unix)", "test"]
 )]
 fn cfg_attr_path_module(
     #[case] mod_rs: &str,
