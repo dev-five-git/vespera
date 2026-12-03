@@ -10,7 +10,7 @@ use crate::metadata::StructMetadata;
 use crate::schema_macro::{SchemaTypeInput, generate_schema_type_code};
 
 /// The generated `Dto` of a `Model` whose only field is `field`.
-fn generated(field: &str) -> String {
+pub(super) fn generated(field: &str) -> String {
     let definition = format!("pub struct Model {{ {field} }}");
     let storage: HashMap<String, StructMetadata> =
         [StructMetadata::new("Model".to_string(), definition)]

@@ -339,6 +339,14 @@ fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> 
                 self.macros += usize::from(macro_counts(&stmt.mac, self.ident, self.generators));
             }
         }
+        // Expression-position invocations (a block tail `{ gen!(struct X) }`
+        // without `;`, or `let _ = gen!(..);`) declare the same way (R72-SM-L1).
+        // Not recursed into: the macro's tokens are not parsed as expressions.
+        fn visit_expr_macro(&mut self, expr: &'ast syn::ExprMacro) {
+            if !compiled_out(&expr.attrs) {
+                self.macros += usize::from(macro_counts(&expr.mac, self.ident, self.generators));
+            }
+        }
         // The associated items of an impl / trait block (R21-SM0-1, round 21):
         // a false `#[cfg]` on a method or associated const hides what its body
         // declares, like a free fn does.

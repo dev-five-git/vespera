@@ -46,7 +46,9 @@ pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
 /// `extern crate self as x;` names the crate root, and `extern crate name as x;`
 /// names the external crate `name` as written, like `use name as x;` would. A
 /// bare `extern crate name;` (or `as _`) adds no name a module needs to import.
-pub(super) fn extern_crate_import(item: &syn::ItemExternCrate) -> HashMap<String, Vec<String>> {
+pub(super) fn extern_crate_import(
+    item: &syn::ItemExternCrate,
+) -> HashMap<String, Vec<Vec<String>>> {
     let Some((_, alias)) = &item.rename else {
         return HashMap::new();
     };
@@ -59,5 +61,5 @@ pub(super) fn extern_crate_import(item: &syn::ItemExternCrate) -> HashMap<String
     } else {
         vec![ident_name(&item.ident)]
     };
-    HashMap::from([(alias, path)])
+    HashMap::from([(alias, vec![path])])
 }

@@ -189,6 +189,9 @@ fn count_items_named_descends_into_nested_items(#[case] source: &str, #[case] ex
 #[case::statement_declaring_it("fn f() { gen!(struct X); } struct X;", 1)]
 #[case::statement_naming_it("fn f() { gen!(X); } struct X;", 0)]
 #[case::inactive_statement_macro("fn f() { #[cfg(any())] gen!(struct X); } struct X;", 0)]
+#[case::expression_tail_declares_it("fn f() { gen!(struct X) } struct X;", 1)]
+#[case::let_initialiser_declares_it("fn f() { let _ = gen!(struct X); } struct X;", 1)]
+#[case::expression_tail_naming_it("fn f() { gen!(X) } struct X;", 0)]
 fn macro_items_naming_the_item(#[case] source: &str, #[case] expected: usize) {
     let parsed: syn::File = syn::parse_str(source).unwrap();
     assert_eq!(count_named(&parsed.items, "X").1, expected);

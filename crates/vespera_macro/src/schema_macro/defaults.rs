@@ -266,34 +266,60 @@ fn same_default_literal(documented: &str, value: &str, kind: LiteralKind) -> boo
                 (documented.parse::<f64>(), value.parse::<f64>()),
                 (Ok(a), Ok(b)) if a.total_cmp(&b).is_eq()
             ),
-            LiteralKind::Decimal => normalised_decimal(documented) == normalised_decimal(value),
+            LiteralKind::Decimal => matches!(
+                (normalised_decimal(documented), normalised_decimal(value)),
+                (Some(a), Some(b)) if a == b
+            ),
         }
 }
 
+/// The largest exponent (`e` / `E`) [`normalised_decimal`] shifts the point by.
+/// A literal beyond it is not canonicalised, so no string is sized by it.
+const MAX_DECIMAL_SHIFT: i64 = 1000;
+
 /// `text` with the insignificant digits of a decimal removed, so one value has
 /// one spelling: `0.70` and `0.7` -> `0.7`, `5.0` and `5` -> `5`, `-0` and `0` ->
-/// `0`, `-.5` -> `-0.5`. Compared as text, so no decimal library is needed.
-fn normalised_decimal(text: &str) -> String {
+/// `0`, `-.5` -> `-0.5`, `+5` -> `5`, `1e3` and `1000` -> `1000`, `1.5E-1` and
+/// `0.15` -> `0.15`. Built as text (the exponent moves the decimal point), so no
+/// decimal library is needed. `None` when `text` is not a plain decimal or its
+/// exponent is beyond [`MAX_DECIMAL_SHIFT`]: the caller then compares as written.
+fn normalised_decimal(text: &str) -> Option<String> {
     let text = text.trim();
-    let (negative, digits) = text
-        .strip_prefix('-')
-        .map_or((false, text), |rest| (true, rest));
-    let digits = if digits.contains('.') {
-        digits.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        digits
+    let negative = text.starts_with('-');
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = unsigned.find(['e', 'E']).map_or((unsigned, None), |at| {
+        (&unsigned[..at], Some(&unsigned[at + 1..]))
+    });
+    let shift: i64 = match exponent {
+        Some(exponent) => exponent.parse().ok()?,
+        None => 0,
     };
-    let digits = digits.trim_start_matches('0');
-    let digits = if digits.is_empty() || digits.starts_with('.') {
-        format!("0{digits}")
-    } else {
-        digits.to_string()
-    };
-    if negative && digits != "0" {
-        format!("-{digits}")
-    } else {
-        digits
+    if !(-MAX_DECIMAL_SHIFT..=MAX_DECIMAL_SHIFT).contains(&shift) {
+        return None;
     }
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: String = whole.chars().chain(fraction.chars()).collect();
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // The decimal point sits after `point` digits of `digits`.
+    let leading_zeros = digits.bytes().take_while(|&byte| byte == b'0').count();
+    let point = i64::try_from(whole.len()).ok()? + shift - i64::try_from(leading_zeros).ok()?;
+    let significant = digits[leading_zeros..].trim_end_matches('0');
+    if significant.is_empty() {
+        return Some("0".to_string());
+    }
+    // How far the point sits from the digits' edge (bounded by the shift).
+    let magnitude = usize::try_from(point.unsigned_abs()).ok()?;
+    let body = if point <= 0 {
+        format!("0.{}{significant}", "0".repeat(magnitude))
+    } else if magnitude >= significant.len() {
+        format!("{significant}{}", "0".repeat(magnitude - significant.len()))
+    } else {
+        let (int, frac) = significant.split_at(magnitude);
+        format!("{int}.{frac}")
+    };
+    Some(if negative { format!("-{body}") } else { body })
 }
 
 /// The value an unconditional `#[schema(default = X)]` of a field documents, as
@@ -650,3 +676,5 @@ mod tests_round59;
 mod tests_round65;
 #[cfg(test)]
 mod tests_round69;
+#[cfg(test)]
+mod tests_round72;
