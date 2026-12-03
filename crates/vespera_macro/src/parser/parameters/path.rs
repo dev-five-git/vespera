@@ -728,4 +728,12 @@ mod tests {
             .collect();
         insta::assert_snapshot!("path_wire_override_fields", schemas.join("\n"));
     }
+
+    /// Only a path type can name a declared enum: a tuple is never one.
+    #[test]
+    fn unit_enum_check_needs_a_path_type() {
+        let defs = HashMap::from([("Status", "pub enum Status { A, B }")]);
+        assert!(!super::is_unit_enum(&syn::parse_quote!((u8, u8)), &defs));
+        assert!(super::is_unit_enum(&syn::parse_quote!(Status), &defs));
+    }
 }

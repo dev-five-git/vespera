@@ -195,3 +195,23 @@ fn serde_flattened_json_value_leaves_keys_for_deny() {
     assert!(serde_json::from_str::<Req>(r#"{"id":1,"x":2}"#).is_err());
     assert!(serde_json::from_str::<Req>(r#"{"id":1}"#).is_ok());
 }
+
+/// An external-crate path that is not a JSON value (`serde_json::Foo`) names
+/// no local `Foo`, even one that reads every buffered key.
+#[test]
+fn external_path_never_resolves_to_a_local_bare_name_of_its_kind() {
+    let items: Vec<syn::Item> = vec![
+        syn::parse_quote!(
+            struct Foo {
+                #[serde(flatten)]
+                rest: std::collections::HashMap<String, u8>,
+            }
+        ),
+        syn::parse_quote!(
+            struct Wrapper(serde_json::Foo);
+        ),
+    ];
+    let kinds = kinds_by_ident(&items);
+    assert!(matches!(kinds.get("Foo"), Some(FlatKind::Map)), "{kinds:?}");
+    assert_eq!(kinds.get("Wrapper"), None, "{kinds:?}");
+}

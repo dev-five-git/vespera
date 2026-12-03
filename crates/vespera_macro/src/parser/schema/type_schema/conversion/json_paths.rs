@@ -94,18 +94,17 @@ pub(super) fn is_json_value_path(
 /// the value through `deserialize_any`, which borrows every buffered key: a
 /// flattened `Value` leaves its keys for the outer `deny_unknown_fields`.
 pub(in crate::parser::schema) fn is_external_json_value(path: &syn::Path) -> bool {
-    let Some(last) = path.segments.last() else {
-        return false;
-    };
-    let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
-    (alias || last.ident.unraw() == "Value")
-        && last.arguments.is_none()
-        && (through_serde_json(path)
-            || (alias
-                && path
-                    .segments
-                    .iter()
-                    .any(|segment| segment.ident.unraw() == "sea_orm")))
+    path.segments.last().is_some_and(|last| {
+        let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
+        (alias || last.ident.unraw() == "Value")
+            && last.arguments.is_none()
+            && (through_serde_json(path)
+                || (alias
+                    && path
+                        .segments
+                        .iter()
+                        .any(|segment| segment.ident.unraw() == "sea_orm")))
+    })
 }
 
 /// The `additionalProperties` of a `serde_json::Map<String, V>`: `V`'s schema,
