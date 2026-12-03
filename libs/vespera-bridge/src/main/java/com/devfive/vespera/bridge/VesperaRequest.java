@@ -7,6 +7,7 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CoderResult;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -278,10 +279,15 @@ public final class VesperaRequest {
                 .onUnmappableCharacter(CodingErrorAction.REPORT);
         CharBuffer in = CharBuffer.wrap(text);
         ByteBuffer out = ByteBuffer.allocate((int) Math.ceil(text.length() * (double) encoder.maxBytesPerChar()));
-        if (encoder.encode(in, out, true).isError()) {
+        CoderResult result = encoder.encode(in, out, true);
+        if (result.isError()) {
+            // A lone surrogate is malformed input, not a character the charset lacks.
+            String reason = result.isMalformed()
+                    ? "is not a valid UTF-16 character"
+                    : "the charset " + charset.name() + " cannot encode it";
             throw new IllegalArgumentException(String.format(
-                    "the text has U+%04X at index %d, which the charset %s cannot encode",
-                    text.codePointAt(in.position()), in.position(), charset.name()));
+                    "the text has U+%04X at index %d, which %s",
+                    text.codePointAt(in.position()), in.position(), reason));
         }
         encoder.flush(out);
         out.flip();
