@@ -15,6 +15,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 /**
  * The static {@code ASYNC} helpers of {@link VesperaProxyController}: the
@@ -52,6 +54,19 @@ final class AsyncProxyResponses {
     static DeferredResult<ResponseEntity<?>> awaitNative(CompletableFuture<byte[]> nativeResult,
             Executor executor, ProxyServletResponse response, ProxyExchange exchange,
             String method, long cap) {
+        return awaitNative(nativeResult, executor, AsyncAdmission.UNBOUNDED, response, exchange, method, cap);
+    }
+
+    /**
+     * {@link #awaitNative(CompletableFuture, Executor, ProxyServletResponse, ProxyExchange, String, long)}
+     * for a dispatch whose permit the caller already holds: {@code admission}
+     * is released exactly once, when the dispatch settles (answered, timed out,
+     * disconnected or cancelled), so the executor never refuses an admitted
+     * completion.
+     */
+    static DeferredResult<ResponseEntity<?>> awaitNative(CompletableFuture<byte[]> nativeResult,
+            Executor executor, AsyncAdmission admission, ProxyServletResponse response,
+            ProxyExchange exchange, String method, long cap) {
         DeferredResult<ResponseEntity<?>> result = newAsyncResult(response);
         AtomicBoolean ended = new AtomicBoolean();
         Runnable end = () -> {
@@ -69,19 +84,70 @@ final class AsyncProxyResponses {
         });
         // Any other end of the async request (a no-op once the result is in).
         result.onCompletion(end);
-        nativeResult
-                .thenApplyAsync(wireResp -> ProxyExchange.withMdc(exchange.requestId,
-                        () -> buildCappedAsyncResponseEntity(wireResp, method, cap, response)),
-                        executor)
-                // A rejected submission surfaces here as a RejectedExecutionException;
-                // settle translates it to a clean 503 backpressure signal instead of
-                // an opaque 500.
-                .whenComplete((resp, ex) -> {
-                    if (!ended.get()) {
-                        settle(result, exchange, response, resp, ex);
-                    }
-                });
+        nativeResult.whenComplete((wireResp, failure) -> {
+            if (failure != null) {
+                finish(result, exchange, response, ended, admission, null, failure);
+                return;
+            }
+            buildOn(executor,
+                    () -> ProxyExchange.withMdc(exchange.requestId,
+                            () -> buildCappedAsyncResponseEntity(wireResp, method, cap, response)),
+                    (built, buildFailure) -> finish(
+                            result, exchange, response, ended, admission, built, buildFailure));
+        });
         return result;
+    }
+
+    /**
+     * A dispatch refused at admission: the executor has no room for its
+     * completion, so Rust is never called and the client gets the
+     * {@code 503 "vespera: async response executor saturated"} backpressure answer.
+     */
+    static DeferredResult<ResponseEntity<?>> refused(ProxyServletResponse response,
+            ProxyExchange exchange) {
+        DeferredResult<ResponseEntity<?>> result = newAsyncResult(response);
+        settle(result, exchange, response, null,
+                new RejectedExecutionException("async response executor saturated"));
+        return result;
+    }
+
+    /**
+     * Build the response on {@code executor}; when it refuses the task (a custom
+     * executor with no admission capacity) build it on the calling thread instead,
+     * so an executed Rust response is never answered with a {@code 503}.
+     */
+    private static void buildOn(Executor executor, Supplier<ResponseEntity<?>> build,
+            BiConsumer<ResponseEntity<?>, Throwable> done) {
+        try {
+            executor.execute(() -> buildThenDone(build, done));
+        } catch (RejectedExecutionException rejected) {
+            buildThenDone(build, done);
+        }
+    }
+
+    private static void buildThenDone(Supplier<ResponseEntity<?>> build,
+            BiConsumer<ResponseEntity<?>, Throwable> done) {
+        ResponseEntity<?> built;
+        try {
+            built = build.get();
+        } catch (RuntimeException failure) {
+            done.accept(null, failure);
+            return;
+        }
+        done.accept(built, null);
+    }
+
+    /** Settles the result (unless the request already ended) and releases the admitted permit. */
+    private static void finish(DeferredResult<ResponseEntity<?>> result, ProxyExchange exchange,
+            ProxyServletResponse response, AtomicBoolean ended, AsyncAdmission admission,
+            ResponseEntity<?> built, Throwable failure) {
+        try {
+            if (!ended.get()) {
+                settle(result, exchange, response, built, failure);
+            }
+        } finally {
+            admission.release();
+        }
     }
 
     static ResponseEntity<?> asyncTimeoutResponse(ProxyServletResponse response) {

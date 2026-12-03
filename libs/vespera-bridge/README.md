@@ -408,6 +408,14 @@ public VesperaAsyncResponseExecutor vesperaBridgeAsyncResponseExecutor() {
 }
 ```
 
+Admission happens before Rust runs: when the default bounded pool has no room
+(max threads + queue capacity are taken), an ASYNC request is answered `503`
+(`vespera: async response executor saturated`) without calling the handler, so
+a refused request never leaves a side effect behind. A `ThreadPoolExecutor`
+with a bounded queue gets that capacity as its admission limit; any other
+executor has none, and if it refuses a completion the response is built on the
+completing thread instead of being dropped.
+
 A plain `Executor` bean under that name is still accepted, but then Boot does
 not create `applicationTaskExecutor`.
 

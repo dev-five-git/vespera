@@ -69,6 +69,8 @@ public class VesperaProxyController {
     private final DispatchModeResolver modeResolver;
     private final PrincipalResolver principalResolver;
     private final Executor asyncResponseExecutor;
+    /** Pre-dispatch admission for ASYNC requests, sized to {@link #asyncResponseExecutor}. */
+    private final AsyncAdmission asyncAdmission;
     private final DirectModeDispatcher direct;
     private final long maxBufferedRequestBytes;
     private final long maxBufferedResponseBytes;
@@ -207,6 +209,7 @@ public class VesperaProxyController {
         this.appResolver = Objects.requireNonNull(appResolver, "appResolver");
         this.modeResolver = Objects.requireNonNull(modeResolver, "modeResolver");
         this.asyncResponseExecutor = Objects.requireNonNull(asyncResponseExecutor, "asyncResponseExecutor");
+        this.asyncAdmission = AsyncAdmission.of(asyncResponseExecutor);
         this.direct = new DirectModeDispatcher(directRetryOnOverflow);
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
@@ -800,15 +803,30 @@ public class VesperaProxyController {
         byte[] wireReq = VesperaBridge.encodeRequest(
                 appName, method, path, query, headers, body);
         final long cap = javaResponseCap(maxBufferedResponseBytes);
-        CompletableFuture<byte[]> nativeResult = VesperaBridge.dispatch(wireReq);
+        // Admission BEFORE the handler runs: a refused request (the response
+        // executor has no room for its completion) is answered 503 without
+        // reaching Rust, so no side effect is ever followed by a discarded
+        // response. The permit is then owned by awaitNative, which releases it
+        // when the dispatch settles.
+        if (!asyncAdmission.tryAcquire()) {
+            return AsyncProxyResponses.refused(response, exchange);
+        }
+        CompletableFuture<byte[]> nativeResult;
+        try {
+            nativeResult = VesperaBridge.dispatch(wireReq);
+        } catch (RuntimeException failure) {
+            asyncAdmission.release();
+            throw failure;
+        }
         // The response entity is built on the ASYNC executor (AbortPolicy, NOT
         // CallerRunsPolicy: under saturation the heavy wire build must NOT run on
         // the thread that completed the native future — a Rust Tokio worker, and
         // stealing it degrades native dispatch throughput, the documented "no
-        // heavy continuations on Tokio workers" contract). A rejected submission
-        // surfaces as RejectedExecutionException and maps to a clean 503.
+        // heavy continuations on Tokio workers" contract). An executor refusal
+        // after admission is built on the completing thread instead of dropping
+        // the executed response (see AsyncProxyResponses.buildOn).
         return AsyncProxyResponses.awaitNative(nativeResult, asyncResponseExecutor,
-                response, exchange, method, cap);
+                asyncAdmission, response, exchange, method, cap);
     }
 
     /**

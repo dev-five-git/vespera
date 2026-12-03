@@ -227,9 +227,12 @@ public class VesperaBridgeAutoConfiguration {
                 // heavy wire-response build on that Tokio worker under
                 // saturation, stealing native dispatch capacity (violating the
                 // documented "no heavy continuations on Tokio workers"
-                // contract). AbortPolicy rejects instead; the proxy's
-                // dispatchAsyncFlow maps the rejection to a 503 backpressure
-                // signal. The bounded queue still absorbs bursts first.
+                // contract). AbortPolicy rejects instead. The proxy admits an
+                // ASYNC request against this pool's capacity (max threads +
+                // queue, AsyncAdmission) BEFORE the Rust handler runs, so a
+                // saturated pool answers 503 without executing the request;
+                // an admitted completion is therefore never refused after
+                // execution.
                 new ThreadPoolExecutor.AbortPolicy()));
     }
 
