@@ -306,9 +306,8 @@ fn scan_src_definitions(src_dir: &Path, name: &str) -> Rc<[SrcDefinition]> {
     SCANS.with(|scans| scans.set(scans.get() + 1));
     let mut test_scope = TestScope::new(Some(src_dir));
     let mut definitions = Vec::new();
-    for path in file_cache::list_rs_files(src_dir).iter() {
-        if !binary_roots::is_other_binary_root(path, src_dir)
-            && let Some(file) = parsed_declaring_type(path, name)
+    for path in &binary_roots::own_source_files(src_dir) {
+        if let Some(file) = parsed_declaring_type(path, name)
             && !test_scope.file_test_only(path)
         {
             let module = file_module(path, src_dir);
@@ -964,6 +963,8 @@ mod tests_body;
 #[cfg(test)]
 mod tests_gate;
 
+#[cfg(test)]
+mod tests_binary_scope;
 #[cfg(test)]
 mod tests_scan;
 

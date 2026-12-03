@@ -59,8 +59,11 @@
 //! Only members whose keys cannot be known (a flattened enum, an
 //! unresolvable type) stay `allOf` members — and they keep the merged object
 //! open, except in the request view of a `deny_unknown_fields` object when
-//! the member leaves its keys (serde rejects them, so they do not open it;
-//! see the bullets above). Keeping the object open also drops the flattened
+//! the member leaves its keys (serde rejects them, so they do not open it)
+//! or lists its keys (an externally tagged enum, or an adjacently tagged one,
+//! takes ONE of its keys and leaves the others to the outer object, so under
+//! the outer `deny_unknown_fields` the listed keys close it; see `list_keys`).
+//! See the bullets above. Keeping the object open also drops the flattened
 //! map's value schema (see the map bullet). Such a member's resolved schema
 //! is inlined with every object inside it reopened (see `embedded`: closed
 //! branches, map variants, `$ref` branches): it never sees the outer keys, so

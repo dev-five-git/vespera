@@ -6,15 +6,12 @@
 use std::{cell::RefCell, path::Path};
 use syn::ext::IdentExt;
 
-use crate::{
-    collector::test_scope::{TestScope, attrs_test_only},
-    schema_macro::file_cache,
-};
+use crate::collector::test_scope::{TestScope, attrs_test_only};
 
 use super::{
-    Import, MAX_ALIAS_DEPTH, Qualifier, Scope, alias_item, declares_nominal, file_module,
-    glob_parent_entries, glob_parents, import_kind, import_parent, import_qualifier, parse_items,
-    renames_to,
+    Import, MAX_ALIAS_DEPTH, Qualifier, Scope, alias_item, binary_roots, declares_nominal,
+    file_module, glob_parent_entries, glob_parents, import_kind, import_parent, import_qualifier,
+    parse_items, renames_to,
 };
 
 /// Whether `items` declare `mod name` (inline or file module). A `#[cfg(test)]`
@@ -182,7 +179,7 @@ pub(super) fn any_module_items(
     let top_level = |root_only: bool| {
         src_dir.is_some_and(|src_dir| {
             let mut test_scope = TestScope::new(Some(src_dir));
-            file_cache::list_rs_files(src_dir).iter().any(|path| {
+            binary_roots::own_source_files(src_dir).iter().any(|path| {
                 (!root_only || file_module(path, src_dir).is_none())
                     && !test_scope.file_test_only(path)
                     && parse_items(path).is_some_and(|file| check(&file.items))
@@ -237,7 +234,7 @@ fn module_items(
     walk(&scope.file.items, None, module, check)
         || src_dir.is_some_and(|src_dir| {
             let mut test_scope = TestScope::new(Some(src_dir));
-            file_cache::list_rs_files(src_dir).iter().any(|path| {
+            binary_roots::own_source_files(src_dir).iter().any(|path| {
                 !test_scope.file_test_only(path)
                     && parse_items(path).is_some_and(|file| {
                         walk(
