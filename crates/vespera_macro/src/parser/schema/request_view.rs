@@ -81,8 +81,7 @@ use super::{
         extract_deny_unknown_fields, extract_enum_repr, extract_field_codec,
         extract_field_rename_for, extract_field_rename_owned, extract_flatten,
         extract_rename_all_fields_for, extract_rename_all_for, extract_serde_rename_all,
-        extract_serde_skip_flags, extract_tag, extract_transparent, extract_untagged,
-        skips_none_on_output,
+        extract_serde_skip_flags, extract_tag, extract_untagged, skips_none_on_output,
     },
     struct_schema::{flattened_member, peel},
     wire_override::{container_override_type, documented_tokens},
@@ -342,77 +341,6 @@ fn directly_differs(item: &syn::Item, flat: &FlatKinds) -> bool {
     }
 }
 
-/// How serde reads a type `#[serde(flatten)]`ed into another struct, from
-/// the outer struct's buffer of the keys it does not know (serde 1.0.229,
-/// `FlatMapDeserializer`).
-pub(in crate::parser::schema) enum FlatRead<'a> {
-    /// It TAKES the keys it reads (`deserialize_struct` → `FlatStructAccess`
-    /// for a struct without flatten fields or an adjacently tagged enum,
-    /// `deserialize_enum` for an externally tagged one), or reads nothing:
-    /// they are gone for the outer `deny_unknown_fields` check and for every
-    /// map flattened after it.
-    Takes,
-    /// It reads through `FlatMapAccess`, which only BORROWS the buffered
-    /// entries: a struct with a (deserialized) flatten field of its own
-    /// (`deserialize_map`), an internally tagged / untagged enum or one with
-    /// an untagged variant (`deserialize_any`). Its keys stay in the buffer,
-    /// so the outer `deny_unknown_fields` rejects them and every flattened
-    /// map reads them. `known_keys`: a struct (its keys can be listed).
-    Leaves { known_keys: bool },
-    /// A newtype (`deserialize_newtype_struct` hands it the buffer as is)
-    /// or `#[serde(transparent)]` wrapper: read like this type.
-    Through(&'a syn::Type),
-}
-
-/// Whether serde reads `field` on input: a field skipped there (`skip`, or
-/// `skip_deserializing`) takes no keys from the buffer, so a flattened one
-/// neither makes its struct a map nor leaves keys for a later map.
-fn reads_on_input(field: &syn::Field) -> bool {
-    let skip = extract_serde_skip_flags(&field.attrs);
-    !skip.skip && !skip.skip_deserializing
-}
-
-/// How serde reads `item` when it is flattened (see [`FlatRead`]).
-pub(in crate::parser::schema) fn flat_read(item: &syn::Item) -> FlatRead<'_> {
-    let read = |field: &&syn::Field| reads_on_input(field);
-    match item {
-        syn::Item::Struct(item) => {
-            let transparent = extract_transparent(&item.attrs);
-            match &item.fields {
-                syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                    FlatRead::Through(&fields.unnamed[0].ty)
-                }
-                fields if transparent => fields
-                    .iter()
-                    .find(read)
-                    .map_or(FlatRead::Takes, |field| FlatRead::Through(&field.ty)),
-                syn::Fields::Named(fields)
-                    if fields
-                        .named
-                        .iter()
-                        .filter(read)
-                        .any(|field| extract_flatten(&field.attrs)) =>
-                {
-                    FlatRead::Leaves { known_keys: true }
-                }
-                _ => FlatRead::Takes,
-            }
-        }
-        syn::Item::Enum(item)
-            if !matches!(
-                extract_enum_repr(&item.attrs),
-                SerdeEnumRepr::ExternallyTagged | SerdeEnumRepr::AdjacentlyTagged { .. }
-            ) || item
-                .variants
-                .iter()
-                .any(|variant| extract_untagged(&variant.attrs)) =>
-        {
-            FlatRead::Leaves { known_keys: false }
-        }
-        _ => FlatRead::Takes,
-    }
-}
-
 /// What a flattened member does with the keys serde buffered for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FlatKind {
@@ -426,6 +354,17 @@ enum FlatKind {
     /// the buffer: under `deny_unknown_fields` the request view lists those
     /// keys (see `struct_schema::flatten`).
     Variant,
+}
+
+/// How a generic item reads its own type parameter `position` (counted among
+/// its type and const parameters): a newtype / transparent wrapper reads like
+/// its argument (`W<X>` reads like `X`); a named struct flattening the
+/// parameter reads every key when its argument does, and otherwise leaves them
+/// in the buffer (`named`).
+#[derive(Clone, Copy)]
+struct ParamUse {
+    position: usize,
+    named: bool,
 }
 
 /// The [`FlatKind`] of every documented item whose flattened form reads every
@@ -442,9 +381,9 @@ struct FlatKinds {
     /// Kind of each item (by source index) that reads its flattened keys in
     /// one of these ways.
     kinds: Vec<Option<FlatKind>>,
-    /// Generic newtypes over one of their own type parameters (by source
-    /// index), with that parameter's position: `W<X>` reads like `X`.
-    param_of: BTreeMap<usize, usize>,
+    /// Generic items over one of their own type parameters (by source index),
+    /// see [`ParamUse`].
+    param_of: BTreeMap<usize, ParamUse>,
     /// Item index claimed by each scoped key (`b::Foo`, `crate::b::Foo`);
     /// `None` when several items claim it.
     scoped: BTreeMap<String, Option<usize>>,
@@ -490,11 +429,8 @@ impl FlatKinds {
             if let Some(ident) = item_ident(source.item) {
                 claim(&mut flat.bare, &ident, index);
             }
-            if let syn::Item::Struct(definition) = source.item
-                && let FlatRead::Through(ty) = flat_read(source.item)
-                && let Some(position) = type_param_index(ty, &definition.generics)
-            {
-                flat.param_of.insert(index, position);
+            if let Some(param) = own_param(source.item) {
+                flat.param_of.insert(index, param);
             }
         }
         loop {
@@ -543,32 +479,41 @@ impl FlatKinds {
     /// An item's kind: a struct is a map when any flattened member reads
     /// every key.
     fn item_kind(&self, item: &syn::Item) -> Option<FlatKind> {
+        // Only a struct or enum reads keys; its own type parameters are opaque.
+        let generics = match item {
+            syn::Item::Struct(definition) => &definition.generics,
+            syn::Item::Enum(definition) => &definition.generics,
+            _ => return None,
+        };
         if let syn::Item::Struct(item) = item
             && let syn::Fields::Named(fields) = &item.fields
             && fields
                 .named
                 .iter()
                 .filter(|field| extract_flatten(&field.attrs) && reads_on_input(field))
-                .any(|field| self.field_kind(field) == Some(FlatKind::Map))
+                .any(|field| self.field_kind(field, generics) == Some(FlatKind::Map))
         {
             return Some(FlatKind::Map);
         }
         match flat_read(item) {
             FlatRead::Takes => matches!(item, syn::Item::Enum(_)).then_some(FlatKind::Variant),
             FlatRead::Leaves { known_keys } => Some(FlatKind::Leaves { known_keys }),
-            FlatRead::Through(ty) => self.type_kind(ty),
+            FlatRead::Through(ty) => self.type_kind(ty, generics),
         }
     }
 
     /// The kind of a flattened `field` (its `value_type`, seen through
     /// `Box` / `Arc` / ... and an `Option`, exactly as
-    /// `struct_schema::flatten` sees it).
-    fn field_kind(&self, field: &syn::Field) -> Option<FlatKind> {
+    /// `struct_schema::flatten` sees it), written in the scope of `generics`.
+    fn field_kind(&self, field: &syn::Field, generics: &syn::Generics) -> Option<FlatKind> {
         let constraints = extract_schema_constraints(&field.attrs);
-        self.type_kind(flattened_member(field, &constraints).0)
+        self.type_kind(flattened_member(field, &constraints).0, generics)
     }
 
-    fn type_kind(&self, ty: &syn::Type) -> Option<FlatKind> {
+    /// The kind of `ty`, written in the scope of `generics`: a bare name that is
+    /// one of those type parameters is opaque (never a documented item of that
+    /// name).
+    fn type_kind(&self, ty: &syn::Type, generics: &syn::Generics) -> Option<FlatKind> {
         // serde reads an `Option` through the buffer too (`visit_some` on the
         // flat deserializer), so `Option<X>` reads what `X` reads. Wrappers and
         // options nest (`Box<Option<Box<X>>>`, `Option<Option<X>>`), so both
@@ -578,6 +523,9 @@ impl FlatKinds {
             ty = inner;
         }
         let ty = peel(ty);
+        if is_type_param(ty, generics) {
+            return None;
+        }
         let syn::Type::Path(path) = ty else {
             return None;
         };
@@ -592,8 +540,8 @@ impl FlatKinds {
             return Some(FlatKind::Leaves { known_keys: false });
         }
         let index = self.resolve(&path.path)?;
-        if let Some(&position) = self.param_of.get(&index) {
-            // `W<X>` over its own parameter reads what `X` reads.
+        if let Some(&param) = self.param_of.get(&index) {
+            // `W<X>` over its own parameter reads what `X` reads (see `ParamUse`).
             let segment = path.path.segments.last()?;
             let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
                 return None;
@@ -604,7 +552,7 @@ impl FlatKinds {
                 .args
                 .iter()
                 .filter(|arg| !matches!(arg, syn::GenericArgument::Lifetime(_)))
-                .nth(position)
+                .nth(param.position)
                 .and_then(|arg| {
                     if let syn::GenericArgument::Type(ty) = arg {
                         Some(ty)
@@ -612,9 +560,54 @@ impl FlatKinds {
                         None
                     }
                 })?;
-            return self.type_kind(argument);
+            let kind = self.type_kind(argument, generics);
+            return if param.named {
+                // Its flattened parameter is the only member read from the
+                // buffer: every key is read only when `X` reads every key.
+                Some(if kind == Some(FlatKind::Map) {
+                    FlatKind::Map
+                } else {
+                    FlatKind::Leaves { known_keys: true }
+                })
+            } else {
+                kind
+            };
         }
         self.kinds.get(index).copied().flatten()
+    }
+}
+
+/// The type parameter a generic item's flattened read goes through: the field
+/// of a newtype / transparent wrapper, or the one flattened member of a named
+/// struct (`struct Holds<T> { id: u8, #[serde(flatten)] x: T }`).
+fn own_param(item: &syn::Item) -> Option<ParamUse> {
+    let syn::Item::Struct(definition) = item else {
+        return None;
+    };
+    match flat_read(item) {
+        FlatRead::Through(ty) => {
+            type_param_index(ty, &definition.generics).map(|position| ParamUse {
+                position,
+                named: false,
+            })
+        }
+        FlatRead::Leaves { known_keys: true } => {
+            let flattened: Vec<_> = definition
+                .fields
+                .iter()
+                .filter(|field| reads_on_input(field) && extract_flatten(&field.attrs))
+                .collect();
+            let [field] = flattened.as_slice() else {
+                return None;
+            };
+            let constraints = extract_schema_constraints(&field.attrs);
+            let ty = flattened_member(field, &constraints).0;
+            type_param_index(ty, &definition.generics).map(|position| ParamUse {
+                position,
+                named: true,
+            })
+        }
+        FlatRead::Takes | FlatRead::Leaves { known_keys: false } => None,
     }
 }
 
@@ -661,88 +654,6 @@ fn struct_differs(item: &syn::ItemStruct, flat: &FlatKinds) -> bool {
             extract_deny_unknown_fields(&item.attrs),
             flat,
         )
-}
-
-/// The merged `#[serde(flatten)]` members read differently than they write
-/// (see `struct_schema::flatten`): a flattened `Option` accepts any value for
-/// its keys (it becomes `None`), a flattened map (or a struct flattening
-/// one) declared before another flattened member also reads that member's
-/// keys, a member that leaves its keys in the buffer ([`FlatRead::Leaves`])
-/// has them read by a map declared after it too, and under
-/// `deny_unknown_fields` a flattened map is written but never read (the
-/// request view stays closed) and a member leaving its keys has them
-/// rejected. A flattened type parameter may be any of these
-/// (`W<Option<Page>>`), so it differs too. Members are seen through
-/// `value_type` / `Box` / `Arc` / ... like the schema builder sees them
-/// ([`flattened_member`]).
-fn flatten_differs(
-    fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
-    generics: &syn::Generics,
-    deny_unknown_fields: bool,
-    flat: &FlatKinds,
-) -> bool {
-    let mut kinds = Vec::new();
-    // A member skipped on both sides is not in either view (serde ignores it).
-    for field in fields.iter().filter(|field| {
-        extract_flatten(&field.attrs) && !extract_serde_skip_flags(&field.attrs).fully_skipped()
-    }) {
-        let constraints = extract_schema_constraints(&field.attrs);
-        let (ty, optional) = flattened_member(field, &constraints);
-        if optional || is_type_param(peel(ty), generics) {
-            return true;
-        }
-        kinds.push(flat.field_kind(field));
-    }
-    let maps = kinds
-        .iter()
-        .filter(|kind| **kind == Some(FlatKind::Map))
-        .count();
-    let mut maps_seen = 0;
-    kinds.iter().any(|kind| {
-        let follows_map = maps_seen > 0;
-        if *kind == Some(FlatKind::Map) {
-            maps_seen += 1;
-        }
-        follows_map
-            || (kind.is_some() && deny_unknown_fields)
-            || (matches!(kind, Some(FlatKind::Leaves { .. })) && maps > maps_seen)
-    })
-}
-
-/// The position of the type parameter `ty` names (`T` in `<A, T>` is 1, and in
-/// `<const N: usize, T>` it is 1 too), if `ty` is one of `generics`' type
-/// parameters. Positions count every type and const parameter, as the
-/// use-site arguments do (lifetimes are not arguments of the list).
-fn type_param_index(ty: &syn::Type, generics: &syn::Generics) -> Option<usize> {
-    // `Option<T>` reads like `T` (serde reads the flattened value through it).
-    let mut ty = peel(ty);
-    while let Some(inner) = option_inner(ty) {
-        ty = peel(inner);
-    }
-    let syn::Type::Path(path) = ty else {
-        return None;
-    };
-    let ident = path.path.get_ident()?;
-    generics
-        .params
-        .iter()
-        .filter(|param| !matches!(param, syn::GenericParam::Lifetime(_)))
-        .position(|param| matches!(param, syn::GenericParam::Type(param) if param.ident.unraw() == ident.unraw()))
-}
-
-/// `ty` is one of `generics`' type parameters (`T`).
-fn is_type_param(ty: &syn::Type, generics: &syn::Generics) -> bool {
-    matches!(ty, syn::Type::Path(path) if path.qself.is_none()
-    && path.path.get_ident().is_some_and(|ident| {
-        generics.type_params().any(|param| param.ident.unraw() == ident.unraw())
-    }))
-}
-
-/// A map type serde reads through `deserialize_map` (by its last segment).
-fn is_map_type(ty: &syn::Type) -> bool {
-    matches!(ty, syn::Type::Path(path) if path.path.segments.last().is_some_and(|segment| {
-        ["HashMap", "BTreeMap", "IndexMap", "Map"].iter().any(|name| segment.ident.unraw() == name)
-    }))
 }
 
 /// A named field reads differently than it writes.
@@ -960,6 +871,9 @@ fn mixes_unit_and_data(item: &syn::ItemEnum) -> bool {
     unit && data
 }
 
+mod flat_keys;
+pub(in crate::parser::schema) use flat_keys::{FlatRead, flat_read};
+use flat_keys::{flatten_differs, is_map_type, is_type_param, reads_on_input, type_param_index};
 mod idents;
 use idents::{collect_idents, referenced_idents};
 mod input_map;
@@ -976,3 +890,5 @@ mod tests_raw;
 
 #[cfg(test)]
 mod tests_field_type;
+#[cfg(test)]
+mod tests_flat_params;

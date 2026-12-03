@@ -797,7 +797,7 @@ fn same_ident_types_keep_their_own_kinds() {
             Some(FlatKind::Leaves { known_keys: false }),
         ]
     );
-    let kind = |ty: &str| flat.type_kind(&syn::parse_str(ty).unwrap());
+    let kind = |ty: &str| flat.type_kind(&syn::parse_str(ty).unwrap(), &syn::Generics::default());
     assert_eq!(kind("a::Foo"), Some(FlatKind::Leaves { known_keys: true }));
     assert_eq!(
         kind("crate::b::Foo"),
@@ -833,7 +833,7 @@ fn qualified_flattened_type_reads_its_own_module() {
         },
     ];
     let flat = FlatKinds::of(&sources);
-    let kind = |ty: &str| flat.type_kind(&syn::parse_str(ty).unwrap());
+    let kind = |ty: &str| flat.type_kind(&syn::parse_str(ty).unwrap(), &syn::Generics::default());
     assert_eq!(kind("a::Meta"), Some(FlatKind::Map));
     assert_eq!(kind("b::Meta"), None);
     assert!(!directly_differs(&outer, &flat));
