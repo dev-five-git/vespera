@@ -582,7 +582,7 @@ fn start_once_for_crate_starts_each_job_of_a_crate_once() {
 /// differently named job of the same crate are both new.
 #[test]
 fn claim_jobs_dedups_per_crate_and_name() {
-    let started = Mutex::new(BTreeSet::new());
+    let started = Mutex::new(BTreeMap::new());
     let job = |name| CronJob::new("* * * * * *", tick).with_name(name);
     let mut seen = Vec::new();
     let mut record = |jobs: Vec<CronJob>| {
@@ -604,7 +604,7 @@ fn job_names(jobs: &[CronJob]) -> Vec<&'static str> {
 /// call with nothing new never invokes `start`.
 #[test]
 fn a_failed_crate_start_releases_its_claims_for_a_retry() {
-    let started = Mutex::new(BTreeSet::new());
+    let started = Mutex::new(BTreeMap::new());
     let job = |name| CronJob::new("* * * * * *", tick).with_name(name);
     let mut attempts = Vec::new();
     start_crate_jobs(&started, "a", vec![job("x"), job("y")], |jobs| {
@@ -612,7 +612,11 @@ fn a_failed_crate_start_releases_its_claims_for_a_retry() {
         false
     });
     assert!(
-        started.lock().unwrap().is_empty(),
+        started
+            .lock()
+            .unwrap()
+            .values()
+            .all(|flag| !flag.load(Ordering::SeqCst)),
         "failed claims are released"
     );
 
@@ -831,4 +835,129 @@ fn a_refused_host_hand_off_reports_each_job() {
         drop(hook);
         true
     }));
+}
+
+static REVIVED_TICKS: AtomicUsize = AtomicUsize::new(0);
+static REVIVE_SHADOW_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+fn revived_tick() -> JobFuture {
+    Box::pin(async {
+        REVIVED_TICKS.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+fn revive_shadow_tick() -> JobFuture {
+    Box::pin(async {
+        REVIVE_SHADOW_TICKS.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+/// Waits (bounded) until the claim of `(krate, name)` is released: the
+/// runtime's task drop, not the `block_on` return, is what clears it.
+fn wait_for_claim_release(krate: &'static str, name: &'static str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let released = STARTED_JOBS
+            .lock()
+            .unwrap()
+            .get(&(krate, name))
+            .is_some_and(|flag| !flag.load(Ordering::SeqCst));
+        if released {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// A job whose scheduler died with its runtime (the end of a temporary
+/// `Runtime`) is started again by a later factory call on a live runtime,
+/// while a repeat call with a scheduler alive still dedups.
+#[test]
+fn a_job_is_started_again_once_its_runtime_is_dropped() {
+    static ONCE: Once = Once::new();
+    let job = |run| CronJob::new("* * * * * *", run).with_name("jobs::__revive_probe");
+    let first = tokio::runtime::Runtime::new().unwrap();
+    first.block_on(async { start_once_for_crate(&ONCE, "revive_crate", [job(revived_tick)]) });
+    assert!(wait_for(&REVIVED_TICKS, 1), "first scheduler never fired");
+    drop(first);
+    assert!(
+        wait_for_claim_release("revive_crate", "jobs::__revive_probe"),
+        "a dropped runtime must release the job's claim"
+    );
+
+    let before = REVIVED_TICKS.load(Ordering::SeqCst);
+    let second = tokio::runtime::Runtime::new().unwrap();
+    second.block_on(async { start_once_for_crate(&ONCE, "revive_crate", [job(revived_tick)]) });
+    assert!(
+        wait_for(&REVIVED_TICKS, before + 1),
+        "the job was not started again on the live runtime"
+    );
+    second.block_on(async {
+        start_once_for_crate(&ONCE, "revive_crate", [job(revive_shadow_tick)]);
+    });
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(REVIVE_SHADOW_TICKS.load(Ordering::SeqCst), 0);
+}
+
+/// After a process-wide shutdown a finished job keeps its claim, so a later
+/// factory call does not start it again; without shutdown the claim is freed.
+#[tokio::test]
+async fn a_shutdown_keeps_the_claim_of_a_finished_job() {
+    let job_with = |flag| CronJob {
+        claim: Some(flag),
+        ..CronJob::new("0 0 0 1 1 * 1970", tick)
+    };
+    let stopped = controller();
+    stopped.shutdown();
+    let kept: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
+    run_job(job_with(kept), stopped).await;
+    assert!(kept.load(Ordering::SeqCst), "a shutdown keeps the claim");
+
+    let released: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
+    run_job(job_with(released), controller()).await;
+    assert!(
+        !released.load(Ordering::SeqCst),
+        "a finished job frees its claim"
+    );
+}
+
+static UNPOLLED_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+fn unpolled_tick() -> JobFuture {
+    Box::pin(async {
+        UNPOLLED_TICKS.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+/// A runtime that is dropped before it ever polls the spawned scheduler (a
+/// current-thread `block_on` that returns right after `start`) must still
+/// release the claim, so a later call on a live runtime starts the job again.
+#[test]
+fn a_claim_is_released_when_the_runtime_drops_the_job_before_its_first_poll() {
+    static ONCE: Once = Once::new();
+    let job = |run| CronJob::new("* * * * * *", run).with_name("jobs::__unpolled_probe");
+    let first = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    first.block_on(async { start_once_for_crate(&ONCE, "unpolled_crate", [job(unpolled_tick)]) });
+    let claimed = STARTED_JOBS
+        .lock()
+        .unwrap()
+        .get(&("unpolled_crate", "jobs::__unpolled_probe"))
+        .is_some_and(|flag| flag.load(Ordering::SeqCst));
+    assert!(claimed, "the spawn must have claimed the job");
+    drop(first);
+    assert!(
+        wait_for_claim_release("unpolled_crate", "jobs::__unpolled_probe"),
+        "an unpolled job dropped with its runtime must release its claim"
+    );
+
+    let second = tokio::runtime::Runtime::new().unwrap();
+    second.block_on(async { start_once_for_crate(&ONCE, "unpolled_crate", [job(unpolled_tick)]) });
+    assert!(
+        wait_for(&UNPOLLED_TICKS, 1),
+        "the job was not started again on the live runtime"
+    );
 }
