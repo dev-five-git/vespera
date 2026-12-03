@@ -614,7 +614,11 @@ fn has_null_branch(members: &[SchemaRef]) -> bool {
 }
 
 /// Whether `schema` provably rejects `null`: an inline, non-nullable schema
-/// with a non-`null` `type` or an `enum` without `null`.  A `$ref` (not
+/// with a non-`null` `type` or an `enum` without `null`, an `allOf` with one
+/// rejecting member, an `anyOf` / `oneOf` whose members all reject (a `oneOf`
+/// with no admitting member rejects too), or a `not` whose subschema admits
+/// `null`.  The recursion follows inline members only (a `$ref` is never
+/// followed), so it is bounded by the document's nesting.  A `$ref` (not
 /// resolvable here) and anything else is not provable.
 fn rejects_null(schema: &SchemaRef) -> bool {
     let SchemaRef::Inline(schema) = schema else {
@@ -628,7 +632,20 @@ fn rejects_null(schema: &SchemaRef) -> bool {
             || schema
                 .r#enum
                 .as_ref()
-                .is_some_and(|values| !values.contains(&serde_json::Value::Null)))
+                .is_some_and(|values| !values.contains(&serde_json::Value::Null))
+            || schema
+                .all_of
+                .as_deref()
+                .is_some_and(|members| members.iter().any(rejects_null))
+            || schema
+                .any_of
+                .as_deref()
+                .is_some_and(|members| members.iter().all(rejects_null))
+            || schema
+                .one_of
+                .as_deref()
+                .is_some_and(|members| members.iter().all(rejects_null))
+            || schema.not.as_ref().is_some_and(admits_null))
 }
 
 impl Serialize for Schema {

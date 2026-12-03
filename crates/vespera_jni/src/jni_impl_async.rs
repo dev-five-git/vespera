@@ -500,22 +500,40 @@ mod tests {
     }
 
     /// A missing runtime answers the runtime-unavailable wire, and its status
-    /// is pinned: `503` once the runtime is shut down, `500` before (the
-    /// runtime could not be built).  Unit tests never shut the runtime down.
+    /// is pinned to the literal `500` (the runtime could not be built; the
+    /// `503` after a shutdown is pinned by `shutdown_tests`).
+    ///
+    /// Other unit tests of this binary shut the shared runtime down, so this
+    /// runs in a child process where nothing has shut it down yet.
     #[test]
     fn a_missing_runtime_answers_the_unavailable_wire() {
+        const CHILD_ENV: &str = "VESPERA_JNI_ASYNC_MISSING_RUNTIME_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current unit-test executable"),
+            )
+            .args([
+                "--exact",
+                "jni_impl::async_dispatch::tests::a_missing_runtime_answers_the_unavailable_wire",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run isolated missing-runtime child test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated missing-runtime test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let wire = unscheduled_wire(&Ok(false));
-        let expected = if vespera_inprocess::runtime::runtime_shut_down() {
-            503
-        } else {
-            500
-        };
         let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
         let header = std::str::from_utf8(&wire[4..4 + len]).unwrap();
-        assert!(
-            header.contains(&format!(r#""status":{expected}"#)),
-            "{header}"
-        );
+        assert!(header.contains(r#""status":500"#), "{header}");
         assert!(!header.contains(r#""panicked""#), "{header}");
     }
 
