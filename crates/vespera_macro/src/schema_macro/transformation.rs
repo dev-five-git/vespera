@@ -34,9 +34,10 @@ use quote::{ToTokens, quote};
 use syn::punctuated::Punctuated;
 
 use super::cfg_eval::{cfg_attr_metas, statically_false};
+use super::file_lookup::is_extern_crate;
 use super::input::PartialMode;
 use super::module_scope::{Resolved, module_scope, path_readable_from, path_tokens, resolve_name};
-use super::type_utils::{external_globs, is_prelude_name};
+use super::type_utils::{external_globs, is_prelude_name, is_std_resolved};
 use crate::parser::extract_rename_all_for;
 use crate::parser::schema::{SerdeSide, extract_field_rename_for, rename_field};
 
@@ -368,7 +369,14 @@ fn path_text(path: &syn::Path) -> String {
 /// `None`: the path stays as written.
 fn glob_supplied(segments: &[String], module_path: &[String]) -> Option<Vec<String>> {
     let first = segments.first()?;
-    if is_prelude_name(first) || matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
+    // A std-resolved root (`Default::default`, `std::u32::MAX`, `Some`) or a
+    // `--extern` crate root (`codec_crate::as_hex`) names the same item in every
+    // module, so no glob supplies it (R67-SM4-1; the type side agrees).
+    if is_prelude_name(first)
+        || is_std_resolved(first)
+        || is_extern_crate(first)
+        || matches!(first.as_str(), "crate" | "self" | "super" | "Self")
+    {
         return None;
     }
     let scope = module_scope(module_path)?;

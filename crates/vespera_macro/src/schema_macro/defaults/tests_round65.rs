@@ -85,6 +85,29 @@ fn generated(field: &str) -> String {
     "#[sea_orm(default_value = 5)] #[schema(value_type = Vec<i32>, default = 5)] pub n: i32",
     false
 )]
+// R67-SM1-L1: a float field's two spellings of one number are one value, so
+// the equal values compile whatever the digits (`5.0` kept its written digits).
+#[case::float_integral_spelling_equal(
+    "#[sea_orm(default_value = 5.0)] #[schema(default = 5)] pub n: f64",
+    false
+)]
+#[case::float_trailing_zero_equal(
+    "#[sea_orm(default_value = 0.70)] #[schema(default = 0.7)] pub n: f64",
+    false
+)]
+#[case::float_exponent_equal(
+    "#[sea_orm(default_value = 1e3)] #[schema(default = 1000)] pub n: f32",
+    false
+)]
+#[case::float_really_differs(
+    "#[sea_orm(default_value = 5.0)] #[schema(default = 5.5)] pub n: f64",
+    true
+)]
+// A string field keeps its text: `1e3` and `1000` are two strings.
+#[case::string_exponent_text_differs(
+    "#[sea_orm(default_value = \"1e3\")] #[schema(default = \"1000\")] pub s: String",
+    true
+)]
 fn documented_default_must_be_the_sea_orm_literal(#[case] field: &str, #[case] refused: bool) {
     let output = generated(field);
     assert_eq!(
