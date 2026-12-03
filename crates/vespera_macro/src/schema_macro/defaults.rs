@@ -8,10 +8,10 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::cfg_eval::Predicate;
-use super::field_attrs::CarriedAttrs;
+use super::field_attrs::{CarriedAttrs, schema_items};
 use super::seaorm::{
-    extract_sea_orm_default_expr_sql, extract_sea_orm_default_value, has_sea_orm_primary_key,
-    is_sql_function_default,
+    default_literal_text, extract_sea_orm_default_expr_sql, extract_sea_orm_default_value,
+    has_sea_orm_primary_key, is_sql_function_default,
 };
 use super::type_utils;
 use crate::parser::extract_default;
@@ -204,22 +204,12 @@ fn documented_default(attrs: &[syn::Attribute]) -> Option<String> {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("schema"))
-        .find_map(|attr| {
-            let metas = attr
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )
-                .ok()?;
-            metas.into_iter().find_map(|meta| match meta {
-                syn::Meta::NameValue(nv) if nv.path.is_ident("default") => Some(match nv.value {
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(text),
-                        ..
-                    }) => text.value(),
-                    other => quote!(#other).to_string(),
-                }),
-                _ => None,
-            })
+        .filter_map(schema_items)
+        .flatten()
+        .filter(|item| item.key == "default")
+        .find_map(|item| match syn::parse2::<syn::Meta>(item.tokens).ok()? {
+            syn::Meta::NameValue(nv) => Some(default_literal_text(&nv.value)),
+            _ => None,
         })
 }
 

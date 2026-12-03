@@ -215,14 +215,14 @@ pub fn reroot_schema_attr(attr: &syn::Attribute, module_path: &[String]) -> syn:
 
 /// One item of a `#[schema(..)]` list: its key and its tokens (a
 /// `value_type = T` value is a type, every other value an expression).
-struct SchemaItem {
-    key: String,
-    tokens: TokenStream,
+pub(super) struct SchemaItem {
+    pub(super) key: String,
+    pub(super) tokens: TokenStream,
     value_type: Option<syn::Type>,
 }
 
 /// The items of a `#[schema(..)]` attribute (`None` when it does not parse).
-fn schema_items(attr: &syn::Attribute) -> Option<Vec<SchemaItem>> {
+pub(super) fn schema_items(attr: &syn::Attribute) -> Option<Vec<SchemaItem>> {
     let mut items = Vec::new();
     attr.parse_nested_meta(|meta| {
         let path = &meta.path;

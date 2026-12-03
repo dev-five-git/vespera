@@ -98,6 +98,56 @@ fn adapter_fields_of_the_model_are_accepted() {
     assert!(helpers.is_ok(), "{helpers:?}");
 }
 
+/// R66-S3-M1: a DTO field a known-false `cfg` removes is not read by the
+/// generated `From`, so a model that lacks it is accepted; with the feature on
+/// the field is read and the missing model field is still refused.
+#[test]
+fn adapter_field_cfg_removed_from_the_dto_is_not_checked() {
+    let dir = user_crate(
+        "pub struct Model {
+    pub id: i32,
+}
+",
+    );
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc
+--crate-name
+x
+",
+    );
+    let helpers = adapter(
+        &dir,
+        "pub struct UserInArticle { pub id: i32, #[cfg(feature = \"pg\")] pub extra: String }",
+    );
+    assert!(helpers.is_ok(), "{helpers:?}");
+}
+
+#[test]
+fn adapter_field_cfg_on_in_the_dto_is_still_checked() {
+    let dir = user_crate(
+        "pub struct Model {
+    pub id: i32,
+}
+",
+    );
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc
+--crate-name
+x
+--cfg
+feature=\"pg\"",
+    );
+    let error = adapter(
+        &dir,
+        "pub struct UserInArticle { pub id: i32, #[cfg(feature = \"pg\")] pub extra: String }",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("has no field `extra`"), "{error}");
+}
+
 /// A related type that is not a path (`[u8; 2]`) names no model, so the
 /// adapter check leaves it to rustc (R65-SM3-B3-L1).
 #[test]

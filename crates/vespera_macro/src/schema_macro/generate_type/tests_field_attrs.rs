@@ -19,8 +19,9 @@ pub struct Source {
     pub title: String,
     #[sea_orm(default_value = "5")]
     pub seeded: i32,
-    #[sea_orm(default_value = "7")]
-    #[schema(default = 7)]
+    // R66-T1: an explicit `#[schema(default)]` with no SeaORM default is the
+    // explicit-wins path (a SeaORM value that differs is a compile error now).
+    #[schema(default = 9)]
     pub overridden: i32,
     #[cfg_attr(feature = "x", schema(maximum = 3), sea_orm(indexed))]
     pub plain: bool,

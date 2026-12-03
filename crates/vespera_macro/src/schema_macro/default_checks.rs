@@ -1,6 +1,6 @@
 //! Spanned `Default` checks for the fields a serde `Deserialize` derive fills
 //! with `Default::default()` (`skip` / `skip_deserializing`, a bare `default`),
-//! unless a plain item of the field also names `default = "path"`: serde then
+//! unless an item of the field also names `default = "path"`: serde then
 //! calls that path and never `Default::default()` (R59-SM5-H1).
 //!
 //! A `schema_type!` proxy or inline type derives `Deserialize` next to a source
@@ -9,23 +9,18 @@
 //! is spanned on the field's own type instead (R58-SM3-L1).
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 
+use super::cfg_eval::{Predicate, cfg_attr_metas};
 use super::field_attrs::field_cfgs;
 
-/// Whether serde's derive fills the field with `Default::default()`: some plain
-/// `serde(..)` item of `attrs` is a bare `default`, or `skip` /
-/// `skip_deserializing` when the owner has no container default; no plain item
-/// is `default = "path"` (serde calls that path instead, whatever else the field
-/// says; R59-SM5-H1). A `cfg_attr`-wrapped item is not read here.
-///
-/// With a container `default` (`container_default`) serde fills a skipped field
-/// from `__default.<field>` instead, so only a field-level bare `default` (which
-/// wins over the container) still calls `Default::default()` (R60-SM5-L1).
-fn serde_defaults(attrs: &[syn::Attribute], container_default: bool) -> bool {
-    let items: Vec<syn::Meta> = attrs
+/// The serde items of `attrs` with the predicate each applies under (`None`
+/// for a plain `#[serde(..)]` item): R66-SM5-L1, a `cfg_attr(p, serde(..))`
+/// item is read under `p`, as serde reads it.
+fn serde_items(attrs: &[syn::Attribute]) -> Vec<(Option<Predicate>, syn::Meta)> {
+    let plain = attrs
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
         .filter_map(|attr| {
@@ -33,25 +28,93 @@ fn serde_defaults(attrs: &[syn::Attribute], container_default: bool) -> bool {
                 .ok()
         })
         .flatten()
-        .collect();
-    let names_path = items
-        .iter()
-        .any(|meta| matches!(meta, syn::Meta::NameValue(item) if item.path.is_ident("default")));
-    !names_path
-        && items.iter().any(|meta| {
-            matches!(meta, syn::Meta::Path(path)
-                if path.is_ident("default")
-                    || (!container_default
-                        && (path.is_ident("skip_deserializing") || path.is_ident("skip"))))
+        .map(|meta| (None, meta));
+    let gated = cfg_attr_metas(attrs)
+        .into_iter()
+        .filter(|(_, meta)| meta.path().is_ident("serde"))
+        .filter_map(|(predicate, meta)| {
+            let items = meta
+                .require_list()
+                .ok()?
+                .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                .ok()?;
+            Some(
+                items
+                    .into_iter()
+                    .map(|item| (Some(predicate.clone()), item))
+                    .collect::<Vec<_>>(),
+            )
         })
+        .flatten();
+    plain.chain(gated).collect()
+}
+
+/// Whether one serde item fills the field with `Default::default()` (the
+/// first flag) and whether it names `default = "path"` (the second). A
+/// container `default` makes `skip` / `skip_deserializing` fill it from
+/// `__default.<field>` instead, so only a bare `default` counts then
+/// (R60-SM5-L1).
+fn item_effect(meta: &syn::Meta, container_default: bool) -> (bool, bool) {
+    let names_path = matches!(meta, syn::Meta::NameValue(item) if item.path.is_ident("default"));
+    let defaults = matches!(meta, syn::Meta::Path(path)
+        if path.is_ident("default")
+            || (!container_default
+                && (path.is_ident("skip_deserializing") || path.is_ident("skip"))));
+    (defaults, names_path)
+}
+
+/// The condition under which serde fills the field with `Default::default()`,
+/// as the `cfg` predicates that must all hold: an empty list means always
+/// (a plain item), `None` means never. A `default = "path"` item wins over
+/// every other one (R59-SM5-H1), so one that is unconditional gives `None`,
+/// and one under `cfg_attr(p, ..)` adds `not(p)` to the condition.
+///
+/// Serde calls `Default::default()` under `p` when a `skip` / bare `default`
+/// item is live under `p` (or a plain one exists), and no `default = "path"`
+/// item is live under the same configuration.
+fn default_call_cfg(attrs: &[syn::Attribute], container_default: bool) -> Option<Vec<TokenStream>> {
+    let (mut defaults, mut names_path) = (false, false);
+    let (mut defaults_under, mut names_under) = (Vec::new(), Vec::new());
+    for (predicate, meta) in serde_items(attrs) {
+        let (fills, names) = item_effect(&meta, container_default);
+        match predicate {
+            None => {
+                defaults |= fills;
+                names_path |= names;
+            }
+            Some(predicate) => {
+                if fills {
+                    defaults_under.push(predicate.clone());
+                }
+                if names {
+                    names_under.push(predicate);
+                }
+            }
+        }
+    }
+    if names_path {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !defaults {
+        if defaults_under.is_empty() {
+            return None;
+        }
+        parts.push(quote! { any(#(#defaults_under),*) });
+    }
+    if !names_under.is_empty() {
+        parts.push(quote! { not(any(#(#names_under),*)) });
+    }
+    Some(parts)
 }
 
 /// The check of one field of `owner` (`name`, `attrs`, `ty`): `None` unless
 /// serde fills it with `Default::default()`. The check is one function, named
-/// after the owner and the field, carrying the field's `cfg`s, and spanned on
-/// `ty` so rustc points at the user's type when it is not `Default`.
+/// after the owner and the field, carrying the field's `cfg`s and the `cfg` of
+/// the configurations serde fills it in (R66-SM5-L1), and spanned on `ty` so
+/// rustc points at the user's type when it is not `Default`.
 /// `container_default` is whether the owner's `Deserialize` has a container
-/// `default` (see [`serde_defaults`]).
+/// `default` (see [`item_effect`]).
 pub(super) fn default_check(
     owner: &syn::Ident,
     name: &syn::Ident,
@@ -59,13 +122,13 @@ pub(super) fn default_check(
     ty: &TokenStream,
     container_default: bool,
 ) -> Option<TokenStream> {
-    if !serde_defaults(attrs, container_default) {
-        return None;
-    }
+    let parts = default_call_cfg(attrs, container_default)?;
     let cfgs = field_cfgs(attrs);
+    let gate = (!parts.is_empty()).then(|| quote! { #[cfg(all(#(#parts),*))] });
     let check = format_ident!("__vespera_default_{}_{}", owner, name);
     Some(quote_spanned! { ty.span() =>
         #(#cfgs)*
+        #gate
         #[allow(dead_code)]
         fn #check() {
             fn assert_default<T: ::core::default::Default>() {}
@@ -81,22 +144,15 @@ mod tests {
     use super::*;
 
     fn field_check(source: &str) -> Option<String> {
-        let item: syn::ItemStruct =
-            syn::parse_str(&format!("struct Owner {{ {source} }}")).unwrap();
-        let field = item.fields.iter().next().unwrap();
-        let ty = &field.ty;
-        default_check(
-            &syn::Ident::new("Proxy", proc_macro2::Span::call_site()),
-            field.ident.as_ref().unwrap(),
-            &field.attrs,
-            &quote!(#ty),
-            false,
-        )
-        .map(|tokens| tokens.to_string())
+        field_check_with(source, false)
     }
 
     /// The same field under a container `default` (R60-SM5-L1).
     fn field_check_with_container_default(source: &str) -> Option<String> {
+        field_check_with(source, true)
+    }
+
+    fn field_check_with(source: &str, container_default: bool) -> Option<String> {
         let item: syn::ItemStruct =
             syn::parse_str(&format!("struct Owner {{ {source} }}")).unwrap();
         let field = item.fields.iter().next().unwrap();
@@ -106,7 +162,7 @@ mod tests {
             field.ident.as_ref().unwrap(),
             &field.attrs,
             &quote!(#ty),
-            true,
+            container_default,
         )
         .map(|tokens| tokens.to_string())
     }
@@ -175,5 +231,66 @@ mod tests {
             field_check("#[cfg(feature = \"x\")] #[serde(skip)] pub secret: Secret").unwrap();
         assert!(check.contains("cfg"), "{check}");
         assert!(check.contains("feature = \"x\""), "{check}");
+    }
+
+    /// R66-SM5-L1: a `default = "path"` under `cfg_attr(p, ..)` replaces
+    /// `Default::default()` only while `p` holds, so the check is gated by
+    /// `not(p)` and is not an unconditional rejection.
+    #[test]
+    fn a_cfg_attr_default_path_gates_the_check_off() {
+        let check = field_check(
+            "#[serde(skip)] #[cfg_attr(feature = \"f\", serde(default = \"make\"))] pub secret: Secret",
+        )
+        .unwrap();
+        assert!(
+            check.contains("cfg (all (not (any (feature = \"f\"))))"),
+            "{check}"
+        );
+    }
+
+    /// A `skip` under `cfg_attr(p, ..)` fills the field with `Default::default()`
+    /// only while `p` holds: the check is gated by `p`.
+    #[test]
+    fn a_cfg_attr_skip_gates_the_check_on() {
+        let check =
+            field_check("#[cfg_attr(feature = \"f\", serde(skip))] pub secret: Secret").unwrap();
+        assert!(
+            check.contains("cfg (all (any (feature = \"f\")))"),
+            "{check}"
+        );
+    }
+
+    /// Several `cfg_attr` items combine: the check holds where some skip item
+    /// is live and no `default = "path"` item is.
+    #[test]
+    fn cfg_attr_items_combine_per_configuration() {
+        let check = field_check(
+            "#[cfg_attr(a, serde(skip))] #[cfg_attr(b, serde(skip))] \
+             #[cfg_attr(c, serde(default = \"make\"))] pub secret: Secret",
+        )
+        .unwrap();
+        assert!(
+            check.contains("cfg (all (any (a , b) , not (any (c))))"),
+            "{check}"
+        );
+        assert!(
+            field_check("#[cfg_attr(a, serde(default = \"make\"))] pub secret: Secret").is_none()
+        );
+    }
+
+    /// A `cfg_attr` skip under a container `default` is filled from the
+    /// container, and an unparseable serde list contributes nothing.
+    #[test]
+    fn cfg_attr_items_follow_the_container_default_and_parse_rules() {
+        assert!(
+            field_check_with_container_default(
+                "#[cfg_attr(feature = \"f\", serde(skip))] pub secret: Secret"
+            )
+            .is_none()
+        );
+        assert!(
+            field_check("#[cfg_attr(feature = \"f\", serde(= 1))] pub secret: Secret").is_none()
+        );
+        assert!(field_check("#[cfg_attr(feature = \"f\", serde)] pub secret: Secret").is_none());
     }
 }

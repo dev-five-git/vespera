@@ -15,7 +15,7 @@ pub struct Dto {
     pub title: String,
     #[garde(skip)]
     pub seeded: i32,
-    #[schema(default = 7)]
+    #[schema(default = 9)]
     #[garde(skip)]
     pub overridden: i32,
     #[cfg_attr(feature = "x", schema(maximum = 3))]

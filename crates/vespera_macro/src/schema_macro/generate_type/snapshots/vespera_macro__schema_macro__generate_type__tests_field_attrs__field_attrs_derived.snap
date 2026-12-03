@@ -6,10 +6,6 @@ expression: "format!(\"{code}\\n// ---- metadata ----\\n{}\", metadata.unwrap_or
 fn default_3_Dto_seeded() -> i32 {
     "5".parse().unwrap()
 }
-#[allow(non_snake_case)]
-fn default_3_Dto_overridden() -> i32 {
-    "7".parse().unwrap()
-}
 #[allow(deprecated)]
 #[derive(
     serde::Serialize,
@@ -32,9 +28,8 @@ pub struct Dto {
     #[serde(default = "default_3_Dto_seeded")]
     #[schema(default = "5")]
     pub seeded: i32,
-    #[schema(default = 7)]
+    #[schema(default = 9)]
     #[garde(skip)]
-    #[serde(default = "default_3_Dto_overridden")]
     pub overridden: i32,
     #[cfg_attr(feature = "x", schema(maximum = 3))]
     #[garde(skip)]

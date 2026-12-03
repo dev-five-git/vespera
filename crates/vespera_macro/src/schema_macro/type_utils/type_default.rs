@@ -169,7 +169,12 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
             // The segment is the resolved type's, so its generic arguments (the
             // zone of `DateTime`) are the followed alias target's.
             let (name, resolved) = match resolved_path(&segments, source_module, segment) {
-                Some((path, resolved)) if is_ecosystem_path(&path) || is_std_path(&path) => {
+                // A one-segment path is an alias target no scope names (an external
+                // glob's `Uuid`): that target is the type, not the written alias
+                // (R66-SM4-L1).
+                Some((path, resolved))
+                    if is_ecosystem_path(&path) || is_std_path(&path) || path.len() == 1 =>
+                {
                     (path.last().cloned().unwrap_or(written), resolved)
                 }
                 Some(_) if ECOSYSTEM_DEFAULT_NAMES.contains(&written.as_str()) => return None,

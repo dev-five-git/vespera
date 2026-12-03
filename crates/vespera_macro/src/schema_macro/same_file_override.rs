@@ -399,8 +399,14 @@ fn check_model_fields(
         return Ok(());
     };
     let call_site = crate::schema_macro::call_site_module();
-    // `named_fields` admits named fields only, so every field has an ident.
-    for ident in fields.iter().filter_map(|field| field.ident.as_ref()) {
+    // `named_fields` admits named fields only, so every field has an ident. A
+    // field a known-false `cfg` removes is not read by the generated `From`
+    // either, so the model need not have it (R66-S3-M1).
+    let live = fields
+        .iter()
+        .filter(|field| !crate::schema_macro::cfg_eval::compiled_out(&field.attrs))
+        .filter_map(|field| field.ident.as_ref());
+    for ident in live {
         let model_field = model.fields.iter().find(|model_field| {
             !crate::schema_macro::cfg_eval::compiled_out(&model_field.attrs)
                 && model_field.ident.as_ref() == Some(ident)
