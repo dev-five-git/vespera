@@ -140,6 +140,22 @@ fn flattened_extension_values_refuse_a_repeated_nested_key(#[case] json: String)
     assert!(error.contains("duplicate field `k`"), "{error}");
 }
 
+/// The same holds for the `x-*` keys of a Paths map, a Responses map and a
+/// Callback Object (their values are read as a `StrictValue` too).
+#[rstest]
+#[case::paths(document_with_paths(r#"{"/x":{},"x-a":{"k":1,"k":2}}"#))]
+#[case::responses(document_with_paths(
+    r#"{"/x":{"get":{"responses":{"200":{"description":"ok"},"x-a":{"k":1,"k":2}}}}}"#
+))]
+#[case::callback_object(document_with_paths(
+    r#"{"/x":{"post":{"responses":{"200":{"description":"ok"}},"callbacks":{"cb":{"{$url}":{"get":{"responses":{"200":{"description":"ok"}}}},"x-a":{"k":1,"k":2}}}}}}"#
+))]
+fn map_extension_values_refuse_a_repeated_nested_key(#[case] json: String) {
+    let error =
+        load_document(&json).expect_err("a repeated key inside an x-* value must be refused");
+    assert!(error.contains("duplicate field `k`"), "{error}");
+}
+
 /// Accepted input is unchanged for the flattened map: `x-*` values are kept
 /// as JSON, and unknown non-`x-*` keys are still ignored.
 #[test]

@@ -47,7 +47,11 @@ pub enum RequestChunk {
     /// Clean end of the request body.
     End,
     /// The producer failed; the request body errors out instead of
-    /// ending cleanly.
+    /// ending cleanly.  The handler sees a body error, not the host's
+    /// exception: an axum body extractor (`Bytes`, `Json`, …) answers `400`
+    /// for it like any unreadable body.  The status belongs to the extractor
+    /// (axum's `FailedToBufferBody`), so a handler that wants another status
+    /// must read the body itself.  Known limit, kept as is.
     Error,
 }
 

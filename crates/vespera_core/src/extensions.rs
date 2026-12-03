@@ -286,7 +286,9 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for ObjectMap<V> {
                 ));
             }
             let value = if is_extension(&key) {
-                map.next_value::<IgnoredAny>()?;
+                // Read as a `StrictValue` (as the flattened `x-*` maps read
+                // theirs), so a key repeated inside it is refused too.
+                map.next_value::<StrictValue>()?;
                 None
             } else {
                 // Prefix the key, as a buffered read did: `/users: 200: ...`.
