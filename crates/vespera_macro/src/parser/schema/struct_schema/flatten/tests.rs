@@ -177,6 +177,11 @@ fn flattened_unit_variants_keep_ref_branches() {
 #[case::alias("Alias", false)]
 #[case::leaving("Meta", true)]
 #[case::newtype("Wrapped", true)]
+// R69-P2-M1: serde reads an external `serde_json::Value` through
+// `deserialize_any`, which leaves every key; a local `Value` (the bare ident)
+// is the local struct, which takes its keys.
+#[case::external_json_value("serde_json::Value", true)]
+#[case::local_value_is_not_it("Value", false)]
 fn leaves_keys_needs_a_known_leaving_definition(#[case] ty: &str, #[case] leaves: bool) {
     let definitions = HashMap::from([
         (
@@ -189,6 +194,7 @@ fn leaves_keys_needs_a_known_leaving_definition(#[case] ty: &str, #[case] leaves
         ),
         ("Wrapped".to_string(), "struct Wrapped(Meta);".to_string()),
         ("Alias".to_string(), "type Alias = Meta;".to_string()),
+        ("Value".to_string(), "struct Value { id: u8 }".to_string()),
     ]);
     let ty: syn::Type = syn::parse_str(ty).unwrap();
     assert_eq!(leaves_keys(&ty, &definitions, WRAPPER_DEPTH), leaves);
@@ -470,9 +476,20 @@ fn deny_required_struct_over_an_optional_enum_rejects_its_keys() {
 /// a pair that does (`A(Box<B>)`, `B(Box<A>)`) is an opaque flattened member:
 /// the walk stops at the repeated `$ref` instead of recursing until the macro
 /// overflows its stack.
+///
+/// The newtypes carry a doc comment so that they are documented components:
+/// the root is then `allOf: [$ref]` (the cycle guard in `flatten_part`'s
+/// `referenced_parts` is what stops the walk), not a bare `$ref` that
+/// `decompose` rejects before it looks at the cycle.
 #[rstest]
-#[case::self_reference("S", &[("S", "struct S(Box<S>);")])]
-#[case::mutual_pair("A", &[("A", "struct A(Box<B>);"), ("B", "struct B(Box<A>);")])]
+#[case::self_reference("S", &[("S", "/// Self-wrapper.\nstruct S(Box<S>);")])]
+#[case::mutual_pair(
+    "A",
+    &[
+        ("A", "/// Wraps B.\nstruct A(Box<B>);"),
+        ("B", "/// Wraps A.\nstruct B(Box<A>);"),
+    ]
+)]
 fn cyclic_wrapper_member_is_opaque(#[case] root: &str, #[case] defs: &[(&str, &str)]) {
     let known: HashSet<String> = defs.iter().map(|(name, _)| name.to_string()).collect();
     let definitions: HashMap<String, String> = defs
@@ -481,4 +498,23 @@ fn cyclic_wrapper_member_is_opaque(#[case] root: &str, #[case] defs: &[(&str, &s
         .collect();
     let schema = resolve_name(root, &known, &definitions).unwrap();
     assert!(decompose(&schema, &known, &definitions, &[]).is_none());
+}
+
+/// A parent that flattens a cyclic wrapper under `deny_unknown_fields` (the
+/// request view closes over the member's keys) still terminates.
+#[test]
+fn cyclic_wrapper_member_terminates_under_deny() {
+    let known = HashSet::from(["S".to_string()]);
+    let definitions = HashMap::from([(
+        "S".to_string(),
+        "/// Self-wrapper.\nstruct S(Box<S>);".to_string(),
+    )]);
+    let item = syn::parse_str::<syn::ItemStruct>(
+        "#[serde(deny_unknown_fields)] struct P { id: u8, #[serde(flatten)] s: S }",
+    )
+    .unwrap();
+    let schema =
+        request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
+    let json = serde_json::to_value(&schema).unwrap();
+    assert!(json.to_string().contains("\"id\""), "{json}");
 }

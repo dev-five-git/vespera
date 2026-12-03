@@ -60,9 +60,10 @@
 //! unresolvable type) stay `allOf` members — and they keep the merged object
 //! open, except in the request view of a `deny_unknown_fields` object when
 //! the member leaves its keys (serde rejects them, so they do not open it)
-//! or lists its keys (an externally tagged enum, or an adjacently tagged one,
-//! takes ONE of its keys and leaves the others to the outer object, so under
-//! the outer `deny_unknown_fields` the listed keys close it; see `list_keys`).
+//! or lists its keys (an externally tagged enum takes ONE variant key and
+//! leaves the others to the outer object; an adjacently tagged one takes its
+//! tag and its content key; under the outer `deny_unknown_fields` the listed
+//! keys close the object; see `list_keys`).
 //! See the bullets above. Keeping the object open also drops the flattened
 //! map's value schema (see the map bullet). Such a member's resolved schema
 //! is inlined with every object inside it reopened (see `embedded`: closed
@@ -89,7 +90,10 @@ use super::{
         request_view::{self, FlatRead},
         schema_attrs::{SchemaConstraints, extract_schema_constraints},
         serde_attrs::{SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
-        type_schema::{generic_instances, parse_type_to_schema_ref},
+        type_schema::{
+            generic_instances, is_external_crate_path, is_external_json_value,
+            parse_type_to_schema_ref,
+        },
         wire_override::codec_applies,
     },
     parse_struct_to_schema,
@@ -265,16 +269,39 @@ fn leaves_keys(
     let syn::Type::Path(type_path) = peel(ty) else {
         return false;
     };
-    super::super::definition_key(&type_path.path, |key| struct_definitions.contains_key(key))
-        .and_then(|key| struct_definitions.get(key.as_str()))
-        .and_then(|definition| syn::parse_str::<syn::Item>(definition.as_ref()).ok())
-        .is_some_and(|item| match request_view::flat_read(&item) {
-            FlatRead::Takes => false,
-            FlatRead::Leaves { .. } => true,
-            FlatRead::Through(inner) => {
-                depth > 0 && leaves_keys(inner, struct_definitions, depth - 1)
+    // serde reads a `serde_json::Value` through `deserialize_any`, which leaves
+    // every buffered key in place.
+    is_external_json_value(&type_path.path)
+        || local_item(&type_path.path, struct_definitions).is_some_and(|item| {
+            match request_view::flat_read(&item) {
+                FlatRead::Takes => false,
+                FlatRead::Leaves { .. } => true,
+                FlatRead::Through(inner) => {
+                    depth > 0 && leaves_keys(inner, struct_definitions, depth - 1)
+                }
             }
         })
+}
+
+/// The item `path` names among `struct_definitions`, by the key
+/// `definition_key` resolves. A path through an external crate
+/// (`serde_json::Value`) names no local item, so it never falls back to the
+/// bare ident: a local `struct Value` is not that type (as
+/// `request_view::FlatKinds::resolve` does).
+fn local_item(
+    path: &syn::Path,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Option<syn::Item> {
+    let scoped =
+        super::super::lookup_key(path).filter(|key| struct_definitions.contains_key(key.as_str()));
+    let key = match scoped {
+        Some(key) => key,
+        None if is_external_crate_path(path) => return None,
+        None => path.segments.last()?.ident.unraw().to_string(),
+    };
+    struct_definitions
+        .get(key.as_str())
+        .and_then(|definition| syn::parse_str::<syn::Item>(definition.as_ref()).ok())
 }
 
 /// How serde takes the keys of a flattened enum (see [`flat_enum`]).
@@ -294,9 +321,7 @@ fn flat_item(
     let syn::Type::Path(type_path) = peel(ty) else {
         return None;
     };
-    super::super::definition_key(&type_path.path, |key| struct_definitions.contains_key(key))
-        .and_then(|key| struct_definitions.get(key.as_str()))
-        .and_then(|definition| syn::parse_str::<syn::Item>(definition.as_ref()).ok())
+    local_item(&type_path.path, struct_definitions)
 }
 
 /// The way serde takes keys from the buffer for the enum `ty` names (seen

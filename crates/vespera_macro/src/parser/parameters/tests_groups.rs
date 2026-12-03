@@ -39,6 +39,31 @@ fn query_of_a_group_documents_the_struct_fields() {
     assert_eq!(names, ["page"]);
 }
 
+/// R69-P0-L5: `Query<Option<Filter>>` reads `Filter` (serde_urlencoded's
+/// `deserialize_option` calls `visit_some`), so its fields are documented. The
+/// `Option` makes none of them optional: a missing required key still fails.
+#[test]
+fn query_of_an_option_documents_the_struct_fields_as_required() {
+    let defs = HashMap::from([(
+        "Filter",
+        "pub struct Filter { pub q: String, pub page: Option<u32> }",
+    )]);
+    let arg: FnArg = parse_quote!(q: Query<Option<Filter>>);
+    let parameters = documented(&arg, &[], &defs);
+    let required: Vec<(&str, Option<bool>)> = parameters
+        .iter()
+        .map(|parameter| (parameter.name.as_str(), parameter.required))
+        .collect();
+    assert_eq!(required, [("q", Some(true)), ("page", Some(false))]);
+}
+
+#[test]
+fn query_of_an_option_of_a_scalar_documents_nothing() {
+    let defs = HashMap::new();
+    let arg: FnArg = parse_quote!(q: Query<Option<u32>>);
+    assert!(documented(&arg, &[], &defs).is_empty());
+}
+
 #[test]
 fn path_of_a_grouped_tuple_documents_each_segment_type() {
     let defs = HashMap::new();

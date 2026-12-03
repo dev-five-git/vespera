@@ -353,15 +353,6 @@ pub fn build_operation_from_function(
     }
 }
 
-/// An `in: header` parameter declared by `#[route(headers = [...])]`.
-///
-/// Unlike the `TypedHeader` path (which drops `Accept` / `Content-Type` /
-/// `Authorization` via `is_reserved_header_name`), an explicit declaration
-/// is emitted as written, even for those names: it is the user's own
-/// documentation, and existing routes rely on it. OpenAPI 3.1 (Parameter
-/// Object, `in: header`) says tools SHALL ignore such parameters, so
-/// document authentication through `security = [...]` and media types
-/// through the request body / responses instead.
 /// Refuses a declared `status = N` the success response cannot carry. axum
 /// answers a `NoContent` with `204` and a `Redirect` with a `3XX` whatever the
 /// handler declares, so documenting `N` would describe a status the route never
@@ -390,6 +381,15 @@ pub fn check_declared_success_status(
     ))
 }
 
+/// An `in: header` parameter declared by `#[route(headers = [...])]`.
+///
+/// Unlike the `TypedHeader` path (which drops `Accept` / `Content-Type` /
+/// `Authorization` via `is_reserved_header_name`), an explicit declaration
+/// is emitted as written, even for those names: it is the user's own
+/// documentation, and existing routes rely on it. OpenAPI 3.1 (Parameter
+/// Object, `in: header`) says tools SHALL ignore such parameters, so
+/// document authentication through `security = [...]` and media types
+/// through the request body / responses instead.
 fn header_parameter(header: &HeaderParam) -> Parameter {
     Parameter {
         name: header.name.clone(),

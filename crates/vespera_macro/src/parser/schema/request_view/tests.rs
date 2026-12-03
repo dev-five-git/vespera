@@ -14,7 +14,7 @@ fn names(sources: &[(&str, Option<&str>, &str)], taken: &[&str]) -> Vec<(String,
 }
 
 /// `ViewSource`s over `items`, without component names or scoped keys.
-fn sources_of(items: &[syn::Item]) -> Vec<ViewSource<'_>> {
+pub(super) fn sources_of(items: &[syn::Item]) -> Vec<ViewSource<'_>> {
     items
         .iter()
         .map(|item| ViewSource {

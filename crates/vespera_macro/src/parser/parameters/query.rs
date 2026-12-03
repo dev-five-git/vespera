@@ -83,7 +83,12 @@ fn query_inner(ty: &Type) -> Option<(&Type, bool)> {
         return None;
     };
     match args.args.first() {
-        Some(syn::GenericArgument::Type(inner_ty)) => Some((strip_type_groups(inner_ty), optional)),
+        // serde_urlencoded reads an `Option<T>` through `visit_some`, so
+        // `Query<Option<T>>` reads `T`: its fields stay as required as they are.
+        Some(syn::GenericArgument::Type(inner_ty)) => {
+            let inner_ty = strip_type_groups(inner_ty);
+            Some((option_inner(inner_ty).unwrap_or(inner_ty), optional))
+        }
         _ => None,
     }
 }

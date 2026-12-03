@@ -14,8 +14,8 @@ use super::shared::{
 use crate::parser::type_groups::{strip_type_groups, unwrap_option};
 use crate::{
     parser::schema::{
-        SerdeSide, apply_field_rules, extract_aliases, extract_doc_comment, extract_flatten,
-        extract_serde_skip_flags, parse_type_to_schema_ref,
+        SerdeSide, apply_field_rules, definition_key, extract_aliases, extract_doc_comment,
+        extract_flatten, extract_serde_skip_flags, parse_type_to_schema_ref,
         schema_attrs::extract_schema_constraints, wire_override::field_schema_ref,
     },
     schema_macro::type_utils::{is_map_type as utils_is_map_type, last_path_segment},
@@ -418,7 +418,7 @@ pub(super) fn parse_bare_path_parameter(
     // A type that does not describe one segment says nothing about it: a
     // custom extractor such as `org: OrgCtx` or `session: Session` (a struct
     // the segment is not) keeps the `{type: string}` placeholder.
-    if !is_segment_schema(&schema, ty, struct_definitions) {
+    if !is_segment_schema(&schema, ty, known_schemas, struct_definitions, 0) {
         return None;
     }
     Some(vec![path_parameter(param_name, schema)])
@@ -431,10 +431,15 @@ pub(super) fn parse_bare_path_parameter(
 fn is_segment_schema(
     schema: &SchemaRef,
     ty: &Type,
+    known_schemas: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
+    depth: usize,
 ) -> bool {
     match schema {
-        SchemaRef::Ref(_) => is_unit_enum(ty, struct_definitions),
+        SchemaRef::Ref(_) => {
+            is_unit_enum(ty, struct_definitions)
+                || is_segment_newtype(ty, known_schemas, struct_definitions, depth)
+        }
         SchemaRef::Inline(inline) => {
             !is_any_value_schema(schema)
                 && matches!(
@@ -450,14 +455,43 @@ fn is_segment_schema(
     }
 }
 
+/// Whether `ty` is a struct serde reads as its segment's value: a newtype
+/// (`struct UserId(u64);`) or a container `transparent` / `from` / `try_from`
+/// conversion whose source is a segment type (see [`is_segment_schema`]).
+/// `Path<UserId>` documents the same `$ref`, so a bare argument keeps it.
+fn is_segment_newtype(
+    ty: &Type,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+    depth: usize,
+) -> bool {
+    struct_definition(ty, struct_definitions).is_some_and(|struct_item| {
+        deserialized_instead(&struct_item)
+            .or_else(|| newtype_source(&struct_item))
+            .is_some_and(|source| {
+                let source = unwrap_option(&source);
+                let schema = parse_type_to_schema_ref(source, known_schemas, struct_definitions);
+                depth < MAX_CONVERSION_DEPTH
+                    && is_segment_schema(
+                        &schema,
+                        source,
+                        known_schemas,
+                        struct_definitions,
+                        depth + 1,
+                    )
+            })
+    })
+}
+
 /// Whether `ty` names a declared enum whose variants are all unit variants.
+/// The declared item is the one `ty`'s path resolves to (`b::Status` is not
+/// `a::Status`, even when both are registered under the bare ident).
 fn is_unit_enum(ty: &Type, struct_definitions: &HashMap<&str, &str>) -> bool {
-    last_path_segment(strip_type_groups(ty))
-        .and_then(|segment| {
-            struct_definitions
-                .get(segment.ident.unraw().to_string().as_str())
-                .copied()
-        })
+    let Type::Path(type_path) = strip_type_groups(ty) else {
+        return false;
+    };
+    definition_key(&type_path.path, |key| struct_definitions.contains_key(key))
+        .and_then(|key| struct_definitions.get(key.as_str()).copied())
         .and_then(|source| syn::parse_str::<syn::Item>(source).ok())
         .is_some_and(|item| {
             matches!(item, syn::Item::Enum(item)
@@ -693,5 +727,13 @@ mod tests {
             .map(|p| serde_json::to_string(&p.schema).unwrap())
             .collect();
         insta::assert_snapshot!("path_wire_override_fields", schemas.join("\n"));
+    }
+
+    /// Only a path type can name a declared enum: a tuple is never one.
+    #[test]
+    fn unit_enum_check_needs_a_path_type() {
+        let defs = HashMap::from([("Status", "pub enum Status { A, B }")]);
+        assert!(!super::is_unit_enum(&syn::parse_quote!((u8, u8)), &defs));
+        assert!(super::is_unit_enum(&syn::parse_quote!(Status), &defs));
     }
 }
