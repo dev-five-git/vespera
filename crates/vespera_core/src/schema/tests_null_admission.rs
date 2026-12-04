@@ -189,6 +189,10 @@ fn anyof_of_rejecting_members_drops_the_loaded_null() {
     "type": ["string", "null"],
     "allOf": [{"$ref": "#/components/schemas/Other", "description": "d"}]
 }))]
+#[case::ref_with_a_rejecting_member(json!({
+    "type": ["string", "null"],
+    "allOf": [{"$ref": "#/components/schemas/Other"}, {"type": "integer"}]
+}))]
 fn type_array_is_kept_when_a_ref_makes_null_unknown(#[case] input: serde_json::Value) {
     // The wrapper is the top-level `anyOf`, or an `allOf` member when the
     // schema already has an `anyOf`.
