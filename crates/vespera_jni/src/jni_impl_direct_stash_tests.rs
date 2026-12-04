@@ -1,6 +1,7 @@
 use super::*;
 
-/// [`stash_put`] on the process-global stash (the tests reopen it first).
+/// [`stash_put`] on the process-global stash (the test reopens it with
+/// [`reset_stash`] first).
 fn put(token: Option<u64>, pending: PendingDirectResponse) -> u64 {
     stash_put(token, pending).expect("the stash is open and has room")
 }
@@ -54,6 +55,10 @@ fn exact_flag_only_for_an_unclamped_size() {
 /// interleave with each other.
 #[test]
 fn stash_handle_protocol_and_eviction() {
+    // Start from an open, empty stash: an earlier failed run in this process
+    // may have left it closed or holding entries.
+    reset_stash();
+
     // Handle written, redeemable exactly once.
     let mut out = vec![0u8; 64];
     let p = pending();

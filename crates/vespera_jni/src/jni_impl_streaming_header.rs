@@ -211,9 +211,11 @@ fn split_local_wire(wire: &[u8]) -> (&[u8], &[u8]) {
 /// header goes to `header_consumer`, the body to `output_stream`.  A
 /// consumer that threw must not let the native call return normally — Java
 /// would finish as if the header had been applied — so the same
-/// `VesperaStreamAbortedException` (`HeaderCallbackFailed`) as the main path
-/// is thrown (the consumer's own exception was scrubbed by the cold-path
-/// helper so the abort can be raised).  A body write that fails after the
+/// `VesperaStreamAbortedException` as the main path is thrown:
+/// `HeaderCallbackFailed`, or `HeaderCallbackFailedAndPanicked` when the
+/// delivered wire is the panic wire, so Java still sees the panic bit (the
+/// consumer's own exception was scrubbed by the cold-path helper so the
+/// abort can be raised).  A body write that fails after the
 /// header was applied is a truncated response, thrown as `BodyAborted`.
 ///
 /// A null `output_stream` has nowhere to take the body, so only the header is
