@@ -53,7 +53,7 @@ class NativeConfigLifecycleTest {
 
     @Test
     void defaultJsonContentTypeKnobReadsABooleanPropertyAndIsPendingBeforeInit() {
-        org.junit.jupiter.api.Assumptions.assumeFalse(VesperaBridge.isInitialized(),
+        org.junit.jupiter.api.Assumptions.assumeFalse(NativeConfigReset.nativeLoaded(),
                 "pending values exist only before the library loads");
         VesperaNativeConfig.Knob knob = VesperaNativeConfig.DEFAULT_JSON_CONTENT_TYPE;
         assertEquals("vespera.request.defaultJsonContentType", knob.property);

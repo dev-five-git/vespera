@@ -2,6 +2,7 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -255,13 +256,47 @@ class ProxyFailureLogTest {
     void bidirectionalStreamAbortAfterTheHeaderIsAnsweredWithOneWarnCarryingTheCause() throws Exception {
         ListAppender<ILoggingEvent> appender = capture(VesperaProxyController.class);
         try {
+            MockHttpServletResponse servlet = new MockHttpServletResponse();
+            ProxyServletResponse proxied = new ProxyServletResponse(servlet, "X-Request-Id", "rid-7");
+            ProxyExchange exchange = new ProxyExchange(
+                    LoggerFactory.getLogger(VesperaProxyController.class), List.of(), "POST", "rid-7");
+            exchange.path = "/upload";
+            // The Rust header is applied first, then the native stream fails. The response is
+            // still uncommitted, so the proxy discards the Rust headers, answers 500, and the
+            // exchange reports the failure as its cause.
+            DirectModeDispatcher.HeaderFirstStream stream = () -> {
+                proxied.applyDefaultRequestId();
+                proxied.setStatus(200);
+                proxied.addHeader("Content-Type", "application/octet-stream");
+                proxied.addHeader("X-Upstream", "rust");
+                proxied.getOutputStream().write(new byte[] {1, 2, 3});
+                throw new IOException("body broke");
+            };
+
+            VesperaProxyController.streamBidirectional(stream, proxied,
+                    new GatedRequestInputStream(new ByteArrayInputStream(new byte[0])), exchange);
+
+            assertEquals(500, proxied.getStatus());
+            assertNull(servlet.getHeader("X-Upstream"), "Rust headers are dropped");
+            assertEquals("rid-7", servlet.getHeader("X-Request-Id"));
+            List<ILoggingEvent> warns = warns(appender);
+            assertEquals(1, warns.size(), "the abort is logged once, not twice");
+            assertEquals("body broke", warns.get(0).getThrowableProxy().getMessage());
+        } finally {
+            release(VesperaProxyController.class, appender);
+        }
+    }
+
+    @Test
+    void bidirectionalStreamAbortBeforeTheHeaderIsAnsweredWithOneWarnCarryingTheCause() throws Exception {
+        ListAppender<ILoggingEvent> appender = capture(VesperaProxyController.class);
+        try {
             ProxyServletResponse proxied = new ProxyServletResponse(
                     new MockHttpServletResponse(), "X-Request-Id", "rid-7");
             ProxyExchange exchange = new ProxyExchange(
                     LoggerFactory.getLogger(VesperaProxyController.class), List.of(), "POST", "rid-7");
             exchange.path = "/upload";
-            // The native stream failed after its header was applied, so the response is still
-            // uncommitted: the proxy answers 500 and the exchange reports the failure as its cause.
+            // The native stream fails before any Rust header was applied.
             DirectModeDispatcher.HeaderFirstStream stream = () -> {
                 throw new IOException("body broke");
             };

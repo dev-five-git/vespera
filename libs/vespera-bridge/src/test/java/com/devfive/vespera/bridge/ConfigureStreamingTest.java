@@ -20,7 +20,7 @@ class ConfigureStreamingTest {
 
     @BeforeEach
     void requireNoNativeLibrary() {
-        Assumptions.assumeFalse(VesperaBridge.isInitialized(), "the pending path needs an unloaded library");
+        Assumptions.assumeFalse(NativeConfigReset.nativeLoaded(), "the pending path needs an unloaded library");
         VesperaNativeConfig.clearPendingStreamingForTest();
     }
 

@@ -495,7 +495,7 @@ class VesperaBridgeAutoConfigurationTest {
 
     @Test
     void nativePropertiesBindAndAreForwardedBeforeTheController() {
-        org.junit.jupiter.api.Assumptions.assumeFalse(VesperaBridge.isInitialized(),
+        org.junit.jupiter.api.Assumptions.assumeFalse(NativeConfigReset.nativeLoaded(),
                 "pending values exist only before the library loads");
         try {
             runner.withPropertyValues(

@@ -50,6 +50,22 @@ final class NativeConfigReset implements BeforeEachCallback, AfterEachCallback {
         return knobs;
     }
 
+    /**
+     * The {@code nativeLoaded} flag {@link VesperaNativeConfig.Knob#set} reads
+     * to choose between storing a pending value and applying it. Unlike
+     * {@link VesperaBridge#isInitialized()} it is set before the pending
+     * configuration is applied, so a pending-path test guards on it.
+     */
+    static boolean nativeLoaded() {
+        try {
+            Field field = VesperaBridge.class.getDeclaredField("nativeLoaded");
+            field.setAccessible(true);
+            return (boolean) field.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot read VesperaBridge.nativeLoaded", e);
+        }
+    }
+
     static void clearAll() {
         for (VesperaNativeConfig.Knob knob : knobs()) {
             knob.clearPendingForTest();
