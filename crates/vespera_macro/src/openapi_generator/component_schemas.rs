@@ -269,22 +269,56 @@ fn path_refs(paths: &BTreeMap<String, vespera_core::route::PathItem>) -> PathRef
     refs
 }
 
-/// Component names of every `$ref` inside `value`.
+/// Keys whose value is literal data (an example or a default value), not a
+/// schema: a `$ref` inside one is not a reference.
+const LITERAL_DATA_KEYS: [&str; 6] = ["example", "examples", "default", "const", "enum", "value"];
+
+/// Keys whose value maps names (property, status, media type, ...) to schemas
+/// or OpenAPI objects: the keys inside are names, never keywords, so a
+/// property literally named `example` still counts.
+const NAME_MAP_KEYS: [&str; 10] = [
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "$defs",
+    "definitions",
+    "responses",
+    "callbacks",
+    "content",
+    "headers",
+    "encoding",
+];
+
+/// Component names of every `$ref` inside `value`, skipping literal data.
 fn collect_component_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+    collect_refs_in(value, false, out);
+}
+
+/// [`collect_component_refs`] for `value`; `names` marks a name map (see
+/// [`NAME_MAP_KEYS`]) whose keys are not checked.
+fn collect_refs_in(value: &serde_json::Value, names: bool, out: &mut Vec<String>) {
     match value {
+        serde_json::Value::Object(map) if names => {
+            for child in map.values() {
+                collect_refs_in(child, false, out);
+            }
+        }
         serde_json::Value::Object(map) => {
             for (key, child) in map {
+                if LITERAL_DATA_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
                 if key == "$ref"
                     && let Some(name) = child.as_str().and_then(schema_name_of_ref)
                 {
                     out.push(name);
                 }
-                collect_component_refs(child, out);
+                collect_refs_in(child, NAME_MAP_KEYS.contains(&key.as_str()), out);
             }
         }
         serde_json::Value::Array(items) => {
             for child in items {
-                collect_component_refs(child, out);
+                collect_refs_in(child, false, out);
             }
         }
         _ => {}
@@ -312,7 +346,7 @@ fn collect_path_item_refs(item: &serde_json::Value, refs: &mut PathRefs) {
                 } else {
                     &mut refs.other
                 };
-                collect_component_refs(op_child, out);
+                collect_refs_in(op_child, NAME_MAP_KEYS.contains(&op_key.as_str()), out);
             }
         }
     }
@@ -934,3 +968,6 @@ mod rust_scope;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_literal_refs;
