@@ -242,7 +242,9 @@ fn is_default_src_root(roots: &[PathBuf], src: &Path) -> bool {
 }
 
 /// Whether the library root `lib` declares a top-level `mod <name>;` the build
-/// compiles (a `src/main.rs` declared that way is a module, not a root).
+/// compiles (a `src/main.rs` declared that way is a module, not a root). An
+/// inline `mod <name> { .. }` or a `#[path]` naming another file loads no
+/// `src/<name>.rs` (R90-SMA1-L1).
 fn lib_declares_mod(lib: &Path, name: &str) -> bool {
     // Read directly: only a `src/main.rs` lookup asks, and the file cache is
     // already borrowed while a module path is being computed.
@@ -252,8 +254,24 @@ fn lib_declares_mod(lib: &Path, name: &str) -> bool {
         .is_some_and(|file| {
             file.items.iter().any(|item| {
                 matches!(item, syn::Item::Mod(module)
-                    if module.ident == name && !super::cfg_eval::compiled_out(&module.attrs))
+                    if module.ident == name
+                        && module.content.is_none()
+                        && loads_own_file(&module.attrs, name)
+                        && !super::cfg_eval::compiled_out(&module.attrs))
             })
+        })
+}
+
+/// Whether a `mod <name>;` with these attributes loads `<name>.rs` beside the
+/// library root: no `#[path]`, or a `#[path]` naming that same file.
+fn loads_own_file(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("path"))
+        .all(|attr| {
+            matches!(&attr.meta, syn::Meta::NameValue(named)
+                if matches!(&named.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(path), .. })
+                    if path.value().trim_start_matches("./") == format!("{name}.rs")))
         })
 }
 
@@ -954,6 +972,9 @@ mod tests {
     #[case::declared("pub mod main;", "crate::main")]
     #[case::undeclared("pub mod other;", "crate")]
     #[case::compiled_out("#[cfg(any())] pub mod main;", "crate")]
+    #[case::inline_body("pub mod main { pub struct X; }", "crate")]
+    #[case::other_path("#[path = \"other.rs\"] pub mod main;", "crate")]
+    #[case::own_path("#[path = \"main.rs\"] pub mod main;", "crate::main")]
     fn library_declared_main_module(#[case] lib: &str, #[case] module: &str) {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
