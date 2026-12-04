@@ -23,8 +23,9 @@ pub(super) struct LaterKeys {
     /// Keys a later known member or adjacently tagged enum always takes: a
     /// leaving member declared before it still sees them, so its schema holds.
     pub(super) taken: BTreeSet<String>,
-    /// Keys a later externally tagged enum may take: a leaving member declared
-    /// before it sees them unless the enum takes them, so they stay lenient.
+    /// Keys an externally tagged enum may take (a later one, or an earlier one
+    /// in [`earlier_keys`]): a leaving member sees them unless that enum takes
+    /// them, so they stay lenient.
     pub(super) variant: BTreeSet<String>,
 }
 
@@ -84,14 +85,16 @@ pub(super) fn request_member(
 
 /// Drops the keys an earlier member took from serde's buffer from a known
 /// member's request-view properties: serde has removed them before this member
-/// reads the buffer, so it never sees them (R82-P3-M1; a leaving member keeps
-/// its round-81 rule, see `request_member`). A REQUIRED key of a TAKING member
-/// can then never be present for it: serde reports a missing field, so it stays
-/// as `{not: {}}` (a request holding the key is rejected) instead of being
-/// dropped, which would accept bodies serde refuses.
-pub(super) fn drop_taken(parts: &mut ObjectParts, taken: &BTreeSet<String>, leaves: bool) {
+/// reads the buffer, so it never sees them (R82-P3-M1). A REQUIRED key of a
+/// member (taking or leaving: a leaver borrows the buffer, so it never gets a
+/// key an earlier taker removed, R83-P3-1) can then never be present for it:
+/// serde reports a missing field, so it stays as `{not: {}}` (a request holding
+/// the key is rejected) instead of being dropped, which would accept bodies serde
+/// refuses. An OPTIONAL leaver (`optional_leaves`) is `None` when such a key
+/// fails, so its taken keys are only removed (see `request_member`).
+pub(super) fn drop_taken(parts: &mut ObjectParts, taken: &BTreeSet<String>, optional_leaves: bool) {
     let required = &parts.required;
-    let kept = |key: &String| !leaves && required.contains(key);
+    let kept = |key: &String| !optional_leaves && required.contains(key);
     parts
         .properties
         .retain(|key, _| !taken.contains(key) || kept(key));
@@ -103,7 +106,7 @@ pub(super) fn drop_taken(parts: &mut ObjectParts, taken: &BTreeSet<String>, leav
 }
 
 /// `{not: {}}`: a key whose every value is rejected.
-fn never_present() -> SchemaRef {
+pub(super) fn never_present() -> SchemaRef {
     SchemaRef::Inline(Box::new(Schema {
         not: Some(SchemaRef::Inline(Box::default())),
         ..Schema::default()
@@ -171,16 +174,21 @@ pub(super) fn later_members(flattened: &[FlatPart]) -> Vec<(Option<SchemaRef>, L
 }
 
 /// Per member, in declaration order: the keys the members declared before it
-/// take. serde has removed them from the buffer when the member reads it, so
-/// a member that leaves its keys never sees them (see `assemble`).
-pub(super) fn earlier_keys(flattened: &[FlatPart]) -> Vec<BTreeSet<String>> {
-    let mut taken = BTreeSet::new();
+/// take. `taken` is what serde has already removed from the buffer when the
+/// member reads it, so a member that leaves its keys never sees them (see
+/// `assemble`). `variant` are the variant keys of earlier externally tagged
+/// enums: such an enum takes only the FIRST buffered variant key (R83-P3-3), so
+/// a leaver after it may still see the others, and they stay lenient (as for a
+/// later enum, see [`LaterKeys`]). A later member sharing one stays lenient too:
+/// the enum may take the key first (R83-P3-3).
+pub(super) fn earlier_keys(flattened: &[FlatPart]) -> Vec<LaterKeys> {
+    let mut taken = LaterKeys::default();
     let mut earlier = Vec::with_capacity(flattened.len());
     for part in flattened {
         earlier.push(taken.clone());
         let keys = takes(part);
-        taken.extend(keys.taken);
-        taken.extend(keys.variant);
+        taken.taken.extend(keys.taken);
+        taken.variant.extend(keys.variant);
     }
     earlier
 }

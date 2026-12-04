@@ -29,7 +29,7 @@ request: {
   "type": "object",
   "properties": {
     "tag": {
-      "type": "string"
+      "not": {}
     }
   },
   "required": [

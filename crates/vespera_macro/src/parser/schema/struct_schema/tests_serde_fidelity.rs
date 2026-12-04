@@ -233,6 +233,8 @@ fn both_views(src: &str) -> String {
 // Meta borrows `tag` and TagPage (declared after it) takes it: serde accepts
 // `{"tag": "x", "page": 1}`, so `tag` is the String both read, not `{not: {}}`.
 // Declared the other way round, Meta finds `tag` already taken (missing).
+// Declared after TagPage (the earlier-taker case below), Meta never gets its
+// required `tag`: the request view refuses it (`{not: {}}` joined, R83-P3-1).
 #[case::flatten_leaving_key_taken_later_deny(
     "flatten_leaving_key_taken_later_deny",
     "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] meta: Meta, #[serde(flatten)] page: TagPage }"
@@ -248,7 +250,8 @@ fn both_views(src: &str) -> String {
     "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] meta: Meta, #[serde(flatten)] num: TagNum }"
 )]
 // serde matches an own named field first: the flattened `tag` never reaches
-// `TagNum`, so the own `tag` schema stands alone.
+// `TagNum`, which requires it, so every body with a `tag` is refused (R83-P3-2;
+// the serde proof is `vespera`'s `flatten_request_fidelity_r83.rs`).
 #[case::flatten_own_key_shadows_flattened_one(
     "flatten_own_key_shadows_flattened_one",
     "#[serde(deny_unknown_fields)] struct Req { tag: String, #[serde(flatten)] num: TagNum }"
@@ -660,4 +663,54 @@ fn request_schema_accepts_a_key_an_earlier_member_took() {
             "{src}: {schema}"
         );
     }
+}
+
+/// R83-P3-1 and R83-P3-2 as bodies: the request schema refuses every body serde
+/// refuses for a required key no member can be given (an earlier taker took it,
+/// or an own field consumed it first), with and without the outer deny, and
+/// still accepts the body an optional member makes valid (R83-P3-2).
+#[test]
+fn request_schema_refuses_a_required_key_serde_never_gives() {
+    let mut definitions = definitions();
+    definitions.insert(
+        "OptBy".to_string(),
+        "struct OptBy { by: Option<String> }".to_string(),
+    );
+    definitions.insert(
+        "Meta2".to_string(),
+        "struct Meta2 { tag: String, #[serde(flatten)] opt: OptBy }".to_string(),
+    );
+    let mut known = known();
+    known.extend(["OptBy", "Meta2"].map(str::to_string));
+    let render = |src: &str| {
+        let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+        serde_json::to_value(with_request_view(|| {
+            parse_struct_to_schema(&item, &known, &definitions)
+        }))
+        .unwrap()
+    };
+    let components: HashMap<String, serde_json::Value> = ["TagPage", "TagNum", "OptBy", "Meta2"]
+        .into_iter()
+        .map(|name| (name.to_string(), render(&definitions[name])))
+        .collect();
+    let leaver_body = serde_json::json!({"tag": "x", "page": 1});
+    for src in [
+        "struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] meta: Meta2 }",
+        "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] meta: Meta2 }",
+    ] {
+        let schema = render(src);
+        assert!(
+            !accepts(&schema, &leaver_body, &components),
+            "{src}: {schema}"
+        );
+    }
+    let shadow_body = serde_json::json!({"tag": "x"});
+    let shadow = render(
+        "#[serde(deny_unknown_fields)] struct Shadow { tag: String, #[serde(flatten)] num: TagNum }",
+    );
+    assert!(!accepts(&shadow, &shadow_body, &components), "{shadow}");
+    let optional = render(
+        "#[serde(deny_unknown_fields)] struct Shadow { tag: String, #[serde(flatten)] num: Option<TagNum> }",
+    );
+    assert!(accepts(&optional, &shadow_body, &components), "{optional}");
 }

@@ -137,16 +137,19 @@ use imports::{
 };
 use inline_modules::module_items;
 
-/// Identifies one alias definition: its tokens, its file (`None` for the
-/// handler's own, already parsed file) and the inline module path inside it.
-type DefinitionKey = (String, Option<PathBuf>, Vec<String>);
+/// Identifies one alias definition: its tokens, its file (the [`source_key`]
+/// of it, `None` when the caller gave no path) and the inline module path
+/// inside it. A definition reached by its file path and the same definition
+/// reached through its already parsed scope carry the same key, so a cycle
+/// closes wherever it is entered.
+type DefinitionKey = (String, Option<String>, Vec<String>);
 
 /// The [`DefinitionKey`] of `alias`, defined in `scope`.
 fn definition_key(alias: &syn::ItemType, scope: &NextScope<'_>) -> DefinitionKey {
     let tokens = quote::quote!(#alias).to_string();
     match scope {
-        NextScope::Ready(scope) => (tokens, None, scope.module.clone()),
-        NextScope::File(path, module) => (tokens, Some(PathBuf::clone(path)), module.clone()),
+        NextScope::Ready(scope) => (tokens, scope.path.clone(), scope.module.clone()),
+        NextScope::File(path, module) => (tokens, Some(source_key(path)), module.clone()),
     }
 }
 

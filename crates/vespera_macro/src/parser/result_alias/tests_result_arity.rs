@@ -303,3 +303,16 @@ fn const_parameter_takes_its_use_site_value(
 ) {
     assert_eq!(expand_in(file_src, ret), expected);
 }
+
+// A cycle entered through a `src/` file (the handler's `use`) and closed
+// through the same file's already parsed scope stops at the closing point,
+// like a self-nesting alias in the handler's own file: one level, not a
+// nesting to the depth bound.
+#[test]
+fn cross_file_cyclic_alias_stops_at_the_cycle() {
+    let (_dir, src) = crate_with_src(&[("error.rs", "pub type Loop = Result<Loop, AppError>;")]);
+    assert_eq!(
+        expand_in_crate(&src, "use crate::error::Loop;", "-> Loop"),
+        "-> Result < Loop , AppError >"
+    );
+}
