@@ -31,7 +31,7 @@ const EXAMPLES = [
     id: '2',
     title: '2. Serve with one macro',
     description:
-      'vespera!() discovers every route and cron job at compile time and generates your OpenAPI 3.1 spec. Chain .serve(addr) and Swagger UI is live at /docs.',
+      'vespera!(docs_url = "/docs") discovers every route and cron job at compile time and generates your OpenAPI 3.1 spec. Chain .serve(addr) and Swagger UI is live at /docs.',
     imageUrl: '/images/hero.webp',
   },
   {
@@ -120,7 +120,7 @@ export default function HomePage() {
                 {
                   title: 'Microsecond dispatch',
                   description:
-                    'Sync round-trip in ~2.9 µs, direct ByteBuffer path in ~2.2 µs, streaming throughput up to 14.5 GB/s — measured end-to-end across the real JNI boundary, not just on the Rust side.',
+                    'Sync round-trip in ~2.9 µs, direct ByteBuffer path in ~2.3 µs, streaming throughput up to 14,458 MiB/s — measured end-to-end across the real JNI boundary, not just on the Rust side.',
                 },
               ].map(({ title, description }) => (
                 <Flex

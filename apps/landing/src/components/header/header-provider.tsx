@@ -1,6 +1,6 @@
 'use client'
 
-import { createContext, useContext, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 
 import { useSheetRouter } from '../sheet/router'
 
@@ -21,14 +21,32 @@ export function useHeader() {
   return context
 }
 
+// The header band is 68px tall; the observer watches the strip of viewport
+// below it. That margin depends on the viewport height, so the observer is
+// rebuilt whenever the height changes.
+const HEADER_HEIGHT = 68
+
 export function HeaderProvider({ children }: { children: React.ReactNode }) {
   const { route } = useSheetRouter()
   const [menuOpen, setMenuOpen] = useState(false)
   const transparent = route !== 'mobile-menu'
   const [isSentinelVisible, setIsSentinelVisible] = useState(false)
+  const [viewportHeight, setViewportHeight] = useState<number | null>(() =>
+    typeof window === 'undefined' ? null : window.innerHeight,
+  )
 
-  const io = useMemo(() => {
-    if (typeof window === 'undefined') return null
+  useEffect(() => {
+    const syncViewportHeight = () => setViewportHeight(window.innerHeight)
+    window.addEventListener('resize', syncViewportHeight)
+    return () => {
+      window.removeEventListener('resize', syncViewportHeight)
+    }
+  }, [])
+
+  // Only the IntersectionObserver callback owns `isSentinelVisible`; the
+  // sentinels just observe and unobserve their own nodes.
+  const intersectionObserver = useMemo(() => {
+    if (viewportHeight === null) return null
     return new IntersectionObserver(
       (entries) => {
         entries.some((entry) => entry.isIntersecting)
@@ -36,10 +54,16 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
           : setIsSentinelVisible(false)
       },
       {
-        rootMargin: `-68px 0px -${window.innerHeight - 68}px 0px`,
+        rootMargin: `-${HEADER_HEIGHT}px 0px -${viewportHeight - HEADER_HEIGHT}px 0px`,
       },
     )
-  }, [])
+  }, [viewportHeight])
+
+  useEffect(() => {
+    return () => {
+      intersectionObserver?.disconnect()
+    }
+  }, [intersectionObserver])
 
   return (
     <HeaderContext.Provider
@@ -49,7 +73,7 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
         transparent,
         isSentinelVisible: isSentinelVisible && transparent,
         setIsSentinelVisible,
-        intersectionObserver: io,
+        intersectionObserver,
       }}
     >
       {children}

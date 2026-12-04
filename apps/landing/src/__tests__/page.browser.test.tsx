@@ -42,14 +42,15 @@ describe('HomePage', () => {
     const { container } = renderHomePage()
 
     // The devup-ui bun plugin (preloaded via bunfig.toml) rewrites style props
-    // such as `bg="#0A0E1A"` into extracted class names. Without it every
-    // `@devup-ui/react` component throws "Cannot run on the runtime", so a
-    // rendered root element with classes is the regression guard for the
-    // build-time transform staying wired up in tests.
+    // such as `bg="#0A0E1A"` into extracted class names. Without the transform
+    // every `@devup-ui/react` component throws "Cannot run on the runtime" at
+    // render time, so a successful render is itself part of the guard. The
+    // root `Box` (bg / color / minH) must then carry a generated class and no
+    // inline style attribute, which is what the transform produces.
     const root = container.firstElementChild
     expect(root).toBeTruthy()
     expect(root?.tagName).toBe('DIV')
     expect(root?.className.length).toBeGreaterThan(0)
-    expect(container.querySelectorAll('[style*="Cannot run"]').length).toBe(0)
+    expect(root?.hasAttribute('style')).toBe(false)
   })
 })

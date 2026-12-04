@@ -78,7 +78,7 @@ function RouteTrigger({
     const child = isValidElement(children) ? children : null
     if (!child) return null
     return cloneElement(child, {
-      onClick: () => setRoute(route ? null : name),
+      onClick: () => setRoute(route === name ? null : name),
       ...props,
     })
   }
@@ -87,7 +87,7 @@ function RouteTrigger({
     <Button
       bg="transparent"
       border="none"
-      onClick={() => setRoute(route ? null : name)}
+      onClick={() => setRoute(route === name ? null : name)}
       p="0"
       styleOrder={1}
       {...props}

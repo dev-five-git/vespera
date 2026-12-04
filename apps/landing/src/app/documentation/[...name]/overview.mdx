@@ -118,12 +118,12 @@ When embedding Vespera inside a Java/Spring application via JNI, the `SmartDispa
   </TableHead>
   <TableBody>
     <TableRow>
-      <TableCell>Small/bodyless + idempotent (GET/HEAD/PUT/DELETE/OPTIONS, ≤ 256 KiB)</TableCell>
+      <TableCell>Safe (GET/HEAD/OPTIONS), bodyless or Content-Length ≤ 1 MiB</TableCell>
       <TableCell>`DIRECT` (pooled direct buffers)</TableCell>
       <TableCell>~2,200 ns</TableCell>
     </TableRow>
     <TableRow>
-      <TableCell>Small (≤ 256 KiB) + non-idempotent (POST/PATCH)</TableCell>
+      <TableCell>Unsafe (POST/PUT/PATCH/DELETE), bodyless or Content-Length ≤ 256 KiB</TableCell>
       <TableCell>`SYNC` (heap-buffered)</TableCell>
       <TableCell>~3,200 ns</TableCell>
     </TableRow>

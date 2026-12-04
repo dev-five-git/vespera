@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react'
 
-const SearchContext = createContext<{
+export const SearchContext = createContext<{
   value: string
   debouncedValue: string
   setValue: (value: string) => void

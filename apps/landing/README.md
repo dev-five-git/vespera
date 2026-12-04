@@ -1,36 +1,45 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Vespera landing
 
-## Getting Started
+The marketing and documentation site for Vespera, built with Next.js 16 (App
+Router), React 19 and `@devup-ui/react` (build-time CSS-in-JS). It is the
+`apps/landing` workspace of the repository root; use **bun** for everything.
 
-First, run the development server:
+## Getting started
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+bun install          # from the repository root (bun workspaces)
+cd apps/landing
+bun dev              # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Layout
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- `src/app/` holds only route files (`layout.tsx`, `page.tsx`, route-local
+  `_components/`). The documentation pages are `src/app/documentation/[...name]/`
+  MDX files, one per side-menu entry (`overview.mdx`, `api.api-3.mdx`, ...).
+- `src/components/` holds shared components (header, sheet, search,
+  mobile-menu, ...).
+- `src/constants/` holds the side-menu definition that drives the
+  documentation routes.
+- Theme tokens live in `devup.json` and are used as `$token` in style props.
+  Style with devup-ui shorthand props (`bg`, `p`, `w`, `_hover`,
+  `[mobile,null,pc]` responsive arrays); do not use `style={{...}}` or
+  Tailwind.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Tests
 
-## Learn More
+```bash
+bun test             # from apps/landing, or from the repository root
+```
 
-To learn more about Next.js, take a look at the following resources:
+Tests live in `src/__tests__/` and run under `bun-test-env-dom` (happy-dom).
+`bunfig.toml` preloads `@devup-ui/bun-plugin`, which compiles style props into
+class names; without it every `@devup-ui/react` component throws at render.
+The same `bunfig.toml` is mirrored at the repository root, so `bun test` works
+from either directory.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Build
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+bun run build        # from the repository root, or `bun run build` here
+```

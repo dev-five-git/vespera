@@ -1,4 +1,4 @@
-import { Box, Center, Flex, Text } from '@devup-ui/react'
+import { Center, Flex, Text } from '@devup-ui/react'
 import { ComponentProps } from 'react'
 
 export function Button({
@@ -26,7 +26,6 @@ export function Button({
       transition="all .1s"
       {...props}
     >
-      <Box bg="$secondary" borderRadius="50%" boxSize="10px" display="none" />
       <Flex alignItems="center">
         <Text typography="bodyLgEb">{children}</Text>
       </Flex>

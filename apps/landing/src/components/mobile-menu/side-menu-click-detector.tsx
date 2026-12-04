@@ -8,7 +8,7 @@ export function SideMenuClickDetector(props: ComponentProps<typeof VStack>) {
   const { setIsOpen } = useSheet()
   const handleClick = (e: MouseEvent) => {
     if (!(e.target instanceof HTMLElement)) return
-    const sideMenuElement = e.target.closest('div[aria-label="side menu"]')
+    const sideMenuElement = e.target.closest('a[aria-label="side menu"]')
     if (!sideMenuElement || sideMenuElement?.getAttribute('aria-expanded'))
       return
     setIsOpen(false)
