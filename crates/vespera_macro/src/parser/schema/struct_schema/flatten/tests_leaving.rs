@@ -5,6 +5,7 @@
 use rstest::rstest;
 
 use super::*;
+use crate::parser::schema::struct_schema::tests_serde_fidelity::accepts;
 
 const DEFINITIONS: &[(&str, &str)] = &[
     ("Audit", "struct Audit { by: String }"),
@@ -75,18 +76,24 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The known names and the definitions of [`DEFINITIONS`].
+fn catalog() -> (HashSet<String>, HashMap<String, String>) {
+    let known = DEFINITIONS
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    let definitions = DEFINITIONS
+        .iter()
+        .map(|(name, def)| ((*name).to_string(), (*def).to_string()))
+        .collect();
+    (known, definitions)
+}
+
 /// The request and response schemas of `src`, whose flattened members are
 /// [`DEFINITIONS`].
 fn views(src: &str) -> (serde_json::Value, serde_json::Value) {
     let item: syn::ItemStruct = syn::parse_str(src).unwrap();
-    let known: HashSet<String> = DEFINITIONS
-        .iter()
-        .map(|(name, _)| (*name).to_string())
-        .collect();
-    let definitions: HashMap<String, String> = DEFINITIONS
-        .iter()
-        .map(|(name, def)| ((*name).to_string(), (*def).to_string()))
-        .collect();
+    let (known, definitions) = catalog();
     let response = parse_struct_to_schema(&item, &known, &definitions);
     let request =
         request_view::with_request_view(|| parse_struct_to_schema(&item, &known, &definitions));
@@ -112,21 +119,58 @@ fn request_property(src: &str, key: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
+/// The request views of the struct members of [`DEFINITIONS`], by name, the
+/// `$ref` targets the test-only evaluator resolves.
+fn request_components() -> HashMap<String, serde_json::Value> {
+    let (known, definitions) = catalog();
+    DEFINITIONS
+        .iter()
+        .filter_map(|(name, _)| {
+            let item: syn::ItemStruct = syn::parse_str(&definitions[*name]).ok()?;
+            let schema = request_view::with_request_view(|| {
+                parse_struct_to_schema(&item, &known, &definitions)
+            });
+            Some(((*name).to_string(), serde_json::to_value(schema).unwrap()))
+        })
+        .collect()
+}
+
+/// Whether the request schema of `src` accepts `body` (the evaluator the
+/// fidelity tests use, which also checks the keywords beside a `$ref`).
+fn request_accepts(src: &str, body: &serde_json::Value) -> bool {
+    let (request, _) = views(src);
+    accepts(&request, body, &request_components())
+}
+
 /// serde takes `tag` for the earlier `TagPage` (before `Lean` reads the
 /// buffer), so `Lean`'s own `tag` is never seen by it. Under the outer deny the
 /// request view keeps only `TagPage`'s `tag`: no `{not: {}}`, no joined schema.
-/// The optional leaver (`Option<Lean>`) is accepted with `{tag, page}` alone.
+/// The optional leaver (`Option<Lean>`) is accepted with `{tag, page}` alone;
+/// the required one is not (its `Audit` still needs `by`).
 #[rstest]
 #[case::required_leaver(
-    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] lean: Lean }"
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] lean: Lean }",
+    false
 )]
 #[case::optional_leaver(
-    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] lean: Option<Lean> }"
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] lean: Option<Lean> }",
+    true
 )]
-fn leaver_does_not_see_a_key_taken_earlier(#[case] src: &str) {
+fn leaver_does_not_see_a_key_taken_earlier(#[case] src: &str, #[case] alone_accepted: bool) {
     assert_eq!(
         request_property(src, "tag"),
         serde_json::json!({"type": "string"}),
+        "{src}"
+    );
+    assert_eq!(
+        request_accepts(src, &serde_json::json!({"tag": "x", "page": 1})),
+        alone_accepted,
+        "{src}"
+    );
+    // Under the outer deny serde refuses the leaver's own `by` as well (checked
+    // against serde_json for both shapes), so the request schema refuses it too.
+    assert!(
+        !request_accepts(src, &serde_json::json!({"tag": "x", "page": 1, "by": "me"})),
         "{src}"
     );
 }
