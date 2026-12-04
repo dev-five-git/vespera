@@ -24,7 +24,7 @@ Code that previously compiled with a wrong spec or a router that panicked at sta
 
 - a `Path<T>` extractor that can never deserialize the route's own path parameters — a tuple with fewer elements than the route has parameters, a primitive scalar on a route with two or more parameters, or a same-file `deny_unknown_fields` struct missing one of them (extractors that read more parameters than the route declares, e.g. under a parameterised `nest`, stay accepted);
 - a malformed `#[route(path = "...")]`: unbalanced or nested braces, empty `{}` or `:`, duplicate parameter names, or a catch-all that is not the last segment. The axum 0.7 notation `:name` / `*name` is now accepted and normalized to `{name}` / `{*name}`;
-- `#[route]` `error_status` / `responses` status codes outside `100`–`599`;
+- `#[route]` `error_status` codes outside `400`–`599`, and `responses` codes outside `100`–`599`;
 - a route or cron file whose name is not a Rust identifier (previously a macro panic);
 - a malformed SeaORM relation attribute (`relation_enum`, `from`, `via_rel`'s `from`) reached by `schema_type!` (previously a macro panic).
 

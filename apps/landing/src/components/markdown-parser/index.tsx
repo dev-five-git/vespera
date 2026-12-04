@@ -15,6 +15,9 @@ export function MarkdownParser({
 }) {
   const [contentHtml, setContentHtml] = useState('')
   useEffect(() => {
+    // Ignore a parse that finishes after `markdown` changed or the component
+    // unmounted, so a slow older parse cannot overwrite the current content.
+    let active = true
     ;(async () => {
       const file = await unified()
         .use(remarkParse) // Convert into markdown AST
@@ -22,12 +25,16 @@ export function MarkdownParser({
         .use(rehypeSanitize) // Sanitize HTML input
         .use(rehypeStringify) // Convert AST into serialized HTML
         .process(markdown)
+      if (!active) return
       const dom = new DOMParser().parseFromString(
         file.value as string,
         'text/html',
       )
       setContentHtml(dom.body.innerText)
     })()
+    return () => {
+      active = false
+    }
   }, [markdown])
   return render ? render(contentHtml) : contentHtml
 }

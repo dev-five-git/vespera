@@ -21,7 +21,7 @@ schema_type!(UpdateUserRequest from crate::models::user::Model, pick = ["name"],
 
 ### Auto-Generated From Impl
 
-When `add` is NOT used, a `From` impl is generated automatically:
+When `add` is NOT used, the source has no relation fields, and every source field is readable from the call site, a `From` impl is generated automatically. A SeaORM model that has relation fields gets an async `from_model(model, &DatabaseConnection)` instead:
 
 ```rust
 schema_type!(UserResponse from crate::models::user::Model, omit = ["password_hash"]);
@@ -67,7 +67,7 @@ schema_type!(UserPatch from User, partial = ["name", "email"]);
 
 ### Omit Database Defaults
 
-`omit_default` automatically omits fields with `#[sea_orm(primary_key)]` or `#[sea_orm(default_value = "...")]` — perfect for create DTOs:
+`omit_default` drops database-generated fields: the auto-increment primary key (the model's single primary key, when it is `auto_increment` or, with no setting, its type is not `String` / `Uuid`) and any field with `#[sea_orm(default_value = "...")]` or `#[sea_orm(default_expr = "...")]`. A `String` or `Uuid` primary key is kept unless it sets `auto_increment = true`. Perfect for create DTOs:
 
 ```rust
 #[derive(DeriveEntityModel)]

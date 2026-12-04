@@ -2,9 +2,10 @@
 
 import { Center, css, Grid, Text, VStack } from '@devup-ui/react'
 import Link from 'next/link'
-import { ComponentProps, useEffect, useMemo, useState } from 'react'
+import { ComponentProps, useEffect, useState } from 'react'
 
 import { MarkdownParser } from '../markdown-parser'
+import { splitByQuery } from './highlight'
 import { useSearchContext } from './provider'
 
 export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
@@ -25,31 +26,38 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
     }[]
   >()
   useEffect(() => {
-    if (query) {
-      fetch('/search.json')
-        .then((response) => response.json())
-        .then(
-          (
-            data: {
-              title: string
-              text: string
-              url: string
-            }[],
-          ) => {
-            setData(
-              data
-                .filter(Boolean)
-                .filter(
-                  (item) =>
-                    item.title.toLowerCase().includes(query.toLowerCase()) ||
-                    item.text.toLowerCase().includes(query.toLowerCase()),
-                ),
-            )
-          },
-        )
+    if (!query) return
+    // A response for an older query must not overwrite the newer one.
+    let active = true
+    fetch('/search.json')
+      .then((response) => response.json())
+      .then(
+        (
+          data: {
+            title: string
+            text: string
+            url: string
+          }[],
+        ) => {
+          if (!active) return
+          setData(
+            data
+              .filter(Boolean)
+              .filter(
+                (item) =>
+                  item.title.toLowerCase().includes(query.toLowerCase()) ||
+                  item.text.toLowerCase().includes(query.toLowerCase()),
+              ),
+          )
+        },
+      )
+      .catch(() => {
+        if (active) setData([])
+      })
+    return () => {
+      active = false
     }
   }, [query])
-  const reg = useMemo(() => new RegExp(`(${query})`, 'gi'), [query])
   return (
     <Grid
       bg="$containerBackground"
@@ -114,7 +122,7 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
                         markdown={item.text}
                         render={(content) => (
                           <Text>
-                            {content.split(reg).map((part, idx) =>
+                            {splitByQuery(content, query).map((part, idx) =>
                               part.toLowerCase() === query.toLowerCase() ? (
                                 <Text
                                   key={idx}

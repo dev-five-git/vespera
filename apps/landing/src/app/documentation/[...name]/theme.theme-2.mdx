@@ -107,13 +107,13 @@ The autoconfigured default since vespera-bridge 0.2.0 picks the cheapest safe pa
 
 | Request shape | Mode | ns / round-trip |
 |---------------|------|-----------------|
-| Small/bodyless + idempotent (GET/HEAD/PUT/DELETE/OPTIONS, ≤ 256 KiB) | `DIRECT` | ~2,200 |
-| Small (≤ 256 KiB Content-Length) + non-idempotent (POST/PATCH) | `SYNC` | ~3,200 |
+| Safe (GET/HEAD/OPTIONS), bodyless or Content-Length ≤ 1 MiB | `DIRECT` | ~2,200 |
+| Unsafe (POST/PUT/PATCH/DELETE), bodyless or Content-Length ≤ 256 KiB | `SYNC` | ~3,200 |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | ~24,100 |
 
 Trade-offs:
-- **DIRECT** writes the wire response straight into a pooled per-thread direct `ByteBuffer` (64 KiB → `vespera.direct.maxBufferBytes`, default 4 MiB). Responses larger than the pooled buffer trigger a single retry that **re-runs the Rust handler** — which is why DIRECT is gated on idempotent methods only.
-- **SYNC** fully buffers the response on the JVM heap. The 256 KiB request-size gate keeps the response size reasonable for JSON-RPC-shaped traffic.
+- **DIRECT** writes the wire response straight into a pooled per-thread direct `ByteBuffer` (64 KiB → `vespera.direct.maxBufferBytes`, default 4 MiB). A response larger than the pooled buffer is kept in a native stash and fetched into a grown buffer, or streamed from the stash beyond the pool cap or for `text/event-stream`, so the **Rust handler runs once**. DIRECT is gated on safe methods (GET/HEAD/OPTIONS) because only a response with no stash handle can fall back to a re-run, and that re-run is opt-in (`direct-retry-on-overflow`) and limited to safe methods. On a virtual thread, safe requests are answered by response-only streaming instead, because the pooled buffers bind to the virtual thread.
+- **SYNC** fully buffers the response on the JVM heap. The 256 KiB request-body gate (Content-Length) selects it; larger bodies stream. The Spring proxy also caps the buffered response at `vespera.bridge.max-buffered-response-bytes` (64 MiB default).
 - **BIDIRECTIONAL_STREAMING** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download runs chunk-bounded, ~32 KiB resident each side.
 
 Restore the pre-0.2.0 default (every request that may carry a body streams both ways, ~24 µs uniform):
@@ -201,7 +201,7 @@ future.thenAccept(wireResponse -> {
 });
 ```
 
-The future is **always** completed with a valid wire response, even on Rust panics or JNI conversion failures. You will never see a dangling future.
+The future is **always** completed with a valid wire response, even on Rust panics or JNI conversion failures. You will never see a dangling future, with one exception: when the JVM is shutting down and refuses the completing thread's attach, no retry can complete it.
 
 ## Streaming Dispatch
 

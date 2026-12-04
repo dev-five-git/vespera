@@ -10,25 +10,25 @@ interface Stat {
 
 const STATS: Stat[] = [
   {
-    value: '2.2',
-    unit: 'µs',
+    value: '2,349',
+    unit: 'ns/op',
     label: 'Direct JNI dispatch',
     detail: 'Per round-trip via pooled direct ByteBuffers',
   },
   {
-    value: '2.9',
-    unit: 'µs',
+    value: '2,930',
+    unit: 'ns/op',
     label: 'Sync dispatch',
     detail: 'Length-prefixed binary wire, no JSON envelope',
   },
   {
-    value: '14.5',
-    unit: 'GB/s',
+    value: '14,458.3',
+    unit: 'MiB/s',
     label: 'Streaming throughput',
-    detail: '256 KiB chunks, 3.3× faster than v0.x',
+    detail: '256 KiB chunks, 3.26× faster than v0.1.1',
   },
   {
-    value: '20',
+    value: '19.6',
     unit: '%',
     label: 'Faster sync dispatch',
     detail: 'v0.2 zero-copy decode vs v0.1.1, same wire format',
@@ -47,7 +47,7 @@ export function Performance() {
       <VStack alignSelf="center" gap="40px" maxW="1280px" w="100%">
         <VStack gap="16px">
           <Text color="$title" typography="h3">
-            Microsecond dispatch, gigabyte/s streaming
+            Microsecond dispatch, multi-GiB/s streaming
           </Text>
           <Text color="$text" typography="body">
             Vespera embeds your Axum router inside the JVM via JNI — zero TCP,
