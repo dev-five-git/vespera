@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -20,6 +21,7 @@ import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -251,17 +253,24 @@ class CurrentUserTest {
     }
 
     /**
-     * The Everyone group, by its English name. {@code S-1-1-0} is not accepted by
-     * {@code lookupPrincipalByName} (LookupAccountName takes names only), so it is not
-     * tried. {@code null} when the name does not resolve.
+     * The Everyone group, located by its well-known SID (S-1-1-0) and not by a name:
+     * the account name is localized (e.g. a Korean Windows shows it in Korean), so
+     * PowerShell translates the SID to the local name, base64-encoded so the output
+     * is plain ASCII whatever the console codepage, and the name is then looked up.
+     * {@code lookupPrincipalByName} does not take SID strings, hence the translation.
      */
-    private static UserPrincipal everyonePrincipal() {
-        try {
-            return FileSystems.getDefault().getUserPrincipalLookupService()
-                    .lookupPrincipalByName("Everyone");
-        } catch (IOException | UnsupportedOperationException unresolvable) {
-            return null;
-        }
+    private static UserPrincipal everyonePrincipal() throws IOException, InterruptedException {
+        Process translate = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
+                "-Command",
+                "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("
+                        + "(New-Object Security.Principal.SecurityIdentifier 'S-1-1-0')"
+                        + ".Translate([Security.Principal.NTAccount]).Value))")
+                .start();
+        String encoded = new String(translate.getInputStream().readAllBytes(),
+                StandardCharsets.US_ASCII).trim();
+        assertEquals(0, translate.waitFor(), "PowerShell could not translate S-1-1-0");
+        String name = new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8);
+        return FileSystems.getDefault().getUserPrincipalLookupService().lookupPrincipalByName(name);
     }
 
     @Test
