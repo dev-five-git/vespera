@@ -134,7 +134,8 @@ int vespera_dispatch(const uint8_t *request, size_t request_len, uint8_t **respo
  * The checks run in this order:
  *   1. VESPERA_ERR_INVALID_ARGUMENT, nothing written: `written` is NULL,
  *      `out` is NULL with a non-zero `out_capacity`, `out_capacity` is
- *      above PTRDIFF_MAX, or the request and output buffers overlap.
+ *      above PTRDIFF_MAX, the request and output buffers overlap, or
+ *      `written` points into either buffer.
  *      (A NULL `request` or a `request_len` above PTRDIFF_MAX takes no
  *      part in the overlap test.)
  *   2. `out_capacity` below VESPERA_MIN_OUT_BYTES (`out` NULL with
