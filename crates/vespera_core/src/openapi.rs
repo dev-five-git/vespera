@@ -369,10 +369,14 @@ fn push_path_level_down(item: &mut PathItem) {
 /// is still a reference keeps itself over `other`'s operations (self-wins —
 /// its operations live behind the reference), and `other`'s reference is
 /// adopted only by an `into` that has no operations — together with
-/// `other`'s path-level `parameters` / `servers`, replacing `into`'s.
+/// `other`'s path-level `parameters` / `servers`, replacing `into`'s. The
+/// path-level `summary`, `description` and `x-*` extensions govern no
+/// operation, so they are merged (self-wins) even when `into` keeps its
+/// reference.
 fn merge_path_item(into: &mut PathItem, mut other: PathItem) {
     if into.ref_path.is_some() {
         if has_operations(&mut other) {
+            adopt_path_metadata(into, other.summary, other.description, other.extensions);
             return;
         }
         // `into`'s operations live behind its (unresolvable) reference:
@@ -415,9 +419,6 @@ fn merge_path_item(into: &mut PathItem, mut other: PathItem) {
         servers,
         extensions,
     } = other;
-    for (key, value) in extensions {
-        into.extensions.entry(key).or_insert(value);
-    }
     for (slot, incoming) in operation_slots_mut(into)
         .into_iter()
         .zip([get, post, put, patch, delete, head, options, trace])
@@ -429,12 +430,7 @@ fn merge_path_item(into: &mut PathItem, mut other: PathItem) {
     if into.parameters.is_none() {
         into.parameters = parameters;
     }
-    if into.summary.is_none() {
-        into.summary = summary;
-    }
-    if into.description.is_none() {
-        into.description = description;
-    }
+    adopt_path_metadata(into, summary, description, extensions);
     if into.ref_path.is_none() && !has_operations(into) {
         into.ref_path = ref_path;
     }
@@ -454,6 +450,25 @@ fn shares_path_item_name(
     match (theirs, mine) {
         (Some(theirs), Some(mine)) => theirs.keys().any(|name| mine.contains_key(name)),
         _ => false,
+    }
+}
+
+/// Fills `into`'s empty path-level `summary` / `description` and merges its
+/// `x-*` extensions (self-wins), the metadata that governs no operation.
+fn adopt_path_metadata(
+    into: &mut PathItem,
+    summary: Option<String>,
+    description: Option<String>,
+    extensions: crate::Extensions,
+) {
+    for (key, value) in extensions {
+        into.extensions.entry(key).or_insert(value);
+    }
+    if into.summary.is_none() {
+        into.summary = summary;
+    }
+    if into.description.is_none() {
+        into.description = description;
     }
 }
 

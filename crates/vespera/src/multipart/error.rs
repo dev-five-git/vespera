@@ -96,18 +96,18 @@ pub enum TypedMultipartError {
 /// the wire body — preventing a hostile field from amplifying the error
 /// envelope (and its serialization cost) with a huge value.
 ///
-/// `pub(super)` so the inline test module (a sibling of this file) keeps its
-/// existing `super::MAX_REFLECTED_VALUE_CHARS` path — the bound is part of the
-/// error type's locked-in contract, not implementation noise.
+/// `pub(super)` so `multipart/tests.rs` reaches it via
+/// `super::error::MAX_REFLECTED_VALUE_CHARS` — the bound is part of the error
+/// type's locked-in contract, not implementation noise.
 pub(super) const MAX_REFLECTED_VALUE_CHARS: usize = 128;
 
 /// Truncate a reflected value to [`MAX_REFLECTED_VALUE_CHARS`] on a `char`
 /// boundary (never mid-UTF-8), appending a marker when shortened. Borrows
 /// the original when it is already within the limit (the common case).
 ///
-/// `pub(super)` so sibling modules (`scalar_parsers`, the inline test module)
-/// reach it via `super::truncate_reflected_value` exactly as they did when
-/// it was defined in `multipart/mod.rs`.
+/// `pub(super)` so `scalar_parsers` (through the `multipart/mod.rs` re-export)
+/// and `multipart/tests.rs` reach it, as they did when it was defined in
+/// `multipart/mod.rs`. This file's own inline `mod tests` uses neither.
 pub(super) fn truncate_reflected_value(value: &str) -> std::borrow::Cow<'_, str> {
     match value.char_indices().nth(MAX_REFLECTED_VALUE_CHARS) {
         None => std::borrow::Cow::Borrowed(value),

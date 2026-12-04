@@ -678,3 +678,27 @@ fn empty_incoming_tags_do_not_create_a_tags_array() {
     let value = serde_json::to_value(&parent).unwrap();
     assert!(value.get("tags").is_none());
 }
+
+/// A dangling `$ref` on the receiver keeps its operations behind the reference
+/// (the incoming operations are dropped), but the incoming path-level summary,
+/// description and `x-*` extensions govern no operation, so they still fill the
+/// receiver's empty slots.
+#[test]
+fn dangling_ref_path_item_still_takes_the_incoming_path_level_metadata() {
+    let mut parent = doc(json!({"paths": {"/a": {"$ref": "other.yaml#/paths/~1a"}}}));
+    parent.merge(doc(json!({"paths": {"/a": {
+        "summary": "incoming summary",
+        "description": "incoming description",
+        "x-owner": "team",
+        "get": {"responses": {}},
+    }}})));
+    let item = &parent.paths["/a"];
+    assert_eq!(item.ref_path.as_deref(), Some("other.yaml#/paths/~1a"));
+    assert!(
+        item.operations().next().is_none(),
+        "operations stay behind the reference"
+    );
+    assert_eq!(item.summary.as_deref(), Some("incoming summary"));
+    assert_eq!(item.description.as_deref(), Some("incoming description"));
+    assert_eq!(item.extensions.get("x-owner"), Some(&json!("team")));
+}
