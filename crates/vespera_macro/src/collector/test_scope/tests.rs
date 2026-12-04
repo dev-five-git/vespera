@@ -905,14 +905,19 @@ fn deeper_ungated_declaration_does_not_cancel_a_gated_parent() {
     assert!(scope.file_test_only(&src.join("routes/fixtures/models.rs")));
 }
 
-/// The gated link declared ungated beside its gated twin (round-28
-/// macrorest-1 M1, the other side): `routes/mod.rs` loads `fixtures` in every
-/// build, so the file behind it is production.
+/// The gated link declared beside its production twin (round-28 macrorest-1
+/// M1, the other side): `routes/mod.rs` loads `fixtures` in every non-test
+/// build through the `#[cfg(not(test))]` twin, so the file behind it is
+/// production. (A plain `mod fixtures;` next to the `cfg(test)` one would be a
+/// duplicate-definition error under `cfg(test)`, a build that never exists.)
 #[test]
 fn ungated_twin_of_a_gated_parent_keeps_the_file_production() {
     let krate = crate_with(&[
         ("lib.rs", "mod routes;"),
-        ("routes/mod.rs", "#[cfg(test)] mod fixtures; mod fixtures;"),
+        (
+            "routes/mod.rs",
+            "#[cfg(test)] mod fixtures;\n#[cfg(not(test))] mod fixtures;",
+        ),
         ("routes/fixtures/mod.rs", "pub mod models;"),
         ("routes/fixtures/models.rs", ""),
     ]);

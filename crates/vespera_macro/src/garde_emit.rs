@@ -820,10 +820,10 @@ fn empty_integer_range(
     })
 }
 
-/// path instead, which the range check in `emit_garde_validate` then covers.
 /// Whether an alias bound's integer literal is emitted as an `i128` literal
 /// (`i128::MIN`'s magnitude for a negative one); a wider one takes the `f64`
-/// path instead, which the range check in `emit_garde_validate` then covers.
+/// path instead, which the range check `emit_rule_blocks` emits (the
+/// `range_unsatisfiable` call) then covers.
 #[cfg(feature = "validation")]
 fn alias_literal_used(exact: &ExactInt) -> bool {
     let limit = if exact.negative {

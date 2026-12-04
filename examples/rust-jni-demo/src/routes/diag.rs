@@ -337,6 +337,29 @@ mod tests {
         assert_eq!(count("unit-colon:dropped"), 0);
     }
 
+    /// The sleep route refuses a colon key before it records its `:started`
+    /// marker, so no run, start or cancellation is counted for it.
+    #[tokio::test]
+    async fn sleep_with_a_colon_key_is_refused_and_not_counted() {
+        let key = "unit-sleep-colon:dropped";
+        let response = sleep(Path((key.to_owned(), 0))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(count(key), 0);
+        assert_eq!(count(&format!("{key}:started")), 0);
+        assert_eq!(count(&format!("{key}:dropped")), 0);
+    }
+
+    /// The drip route refuses a colon key before it builds its stream, so no
+    /// run, start or cancellation is counted for it.
+    #[tokio::test]
+    async fn drip_with_a_colon_key_is_refused_and_not_counted() {
+        let key = "unit-drip-colon:dropped";
+        let response = drip(Path((key.to_owned(), 1, 0))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(count(key), 0);
+        assert_eq!(count(&format!("{key}:dropped")), 0);
+    }
+
     #[tokio::test]
     async fn drain_reads_the_whole_body_and_reports_its_length() {
         assert_eq!(drain(Body::from("abcdef")).await, 6);

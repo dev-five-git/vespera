@@ -97,7 +97,9 @@ fn satisfiable_integer_ranges_emit_no_error(#[case] src: &str) {
 /// A float or alias range whose ends cross is a compile error, as the integer
 /// one is (R83-MR2-M1). An `f32` pair is compared after its inward rounding:
 /// `1.00000001` and `1.00000002` both round to `1.0`, and the minimum then
-/// steps up past the maximum.
+/// steps up past the maximum. Only a declared pair that crosses gets the
+/// "is above" message; a pair that crosses only once rounded names the rounding
+/// (the declared ends are equal or in order, so "above" would be false).
 #[rstest]
 #[case::f64_literals(
     "struct S { #[schema(minimum = 2.5, maximum = 2.0)] f: f64 }",
@@ -109,7 +111,11 @@ fn satisfiable_integer_ranges_emit_no_error(#[case] src: &str) {
 )]
 #[case::f32_rounded_past_each_other(
     "struct S { #[schema(minimum = 1.00000001, maximum = 1.00000002)] f: f32 }",
-    "`minimum` (1.00000001) is above `maximum` (1.00000002) for the field type `f32`"
+    "`minimum` (1.00000001) and `maximum` (1.00000002) leave no `f32` value between them once rounded"
+)]
+#[case::f32_equal_pair_rounds_past_itself(
+    "struct S { #[schema(minimum = 16777217, maximum = 16777217)] f: f32 }",
+    "`minimum` (16777217) and `maximum` (16777217) leave no `f32` value between them once rounded"
 )]
 #[case::alias_literals(
     "struct S { #[schema(minimum = 5, maximum = 3)] n: Count }",

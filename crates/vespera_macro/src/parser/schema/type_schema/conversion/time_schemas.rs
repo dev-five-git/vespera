@@ -130,15 +130,22 @@ pub(super) fn duration_schema(path: &syn::Path) -> SchemaRef {
 }
 
 /// `chrono::Duration` / `chrono::TimeDelta` spelled through the `chrono`
-/// crate (`chrono::TimeDelta`, `chrono::time_delta::TimeDelta`). A bare
-/// `TimeDelta` may be any type of that name, so it is not one.
+/// crate (`chrono::TimeDelta`, `chrono::time_delta::TimeDelta`), or through
+/// vespera's re-export of it (`vespera::chrono::TimeDelta`, R84-MR4-M1). A
+/// bare `TimeDelta` may be any type of that name, so it is not one, and
+/// `vespera_like::chrono::TimeDelta` names a foreign module, not chrono.
 pub fn is_chrono_time_delta_path(path: &syn::Path) -> bool {
-    let segments = &path.segments;
-    segments.len() > 1
-        && segments[0].ident.unraw() == "chrono"
-        && segments.last().is_some_and(|last| {
-            last.ident.unraw() == "Duration" || last.ident.unraw() == "TimeDelta"
-        })
+    let names: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.unraw().to_string())
+        .collect();
+    let rooted = match names.as_slice() {
+        [vespera, rest @ ..] if vespera == "vespera" => rest,
+        all => all,
+    };
+    matches!(rooted, [chrono, .., last]
+        if chrono == "chrono" && (last == "Duration" || last == "TimeDelta"))
 }
 
 /// chrono 0.4's `TimeDelta` serde impl writes the tuple `(secs, nanos)` with
@@ -180,6 +187,16 @@ mod tests {
     #[case::chrono_duration("chrono::Duration", true)]
     #[case::chrono_time_delta("chrono::TimeDelta", true)]
     #[case::chrono_nested("chrono::time_delta::TimeDelta", true)]
+    #[case::leading_colon_chrono("::chrono::TimeDelta", true)]
+    #[case::vespera_chrono("vespera::chrono::TimeDelta", true)]
+    #[case::vespera_chrono_duration("vespera::chrono::Duration", true)]
+    #[case::vespera_chrono_nested("vespera::chrono::time_delta::TimeDelta", true)]
+    #[case::leading_colon_vespera_chrono("::vespera::chrono::TimeDelta", true)]
+    #[case::raw_vespera_chrono("r#vespera::r#chrono::TimeDelta", true)]
+    #[case::vespera_root_only("vespera::TimeDelta", false)]
+    #[case::vespera_chrono_module_alone("vespera::chrono", false)]
+    #[case::foreign_chrono_root("vespera_like::chrono::TimeDelta", false)]
+    #[case::api_chrono_root("api::chrono::TimeDelta", false)]
     #[case::bare_time_delta("TimeDelta", false)]
     #[case::user_time_delta("crate::TimeDelta", false)]
     #[case::time_crate_duration("time::Duration", false)]
