@@ -380,6 +380,9 @@ where
 /// * `Path` — per-parameter parse / deserialize errors
 ///
 /// `path` is the serde field path (`user.tags[1]` style, `""` at the root).
+/// A value under an empty map key is reported with the empty path too (the
+/// root's spelling, so `path` alone cannot tell it from a root error); a
+/// field missing under that key is reported as `.field`.
 /// Everything else — JSON syntax errors (400), a missing/unsupported
 /// `Content-Type` (415), body-limit errors, server-side `Path` misuse (500),
 /// custom extractors — passes through unchanged.
@@ -525,8 +528,10 @@ fn serde_error_entry(error: &dyn std::error::Error, fallback: String) -> Envelop
         } else {
             path.to_string()
         };
+        // The separator follows `root` too: a value under an empty map key
+        // renders as "" (like the root), yet a field under it still needs `.`.
         if let Some(field) = missing_field_name(&message) {
-            if !path.is_empty() {
+            if !root {
                 path.push('.');
             }
             path.push_str(field);
@@ -877,6 +882,43 @@ mod tests {
             serde_path_to_error::deserialize::<_, std::collections::BTreeMap<String, u32>>(&mut de)
                 .expect_err("an array is not a map");
         assert_eq!(serde_error_entry(&Wrapped(error), String::new()).path, "");
+    }
+
+    /// A value under an empty map key renders as `""`, the root's spelling, so
+    /// its own error keeps that path.
+    #[test]
+    fn a_value_under_an_empty_map_key_keeps_the_root_spelling() {
+        let mut de = serde_json::Deserializer::from_str(r#"{"":"x"}"#);
+        let error =
+            serde_path_to_error::deserialize::<_, std::collections::BTreeMap<String, u32>>(&mut de)
+                .expect_err("a string value must not deserialize as u32");
+        assert_eq!(serde_error_entry(&Wrapped(error), String::new()).path, "");
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code, reason = "only the missing-field error is exercised")]
+    struct NeedsA {
+        a: u32,
+    }
+
+    /// A field missing under an empty map key is the parent's error, and the
+    /// field must keep its `.` separator (`.a`). Before the fix the separator
+    /// was dropped and the path read `a`, the same as a top-level field `a`.
+    #[test]
+    fn a_field_missing_under_an_empty_map_key_keeps_its_separator() {
+        let mut de = serde_json::Deserializer::from_str(r#"{"":{}}"#);
+        let error =
+            serde_path_to_error::deserialize::<_, std::collections::BTreeMap<String, NeedsA>>(
+                &mut de,
+            )
+            .expect_err("`a` is missing under the empty key");
+        let entry = serde_error_entry(&Wrapped(error), String::new());
+        assert_eq!(entry.path, ".a");
+        assert!(
+            entry.message.starts_with("missing field `a`"),
+            "{}",
+            entry.message
+        );
     }
 
     /// The garde side of the envelope is bounded like the serde side: a long
