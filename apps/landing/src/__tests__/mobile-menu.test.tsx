@@ -36,4 +36,17 @@ describe('MobileMenu', () => {
 
     expect(queryByText('menu is open')).toBeNull()
   })
+
+  it('expands a parent item as a button and keeps the sheet open', () => {
+    const { getByText, queryByText, container } = render(tree())
+
+    const parent = getByText('Core Concepts').closest('button')
+    expect(parent?.getAttribute('aria-expanded')).toBe('false')
+    expect(container.querySelector('a[href="#"]')).toBeNull()
+
+    fireEvent.click(getByText('Core Concepts'))
+
+    expect(parent?.getAttribute('aria-expanded')).toBe('true')
+    expect(queryByText('menu is open')).toBeTruthy()
+  })
 })
