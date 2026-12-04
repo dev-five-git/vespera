@@ -8,7 +8,7 @@ use syn::ext::IdentExt;
 use super::super::{
     schema_attrs::extract_schema_constraints,
     scoped_ident::lookup_key,
-    serde_attrs::{SerdeSide, entity_candidates},
+    serde_attrs::{SerdeSide, entity_candidates, entity_schema_path},
     wire_override::container_override_type,
 };
 use crate::parser::type_groups::strip_type_groups;
@@ -81,9 +81,17 @@ fn add_relation_targets(ty: &syn::Type, known: &BTreeSet<String>, idents: &mut B
         )
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
         && let Some(syn::GenericArgument::Type(entity)) = args.args.first()
-        && let Some(target) = entity_candidates(option_inner(entity).unwrap_or(entity))
-            .and_then(|names| names.into_iter().find(|name| known.contains(name)))
     {
-        idents.insert(target);
+        let entity = option_inner(entity).unwrap_or(entity);
+        // A renamed `<module>::Schema` is documented through its module-scoped
+        // key (see `relation_target`), so that key is a referenced ident too.
+        if let Some(key) = entity_schema_path(entity).as_ref().and_then(lookup_key) {
+            idents.insert(key);
+        }
+        if let Some(target) = entity_candidates(entity)
+            .and_then(|names| names.into_iter().find(|name| known.contains(name)))
+        {
+            idents.insert(target);
+        }
     }
 }

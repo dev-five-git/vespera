@@ -175,6 +175,20 @@ pub fn entity_candidates(ty: &syn::Type) -> Option<[String; 4]> {
     ])
 }
 
+/// `<module>::Schema` for a `<module>::Entity` path: the path a relation's
+/// module-scoped `Schema` key is looked up by (`None` for any other type,
+/// see [`entity_candidates`]).
+pub fn entity_schema_path(ty: &syn::Type) -> Option<syn::Path> {
+    entity_candidates(ty)?;
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    let mut path = type_path.path.clone();
+    let last = path.segments.last_mut()?;
+    last.ident = syn::Ident::new("Schema", last.ident.span());
+    Some(path)
+}
+
 /// The known component a `<module>::Entity` path names (`None` when `ty` is
 /// not such a path), see [`entity_candidates`]: the `$ref` never dangles.
 pub fn entity_target(

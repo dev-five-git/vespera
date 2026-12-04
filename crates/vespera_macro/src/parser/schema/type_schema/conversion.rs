@@ -25,10 +25,12 @@ use super::super::{
     enum_schema::parse_enum_to_schema,
     generics::{parameter_bounds, substitute_type},
     request_view,
-    serde_attrs::{EntityTarget, capitalize_first, entity_target, extract_schema_ref_override},
+    serde_attrs::{EntityTarget, capitalize_first, extract_schema_ref_override},
     struct_schema::parse_struct_to_schema,
 };
 
+mod relation;
+use relation::relation_target;
 mod schema_def;
 use schema_def::{
     SchemaDef, parse_schema_def, ref_override_of, schema_name_of, type_argument_types,
@@ -370,10 +372,11 @@ fn parse_type_impl(
                         // reference to the corresponding Schema (any value
                         // when no such component is known).
                         if let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
-                            && let Some(target) = entity_target(
+                            && let Some(target) = relation_target(
                                 crate::schema_macro::type_utils::option_inner(inner_ty)
                                     .unwrap_or(inner_ty),
                                 known_schemas,
+                                struct_definitions,
                             )
                         {
                             return SchemaRef::Inline(Box::new(match target {
@@ -396,7 +399,7 @@ fn parse_type_impl(
                         // `null` (and reads `null` back as `Unloaded`).
                         let target = match args.args.first() {
                             Some(syn::GenericArgument::Type(inner_ty)) => {
-                                entity_target(inner_ty, known_schemas)
+                                relation_target(inner_ty, known_schemas, struct_definitions)
                             }
                             _ => None,
                         };
