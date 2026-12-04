@@ -6,7 +6,7 @@ import { ComponentPropsWithoutRef, useCallback } from 'react'
 import { useHeader } from './header-provider'
 
 export function HeaderSentinel(props: ComponentPropsWithoutRef<typeof Box>) {
-  const { intersectionObserver } = useHeader()
+  const { forgetSentinel, intersectionObserver } = useHeader()
   // Keyed on the observer only, so React does not detach and re-attach the
   // sentinel on every render (which would re-observe it each time).
   const observeRef = useCallback(
@@ -15,9 +15,12 @@ export function HeaderSentinel(props: ComponentPropsWithoutRef<typeof Box>) {
       intersectionObserver.observe(node)
       return () => {
         intersectionObserver.unobserve(node)
+        // A sentinel that unmounts while intersecting queues no callback, so
+        // the provider drops its node here instead of trusting the last state.
+        forgetSentinel(node)
       }
     },
-    [intersectionObserver],
+    [forgetSentinel, intersectionObserver],
   )
   return <Box ref={observeRef} {...props} />
 }

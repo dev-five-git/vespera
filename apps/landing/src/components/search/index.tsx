@@ -5,7 +5,10 @@ import { ComponentProps } from 'react'
 
 import { useSearchContext } from './provider'
 
-export function Search(props: ComponentProps<typeof Input>) {
+export function Search({
+  onClick: propOnClick,
+  ...props
+}: ComponentProps<typeof Input>) {
   const { value, setValue, setDimmed, insideClickRefs } = useSearchContext()
   return (
     <Input
@@ -48,11 +51,14 @@ export function Search(props: ComponentProps<typeof Input>) {
       }
       name="search"
       onChange={(e) => setValue(e.target.value)}
-      onClick={() => setDimmed(true)}
       placeholder="Search documentation"
       typography="caption"
       value={value}
       {...props}
+      onClick={(e) => {
+        propOnClick?.(e)
+        setDimmed(true)
+      }}
     />
   )
 }

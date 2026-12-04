@@ -48,14 +48,23 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
 
   // Hits are stored with the query they answer, so hits for an older query
   // are never shown for the current one.
-  const [result, setResult] = useState<{ query: string; hits: Hit[] }>()
-  const hits = result?.query === query ? result.hits : undefined
+  // A failed index load is kept apart from "no hits": an outage must not look
+  // like a query that matched nothing.
+  const [result, setResult] = useState<
+    { query: string; hits: Hit[] } | { query: string; failed: true }
+  >()
+  const current = result?.query === query ? result : undefined
+  const hits = current && 'hits' in current ? current.hits : undefined
+  const failed = current !== undefined && 'failed' in current
   useEffect(() => {
     if (!query) return
     // A response for an older query must not overwrite the newer one.
     let active = true
     fetch('/search.json')
-      .then((response) => response.json())
+      .then((response) => {
+        if (!response.ok) throw new Error(`search index ${response.status}`)
+        return response.json() as Promise<Hit[]>
+      })
       .then((data: Hit[]) => {
         if (!active) return
         setResult({
@@ -70,7 +79,7 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
         })
       })
       .catch(() => {
-        if (active) setResult({ query, hits: [] })
+        if (active) setResult({ query, failed: true })
       })
     return () => {
       active = false
@@ -119,7 +128,13 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
         }}
         w={[null, null, null, '468px']}
       >
-        {hits === undefined ? (
+        {failed ? (
+          <Center py="40px">
+            <Text color="$caption" textAlign="center" typography="caption">
+              Search is unavailable.
+            </Text>
+          </Center>
+        ) : hits === undefined ? (
           <Center py="40px">
             <Text color="$caption" textAlign="center" typography="caption">
               Searching...

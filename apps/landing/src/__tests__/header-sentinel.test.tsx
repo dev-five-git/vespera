@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { act, render } from 'bun-test-env-dom'
 
-import { HeaderProvider } from '@/components/header/header-provider'
+import { HeaderProvider, useHeader } from '@/components/header/header-provider'
 import { HeaderSentinel } from '@/components/header/header-sentinel'
 import { SheetRouter } from '@/components/sheet/router'
 
@@ -90,5 +90,67 @@ describe('HeaderSentinel', () => {
     const latest = FakeIntersectionObserver.instances.at(-1)
     expect(latest?.options?.rootMargin).toBe('-68px 0px -0px 0px')
     expect(latest?.options?.rootMargin).not.toContain('--')
+  })
+})
+
+function Probe() {
+  const { isSentinelVisible } = useHeader()
+  return <span>{isSentinelVisible ? 'visible' : 'hidden'}</span>
+}
+
+function entry(target: Element, isIntersecting: boolean) {
+  return { target, isIntersecting } as IntersectionObserverEntry
+}
+
+function fire(entries: IntersectionObserverEntry[]) {
+  const observer = FakeIntersectionObserver.instances.at(-1)
+  act(() => {
+    observer?.callback(entries, observer as unknown as IntersectionObserver)
+  })
+}
+
+describe('header sentinel visibility', () => {
+  it('clears the visible state when an intersecting sentinel unmounts', () => {
+    const app = (show: boolean) => (
+      <SheetRouter>
+        <HeaderProvider>
+          <Probe />
+          {show ? <HeaderSentinel /> : null}
+        </HeaderProvider>
+      </SheetRouter>
+    )
+    const { getByText, rerender } = render(app(true))
+    const node = FakeIntersectionObserver.instances.at(-1)?.observed[0]
+    expect(node).toBeTruthy()
+
+    fire([entry(node as Element, true)])
+    expect(getByText('visible')).toBeTruthy()
+
+    rerender(app(false))
+    expect(getByText('hidden')).toBeTruthy()
+  })
+
+  it('stays visible while another sentinel still intersects', () => {
+    const { getByText } = render(
+      <SheetRouter>
+        <HeaderProvider>
+          <Probe />
+          <HeaderSentinel data-label="top" />
+          <HeaderSentinel data-label="bottom" />
+        </HeaderProvider>
+      </SheetRouter>,
+    )
+    const [top, bottom] =
+      FakeIntersectionObserver.instances.at(-1)?.observed ?? []
+
+    fire([entry(top as Element, true), entry(bottom as Element, true)])
+    expect(getByText('visible')).toBeTruthy()
+
+    // Only the bottom sentinel leaves, in a batch without the top one.
+    fire([entry(bottom as Element, false)])
+    expect(getByText('visible')).toBeTruthy()
+
+    fire([entry(top as Element, false)])
+    expect(getByText('hidden')).toBeTruthy()
   })
 })

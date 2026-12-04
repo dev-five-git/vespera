@@ -1,6 +1,13 @@
 'use client'
 
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 
 import { useSheetRouter } from '../sheet/router'
 
@@ -9,7 +16,7 @@ const HeaderContext = createContext<{
   setMenuOpen: (menuOpen: boolean) => void
   transparent: boolean
   isSentinelVisible: boolean
-  setIsSentinelVisible: (isSentinelVisible: boolean) => void
+  forgetSentinel: (node: Element) => void
   intersectionObserver: IntersectionObserver | null
 } | null>(null)
 
@@ -33,6 +40,11 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
   const { route } = useSheetRouter()
   const [menuOpen, setMenuOpen] = useState(false)
   const transparent = route !== 'mobile-menu'
+  // The sentinel nodes that currently intersect the header line. One boolean
+  // cannot track batched entries: a sentinel leaving must not hide the header
+  // while another one still intersects, and a sentinel that unmounts while
+  // intersecting must not leave the header stuck in its scrolled-past state.
+  const [intersectingSentinels] = useState(() => new Set<Element>())
   const [isSentinelVisible, setIsSentinelVisible] = useState(false)
   const [viewportHeight, setViewportHeight] = useState<number | null>(() =>
     typeof window === 'undefined' ? null : window.innerHeight,
@@ -46,8 +58,8 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
-  // Only the IntersectionObserver callback owns `isSentinelVisible`; the
-  // sentinels just observe and unobserve their own nodes.
+  // The observer callback records each sentinel's state; sentinels drop their
+  // node through `forgetSentinel` when they detach.
   const intersectionObserver = useMemo(() => {
     if (viewportHeight === null) return null
     // A viewport shorter than the header would make the bottom margin negative,
@@ -56,21 +68,31 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
     const bottomInset = Math.max(viewportHeight - HEADER_HEIGHT, 0)
     return new IntersectionObserver(
       (entries) => {
-        entries.some((entry) => entry.isIntersecting)
-          ? setIsSentinelVisible(true)
-          : setIsSentinelVisible(false)
+        for (const entry of entries) {
+          if (entry.isIntersecting) intersectingSentinels.add(entry.target)
+          else intersectingSentinels.delete(entry.target)
+        }
+        setIsSentinelVisible(intersectingSentinels.size > 0)
       },
       {
         rootMargin: `-${HEADER_HEIGHT}px 0px -${bottomInset}px 0px`,
       },
     )
-  }, [viewportHeight])
+  }, [viewportHeight, intersectingSentinels])
 
   useEffect(() => {
     return () => {
       intersectionObserver?.disconnect()
     }
   }, [intersectionObserver])
+
+  const forgetSentinel = useCallback(
+    (node: Element) => {
+      if (!intersectingSentinels.delete(node)) return
+      setIsSentinelVisible(intersectingSentinels.size > 0)
+    },
+    [intersectingSentinels],
+  )
 
   return (
     <HeaderContext.Provider
@@ -79,7 +101,7 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
         setMenuOpen,
         transparent,
         isSentinelVisible: isSentinelVisible && transparent,
-        setIsSentinelVisible,
+        forgetSentinel,
         intersectionObserver,
       }}
     >

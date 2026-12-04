@@ -53,6 +53,7 @@ export function ContainerAnimator({
   isOpen,
   setIsOpen,
   ref: refProp,
+  onAnimationEnd: propOnAnimationEnd,
   ...props
 }: ComponentProps<typeof Box> & {
   position?: 'left' | 'right' | 'top' | 'bottom'
@@ -143,6 +144,7 @@ export function ContainerAnimator({
           className,
         )}
         onAnimationEnd={(event) => {
+          propOnAnimationEnd?.(event)
           // animationend bubbles from animated descendants; only the
           // container's own animation may end the sheet's open / close state.
           if (event.target === event.currentTarget) setInnerOpen(isOpen)
