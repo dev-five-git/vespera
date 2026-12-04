@@ -272,7 +272,9 @@ describe('sync-landing-versions run', () => {
       { cwd: sandbox, env: { ...process.env, VERSION_SYNC_ROOT: root } },
     )
     expect(run.exitCode).toBe(1)
-    expect(run.stderr.toString()).not.toContain('no [workspace.package] version')
+    expect(run.stderr.toString()).not.toContain(
+      'no [workspace.package] version',
+    )
     expect(run.stderr.toString()).toContain('refusing to rewrite it')
     expect(readFileSync(constants, 'utf8')).toBe(constantsSource)
     expect(readFileSync(join(docs, 'a.mdx'), 'utf8')).toBe(pageSource)

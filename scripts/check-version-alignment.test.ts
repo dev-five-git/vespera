@@ -22,7 +22,9 @@ describe('workspacePackageTable', () => {
 
   it('does not read a version from a later table', () => {
     expect(
-      versionOf('[workspace.package]\nname = "x"\n[package]\nversion = "1.0.0"\n'),
+      versionOf(
+        '[workspace.package]\nname = "x"\n[package]\nversion = "1.0.0"\n',
+      ),
     ).toBeUndefined()
   })
 
