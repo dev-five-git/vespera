@@ -399,15 +399,16 @@ fn literal_wider_than_i128_on_an_alias_uses_the_f64_path(#[case] field: &str, #[
 /// The unsatisfiable check is emitted only when a bound takes the `f64` path:
 /// an `i128`-sized literal bound keeps its exact literal and no check, so a
 /// pair of exact literals emits none and a wide literal on either side emits
-/// one guard for the field.
+/// one guard for the field. Each interval holds values (`2e38..=3e38`, `5..=3e38`),
+/// so these pin the guard, not the new crossing-bounds compile error.
 #[rstest]
 #[case::both_exact("#[schema(minimum = 5, maximum = 7)] f: Ratio", 0)]
 #[case::wide_min(
-    "#[schema(minimum = 200000000000000000000000000000000000000, maximum = 5)] f: Ratio",
+    "#[schema(minimum = 200000000000000000000000000000000000000, maximum = 300000000000000000000000000000000000000)] f: Ratio",
     1
 )]
 #[case::wide_max(
-    "#[schema(minimum = 5, maximum = -200000000000000000000000000000000000000)] f: Ratio",
+    "#[schema(minimum = 5, maximum = 300000000000000000000000000000000000000)] f: Ratio",
     1
 )]
 fn only_the_f64_path_bound_is_range_checked(#[case] field: &str, #[case] checks: usize) {
