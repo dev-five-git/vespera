@@ -149,3 +149,47 @@ fn relax_branch(branch: &mut SchemaRef, keys: &[String], required: &BTreeSet<Str
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// An inline enum root whose variant keys are its `properties` (an
+    /// externally tagged enum): an own field shadowing one of them removes that
+    /// key from the root, and the enum stays satisfiable through the other one.
+    #[test]
+    fn a_shadowed_key_leaves_the_inline_enum_root_properties() {
+        let root = Schema {
+            properties: Some(BTreeMap::from([
+                ("a".to_string(), SchemaRef::Inline(Box::default())),
+                ("b".to_string(), SchemaRef::Inline(Box::default())),
+            ])),
+            ..Schema::default()
+        };
+        let mut schema = SchemaRef::Inline(Box::new(root));
+        let mut listed = vec![
+            ("a".to_string(), SchemaRef::Inline(Box::default())),
+            ("b".to_string(), SchemaRef::Inline(Box::default())),
+        ];
+        let pinned = BTreeSet::from(["a".to_string()]);
+
+        let unsatisfiable = shadowed(&mut schema, &mut listed, None, None, &pinned, None);
+
+        assert!(!unsatisfiable);
+        let SchemaRef::Inline(root) = &schema else {
+            panic!("the enum root stays inline");
+        };
+        let keys: Vec<&str> = root
+            .properties
+            .as_ref()
+            .expect("the root keeps its properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["b"]);
+        let listed_keys: Vec<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(listed_keys, ["b"]);
+    }
+}
