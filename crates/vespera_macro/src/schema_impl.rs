@@ -271,6 +271,9 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
 /// may name a generator defined outside the module (a top-level `macro_rules!`
 /// is textually visible inside `mod first`, R52-SM0-L1), so the caller passes
 /// the generators of the whole file.
+// The visitor below is one override per item kind (the `let` case included,
+// R79-SMI-L1), so the body runs past the line cap.
+#[allow(clippy::too_many_lines)]
 fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> (usize, usize) {
     use crate::schema_macro::cfg_eval::compiled_out;
     struct Counter<'a> {
@@ -345,6 +348,13 @@ fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> 
         fn visit_expr_macro(&mut self, expr: &'ast syn::ExprMacro) {
             if !compiled_out(&expr.attrs) {
                 self.macros += usize::from(macro_counts(&expr.mac, self.ident, self.generators));
+            }
+        }
+        // A `let` statement's initialiser is visited as an expression, so a
+        // false `#[cfg]` on the `let` hides what it declares (R79-SMI-L1).
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if !compiled_out(&local.attrs) {
+                syn::visit::visit_local(self, local);
             }
         }
         // The associated items of an impl / trait block (R21-SM0-1, round 21):

@@ -169,6 +169,9 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
             // The segment is the resolved type's, so its generic arguments (the
             // zone of `DateTime`) are the followed alias target's.
             let (name, resolved) = match resolved_path(&segments, source_module, segment) {
+                // A crate-rooted path names the crate's own type, whatever its
+                // name: `use crate::types::Vec;` is not std's `Vec` (R79-SM4-L1).
+                Some((path, _)) if path.first().is_some_and(|root| root == "crate") => return None,
                 // A one-segment path is an alias target no scope names (an external
                 // glob's `Uuid`): that target is the type, not the written alias
                 // (R66-SM4-L1).

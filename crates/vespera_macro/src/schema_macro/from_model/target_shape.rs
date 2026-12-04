@@ -207,15 +207,25 @@ fn source_of(
     if *crate_root != "crate" {
         return None;
     }
-    let owner = names[..names.len() - 1]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let definition =
-        crate::schema_macro::file_cache::get_struct_from_schema_path(&names.join("::"))?
-            .definition
-            .clone();
-    Some((owner, definition))
+    let (last, owner) = names.split_last()?;
+    let owner: Vec<String> = owner.iter().map(|s| (*s).to_string()).collect();
+    if let Some(found) =
+        crate::schema_macro::file_cache::get_struct_from_schema_path(&names.join("::"))
+    {
+        return Some((owner, found.definition.clone()));
+    }
+    // A `pub use` re-export (`pub use account::Model as Account;` in
+    // `crate::models`) names the module that defines the struct, and its item
+    // name: the DTO reads that struct, so its module is the defining one
+    // (R79-SM2-M1).
+    let (defined_in, item) = crate::schema_macro::file_lookup::reexported_item(&owner, last)?;
+    let definition = crate::schema_macro::file_cache::get_struct_from_schema_path(&format!(
+        "{}::{item}",
+        defined_in.join("::")
+    ))?
+    .definition
+    .clone();
+    Some((defined_in, definition))
 }
 
 #[cfg(test)]
@@ -365,6 +375,48 @@ mod tests {
         let source: syn::Type = syn::parse_str(source).unwrap();
         let module: Vec<String> = ["crate", "models", "user"].map(String::from).to_vec();
         assert!(source_of(&source, &module, USER_MODEL).is_none());
+    }
+
+    /// R79-SM2-M1: `crate::models::Account` is `pub use account::Model as
+    /// Account;` in `crate::models`. The DTO reads the struct of
+    /// `models::account`, so its shape comes from that module's fields: a
+    /// `pub` FK is readable (`From`), a private one is not (`Neither`).
+    #[rstest]
+    #[case::public_fk("pub ", TargetShape::From)]
+    #[case::private_fk("", TargetShape::Neither)]
+    fn reexported_source_shape_follows_the_defining_module(
+        #[case] fk_vis: &str,
+        #[case] expected: TargetShape,
+    ) {
+        let account = format!(
+            "#[sea_orm(table_name = \"account\")]\npub struct Model {{\n    pub id: i32,\n    {fk_vis}owner_id: i32,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"owner_id\", to = \"id\", relation_enum = \"Owner\")]\n    pub owner: BelongsTo<super::user::Entity>,\n}}"
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        let files = [
+            ("src/lib.rs", "pub mod models;\n".to_string()),
+            (
+                "src/models.rs",
+                "pub mod account;\npub mod user;\npub use account::Model as Account;\n".to_string(),
+            ),
+            ("src/models/account.rs", account),
+            (
+                "src/models/user.rs",
+                format!(
+                    "vespera::schema_type!(Schema from crate::models::Account, omit = [\"owner\"]);\n{USER_MODEL}\n"
+                ),
+            ),
+        ];
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        let module: Vec<String> = ["crate", "models", "user"].map(String::from).to_vec();
+        assert_eq!(
+            compute_target_shape(&module, "Schema", USER_MODEL),
+            Some(expected)
+        );
     }
 
     /// R31-SM2-01 (round 31): a `schema_type!` the build drops is not the

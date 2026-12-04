@@ -189,6 +189,14 @@ fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
                 syn::visit::visit_stmt_macro(self, stmt);
             }
         }
+        // A `let` statement's initialiser can hold an invocation (`let _ =
+        // schema_type!(..);`), so a false `#[cfg]` on the `let` hides it too
+        // (R79-SMI-L1).
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if !compiled_out(&local.attrs) {
+                syn::visit::visit_local(self, local);
+            }
+        }
         fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
             if !compiled_out(&item.attrs) {
                 syn::visit::visit_impl_item_fn(self, item);
@@ -645,6 +653,8 @@ pub struct Top {}
     #[case::trait_const("trait T { {attr} const C: () = { schema_type!(User from Model); }; }")]
     #[case::item_macro("{attr} schema_type!(User from Model);")]
     #[case::stmt_macro("fn f() { {attr} schema_type!(User from Model); }")]
+    // R79-SMI-L1: a `let` statement's initialiser is gated by the `let`'s cfg.
+    #[case::let_initialiser("fn f() { {attr} let _ = schema_type!(User from Model); }")]
     fn invocation_under_each_item_kind_counts_only_while_compiled(#[case] template: &str) {
         let enabled = template.replace("{attr}", "");
         let disabled = template.replace("{attr}", "#[cfg(any())]");

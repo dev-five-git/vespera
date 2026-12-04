@@ -569,6 +569,71 @@ fn target_schema_call_follows_its_schema_type(#[case] user: &str, #[case] expect
     assert!(rendered.contains(expected), "{rendered}");
 }
 
+/// R79-SM2-M1: a target generated from a re-exported source
+/// (`crate::models::Account`, `pub use account::Model as Account;`) is called
+/// through its `From` (the relation is `omit`ted there). The lookup used to
+/// stop at the re-export, so the target `Model`'s FK heuristic called a
+/// `from_model` the DTO never gets (E0599).
+#[test]
+fn reexported_source_target_is_called_through_from() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let src = temp_dir.path().join("src");
+    let models_dir = src.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod models;\n").unwrap();
+    std::fs::write(
+        src.join("models.rs"),
+        "pub mod account;\npub mod user;\npub use account::Model as Account;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        models_dir.join("account.rs"),
+        "pub struct Model {\n    pub id: i32,\n    pub owner_id: i32,\n    #[sea_orm(belongs_to = \"super::user::Entity\", from = \"owner_id\", to = \"id\", relation_enum = \"Owner\")]\n    pub owner: BelongsTo<super::user::Entity>,\n}",
+    )
+    .unwrap();
+    std::fs::write(
+        models_dir.join("user.rs"),
+        "vespera::schema_type!(Schema from crate::models::Account, omit = [\"owner\"]);\n#[sea_orm(table_name = \"user\")]\npub struct Model {\n    pub id: i32,\n    pub profile: HasOne<super::profile::Entity>,\n}",
+    )
+    .unwrap();
+    let _env_guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let relations = [with_enum(
+        rel(
+            "author",
+            "BelongsTo",
+            quote! { crate::models::user::Schema },
+            true,
+        ),
+        None,
+        Some("author_id"),
+        None,
+    )];
+    let tokens = generate_from_model_with_relations(
+        &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
+        &syn::parse_str::<Type>("crate::models::memo::Model").unwrap(),
+        &mappings(
+            &[
+                ("id", "id", false, false),
+                ("author", "author", false, true),
+            ],
+            &relations,
+        ),
+        &relations,
+        &["crate", "models", "memo"].map(String::from),
+        &syn::Fields::Unit,
+    )
+    .unwrap();
+    let rendered = tokens.to_string();
+    assert!(
+        rendered.contains("< crate :: models :: user :: Schema as From < _ >> :: from (r)"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("crate :: models :: user :: Schema :: from_model ("),
+        "{rendered}"
+    );
+}
+
 /// L13 / L14 (round 13): `#[cfg]` twin relation fields each keep their OWN
 /// relation (paired by position — a by-name lookup gave both the first
 /// twin's), and a `via_rel` `to` names a column of the SOURCE model

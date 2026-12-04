@@ -191,6 +191,18 @@ fn count_items_named_descends_into_nested_items(#[case] source: &str, #[case] ex
 #[case::inactive_statement_macro("fn f() { #[cfg(any())] gen!(struct X); } struct X;", 0)]
 #[case::expression_tail_declares_it("fn f() { gen!(struct X) } struct X;", 1)]
 #[case::let_initialiser_declares_it("fn f() { let _ = gen!(struct X); } struct X;", 1)]
+// R79-SMI-L1: a false `#[cfg]` on a `let` or on a `macro_rules!` generator
+// hides what it declares; the active forms are the controls.
+#[case::inactive_let_declares_it("fn f() { #[cfg(any())] let _ = gen!(struct X); } struct X;", 0)]
+#[case::active_let_control("fn f() { #[cfg(all())] let _ = gen!(struct X); } struct X;", 1)]
+#[case::inactive_generator_invocation(
+    "#[cfg(any())] macro_rules! make { ($n:ident) => { struct $n; } } make!(X);",
+    0
+)]
+#[case::active_generator_invocation_control(
+    "macro_rules! make { ($n:ident) => { struct $n; } } make!(X);",
+    1
+)]
 #[case::expression_tail_naming_it("fn f() { gen!(X) } struct X;", 0)]
 fn macro_items_naming_the_item(#[case] source: &str, #[case] expected: usize) {
     let parsed: syn::File = syn::parse_str(source).unwrap();
