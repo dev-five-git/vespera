@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.async.DeferredResult;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
@@ -21,6 +22,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.function.BiConsumer;
 
 /**
  * Catch-all proxy controller — autoconfigured by
@@ -94,6 +96,13 @@ public class VesperaProxyController {
 
     static final long DEFAULT_MAX_BUFFERED_REQUEST_BYTES = 64L * 1024L * 1024L;
     static final long DEFAULT_MAX_BUFFERED_RESPONSE_BYTES = 64L * 1024L * 1024L;
+
+    /**
+     * Test seam (`null` in production): sees the request body the proxy hands
+     * to the native call, with its dispatch mode, so a test can check the bytes
+     * Rust would receive without a native library.
+     */
+    static volatile BiConsumer<DispatchMode, byte[]> nativeRequestTap;
 
     /**
      * One-time guard for the "custom resolver routed an UNSAFE method to
@@ -376,6 +385,10 @@ public class VesperaProxyController {
         // the InputStream and leave the bidirectional path empty).
         if (effectiveMode == DispatchMode.BIDIRECTIONAL_STREAMING) {
             InputStream requestBody = streamingRequestBody(request, shape);
+            if (nativeRequestTap != null) {
+                requestBody = new ByteArrayInputStream(
+                        recordNativeRequest(effectiveMode, requestBody.readAllBytes()));
+            }
             exchange.reachedRust = true;
             dispatchBidirectional(request, response, exchange, appName, method, path, query,
                     forwardedHeaders(request, null, exchange), requestBody);
@@ -384,7 +397,8 @@ public class VesperaProxyController {
         // Every other mode materialises the REQUEST body (STREAMING only
         // streams the response), so all of them honour the same
         // vespera.bridge.max-buffered-request-bytes cap.
-        final byte[] body = readBody(request, shape, maxBufferedRequestBytes);
+        final byte[] body = recordNativeRequest(effectiveMode,
+                readBody(request, shape, maxBufferedRequestBytes));
         final VesperaBridge.HeaderSource headers = forwardedHeaders(
                 request, forwardedContentLength(shape, body), exchange);
         exchange.reachedRust = true;
@@ -408,6 +422,15 @@ public class VesperaProxyController {
                         currentThreadIsVirtual, exchange);
                 return null;
         }
+    }
+
+    /** Hands {@code body} to the {@link #nativeRequestTap} seam, when a test installed one. */
+    private static byte[] recordNativeRequest(DispatchMode mode, byte[] body) {
+        BiConsumer<DispatchMode, byte[]> tap = nativeRequestTap;
+        if (tap != null) {
+            tap.accept(mode, body);
+        }
+        return body;
     }
 
     /**

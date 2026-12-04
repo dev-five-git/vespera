@@ -1,5 +1,6 @@
 package com.devfive.vespera.bridge;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -24,6 +25,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -306,6 +308,44 @@ class MultipartPassthroughTest {
             assertTrue(raw.startsWith("HTTP/1.1 503 "), raw);
             assertFalse(raw.contains(MultipartBodySupport.CONSUMED_MSG), raw);
         } finally {
+            loaded.setBoolean(null, previous);
+        }
+    }
+
+    /**
+     * The bytes the real proxy hands to the native call, observed through the
+     * {@code nativeRequestTap} seam (no cdylib is loaded, so the call fails with
+     * {@code 503} after the hand-off): the intact multipart body in every mode,
+     * and the empty body of a bodyless HTTP/1.1 POST. Forwarding an empty body
+     * fails here, unlike the status-only checks above.
+     */
+    @ParameterizedTest
+    @EnumSource(DispatchMode.class)
+    void theNativeCallReceivesTheMultipartBodyByteForByte(DispatchMode mode) throws Exception {
+        byte[] small = multipartBody("small.bin", randomBytes(2048));
+        byte[] large = multipartBody("large.bin", randomBytes(1_572_864));
+        AtomicReference<byte[]> seen = new AtomicReference<>();
+        Field loaded = VesperaBridge.class.getDeclaredField("loaded");
+        loaded.setAccessible(true);
+        boolean previous = loaded.getBoolean(null);
+        try (ConfigurableApplicationContext ctx = start(RealApp.class)) {
+            loaded.setBoolean(null, true);
+            VesperaProxyController.nativeRequestTap = (tapMode, bytes) -> seen.set(bytes);
+            for (byte[] sent : List.of(small, large)) {
+                HttpResponse<String> response = post(ctx, "/rust/upload", sent, false, "x-test-mode", mode.name());
+                assertEquals(503, response.statusCode(), response.body());
+                assertArrayEquals(sent, seen.getAndSet(null), "native call received altered bytes");
+            }
+            if (mode == DispatchMode.BIDIRECTIONAL_STREAMING) {
+                HttpResponse<String> chunked = post(ctx, "/rust/upload", large, true, "x-test-mode", mode.name());
+                assertEquals(503, chunked.statusCode(), chunked.body());
+                assertArrayEquals(large, seen.getAndSet(null), "chunked upload altered in transit");
+            }
+            String raw = rawPost(ctx, "/rust/upload", "x-test-mode", mode.name());
+            assertTrue(raw.startsWith("HTTP/1.1 503 "), raw);
+            assertArrayEquals(new byte[0], seen.getAndSet(null), "a bodyless POST must reach Rust empty");
+        } finally {
+            VesperaProxyController.nativeRequestTap = null;
             loaded.setBoolean(null, previous);
         }
     }
