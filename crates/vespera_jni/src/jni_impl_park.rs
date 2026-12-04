@@ -151,7 +151,9 @@ fn poll_first(
         return PollFirst::Done(wire);
     };
     // Completes the future exactly once: with the response, or with a `503`
-    // if the runtime drops the task first (also if `spawn` itself panics).
+    // if the runtime drops the task first. A panic out of `spawn` leaves the
+    // completion to the caller, which answers the panic wire through its
+    // return value (see `AsyncCompletion::drop`).
     let completion = AsyncCompletion {
         jvm,
         future: Some(future),

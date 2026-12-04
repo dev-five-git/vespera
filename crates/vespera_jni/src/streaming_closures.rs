@@ -576,8 +576,9 @@ pub fn make_push_closure(
     // so every segment length (<= chunk_size) fits an `i32`.  Precompute the
     // saturating bound once so the per-segment length conversion below needs no
     // panic site. The `unwrap_or` fallback (`i32::MAX`) is unreachable under
-    // the clamp; were it broken, the JVM bounds-checks `write(buf, 0, len)` and
-    // the thrown `IndexOutOfBoundsException` ends the stream as a write failure.
+    // the clamp. Were the clamp ever broken, the first bounds check hit is
+    // `set_region` below, which rejects a segment longer than the Java buffer
+    // before `write` runs; that error ends the stream as a write failure.
     let chunk_size_i32 = i32::try_from(chunk_size).unwrap_or(i32::MAX);
     // Latches once the Java OutputStream errors (e.g. the client
     // disconnected mid-download): subsequent frames become a cheap
@@ -606,10 +607,11 @@ pub fn make_push_closure(
                 // `seg.len() <= chunk_size` (max 8 MiB) so it always fits
                 // both the buffer and `i32`.
                 arr.set_region(env, 0, crate::jni_buf::as_jbytes(seg))?;
-                // seg.len() <= chunk_size <= 8 MiB always fits i32; the
-                // `unwrap_or(chunk_size_i32)` fallback is unreachable but keeps
-                // this FFI hot path panic-free if the clamp invariant ever
-                // changes (an over-long `len` is then a JVM bounds error).
+                // seg.len() <= chunk_size <= 8 MiB always fits i32. If the clamp
+                // invariant ever broke, `set_region` above already rejected an
+                // over-long segment (a write failure ending the stream); the
+                // `unwrap_or(chunk_size_i32)` fallback only keeps this FFI hot
+                // path panic-free, it is not a bounds check of its own.
                 let len = i32::try_from(seg.len()).unwrap_or(chunk_size_i32);
                 call_output_stream_write(env, &stream, &buf, len)?;
                 // A thrown `write()` (e.g. the client disconnected mid-download)
