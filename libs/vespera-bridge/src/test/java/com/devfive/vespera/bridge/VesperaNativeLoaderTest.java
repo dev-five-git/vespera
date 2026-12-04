@@ -111,6 +111,19 @@ class VesperaNativeLoaderTest {
     }
 
     @Test
+    void absentBundledLibraryDiagnosticsRunInsideAChildLoadedLoader() throws Exception {
+        // The child copy of VesperaNativeLoader reaches the parent's package-private
+        // BundledNativeIndex through the absent branch; a missing child-first entry
+        // turns that into an IllegalAccessError instead of the absence message.
+        try (ChildFirstLoader loader = new ChildFirstLoader(new URL[] {mainClassesUrl()})) {
+            Throwable failure = invokeChildLoadBundled(loader, "absent_" + UUID.randomUUID());
+            // Thrown by the child copy of the nested class, so compare by name, not instanceof.
+            assertEquals(VesperaNativeLoader.BundledNativeAbsent.class.getName(), failure.getClass().getName());
+            assertTrue(failure.getMessage().startsWith("Not found in JAR: native/"), failure.getMessage());
+        }
+    }
+
+    @Test
     void osArchAndLibraryMappingsCoverSupportedTriples() throws Exception {
         String oldOs = System.getProperty("os.name");
         String oldArch = System.getProperty("os.arch");
@@ -914,6 +927,7 @@ class VesperaNativeLoaderTest {
                     || name.startsWith("com.devfive.vespera.bridge.CurrentUser")
                     || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
                     || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")
+                    || name.startsWith("com.devfive.vespera.bridge.BundledNativeIndex")
                     || name.startsWith("com.devfive.vespera.bridge.UserDirectoryName")) {
                 synchronized (getClassLoadingLock(name)) {
                     Class<?> loaded = findLoadedClass(name);
