@@ -43,7 +43,7 @@ import java.util.function.UnaryOperator;
  *       header: X-Request-Id
  *     reactive-streaming:         # WebFlux only: pool of streamed (SSE / NDJSON) responses
  *       max-threads: 0            # 0 = 10 x CPUs
- *       max-queued: 100           # beyond threads + queue: 503
+ *       max-queued: 100           # beyond threads + queue: 503 for explicit stream Accept
  *     native:                     # Rust-side knobs, applied before the first dispatch
  *       worker-threads: 8
  *       max-blocking-threads: 256
@@ -531,8 +531,13 @@ public class VesperaBridgeProperties {
      * responses ({@code text/event-stream} / NDJSON) on — each holds one
      * thread for its lifetime, so they never touch Reactor's shared
      * {@code boundedElastic}.  Once {@link #maxThreads} streams run and
-     * {@link #maxQueued} more wait, further streaming requests get
-     * {@code 503}.  Servlet applications ignore it.
+     * {@link #maxQueued} more wait, further requests that explicitly ask for
+     * a stream (an {@code Accept} naming {@code text/event-stream} / NDJSON)
+     * get {@code 503}; a bodyless GET whose {@code Accept} only may match a
+     * stream (a wildcard media range such as {@code text/*} or the any-type
+     * range) falls back to the buffered path
+     * instead (see {@link VesperaReactiveProxyHandler}).  Servlet applications
+     * ignore it.
      */
     public static class ReactiveStreaming {
         /**

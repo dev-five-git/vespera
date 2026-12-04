@@ -142,8 +142,10 @@ internal object NativePlatform {
      * `[lib] name` ([libName]) wins, otherwise Cargo's default — the package
      * name with every `-` turned into `_` (`rust-jni-demo` → `rust_jni_demo`).
      */
-    fun libraryStem(crateName: String, libName: String? = null): String =
-        libName?.takeIf { it.isNotBlank() } ?: crateName.replace('-', '_')
+    fun libraryStem(crateName: String, libName: String? = null): String {
+        requireUnpadded("crateName", crateName)
+        return libName?.takeIf { it.isNotBlank() } ?: crateName.replace('-', '_')
+    }
 
     /**
      * The `cargo build -p` spec when it is known without asking Cargo: an
@@ -151,12 +153,23 @@ internal object NativePlatform {
      * (a hyphenated name can only be the package name). `null` means
      * [crateName] may be the underscore form of a hyphenated package; it is
      * resolved against `cargo metadata` at execution time
-     * ([resolvePackageName]).
+     * ([resolvePackageName]). A non-blank [packageName] or [crateName] with
+     * surrounding whitespace is rejected, naming its `vespera.*` key: cargo
+     * would not match it, and the library lookup would miss it.
      */
-    fun knownPackageSpec(crateName: String, packageName: String? = null): String? = when {
-        !packageName.isNullOrBlank() -> packageName
-        '-' in crateName -> crateName
-        else -> null
+    fun knownPackageSpec(crateName: String, packageName: String? = null): String? {
+        if (!packageName.isNullOrBlank()) {
+            requireUnpadded("packageName", packageName)
+            return packageName
+        }
+        requireUnpadded("crateName", crateName)
+        return crateName.takeIf { '-' in it }
+    }
+
+    private fun requireUnpadded(key: String, value: String) {
+        require(value == value.trim()) {
+            "vespera.$key must not have surrounding whitespace (got '$value')."
+        }
     }
 
     /**

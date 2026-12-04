@@ -567,6 +567,24 @@ class NativePlatformTest {
         assertNull(NativePlatform.knownPackageSpec("demo", " "))
     }
 
+    @Test
+    fun aPaddedPackageOrCrateNameIsRejectedNamingItsKey() {
+        for (padded in listOf(" explicit", "explicit ")) {
+            val rejected = assertThrows<IllegalArgumentException> {
+                NativePlatform.knownPackageSpec("rust_jni_demo", padded)
+            }
+            assertTrue(rejected.message!!.startsWith("vespera.packageName must not"), rejected.message)
+        }
+        for (padded in listOf(" rust-jni-demo", "rust-jni-demo ", " rust_jni_demo")) {
+            val rejected = assertThrows<IllegalArgumentException> {
+                NativePlatform.knownPackageSpec(padded)
+            }
+            assertTrue(rejected.message!!.startsWith("vespera.crateName must not"), rejected.message)
+        }
+        val stem = assertThrows<IllegalArgumentException> { NativePlatform.libraryStem("rust_jni_demo ") }
+        assertTrue(stem.message!!.startsWith("vespera.crateName must not"), stem.message)
+    }
+
     private val metadata = """
         {"packages":[{"name":"vespera","version":"0.6.0","dependencies":[{"name":"serde"}],
         "targets":[{"kind":["lib"],"name":"vespera"}]},
