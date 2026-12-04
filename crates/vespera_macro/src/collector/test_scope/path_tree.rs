@@ -95,7 +95,10 @@ fn mod_decls(file: &Path) -> std::rc::Rc<ModDecls> {
         if content.contains("mod")
             && let Ok(ast) = syn::parse_file(content)
         {
-            collector.items(&ast.items, &mut Vec::new(), false);
+            // The file's own inner `#![cfg(..)]` gates every `mod` it declares
+            // (R93-MR1-M1), as an outer `cfg` on each would.
+            let inner = attrs_test_only(&ast.attrs);
+            collector.items(&ast.items, &mut Vec::new(), inner);
         }
         ModDecls {
             decls: collector.decls,
