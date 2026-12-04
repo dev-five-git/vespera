@@ -25,6 +25,7 @@ import {
   minorOf,
   REPO_DOCS,
   REPO_VERSION_PATTERNS,
+  workspacePackageTable,
 } from './check-version-alignment'
 
 export interface DocVersions {
@@ -123,9 +124,9 @@ function main(): number {
   // VERSION_SYNC_ROOT lets CI run this file from a trusted copy against the
   // checkout it rewrites (see the changepacks job in .github/workflows/CI.yml).
   const root = process.env.VERSION_SYNC_ROOT ?? join(import.meta.dir, '..')
-  const workspace = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
-    /\[workspace\.package\][^[]*?\nversion\s*=\s*"([^"]+)"/,
-  )?.[1]
+  const workspace = workspacePackageTable(
+    readFileSync(join(root, 'Cargo.toml'), 'utf8'),
+  ).match(/^version\s*=\s*"([^"]+)"/m)?.[1]
   if (!workspace) {
     console.error('Cargo.toml: no [workspace.package] version')
     return 1

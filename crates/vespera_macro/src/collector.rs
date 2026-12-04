@@ -133,16 +133,7 @@ fn stored_test_only_routes(
 ) -> Vec<crate::metadata::TestOnlyRoute> {
     let verdicts: Vec<bool> = stored_routes
         .iter()
-        .map(|stored| {
-            file_test_only
-                || test_scope::route_test_only(
-                    defs,
-                    stored.fn_name.trim_start_matches("r#"),
-                    stored.method.as_deref().unwrap_or("get"),
-                    &stored.fn_sig_str,
-                    stored.own_test_only,
-                )
-        })
+        .map(|stored| file_test_only || stored_is_test_only(defs, stored))
         .collect();
     // `TestOnlyRoute` carries the method too, so a test-only twin that shares
     // its name with a production route of another method is recorded without
@@ -384,14 +375,37 @@ fn production_twin_routes(
     if twins.is_empty() {
         return Vec::new();
     }
+    let compiled: Vec<&StoredRouteInfo> = stored_routes
+        .iter()
+        .copied()
+        .filter(|stored| !stored_is_test_only(defs, stored))
+        .collect();
     crate::schema_macro::file_cache::get_parsed_file(file).map_or_else(Vec::new, |file_ast| {
         twins
             .into_iter()
             .filter_map(|stored| {
-                production_route(&file_ast, file, (file_path, base_path, module_path), stored)
+                production_route(
+                    &file_ast,
+                    file,
+                    (file_path, base_path, module_path),
+                    stored,
+                    &compiled,
+                )
             })
             .collect()
     })
+}
+
+/// Whether the stored route `stored` is test-only in its file: the verdict
+/// [`stored_test_only_routes`] records for it.
+fn stored_is_test_only(defs: &[test_scope::FnDefinition], stored: &StoredRouteInfo) -> bool {
+    test_scope::route_test_only(
+        defs,
+        stored.fn_name.trim_start_matches("r#"),
+        stored.method.as_deref().unwrap_or("get"),
+        &stored.fn_sig_str,
+        stored.own_test_only,
+    )
 }
 
 /// The route of the production fn that is `stored`'s twin in `file_ast`
@@ -403,11 +417,16 @@ fn production_twin_routes(
 /// (a feature or a platform: this build may not compile it). Several candidates
 /// with neither are feature-gated production alternatives this build cannot tell
 /// apart: nothing is documented for them (a known gap, see the changepack note).
+///
+/// `compiled` holds the stored routes that are not test-only: a candidate whose
+/// own cfg may leave it out of this build is the twin only when the compiled
+/// build registered the same fn (same method and signature) as well.
 fn production_route(
     file_ast: &syn::File,
     file: &Path,
     (file_path, base_path, module_path): (&str, &str, &str),
     stored: &StoredRouteInfo,
+    compiled: &[&StoredRouteInfo],
 ) -> Option<RouteMetadata> {
     let name = stored.fn_name.trim_start_matches("r#");
     let method = stored.method.as_deref().unwrap_or("get");
@@ -422,7 +441,17 @@ fn production_route(
                 let route_info = extract_route_info(&fn_item.attrs)?;
                 let sig = crate::route_impl::stored_signature(&fn_item.sig, Some(file));
                 let exact = route_info.method.eq_ignore_ascii_case(method)
-                    && quote::quote!(#sig).to_string() == stored.fn_sig_str;
+                    && quote::quote!(#sig).to_string() == stored.fn_sig_str
+                    && (own_cfg_is_production(fn_item)
+                        || compiled.iter().any(|twin| {
+                            twin.fn_name.trim_start_matches("r#") == name
+                                && twin
+                                    .method
+                                    .as_deref()
+                                    .unwrap_or("get")
+                                    .eq_ignore_ascii_case(method)
+                                && twin.fn_sig_str == stored.fn_sig_str
+                        }));
                 Some((fn_item, route_info, exact))
             }
             _ => None,

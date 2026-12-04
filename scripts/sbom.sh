@@ -95,8 +95,7 @@ add_serial_number() { # <file> <name> <version>
   local h uuid
   h=$(printf '%s@%s@%s' "$2" "$3" "$commit" | sha1sum | cut -c1-32)
   uuid="${h:0:8}-${h:8:4}-5${h:13:3}-$(printf '%x' $(( (16#${h:16:1} & 3) | 8 )))${h:17:3}-${h:20:12}"
-  jq --arg s "urn:uuid:$uuid"     '{bomFormat, specVersion, serialNumber: $s} + del(.serialNumber)' "$1" >"$1.tmp"
-  mv "$1.tmp" "$1"
+  jq --arg s "urn:uuid:$uuid" '{bomFormat, specVersion, serialNumber: $s} + del(.serialNumber)' "$1" >"$1.tmp" && mv "$1.tmp" "$1" || { rm -f "$1.tmp"; return 1; }
 }
 metadata=$(cargo metadata --manifest-path "$root/Cargo.toml" --no-deps --format-version 1) || {
   fail "cargo metadata failed; no crate SBOMs"

@@ -9,6 +9,7 @@ use crate::{
     route_impl::StoredRouteInfo,
 };
 
+mod tests_collision;
 mod tests_parallel;
 mod tests_twins;
 

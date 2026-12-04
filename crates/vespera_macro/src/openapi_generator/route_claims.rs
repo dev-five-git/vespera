@@ -95,6 +95,18 @@ pub enum RouteConflict {
         /// Owner of the earlier claim.
         previous: String,
     },
+    /// `previous_path` is another spelling of the same OpenAPI `template`: axum
+    /// serves both (an escaped `{{x}}` brace and a literal `%7Bx%7D` are
+    /// different request paths), but one OpenAPI document has one entry per
+    /// path template, so only one of them could be documented.
+    OpenApiCollision {
+        /// The earlier spelling.
+        previous_path: String,
+        /// Owner of the earlier spelling.
+        previous: String,
+        /// The OpenAPI path template both spellings document as.
+        template: String,
+    },
     /// `previous_path` has the same shape but other parameter names.
     ParamNames {
         /// The earlier spelling of the shape.
@@ -121,6 +133,16 @@ impl RouteConflict {
             Self::Duplicate { method, previous } => format!(
                 "duplicate route: `{method} {path}` is defined by both `{previous}` and \
                  `{owner}` — each (method, path) pair must map to exactly one handler"
+            ),
+            Self::OpenApiCollision {
+                previous_path,
+                previous,
+                template,
+            } => format!(
+                "OpenAPI path collision: `{path}` (`{owner}`) and `{previous_path}` \
+                 (`{previous}`) are both documented as `{template}` — axum serves them as \
+                 two paths, but an OpenAPI document has one entry per path; give one of \
+                 them another path"
             ),
             Self::ParamNames {
                 previous_path,
@@ -150,8 +172,8 @@ impl RouteConflict {
 /// Every path one router serves, keyed both exactly and by shape.
 #[derive(Clone, Default)]
 pub struct RouteClaims {
-    /// `(METHOD, OpenAPI path template)` → owner.
-    exact: HashMap<(String, String), String>,
+    /// `(METHOD, OpenAPI path template)` → (first spelling, owner).
+    exact: HashMap<(String, String), (String, String)>,
     /// Path shape → (first spelling, its parameter names, owner).
     shapes: HashMap<String, (String, Vec<String>, String)>,
     /// Shape prefix before a wildcard → (its kind, its parameter name, first
@@ -223,10 +245,18 @@ impl RouteClaims {
             }
         }
         let key = (method, openapi_path_template(path));
-        if let Some(previous) = self.exact.get(&key) {
-            return Err(RouteConflict::Duplicate {
-                method: key.0,
-                previous: previous.clone(),
+        if let Some((previous_path, previous)) = self.exact.get(&key) {
+            return Err(if previous_path == path {
+                RouteConflict::Duplicate {
+                    method: key.0,
+                    previous: previous.clone(),
+                }
+            } else {
+                RouteConflict::OpenApiCollision {
+                    previous_path: previous_path.clone(),
+                    previous: previous.clone(),
+                    template: key.1,
+                }
             });
         }
         for ((prefix, kind), name) in positions.into_iter().zip(&names) {
@@ -239,7 +269,7 @@ impl RouteClaims {
         self.shapes
             .entry(shape)
             .or_insert_with(|| (path.to_owned(), names, owner.to_owned()));
-        self.exact.insert(key, owner.to_owned());
+        self.exact.insert(key, (path.to_owned(), owner.to_owned()));
         Ok(())
     }
 }
@@ -291,6 +321,10 @@ mod tests {
     #[case::text_after_catch_all(
         &[("get", "/u"), ("get", "/f/{*rest}/raw")],
         Some("invalid route: `/f/{*rest}/raw` (`second`) continues after a catch-all — a `{*name}` parameter must end the path; axum panics on it when the router is built")
+    )]
+    #[case::escaped_brace_and_literal_percent_collide_in_openapi(
+        &[("get", "/a/{{x}}"), ("get", "/a/%7Bx%7D")],
+        Some("OpenAPI path collision: `/a/%7Bx%7D` (`second`) and `/a/{{x}}` (`first`) are both documented as `/a/%7Bx%7D` — axum serves them as two paths, but an OpenAPI document has one entry per path; give one of them another path")
     )]
     #[case::same_method_same_path(
         &[("get", "/u/{id}"), ("GET", "/u/{id}")],
