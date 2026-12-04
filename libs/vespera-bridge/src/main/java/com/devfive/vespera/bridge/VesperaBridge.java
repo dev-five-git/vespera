@@ -241,12 +241,15 @@ public class VesperaBridge {
         synchronized (VesperaBridge.class) {
             loadedNow = nativeLoaded;
         }
-        // The drain runs outside the class monitor (see VesperaNativeShutdown).
-        boolean stopped = loadedNow && VesperaNativeShutdown.stop(timeout, VesperaBridge::shutdown0);
-        if (stopped) {
-            shutDown = true;
-        }
-        return stopped;
+        // The drain runs outside the class monitor (see VesperaNativeShutdown). shutDown is
+        // set inside the drain, so no context can lease between the drain and the flag.
+        return loadedNow && VesperaNativeShutdown.stop(timeout, millis -> {
+            boolean stopped = shutdown0(millis);
+            if (stopped) {
+                shutDown = true;
+            }
+            return stopped;
+        });
     }
 
     static native boolean shutdown0(long timeoutMillis);
