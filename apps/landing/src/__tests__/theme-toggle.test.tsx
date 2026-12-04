@@ -60,6 +60,11 @@ describe('ThemeToggle', () => {
       </ContainerAnimator>,
     )
 
+    // ContainerAnimator attaches its outside-click listener in a setTimeout(0),
+    // so let that run before the click; otherwise nothing can be counted.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
     await act(async () => {
       fireEvent.click(getByLabelText('Toggle color theme'))
       await new Promise((resolve) => setTimeout(resolve, 20))

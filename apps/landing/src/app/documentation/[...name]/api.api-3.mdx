@@ -152,6 +152,7 @@ The adapter is opt-in: `relation_adapters = [("field", AdapterStruct)]` names th
 | `partial` | Make fields optional: `partial` or `partial = ["field1"]` |
 | `name` | Custom OpenAPI schema name (same-file references only) |
 | `rename_all` | Serde rename strategy: `rename_all = "camelCase"` |
+| `relation_adapters` | Replace a HasOne / BelongsTo relation by a wrapper type: `relation_adapters = [("field", Wrapper)]` |
 | `ignore` | Skip Schema derive (bare keyword) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
 | `omit_default` | Auto-omit fields with DB defaults (bare keyword) |
