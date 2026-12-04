@@ -151,3 +151,40 @@ fn security_without_doc_skips_unusable_children() {
     processed.security_schemes = None;
     assert_eq!(run(&processed).unwrap(), None);
 }
+
+/// The caller's "no schemes declared => no check" rule (openapi_io.rs, the
+/// `security_schemes.is_some()` gate and `validate_security_without_doc`): a
+/// route naming an undeclared scheme is accepted when the app declares no
+/// `security_schemes`, with or without a document. The validator itself
+/// rejects the same name (`security_references_are_validated`).
+#[rstest::rstest]
+#[case::with_doc(Some("/docs"))]
+#[case::without_doc(None)]
+fn undeclared_schemes_skip_the_reference_check(#[case] docs_url: Option<&str>) {
+    let temp_dir = TempDir::new().unwrap();
+    let _env_guard = test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let mut metadata = CollectedMetadata::new();
+    metadata.routes.push(
+        serde_json::from_value(serde_json::json!({
+            "method": "get", "path": "/s", "function_name": "s",
+            "module_path": "routes::s", "file_path": "virtual/s.rs",
+            "security": [{ "undeclaredAuth": [] }]
+        }))
+        .unwrap(),
+    );
+    let processed = ProcessedVesperaInput {
+        docs_url: docs_url.map(String::from),
+        security_schemes: None,
+        ..ProcessedVesperaInput::default()
+    };
+    let result = generate_and_write_openapi(
+        &processed,
+        &metadata,
+        HashMap::new(),
+        &[],
+        &mut MergeSpecCache::new(),
+    );
+    if let Err(error) = result {
+        panic!("undeclared schemes must not be checked: {error}");
+    }
+}

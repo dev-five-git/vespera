@@ -194,9 +194,13 @@ struct Node {
 pub(super) fn tree_of(root: &TreeRoot, reach: Reach) -> HashSet<PathBuf> {
     let mut pending = start_nodes(root, reach);
     let mut found = HashSet::new();
+    // Visited by (file, children_dir): a file reached from two directories
+    // loads different by-name children each time (R82-MR1-L1).
+    let mut visited = HashSet::new();
     while let Some(Node { file, children_dir }) = pending.pop() {
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
-        if found.insert(key) {
+        if visited.insert((key.clone(), children_dir.clone())) {
+            found.insert(key);
             pending.extend(children(&file, &children_dir, reach, None));
         }
     }
@@ -301,7 +305,8 @@ pub(super) struct PathDecl {
 /// declarations are not listed.
 pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
     let mut decls = Vec::new();
-    let mut found = HashSet::new();
+    // Visited by (file, children_dir), as in `tree_of` (R82-MR1-L1).
+    let mut visited = HashSet::new();
     let mut pending: Vec<Node> = ["lib.rs", "main.rs"]
         .iter()
         .map(|root| Node {
@@ -311,7 +316,7 @@ pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
         .collect();
     while let Some(Node { file, children_dir }) = pending.pop() {
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
-        if found.insert(key) {
+        if visited.insert((key, children_dir.clone())) {
             let mods = mod_decls(&file);
             for decl in &mods.decls {
                 if let Some(target) = path_target(&file, &children_dir, decl) {

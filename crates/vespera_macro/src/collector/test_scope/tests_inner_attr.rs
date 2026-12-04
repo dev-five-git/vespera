@@ -22,9 +22,29 @@ fn file_with_inner_test_cfg_is_test_only() {
     let mut scope = TestScope::new(Some(&src));
     assert!(scope.file_test_only(&src.join("fixtures.rs")));
     assert!(scope.schema_test_only(
-        &format!("{}::Fixture@3:1", src.join("fixtures.rs").display()),
+        &format!("{}::Fixture@3:11", src.join("fixtures.rs").display()),
         &mut HashMap::new(),
     ));
+}
+
+/// An item-level `#[cfg(test)]` schema in a file that is production as a whole:
+/// the file gate does not answer, so the item lookup at the struct's position
+/// decides (`Fixture` is test-only, `Kept` in the same file is not).
+#[test]
+fn test_only_item_in_a_production_file_is_test_only() {
+    let krate = crate_with(&[
+        ("lib.rs", "mod models;\n"),
+        (
+            "models.rs",
+            "pub struct Kept {}\n#[cfg(test)]\n#[derive(Schema)]\npub struct Fixture {\n    pub id: i32,\n}\n",
+        ),
+    ]);
+    let src = krate.path().join("src");
+    let models = src.join("models.rs").display().to_string();
+    let mut scope = TestScope::new(Some(&src));
+    assert!(!scope.file_test_only(&src.join("models.rs")));
+    assert!(scope.schema_test_only(&format!("{models}::Fixture@4:11"), &mut HashMap::new()));
+    assert!(!scope.schema_test_only(&format!("{models}::Kept@1:11"), &mut HashMap::new()));
 }
 
 /// A file declared by a `mod.rs` whose inner `#![cfg(test)]` gates it: the

@@ -60,6 +60,10 @@
 //! }
 //! ```
 //!
+//! Only files under the scanned folder (`src/routes/`, or `dir = "..."`) are
+//! discovered: a `#[vespera::route]` fn in any other file is a plain handler,
+//! neither mounted nor in the spec, so mount it yourself.
+//!
 //! # Request validation
 //!
 //! Field constraints in `#[schema(...)]` are emitted into the OpenAPI document
