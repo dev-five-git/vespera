@@ -520,8 +520,9 @@ public class VesperaProxyController {
     /**
      * Built-in bound (64 MiB) of {@link #readBufferedBody} when
      * {@code vespera.bridge.max-buffered-request-bytes} is {@code 0}
-     * (unlimited).  Up to it, a known {@code Content-Length} is trusted for
-     * one exact allocation; an unknown length is read with a bounded
+     * (unlimited).  Up to it, a known {@code Content-Length} is trusted to
+     * size the result exactly (read through {@code readNBytes}, which copies
+     * the chunks it reads once); an unknown length is read with a bounded
      * {@code readNBytes(MAX_FIXED_BODY + 1)} and answered {@code 413} above
      * it (the message then names this bound, as the effective cap); a known
      * length above it is read up to the frame bound
