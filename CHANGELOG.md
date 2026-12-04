@@ -123,11 +123,13 @@ Breaking changes that need migration work since 0.7.0.
 - `#[route]` `error_status` codes must be `400`..=`599` and `responses` codes
   `100`..=`599` (compile error otherwise).
 - A `Path<T>` extractor that cannot deserialize the route's path parameters is
-  a compile error, spanned on the `Path` type: a tuple whose length differs
-  from the parameter count, a primitive scalar on a route without exactly one
-  parameter, or a same-file struct whose required field has no matching
-  segment (or, with `deny_unknown_fields`, a segment without a field). Maps,
-  `Vec`s, `flatten` structs and types declared elsewhere stay accepted.
+  a compile error, spanned on the `Path` type: a tuple with fewer elements
+  than the route's parameters, a primitive scalar on a route with two or more
+  parameters, or a same-file `deny_unknown_fields` struct with no field for
+  one of the route's parameters. A longer tuple, a scalar on a route with 0 / 1
+  parameters and a struct field without a matching segment stay accepted (a
+  `nest` prefix may supply the rest), as do maps, `Vec`s, `flatten` structs
+  and types declared elsewhere.
 - Malformed `#[route(path = ..)]` values (unbalanced or nested braces, empty
   `{}` / `:`, duplicate parameter names, a catch-all that is not the last
   segment) are compile errors. The axum 0.7 `:name` and `*name` notation is
