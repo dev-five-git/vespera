@@ -65,6 +65,8 @@ public final class VesperaReactivePreflightFilter implements WebFilter, Ordered,
     private final ProxyPathPatterns patterns;
     private ApplicationContext context;
     private volatile List<HandlerMapping> mappings;
+    private final MappingFailureLog mappingFailures =
+            new MappingFailureLog("VesperaReactivePreflightFilter");
 
     public VesperaReactivePreflightFilter(VesperaReactiveProxyHandler handler, ProxyPathPatterns patterns) {
         this.handler = Objects.requireNonNull(handler, "handler");
@@ -95,17 +97,24 @@ public final class VesperaReactivePreflightFilter implements WebFilter, Ordered,
             return handler.handle(exchange);
         }
         return Flux.fromIterable(all)
-                .concatMap(mapping -> {
-                    if (mapping instanceof RequestMappingInfoHandlerMapping infoMapping) {
-                        HandlerMethod best = bestPreflightMatch(infoMapping, privateView(exchange));
-                        if (best != null) {
-                            return Mono.just(best);
-                        }
-                    }
-                    // Other mappings, and a controller mapping without a
-                    // preflight match (its 405 / 415 … still counts).
-                    return mapping.getHandler(actual);
-                })
+                .concatMap(mapping -> Mono.<Object>defer(() -> {
+                            if (mapping instanceof RequestMappingInfoHandlerMapping infoMapping) {
+                                HandlerMethod best =
+                                        bestPreflightMatch(infoMapping, privateView(exchange));
+                                if (best != null) {
+                                    return Mono.just(best);
+                                }
+                            }
+                            // Other mappings, and a controller mapping without a
+                            // preflight match (its 405 / 415 … still counts).
+                            return mapping.getHandler(actual);
+                        })
+                        // A rejection stays silent; any other failure is logged once and
+                        // still answered by Spring (the error reaches onErrorReturn below).
+                        .onErrorResume(failure -> {
+                            mappingFailures.record(mapping, failure);
+                            return Mono.error(failure);
+                        }))
                 .next()
                 .map(found -> found instanceof VesperaReactiveProxyHandler)
                 // No mapping at all: the proxy owns the path per its patterns.

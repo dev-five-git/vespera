@@ -34,8 +34,8 @@ class WireTotalLengthTest {
 
     @Test
     void exactlyAtArrayCeilingIsAccepted() {
-        // 4 + 0 + (Integer.MAX_VALUE - 12) == Integer.MAX_VALUE - 8 — the
-        // largest wire request a byte[] can hold, must NOT throw.
+        // 4 + 0 + (Integer.MAX_VALUE - 12) == Integer.MAX_VALUE - 8: the codec's
+        // ceiling (MAX_WIRE_LENGTH, the conventional JVM array limit), must NOT throw.
         assertEquals(
                 Integer.MAX_VALUE - 8,
                 VesperaWireCodec.wireTotalLength(0, Integer.MAX_VALUE - 12));
@@ -43,8 +43,9 @@ class WireTotalLengthTest {
 
     @Test
     void oneOverArrayCeilingThrows() {
-        // Integer.MAX_VALUE - 7: representable as an int, but HotSpot cannot
-        // allocate the array (OutOfMemoryError) — reject it up front.
+        // Integer.MAX_VALUE - 7: one past the codec's ceiling (MAX_WIRE_LENGTH) yet
+        // still an int. Rejected up front; this pins the chosen constant, not a
+        // measured VM limit.
         assertThrows(
                 IllegalArgumentException.class,
                 () -> VesperaWireCodec.wireTotalLength(1, Integer.MAX_VALUE - 12));
