@@ -417,8 +417,12 @@ fn merged_child_schema_conflict_is_a_spanned_compile_error() {
     .unwrap();
 
     let _env_guard = test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    // Leading padding gives the conflicting path a non-zero column, so the
+    // span assertion below cannot pass by accident on a call-site span.
+    let conflicting: syn::Path = syn::parse_str("                plugin_b::PluginB").unwrap();
+    let conflicting_start = conflicting.span().start();
     let mut processed = merge_input(syn::parse_quote!(plugin_a::PluginA));
-    processed.merge.push(syn::parse_quote!(plugin_b::PluginB));
+    processed.merge.push(conflicting);
     let error = generate_and_write_openapi(
         &processed,
         &CollectedMetadata::new(),
@@ -439,6 +443,11 @@ fn merged_child_schema_conflict_is_a_spanned_compile_error() {
     assert!(
         message.contains("plugin_b::PluginB"),
         "unexpected merge error: {message}"
+    );
+    assert_eq!(
+        error.span().start(),
+        conflicting_start,
+        "the merge error must point at the child path that introduced the clash"
     );
 }
 
@@ -484,7 +493,7 @@ fn merge_resolves_child_specs_through_a_symlinked_manifest_dir() {
 #[test]
 fn test_generate_and_write_openapi_file_write_error() {
     let (_target, _manifest) = isolated_target();
-    // Line 95: fs::write failure when output path is a directory
+    // fs::write failure when the output path is a directory
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
 
     // Create a directory where the output file should be
@@ -523,14 +532,14 @@ fn test_generate_and_write_openapi_file_write_error() {
 
 #[test]
 fn test_ensure_openapi_files_from_cache_none_spec() {
-    // Exercises lines 266-267: early return when spec_pretty is None
+    // Early return when the cached spec is None
     let result = ensure_openapi_files_from_cache(&["dummy.json".to_string()], None);
     assert!(result.is_ok());
 }
 
 #[test]
 fn test_ensure_openapi_files_from_cache_writes_file() {
-    // Exercises lines 269-276: write new file
+    // Writes the file when the cached spec is present
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let output_path = temp_dir.path().join("api.json");
     let spec = r#"{"openapi":"3.1.0"}"#;
@@ -573,7 +582,7 @@ fn test_ensure_openapi_files_from_cache_skip_unchanged() {
 
 #[test]
 fn test_ensure_openapi_files_from_cache_creates_parent_dirs() {
-    // Exercises lines 273-274: create parent directories
+    // Creates the missing parent directories before writing
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let output_path = temp_dir.path().join("nested").join("dir").join("api.json");
     let spec = r#"{"openapi":"3.1.0"}"#;
