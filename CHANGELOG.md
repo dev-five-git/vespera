@@ -93,8 +93,8 @@ Breaking changes that need migration work since 0.7.0.
 
 ### Routing and macros (`vespera_macro`)
 
-- `#[route]` `error_status` and `responses` codes must be `100`..=`599`
-  (compile error otherwise).
+- `#[route]` `error_status` codes must be `400`..=`599` and `responses` codes
+  `100`..=`599` (compile error otherwise).
 - A `Path<T>` extractor that cannot deserialize the route's path parameters is
   a compile error, spanned on the `Path` type: a tuple whose length differs
   from the parameter count, a primitive scalar on a route without exactly one
