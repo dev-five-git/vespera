@@ -548,9 +548,10 @@ impl ModuleTree {
                         // rustc: `#[path = "dir"] mod m { .. }` resolves the
                         // block's file modules under `dir`, not `m`; `dir` is
                         // relative to the declaring file's directory at file level.
+                        // `..` is folded lexically here too (see the file branch below).
                         let child_dir = path.as_deref().map_or_else(
                             || scope.mod_dir.join(name),
-                            |path| path_attr_base(scope).join(path),
+                            |path| fold_parent_dirs(&path_attr_base(scope).join(path)),
                         );
                         let inline = join_module(scope.inline, name);
                         let child = Scope {
@@ -969,6 +970,8 @@ mod module_index;
 mod tests;
 #[cfg(test)]
 mod tests_alias;
+#[cfg(test)]
+mod tests_cfg;
 #[cfg(test)]
 mod tests_extern;
 #[cfg(test)]

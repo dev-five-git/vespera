@@ -30,3 +30,27 @@ fn inline_path_nested_in_an_inline_module_resolves_under_its_directory() {
         rows(&[("nested::n::k::leaf", "leaf", "2 * * * * *")])
     );
 }
+
+/// `#[path = "missing/../shared"] mod jobs { mod tick; }` at file level: the
+/// inline module's children resolve under `src/shared`. The `..` is folded
+/// lexically, so the intermediate `missing` directory need not exist (a POSIX
+/// lookup walks the components in order and fails at `missing`).
+#[test]
+fn inline_path_with_parent_dir_resolves_its_children_under_the_folded_base() {
+    let krate = crate_with(&[
+        (
+            "lib.rs",
+            r#"#[path = "missing/../shared"] mod jobs { mod tick; }"#,
+        ),
+        (
+            "shared/tick.rs",
+            r#"#[cron("4 * * * * *")] pub async fn tick_job() {}"#,
+        ),
+    ]);
+    crate::schema_macro::file_cache::bump_epoch();
+    let src = krate.path().join("src");
+    assert_eq!(
+        summary(&discover(&[], Some(&src), Some(&src.join("lib.rs")))),
+        rows(&[("jobs::tick", "tick_job", "4 * * * * *")])
+    );
+}
