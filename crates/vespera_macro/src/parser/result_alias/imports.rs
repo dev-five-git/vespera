@@ -65,6 +65,22 @@ fn supplies_result_in(
         })
 }
 
+/// Whether `super::name` from a handler in an inline module names a struct /
+/// enum / union of the inline parent (or a re-export of one there). Only an
+/// inline parent is known: a file module's `super::` is not (see
+/// [`follows_reexports`]), so a file-level scope never counts.
+pub(super) fn inline_super_nominal(
+    name: &str,
+    qualifier: &Qualifier,
+    scope: Option<&Scope<'_>>,
+    src_dir: Option<&Path>,
+) -> bool {
+    matches!(qualifier, Qualifier::Super)
+        && scope.is_some_and(|scope| {
+            !scope.module.is_empty() && imported_nominal(name, qualifier, scope, src_dir)
+        })
+}
+
 /// Whether the module a `use` imports `name` from ([`super::import_parent`])
 /// declares a struct / enum / union `name`, or re-exports one: a named module
 /// (see [`module_items`]), the crate root (the top level of `lib.rs` /
