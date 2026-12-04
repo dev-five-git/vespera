@@ -102,10 +102,12 @@ use crate::schema_macro::type_utils::option_inner;
 
 mod combinators;
 mod leaving;
-use combinators::{any_of_branches, both, either, lenient};
+use combinators::{both, either, lenient};
 use leaving::{drop_taken, earlier_keys, later_members, never_present, request_member};
 mod keyed;
-use keyed::exclusive_enum;
+mod opaque;
+use opaque::{OpaqueMember, opaque_member};
+mod shadow;
 
 thread_local! {
     /// Rust idents whose definitions are being resolved (cycle guard: a
@@ -139,18 +141,8 @@ pub(super) enum FlatPart {
         optional: bool,
         leaves: bool,
     },
-    /// A member whose keys cannot be known.
-    Opaque {
-        schema: SchemaRef,
-        leaves: bool,
-        /// An externally tagged enum (see [`flat_enum`]).
-        variant_keyed: bool,
-        /// Keys a deny-closed request view lists (see `list_keys`): the
-        /// variant keys, or the tag and content of an adjacently tagged enum.
-        listed: Vec<(String, SchemaRef)>,
-        /// A flattened `Option` (`schema` is then `lenient`).
-        optional: bool,
-    },
+    /// A member whose keys cannot be known (see [`OpaqueMember`]).
+    Opaque(OpaqueMember),
 }
 
 /// Classify a `#[serde(flatten)]` field on `side`; an `omittable` member
@@ -216,6 +208,7 @@ pub(super) fn flatten_part(
     // enum. An externally tagged enum's variant key sits among the other
     // keys and its unit variants are keys when flattened (`flattened_unit_
     // variants`). Its branches' combinator is chosen by `assemble`.
+    let definition = resolved.clone();
     let schema = resolved
         .map(|resolved| unwrap_wrappers(resolved, known_schemas, struct_definitions))
         .and_then(|resolved| {
@@ -239,21 +232,29 @@ pub(super) fn flatten_part(
             .or(flattened)
         })
         .map_or(schema, |flattened| SchemaRef::Inline(Box::new(flattened)));
-    let listed = match takes {
-        Some(FlatEnum::External) => variant_keys(&schema),
-        Some(FlatEnum::Adjacent { tag, content }) => vec![
-            (tag, SchemaRef::Inline(Box::default())),
-            (content, SchemaRef::Inline(Box::default())),
-        ],
-        None => Vec::new(),
+    let (listed, tag, content) = match takes {
+        Some(FlatEnum::External) => (variant_keys(&schema), None, None),
+        Some(FlatEnum::Adjacent { tag, content }) => (
+            vec![
+                (tag.clone(), SchemaRef::Inline(Box::default())),
+                (content.clone(), SchemaRef::Inline(Box::default())),
+            ],
+            Some(tag),
+            Some(content),
+        ),
+        Some(FlatEnum::Internal { tag }) => (Vec::new(), Some(tag), None),
+        None => (Vec::new(), None, None),
     };
-    FlatPart::Opaque {
+    FlatPart::Opaque(OpaqueMember {
         schema,
         leaves,
         variant_keyed,
         listed: lenient_keys(listed, optional),
         optional,
-    }
+        tag,
+        content,
+        definition: definition.map(Box::new),
+    })
 }
 
 /// How many newtype / transparent wrappers [`leaves_keys`] looks through
@@ -312,6 +313,9 @@ enum FlatEnum {
     External,
     /// The tag and the content key of an adjacently tagged enum.
     Adjacent { tag: String, content: String },
+    /// The tag of an internally tagged enum (it borrows every key, so it takes
+    /// none, but its variants need the tag).
+    Internal { tag: String },
 }
 
 /// The definition `ty` names (through `Box` / `Arc` / ... and references), as
@@ -350,7 +354,8 @@ fn flat_enum(
                 SerdeEnumRepr::AdjacentlyTagged { tag, content } => {
                     Some(FlatEnum::Adjacent { tag, content })
                 }
-                _ => None,
+                SerdeEnumRepr::InternallyTagged { tag } => Some(FlatEnum::Internal { tag }),
+                SerdeEnumRepr::Untagged => None,
             }
         }
         _ => match request_view::flat_read(&item) {
@@ -804,6 +809,11 @@ pub(super) fn assemble(
         flattened.into_iter().zip(later).zip(earlier)
     {
         let taken_before = earlier_before.taken;
+        // Only a leaving member sees the keys a LATER externally tagged enum may
+        // take (see `request_member`): a taker reads its keys before that enum.
+        if !matches!(&part, FlatPart::Known { leaves: true, .. }) {
+            later_keys.variant.clear();
+        }
         // An earlier externally tagged enum may take a variant key before this
         // member reads it (or leave it for this member): a key it lists stays
         // lenient here, like a later enum's (see `request_member`).
@@ -816,38 +826,14 @@ pub(super) fn assemble(
                 if parts.properties.keys().any(|key| taken_before.contains(key))
                     || parts.required.iter().any(|key| pinned.contains(key)));
         match part {
-            FlatPart::Opaque {
-                mut schema,
-                leaves,
-                variant_keyed,
-                listed,
-                optional,
-            } => {
-                // An optional enum takes exactly one key (see `keyed`).
-                let enforce = request && deny_unknown_fields && optional && variant_keyed;
-                // serde takes the FIRST buffered key naming a variant and
-                // leaves any other one to the outer struct, so without the
-                // outer `deny_unknown_fields` several branches may match
-                // (`{"A": 1, "B": 2}`): `anyOf`. With it, the other key is
-                // rejected, so exactly one branch may match: `oneOf`. This runs
-                // before the lenient wrap below, which would hide the `oneOf`.
-                if request && variant_keyed && !deny_unknown_fields {
-                    any_of_branches(&mut schema);
-                }
-                // serde turns any failure of an optional member into `None`.
-                if optional {
-                    schema = lenient(schema);
-                }
-                schema = exclusive_enum(schema, &listed, enforce);
-                // serde takes ONE of the keys it lists (or the tag and content of
-                // an adjacently tagged enum) and leaves the others for the
-                // outer `deny_unknown_fields`: the closed request view lists
-                // them instead of opening the object.
-                open |= !(request && deny_unknown_fields && (leaves || !listed.is_empty()));
-                if request && deny_unknown_fields {
-                    list_keys(&mut own, listed);
-                }
-                own.opaque.push(schema);
+            FlatPart::Opaque(member) => {
+                open |= opaque_member(
+                    &mut own,
+                    member,
+                    &later_keys.required,
+                    &pinned,
+                    deny_unknown_fields,
+                );
             }
             // Its keys are known, so it does not open the object.
             FlatPart::Known {
@@ -870,7 +856,7 @@ pub(super) fn assemble(
                 if request {
                     // serde has taken the earlier members' keys from the buffer
                     // before this member reads it: it never sees them.
-                    drop_taken(&mut parts, &taken_before, leaves && optional);
+                    drop_taken(&mut parts, &taken_before, optional);
                     let left = leaves.then_some((later_maps, deny_unknown_fields));
                     earlier_maps =
                         request_member(&mut parts, optional, earlier_maps, left, &later_keys);

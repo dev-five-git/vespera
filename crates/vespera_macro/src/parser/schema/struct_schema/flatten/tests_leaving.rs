@@ -36,6 +36,25 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("OptLimit", "struct OptLimit { limit: Option<String> }"),
     ("StrLimit", "struct StrLimit { limit: String }"),
     ("TagNum", "struct TagNum { tag: u8 }"),
+    ("Ext", "enum Ext { A(u8), B(String) }"),
+    (
+        "AdjUnit",
+        r#"#[serde(tag = "t", content = "c")] enum AdjUnit { U, B(String) }"#,
+    ),
+    (
+        "Internal",
+        r#"#[serde(tag = "t")] enum Internal { A { x: u8 }, B { y: String } }"#,
+    ),
+    ("OnlyA", "enum OnlyA { A(u8) }"),
+    ("ANum", "struct ANum { A: u8 }"),
+    (
+        "Page",
+        "struct Page { page: u32, #[serde(default)] size: u32 }",
+    ),
+    (
+        "TagOrOther",
+        r#"enum TagOrOther { #[serde(rename = "tag")] Tag(String), Other(u8) }"#,
+    ),
     (
         "Meta2",
         "struct Meta2 { tag: String, #[serde(flatten)] opt: OptBy }",
@@ -272,4 +291,169 @@ fn taker_after_taker_rejects_a_required_key_an_earlier_taker_took() {
         request_property(src, "limit"),
         serde_json::json!({"not": {}})
     );
+}
+
+/// The enum branches (`anyOf` / `oneOf` of the members after the first) of the
+/// request view of `src`, as JSON values.
+fn enum_branches(src: &str) -> Vec<serde_json::Value> {
+    let (request, _) = views(src);
+    request
+        .get("allOf")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .skip(1)
+        .flat_map(|member| {
+            member
+                .get("anyOf")
+                .or_else(|| member.get("oneOf"))
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The property names of each branch of [`enum_branches`].
+fn branch_keys(src: &str) -> Vec<Vec<String>> {
+    enum_branches(src)
+        .iter()
+        .map(|branch| {
+            branch["properties"]
+                .as_object()
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The request view of an own `A` field shadows the variant `A` of the enum
+/// (serde matches the own field first): only the `B` branch remains, open or
+/// denied. serde refuses `{"A": 5}` (no variant key is left for `Ext`), and
+/// accepts `{"A": 5, "B": "x"}`.
+#[rstest]
+#[case::open("struct Req { A: u8, #[serde(flatten)] e: Ext }")]
+#[case::denied("#[serde(deny_unknown_fields)] struct Req { A: u8, #[serde(flatten)] e: Ext }")]
+fn shadowed_variant_branch_is_dropped(#[case] src: &str) {
+    assert_eq!(branch_keys(src), vec![vec!["B".to_string()]], "{src}");
+}
+
+/// Every variant key of the enum is shadowed: the enum can never be taken, so
+/// the member is `{not: {}}` (every request is refused, as serde refuses them).
+#[test]
+fn all_variants_shadowed_refuses_every_body() {
+    let src = "struct Req { A: u8, B: String, #[serde(flatten)] e: Ext }";
+    let (request, _) = views(src);
+    assert_eq!(request["allOf"][1], serde_json::json!({"not": {}}));
+}
+
+/// An own `t` field consumes the tag of the adjacently tagged enum, which needs
+/// it in every variant: no body is accepted.
+#[test]
+fn shadowed_adjacent_tag_refuses_every_body() {
+    let src = "struct Req { t: String, #[serde(flatten)] adj: Adjacent }";
+    let (request, _) = views(src);
+    assert_eq!(request["allOf"][1], serde_json::json!({"not": {}}));
+}
+
+/// The same for an internally tagged enum: its variants read the tag.
+#[test]
+fn shadowed_internal_tag_refuses_every_body() {
+    let src = "struct Req { t: String, #[serde(flatten)] i: Internal }";
+    let (request, _) = views(src);
+    assert_eq!(request["allOf"][1], serde_json::json!({"not": {}}));
+}
+
+/// An own `c` field shadows the content key: the unit variant `U` never reads
+/// it, so its branch stays (without `c`), while the payload variant `B`, which
+/// needs the content, is dropped.
+#[test]
+fn shadowed_adjacent_content_drops_the_payload_variants() {
+    let src = "#[serde(deny_unknown_fields)] struct Req { c: u8, #[serde(flatten)] adj: AdjUnit }";
+    assert_eq!(branch_keys(src), vec![vec!["t".to_string()]]);
+}
+
+/// An optional enum is `None` when its variant fails: its branches keep every
+/// variant. Under the outer deny only the keys it can take are counted (the
+/// shadowed key is not listed).
+#[test]
+fn optional_enum_keeps_its_branches_for_a_shadowed_key() {
+    // Open: the branches sit inside a `lenient` `anyOf`, so both keys appear.
+    let open = "struct Req { A: u8, #[serde(flatten)] e: Option<Ext> }";
+    let branches = serde_json::Value::Array(enum_branches(open)).to_string();
+    assert!(branches.contains(r#""required":["A"]"#), "{branches}");
+    assert!(branches.contains(r#""required":["B"]"#), "{branches}");
+    let denied =
+        "#[serde(deny_unknown_fields)] struct Req { A: u8, #[serde(flatten)] e: Option<Ext> }";
+    assert_eq!(
+        branch_keys(denied),
+        vec![vec!["B".to_string()], Vec::<String>::new()],
+        "exactly one listed key (B) or none"
+    );
+}
+
+/// R84-P3-M2: an OPTIONAL taker whose key an earlier taker took keeps its
+/// other keys: the taken key is only removed (`Option<Page>` is `None` when
+/// `page` fails), so no `{not: {}}` joins the earlier taker's `page`.
+#[rstest]
+#[case::open(
+    "struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] more: Option<Page> }"
+)]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] more: Option<Page> }"
+)]
+fn optional_taker_drops_a_key_an_earlier_taker_took(#[case] src: &str) {
+    let json = request_property(src, "page").to_string();
+    assert!(!json.contains("\"not\""), "{json}");
+}
+
+/// R84-P3-M3: a later taker REQUIRES `Bytes`, which the earlier enum lists. The
+/// enum takes the first variant key, so a body holding only `Bytes` is refused
+/// (the enum's `Bytes` branch needs another key). Both views.
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] data: DataOnly, #[serde(flatten)] other: Other }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] data: DataOnly, #[serde(flatten)] other: Other }"
+)]
+fn earlier_enum_branch_of_a_key_a_later_taker_requires_needs_another_key(#[case] src: &str) {
+    let bytes = enum_branches(src)
+        .into_iter()
+        .find(|branch| branch["properties"]["Bytes"].is_object())
+        .expect("the Bytes branch");
+    assert_eq!(
+        bytes["anyOf"],
+        serde_json::json!([{"required": ["Text"]}]),
+        "{src}"
+    );
+    // The `Text` branch is untouched: `Other` does not require `Text`.
+    let text = enum_branches(src)
+        .into_iter()
+        .find(|branch| branch["properties"]["Text"].is_object())
+        .expect("the Text branch");
+    assert!(text.get("anyOf").is_none(), "{src}");
+}
+
+/// R84-P3-M3: an earlier enum whose only key a later taker requires can never
+/// satisfy both: that branch is `{not: {}}`.
+#[test]
+fn earlier_enum_only_key_a_later_taker_requires_is_unsatisfiable() {
+    let src = "struct Req { #[serde(flatten)] only: OnlyA, #[serde(flatten)] a: ANum }";
+    assert!(
+        enum_branches(src).contains(&serde_json::json!({"not": {}})),
+        "{src}"
+    );
+}
+
+/// R84-P3-M4: a flattened struct declared BEFORE an enum always reads its own
+/// keys first, so an enum's `tag` variant key does not make the struct's
+/// required `tag` lenient (serde refuses `{"tag": "x"}`).
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] t: TagNum, #[serde(flatten)] e: TagOrOther }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] t: TagNum, #[serde(flatten)] e: TagOrOther }"
+)]
+fn taker_before_a_later_enum_keeps_a_strict_key(#[case] src: &str) {
+    let json = request_property(src, "tag").to_string();
+    assert!(!json.contains("anyOf"), "{json}");
+    assert!(!json.contains("\"not\""), "{json}");
 }

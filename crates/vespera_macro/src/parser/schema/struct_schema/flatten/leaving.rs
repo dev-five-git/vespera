@@ -14,6 +14,7 @@ use vespera_core::schema::{Schema, SchemaRef};
 use super::{
     FlatPart, ObjectParts,
     combinators::{both, lenient},
+    opaque::OpaqueMember,
 };
 
 /// The keys the members declared after one member take (see
@@ -27,6 +28,10 @@ pub(super) struct LaterKeys {
     /// in [`earlier_keys`]): a leaving member sees them unless that enum takes
     /// them, so they stay lenient.
     pub(super) variant: BTreeSet<String>,
+    /// Keys a later NON-optional known taker REQUIRES (see [`takes`]): an
+    /// externally tagged enum listing one of them must take another key too
+    /// (R84-P3-M3), see `shadow::relax_required`.
+    pub(super) required: BTreeSet<String>,
 }
 
 /// The request-view adjustments of one merged member, in declaration order:
@@ -86,15 +91,16 @@ pub(super) fn request_member(
 /// Drops the keys an earlier member took from serde's buffer from a known
 /// member's request-view properties: serde has removed them before this member
 /// reads the buffer, so it never sees them (R82-P3-M1). A REQUIRED key of a
-/// member (taking or leaving: a leaver borrows the buffer, so it never gets a
-/// key an earlier taker removed, R83-P3-1) can then never be present for it:
-/// serde reports a missing field, so it stays as `{not: {}}` (a request holding
-/// the key is rejected) instead of being dropped, which would accept bodies serde
-/// refuses. An OPTIONAL leaver (`optional_leaves`) is `None` when such a key
-/// fails, so its taken keys are only removed (see `request_member`).
-pub(super) fn drop_taken(parts: &mut ObjectParts, taken: &BTreeSet<String>, optional_leaves: bool) {
+/// non-optional member (taking or leaving: a leaver borrows the buffer, so it
+/// never gets a key an earlier taker removed, R83-P3-1) can then never be
+/// present for it: serde reports a missing field, so it stays as `{not: {}}` (a
+/// request holding the key is rejected) instead of being dropped, which would
+/// accept bodies serde refuses. An OPTIONAL member is `None` when such a key
+/// fails (a flattened `Option`, R84-P3-M2), so every taken key is only removed
+/// (see `request_member`).
+pub(super) fn drop_taken(parts: &mut ObjectParts, taken: &BTreeSet<String>, optional: bool) {
     let required = &parts.required;
-    let kept = |key: &String| !optional_leaves && required.contains(key);
+    let kept = |key: &String| !optional && required.contains(key);
     parts
         .properties
         .retain(|key, _| !taken.contains(key) || kept(key));
@@ -122,20 +128,26 @@ fn takes(part: &FlatPart) -> LaterKeys {
         FlatPart::Known {
             parts,
             leaves: false,
+            optional,
             ..
-        } => keys.taken.extend(parts.properties.keys().cloned()),
-        FlatPart::Opaque {
+        } => {
+            keys.taken.extend(parts.properties.keys().cloned());
+            if !*optional {
+                keys.required.extend(parts.required.iter().cloned());
+            }
+        }
+        FlatPart::Opaque(OpaqueMember {
             variant_keyed: true,
             listed,
             ..
-        } => keys
+        }) => keys
             .variant
             .extend(listed.iter().map(|(key, _)| key.clone())),
-        FlatPart::Opaque {
+        FlatPart::Opaque(OpaqueMember {
             variant_keyed: false,
             listed,
             ..
-        } => keys.taken.extend(listed.iter().map(|(key, _)| key.clone())),
+        }) => keys.taken.extend(listed.iter().map(|(key, _)| key.clone())),
         FlatPart::Known { .. } => {}
     }
     keys
@@ -168,6 +180,7 @@ pub(super) fn later_members(flattened: &[FlatPart]) -> Vec<(Option<SchemaRef>, L
         let keys = takes(part);
         keys_after.taken.extend(keys.taken);
         keys_after.variant.extend(keys.variant);
+        keys_after.required.extend(keys.required);
     }
     later.reverse();
     later
