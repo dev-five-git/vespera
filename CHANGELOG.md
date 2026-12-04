@@ -198,7 +198,7 @@ change*, which need no migration.
   diagnostic wording changed. `vespera_core` adds `SecurityRequirement` and
   `OAuthFlows::{declares_scope, scope_names}`; `vespera_inprocess` adds
   `Principal::require_scopes` → `InsufficientScope` (`403` +
-  `WWW-Authenticate: Bearer error="insufficient_scope"`).
+  `WWW-Authenticate: Bearer error="insufficient_scope", scope="<missing scopes>"`).
 - Known `headers::*` `TypedHeader` parameters use the real header name.
 - `Path<Struct>` parameters are typed per field (serde names); `Query<Struct>`
   drops `skip` / `skip_deserializing` fields, expands `flatten`, and array
