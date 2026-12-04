@@ -224,7 +224,7 @@ pub async fn get_user(
 }
 ```
 
-A handler returning `Result<_, E>` documents a single inferred `400` error, because the macro cannot read the runtime `StatusCode`. Declare the real statuses with `responses` (typed bodies, a JSON `$ref` per status) and/or `error_status` (schema-less). As soon as any of them is present the explicit set is authoritative and the inferred `400` is dropped unless you list it; a typed `responses` entry wins over `error_status` for the same code.
+A handler returning `Result<_, E>` documents a single inferred `400` error (an axum `NoContent` or `Redirect` error type keeps its own `204` / `3XX`), because the macro cannot read the runtime `StatusCode`. Declare the real statuses with `responses` (typed bodies, a JSON `$ref` per status) and/or `error_status` (schema-less). As soon as any of them is present the explicit set is authoritative and the inferred `400` is dropped unless you list it; a typed `responses` entry wins over `error_status` for the same code.
 
 ```rust
 #[vespera::route(get, path = "/{id}", responses = [(404, ApiError)])]

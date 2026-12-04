@@ -99,4 +99,4 @@ pub async fn get_user(
 }
 ```
 
-The inferred error body is documented under `400`, the default error status, because the macro cannot read the runtime `StatusCode`. So the `NOT_FOUND` branch above is documented as `400`, not `404`. Declare the real statuses with `responses` (typed bodies) or `error_status` (schema-less); see [Error Responses](/documentation/api/api-2#error-responses).
+The inferred error body is documented under `400`, the default error status (an axum `NoContent` / `Redirect` error type keeps its own `204` / `3XX`), because the macro cannot read the runtime `StatusCode`. So the `NOT_FOUND` branch above is documented as `400`, not `404`. Declare the real statuses with `responses` (typed bodies) or `error_status` (schema-less); see [Error Responses](/documentation/api/api-2#error-responses).
