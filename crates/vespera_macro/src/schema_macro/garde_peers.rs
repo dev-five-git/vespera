@@ -298,6 +298,11 @@ mod tests {
         "garde (if (cond = matches (password) , matches (pw)))",
         &[("password", true)]
     )]
+    #[case::parenthesised_condition_after_punct(
+        quote!(garde(if(cond = (self.password.is_empty()), length(min = 1)))),
+        "garde (if (cond = (self . pw . is_empty ()) , length (min = 1)))",
+        &[("password", false)]
+    )]
     #[case::path_call_is_not_a_rule(
         quote!(garde(custom(|v: &str, _| Re::matches(pattern)))),
         "garde (custom (| v : & str , _ | Re :: matches (pattern)))",
