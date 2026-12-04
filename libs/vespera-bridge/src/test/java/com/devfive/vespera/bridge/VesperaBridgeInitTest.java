@@ -109,16 +109,20 @@ class VesperaBridgeInitTest {
         Field nativeField = VesperaBridge.class.getDeclaredField("nativeLoaded");
         Field loadedField = VesperaBridge.class.getDeclaredField("loaded");
         Field nameField = VesperaBridge.class.getDeclaredField("loadedLibraryName");
+        Field failureField = VesperaBridge.class.getDeclaredField("loadFailure");
         nativeField.setAccessible(true);
         loadedField.setAccessible(true);
         nameField.setAccessible(true);
+        failureField.setAccessible(true);
         boolean prevNative = nativeField.getBoolean(null);
         boolean prevLoaded = loadedField.getBoolean(null);
         Object prevName = nameField.get(null);
+        Object prevFailure = failureField.get(null);
         try {
             nativeField.setBoolean(null, false);
             loadedField.setBoolean(null, false);
             nameField.set(null, null);
+            failureField.set(null, null);
             AtomicInteger loads = new AtomicInteger();
             VesperaNativeLoader.NativeLibraryLoader loader = name -> loads.incrementAndGet();
 
@@ -144,6 +148,7 @@ class VesperaBridgeInitTest {
             nativeField.setBoolean(null, prevNative);
             loadedField.setBoolean(null, prevLoaded);
             nameField.set(null, prevName);
+            failureField.set(null, prevFailure);
         }
     }
 
