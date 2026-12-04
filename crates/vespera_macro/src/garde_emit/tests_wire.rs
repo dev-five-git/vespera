@@ -3,6 +3,7 @@
 //! (`f64`) value of a bound.
 use rstest::rstest;
 
+use super::range_unsatisfiable::f32_bound;
 use super::*;
 
 fn emit(src: &str) -> String {
@@ -78,13 +79,72 @@ fn empty_integer_range_is_a_compile_error(#[case] src: &str, #[case] message: &s
 }
 
 /// Satisfiable declarations stay quiet: an equal pair, and a fractional pair
-/// that still leaves an integer (`2.5..3.5` is `3..=3`).
+/// that still leaves an integer (`2.5..3.5` is `3..=3`). An equal pair is
+/// satisfiable on every numeric kind, floats and aliases included (R83-MR2-M1).
 #[rstest]
 #[case::equal_literals("struct S { #[schema(minimum = 3, maximum = 3)] n: i32 }")]
 #[case::fractions_leave_an_integer("struct S { #[schema(minimum = 2.5, maximum = 3.5)] n: i32 }")]
+#[case::equal_floats("struct S { #[schema(minimum = 2.5, maximum = 2.5)] f: f64 }")]
+#[case::equal_f32("struct S { #[schema(minimum = 0.1, maximum = 0.1)] f: f32 }")]
+#[case::equal_alias_literals("struct S { #[schema(minimum = 3, maximum = 3)] n: Count }")]
+#[case::equal_length("struct S { #[schema(min_length = 3, max_length = 3)] s: String }")]
+#[case::equal_items("struct S { #[schema(min_items = 3, max_items = 3)] v: Vec<u8> }")]
 fn satisfiable_integer_ranges_emit_no_error(#[case] src: &str) {
     let out = emit(src);
     assert!(!out.contains("compile_error"), "{out}");
+}
+
+/// A float or alias range whose ends cross is a compile error, as the integer
+/// one is (R83-MR2-M1). An `f32` pair is compared after its inward rounding:
+/// `1.00000001` and `1.00000002` both round to `1.0`, and the minimum then
+/// steps up past the maximum.
+#[rstest]
+#[case::f64_literals(
+    "struct S { #[schema(minimum = 2.5, maximum = 2.0)] f: f64 }",
+    "`minimum` (2.5) is above `maximum` (2) for the field type `f64`"
+)]
+#[case::f32_literals(
+    "struct S { #[schema(minimum = 2.5, maximum = 2.0)] f: f32 }",
+    "`minimum` (2.5) is above `maximum` (2) for the field type `f32`"
+)]
+#[case::f32_rounded_past_each_other(
+    "struct S { #[schema(minimum = 1.00000001, maximum = 1.00000002)] f: f32 }",
+    "`minimum` (1.00000001) is above `maximum` (1.00000002) for the field type `f32`"
+)]
+#[case::alias_literals(
+    "struct S { #[schema(minimum = 5, maximum = 3)] n: Count }",
+    "`minimum` (5) is above `maximum` (3), so no value satisfies the range"
+)]
+#[case::alias_negative_literals(
+    "struct S { #[schema(minimum = -1, maximum = -3)] n: Count }",
+    "`minimum` (-1) is above `maximum` (-3), so no value satisfies the range"
+)]
+fn inverted_float_and_alias_ranges_are_compile_errors(#[case] src: &str, #[case] message: &str) {
+    let out = emit(src);
+    assert!(
+        out.contains("compile_error") && out.contains(message),
+        "{out}"
+    );
+}
+
+/// `f32_bound` mirrors the emitter's `f32` bound: the nearest `f32` when its
+/// shortest decimal is the written bound, else that value stepped inward. Both
+/// sides and both outcomes of the inward step are reached.
+#[rstest]
+#[case::round_trips_keeps_nearest(0.1, Bound::Min, 0.1_f32)]
+#[case::min_steps_up_past_nearest(16_777_217.0, Bound::Min, 16_777_218.0_f32)]
+#[case::min_keeps_nearest_above(16_777_215.5, Bound::Min, 16_777_216.0_f32)]
+#[case::max_steps_down_past_nearest(16_777_215.5, Bound::Max, 16_777_215.0_f32)]
+#[case::max_keeps_nearest_below(16_777_217.0, Bound::Max, 16_777_216.0_f32)]
+fn f32_bound_rounds_inward_when_the_decimal_does_not_round_trip(
+    #[case] value: f64,
+    #[case] bound: Bound,
+    #[case] expected: f32,
+) {
+    assert!(
+        f32_bound(value, bound).to_bits() == expected.to_bits(),
+        "{value}"
+    );
 }
 
 /// A direct `f32` bound rounds inward (round-27 coordinator item): the nearest
@@ -339,15 +399,16 @@ fn literal_wider_than_i128_on_an_alias_uses_the_f64_path(#[case] field: &str, #[
 /// The unsatisfiable check is emitted only when a bound takes the `f64` path:
 /// an `i128`-sized literal bound keeps its exact literal and no check, so a
 /// pair of exact literals emits none and a wide literal on either side emits
-/// one guard for the field.
+/// one guard for the field. Each interval holds values (`2e38..=3e38`, `5..=3e38`),
+/// so these pin the guard, not the new crossing-bounds compile error.
 #[rstest]
 #[case::both_exact("#[schema(minimum = 5, maximum = 7)] f: Ratio", 0)]
 #[case::wide_min(
-    "#[schema(minimum = 200000000000000000000000000000000000000, maximum = 5)] f: Ratio",
+    "#[schema(minimum = 200000000000000000000000000000000000000, maximum = 300000000000000000000000000000000000000)] f: Ratio",
     1
 )]
 #[case::wide_max(
-    "#[schema(minimum = 5, maximum = -200000000000000000000000000000000000000)] f: Ratio",
+    "#[schema(minimum = 5, maximum = 300000000000000000000000000000000000000)] f: Ratio",
     1
 )]
 fn only_the_f64_path_bound_is_range_checked(#[case] field: &str, #[case] checks: usize) {

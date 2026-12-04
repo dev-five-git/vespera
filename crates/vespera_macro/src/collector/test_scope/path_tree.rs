@@ -199,12 +199,25 @@ pub(super) fn tree_of(root: &TreeRoot, reach: Reach) -> HashSet<PathBuf> {
     let mut visited = HashSet::new();
     while let Some(Node { file, children_dir }) = pending.pop() {
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
-        if visited.insert((key.clone(), children_dir.clone())) {
+        if visited.insert(visit_key(&key, &children_dir)) {
             found.insert(key);
             pending.extend(children(&file, &children_dir, reach, None));
         }
     }
     found
+}
+
+/// The cycle-guard key of a visited node: its file and its child directory,
+/// both by canonical spelling. A directory link back into the tree (`mod
+/// loop_back;` over `loop_back -> routes`) reaches the same file from a new
+/// lexical directory each time, so the lexical spelling never repeats; the
+/// canonical one does (R83-MR1-L1). A directory with no canonical spelling
+/// keeps its lexical one.
+fn visit_key(file: &Path, children_dir: &Path) -> (PathBuf, PathBuf) {
+    (
+        file.to_path_buf(),
+        same_spelling_key(children_dir).unwrap_or_else(|| children_dir.to_path_buf()),
+    )
 }
 
 /// The nodes a walk from `root` starts with.
@@ -305,7 +318,8 @@ pub(super) struct PathDecl {
 /// declarations are not listed.
 pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
     let mut decls = Vec::new();
-    // Visited by (file, children_dir), as in `tree_of` (R82-MR1-L1).
+    // Visited by (file, children_dir), as in `tree_of` (R82-MR1-L1, canonical
+    // directories R83-MR1-L1).
     let mut visited = HashSet::new();
     let mut pending: Vec<Node> = ["lib.rs", "main.rs"]
         .iter()
@@ -316,7 +330,7 @@ pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
         .collect();
     while let Some(Node { file, children_dir }) = pending.pop() {
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
-        if visited.insert((key, children_dir.clone())) {
+        if visited.insert(visit_key(&key, &children_dir)) {
             let mods = mod_decls(&file);
             for decl in &mods.decls {
                 if let Some(target) = path_target(&file, &children_dir, decl) {
@@ -343,3 +357,6 @@ pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
     }
     decls
 }
+
+#[cfg(test)]
+mod tests;

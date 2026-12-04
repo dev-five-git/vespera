@@ -26,7 +26,7 @@ use futures_util::StreamExt;
 use vespera::axum::{
     body::{Body, Bytes},
     extract::Path,
-    http::header,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -109,12 +109,25 @@ impl Drop for DropProbe {
     }
 }
 
+/// A `400` for a recording route whose caller key holds `:`. The markers
+/// `"<key>:started"` / `"<key>:dropped"` share the key space, so a caller key
+/// `k:dropped` would make `/diag/runs/k:dropped` report a cancellation that
+/// never happened (R83-MR7-L1). The read route `/runs/{key}` takes any key:
+/// it only reads, and it is how a test reads the markers.
+fn reject_colon_key(key: &str) -> Option<Response> {
+    key.contains(':')
+        .then(|| (StatusCode::BAD_REQUEST, "the diag key must not contain ':'").into_response())
+}
+
 /// `bytes` bytes of `x` (at most [`MAX_BLOB_BYTES`]); counts a run of `key`.
 #[allow(clippy::unused_async)]
 #[vespera::route(get, path = "/blob/{key}/{bytes}", tags = ["diag"])]
-pub async fn blob(Path((key, bytes)): Path<(String, usize)>) -> Vec<u8> {
+pub async fn blob(Path((key, bytes)): Path<(String, usize)>) -> Response {
+    if let Some(rejected) = reject_colon_key(&key) {
+        return rejected;
+    }
     record(key);
-    vec![b'x'; bytes.min(MAX_BLOB_BYTES)]
+    vec![b'x'; bytes.min(MAX_BLOB_BYTES)].into_response()
 }
 
 /// Answers `slept` after `ms` milliseconds (at most [`MAX_SLEEP_MILLIS`]);
@@ -127,14 +140,17 @@ pub async fn blob(Path((key, bytes)): Path<(String, usize)>) -> Vec<u8> {
 /// Tokio worker first polls the task, and a cancel landing in that window
 /// drops the request before the handler (and its drop probe) ever existed.
 #[vespera::route(get, path = "/sleep/{key}/{ms}", tags = ["diag"])]
-pub async fn sleep(Path((key, ms)): Path<(String, u64)>) -> &'static str {
+pub async fn sleep(Path((key, ms)): Path<(String, u64)>) -> Response {
+    if let Some(rejected) = reject_colon_key(&key) {
+        return rejected;
+    }
     record(format!("{key}:started"));
     let mut probe = DropProbe::new(key);
     tokio::time::sleep(Duration::from_millis(ms.min(MAX_SLEEP_MILLIS))).await;
     if let Some(key) = probe.disarm() {
         record(key);
     }
-    "slept"
+    "slept".into_response()
 }
 
 /// A `text/plain; charset=utf-8` stream of `chunks` 1 KiB chunks (at most
@@ -146,6 +162,9 @@ pub async fn sleep(Path((key, ms)): Path<(String, u64)>) -> &'static str {
 #[allow(clippy::unused_async)]
 #[vespera::route(get, path = "/drip/{key}/{chunks}/{ms}", tags = ["diag"])]
 pub async fn drip(Path((key, chunks, ms)): Path<(String, u64, u64)>) -> Response {
+    if let Some(rejected) = reject_colon_key(&key) {
+        return rejected;
+    }
     let chunks = chunks.min(MAX_DRIP_CHUNKS);
     let every = Duration::from_millis(ms.min(1_000));
     let stream = futures_util::stream::unfold(
@@ -299,6 +318,23 @@ mod tests {
 
         assert_eq!(count(&key), 0);
         assert_eq!(count(&format!("{key}:dropped")), 1);
+    }
+
+    /// A caller key holding `:` is refused by the recording routes (it could
+    /// forge a `:dropped` / `:started` marker); a plain key passes.
+    #[test]
+    fn recording_routes_refuse_a_colon_in_the_caller_key() {
+        let refused = reject_colon_key("k:dropped").expect("a colon key is refused");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(reject_colon_key("plain-key").is_none());
+    }
+
+    /// The forged-marker route is refused before anything is counted.
+    #[tokio::test]
+    async fn blob_with_a_colon_key_is_refused_and_not_counted() {
+        let response = blob(Path(("unit-colon:dropped".to_owned(), 4))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(count("unit-colon:dropped"), 0);
     }
 
     #[tokio::test]
