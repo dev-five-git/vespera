@@ -157,8 +157,10 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
             crate_var("CARGO_CRATE_NAME"),
             *entry,
         )),
-        // Only in a binary's build: a library's `src/bin/` file is its module tree.
-        ["src", "bin", entry, ..] if crate_var("CARGO_BIN_NAME").is_some() => {
+        // Only the binary being built (`CARGO_BIN_NAME`) roots its `src/bin/`
+        // entry: a library's, or another binary's, is a module of the crate root
+        // (R86-SMB1-L1).
+        ["src", "bin", entry, ..] if is_built_bin_entry(entry) => {
             Some((src.join("bin"), crate_var("CARGO_BIN_NAME"), *entry))
         }
         _ => None,
@@ -228,6 +230,13 @@ fn is_default_src_root(roots: &[PathBuf], src: &Path) -> bool {
 
 fn crate_var(name: &str) -> Option<String> {
     crate::env_access::var(name).ok()
+}
+
+/// Whether the `src/bin/` entry `entry` (`<name>.rs` or the `<name>/`
+/// directory) is the binary being built (`CARGO_BIN_NAME`).
+fn is_built_bin_entry(entry: &str) -> bool {
+    let stem = entry.strip_suffix(".rs").unwrap_or(entry);
+    crate_var("CARGO_BIN_NAME").is_some_and(|bin| bin == stem)
 }
 
 /// The root file of the target in `dir` (`tests/`, `src/bin/`, ...) named
@@ -393,6 +402,16 @@ mod tests {
         "src/bin",
         "src/bin/tool.rs",
         "crate"
+    )]
+    // R86-SMB1-L1: a `src/bin/` file of another binary is a module of this
+    // binary's root (`mod bin;` in `src/main.rs`), not a root of this build.
+    #[case::other_bin_module(
+        "src/bin/tool.rs",
+        None,
+        Some("app"),
+        "src",
+        "src/main.rs",
+        "crate::bin::tool"
     )]
     // A library's `src/bin/` file is its module (`mod bin;`), not a binary root
     // (R27-SM1-L3): no `CARGO_BIN_NAME` is set while the library compiles.
