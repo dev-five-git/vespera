@@ -206,6 +206,48 @@ final class NativeExtractionSweep {
                 && nowMillis - attrs.lastModifiedTime().toMillis() >= VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS;
     }
 
+    /**
+     * Best-effort removal of the in-progress copies a JVM killed mid-extraction left in the
+     * content-addressed directory {@code dir}: regular files named {@code filename + ".*.tmp"}
+     * (the {@code createTempFile} pattern of {@link VesperaNativeLoader#extractCopy}) that the
+     * current user owns and that are older than {@link VesperaNativeLoader#LEGACY_MIN_AGE_MILLIS},
+     * so a concurrent JVM's copy still being written is kept. Honours
+     * {@code -Dvespera.native.cleanupLegacy=false}. Never throws: the library load must not fail.
+     */
+    static void sweepOrphanCopies(Path dir, String filename, long nowMillis) {
+        if ("false".equalsIgnoreCase(System.getProperty("vespera.native.cleanupLegacy"))) {
+            return;
+        }
+        try {
+            sweepOrphanCopies(dir, filename, nowMillis, VesperaNativeLoader.currentUser());
+        } catch (IOException | SecurityException noCurrentUser) {
+            // Cleanup is opportunistic.
+        }
+    }
+
+    /** {@link #sweepOrphanCopies(Path, String, long)} for the owner {@code me}. Returns the delete count. */
+    static int sweepOrphanCopies(Path dir, String filename, long nowMillis, UserPrincipal me) {
+        String prefix = filename + ".";
+        try (DirectoryStream<Path> copies = Files.newDirectoryStream(dir,
+                entry -> entry.getFileName().toString().startsWith(prefix)
+                        && entry.getFileName().toString().endsWith(".tmp"))) {
+            int removed = 0;
+            for (Path copy : copies) {
+                try {
+                    if (VesperaNativeLoader.ownedOldRegularFile(copy, me, nowMillis)
+                            && Files.deleteIfExists(copy)) {
+                        removed++;
+                    }
+                } catch (IOException | SecurityException inUseOrNotOurs) {
+                    // Still being written (another JVM) or not ours: leave it.
+                }
+            }
+            return removed;
+        } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
+            return 0;
+        }
+    }
+
     private static List<Path> namesIn(DirectoryStream<Path> stream) throws IOException {
         List<Path> names = new ArrayList<>();
         for (Path path : stream) {

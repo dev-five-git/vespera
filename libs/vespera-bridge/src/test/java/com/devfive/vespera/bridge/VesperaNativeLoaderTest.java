@@ -921,7 +921,8 @@ class VesperaNativeLoaderTest {
             if (name.equals("com.devfive.vespera.bridge.VesperaBridge")
                     || name.startsWith("com.devfive.vespera.bridge.VesperaNativeLoader")
                     || name.startsWith("com.devfive.vespera.bridge.CurrentUser")
-                    || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")) {
+                    || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
+                    || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")) {
                 synchronized (getClassLoadingLock(name)) {
                     Class<?> loaded = findLoadedClass(name);
                     if (loaded == null) {

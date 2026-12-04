@@ -779,6 +779,7 @@ final class VesperaNativeLoader {
         if (!prepared.reusable()) {
             target.toFile().deleteOnExit();
         }
+        NativeExtractionSweep.sweepOrphanCopies(dir, filename, System.currentTimeMillis());
         Path temp = Files.createTempFile(dir, filename + ".", ".tmp");
         boolean published = false;
         try {
@@ -906,7 +907,7 @@ final class VesperaNativeLoader {
     }
 
     /** A regular file, not a link, owned by {@code me} and older than {@link #LEGACY_MIN_AGE_MILLIS}. */
-    private static boolean ownedOldRegularFile(Path file, UserPrincipal me, long nowMillis) throws IOException {
+    static boolean ownedOldRegularFile(Path file, UserPrincipal me, long nowMillis) throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         return attrs.isRegularFile()
                 && nowMillis - attrs.lastModifiedTime().toMillis() >= LEGACY_MIN_AGE_MILLIS
