@@ -5,6 +5,7 @@ import java.net.JarURLConnection;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -120,12 +121,31 @@ final class BundledNativeIndex {
 
     private static void listDirectory(Path nativeDir, Map<String, SortedSet<String>> found)
             throws IOException {
+        listDirectory(nativeDir, found,
+                platform -> Files.newDirectoryStream(platform, Files::isRegularFile));
+    }
+
+    /** Opens the file listing of one {@code native/<platform>} directory. */
+    @FunctionalInterface
+    interface PlatformFiles {
+        DirectoryStream<Path> open(Path platform) throws IOException;
+    }
+
+    /**
+     * Lists every platform folder; one unreadable folder is skipped on its own,
+     * so the folders after it still reach the diagnostic.
+     */
+    static void listDirectory(
+            Path nativeDir, Map<String, SortedSet<String>> found, PlatformFiles files)
+            throws IOException {
         try (DirectoryStream<Path> platforms = Files.newDirectoryStream(nativeDir, Files::isDirectory)) {
             for (Path platform : platforms) {
-                try (DirectoryStream<Path> files = Files.newDirectoryStream(platform, Files::isRegularFile)) {
-                    for (Path file : files) {
+                try (DirectoryStream<Path> entries = files.open(platform)) {
+                    for (Path file : entries) {
                         add(found, platform.getFileName().toString(), file.getFileName().toString());
                     }
+                } catch (IOException | DirectoryIteratorException | SecurityException unreadable) {
+                    // Best effort: this platform is skipped, the others still count.
                 }
             }
         }

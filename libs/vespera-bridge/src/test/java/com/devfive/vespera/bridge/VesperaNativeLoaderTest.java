@@ -270,10 +270,10 @@ class VesperaNativeLoaderTest {
         Map<String, String> env = new HashMap<>();
         props.put("java.io.tmpdir", "tmp-root");
         props.put("user.name", "al ice/..\\x");
-        assertEquals(Path.of("tmp-root", "vespera-al_ice_.._x"),
+        assertEquals(Path.of("tmp-root", "vespera-al_ice_.._x-12df18b3"),
                 VesperaNativeLoader.resolveBaseDir(props::get, env::get));
         env.put(VesperaNativeLoader.NATIVE_DIR_ENV, "  ");
-        assertEquals(Path.of("tmp-root", "vespera-al_ice_.._x"),
+        assertEquals(Path.of("tmp-root", "vespera-al_ice_.._x-12df18b3"),
                 VesperaNativeLoader.resolveBaseDir(props::get, env::get));
         env.put(VesperaNativeLoader.NATIVE_DIR_ENV, "env-root");
         assertEquals(Path.of("env-root"),
@@ -324,15 +324,6 @@ class VesperaNativeLoaderTest {
             }
             deleteTree(root);
         }
-    }
-
-    @Test
-    void userNameSanitizationNeverYieldsAnEmptyOrDotComponent() {
-        assertEquals("user", VesperaNativeLoader.sanitizeUserName(null));
-        assertEquals("user", VesperaNativeLoader.sanitizeUserName("  "));
-        assertEquals("user", VesperaNativeLoader.sanitizeUserName(".."));
-        assertEquals("svc-app_1.x", VesperaNativeLoader.sanitizeUserName("svc-app_1.x"));
-        assertEquals("DOMAIN_bob", VesperaNativeLoader.sanitizeUserName("DOMAIN\\bob"));
     }
 
     // ── POSIX private-directory enforcement ────────────────────────────────
@@ -922,7 +913,8 @@ class VesperaNativeLoaderTest {
                     || name.startsWith("com.devfive.vespera.bridge.VesperaNativeLoader")
                     || name.startsWith("com.devfive.vespera.bridge.CurrentUser")
                     || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
-                    || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")) {
+                    || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")
+                    || name.startsWith("com.devfive.vespera.bridge.UserDirectoryName")) {
                 synchronized (getClassLoadingLock(name)) {
                     Class<?> loaded = findLoadedClass(name);
                     if (loaded == null) {

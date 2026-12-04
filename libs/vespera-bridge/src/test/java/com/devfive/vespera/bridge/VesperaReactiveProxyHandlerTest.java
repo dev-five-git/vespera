@@ -694,11 +694,16 @@ class VesperaReactiveProxyHandlerTest {
         assertEquals(4, transport.futures.size());
     }
 
-    /** A saturated streaming pool sends an implicit candidate down the buffered path (never 503). */
+    /**
+     * A streaming pool whose only admission permit is held (open, not closed)
+     * sends an implicit candidate down the buffered path (never 503).
+     */
     @Test
     void saturatedStreamingPoolFallsBackToBufferedForImplicitStreams() throws Exception {
         VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
-        streaming.close(); // admits nothing
+        VesperaStreamingExecutor.Reservation held = streaming.tryReserve(); // takes the one permit
+        assertTrue(held != null, "the first reservation is admitted");
+        assertFalse(streaming.isClosed(), "saturated by permits, not by a closed pool");
         VesperaReactiveProxyHandler handler = ReactiveTestSupport.handler(transport,
                 new ReactiveHeaderAppNameResolver("X-Vespera-App", null), null, 1024, 1024,
                 "X-Request-Id", List.of(events::add), CorsHandling.RUST, streaming);
@@ -711,6 +716,8 @@ class VesperaReactiveProxyHandlerTest {
                 .header(HttpHeaders.ACCEPT, "text/event-stream"));
         assertEquals(503, explicit.status(), "an explicit stream still 503s");
         assertEquals(1, transport.requests.size(), "the refused explicit stream never reached Rust");
+        held.cancel();
+        streaming.close();
     }
 
     /**
