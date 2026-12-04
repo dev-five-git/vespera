@@ -15,8 +15,10 @@ export function HeaderSentinel(props: ComponentPropsWithoutRef<typeof Box>) {
       intersectionObserver.observe(node)
       return () => {
         intersectionObserver.unobserve(node)
-        // A sentinel that unmounts while intersecting queues no callback, so
-        // the provider drops its node here instead of trusting the last state.
+        // The provider drops its node here instead of trusting the last state.
+        // Entries the observer already queued for this node can still arrive
+        // after this call; the provider ignores those once the node has left
+        // the document (see header-provider.tsx).
         forgetSentinel(node)
       }
     },

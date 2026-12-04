@@ -306,7 +306,9 @@ describe('search results and outside clicks', () => {
     act(() => {
       window.dispatchEvent(new Event('resize'))
     })
-    expect(anchor()).toBe('316px')
+    // Input left 600 + width 300 - the 500px panel = the panel's right edge on
+    // the input's right edge.
+    expect(anchor()).toBe('400px')
 
     input.remove()
   })
@@ -318,7 +320,8 @@ describe('desktopResultLeft', () => {
     const shown = document.createElement('input')
     hidden.getBoundingClientRect = () => ({ left: 0, width: 0 }) as DOMRect
     shown.getBoundingClientRect = () => ({ left: 500, width: 200 }) as DOMRect
-    expect(desktopResultLeft([hidden, shown])).toBe('316px')
+    // Input left 500 + width 200 - the 500px panel.
+    expect(desktopResultLeft([hidden, shown])).toBe('200px')
     expect(desktopResultLeft([hidden])).toBe('50%')
   })
 })

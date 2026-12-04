@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { fireEvent, render } from 'bun-test-env-dom'
 import Link from 'next/link'
 
+import { SearchSheetRouteContainer } from '@/app/documentation/_components/search-sheet/route-container'
 import { ExampleContainer, ExampleProvider } from '@/components/app/example'
 import { Dimmer } from '@/components/dimmer'
 import { HeaderGnbIcon } from '@/components/header/header-gnb-icon'
@@ -9,6 +10,7 @@ import { HeaderProvider } from '@/components/header/header-provider'
 import { SideMenuClickDetector } from '@/components/mobile-menu/side-menu-click-detector'
 import { Search } from '@/components/search'
 import { SearchContext } from '@/components/search/provider'
+import { SearchResult } from '@/components/search/result'
 import { SheetBoundary, SheetProvider, SheetTrigger } from '@/components/sheet'
 import { ContainerAnimator } from '@/components/sheet/container-animator'
 import {
@@ -244,5 +246,84 @@ describe('caller handlers are composed, not replaced', () => {
     for (const name of plain) {
       expect(withCaller).toContain(name)
     }
+  })
+})
+
+// A caller's ref is composed with the component's own outside-click
+// registration: the caller's ref is called and the element still counts as
+// inside (a caller ref that replaced it would close the overlay on the first
+// click inside it).
+describe('caller refs are composed, not replaced', () => {
+  function searchContext(insideClickRefs: { current: Set<HTMLElement> }) {
+    return {
+      value: '',
+      debouncedValue: 'vespera',
+      setValue: () => {},
+      dimmed: false,
+      setDimmed: () => {},
+      insideClickRefs,
+    } as unknown as React.ContextType<typeof SearchContext>
+  }
+
+  it('calls a caller ref on the search input and keeps it inside the outside-click set', () => {
+    const insideClickRefs = { current: new Set<HTMLElement>() }
+    const seen: (HTMLElement | null)[] = []
+    const { getByPlaceholderText, unmount } = render(
+      <SearchContext.Provider value={searchContext(insideClickRefs)}>
+        <Search
+          ref={(el) => void seen.push(el)}
+          placeholder="Search documentation"
+        />
+      </SearchContext.Provider>,
+    )
+    const input = getByPlaceholderText('Search documentation')
+
+    expect(seen).toContain(input)
+    expect(insideClickRefs.current.has(input)).toBe(true)
+
+    unmount()
+    expect(seen.at(-1)).toBeNull()
+    expect(insideClickRefs.current.size).toBe(0)
+  })
+
+  it('calls a caller ref on the results panel and keeps it inside the outside-click set', () => {
+    const insideClickRefs = { current: new Set<HTMLElement>() }
+    const seen: (HTMLElement | null)[] = []
+    const { container, unmount } = render(
+      <SearchContext.Provider value={searchContext(insideClickRefs)}>
+        <SearchResult ref={(el) => void seen.push(el)} />
+      </SearchContext.Provider>,
+    )
+    const panel = container.firstElementChild as HTMLElement
+
+    expect(seen).toContain(panel)
+    expect(insideClickRefs.current.has(panel)).toBe(true)
+
+    unmount()
+    expect(insideClickRefs.current.size).toBe(0)
+  })
+
+  it('calls a caller ref on the sheet route container and keeps it inside the outside-click set', () => {
+    const insideClickRefs = { current: new Set<HTMLElement>() }
+    const seen: (HTMLElement | null)[] = []
+    const { getByLabelText, unmount } = render(
+      <SearchContext.Provider value={searchContext(insideClickRefs)}>
+        <SheetRouter defaultRoute="search">
+          <SearchSheetRouteContainer
+            ref={(el) => void seen.push(el)}
+            name="search"
+          >
+            <p>route body</p>
+          </SearchSheetRouteContainer>
+        </SheetRouter>
+      </SearchContext.Provider>,
+    )
+    const sheet = getByLabelText('side-bar')
+
+    expect(seen).toContain(sheet)
+    expect(insideClickRefs.current.has(sheet)).toBe(true)
+
+    unmount()
+    expect(insideClickRefs.current.size).toBe(0)
   })
 })
