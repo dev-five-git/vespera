@@ -42,9 +42,14 @@ pub fn rename_garde_peers(
     syn::parse_quote!(#path(#tokens))
 }
 
+/// The garde rules whose argument is a Rust expression (or a condition
+/// over one): inside them `matches` is an ordinary call, not a rule
+/// (R54-SM2-L1 for `custom`, R76-SCM2-L1 for the rest). `self.peer` is
+/// still renamed there.
+const EXPRESSION_RULES: &[&str] = &["custom", "if", "pattern", "contains", "prefix", "suffix"];
+
 /// [`rename_garde_peers`] over a token stream (groups walked). `rules` is
-/// false inside a `custom(..)` expression, where `matches` is an ordinary
-/// call (R54-SM2-L1); `self.peer` is renamed there all the same.
+/// false inside an expression-argument rule (see [`EXPRESSION_RULES`]).
 fn rename_tokens(
     tokens: TokenStream,
     rename_map: &HashMap<String, String>,
@@ -95,7 +100,8 @@ fn rename_tokens(
             }
             (TokenTree::Group(group), _, _) => {
                 let in_expression = index > 0
-                    && matches!(&tokens[index - 1], TokenTree::Ident(name) if name == "custom");
+                    && matches!(&tokens[index - 1], TokenTree::Ident(name)
+                        if EXPRESSION_RULES.iter().any(|rule| name == *rule));
                 let mut rewritten = Group::new(
                     group.delimiter(),
                     rename_tokens(group.stream(), rename_map, refs, rules && !in_expression),
@@ -229,6 +235,23 @@ mod tests {
         quote!(garde(custom(|v: &str, _| matches(pattern)), matches(password))),
         "garde (custom (| v : & str , _ | matches (pattern)) , matches (pw))",
         &[("password", true)]
+    )]
+    // R76-SCM2-L1: `matches` inside any expression-argument rule is a call,
+    // while `self.peer` in the same condition still names a peer.
+    #[case::free_call_in_if_is_not_a_rule(
+        quote!(garde(if(cond = matches(password), length(min = 1)))),
+        "garde (if (cond = matches (password) , length (min = 1)))",
+        &[]
+    )]
+    #[case::free_call_in_pattern_is_not_a_rule(
+        quote!(garde(pattern(matches(password)), prefix(matches(password)))),
+        "garde (pattern (matches (password)) , prefix (matches (password)))",
+        &[]
+    )]
+    #[case::self_peer_in_if_still_renamed(
+        quote!(garde(if(cond = matches(password) && self.password.is_empty(), length(min = 1)))),
+        "garde (if (cond = matches (password) && self . pw . is_empty () , length (min = 1)))",
+        &[("password", false)]
     )]
     #[case::path_call_is_not_a_rule(
         quote!(garde(custom(|v: &str, _| Re::matches(pattern)))),

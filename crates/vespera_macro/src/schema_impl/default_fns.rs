@@ -237,7 +237,8 @@ fn in_module_tree(
 ) -> Option<serde_json::Value> {
     let mut module = module_scope::file_module(file_path)?;
     module.extend(chain.iter().cloned());
-    let module_scope::Resolved::Path(mut target) = module_scope::resolve_name(segments, &module)
+    let module_scope::Resolved::Path(mut target) =
+        module_scope::resolve_value_name(segments, &module)
     else {
         return None;
     };
