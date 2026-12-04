@@ -225,3 +225,41 @@ fn generic_instances_document_default_fn_values() {
         &json["paths"]["/page"]["get"]["responses"]["200"]["content"]["application/json"]["schema"];
     assert_eq!(page["properties"]["size"]["default"], 50, "{page}");
 }
+
+/// A custom codec on an `Option` read through a `skip_serializing_if`-less
+/// field: the response always writes the key (required), and serde requires
+/// it on input too, so the request view is identical and no `AInput` is
+/// generated (the body references `A`). With `skip_serializing_if` the
+/// response may omit the key, so the request view differs (`BInput`).
+#[test]
+fn option_codec_request_view_follows_the_response_key() {
+    let mut metadata = CollectedMetadata::new();
+    metadata.structs.push(schema(
+        "A",
+        r#"pub struct A { #[serde(with = "m")] pub x: Option<u8> }"#,
+    ));
+    metadata.structs.push(schema(
+        "B",
+        r#"pub struct B { #[serde(with = "m", skip_serializing_if = "f")] pub x: Option<u8> }"#,
+    ));
+    metadata.routes.push(super::tests_accuracy::post("/a", "a"));
+    metadata.routes.push(super::tests_accuracy::post("/b", "b"));
+    let storage = [
+        super::tests_accuracy::stored_post("a", "async fn a(Json(a): Json<A>) -> Json<A>"),
+        super::tests_accuracy::stored_post("b", "async fn b(Json(b): Json<B>) -> Json<B>"),
+    ];
+    let json = serde_json::to_value(generate(&metadata, &storage)).unwrap();
+    let schemas = &json["components"]["schemas"];
+    assert!(schemas.get("AInput").is_none(), "{schemas}");
+    assert_eq!(
+        schemas["BInput"]["required"],
+        serde_json::json!(["x"]),
+        "{schemas}"
+    );
+    let body = |path: &str| {
+        json["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            .clone()
+    };
+    assert_eq!(body("/a"), "#/components/schemas/A");
+    assert_eq!(body("/b"), "#/components/schemas/BInput");
+}

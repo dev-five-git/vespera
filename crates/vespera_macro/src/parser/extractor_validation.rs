@@ -42,7 +42,7 @@ use crate::schema_macro::type_utils::option_inner;
 mod declaration;
 mod qualified;
 
-use declaration::non_schema_type_names;
+use declaration::{non_schema_type_names, undecided_import_names};
 use qualified::{collect_qualified_route_types, module_aliases};
 
 /// Per file: the local non-`Schema` types, the imported non-`Schema` route types,
@@ -172,9 +172,15 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
                     file_cache,
                     &mut imported_route_types,
                 );
+                // A name the file binds undecidedly (cfg-gated, or bound twice)
+                // is no proof of a non-`Schema` import: it is left alone, for
+                // the imports and the module aliases alike.
+                let undecided = undecided_import_names(ast);
+                imported_route_types.retain(|ident| !undecided.contains(ident));
                 // Route-module aliases (`use crate::routes::other;`) for the
                 // qualified `other::Bar` paths of the handler signatures.
-                let aliases = module_aliases(ast, &route.module_path, &route_module_files);
+                let mut aliases = module_aliases(ast, &route.module_path, &route_module_files);
+                aliases.retain(|name, _| !undecided.contains(name));
                 (local_types, imported_route_types, aliases)
             });
 

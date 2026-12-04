@@ -20,8 +20,10 @@
 //! - a field's `with` / `serialize_with` / `deserialize_with` codec documents
 //!   a different type per side (without `#[schema(value_type)]`, see
 //!   `codec_differs`: only when the two sides' documented shapes differ),
-//!   or is an `Option` read through a custom deserializer (serde then
-//!   requires it),
+//!   or is an `Option` with `skip_serializing_if` read through a custom
+//!   deserializer (the response may omit the key, while serde requires it on
+//!   input; without `skip_serializing_if` the response always writes it and
+//!   both views require it, so they agree),
 //! - a field has `#[serde(alias)]` names (accepted keys), a non-`Option`
 //!   `skip_serializing_if` field without `default` (optional on output,
 //!   required on input), or an `Option` field without `skip_serializing_if`
@@ -307,11 +309,14 @@ fn container_override_differs(attrs: &[syn::Attribute]) -> bool {
 
 /// The field's documented schema or `required`-ness differs per direction
 /// because of a custom serde function: its documented shape differs per side
-/// (see [`codec_differs`]), or an `Option` read through a custom function is
-/// required (serde no longer defaults it to `None` when absent).
+/// (see [`codec_differs`]), or an `Option` with `skip_serializing_if` read
+/// through a custom function is required on input (serde no longer defaults
+/// it to `None` when absent) while the response may omit it. Without a skip
+/// the response always writes the `Option`, so both views require it.
 fn field_codec_differs(field: &syn::Field) -> bool {
     codec_differs(field)
         || (extract_field_codec(&field.attrs).deserialize
+            && extract_serde_skip_flags(&field.attrs).skip_serializing_if
             && is_option_type(strip_type_groups(&field.ty)))
 }
 
@@ -676,14 +681,16 @@ fn field_differs(field: &syn::Field, owner_serializes: bool, flat: &FlatKinds) -
             // `required` differs: a `skip_serializing_if` field may be
             // omitted from output but is a required key on input (serde has
             // no default to fill it in), and an `Option` is always written
-            // (as `null`) but may be omitted on input. An `Option` with a
-            // predicate is optional on both sides — and with
-            // `Option::is_none` never `null` on output, while input accepts
-            // `null`. A flattened `Option` has no key of its own (see
-            // [`flatten_differs`]).
+            // (as `null`) but may be omitted on input — unless a custom
+            // deserializer reads it (serde then requires it, see
+            // [`field_codec_differs`]). An `Option` with a predicate is
+            // optional on both sides — and with `Option::is_none` never `null`
+            // on output, while input accepts `null`. A flattened `Option` has
+            // no key of its own (see [`flatten_differs`]).
             || (skip.skip_serializing_if && !is_option_type(strip_type_groups(&field.ty)))
             || (is_option_type(strip_type_groups(&field.ty))
                 && (!skip.skip_serializing_if || skips_none_on_output(&field.attrs))
+                && !extract_field_codec(&field.attrs).deserialize
                 && !extract_flatten(&field.attrs))
             || sided_differs(|side| {
                 extract_field_rename_owned(&field.attrs, side, owner_serializes)

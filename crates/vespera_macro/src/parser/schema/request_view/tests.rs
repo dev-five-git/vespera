@@ -269,7 +269,11 @@ pub(super) fn scoped_names(
     r#"struct A { #[serde(deserialize_with = "f")] #[schema(value_type = u8)] x: u8 }"#,
     false
 )]
-#[case::option_with(r#"struct A { #[serde(with = "m")] x: Option<u8> }"#, true)]
+#[case::option_with(r#"struct A { #[serde(with = "m")] x: Option<u8> }"#, false)]
+#[case::option_with_skip_serializing_if(
+    r#"struct A { #[serde(with = "m", skip_serializing_if = "f")] x: Option<u8> }"#,
+    true
+)]
 #[case::struct_tag(r#"#[serde(tag = "type")] struct A { x: u8 }"#, true)]
 #[case::struct_tag_no_fields(r#"#[serde(tag = "type")] struct A {}"#, true)]
 #[case::struct_tag_value_type(
