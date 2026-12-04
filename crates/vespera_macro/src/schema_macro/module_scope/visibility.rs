@@ -65,6 +65,14 @@ fn scope_admits(scope: Option<&Vec<String>>, call_site: Option<&[String]>) -> bo
 }
 
 impl ModuleScope {
+    /// Whether the glob import `globs[index]` of this module is readable from
+    /// `call_site`: a private `use base::*;` re-exports nothing to a module
+    /// outside its scope (R87-SM3-B3-L1).
+    pub(super) fn glob_admits(&self, index: usize, call_site: &[String]) -> bool {
+        let scope = self.glob_read_scopes.get(index).and_then(Option::as_ref);
+        scope_admits(scope, Some(call_site))
+    }
+
     /// Whether the type, module or import `name` this module defines is readable
     /// from `call_site` (the type namespace). Names it does not define (prelude)
     /// are taken as readable: their own module decides.

@@ -143,7 +143,9 @@ pub fn crate_layout() -> Option<CrateLayout> {
 /// compiler's positional `.rs` input ([`compiler_root_layout`]). Outside a
 /// rustc run (or when that input is not among the compiler arguments), a
 /// custom `[[bin]]` / `[[test]]` / `[[example]]` file under `src/` is taken
-/// as a module of the library `src/lib.rs`.
+/// as a module of the library `src/lib.rs`. The exception is a binary's
+/// `src/bin/` file that its `[[bin]]` table names (R87-SMB1-L1), see
+/// [`is_built_bin_entry`].
 pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout {
     let src = manifest_dir.join("src");
     let relative = call_site.and_then(|file| relative_to(file, manifest_dir));
@@ -160,7 +162,9 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
         // Only the binary being built (`CARGO_BIN_NAME`) roots its `src/bin/`
         // entry: a library's, or another binary's, is a module of the crate root
         // (R86-SMB1-L1).
-        ["src", "bin", entry, ..] if is_built_bin_entry(entry) => {
+        ["src", "bin", entry, ..]
+            if call_site.is_some_and(|file| is_built_bin_entry(manifest_dir, file, entry)) =>
+        {
             Some((src.join("bin"), crate_var("CARGO_BIN_NAME"), *entry))
         }
         _ => None,
@@ -232,11 +236,64 @@ fn crate_var(name: &str) -> Option<String> {
     crate::env_access::var(name).ok()
 }
 
-/// Whether the `src/bin/` entry `entry` (`<name>.rs` or the `<name>/`
-/// directory) is the binary being built (`CARGO_BIN_NAME`).
-fn is_built_bin_entry(entry: &str) -> bool {
-    let stem = entry.strip_suffix(".rs").unwrap_or(entry);
-    crate_var("CARGO_BIN_NAME").is_some_and(|bin| bin == stem)
+/// Whether the `src/bin/` file `file` (`entry`: its `<name>.rs` or `<name>/`
+/// directory name) is the binary being built (`CARGO_BIN_NAME`).
+///
+/// The `[[bin]]` table of that name in `Cargo.toml` decides when it sets a
+/// `path` (R87-SMB1-L1: `[[bin]] name = "tool-cli" path = "src/bin/tool.rs"`
+/// is the root even though the names differ, with no rustc root argument).
+/// Without such a `path` the file stem must be the binary's name (cargo's
+/// autodiscovery). Trade-off: the manifest is read line by line, without a
+/// TOML parser, so an unusual spelling (multi-line strings, inline tables)
+/// falls back to the stem rule.
+fn is_built_bin_entry(manifest_dir: &Path, file: &Path, entry: &str) -> bool {
+    let Some(bin) = crate_var("CARGO_BIN_NAME") else {
+        return false;
+    };
+    manifest_bin_path(manifest_dir, &bin).map_or_else(
+        || entry.strip_suffix(".rs").unwrap_or(entry) == bin,
+        |path| same_path(&manifest_dir.join(path), file),
+    )
+}
+
+/// The `path` of the `[[bin]]` table named `bin` in `manifest_dir/Cargo.toml`,
+/// `None` when there is no such table or it sets no `path`. Only `name` and
+/// `path` keys of `[[bin]]` tables are read.
+fn manifest_bin_path(manifest_dir: &Path, bin: &str) -> Option<String> {
+    let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).ok()?;
+    let mut bins: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut in_bin = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_bin = line == "[[bin]]";
+            if in_bin {
+                bins.push((None, None));
+            }
+        } else if let Some((key, value)) = line.split_once('=')
+            && in_bin
+            && let Some(table) = bins.last_mut()
+            && let Some(value) = toml_string(value)
+        {
+            match key.trim() {
+                "name" => table.0 = Some(value),
+                "path" => table.1 = Some(value),
+                _ => {}
+            }
+        }
+    }
+    bins.into_iter()
+        .find(|(name, _)| name.as_deref() == Some(bin))?
+        .1
+}
+
+/// The string a TOML value spells (`"x"` or `'x'`), `None` for any other
+/// value (a number, an array); a trailing comment is ignored.
+fn toml_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &value[1..];
+    Some(rest[..rest.find(quote)?].to_string())
 }
 
 /// The root file of the target in `dir` (`tests/`, `src/bin/`, ...) named
@@ -661,6 +718,70 @@ mod tests {
             "{layout:?}"
         );
         assert_eq!(layout.module_path_of(&file).join("::"), "crate::common");
+    }
+
+    /// R87-SMB1-L1: a `src/bin/` file the manifest's `[[bin]]` names is the
+    /// binary's root, also when its name differs from the file stem and no
+    /// rustc root argument is present (rust-analyzer's proc-macro server). A
+    /// file another `[[bin]]` names, or an unnamed one, is a module of the
+    /// library / main root.
+    #[rstest]
+    #[case::renamed_bin_is_root(
+        "[[bin]]\nname = \"tool-cli\"\npath = \"src/bin/tool.rs\"\n",
+        "tool-cli",
+        "src/bin/tool.rs",
+        "src/bin",
+        "src/bin/tool.rs",
+        "crate"
+    )]
+    #[case::other_bin_named_by_manifest(
+        "[package]\nname = \"x\"\n[[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n\
+         [[bin]]\nname = 'tool-cli'\npath = 'src/bin/tool.rs' # the cli\n\
+         edition = \"2021\"\nrequired-features = [\"cli\"]\n[dependencies]\nname = \"zzz\"\n",
+        "app",
+        "src/bin/tool.rs",
+        "src",
+        "src/main.rs",
+        "crate::bin::tool"
+    )]
+    #[case::bin_without_path_is_stem(
+        "[[bin]]\nname = \"tool\"\n",
+        "tool",
+        "src/bin/tool.rs",
+        "src/bin",
+        "src/bin/tool.rs",
+        "crate"
+    )]
+    #[case::unterminated_name_is_ignored(
+        "[[bin]]\nname = \"tool-cli\n",
+        "tool-cli",
+        "src/bin/tool.rs",
+        "src",
+        "src/main.rs",
+        "crate::bin::tool"
+    )]
+    fn manifest_named_bin_entries(
+        #[case] manifest: &str,
+        #[case] bin: &str,
+        #[case] call_site: &str,
+        #[case] module_dir: &str,
+        #[case] root: &str,
+        #[case] module: &str,
+    ) {
+        let dir = temp_crate();
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+        let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", bin);
+        let file = dir.path().join(call_site);
+        let layout = layout_for(dir.path(), Some(&file));
+        assert!(
+            same_path(&layout.module_dir, &dir.path().join(module_dir)),
+            "{layout:?}"
+        );
+        assert!(
+            same_path(&layout.roots[0], &dir.path().join(root)),
+            "{layout:?}"
+        );
+        assert_eq!(layout.module_path_of(&file).join("::"), module);
     }
 
     /// A cwd-relative call-site path (what rustc reports for workspace
