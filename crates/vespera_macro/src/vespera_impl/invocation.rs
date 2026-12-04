@@ -19,7 +19,9 @@ use std::hash::{Hash, Hasher};
 
 use crate::router_codegen::ProcessedVesperaInput;
 
-use super::{cache::hash_invocation_settings, path_utils::current_crate_tag};
+use super::{
+    cache::hash_invocation_settings, path_utils::current_crate_tag, stable_hash::feed_str,
+};
 
 /// File-name tag (`<crate>-<16 hex>`) for one `vespera!` invocation's
 /// route cache (`routes-<tag>.cache`) and spec sidecars (content-addressed
@@ -52,12 +54,14 @@ fn invocation_tag_at(
     // The tag names the route cache and the spec sidecars, so it is hashed with
     // the fixed FNV-1a of `stable_hash` (R57-MR6-L1).
     let mut hasher = super::stable_hash::StableHasher::new();
-    "vespera:invocation:v1".hash(&mut hasher);
+    feed_str(&mut hasher, "vespera:invocation:v1");
     match processed.literal_hash {
-        Some(literal) => literal.hash(&mut hasher),
+        Some(literal) => hasher.write_u64(literal),
         None => hash_invocation_settings(processed, &mut hasher),
     }
     if !processed.merge.is_empty() {
+        // Kept on `Path`'s own `Hash` (std's component stream): feeding it
+        // explicitly would rename every merging invocation's files once.
         call_site.hash(&mut hasher);
     }
     format!("{}-{:016x}", current_crate_tag(), hasher.finish())
@@ -157,5 +161,25 @@ mod tests {
         };
         let _guard = test_env::set_var("CARGO_PKG_DESCRIPTION", "second");
         assert_eq!(before, invocation_tag(&base()));
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::*;
+
+    /// The literal-argument tag digest is pinned to the fixed FNV-1a stream
+    /// (R90-MR6-L1): the version tag string, then the literal's `u64`.
+    #[test]
+    fn literal_digest_is_pinned_to_the_fixed_fnv1a_stream() {
+        let processed = ProcessedVesperaInput {
+            literal_hash: Some(0x1223_e418_d56f_39bd),
+            ..ProcessedVesperaInput::default()
+        };
+        assert!(
+            invocation_tag_at(&processed, None).ends_with("-d85a58f8823ead8a"),
+            "{}",
+            invocation_tag_at(&processed, None)
+        );
     }
 }

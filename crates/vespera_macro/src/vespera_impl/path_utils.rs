@@ -52,7 +52,7 @@ pub(super) fn target_variant() -> String {
 /// one route cache (never hitting) and one sidecar prune stem (each build
 /// pruning the other's `include_str!` target).  `""` outside cargo.
 fn build_discriminator(args: &[String]) -> String {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let profile = out_dir_arg(args)
         .map(Path::new)
         .filter(|out_dir| {
@@ -76,7 +76,7 @@ fn build_discriminator(args: &[String]) -> String {
     // The hash names the build's files, so it is the fixed FNV-1a of
     // `stable_hash` (R57-MR6-L1).
     let mut hasher = super::stable_hash::StableHasher::new();
-    features.hash(&mut hasher);
+    super::stable_hash::feed_strs(&mut hasher, features.iter().copied());
     format!("{profile}.{:08x}", hasher.finish() & 0xffff_ffff)
 }
 
@@ -790,6 +790,18 @@ mod tests {
         assert!(
             a.starts_with(".release.") && a != format!(".release{ab}"),
             "{a}"
+        );
+    }
+
+    /// The feature digest is pinned to the fixed FNV-1a stream (R90-MR6-L1):
+    /// the list length, then each feature name's bytes and `0xff`.
+    #[test]
+    fn build_discriminator_feature_digest_is_pinned() {
+        let args =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
+        assert_eq!(
+            build_discriminator(&args(&["--cfg", "feature=\"a\"", "--cfg", "feature=\"b\""])),
+            ".68d954e6"
         );
     }
 

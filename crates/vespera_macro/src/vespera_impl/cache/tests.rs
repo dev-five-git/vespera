@@ -668,3 +668,35 @@ fn merge_alias_ambiguity_is_refused_without_a_manifest_dir() {
     let plain: syn::Path = syn::parse_str("Other").unwrap();
     cache.check_unambiguous(&[plain]).unwrap();
 }
+
+/// Pins the settings digest (`hash_invocation_settings`, the tag of an
+/// invocation without a literal hash) to the byte stream the fixed FNV-1a
+/// produced before the explicit string writes (R90-MR6-L1): a std change to
+/// `str`'s `Hash` must not rename the files.
+#[test]
+fn settings_digest_is_pinned_to_the_fixed_fnv1a_stream() {
+    let processed = ProcessedVesperaInput {
+        folder_name: "api".to_string(),
+        title: Some("T".to_string()),
+        version: Some("1".to_string()),
+        info: crate::router_codegen::InfoArgs {
+            description: Some("d".to_string()),
+            ..crate::router_codegen::InfoArgs::default()
+        },
+        openapi_file_names: vec!["a.json".to_string()],
+        servers: Some(vec![vespera_core::openapi::Server {
+            url: "https://x".to_string(),
+            description: None,
+            variables: None,
+        }]),
+        security: Some(vec![BTreeMap::from([(
+            "oauth2".to_string(),
+            vec!["read".to_string()],
+        )])]),
+        tag_descriptions: Some(vec![("t".to_string(), None)]),
+        ..ProcessedVesperaInput::default()
+    };
+    let mut hasher = crate::vespera_impl::stable_hash::StableHasher::new();
+    hash_invocation_settings(&processed, &mut hasher);
+    assert_eq!(std::hash::Hasher::finish(&hasher), 0x3ced_d982_3fc2_df18);
+}

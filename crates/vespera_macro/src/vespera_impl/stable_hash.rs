@@ -6,10 +6,14 @@
 //! `DefaultHasher`'s algorithm is not stable across Rust releases, so a
 //! toolchain upgrade would name every such file differently and orphan the old
 //! ones for good (R57-MR6-L1). Here the byte stream is fixed as well: integers
-//! go in little-endian, and a `str` (through its `Hash` impl, which ends in a
-//! `write_u8`) is its UTF-8 bytes followed by `0xff`, a byte UTF-8 never
-//! contains. Hashes that only compare values within one build may keep
-//! `DefaultHasher`.
+//! go in little-endian, and a string is written explicitly by [`feed_str`]: its
+//! UTF-8 bytes followed by `0xff`, a byte UTF-8 never contains. Strings are not
+//! fed through their `Hash` impl, whose byte stream (`Hasher::write_str`) is
+//! std's to change, so a std change cannot rename these files (R90-MR6-L1).
+//! One input is still std's: a merging `vespera!`'s call-site file goes in
+//! through `Path`'s `Hash` (see `invocation_tag_at`), so a std change to that
+//! stream renames the files of merging invocations only.
+//! Hashes that only compare values within one build may keep `DefaultHasher`.
 
 use std::hash::Hasher;
 
@@ -63,18 +67,44 @@ impl Hasher for StableHasher {
     }
 }
 
-/// Hash of one string, the same byte stream `str::hash` feeds a hasher.
+/// Feeds one string: its UTF-8 bytes, then `0xff` (see the module docs).
+pub(super) fn feed_str(hasher: &mut impl Hasher, value: &str) {
+    hasher.write(value.as_bytes());
+    hasher.write_u8(0xff);
+}
+
+/// Feeds an optional string: a `usize` tag (`0` = `None`, `1` = `Some`), then
+/// the string when present.
+pub(super) fn feed_opt_str(hasher: &mut impl Hasher, value: Option<&str>) {
+    match value {
+        None => hasher.write_usize(0),
+        Some(value) => {
+            hasher.write_usize(1);
+            feed_str(hasher, value);
+        }
+    }
+}
+
+/// Feeds a string list: its length as a `usize`, then each string.
+pub(super) fn feed_strs<'a>(
+    hasher: &mut impl Hasher,
+    values: impl ExactSizeIterator<Item = &'a str>,
+) {
+    hasher.write_usize(values.len());
+    for value in values {
+        feed_str(hasher, value);
+    }
+}
+
+/// Hash of one string, the byte stream [`feed_str`] writes.
 pub fn stable_str_hash(value: &str) -> u64 {
-    use std::hash::Hash as _;
     let mut hasher = StableHasher::new();
-    value.hash(&mut hasher);
+    feed_str(&mut hasher, value);
     hasher.finish()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::hash::Hash as _;
-
     use super::*;
 
     /// The published FNV-1a 64-bit test vectors: the algorithm is pinned, so a
@@ -96,12 +126,41 @@ mod tests {
         let joined = |parts: &[&str]| {
             let mut hasher = StableHasher::new();
             for part in parts {
-                part.hash(&mut hasher);
+                feed_str(&mut hasher, part);
             }
             hasher.finish()
         };
         assert_ne!(joined(&["ab", "c"]), joined(&["a", "bc"]));
         assert_eq!(stable_str_hash("ab"), joined(&["ab"]));
+    }
+
+    /// The string helpers write exactly the bytes their docs name, so the
+    /// digests built from them are the explicit streams.
+    #[test]
+    fn string_helpers_write_the_documented_bytes() {
+        let bytes = |feed: &dyn Fn(&mut StableHasher)| {
+            let mut hasher = StableHasher::new();
+            feed(&mut hasher);
+            hasher.finish()
+        };
+        let raw = |value: &[u8]| bytes(&|hasher| hasher.write(value));
+        assert_eq!(bytes(&|h| feed_str(h, "a")), raw(&[b'a', 0xff]));
+        assert_eq!(bytes(&|h| feed_opt_str(h, None)), raw(&[0; 8]));
+        assert_eq!(
+            bytes(&|h| feed_opt_str(h, Some("a"))),
+            raw(&[1, 0, 0, 0, 0, 0, 0, 0, b'a', 0xff])
+        );
+        assert_eq!(
+            bytes(&|h| feed_strs(h, ["a", "b"].into_iter())),
+            raw(&[2, 0, 0, 0, 0, 0, 0, 0, b'a', 0xff, b'b', 0xff])
+        );
+    }
+
+    /// `stable_str_hash` is pinned to the UTF-8 bytes followed by `0xff`
+    /// (R90-MR6-L1): a std change to `str`'s `Hash` must not rename files.
+    #[test]
+    fn stable_str_hash_is_pinned() {
+        assert_eq!(stable_str_hash("ab"), 0xe720_2e19_0542_452f);
     }
 
     #[test]
