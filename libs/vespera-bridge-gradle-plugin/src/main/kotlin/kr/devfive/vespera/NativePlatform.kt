@@ -141,10 +141,15 @@ internal object NativePlatform {
      * File stem of the cdylib Cargo emits for [crateName]: an explicit
      * `[lib] name` ([libName]) wins, otherwise Cargo's default — the package
      * name with every `-` turned into `_` (`rust-jni-demo` → `rust_jni_demo`).
+     * A non-blank [libName] with surrounding whitespace is rejected, naming
+     * `vespera.libName`: cargo would not match the padded stem, and the file
+     * name would carry the spaces.
      */
     fun libraryStem(crateName: String, libName: String? = null): String {
         requireUnpadded("crateName", crateName)
-        return libName?.takeIf { it.isNotBlank() } ?: crateName.replace('-', '_')
+        if (libName.isNullOrBlank()) return crateName.replace('-', '_')
+        requireUnpadded("libName", libName)
+        return libName
     }
 
     /**

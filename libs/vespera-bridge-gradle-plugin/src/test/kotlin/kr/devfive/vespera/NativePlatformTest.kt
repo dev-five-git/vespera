@@ -585,6 +585,16 @@ class NativePlatformTest {
         assertTrue(stem.message!!.startsWith("vespera.crateName must not"), stem.message)
     }
 
+    @Test
+    fun aPaddedLibNameIsRejectedNamingItsKey() {
+        for (padded in listOf(" custom", "custom ", " custom ")) {
+            val rejected = assertThrows<IllegalArgumentException> {
+                NativePlatform.libraryStem("rust-jni-demo", padded)
+            }
+            assertTrue(rejected.message!!.startsWith("vespera.libName must not"), rejected.message)
+        }
+    }
+
     private val metadata = """
         {"packages":[{"name":"vespera","version":"0.6.0","dependencies":[{"name":"serde"}],
         "targets":[{"kind":["lib"],"name":"vespera"}]},
