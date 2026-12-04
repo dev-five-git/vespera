@@ -283,10 +283,12 @@ fn known_and_opaque_members_carrying_the_tag_key_leave_it_unconstrained() {
     // The `Meta` member is merged (its pinned `kind` is an own key, R87-P3-M1), so
     // the response documents `kind` as `anyOf: [{}, u8]`: it still accepts any value.
     let kind = &object["properties"]["kind"];
-    assert!(
-        kind["anyOf"]
-            .as_array()
-            .is_some_and(|members| members.contains(&serde_json::json!({}))),
+    assert_eq!(
+        kind["anyOf"],
+        serde_json::json!([
+            {},
+            {"type": "integer", "format": "uint8", "minimum": 0, "maximum": 255}
+        ]),
         "{schema}"
     );
 }
