@@ -151,7 +151,7 @@ impl vespera::ValidationContext<TagPolicy> for Arc<AppState> {
 
 #[vespera::route(post)]
 pub async fn create(post: ValidatedWith<TagPolicy, Json<TaggedPost>>) -> &'static str {
-    let Json(_post) = post.into_inner(); // tuple pattern is private — use into_inner / Deref
+    let Json(_post) = post.into_inner(); // a two-field tuple whose PhantomData field is private, so destructure with into_inner() or go through Deref
     "ok"
 }
 ```
