@@ -618,7 +618,7 @@ error naming the feature):
 ```rust
 use vespera::multipart::{FieldData, TypedMultipart};
 use vespera::{Multipart, Schema};
-use tempfile::NamedTempFile;
+use vespera::tempfile::NamedTempFile;
 
 #[derive(Multipart, Schema)]
 pub struct CreateUploadRequest {

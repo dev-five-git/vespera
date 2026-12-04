@@ -59,24 +59,20 @@ export function ExampleProvider({
 
 export function ExampleContainer({
   value,
+  onClick: propOnClick,
+  onKeyDown: propOnKeyDown,
   ...props
 }: ComponentProps<typeof Flex> & { value?: string }) {
   const { selected, setSelected } = useExample()
   const isSelected = selected === value
   // The picker is a group of toggle buttons: focusable, operable with
-  // Enter / Space, and announcing which example is shown.
+  // Enter / Space, and announcing which example is shown. A caller's
+  // onClick / onKeyDown runs alongside the selection, never instead of it.
   const interactive = value
     ? {
         role: 'button',
         tabIndex: 0,
         'aria-pressed': isSelected,
-        onClick: () => setSelected(value),
-        onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
-            setSelected(value)
-          }
-        },
       }
     : {}
   return (
@@ -101,6 +97,17 @@ export function ExampleContainer({
       transition="all .1s"
       {...interactive}
       {...props}
+      onClick={(event) => {
+        propOnClick?.(event)
+        if (value) setSelected(value)
+      }}
+      onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+        propOnKeyDown?.(event)
+        if (value && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault()
+          setSelected(value)
+        }
+      }}
     />
   )
 }

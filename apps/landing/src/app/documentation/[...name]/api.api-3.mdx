@@ -126,18 +126,19 @@ pub struct UserInArticle {
 
 schema_type!(
     ArticleResponse from crate::models::article::Model,
+    relation_adapters = [("user", UserInArticle)],
     add = [("review_users": Vec<ReviewUserInArticle>)]
 );
 
-// Handler code unchanged:
+// Handler code unchanged (other fields elided):
 Ok(ArticleResponse {
-    user: user.into(),   // adapter generated automatically
+    user: user.into(),   // the generated adapter converts the relation row
     review_users,
-    ..
+    /* other fields */
 })
 ```
 
-The naming convention is `{RelationNamePascal}In{ResponseBase}` — `user` on `ArticleResponse` → `UserInArticle`.
+The adapter is opt-in: `relation_adapters = [("field", AdapterStruct)]` names the listed struct, and its name is used verbatim. Nothing is inferred from the relation. The examples in this repository call their adapters `{Relation}In{Parent}` (`UserInArticle` for `user` on `ArticleResponse`), which is a naming choice, not a rule the macro enforces.
 
 ### All Parameters
 

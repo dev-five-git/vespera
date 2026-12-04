@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 import { fireEvent, render } from 'bun-test-env-dom'
+import Link from 'next/link'
 
+import { ExampleContainer, ExampleProvider } from '@/components/app/example'
 import { Dimmer } from '@/components/dimmer'
+import { HeaderGnbIcon } from '@/components/header/header-gnb-icon'
+import { HeaderProvider } from '@/components/header/header-provider'
+import { SideMenuClickDetector } from '@/components/mobile-menu/side-menu-click-detector'
 import { Search } from '@/components/search'
 import { SearchContext } from '@/components/search/provider'
 import { SheetBoundary, SheetProvider, SheetTrigger } from '@/components/sheet'
@@ -142,5 +147,102 @@ describe('caller handlers are composed, not replaced', () => {
 
     expect(calls).toEqual(['caller'])
     expect(dimmed).toBe(true)
+  })
+
+  it('runs a caller onChange on the search input and still sends the query to the context', () => {
+    const calls: string[] = []
+    const queries: string[] = []
+    const { getByPlaceholderText } = render(
+      <SearchContext.Provider
+        value={
+          {
+            value: '',
+            debouncedValue: '',
+            setValue: (next: string) => queries.push(next),
+            dimmed: false,
+            setDimmed: () => {},
+            insideClickRefs: { current: new Set<HTMLElement>() },
+          } as unknown as React.ContextType<typeof SearchContext>
+        }
+      >
+        <Search
+          onChange={(e) => calls.push(e.target.value)}
+          placeholder="Search documentation"
+        />
+      </SearchContext.Provider>,
+    )
+
+    fireEvent.change(getByPlaceholderText('Search documentation'), {
+      target: { value: 'hooks' },
+    })
+
+    expect(calls).toEqual(['hooks'])
+    expect(queries).toEqual(['hooks'])
+  })
+
+  it('runs a caller onClick on the side menu and still closes the sheet on a leaf click', () => {
+    const calls: string[] = []
+    const { getByText, queryByText } = render(
+      <SheetProvider defaultOpen>
+        <SideMenuClickDetector onClick={() => calls.push('caller')}>
+          <Link aria-label="side menu" href="/documentation/overview">
+            Leaf item
+          </Link>
+        </SideMenuClickDetector>
+        <SheetBoundary>sheet is open</SheetBoundary>
+      </SheetProvider>,
+    )
+
+    fireEvent.click(getByText('Leaf item'))
+
+    expect(calls).toEqual(['caller'])
+    expect(queryByText('sheet is open')).toBeNull()
+  })
+
+  it('runs a caller onClick and onKeyDown on an example and still selects it', () => {
+    const calls: string[] = []
+    const { getByText } = render(
+      <ExampleProvider
+        examples={[{ id: 'a', title: 'A', description: '', imageUrl: '' }]}
+      >
+        <ExampleContainer
+          onClick={() => calls.push('click')}
+          onKeyDown={(e) => calls.push(`key:${e.key}`)}
+          value="a"
+        >
+          Example A
+        </ExampleContainer>
+      </ExampleProvider>,
+    )
+    const item = getByText('Example A')
+
+    fireEvent.click(item)
+    expect(item.getAttribute('aria-pressed')).toBe('true')
+    fireEvent.keyDown(item, { key: 'Enter' })
+
+    expect(calls).toEqual(['click', 'key:Enter'])
+  })
+
+  it('adds a caller className to the header colour class instead of replacing it', () => {
+    const classesOf = (props: { className?: string } = {}): string[] => {
+      const { container } = render(
+        <SheetRouter>
+          <HeaderProvider>
+            <HeaderGnbIcon icon="search" {...props} />
+          </HeaderProvider>
+        </SheetRouter>,
+      )
+      return (container.firstElementChild as HTMLElement).className
+        .split(/\s+/)
+        .filter(Boolean)
+    }
+
+    const plain = classesOf()
+    const withCaller = classesOf({ className: 'caller-class' })
+
+    expect(withCaller).toContain('caller-class')
+    for (const name of plain) {
+      expect(withCaller).toContain(name)
+    }
   })
 })

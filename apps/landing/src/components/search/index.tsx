@@ -5,7 +5,11 @@ import { ComponentProps } from 'react'
 
 import { useSearchContext } from './provider'
 
+// The context owns the query and the dimmed state. onChange / onClick /
+// value therefore stay after the caller's spread: a caller's handler is
+// composed with the context update, never replaces it.
 export function Search({
+  onChange: propOnChange,
   onClick: propOnClick,
   ...props
 }: ComponentProps<typeof Input>) {
@@ -50,15 +54,18 @@ export function Search({
         />
       }
       name="search"
-      onChange={(e) => setValue(e.target.value)}
       placeholder="Search documentation"
       typography="caption"
-      value={value}
       {...props}
+      onChange={(e) => {
+        propOnChange?.(e)
+        setValue(e.target.value)
+      }}
       onClick={(e) => {
         propOnClick?.(e)
         setDimmed(true)
       }}
+      value={value}
     />
   )
 }
