@@ -509,7 +509,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 } else if (markPublic && !operation.has("security")) {
                     operation.putArray("security");
                 }
-                if (namedApp != null) {
+                // An operation that already declares the header (any case) keeps its own
+                // parameter: OpenAPI requires name + in to be unique.
+                if (namedApp != null && !declaresHeader(operation, appHeader)) {
                     ArrayNode parameters = operation.get("parameters") instanceof ArrayNode list
                             ? list : operation.putArray("parameters");
                     ObjectNode parameter = parameters.addObject();
@@ -523,6 +525,20 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 }
             }
         }
+    }
+
+    /** Whether {@code operation} already declares a header parameter {@code name} (any case). */
+    private static boolean declaresHeader(ObjectNode operation, String name) {
+        if (!(operation.get("parameters") instanceof ArrayNode list)) {
+            return false;
+        }
+        for (JsonNode parameter : list) {
+            if ("header".equals(parameter.path("in").asText())
+                    && name.equalsIgnoreCase(parameter.path("name").asText())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void mergePaths(OpenAPI openApi, String app, Paths paths) {

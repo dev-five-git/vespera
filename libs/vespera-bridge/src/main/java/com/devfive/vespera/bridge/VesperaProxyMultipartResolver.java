@@ -88,6 +88,8 @@ public final class VesperaProxyMultipartResolver implements MultipartResolver {
         private final ObjectProvider<VesperaProxyPathMappings> pathMappings;
         private final ObjectProvider<HandlerMapping> handlerMappings;
         private volatile List<HandlerMapping> ordered;
+        private final MappingFailureLog mappingFailures =
+                new MappingFailureLog("VesperaProxyMultipartResolver");
 
         ProxyRequestMatcher(ObjectProvider<VesperaProxyPathMappings> pathMappings,
                             ObjectProvider<HandlerMapping> handlerMappings) {
@@ -107,7 +109,9 @@ public final class VesperaProxyMultipartResolver implements MultipartResolver {
                     chain = mapping.getHandler(request);
                 } catch (Exception noMatch) {
                     // e.g. 415 / 405 from a partially matching Spring mapping:
-                    // DispatcherServlet's own lookup fails the same way.
+                    // DispatcherServlet's own lookup fails the same way. Any other
+                    // failure is logged once, and the request is not proxied.
+                    mappingFailures.record(mapping, noMatch);
                     return false;
                 }
                 if (chain != null) {

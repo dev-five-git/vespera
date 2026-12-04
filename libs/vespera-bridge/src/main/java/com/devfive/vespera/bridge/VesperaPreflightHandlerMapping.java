@@ -69,6 +69,8 @@ public final class VesperaPreflightHandlerMapping implements HandlerMapping, Ord
     private final ProxyPathPatterns patterns;
     private ApplicationContext context;
     private volatile List<HandlerMapping> others;
+    private final MappingFailureLog mappingFailures =
+            new MappingFailureLog("VesperaPreflightHandlerMapping");
 
     public VesperaPreflightHandlerMapping(VesperaProxyController controller) {
         this(controller, ProxyPathPatterns.defaults());
@@ -140,7 +142,9 @@ public final class VesperaPreflightHandlerMapping implements HandlerMapping, Ord
                 }
             } catch (Exception springOwned) {
                 // A mapping that claims the path but rejects the request
-                // (405, 406, 415 …): Spring answers the actual request.
+                // (405, 406, 415 …): Spring answers the actual request. Any other
+                // failure keeps that answer, but is logged once (never a 500).
+                mappingFailures.record(mapping, springOwned);
                 return true;
             }
             if (found != null) {

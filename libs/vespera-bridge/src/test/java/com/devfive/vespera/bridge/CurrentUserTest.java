@@ -250,6 +250,22 @@ class CurrentUserTest {
         }
     }
 
+    /**
+     * The Everyone group. Its well-known SID (S-1-1-0) resolves on any locale; the
+     * name is only a fallback. {@code null} when neither resolves.
+     */
+    private static UserPrincipal everyonePrincipal() {
+        for (String name : List.of("S-1-1-0", "Everyone")) {
+            try {
+                return FileSystems.getDefault().getUserPrincipalLookupService()
+                        .lookupPrincipalByName(name);
+            } catch (IOException | UnsupportedOperationException unresolvable) {
+                // Try the next name.
+            }
+        }
+        return null;
+    }
+
     @Test
     void aNonPosixTmpdirIsTrustedOnlyWhileItsAclKeepsOtherUsersOut() throws Exception {
         assumeTrue(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows"),
@@ -266,8 +282,8 @@ class CurrentUserTest {
             view.setAcl(List.of(mine));
             assertTrue(CurrentUser.trustedTmpdir(tmp, me), "owned, and only the owner can write");
             // Everyone may add files here: another user could plant or swap the probe.
-            UserPrincipal everyone = FileSystems.getDefault().getUserPrincipalLookupService()
-                    .lookupPrincipalByName("Everyone");
+            UserPrincipal everyone = everyonePrincipal();
+            assumeTrue(everyone != null, "Everyone cannot be resolved on this Windows host");
             AclEntry open = AclEntry.newBuilder()
                     .setType(AclEntryType.ALLOW)
                     .setPrincipal(everyone)

@@ -315,6 +315,25 @@ class VesperaOpenApiMergerTest {
     }
 
     @Test
+    void anOperationThatAlreadyDeclaresTheAppHeaderKeepsItsOwnParameter() {
+        String admin = """
+                {"openapi": "3.1.0", "info": {"title": "Admin", "version": "1.0.0"},
+                  "paths": {"/stats": {"get": {"parameters": [
+                    {"name": "x-app", "in": "header", "description": "the caller's own",
+                     "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "ok"}}}}}}
+                """;
+        OpenAPI doc = new OpenAPI();
+        merger(app -> bytes("_default".equals(app) ? DEFAULT_SPEC : admin),
+                List.of("_default", "admin")).customise(doc);
+
+        List<Parameter> parameters = doc.getPaths().get("/stats").getGet().getParameters();
+        // Case-insensitively the same header: one parameter, the operation's own.
+        assertEquals(1, parameters.size());
+        assertEquals("the caller's own", parameters.get(0).getDescription());
+    }
+
+    @Test
     void repeatedClashesGetNumberedNames() throws Exception {
         OpenAPI doc = new OpenAPI().components(new Components()
                 .addSchemas("Role", new Schema<>().description("java"))
