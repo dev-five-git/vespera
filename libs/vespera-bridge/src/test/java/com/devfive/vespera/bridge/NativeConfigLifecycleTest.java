@@ -43,11 +43,11 @@ class NativeConfigLifecycleTest {
 
     @Test
     void shutdownTimeoutIsClampedInsteadOfOverflowing() {
-        assertEquals(0, VesperaBridge.shutdownTimeoutMillis(java.time.Duration.ofSeconds(-1)));
-        assertEquals(1500, VesperaBridge.shutdownTimeoutMillis(java.time.Duration.ofMillis(1500)));
-        assertEquals(Long.MAX_VALUE, VesperaBridge.shutdownTimeoutMillis(
+        assertEquals(0, VesperaNativeShutdown.timeoutMillis(java.time.Duration.ofSeconds(-1)));
+        assertEquals(1500, VesperaNativeShutdown.timeoutMillis(java.time.Duration.ofMillis(1500)));
+        assertEquals(Long.MAX_VALUE, VesperaNativeShutdown.timeoutMillis(
                 java.time.temporal.ChronoUnit.FOREVER.getDuration()));
-        assertEquals(Long.MAX_VALUE, VesperaBridge.shutdownTimeoutMillis(
+        assertEquals(Long.MAX_VALUE, VesperaNativeShutdown.timeoutMillis(
                 java.time.Duration.ofSeconds(Long.MAX_VALUE / 1000 + 1)));
     }
 

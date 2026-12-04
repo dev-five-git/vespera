@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.lang.reflect.Field;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -369,6 +370,51 @@ class VesperaBridgeInitTest {
             } else {
                 System.setProperty(property, previous);
             }
+        }
+    }
+
+    @Test
+    void aRetryAfterAFailedVerifyNamesTheOriginalMismatch() throws Exception {
+        Field nativeField = VesperaBridge.class.getDeclaredField("nativeLoaded");
+        Field loadedField = VesperaBridge.class.getDeclaredField("loaded");
+        Field nameField = VesperaBridge.class.getDeclaredField("loadedLibraryName");
+        Field failureField = VesperaBridge.class.getDeclaredField("loadFailure");
+        nativeField.setAccessible(true);
+        loadedField.setAccessible(true);
+        nameField.setAccessible(true);
+        failureField.setAccessible(true);
+        boolean prevNative = nativeField.getBoolean(null);
+        boolean prevLoaded = loadedField.getBoolean(null);
+        Object prevName = nameField.get(null);
+        Object prevFailure = failureField.get(null);
+        try {
+            nativeField.setBoolean(null, false);
+            loadedField.setBoolean(null, false);
+            nameField.set(null, null);
+            failureField.set(null, null);
+            VesperaNativeLoader.NativeLibraryLoader loader = name -> { };
+            IllegalStateException mismatch =
+                    new IllegalStateException("native 1.2 does not match the jar 1.3");
+
+            // The name is recorded before the version check, so the first attempt fails there.
+            IllegalStateException first = assertThrows(IllegalStateException.class,
+                    () -> VesperaBridge.initWith("libA", loader, loader, () -> {
+                        throw mismatch;
+                    }));
+            assertSame(mismatch, first);
+
+            // A retry of the same library reports the original mismatch, not a generic message.
+            IllegalStateException retry = assertThrows(IllegalStateException.class,
+                    () -> VesperaBridge.initWith("libA", loader, loader, () -> { }));
+            assertTrue(retry.getMessage().contains("native 1.2 does not match the jar 1.3"),
+                    retry.getMessage());
+            assertTrue(retry.getMessage().contains("restart the JVM"), retry.getMessage());
+            assertSame(mismatch, retry.getCause());
+        } finally {
+            nativeField.setBoolean(null, prevNative);
+            loadedField.setBoolean(null, prevLoaded);
+            nameField.set(null, prevName);
+            failureField.set(null, prevFailure);
         }
     }
 }
