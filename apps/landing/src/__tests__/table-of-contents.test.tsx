@@ -61,7 +61,9 @@ function addHeading(id: string) {
 function Values() {
   const { contents } = useTableOfContents()
   return (
-    <span>{contents.map((content) => content.value).join(',') || 'none'}</span>
+    <span data-testid="contents">
+      {contents.map((content) => content.value).join(',') || 'none'}
+    </span>
   )
 }
 
@@ -73,6 +75,37 @@ function tree(pathname: string) {
       </TableOfContentsProvider>
     </PathnameContext.Provider>
   )
+}
+
+function Highlight() {
+  const { highlightedContent } = useTableOfContents()
+  return (
+    <span data-testid="highlight">{highlightedContent?.value ?? 'none'}</span>
+  )
+}
+
+function treeWithHighlight(pathname: string) {
+  return (
+    <PathnameContext.Provider value={pathname}>
+      <TableOfContentsProvider>
+        <Values />
+        <Highlight />
+      </TableOfContentsProvider>
+    </PathnameContext.Provider>
+  )
+}
+
+function deliver(
+  observer: FakeIntersectionObserver | undefined,
+  target: Element,
+  isIntersecting: boolean,
+) {
+  act(() => {
+    observer?.callback(
+      [{ target, isIntersecting } as unknown as IntersectionObserverEntry],
+      observer as unknown as IntersectionObserver,
+    )
+  })
 }
 
 describe('TableOfContentsProvider across navigation', () => {
@@ -110,5 +143,37 @@ describe('TableOfContentsProvider across navigation', () => {
     })
 
     expect(getByText('none')).toBeTruthy()
+  })
+
+  it('lists and highlights a heading whose id a previous page also had', () => {
+    const heading = addHeading('shared-h')
+    const { rerender, getByTestId } = render(treeWithHighlight('/a'))
+    const previous = FakeIntersectionObserver.instances.at(-1)
+
+    rerender(treeWithHighlight('/b'))
+    const current = FakeIntersectionObserver.instances.at(-1)
+    expect(current).not.toBe(previous)
+
+    // A callback queued on the replaced observer arrives after the navigation.
+    deliver(previous, heading, true)
+    deliver(current, heading, true)
+
+    expect(getByTestId('contents').textContent?.trim()).toBe('shared-h')
+    expect(getByTestId('highlight').textContent).toBe('shared-h')
+  })
+
+  it('keeps the current heading highlighted when a stale callback reports it leaving', () => {
+    const heading = addHeading('shared-h')
+    const { rerender, getByTestId } = render(treeWithHighlight('/a'))
+    const previous = FakeIntersectionObserver.instances.at(-1)
+
+    rerender(treeWithHighlight('/b'))
+    const current = FakeIntersectionObserver.instances.at(-1)
+
+    deliver(current, heading, true)
+    expect(getByTestId('highlight').textContent).toBe('shared-h')
+
+    deliver(previous, heading, false)
+    expect(getByTestId('highlight').textContent).toBe('shared-h')
   })
 })
