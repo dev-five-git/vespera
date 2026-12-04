@@ -39,6 +39,16 @@ class UserDirectoryNameTest {
     }
 
     @Test
+    void aPristineNameLookingDigestSuffixedIsDigestedSoItCannotCollideWithAChangedName() {
+        // "john smith" is digested to "john_smith-32ddaf65"; the pristine name must not take that spot.
+        assertEquals("john_smith-32ddaf65-88169ab5", UserDirectoryName.of("john_smith-32ddaf65"));
+        assertNotEquals(UserDirectoryName.of("john smith"), UserDirectoryName.of("john_smith-32ddaf65"));
+        // The blank fallback is "user-" + the digest of "" (e3b0c442); a pristine name with that suffix must differ.
+        assertNotEquals(UserDirectoryName.of(""), UserDirectoryName.of("user-e3b0c442"));
+        assertEquals("svc-app_1.x", UserDirectoryName.of("svc-app_1.x"), "a plain name without the suffix stays");
+    }
+
+    @Test
     void differentNonAsciiNamesGetDistinctDirectories() {
         assertEquals("__-1eb7da6d", UserDirectoryName.of("한국"));
         assertEquals("__-e6e77b83", UserDirectoryName.of("이상"));
