@@ -718,13 +718,17 @@ impl ModuleScope {
 
     /// The crate-wide path of `name`, named in `ns`, when this module (at
     /// `module_path`) imports it or defines it in that namespace. A local
-    /// definition in `ns` beats an import whose readable target does not
-    /// define `name` there (`use super::Status;` a struct beside a local
-    /// `fn Status`, R89-SM3-L1).
+    /// definition in `ns` beats an import whose target does not define `name`
+    /// there, or whose target cannot be read: an explicit import and a local
+    /// item never share a namespace in valid Rust (E0255), so such an import
+    /// is the other namespace's item (`use super::Status;` a struct beside a
+    /// local `fn Status`, R89-SM3-L1; `use other_crate::Foo;` a braced struct
+    /// beside a local `fn Foo`, R92-SM3-L1). Glob imports are not in
+    /// `imports`, so a local item already beats them.
     fn lookup(&self, name: &str, module_path: &[String], ns: Namespace) -> Option<Vec<String>> {
         let local = self.defines(name, ns);
         if let Some(import) = self.import_in(name, ns)
-            && !(local && import_namespace::target_defines(import, ns) == Some(false))
+            && (!local || import_namespace::target_defines(import, ns) == Some(true))
         {
             return Some(import.clone());
         }
@@ -979,3 +983,5 @@ mod tests_round71;
 mod tests_round72;
 #[cfg(test)]
 mod tests_round87;
+#[cfg(test)]
+mod tests_round92;
