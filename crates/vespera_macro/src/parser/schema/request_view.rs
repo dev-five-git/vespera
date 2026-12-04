@@ -28,8 +28,10 @@
 //!   `skip_serializing_if` field without `default` (optional on output,
 //!   required on input), or an `Option` field without `skip_serializing_if`
 //!   (always written, as `null` when `None`, so required on output; optional
-//!   on input) or with `skip_serializing_if = "Option::is_none"` (never
-//!   `null` on output; nullable on input),
+//!   on input, unless a custom deserializer reads it: serde then requires it
+//!   on input too, see `field_codec_differs`) or with
+//!   `skip_serializing_if = "Option::is_none"` (never `null` on output;
+//!   nullable on input),
 //! - a tuple position is skipped / custom-converted on one side only, or a
 //!   tuple of two or more fields has a `#[serde(default)]` position (or
 //!   container `default`): trailing items may be omitted, or a
@@ -50,7 +52,9 @@
 //!   `Box` / `Arc` / `Rc` / `Cow` / `&`, like the schema builder sees it,
 //! - an enum variant is aliased, is the `#[serde(other)]` catch-all, or has
 //!   a one-sided variant-level `serialize_with` / `deserialize_with`, or is
-//!   an adjacently tagged `Option` newtype (its content key may be omitted),
+//!   an adjacently tagged `Option` newtype without a variant-level
+//!   `deserialize_with` and not skipped on input (its content key may be
+//!   omitted),
 //!
 //! or (transitively) when it names a type whose request view differs: a
 //! `CreateOrder { items: Vec<LineItem> }` references `LineItemInput` from
