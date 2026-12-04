@@ -514,17 +514,54 @@ fn serde_accepts_duplicate_aliases() {
     assert!(serde_json::from_str::<A>(r#"{"userId":1,"a":2,"b":3}"#).is_err());
 }
 
-/// Whether `value` is one of the JSON types `kind` names (only the ones the
-/// request view emits for the structs of [`request_schema_accepts_a_key_an_earlier_member_took`]).
+/// Whether `value` is one of the JSON types `kind` names. An unknown kind
+/// panics: a silent `false` would make a `!accepts(..)` assertion pass
+/// vacuously against a schema whose type this helper does not know.
 fn is_kind(kind: &str, value: &serde_json::Value) -> bool {
-    [
-        ("integer", value.is_u64() || value.is_i64()),
-        ("string", value.is_string()),
-        ("null", value.is_null()),
-        ("object", value.is_object()),
-    ]
-    .iter()
-    .any(|(name, matches)| *name == kind && *matches)
+    match kind {
+        "integer" => {
+            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        "object" => value.is_object(),
+        other => panic!("is_kind: unknown JSON Schema type `{other}`"),
+    }
+}
+
+/// R92-PS3B-L1: every kind `is_kind` knows accepts a matching value and
+/// refuses a mismatched one; `integer` refuses a fractional number.
+#[test]
+fn is_kind_pins_each_json_type() {
+    use serde_json::json;
+    let cases = [
+        ("integer", json!(3), json!(3.5)),
+        ("number", json!(3.5), json!("3.5")),
+        ("string", json!("s"), json!(1)),
+        ("boolean", json!(true), json!(0)),
+        ("array", json!([1]), json!({})),
+        ("null", json!(null), json!("")),
+        ("object", json!({}), json!([])),
+    ];
+    for (kind, matching, mismatched) in cases {
+        assert!(is_kind(kind, &matching), "{kind} must accept {matching}");
+        assert!(
+            !is_kind(kind, &mismatched),
+            "{kind} must refuse {mismatched}"
+        );
+    }
+    assert!(is_kind("integer", &json!(-7)));
+    assert!(is_kind("integer", &json!(3.0)));
+    assert!(!is_kind("integer", &json!(1.5)));
+}
+
+#[test]
+#[should_panic(expected = "unknown JSON Schema type `bogus`")]
+fn is_kind_panics_on_an_unknown_kind() {
+    is_kind("bogus", &serde_json::json!(1));
 }
 
 /// Whether `value` is valid under `schema`, for the JSON Schema keywords the
