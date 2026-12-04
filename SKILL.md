@@ -813,7 +813,7 @@ Generate `Multipart` structs from existing multipart request types:
 ```rust
 use vespera::multipart::{FieldData, TypedMultipart};
 use vespera::{Multipart, Schema};
-use tempfile::NamedTempFile;
+use vespera::tempfile::NamedTempFile;
 
 // Base multipart struct (manually defined)
 #[derive(Multipart, Schema)]
