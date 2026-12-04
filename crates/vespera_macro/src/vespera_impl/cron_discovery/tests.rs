@@ -616,11 +616,12 @@ fn scan_recovers_unexpanded_jobs_from_the_module_tree() {
 /// the result is exactly the stored jobs. (Whether a file was parsed is not
 /// observable here, so the claim is limited to the resulting jobs.)
 #[rstest]
-#[case::no_cron_anywhere(&[("lib.rs", "mod a;"), ("a.rs", "pub fn a() {}")], false)]
-#[case::all_in_storage(&[("lib.rs", "mod a;"), ("a.rs", r#"#[cron("1 * * * * *")] pub async fn a() {}"#)], true)]
+#[case::no_cron_anywhere(&[("lib.rs", "mod a;"), ("a.rs", "pub fn a() {}")], false, &[])]
+#[case::all_in_storage(&[("lib.rs", "mod a;"), ("a.rs", r#"#[cron("1 * * * * *")] pub async fn a() {}"#)], true, &[("a", "a", "0 0 0 * * *")])]
 fn scan_adds_nothing_without_unexpanded_candidates(
     #[case] files: &[(&str, &str)],
     #[case] store_a: bool,
+    #[case] expected: &[(&str, &str, &str)],
 ) {
     let krate = crate_with(files);
     let src = krate.path().join("src");
@@ -629,7 +630,7 @@ fn scan_adds_nothing_without_unexpanded_candidates(
         .into_iter()
         .collect();
     let jobs = discover(&storage, Some(&src), None);
-    assert_eq!(jobs.len(), storage.len());
+    assert_eq!(summary(&jobs), rows(expected));
 }
 
 /// Only the module tree holding the `vespera!` call site contributes.
