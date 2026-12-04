@@ -202,6 +202,13 @@ impl MultipartForm {
     #[must_use]
     pub fn add_part(mut self, name: &str, part: Part) -> Self {
         assert_quotable("field name", name);
+        assert!(
+            !part
+                .bytes
+                .windows(MULTIPART_BOUNDARY.len())
+                .any(|window| window == MULTIPART_BOUNDARY.as_bytes()),
+            "multipart part {name:?} must not contain the boundary {MULTIPART_BOUNDARY:?}",
+        );
         self.parts.push((name.to_owned(), part));
         self
     }
@@ -289,6 +296,13 @@ mod tests {
     #[should_panic(expected = "multipart file name")]
     fn multipart_file_name_with_a_line_break_is_rejected() {
         let _ = Part::bytes("x").file_name("a\r\nb");
+    }
+
+    #[test]
+    #[should_panic(expected = "must not contain the boundary")]
+    fn multipart_part_containing_the_boundary_is_rejected() {
+        let payload = format!("x\r\n--{MULTIPART_BOUNDARY}\r\ny");
+        let _ = MultipartForm::new().add_part("f", Part::bytes(payload));
     }
 
     #[test]
