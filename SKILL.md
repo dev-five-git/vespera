@@ -325,7 +325,8 @@ vespera!(
   a scope no flow of that `oauth2` scheme declares.
 - Runtime (feature `inprocess`): `principal.require_scopes(&["read:users"])?`
   → `403` + `WWW-Authenticate: Bearer error="insufficient_scope", scope="read:users"`
-  (the `scope` parameter lists the required scopes, RFC 6750 §3).
+  (the `scope` parameter lists the required scopes the principal lacks, in
+  the order passed; scopes it already holds are left out).
 
 ---
 

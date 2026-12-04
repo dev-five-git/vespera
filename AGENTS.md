@@ -494,7 +494,7 @@ props only.
 | Macro compile-fail diagnostics | `crates/vespera_macro/tests/ui/` + `crates/vespera/tests/ui/` (trybuild, `trybuild_diagnostics.rs`; regenerate `.stderr` with `TRYBUILD=overwrite`, then review) |
 | Wire parser fuzzing | `fuzz/` (cargo-fuzz, own workspace: `wire_dispatch`, differential `wire_header_parse` vs the serde twin); Java: `WireHeaderReaderFuzzTest` (seeded) |
 | GraalVM metadata ↔ JNI lookups | `libs/vespera-bridge/src/test/java/com/devfive/vespera/bridge/NativeImageMetadataTest.java` (reads `crates/vespera_jni/src`: every `CachedMethod::resolve` / `call_method` / `throw_new` / `jni_str!` class must be in `jni-config.json`; any other JNI lookup API call fails until an extraction rule covers it; pins the audited `jni` crate version — on a bump re-trace with `-agentlib:native-image-agent` over the demo-app E2E suite) |
-| Validated/422 contract | `crates/vespera/tests/validated_extractor.rs`, `crates/vespera/tests/jni_validation.rs` | Envelope built via `#[derive(Serialize)]` structs (not `serde_json::json!`); exact bytes locked by `insta::assert_snapshot!` in `validated_extractor.rs` |
+| Validated/422 contract | `crates/vespera/tests/validated_extractor.rs`, `crates/vespera/tests/jni_validation.rs`: envelope built via `#[derive(Serialize)]` structs (not `serde_json::json!`); exact bytes locked by `insta::assert_snapshot!` in `validated_extractor.rs` |
 | Core unit tests | `crates/vespera_core/src/**` inline `#[cfg(test)]` |
 | JNI end-to-end | `examples/rust-jni-demo` (Rust + Java + Gradle); WebFlux: `java/demo-reactive-app` (`ReactiveProxyE2ETest`, real cdylib, no servlet API) |
 | Front tests | `apps/landing/src/__tests__/` (`bun test` + `bun-test-env-dom`) |
