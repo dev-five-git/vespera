@@ -250,10 +250,32 @@ fn is_built_bin_entry(manifest_dir: &Path, file: &Path, entry: &str) -> bool {
     let Some(bin) = crate_var("CARGO_BIN_NAME") else {
         return false;
     };
+    let bin_dir = manifest_dir.join("src").join("bin");
     manifest_bin_path(manifest_dir, &bin).map_or_else(
         || entry.strip_suffix(".rs").unwrap_or(entry) == bin,
-        |path| same_path(&manifest_dir.join(path), file),
+        |path| {
+            // The declared file itself, or any file of the declared entry
+            // (`src/bin/tool/main.rs` roots `src/bin/tool/helper.rs` too).
+            let declared = manifest_dir.join(&path);
+            same_path(&declared, file)
+                || declared
+                    .strip_prefix(&bin_dir)
+                    .ok()
+                    .and_then(|rest| rest.components().next())
+                    .is_some_and(|first| same_path(&bin_dir.join(first), &bin_dir.join(entry)))
+        },
     )
+}
+
+/// Whether `line` (trimmed, starting with `[`) is the `[[bin]]` array-of-tables
+/// header. A trailing `# comment` is not part of it, and TOML allows spaces
+/// inside the brackets (`[[ bin ]]`).
+fn is_bin_table_header(line: &str) -> bool {
+    let header = line.split('#').next().unwrap_or_default().trim();
+    header
+        .strip_prefix("[[")
+        .and_then(|rest| rest.strip_suffix("]]"))
+        .is_some_and(|name| name.trim() == "bin")
 }
 
 /// The `path` of the `[[bin]]` table named `bin` in `manifest_dir/Cargo.toml`,
@@ -266,7 +288,7 @@ fn manifest_bin_path(manifest_dir: &Path, bin: &str) -> Option<String> {
     for line in manifest.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_bin = line == "[[bin]]";
+            in_bin = is_bin_table_header(line);
             if in_bin {
                 bins.push((None, None));
             }
@@ -760,6 +782,24 @@ mod tests {
         "src/main.rs",
         "crate::bin::tool"
     )]
+    // R88-SMB1-L1: a trailing comment or inner spaces do not change the
+    // `[[bin]]` table header (both are valid TOML).
+    #[case::bin_header_with_comment(
+        "[[bin]] # cli\nname = \"tool-cli\"\npath = \"src/bin/tool.rs\"\n",
+        "tool-cli",
+        "src/bin/tool.rs",
+        "src/bin",
+        "src/bin/tool.rs",
+        "crate"
+    )]
+    #[case::bin_header_with_inner_spaces(
+        "[[ bin ]]\nname = \"tool-cli\"\npath = \"src/bin/tool.rs\"\n",
+        "tool-cli",
+        "src/bin/tool.rs",
+        "src/bin",
+        "src/bin/tool.rs",
+        "crate"
+    )]
     fn manifest_named_bin_entries(
         #[case] manifest: &str,
         #[case] bin: &str,
@@ -782,6 +822,39 @@ mod tests {
             "{layout:?}"
         );
         assert_eq!(layout.module_path_of(&file).join("::"), module);
+    }
+
+    /// R88-SMB1-L2: a multi-file renamed binary (`path = "src/bin/tool/main.rs"`)
+    /// roots every file of its directory, not only the call site named by the
+    /// manifest. Outside rustc, its helper is `crate::helper` of that root.
+    #[test]
+    fn multi_file_renamed_bin_helper() {
+        let dir = TempDir::new().unwrap();
+        let files = [
+            (
+                "Cargo.toml",
+                "[[bin]]\nname = \"tool-cli\"\npath = \"src/bin/tool/main.rs\"\n",
+            ),
+            ("src/bin/tool/main.rs", ""),
+            ("src/bin/tool/helper.rs", ""),
+        ];
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", "tool-cli");
+        let file = dir.path().join("src/bin/tool/helper.rs");
+        let layout = layout_for(dir.path(), Some(&file));
+        assert!(
+            same_path(&layout.module_dir, &dir.path().join("src/bin/tool")),
+            "{layout:?}"
+        );
+        assert!(
+            same_path(&layout.roots[0], &dir.path().join("src/bin/tool/main.rs")),
+            "{layout:?}"
+        );
+        assert_eq!(layout.module_path_of(&file).join("::"), "crate::helper");
     }
 
     /// A cwd-relative call-site path (what rustc reports for workspace
