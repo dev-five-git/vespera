@@ -138,7 +138,7 @@ Out of the box the autoconfigure module wires up:
 | Concern | Default | Override |
 |---|---|---|
 | **App selection** | Read `X-Vespera-App` request header; absent → default app. **Client-controlled — restrict it with `vespera.bridge.exposed-apps`** (see [Multi-app routing → Security](#security-the-app-header-is-client-controlled)) | Properties `vespera.bridge.app-header` / `vespera.bridge.exposed-apps`, or custom [`AppNameResolver`](src/main/java/com/devfive/vespera/bridge/AppNameResolver.java) bean |
-| **Dispatch mode** | [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) since 0.2.0 — picks per request: a request whose `Accept` asks for an event stream / NDJSON streams first (`STREAMING`); otherwise [`DIRECT`](src/main/java/com/devfive/vespera/bridge/DispatchMode.java) (pooled direct buffers, no JNI array copies) for small/bodyless safe requests (GET/HEAD/OPTIONS with Content-Length ≤ 1 MiB, or provably bodyless — a chunked or still-open HTTP/2 GET streams) ~2.2 µs (response-only `STREAMING` on a virtual thread); `SYNC` (heap-buffered) for small unsafe requests (POST/PUT/PATCH/DELETE ≤ 256 KiB) ~3.2 µs; `BIDIRECTIONAL_STREAMING` for the rest ~24.1 µs | Property `vespera.bridge.dispatch-mode: bidirectional-streaming` (opt out, restore pre-0.2.0 default), or custom [`DispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/DispatchModeResolver.java) bean |
+| **Dispatch mode** | [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) since 0.2.0 — picks per request: a request whose `Accept` asks for an event stream / NDJSON streams (`STREAMING` when it is bodyless or fits the SYNC gate, else `BIDIRECTIONAL_STREAMING`); otherwise [`DIRECT`](src/main/java/com/devfive/vespera/bridge/DispatchMode.java) (pooled direct buffers, no JNI array copies) for small/bodyless safe requests (GET/HEAD/OPTIONS with Content-Length ≤ 1 MiB, or provably bodyless — a chunked or still-open HTTP/2 GET streams) ~2.2 µs (response-only `STREAMING` on a virtual thread); `SYNC` (heap-buffered) for small unsafe requests (POST/PUT/PATCH/DELETE ≤ 256 KiB) ~3.2 µs; `BIDIRECTIONAL_STREAMING` for the rest ~24.1 µs | Property `vespera.bridge.dispatch-mode: bidirectional-streaming` (opt out, restore pre-0.2.0 default), or custom [`DispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/DispatchModeResolver.java) bean |
 | **URL pattern** | Single `@RequestMapping("/**")` catch-all — every vespera router URL exactly mirrors the published OpenAPI path | Properties `vespera.bridge.include-patterns` / `vespera.bridge.exclude-patterns` (see [Proxied paths](#proxied-paths-include--exclude-patterns)), or `vespera.bridge.controller-enabled: false` and your own controller |
 | **Body handling** | Servlet `InputStream` straight through to Rust (no buffering) for `BIDIRECTIONAL_STREAMING`; read fully (capped by `max-buffered-request-bytes`) for `SYNC` / `ASYNC` / `DIRECT` / response-only `STREAMING` | (encoded by the chosen `DispatchMode`) |
 | **Programmatic client** | A [`VesperaClient`](src/main/java/com/devfive/vespera/bridge/VesperaClient.java) bean for the default app (see [Programmatic client](#programmatic-client-vesperaclient)), also with `controller-enabled: false` and in non-web applications (`spring.main.web-application-type=none`) | Your own `VesperaClient` bean (e.g. `VesperaClient.create().forApp("admin")`) |
@@ -424,10 +424,13 @@ completing thread instead of being dropped.
 
 An executor that **silently drops** a task (a `ThreadPoolExecutor` with
 `DiscardPolicy` / `DiscardOldestPolicy`) never builds the completed response,
-so such a completion is answered only by Spring's async timeout (a `503` saying the dispatch timed
-out). The request's end returns its admitted permit, so later requests are not
-refused, but the discarded response is never delivered; prefer `AbortPolicy`
-or `CallerRunsPolicy` on the wrapped pool.
+so such a completion is answered only by Spring's async timeout (a `503` saying the dispatch
+timed out). That relies on a finite `spring.mvc.async.request-timeout`: the timeout ends the
+request and returns its admitted permit, so later requests are not refused. With no timeout
+(`spring.mvc.async.request-timeout=-1`) nothing ends the discarded request, the request hangs,
+and its permit stays held, so repeated discards fill the admission gate and later requests get
+`503`. Either way the discarded response is never delivered; prefer `AbortPolicy` or
+`CallerRunsPolicy` on the wrapped pool.
 
 A plain `Executor` bean under that name is still accepted, but then Boot does
 not create `applicationTaskExecutor`.
@@ -1068,7 +1071,7 @@ class UserService(private val vespera: VesperaClient) {
 
 The Java client API carries [JSpecify](https://jspecify.dev) nullability
 annotations (`@NullMarked` + `@Nullable`, compile-only), so Kotlin sees
-`response.header("x")` / `contentType()` / `appName()` as `String?` and
+`response.header("x")` / `contentType()` and `client.appName()` as `String?` and
 everything else as non-null instead of platform types.
 
 The DIRECT pooled-buffer path stays a proxy optimisation (its per-thread
@@ -1350,7 +1353,7 @@ WebFlux is unaffected: it only parses multipart data when something calls `excha
 `@RequestMapping("/**")` catches every HTTP request, regardless of method or content type, and:
 
 1. Collects all incoming headers (lowercased keys), minus hop-by-hop headers and the app-selection header.
-2. Asks the configured `DispatchModeResolver` which mode serves this request (default since 0.2.0: `SmartDispatchModeResolver` — DIRECT for small/bodyless safe requests, SYNC for small unsafe requests, BIDIRECTIONAL_STREAMING for everything else; opt out with `vespera.bridge.dispatch-mode=bidirectional-streaming`).
+2. Asks the configured `DispatchModeResolver` which mode serves this request (default since 0.2.0: `SmartDispatchModeResolver` — an event-stream / NDJSON `Accept` streams (`STREAMING`, or `BIDIRECTIONAL_STREAMING` over the SYNC gate), DIRECT for small/bodyless safe requests, SYNC for small unsafe requests, BIDIRECTIONAL_STREAMING for everything else; opt out with `vespera.bridge.dispatch-mode=bidirectional-streaming`).
 3. For `SYNC` / `ASYNC` / `STREAMING` / `DIRECT` modes the body is read into `byte[]` first (provably bodyless requests — `Content-Length: 0`, or a safe `GET` / `HEAD` / `OPTIONS` without `Content-Length` and `Transfer-Encoding` (HTTP/1.x; on HTTP/2 when the stream already ended), e.g. the small safe GETs the SmartDispatch resolver routes through DIRECT — skip the read and reuse a shared empty array), then encoded via `VesperaBridge.encodeRequest(...)` and dispatched through the matching native method.
    - **Form bodies consumed by Spring.** Spring's `FormContentFilter` (PUT/PATCH/DELETE) and any earlier `getParameter()` call (e.g. Spring Security's `CsrfFilter`, POST) drain an `application/x-www-form-urlencoded` body into request parameters before the proxy runs. When the stream comes back empty/short, the proxy rebuilds the body from `getParameterMap()` minus the query-string parameters (re-encoded in the charset it was decoded with) and forwards the matching `Content-Length`, so a Rust `Form<T>` extractor still sees every field. Form requests a resolver routes to `BIDIRECTIONAL_STREAMING` are served as `STREAMING` (request buffered, response streamed) for the same reason. `FormContentFilter` itself is left enabled for the host app. Values are grouped per name (`a=1&b=2&a=3` arrives as `a=1&a=3&b=2`).
 4. Buffered responses are parsed straight from the wire response via the allocation-lean `WireHeaderReader` (status + headers); the `Content-Type` header is carried verbatim for **every** content type, so no text/binary branching is needed. `SYNC`, `STREAMING` and `DIRECT` write status/headers and body straight to the servlet response. `ASYNC` returns a `DeferredResult<ResponseEntity<?>>` whose body is a zero-copy `InputStreamResource` view of the wire tail (no body object for `HEAD` or a no-body status), written byte for byte by `VesperaAsyncResponseBodyAdvice`.

@@ -906,16 +906,10 @@ final class WireHeaderReader {
             int b = byteAt(pos++);
             switch (b) {
                 case '"' -> {
-                    // Skip a nested string so its braces/brackets don't count.
-                    while (pos < end) {
-                        int x = byteAt(pos++);
-                        if (x == '"') {
-                            break;
-                        }
-                        if (x == '\\' && pos < end) {
-                            pos++;
-                        }
-                    }
+                    // Skip a nested string so its braces/brackets don't count;
+                    // an unterminated one is reported as such, not as a container.
+                    pos--;
+                    skipStringRaw();
                 }
                 case '{', '[' -> depth++;
                 case '}', ']' -> {

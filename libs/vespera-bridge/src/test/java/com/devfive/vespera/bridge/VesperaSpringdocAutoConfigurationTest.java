@@ -9,6 +9,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.SpringApplication;
@@ -40,12 +42,19 @@ class VesperaSpringdocAutoConfigurationTest {
             + "\"paths\":{\"/stats\":{\"get\":{\"operationId\":\"adminStats\","
             + "\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}";
 
+    /** The spec path the fake source was asked for, per app, via the springdoc properties mapping. */
+    static final List<String> REQUESTED_SPEC_PATHS = new CopyOnWriteArrayList<>();
+
     @SpringBootConfiguration
     @EnableAutoConfiguration
     static class App {
         @Bean
-        VesperaOpenApiSource fakeVesperaSpec() {
-            return app -> ("admin".equals(app) ? ADMIN_SPEC : DEFAULT_SPEC).getBytes(StandardCharsets.UTF_8);
+        VesperaOpenApiSource fakeVesperaSpec(VesperaBridgeProperties props) {
+            VesperaSpringdocProperties springdoc = props.getSpringdoc();
+            return app -> {
+                REQUESTED_SPEC_PATHS.add(springdoc.specPathFor(app));
+                return ("admin".equals(app) ? ADMIN_SPEC : DEFAULT_SPEC).getBytes(StandardCharsets.UTF_8);
+            };
         }
 
         @Bean
@@ -179,10 +188,12 @@ class VesperaSpringdocAutoConfigurationTest {
     @Test
     void anUnbracketedSpecPathKeyThatSharesAnAppNameIsWarnedAboutOnce(CapturedOutput output) throws Exception {
         // `spec-paths.default` is the bound form of `_default` (and of an app named default).
+        REQUESTED_SPEC_PATHS.clear();
         try (ConfigurableApplicationContext ctx = start("--vespera.bridge.springdoc.apps=_default,default",
                 "--vespera.bridge.springdoc.spec-paths.default=/root.json")) {
             assertEquals(200, get(ctx, "/v3/api-docs/vespera/default").statusCode());
         }
+        assertTrue(REQUESTED_SPEC_PATHS.contains("/root.json"), REQUESTED_SPEC_PATHS::toString);
         String out = output.getAll();
         assertEquals(1, out.split("is the bound form of apps", -1).length - 1, out);
         assertTrue(out.contains("[_default, default]"), out);

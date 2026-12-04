@@ -137,11 +137,11 @@ class WireHeaderReaderBranchTest {
     }
 
     @Test
-    void skippedNestedStringEndingInEscapeReportsUnterminatedContainer() {
+    void skippedNestedStringEndingInEscapeReportsUnterminatedString() {
         String json = "{\"unknown\":{\"x\":\"abc\\";
         assertDecodeFailure(
                 json,
-                "wire header JSON: unterminated container at offset " + json.length());
+                "wire header JSON: unterminated string at offset " + json.length());
     }
 
     private static final String HEADER_VALUE_PREFIX = "{\"headers\":{\"k\":\"";
