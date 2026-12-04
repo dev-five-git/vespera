@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use syn::Item;
 
-use super::path_variants::{definite_path, path_variants};
+use super::path_variants::path_variants;
 use super::{attrs_test_only, lexical, same_spelling_key};
 use crate::schema_macro::file_cache;
 
@@ -123,21 +123,30 @@ impl Collector {
             let Item::Mod(module) = item else { continue };
             let name = syn::ext::IdentExt::unraw(&module.ident).to_string();
             let gated = within_gated || attrs_test_only(&module.attrs);
-            let path = definite_path(&module.attrs);
             match &module.content {
+                // One block per variant, as module_tree declares one per
+                // variant: an undecided `cfg_attr` path loads the inline
+                // block's children from its arm's directory (R81-MR1-L2)
+                // and from the module's own name's directory otherwise.
                 Some((_, nested)) => {
-                    let id = self.blocks;
-                    self.blocks += 1;
-                    if path.is_some() {
-                        self.path_blocks.push(PathBlock { id, gated });
+                    for variant in path_variants(&module.attrs) {
+                        let id = self.blocks;
+                        self.blocks += 1;
+                        let variant_gated = gated || variant.test_only;
+                        if variant.path.is_some() {
+                            self.path_blocks.push(PathBlock {
+                                id,
+                                gated: variant_gated,
+                            });
+                        }
+                        inline.push(Block {
+                            id,
+                            file_relative: inline.is_empty() && variant.path.is_some(),
+                            dir: variant.path.unwrap_or_else(|| name.clone()),
+                        });
+                        self.items(nested, inline, variant_gated);
+                        inline.pop();
                     }
-                    inline.push(Block {
-                        id,
-                        file_relative: inline.is_empty() && path.is_some(),
-                        dir: path.unwrap_or(name),
-                    });
-                    self.items(nested, inline, gated);
-                    inline.pop();
                 }
                 // One declaration per variant: an undecided `cfg_attr` path
                 // also keeps the file under the module's own name (R71-MR1-L1).

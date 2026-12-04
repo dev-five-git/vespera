@@ -139,9 +139,10 @@ pub async fn sleep(Path((key, ms)): Path<(String, u64)>) -> &'static str {
 
 /// A `text/plain; charset=utf-8` stream of `chunks` 1 KiB chunks (at most
 /// [`MAX_DRIP_CHUNKS`]), one every `ms` milliseconds (at most 1 s).  Counts a
-/// run of `key` when the last chunk was produced, or `"<key>:dropped"` when
-/// the body is dropped before — the client went away and the proxy's write
-/// failed.
+/// run of `key` when the last chunk was produced (an empty drip, `chunks = 0`,
+/// is a finished run: it is counted when its stream ends, with no chunk), or
+/// `"<key>:dropped"` when the body is dropped before — the client went away
+/// and the proxy's write failed.
 #[allow(clippy::unused_async)]
 #[vespera::route(get, path = "/drip/{key}/{chunks}/{ms}", tags = ["diag"])]
 pub async fn drip(Path((key, chunks, ms)): Path<(String, u64, u64)>) -> Response {
