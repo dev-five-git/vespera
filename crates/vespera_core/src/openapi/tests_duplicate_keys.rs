@@ -48,7 +48,7 @@ fn paths_refuse_a_repeated_key(#[case] paths: String, #[case] key: &str) {
 #[test]
 fn callback_path_item_refuses_a_repeated_method() {
     let json = format!(
-        r#"{{"/users":{{"post":{{"responses":{{"200":{{"description":"ok"}}}},"callbacks":{{"cb":{{"{{$url}}":{PATH_ITEM_REPEATED_GET}}}}}}}}}"#
+        r#"{{"/users":{{"post":{{"responses":{{"200":{{"description":"ok"}}}},"callbacks":{{"cb":{{"{{$url}}":{PATH_ITEM_REPEATED_GET}}}}}}}}}}}"#
     );
     let error =
         load_document(&document_with_paths(&json)).expect_err("a repeated key must be refused");
