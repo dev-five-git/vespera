@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::file_utils::normalize_path_key;
+use crate::schema_macro::file_cache;
 
 /// Whether `left` and `right` name the same file (see [`path_key`]).
 pub fn same_path(left: &Path, right: &Path) -> bool {
@@ -36,19 +37,28 @@ pub fn is_built_bin_entry(manifest_dir: &Path, file: &Path, entry: &str) -> bool
     };
     let bin_dir = manifest_dir.join("src").join("bin");
     manifest_bin_path(manifest_dir, &bin).map_or_else(
-        || entry.strip_suffix(".rs").unwrap_or(entry) == bin,
+        || bin_entry_stem(entry) == bin,
         |path| {
             // The declared file itself, or any file of the declared entry
-            // (`src/bin/tool/main.rs` roots `src/bin/tool/helper.rs` too).
+            // (`src/bin/tool/main.rs` roots `src/bin/tool/helper.rs` too). The
+            // declared root's first component under `src/bin/` names that entry
+            // by its stem: `tool.rs` (R93-PARSER1-M1) is the `tool` entry.
             let declared = manifest_dir.join(&path);
             same_path(&declared, file)
                 || declared
                     .strip_prefix(&bin_dir)
                     .ok()
-                    .and_then(|rest| rest.components().next())
-                    .is_some_and(|first| same_path(&bin_dir.join(first), &bin_dir.join(entry)))
+                    .and_then(|rest| rest.iter().next())
+                    .and_then(|first| first.to_str())
+                    .is_some_and(|first| bin_entry_stem(first) == entry)
         },
     )
+}
+
+/// The name of a `src/bin/` entry without its `.rs` extension (a directory
+/// name is returned as is).
+fn bin_entry_stem(name: &str) -> &str {
+    name.strip_suffix(".rs").unwrap_or(name)
 }
 
 /// Whether `line` (trimmed, starting with `[`) is the `[[bin]]` array-of-tables
@@ -66,7 +76,10 @@ fn is_bin_table_header(line: &str) -> bool {
 /// `None` when there is no such table or it sets no `path`. Only `name` and
 /// `path` keys of `[[bin]]` tables are read.
 pub fn manifest_bin_path(manifest_dir: &Path, bin: &str) -> Option<String> {
-    let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).ok()?;
+    // Through the file cache: the manifest is a dependency of every crate-wide
+    // scan (`parser::result_alias`), so a `[[bin]] path` edit alone invalidates
+    // the memoised scan in a long-lived proc-macro server (R93-PARSER1-L1).
+    let manifest = file_cache::get_file_content(&manifest_dir.join("Cargo.toml"))?;
     let mut bins: Vec<(Option<String>, Option<String>)> = Vec::new();
     let mut in_bin = false;
     for line in manifest.lines() {
