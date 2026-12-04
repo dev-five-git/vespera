@@ -397,7 +397,7 @@ fn test_process_export_app_with_schema_storage() {
 
 #[test]
 fn test_process_export_app_collect_metadata_error() {
-    // Lines 210-212: collect_metadata returns error for invalid Rust syntax
+    // collect_metadata returns an error for invalid Rust syntax
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let _manifest = isolated_manifest_dir(&temp_dir);
 
@@ -602,7 +602,7 @@ fn test_process_export_app_with_profiling() {
 
 #[test]
 fn test_process_vespera_macro_cache_hit() {
-    // Exercises lines 320-324, 327, 329: the cache_hit branch in process_vespera_macro.
+    // Exercises the cache_hit branch in process_vespera_macro.
     // First call populates the cache, second call hits it.
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     create_temp_file(
