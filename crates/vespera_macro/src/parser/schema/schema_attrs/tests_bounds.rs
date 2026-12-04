@@ -34,6 +34,45 @@ use super::*;
 #[case::small_integer_unchanged("5", 5.0, false, 5.0)]
 #[case::float_literal_unchanged("1.5", 1.5, true, 1.5)]
 #[case::negated_float_unchanged("-2.5", -2.5, false, -2.5)]
+// Round 85: a literal past `i128::MAX` (up to `u128::MAX`) is rounded outward
+// too: `2^127 + 1` rounds to `2^127`, below it, so a maximum goes up. The
+// `from_bits` values are `2^127` (0x47E0..) and `2^128` (0x47F0..).
+#[case::maximum_past_i128_max_rounded_down_goes_up(
+    "170141183460469231731687303715884105729",
+    f64::from_bits(0x47E0_0000_0000_0000),
+    true,
+    f64::from_bits(0x47E0_0000_0000_0001)
+)]
+#[case::negative_minimum_past_i128_min_rounded_up_goes_down(
+    "-170141183460469231731687303715884105729",
+    -f64::from_bits(0x47E0_0000_0000_0000),
+    false,
+    -f64::from_bits(0x47E0_0000_0000_0001)
+)]
+#[case::minimum_u128_max_rounded_up_goes_down(
+    "340282366920938463463374607431768211455",
+    f64::from_bits(0x47F0_0000_0000_0000),
+    false,
+    f64::from_bits(0x47EF_FFFF_FFFF_FFFF)
+)]
+#[case::maximum_u128_max_rounded_up_is_looser(
+    "340282366920938463463374607431768211455",
+    f64::from_bits(0x47F0_0000_0000_0000),
+    true,
+    f64::from_bits(0x47F0_0000_0000_0000)
+)]
+#[case::exact_2_pow_127_unchanged(
+    "170141183460469231731687303715884105728",
+    f64::from_bits(0x47E0_0000_0000_0000),
+    true,
+    f64::from_bits(0x47E0_0000_0000_0000)
+)]
+#[case::exact_negative_2_pow_127_unchanged(
+    "-170141183460469231731687303715884105728",
+    -f64::from_bits(0x47E0_0000_0000_0000),
+    false,
+    -f64::from_bits(0x47E0_0000_0000_0000)
+)]
 fn outward_bound_never_tightens_an_inexact_literal(
     #[case] literal: &str,
     #[case] value: f64,

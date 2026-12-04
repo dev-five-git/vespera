@@ -37,6 +37,8 @@
 //! `value_type = T` swaps the documented schema for `T`'s (see
 //! [`SchemaConstraints::value_type`] and `super::wire_override`).
 
+use std::cmp::Ordering;
+
 use syn::{Attribute, Expr, ExprLit, Lit};
 
 /// Field-level validation / documentation constraints carried by
@@ -365,23 +367,54 @@ fn parse_checked_f64(
 /// `9007199254740992`), so a maximum rounded down goes up (`upper`) and a
 /// minimum rounded up goes down. An exact value, and any non-integer
 /// expression, is returned as it is.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // f64 <-> i128 on integral values
 pub(super) fn outward_bound(expr: &Expr, value: f64, upper: bool) -> f64 {
     match integer_literal(expr) {
-        Some(exact) if upper && (value as i128) < exact => value.next_up(),
-        Some(exact) if !upper && (value as i128) > exact => value.next_down(),
-        _ => value,
+        Some((negative, magnitude)) => match cmp_exact(value, negative, magnitude) {
+            Ordering::Less if upper => value.next_up(),
+            Ordering::Greater if !upper => value.next_down(),
+            _ => value,
+        },
+        None => value,
     }
 }
 
-/// The value of an integer literal, negated when written `-n`, that fits `i128`.
-fn integer_literal(expr: &Expr) -> Option<i128> {
+/// Orders the finite `value` against the exact integer `-magnitude` when
+/// `negative`, else `magnitude`. Every Rust integer literal has a magnitude
+/// that fits `u128` (a negated `i128::MIN` is `2^127`), so no literal is out of
+/// reach. `value` is integral (an inexact literal is past 2^53), so the cast is
+/// exact below 2^128, and `value` at or past 2^128 is above every `u128`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)] // f64 <-> u128 on integral values
+fn cmp_exact(value: f64, negative: bool, magnitude: u128) -> Ordering {
+    let abs = value.abs();
+    let by_magnitude = if abs >= u128::MAX as f64 {
+        Ordering::Greater
+    } else {
+        (abs as u128).cmp(&magnitude)
+    };
+    if negative {
+        by_magnitude.reverse()
+    } else {
+        by_magnitude
+    }
+}
+
+/// The value of an integer literal as `(negative, magnitude)`: each leading
+/// `-` flips the sign. `None` for a non-integer or a literal that does not fit
+/// `u128`.
+fn integer_literal(expr: &Expr) -> Option<(bool, u128)> {
     match expr {
         Expr::Lit(ExprLit {
             lit: Lit::Int(int), ..
-        }) => int.base10_parse::<i128>().ok(),
+        }) => int
+            .base10_parse::<u128>()
+            .ok()
+            .map(|magnitude| (false, magnitude)),
         Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
-            integer_literal(&unary.expr).map(|n| -n)
+            integer_literal(&unary.expr).map(|(negative, magnitude)| (!negative, magnitude))
         }
         _ => None,
     }
