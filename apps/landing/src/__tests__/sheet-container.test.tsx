@@ -88,3 +88,36 @@ describe('ContainerAnimator body scroll lock', () => {
     expect(document.body.style.overflow).toBe('')
   })
 })
+
+describe('ContainerAnimator animation end', () => {
+  it('ignores an animationend bubbling up from a descendant', () => {
+    const { getByLabelText, queryByLabelText, rerender } = render(
+      <ContainerAnimator isOpen setIsOpen={() => {}}>
+        <p>inside</p>
+      </ContainerAnimator>,
+    )
+    // The container's own open animation ends, so the sheet is open.
+    fireEvent(
+      getByLabelText('side-bar'),
+      new Event('animationend', { bubbles: true }),
+    )
+
+    // Closing: the sheet stays mounted until its own close animation ends.
+    rerender(
+      <ContainerAnimator isOpen={false} setIsOpen={() => {}}>
+        <p>inside</p>
+      </ContainerAnimator>,
+    )
+    fireEvent(
+      getByLabelText('side-bar').querySelector('p') as HTMLElement,
+      new Event('animationend', { bubbles: true }),
+    )
+    expect(queryByLabelText('side-bar')).toBeTruthy()
+
+    fireEvent(
+      getByLabelText('side-bar'),
+      new Event('animationend', { bubbles: true }),
+    )
+    expect(queryByLabelText('side-bar')).toBeNull()
+  })
+})

@@ -38,6 +38,33 @@ Pending breaking changes (0.x `Minor`) that are not in a release yet.
   `5L` (last Friday) rather than a bare `L` in the weekday field. `vespera_core`
   re-exports croner's `Cron` and `CronError`, which are croner 5 types.
 
+### OpenAPI output (`vespera_macro`)
+
+- A type whose request view differs but that no response returns (directly or
+  through another type) is emitted once, as its request view, under `{Name}`.
+  0.8.0 emitted an unused `{Name}` plus `{Name}Input`. Types used on both sides
+  keep `{Name}` + `{Name}Input`.
+  **Migration:** clients generated from 0.8.0 that use `{Name}Input`-style names
+  for such a type go back to `{Name}`, for example `PortfolioUpdateRequest`.
+- `Option<T>` fields are `required` in responses, because serde always writes
+  them (`null` for `None`). The response view requires them with a nullable
+  type. A `skip_serializing_if` field stays optional, and with
+  `skip_serializing_if = "Option::is_none"` (or serde_with's
+  `#[skip_serializing_none]`) its type is no longer nullable.
+  **Migration:** generated clients change `bio?: string | null` to
+  `bio: string | null`, and `email?: string | null` to `email?: string`.
+  Request views keep `Option<T>` optional, so a type with `Option` fields used
+  in both requests and responses now gets a `{Name}Input`.
+- `skip_serializing` fields are absent from responses instead of an optional
+  `writeOnly` property, because serde never writes them. Request views keep them.
+  **Migration:** generated clients drop these properties from response types;
+  keep reading them from the request side only.
+- A `deserialize_with` / `with` field is documented on the request side by the
+  serde codec rule (its well-known shape or string type, or
+  `#[schema(value_type = T)]`), not as an untyped `{}`.
+  **Migration:** the same `#[schema(value_type = T)]` as the serde codec entry
+  above, where a codec field has no well-known shape.
+
 ## 0.8.0
 
 Breaking changes that need migration work since 0.7.0.

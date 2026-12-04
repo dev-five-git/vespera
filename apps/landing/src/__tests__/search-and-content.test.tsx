@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
-import { act, render, waitFor } from 'bun-test-env-dom'
+import { act, fireEvent, render, waitFor } from 'bun-test-env-dom'
+import { useEffect } from 'react'
 
 import { sourceUrlForPath } from '@/app/documentation/_components/edit'
 import { MarkdownParser } from '@/components/markdown-parser'
 import * as markdownParse from '@/components/markdown-parser/parse'
 import { buildSearchHref } from '@/components/search/form'
 import { escapeRegExp, splitByQuery } from '@/components/search/highlight'
-import { SearchContext } from '@/components/search/provider'
+import {
+  Provider as SearchProvider,
+  SearchContext,
+  useSearchContext,
+} from '@/components/search/provider'
 import { SearchResult } from '@/components/search/result'
 
 const realFetch = globalThis.fetch
@@ -177,6 +182,54 @@ describe('MarkdownParser', () => {
     } finally {
       parseSpy.mockRestore()
     }
+  })
+})
+
+describe('search snippet text', () => {
+  it('separates adjacent blocks instead of fusing their words', async () => {
+    const text = await markdownParse.parseMarkdownToText(
+      '# Route Attribute & Extractors\n\nThe body text.',
+    )
+    expect(text).toBe('Route Attribute & Extractors\nThe body text.')
+  })
+
+  it('puts each list item on its own line', async () => {
+    const text = await markdownParse.parseMarkdownToText(
+      '* alpha\n* beta\n\nGamma',
+    )
+    expect(text).toBe('alpha\nbeta\nGamma')
+  })
+})
+
+describe('search results and outside clicks', () => {
+  it('keeps the dimmed results open when a result is clicked', async () => {
+    jsonFetch([{ title: 'alpha doc', text: 'alpha body', url: '/a' }])
+
+    function Probe() {
+      const { dimmed, setDimmed, setValue } = useSearchContext()
+      useEffect(() => {
+        setValue('alpha')
+        setDimmed(true)
+      }, [setDimmed, setValue])
+      return (
+        <>
+          <p data-testid="dimmed">{String(dimmed)}</p>
+          <SearchResult />
+        </>
+      )
+    }
+
+    const { getByTestId, getByText } = render(
+      <SearchProvider>
+        <Probe />
+      </SearchProvider>,
+    )
+
+    // The query is debounced (750 ms) before the results load.
+    await waitFor(() => getByText('alpha doc'), { timeout: 3000 })
+    fireEvent.click(getByText('alpha doc'))
+
+    expect(getByTestId('dimmed').textContent).toBe('true')
   })
 })
 
