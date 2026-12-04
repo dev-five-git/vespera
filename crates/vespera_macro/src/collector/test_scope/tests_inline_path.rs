@@ -94,3 +94,42 @@ fn test_gated_child_of_an_inline_path_module_in_a_non_mod_rs_file_is_beside_the_
     assert!(scope.file_test_only(&src.join("d/x.rs")));
     assert!(!scope.file_test_only(&src.join("routes/d/x.rs")));
 }
+
+/// An undecided `cfg_attr(p, path = "a")` on an inline module loads its
+/// gated child from `a/x.rs` while `p` holds, and from `h/x.rs` otherwise, so
+/// both files are test-only (R81-MR1-L2: each variant's block is walked, not
+/// only the module's own name).
+#[test]
+fn test_gated_child_of_an_undecided_inline_path_module_is_test_only_in_every_arm() {
+    let krate = crate_with(&[
+        (
+            "lib.rs",
+            "#[cfg_attr(p, path = \"a\")]\nmod h {\n    #[cfg(test)]\n    mod x;\n}\n",
+        ),
+        ("a/x.rs", "pub struct Arm {}"),
+        ("h/x.rs", "pub struct Own {}"),
+    ]);
+    let src = krate.path().join("src");
+    let mut scope = TestScope::new(Some(&src));
+    assert!(scope.file_test_only(&src.join("a/x.rs")));
+    assert!(scope.file_test_only(&src.join("h/x.rs")));
+}
+
+/// An ungated child of an undecided `cfg_attr(p, path = "a")` inline module
+/// stays production in both arms: `a/x.rs` (while `p` holds) is loaded in
+/// every build that loads it, so it must not be marked test-only.
+#[test]
+fn ungated_child_of_an_undecided_inline_path_module_is_production_in_every_arm() {
+    let krate = crate_with(&[
+        (
+            "lib.rs",
+            "#[cfg_attr(p, path = \"a\")]\nmod h {\n    mod x;\n}\n",
+        ),
+        ("a/x.rs", "pub struct Arm {}"),
+        ("h/x.rs", "pub struct Own {}"),
+    ]);
+    let src = krate.path().join("src");
+    let mut scope = TestScope::new(Some(&src));
+    assert!(!scope.file_test_only(&src.join("a/x.rs")));
+    assert!(!scope.file_test_only(&src.join("h/x.rs")));
+}

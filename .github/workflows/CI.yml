@@ -639,6 +639,27 @@ jobs:
           # com.gradle.plugin-publish for the `publishPlugins` task)
           GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
           GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PUBLISH_SECRET }}
+      - name: Remove the persisted git credential header
+        # The checkout persisted the job token in .git/config
+        # (http.https://github.com/.extraheader). The collect step below runs
+        # released-commit build code (scripts/sbom.sh runs the Java libraries'
+        # gradlew), so the header must be gone before it. Nothing after this
+        # step needs it: the collect step's git reads (ls-remote, fetch of a
+        # released commit) are against a public repository, and the sync step
+        # below authenticates its push explicitly. Exit 5 = the key is absent
+        # (already removed): tolerated, as in the sync step.
+        if: ${{ !cancelled() }}
+        run: |
+          unset_rc=0
+          git config --local --unset-all 'http.https://github.com/.extraheader' || unset_rc=$?
+          if [ "$unset_rc" -ne 0 ] && [ "$unset_rc" -ne 5 ]; then
+            echo "::error::could not remove the persisted git credential header (exit $unset_rc)" >&2
+            exit 1
+          fi
+          if git config --local --get-all 'http.https://github.com/.extraheader' >/dev/null 2>&1; then
+            echo "::error::the persisted git credential header is still set" >&2
+            exit 1
+          fi
       # ── Provenance + SBOM attestations (collection) ────────────────────
       # Only when changepacks actually published something in this run (its
       # `changepacks` output lists the published project paths). `!cancelled()`:
@@ -684,16 +705,16 @@ jobs:
         # whenever changepacks itself succeeded, so a failed artifact
         # collection never skips it.
         #
-        # Credentials: the checkout persists the job token in .git/config
-        # (http.https://github.com/.extraheader), and the bun / cargo below
-        # read configuration from the changepacks/main tree. The step
-        # therefore removes that persisted header BEFORE any tree-controlled
-        # code runs, and the write token is never in this step's env: the
-        # push and the workflow dispatch run in the following step, which
-        # has the token and runs no tree code. The
-        # changepacks action above keeps the persisted credentials it always
-        # had; only this step loses them. The fetch that precedes the removal
-        # runs no tree code.
+        # Credentials: the persisted job token header
+        # (http.https://github.com/.extraheader) was already removed by the
+        # "Remove the persisted git credential header" step above, before the
+        # collect step ran released-commit code. This step re-checks that it
+        # is gone (and removes it again if it is somehow present) before the
+        # bun / cargo below, which read configuration from the changepacks/main
+        # tree, run. The write token is never in this step's env: the push and
+        # the workflow dispatch run in the following step, which has the token
+        # and runs no tree code. The fetch below is unauthenticated (public
+        # repository).
         #
         # Tree isolation: cargo and bun run with their working directory in a
         # trusted directory outside the checkout, so no .cargo/config.toml,
