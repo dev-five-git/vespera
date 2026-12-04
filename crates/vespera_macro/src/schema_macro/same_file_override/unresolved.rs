@@ -7,13 +7,27 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 
 use crate::schema_macro::cfg_eval::{Predicate, statically_active, statically_false};
-use crate::schema_macro::module_scope::readable_from;
+use crate::schema_macro::module_scope::{
+    Namespace, Resolved, readable_from, resolve_name, resolve_value_name,
+};
+use crate::schema_macro::transformation::serde_path_namespace;
 use crate::schema_macro::type_utils::is_std_resolved;
 
 use super::adapter_ref::cfg_attr_items;
 
-/// Whether a name the copied text uses is one the call site cannot resolve.
-type Judge<'a> = &'a dyn Fn(&str) -> bool;
+/// Whether a name the copied text uses is one the call site cannot resolve, judged
+/// in the namespace the name is used in (a fn or const is a value, a module or
+/// type a type).
+type Judge<'a> = &'a dyn Fn(&str, Namespace) -> bool;
+
+/// [`resolve_name`] or [`resolve_value_name`], by the namespace `ns` the judged
+/// name is used in (R82-SM4-M1).
+fn resolve_in(segments: &[String], module: &[String], ns: Namespace) -> Resolved {
+    match ns {
+        Namespace::Type => resolve_name(segments, module),
+        Namespace::Value => resolve_value_name(segments, module),
+    }
+}
 
 /// Walks a DTO's field types for the first single-name type `unresolved`
 /// accepts.
@@ -30,8 +44,10 @@ impl Types<'_> {
     /// names the DTO's module, which the call site never has, so it is refused
     /// whatever the DTO's module resolves (as `path_is_unresolved` does).
     /// Only the first `len` segments are the path judged (fewer for the
-    /// trait path of a qualified-self type).
-    fn judge(&mut self, path: &syn::Path, len: usize) {
+    /// trait path of a qualified-self type). `ns` is the namespace of that
+    /// path's last judged segment: a root that is also the last segment takes
+    /// it, a multi-segment path's root names a module or type (R82-SM4-M1).
+    fn judge(&mut self, path: &syn::Path, len: usize, ns: Namespace) {
         if self.found.is_none()
             && let Some(root) = path.segments.first().filter(|_| len > 0)
         {
@@ -40,7 +56,8 @@ impl Types<'_> {
             let name = crate::parser::strip_raw_prefix_owned(shown.clone());
             let judged = len == 1 || !crate::schema_macro::file_lookup::is_extern_crate(&name);
             let relative = matches!(name.as_str(), "self" | "super");
-            if judged && (relative || (self.unresolved)(&name)) {
+            let root_ns = if len == 1 { ns } else { Namespace::Type };
+            if judged && (relative || (self.unresolved)(&name, root_ns)) {
                 self.found = Some(shown);
             }
         }
@@ -56,21 +73,22 @@ impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
             .qself
             .as_ref()
             .map_or(ty.path.segments.len(), |qself| qself.position);
-        self.judge(&ty.path, len);
+        self.judge(&ty.path, len, Namespace::Type);
         syn::visit::visit_type_path(self, ty);
     }
 
     /// A const expression (an array length `[u8; HASH_LEN]`, a const generic
-    /// argument `Digest<{ HASH_LEN }>`) names a const the call site must resolve
-    /// too, judged by its root like a type path (R34-SM4-L1).
+    /// argument `Digest<{ HASH_LEN }>`) names a value the call site must resolve
+    /// too, judged by its root like a type path (R34-SM4-L1, value namespace
+    /// R82-SM4-M1).
     /// A qualified-self expression path (`<Hash as keys::Sized>::LEN`) names its
     /// trait path the same way a qualified type path does (R71-SM4-L2).
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let len = expr
-            .qself
-            .as_ref()
-            .map_or(expr.path.segments.len(), |qself| qself.position);
-        self.judge(&expr.path, len);
+        let (len, ns) = expr.qself.as_ref().map_or_else(
+            || (expr.path.segments.len(), Namespace::Value),
+            |qself| (qself.position, Namespace::Type),
+        );
+        self.judge(&expr.path, len, ns);
         syn::visit::visit_expr_path(self, expr);
     }
 
@@ -79,7 +97,7 @@ impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
     /// walk reaches it only through `visit_path`, so it was never judged
     /// (R58-SM4-L1).
     fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
-        self.judge(&bound.path, bound.path.segments.len());
+        self.judge(&bound.path, bound.path.segments.len(), Namespace::Type);
         syn::visit::visit_trait_bound(self, bound);
     }
 }
@@ -172,8 +190,10 @@ fn string_items(metas: &[syn::Meta]) -> Vec<(String, String)> {
 /// A serde function / module path copied into the proxy (`default = "f"`,
 /// `with = "codec::parse"`) whose root the call site cannot resolve. A root
 /// naming a crate the compiler links (`serde_json::Value`) is no module of
-/// the DTO's file, so it is not judged.
-fn path_is_unresolved(text: &str, unresolved: Judge) -> Option<String> {
+/// the DTO's file, so it is not judged. `ns` is the namespace of the item the
+/// key names (a fn for `default`, a module for `with`); a multi-segment path's
+/// root is a module or type whatever it is (R82-SM4-M1).
+fn path_is_unresolved(text: &str, ns: Namespace, unresolved: Judge) -> Option<String> {
     let path: syn::Path = syn::parse_str(text).ok()?;
     let segments: Vec<String> = path
         .segments
@@ -182,8 +202,14 @@ fn path_is_unresolved(text: &str, unresolved: Judge) -> Option<String> {
         .collect();
     // The root is judged unraw (`r#type::de` names the `type` module).
     let root = crate::parser::strip_raw_prefix_owned(segments.first()?.clone());
+    let root_ns = if segments.len() == 1 {
+        ns
+    } else {
+        Namespace::Type
+    };
     let relative = matches!(root.as_str(), "self" | "super")
-        || (!crate::schema_macro::file_lookup::is_extern_crate(&root) && unresolved(&root));
+        || (!crate::schema_macro::file_lookup::is_extern_crate(&root)
+            && unresolved(&root, root_ns));
     relative.then(|| segments.join("::"))
 }
 
@@ -229,16 +255,16 @@ pub(super) fn unresolved_at_call_site(
     dto: &syn::ItemStruct,
     dto_module: Option<&[String]>,
 ) -> Option<String> {
-    use crate::schema_macro::module_scope::{Resolved, resolve_name};
     let call_site = crate::schema_macro::call_site_module();
-    let unresolved = |name: &str| {
+    let unresolved = |name: &str, ns: Namespace| {
         if crate::schema_macro::type_utils::is_prelude_name(name) || is_std_resolved(name) {
             return false;
         }
         let Some(call_site) = call_site.as_deref() else {
             return false;
         };
-        match resolve_name(&[name.to_string()], call_site) {
+        let segments = [name.to_string()];
+        match resolve_in(&segments, call_site, ns) {
             Resolved::Unknown => true,
             // The DTO module must resolve the name to the same item. `Unknown`
             // there (a non-crate glob such as `sea_orm::prelude::*`) is a
@@ -247,7 +273,7 @@ pub(super) fn unresolved_at_call_site(
             // `resolve_name` names the item by the module that imports it.
             Resolved::Path(here) => {
                 let here = canonical_item(here);
-                dto_module.is_some_and(|module| match resolve_name(&[name.to_string()], module) {
+                dto_module.is_some_and(|module| match resolve_in(&segments, module, ns) {
                     Resolved::Path(there) => canonical_item(there) != here,
                     Resolved::Unknown => true,
                 })
@@ -271,7 +297,9 @@ pub(super) fn unresolved_at_call_site(
                 | "skip_serializing_if"
                 | "with"
                 | "serialize_with"
-                | "deserialize_with" => path_is_unresolved(&value, &unresolved),
+                | "deserialize_with" => {
+                    path_is_unresolved(&value, serde_path_namespace(&key), &unresolved)
+                }
                 _ => None,
             })
     };
@@ -314,7 +342,6 @@ fn public_or_crate(vis: &syn::Visibility) -> bool {
 /// (R30-SM3-L2, the R24-SM3-02 rule). A name the call site does not pin
 /// (unknown, or only glob-imported) is left to rustc.
 fn adapter_names_other_item(adapter: &str, stored: &[String]) -> bool {
-    use crate::schema_macro::module_scope::{Resolved, resolve_name};
     let call_site = crate::schema_macro::call_site_module().unwrap_or_default();
     let Resolved::Path(mut path) = resolve_name(&[adapter.to_string()], &call_site) else {
         return false;
@@ -477,6 +504,13 @@ mod tests {
         "struct D { digest: std::marker::PhantomData<{ HASH_LEN }> }",
         Some("HASH_LEN")
     )]
+    // R71-SM4-L2 / R82-SM4-M1: a qualified-self const names its trait path (a
+    // type namespace path) the call site must resolve; the self type is a
+    // prelude name here.
+    #[case::qself_const_trait_path(
+        "struct D { digest: [u8; <i32 as keys::Sized>::LEN] }",
+        Some("keys")
+    )]
     // A serde value that is no string literal is no copied path.
     #[case::non_string_value("struct D { #[serde(with = codec)] id: i32 }", None)]
     // R30-SM3-L4: a compiled-out field's type and serde path are not copied.
@@ -595,6 +629,86 @@ mod tests {
         assert_eq!(
             unresolved_at_call_site(&dto, Some(&module)),
             refused.map(str::to_string)
+        );
+    }
+
+    /// Judges a storage-fallback DTO in `models::card` (which defines the fn
+    /// `default_name` and the const `HASH_LEN`) copied to a call site whose
+    /// module `routes` has the `routes_src` items.
+    fn judge_value_names(routes_src: &str, dto_src: &str) -> Option<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        for (file, text) in [
+            (
+                "lib.rs",
+                "pub mod defaults;\npub mod models;\npub mod routes;\n",
+            ),
+            (
+                "defaults.rs",
+                "pub use crate::models::card::default_name;\n",
+            ),
+            ("models.rs", "pub mod card;\n"),
+            (
+                "models/card.rs",
+                "pub fn default_name() -> u8 { 0 }\npub const HASH_LEN: usize = 4;\n",
+            ),
+            ("routes.rs", routes_src),
+        ] {
+            let path = src.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        bump_epoch();
+        let _call = set_test_call_site_module("crate::routes");
+        let dto: syn::ItemStruct = syn::parse_str(dto_src).unwrap();
+        let module = ["crate", "models", "card"].map(String::from);
+        unresolved_at_call_site(&dto, Some(&module))
+    }
+
+    /// R82-SM4-M1: a serde function path and an array-length const are values,
+    /// judged in the value namespace. A `pub fn` / `pub const` the call site
+    /// imports (or a glob supplies) resolves on both sides; one the call site
+    /// does not import is still refused.
+    #[rstest::rstest]
+    #[case::imported_serde_fn(
+        "use crate::models::card::default_name;",
+        "struct D { #[serde(default = \"default_name\")] id: u8 }",
+        None
+    )]
+    #[case::glob_supplied_serde_fn(
+        "use crate::defaults::*;",
+        "struct D { #[serde(default = \"default_name\")] id: u8 }",
+        None
+    )]
+    #[case::serde_fn_not_imported(
+        "",
+        "struct D { #[serde(default = \"default_name\")] id: u8 }",
+        Some("default_name")
+    )]
+    #[case::imported_const_array_length(
+        "use crate::models::card::HASH_LEN;",
+        "struct D { digest: [u8; HASH_LEN] }",
+        None
+    )]
+    #[case::glob_supplied_const_array_length(
+        "use crate::defaults::*;",
+        "struct D { digest: [u8; HASH_LEN] }",
+        Some("HASH_LEN")
+    )]
+    #[case::const_array_length_not_imported(
+        "",
+        "struct D { digest: [u8; HASH_LEN] }",
+        Some("HASH_LEN")
+    )]
+    fn copied_value_names_resolve_in_the_value_namespace(
+        #[case] routes_src: &str,
+        #[case] dto_src: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            judge_value_names(routes_src, dto_src),
+            expected.map(str::to_string)
         );
     }
 

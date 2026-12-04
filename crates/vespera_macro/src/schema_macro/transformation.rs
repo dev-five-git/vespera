@@ -345,7 +345,7 @@ pub fn reroot_serde_metas<'a>(
 /// The namespace of a serde path's last segment: `with = ".."` names a module
 /// (its `serialize` / `deserialize`), every other key names a fn, a value
 /// (R71-SM4-L1).
-fn serde_path_namespace(key: &str) -> Namespace {
+pub(super) fn serde_path_namespace(key: &str) -> Namespace {
     if key == "with" {
         Namespace::Type
     } else {
