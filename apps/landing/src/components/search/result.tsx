@@ -2,9 +2,10 @@
 
 import { Center, css, Grid, Text, VStack } from '@devup-ui/react'
 import Link from 'next/link'
-import { ComponentProps, useEffect, useState } from 'react'
+import { ComponentProps, useEffect, useLayoutEffect, useState } from 'react'
 
 import { MarkdownParser } from '../markdown-parser'
+import { useOptionalSheetRouter } from '../sheet/router'
 import { splitByQuery } from './highlight'
 import { useSearchContext } from './provider'
 
@@ -14,15 +15,36 @@ type Hit = {
   url: string
 }
 
+// Left offset of the desktop results panel, aligned to the search input. An
+// input that is not laid out (phone layout, 0-width rect) gives no anchor.
+export function desktopResultLeft(refs: Iterable<HTMLElement>) {
+  for (const el of refs) {
+    if (el.tagName !== 'INPUT') continue
+    const rect = el.getBoundingClientRect()
+    if (rect.width > 0) return rect.left - rect.width + 16 + 'px'
+  }
+  return '50%'
+}
+
 export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
-  const { debouncedValue: query, insideClickRefs } = useSearchContext()
-  const inputRef = Array.from(insideClickRefs.current).find(
-    (el) => el.tagName === 'INPUT',
-  )
-  const inputRect = inputRef?.getBoundingClientRect()
-  const desktopLeft = inputRect
-    ? inputRect.left - inputRect.width + 16 + 'px'
-    : '50%'
+  const {
+    debouncedValue: query,
+    insideClickRefs,
+    setDimmed,
+  } = useSearchContext()
+  const sheetRouter = useOptionalSheetRouter()
+
+  // The anchor is measured on mount and on every resize: the input's rect is
+  // 0 wide at phone width, so a value computed once would stay wrong after
+  // the window is widened.
+  const [desktopLeft, setDesktopLeft] = useState('50%')
+  useLayoutEffect(() => {
+    const measure = () =>
+      setDesktopLeft(desktopResultLeft(insideClickRefs.current))
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [insideClickRefs])
 
   // Hits are stored with the query they answer, so hits for an older query
   // are never shown for the current one.
@@ -110,6 +132,14 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
                 key={item.url + i}
                 className={css({ display: 'contents' })}
                 href={item.url}
+                onClick={() => {
+                  // Following a hit closes the overlay: the root layout
+                  // persists across navigation, so nothing else would.
+                  setDimmed(false)
+                  if (sheetRouter?.route === 'search') {
+                    sheetRouter.setRoute(null)
+                  }
+                }}
               >
                 <VStack>
                   <Text color="$title" px="16px" typography="tinyB">

@@ -12,7 +12,8 @@ import {
   SearchContext,
   useSearchContext,
 } from '@/components/search/provider'
-import { SearchResult } from '@/components/search/result'
+import { desktopResultLeft, SearchResult } from '@/components/search/result'
+import { SheetRouter, useSheetRouter } from '@/components/sheet/router'
 
 const realFetch = globalThis.fetch
 afterEach(() => {
@@ -202,7 +203,7 @@ describe('search snippet text', () => {
 })
 
 describe('search results and outside clicks', () => {
-  it('keeps the dimmed results open when a result is clicked', async () => {
+  it('closes the dimmed results when a result is followed', async () => {
     jsonFetch([{ title: 'alpha doc', text: 'alpha body', url: '/a' }])
 
     function Probe() {
@@ -229,7 +230,96 @@ describe('search results and outside clicks', () => {
     await waitFor(() => getByText('alpha doc'), { timeout: 3000 })
     fireEvent.click(getByText('alpha doc'))
 
-    expect(getByTestId('dimmed').textContent).toBe('true')
+    // The layout persists across navigation, so the overlay must close here.
+    expect(getByTestId('dimmed').textContent).toBe('false')
+  })
+
+  it('closes the mobile search route when a result is followed', async () => {
+    jsonFetch([{ title: 'alpha doc', text: 'alpha body', url: '/a' }])
+
+    function Probe() {
+      const { setValue } = useSearchContext()
+      const { route } = useSheetRouter()
+      useEffect(() => {
+        setValue('alpha')
+      }, [setValue])
+      return (
+        <>
+          <p data-testid="route">{String(route)}</p>
+          <SearchResult />
+        </>
+      )
+    }
+
+    const { getByTestId, getByText } = render(
+      <SheetRouter defaultRoute="search">
+        <SearchProvider>
+          <Probe />
+        </SearchProvider>
+      </SheetRouter>,
+    )
+
+    await waitFor(() => getByText('alpha doc'), { timeout: 3000 })
+    fireEvent.click(getByText('alpha doc'))
+
+    expect(getByTestId('route').textContent).toBe('null')
+  })
+
+  it('anchors the desktop results to the input after a resize', () => {
+    // At phone width the input has no layout box (0 wide).
+    let inputWidth = 0
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.getBoundingClientRect = () =>
+      ({
+        left: 600,
+        width: inputWidth,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON() {},
+      }) as DOMRect
+    const value = {
+      value: '',
+      debouncedValue: '',
+      setValue: () => {},
+      dimmed: true,
+      setDimmed: () => {},
+      insideClickRefs: { current: new Set<HTMLElement>([input]) },
+    }
+
+    const { container } = render(
+      <SearchContext.Provider value={value}>
+        <SearchResult />
+      </SearchContext.Provider>,
+    )
+    const panel = container.firstElementChild as HTMLElement
+    const anchor = () => panel.style.getPropertyValue('--left-3-')
+
+    expect(anchor()).toBe('50%')
+
+    // Widening the window lays the input out; the panel must follow it.
+    inputWidth = 300
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+    expect(anchor()).toBe('316px')
+
+    input.remove()
+  })
+})
+
+describe('desktopResultLeft', () => {
+  it('skips inputs that are not laid out', () => {
+    const hidden = document.createElement('input')
+    const shown = document.createElement('input')
+    hidden.getBoundingClientRect = () => ({ left: 0, width: 0 }) as DOMRect
+    shown.getBoundingClientRect = () => ({ left: 500, width: 200 }) as DOMRect
+    expect(desktopResultLeft([hidden, shown])).toBe('316px')
+    expect(desktopResultLeft([hidden])).toBe('50%')
   })
 })
 
