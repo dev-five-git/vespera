@@ -230,21 +230,27 @@ fn a_glob_cycle_terminates_and_takes_nothing() {
 }
 
 /// A private `use` of an inline module is not glob-imported by a sibling: the
-/// glob brings nothing, and the job falls back to the bare `cron` default
-/// (claimed), whichever crate the private import names.
+/// glob brings nothing. The `vespera` case imports vespera's `cron` as `job`,
+/// so only a glob-imported `job` could schedule the job (none is). The `other`
+/// case's bare `cron` falls back to the default (claimed), which a leaked
+/// foreign `cron` would take away.
 #[rstest]
-#[case::vespera("vespera")]
-#[case::other("other")]
-fn a_private_use_of_a_named_module_is_not_glob_imported(#[case] krate: &str) {
+#[case::vespera("use vespera::cron as job;", "job", &[])]
+#[case::other("use other::cron;", "cron", &[("jobs", "tick", "1 * * * * *")])]
+fn a_private_use_of_a_named_module_is_not_glob_imported(
+    #[case] import: &str,
+    #[case] attr: &str,
+    #[case] want: &[(&str, &str, &str)],
+) {
     let _externs = with_other_extern();
     let source = format!(
-        "mod prelude {{ use {krate}::cron; }}\n\
-         mod jobs {{ use crate::prelude::*; #[cron(\"1 * * * * *\")] pub async fn tick() {{}} }}\n"
+        "mod prelude {{ {import} }}\n\
+         mod jobs {{ use crate::prelude::*; #[{attr}(\"1 * * * * *\")] pub async fn tick() {{}} }}\n"
     );
     let krate = crate_with(&[("lib.rs", &source)]);
     let src = krate.path().join("src");
     let jobs = discover(&[], Some(&src), None);
-    assert_eq!(placed(&jobs), expected(&[("jobs", "tick", "1 * * * * *")]));
+    assert_eq!(placed(&jobs), expected(want));
 }
 
 /// A glob of a named module follows the module's own glob only when that glob
