@@ -214,11 +214,10 @@ fn absolute_entity_path(segments: &[String], source_module_path: &[String]) -> V
         // `self::user::Entity` names the source module's own scope (an import
         // such as `use super::user;` included), like `user::Entity` does
         // (R78-B4-L1); `self::Entity` (no import) is the module itself.
-        Some("self") if segments.len() > 1 => match resolve_name(segments, source_module_path) {
+        Some("self") => match resolve_name(segments, source_module_path) {
             Resolved::Path(path) => path,
             Resolved::Unknown => in_module(source_module_path, &segments[1..]),
         },
-        Some("self") => in_module(source_module_path, &segments[1..]),
         // `use super::user::Entity as UserEntity;` + `BelongsTo<UserEntity>`
         // (an import of another crate too, like a multi-segment path).
         Some(name) if segments.len() == 1 && name != "Entity" => {
