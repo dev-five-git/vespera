@@ -83,3 +83,19 @@ fn file_with_inner_feature_cfg_stays_production() {
     assert!(!scope.file_test_only(&src.join("gated.rs")));
     assert!(!scope.file_test_only(&src.join("kept.rs")));
 }
+
+/// A `#[path]` module whose file holds an inner `#![cfg(test)]` gates the
+/// `mod`s that file declares (R93-MR1-M1): the `#[path]` walk must not keep
+/// the child file production just because the declaration is ungated.
+#[test]
+fn path_module_file_with_inner_test_cfg_gates_its_children() {
+    let krate = crate_with(&[
+        ("lib.rs", "#[path = \"support.rs\"]\nmod support;\n"),
+        ("support.rs", "#![cfg(test)]\npub mod child;\n"),
+        ("child.rs", "pub struct Fixture {}\n"),
+    ]);
+    let src = krate.path().join("src");
+    let mut scope = TestScope::new(Some(&src));
+    assert!(scope.file_test_only(&src.join("support.rs")));
+    assert!(scope.file_test_only(&src.join("child.rs")));
+}
