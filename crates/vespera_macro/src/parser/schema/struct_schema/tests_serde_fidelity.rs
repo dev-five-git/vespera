@@ -530,7 +530,7 @@ fn is_kind(kind: &str, value: &serde_json::Value) -> bool {
 /// Whether `value` is valid under `schema`, for the JSON Schema keywords the
 /// request view emits (`$ref` into `components`, `type`, `properties`,
 /// `required`, `additionalProperties`, `allOf`, `anyOf`, `oneOf`, `not`).
-fn accepts(
+pub(super) fn accepts(
     schema: &serde_json::Value,
     value: &serde_json::Value,
     components: &HashMap<String, serde_json::Value>,
@@ -538,12 +538,17 @@ fn accepts(
     use serde_json::Value;
     // Every schema the request view emits is an object (`{}` for "any").
     let schema = schema.as_object().expect("schemas are objects");
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        let name = reference.trim_start_matches("#/components/schemas/");
-        return components
-            .get(name)
-            .is_some_and(|target| accepts(target, value, components));
-    }
+    // A `$ref` node is not a shortcut: its target AND the keywords beside it
+    // must all accept the value, so a constraint placed next to a `$ref` counts.
+    let target_accepts = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .is_none_or(|reference| {
+            let name = reference.trim_start_matches("#/components/schemas/");
+            components
+                .get(name)
+                .is_some_and(|target| accepts(target, value, components))
+        });
     let list = |key: &str| {
         schema
             .get(key)
@@ -562,7 +567,8 @@ fn accepts(
     let object = value.as_object();
     let required = list("required");
     let properties = schema.get("properties").and_then(Value::as_object);
-    list("allOf").iter().all(holds)
+    target_accepts
+        && list("allOf").iter().all(holds)
         && (list("anyOf").is_empty() || list("anyOf").iter().any(holds))
         && (list("oneOf").is_empty() || list("oneOf").iter().filter(|m| holds(m)).count() == 1)
         && !schema.get("not").is_some_and(holds)
@@ -579,6 +585,36 @@ fn accepts(
                     )
                 })
         })
+}
+
+/// R90-3B-L2: a keyword beside a `$ref` constrains the value too. The target
+/// (`{}`) accepts everything, so only the sibling `not` / `required` refuses.
+#[test]
+fn accepts_checks_the_keywords_beside_a_ref() {
+    use serde_json::json;
+    let components: HashMap<String, serde_json::Value> =
+        HashMap::from([("Any".to_string(), json!({}))]);
+    let value = json!({"a": 1});
+    let by_ref = |sibling: serde_json::Value| {
+        let mut schema = json!({"$ref": "#/components/schemas/Any"});
+        schema
+            .as_object_mut()
+            .unwrap()
+            .extend(sibling.as_object().unwrap().clone());
+        schema
+    };
+    assert!(accepts(&by_ref(json!({})), &value, &components));
+    assert!(!accepts(&by_ref(json!({"not": {}})), &value, &components));
+    assert!(!accepts(
+        &by_ref(json!({"required": ["b"]})),
+        &value,
+        &components
+    ));
+    assert!(!accepts(
+        &json!({"$ref": "#/components/schemas/Missing"}),
+        &value,
+        &components
+    ));
 }
 
 /// serde reads `{"limit": 5}` into a struct whose earlier flattened member takes
