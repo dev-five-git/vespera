@@ -5,11 +5,12 @@ import {
   ComponentProps,
   createContext,
   isValidElement,
+  MouseEvent,
   useContext,
   useState,
 } from 'react'
 
-import { SheetProvider } from '.'
+import { SheetClickableProps, SheetProvider } from '.'
 import { SheetContainerAnimator } from './container-animator'
 
 const SheetRouterContext = createContext<{
@@ -23,6 +24,11 @@ export function useSheetRouter() {
     throw new Error('useSheetRouter must be used within a SheetRouter')
   }
   return context
+}
+
+// Like useSheetRouter, but null outside a SheetRouter.
+export function useOptionalSheetRouter() {
+  return useContext(SheetRouterContext)
 }
 
 export function Router({
@@ -75,11 +81,21 @@ function RouteTrigger({
   const { route, setRoute } = useSheetRouter()
 
   if (asChild) {
-    const child = isValidElement(children) ? children : null
+    const child = isValidElement<SheetClickableProps>(children)
+      ? children
+      : null
     if (!child) return null
+    const childOnClick = child.props.onClick
+    const { onClick: propOnClick, ...rest } = props
+    // The child's own onClick (and one passed to the trigger) keep running
+    // alongside the route toggle.
     return cloneElement(child, {
-      onClick: () => setRoute(route === name ? null : name),
-      ...props,
+      ...rest,
+      onClick: (e: MouseEvent<HTMLButtonElement>) => {
+        childOnClick?.(e)
+        propOnClick?.(e)
+        setRoute(route === name ? null : name)
+      },
     })
   }
 

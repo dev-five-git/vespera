@@ -7,6 +7,7 @@ import {
   createContext,
   Dispatch,
   isValidElement,
+  MouseEvent,
   SetStateAction,
   useCallback,
   useContext,
@@ -20,6 +21,11 @@ const SheetContext = createContext<{
   isOpen: boolean
   setIsOpen: Dispatch<SetStateAction<boolean>>
 } | null>(null)
+
+// The onClick of an asChild child; the trigger composes with it.
+export type SheetClickableProps = {
+  onClick?: (e: MouseEvent<HTMLButtonElement>) => void
+}
 
 export function useSheet() {
   const context = useContext(SheetContext)
@@ -77,11 +83,21 @@ export function SheetTrigger({
   const { setIsOpen } = useSheet()
 
   if (asChild) {
-    const child = isValidElement(children) ? children : null
+    const child = isValidElement<SheetClickableProps>(children)
+      ? children
+      : null
     if (!child) return null
+    const childOnClick = child.props.onClick
+    const { onClick: propOnClick, ...rest } = props
+    // The child's own onClick (and one passed to the trigger) keep running
+    // alongside the toggle.
     return cloneElement(child, {
-      onClick: () => setIsOpen((prev) => !prev),
-      ...props,
+      ...rest,
+      onClick: (e: MouseEvent<HTMLButtonElement>) => {
+        childOnClick?.(e)
+        propOnClick?.(e)
+        setIsOpen((prev) => !prev)
+      },
     })
   }
 

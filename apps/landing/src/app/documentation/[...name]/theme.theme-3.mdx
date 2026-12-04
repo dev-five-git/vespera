@@ -118,10 +118,11 @@ public AppNameResolver myAppResolver() {
 
 The pooled direct-buffer methods (`dispatchDirectPooled`) use `ThreadLocal<ByteBuffer[]>` to maintain per-thread reusable buffers. In Java 21+, `ThreadLocal` binds to the **virtual thread** (not the carrier thread) — so in a virtual-thread-per-request server, each virtual thread allocates a fresh direct buffer and loses all pooling benefit. Direct memory accumulates until the virtual thread is garbage-collected, potentially causing memory pressure under high concurrency.
 
-**Recommendations for virtual-thread deployments:**
+The autoconfigured default already avoids this path. On a virtual thread, `SmartDispatchModeResolver` answers safe (GET/HEAD/OPTIONS) requests with response-only streaming (`STREAMING`) instead of pooled `DIRECT`, so the autoconfigured resolver creates no pooled buffers for them. Unsafe requests within the SYNC size gate use `SYNC`. The pooled-buffer concern therefore applies only to code that calls `dispatchDirectPooled` directly or forces `DIRECT`.
 
-- Set `vespera.bridge.dispatch-mode=bidirectional-streaming` to opt out of the smart default, so `DIRECT` is never chosen by the autoconfigured resolver.
-- Or use `dispatchBytes`, `dispatchStreaming`, or `dispatchFullStreaming` directly instead of the pooled direct variants.
+**Recommendations for code that calls the pooled direct API on virtual threads:**
+
+- Use `dispatchBytes`, `dispatchStreaming`, or `dispatchFullStreaming` directly instead of the pooled direct variants.
 - Or run dispatch on a bounded platform-thread executor (e.g. a `ForkJoinPool` with a fixed parallelism cap).
 - Or lower `vespera.direct.maxBufferBytes` to reduce per-thread allocation size.
 
