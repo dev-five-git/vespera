@@ -211,6 +211,13 @@ fn absolute_entity_path(segments: &[String], source_module_path: &[String]) -> V
                 .collect()
         }
         Some("crate") => segments.to_vec(),
+        // `self::user::Entity` names the source module's own scope (an import
+        // such as `use super::user;` included), like `user::Entity` does
+        // (R78-B4-L1); `self::Entity` (no import) is the module itself.
+        Some("self") if segments.len() > 1 => match resolve_name(segments, source_module_path) {
+            Resolved::Path(path) => path,
+            Resolved::Unknown => in_module(source_module_path, &segments[1..]),
+        },
         Some("self") => in_module(source_module_path, &segments[1..]),
         // `use super::user::Entity as UserEntity;` + `BelongsTo<UserEntity>`
         // (an import of another crate too, like a multi-segment path).
@@ -746,6 +753,9 @@ mod tests {
     )]
     // A `type` alias of a non-path type names no entity: the name is kept.
     #[case::non_path_alias("Bytes", "crate::models::category::Bytes")]
+    // R78-B4-L1: `self::user::Entity` names the source module's own `user`
+    // import (`use super::user;`), not a child module `user` of it.
+    #[case::self_prefixed_imported_module("self::user::Entity", "crate::models::user::Schema")]
     fn relation_paths_resolve_in_source_module(#[case] path: &str, #[case] expected: &str) {
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("src/models/category.rs");
@@ -761,6 +771,16 @@ mod tests {
         assert_eq!(
             absolute_schema_segments(&segs(path), &module).join("::"),
             expected
+        );
+    }
+
+    /// R78-B4-L1: a `self::` path in a module the scope cannot locate (not a
+    /// `crate::` path) is kept under the source module as written.
+    #[test]
+    fn self_path_in_unlocated_module_stays_under_source() {
+        assert_eq!(
+            absolute_entity_path(&segs("self::user::Entity"), &segs("models::memo")),
+            segs("models::memo::user::Entity")
         );
     }
 
