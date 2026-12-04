@@ -444,6 +444,45 @@ fn earlier_enum_only_key_a_later_taker_requires_is_unsatisfiable() {
     );
 }
 
+/// R85-P3-1: the reverse order. An enum declared AFTER an earlier taker sees
+/// that taker's keys gone (serde takes them first), so an enum whose only
+/// variant key the taker took is unsatisfiable: the enum's member is
+/// `{not: {}}`, both views' `{"A": 5}` refused.
+#[test]
+fn later_enum_only_key_an_earlier_taker_took_is_unsatisfiable() {
+    let src = "struct Req { #[serde(flatten)] a: ANum, #[serde(flatten)] only: OnlyA }";
+    let (request, _) = views(src);
+    assert!(
+        request["allOf"]
+            .as_array()
+            .is_some_and(|members| members.contains(&serde_json::json!({"not": {}}))),
+        "{src}"
+    );
+}
+
+/// R85-P3-1: a later enum keeps the variants an earlier taker did not take, and
+/// its taken variant is gone from every branch and from the listed keys.
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] a: ANum, #[serde(flatten)] e: Ext }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] a: ANum, #[serde(flatten)] e: Ext }"
+)]
+fn later_enum_drops_the_variant_an_earlier_taker_took(#[case] src: &str) {
+    let branches = enum_branches(src);
+    assert!(
+        branches
+            .iter()
+            .all(|branch| branch["properties"]["A"].is_null()),
+        "{src}"
+    );
+    assert!(
+        branches
+            .iter()
+            .any(|branch| branch["properties"]["B"].is_object()),
+        "{src}"
+    );
+}
+
 /// R84-P3-M4: a flattened struct declared BEFORE an enum always reads its own
 /// keys first, so an enum's `tag` variant key does not make the struct's
 /// required `tag` lenient (serde refuses `{"tag": "x"}`).

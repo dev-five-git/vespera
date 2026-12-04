@@ -40,9 +40,10 @@ pub(in super::super) struct OpaqueMember {
 }
 
 /// Pushes the request or response schema of `member` onto `own.opaque` and
-/// returns whether it keeps the object open. `pinned` are the own fields, and
-/// `later_required` the keys a later non-optional taker requires (see
-/// `assemble`).
+/// returns whether it keeps the object open. `pinned` are the own fields and the
+/// keys an earlier member took (serde removed them from the buffer before this
+/// enum reads it, R85-P3-1), and `later_required` the keys a later non-optional
+/// taker requires (see `assemble`).
 pub(super) fn opaque_member(
     own: &mut ObjectParts,
     member: OpaqueMember,
