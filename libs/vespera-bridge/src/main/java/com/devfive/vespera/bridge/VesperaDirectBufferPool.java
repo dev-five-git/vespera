@@ -221,11 +221,14 @@ final class VesperaDirectBufferPool {
             // exceptions are never the reflective-fallback case — let them
             // propagate instead of silently reporting "not virtual".
             throw fatalMustPropagate;
-        } catch (Throwable reflectiveFailureFallBackToPooled) {
-            // MethodHandle.invokeExact is declared `throws Throwable`; the only
-            // residual checked failure here is a reflective/linkage problem
-            // resolving Thread.isVirtual() — fall back to the non-virtual
-            // (pooled) path, preserving the prior behavior.
+        } catch (Throwable checkedFailure) {
+            // Only a checked Throwable reaches here (Errors and runtime
+            // exceptions were rethrown above). MethodHandle.invokeExact is
+            // declared `throws Throwable`, but the real Thread.isVirtual handle
+            // never throws one; this is the seam's policy for a checked failure:
+            // treat the thread as not virtual (pooled path). A resolution
+            // failure is not handled here: resolveThreadBooleanMethod yields a
+            // null handle, which the null check above answers with false.
             return false;
         }
     }

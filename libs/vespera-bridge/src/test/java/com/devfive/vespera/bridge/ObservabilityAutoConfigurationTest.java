@@ -137,6 +137,10 @@ class ObservabilityAutoConfigurationTest {
         assertFalse(VesperaBridgeNativeSettings.stopOnClose(false, true));
         assertFalse(VesperaBridgeNativeSettings.stopOnClose(false, false));
         // An owner holding its lease closes by stopping the runtime with its timeout.
+        // A lease leaked by an earlier test would defer this synchronous stop (and leave
+        // a pending 2 s stop armed for the next release), so require zero live leases.
+        assertEquals(0, VesperaBridgeNativeLifecycle.liveLeases(),
+                "another test left a live lease on the shared lifecycle");
         java.util.List<Duration> stops = new java.util.ArrayList<>();
         new VesperaBridgeNativeSettings(true, VesperaBridgeNativeLifecycle.acquire(), true,
                 Duration.ofSeconds(2)).close(stops::add);
