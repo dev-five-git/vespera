@@ -728,17 +728,45 @@ fn merge_error_bodies(
             continue;
         };
         earlier.schema = match (earlier.schema.take(), later.schema) {
-            (Some(first), Some(second))
-                if serde_json::to_string(&first).ok() != serde_json::to_string(&second).ok() =>
-            {
-                Some(SchemaRef::Inline(Box::new(Schema {
-                    one_of: Some(vec![first, second]),
-                    ..Schema::default()
-                })))
-            }
+            (Some(first), Some(second)) => Some(alternative_schemas(first, second)),
             (first, second) => first.or(second),
         };
     }
+}
+
+/// The schema accepting either `first` or `second` (two bodies of one status).
+/// Equal bodies collapse to `first`. A `first` that is already a bare `oneOf`
+/// group takes `second` as one more branch (flat) unless it repeats a branch:
+/// nesting the group would make a repeated body match two branches of the outer
+/// `oneOf`, which then rejects that body (R79-PARSER1-L1).
+fn alternative_schemas(first: SchemaRef, second: SchemaRef) -> SchemaRef {
+    let text = |schema: &SchemaRef| serde_json::to_string(schema).ok();
+    if text(&first) == text(&second) {
+        return first;
+    }
+    match first {
+        SchemaRef::Inline(mut group) if is_bare_one_of(&group) => {
+            let branches = group.one_of.get_or_insert_with(Vec::new);
+            if !branches.iter().any(|branch| text(branch) == text(&second)) {
+                branches.push(second);
+            }
+            SchemaRef::Inline(group)
+        }
+        first => SchemaRef::Inline(Box::new(Schema {
+            one_of: Some(vec![first, second]),
+            ..Schema::default()
+        })),
+    }
+}
+
+/// Whether `schema` is nothing but a `oneOf` (the shape [`alternative_schemas`]
+/// builds).
+fn is_bare_one_of(schema: &Schema) -> bool {
+    serde_json::to_value(schema).is_ok_and(|value| {
+        value
+            .as_object()
+            .is_some_and(|map| map.len() == 1 && map.contains_key("oneOf"))
+    })
 }
 
 #[cfg(test)]

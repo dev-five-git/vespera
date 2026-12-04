@@ -78,7 +78,10 @@ fn extract_sided_key(attrs: &[syn::Attribute], key: &str, side: SerdeSide) -> Op
         .find_map(|list| quoted_value_after_key(&list.tokens.to_string(), key))
 }
 
-/// Container `rename_all` rule (the serialize side).
+/// Container `rename_all` rule read with [`SerdeSide::Serialize`] and the
+/// multipart-aware fallback: serde's own `rename_all` first, then
+/// `#[try_from_multipart(rename_all)]`. That is not the pure serialize-side rule;
+/// an owner that derives `Serialize` takes [`extract_serde_rename_all`].
 pub fn extract_rename_all(attrs: &[syn::Attribute]) -> Option<String> {
     extract_rename_all_for(attrs, SerdeSide::Serialize)
 }

@@ -146,6 +146,38 @@ fn error_bodies_sharing_a_status_are_merged(#[case] ty: &str, #[case] distinct: 
     assert!(schema.contains("AppError"), "{schema}");
 }
 
+/// R79-PARSER1-L1: a later error body must not nest the `oneOf` of the earlier
+/// ones. A repeat of a branch is dropped (the outer group would otherwise reject
+/// it, as it matches two branches); a new body is appended to the flat group.
+#[rstest]
+#[case::repeated_first_body(
+    "Result<Result<Result<Json<User>, (StatusCode, Json<AppError>)>, (StatusCode, Json<UserErr>)>, (StatusCode, Json<AppError>)>",
+    2
+)]
+#[case::three_distinct_bodies(
+    "Result<Result<Result<Json<User>, (StatusCode, Json<AppError>)>, (StatusCode, Json<UserErr>)>, (StatusCode, Json<Other>)>",
+    3
+)]
+fn error_body_group_stays_flat(#[case] ty: &str, #[case] branch_count: usize) {
+    let sig: syn::Signature = syn::parse_str(&format!("fn handler() -> {ty}")).unwrap();
+    let known: HashSet<&str> = HashSet::from(["User", "UserErr", "AppError", "Other"]);
+    let defs: HashMap<&str, &str> = HashMap::from([
+        ("User", "pub struct User { pub id: i32 }"),
+        ("UserErr", "pub struct UserErr { pub code: i32 }"),
+        ("AppError", "pub struct AppError { pub msg: String }"),
+        ("Other", "pub struct Other { pub note: String }"),
+    ]);
+    let responses = parse_return_type(&sig.output, &known, &defs);
+    let content = responses["400"].content.as_ref().expect("400 body");
+    let schema = serde_json::to_value(&content["application/json"].schema).unwrap();
+    let branches = schema["oneOf"].as_array().expect("oneOf group");
+    assert_eq!(branches.len(), branch_count, "{schema}");
+    assert!(
+        branches.iter().all(|branch| branch.get("oneOf").is_none()),
+        "{schema}"
+    );
+}
+
 /// An error body of another media type than the one already documented on
 /// its status is added beside it, not merged into it.
 #[test]
