@@ -651,6 +651,8 @@ mod tests {
     #[case::crate_rooted_serde_json_value("Value", "crate::serde_json::Value", true)]
     #[case::crate_rooted_serde_json_map("Map", "crate::serde_json::Map", true)]
     #[case::self_rooted_serde_json_map("Map", "self::serde_json::Map", true)]
+    // R79-P4-L1: the same crate-rooted guard covers SeaORM's aliases.
+    #[case::crate_rooted_sea_orm_json("Json", "crate::sea_orm::Json", true)]
     fn known_value_schema_keeps_its_ref(
         #[case] name: &str,
         #[case] ty: &str,

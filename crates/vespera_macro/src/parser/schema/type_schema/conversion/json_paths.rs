@@ -13,11 +13,12 @@ use vespera_core::schema::AdditionalProperties;
 use super::parse_type_to_schema_ref;
 use crate::schema_macro::is_crate_local_root;
 
-/// Whether a `serde_json` segment qualifies `path` (one before its last
-/// segment). A `crate` / `self` / `super` root names a module of the call-site
-/// crate, so `crate::serde_json::Map` is the user's own type, never serde_json's
+/// Whether a `krate` segment qualifies `path` (one before its last segment). A
+/// `crate` / `self` / `super` root names a module of the call-site crate, so
+/// `crate::serde_json::Map` is the user's own type, never serde_json's
 /// (R62-MR4-L1; `schema_assertions/map_leaf.rs` classifies it the same way).
-fn through_serde_json(path: &syn::Path) -> bool {
+/// The same holds for `crate::sea_orm::Json` (R79-P4-L1).
+fn through_crate(path: &syn::Path, krate: &str) -> bool {
     let crate_rooted = path
         .segments
         .first()
@@ -28,7 +29,15 @@ fn through_serde_json(path: &syn::Path) -> bool {
             .iter()
             .rev()
             .skip(1)
-            .any(|segment| segment.ident.unraw() == "serde_json")
+            .any(|segment| segment.ident.unraw() == krate)
+}
+
+fn through_serde_json(path: &syn::Path) -> bool {
+    through_crate(path, "serde_json")
+}
+
+fn through_sea_orm(path: &syn::Path) -> bool {
+    through_crate(path, "sea_orm")
 }
 
 /// `Map` through a `serde_json` segment anywhere before it (`serde_json::Map`,
@@ -76,12 +85,7 @@ pub(super) fn is_json_value_path(
     if !(alias || last.ident.unraw() == "Value") || !last.arguments.is_none() {
         return false;
     }
-    let qualified = through_serde_json(path)
-        || (alias
-            && path
-                .segments
-                .iter()
-                .any(|segment| segment.ident.unraw() == "sea_orm"));
+    let qualified = through_serde_json(path) || (alias && through_sea_orm(path));
     qualified
         || ((alias || path.segments.len() == 1)
             && !known_schemas.contains(last.ident.unraw().to_string().as_str()))
@@ -98,12 +102,7 @@ pub(in crate::parser::schema) fn is_external_json_value(path: &syn::Path) -> boo
         let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
         (alias || last.ident.unraw() == "Value")
             && last.arguments.is_none()
-            && (through_serde_json(path)
-                || (alias
-                    && path
-                        .segments
-                        .iter()
-                        .any(|segment| segment.ident.unraw() == "sea_orm")))
+            && (through_serde_json(path) || (alias && through_sea_orm(path)))
     })
 }
 
@@ -143,5 +142,26 @@ fn is_json_value_type(ty: &Type, known_schemas: &HashSet<impl Borrow<str> + Eq +
             .last()
             .is_some_and(|last| is_json_value_path(&type_path.path, last, known_schemas)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::is_external_json_value;
+
+    /// R79-P4-L1: a `crate` / `self` / `super` root names the call-site crate,
+    /// so `crate::sea_orm::Json` is the user's own type, not SeaORM's.
+    #[rstest]
+    #[case::sea_orm_prelude_json("sea_orm::prelude::Json", true)]
+    #[case::sea_orm_json_value("sea_orm::JsonValue", true)]
+    #[case::crate_rooted_sea_orm_json("crate::sea_orm::Json", false)]
+    #[case::self_rooted_sea_orm_json_value("self::sea_orm::JsonValue", false)]
+    #[case::serde_json_value("serde_json::Value", true)]
+    #[case::crate_rooted_serde_json_value("crate::serde_json::Value", false)]
+    fn external_json_value_paths(#[case] path: &str, #[case] expected: bool) {
+        let path: syn::Path = syn::parse_str(path).unwrap();
+        assert_eq!(is_external_json_value(&path), expected);
     }
 }
