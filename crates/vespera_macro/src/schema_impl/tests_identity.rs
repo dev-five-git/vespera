@@ -167,6 +167,17 @@ fn moved_item_replacement(#[case] source: &str, #[case] replaced: bool) {
     "trait T { #[cfg(all())] const C: () = { struct X; }; } struct X;",
     2
 )]
+// R80-SMB0-L1: a false `#[cfg]` on a non-macro expression statement (a block,
+// `if`, `match`, loop) hides the items inside it; the active forms are controls.
+#[case::inactive_block_statement("fn f() { #[cfg(any())] { struct X; } } struct X;", 1)]
+#[case::active_block_statement_control("fn f() { #[cfg(all())] { struct X; } } struct X;", 2)]
+#[case::inactive_if_statement("fn f() { #[cfg(any())] if true { struct X; } } struct X;", 1)]
+#[case::inactive_match_statement(
+    "fn f() { #[cfg(any())] match 0 { _ => { struct X; } } } struct X;",
+    1
+)]
+#[case::inactive_loop_statement("fn f() { #[cfg(any())] loop { struct X; } } struct X;", 1)]
+#[case::active_if_statement_control("fn f() { #[cfg(all())] if true { struct X; } } struct X;", 2)]
 fn count_items_named_descends_into_nested_items(#[case] source: &str, #[case] expected: usize) {
     let parsed: syn::File = syn::parse_str(source).unwrap();
     assert_eq!(count_items_named(&parsed.items, "X"), expected);
@@ -204,6 +215,12 @@ fn count_items_named_descends_into_nested_items(#[case] source: &str, #[case] ex
     1
 )]
 #[case::expression_tail_naming_it("fn f() { gen!(X) } struct X;", 0)]
+// R80-SMB0-L1: a macro inside a disabled expression statement declares nothing.
+#[case::inactive_block_statement_declares_it(
+    "fn f() { #[cfg(any())] { gen!(struct X); } } struct X;",
+    0
+)]
+#[case::active_block_statement_control("fn f() { #[cfg(all())] { gen!(struct X); } } struct X;", 1)]
 fn macro_items_naming_the_item(#[case] source: &str, #[case] expected: usize) {
     let parsed: syn::File = syn::parse_str(source).unwrap();
     assert_eq!(count_named(&parsed.items, "X").1, expected);

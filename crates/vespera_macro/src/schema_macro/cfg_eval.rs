@@ -68,6 +68,57 @@ pub fn compiled_out(attrs: &[syn::Attribute]) -> bool {
     statically_inactive(&field_cfgs(attrs))
 }
 
+/// [`compiled_out`] for an expression: a statically false `#[cfg]` on an
+/// expression statement (`#[cfg(any())] { .. }`, `if` / `match` / loop / block)
+/// hides everything inside it (R80-SMB0-L1). Every variant that carries
+/// attributes binds them in one or-pattern; the rest carry none.
+pub fn expr_compiled_out(expr: &syn::Expr) -> bool {
+    use syn::Expr;
+    let attrs: &[syn::Attribute] = match expr {
+        Expr::Array(syn::ExprArray { attrs, .. })
+        | Expr::Assign(syn::ExprAssign { attrs, .. })
+        | Expr::Async(syn::ExprAsync { attrs, .. })
+        | Expr::Await(syn::ExprAwait { attrs, .. })
+        | Expr::Binary(syn::ExprBinary { attrs, .. })
+        | Expr::Block(syn::ExprBlock { attrs, .. })
+        | Expr::Break(syn::ExprBreak { attrs, .. })
+        | Expr::Call(syn::ExprCall { attrs, .. })
+        | Expr::Cast(syn::ExprCast { attrs, .. })
+        | Expr::Closure(syn::ExprClosure { attrs, .. })
+        | Expr::Const(syn::ExprConst { attrs, .. })
+        | Expr::Continue(syn::ExprContinue { attrs, .. })
+        | Expr::Field(syn::ExprField { attrs, .. })
+        | Expr::ForLoop(syn::ExprForLoop { attrs, .. })
+        | Expr::Group(syn::ExprGroup { attrs, .. })
+        | Expr::If(syn::ExprIf { attrs, .. })
+        | Expr::Index(syn::ExprIndex { attrs, .. })
+        | Expr::Infer(syn::ExprInfer { attrs, .. })
+        | Expr::Let(syn::ExprLet { attrs, .. })
+        | Expr::Lit(syn::ExprLit { attrs, .. })
+        | Expr::Loop(syn::ExprLoop { attrs, .. })
+        | Expr::Macro(syn::ExprMacro { attrs, .. })
+        | Expr::Match(syn::ExprMatch { attrs, .. })
+        | Expr::MethodCall(syn::ExprMethodCall { attrs, .. })
+        | Expr::Paren(syn::ExprParen { attrs, .. })
+        | Expr::Path(syn::ExprPath { attrs, .. })
+        | Expr::Range(syn::ExprRange { attrs, .. })
+        | Expr::RawAddr(syn::ExprRawAddr { attrs, .. })
+        | Expr::Reference(syn::ExprReference { attrs, .. })
+        | Expr::Repeat(syn::ExprRepeat { attrs, .. })
+        | Expr::Return(syn::ExprReturn { attrs, .. })
+        | Expr::Struct(syn::ExprStruct { attrs, .. })
+        | Expr::Try(syn::ExprTry { attrs, .. })
+        | Expr::TryBlock(syn::ExprTryBlock { attrs, .. })
+        | Expr::Tuple(syn::ExprTuple { attrs, .. })
+        | Expr::Unary(syn::ExprUnary { attrs, .. })
+        | Expr::Unsafe(syn::ExprUnsafe { attrs, .. })
+        | Expr::While(syn::ExprWhile { attrs, .. })
+        | Expr::Yield(syn::ExprYield { attrs, .. }) => attrs,
+        _ => &[],
+    };
+    compiled_out(attrs)
+}
+
 /// The `(predicate, meta)` pairs of the `cfg_attr(p, m, ..)` attributes of
 /// `attrs`. A nested `cfg_attr(q, m, ..)` among them is flattened under
 /// `all(p, q)`, the predicate rustc gives its items (R48-SM3-L1); an attribute
