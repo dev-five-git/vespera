@@ -2,7 +2,7 @@
 //! body, `Json<(A, B)>` is one JSON array, error tuples are searched like the
 //! success side, axum's raw text / byte bodies and `NoContent` / `Redirect`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rstest::rstest;
 
@@ -176,6 +176,34 @@ fn error_body_group_stays_flat(#[case] ty: &str, #[case] branch_count: usize) {
         branches.iter().all(|branch| branch.get("oneOf").is_none()),
         "{schema}"
     );
+}
+
+/// A schema-less body of a shared media type takes the other body's schema
+/// (in either order) instead of forming a `oneOf`.
+#[rstest]
+#[case::earlier_empty(false)]
+#[case::later_empty(true)]
+fn error_body_without_a_schema_keeps_the_other(#[case] earlier_has_schema: bool) {
+    let media = |schema: Option<SchemaRef>| {
+        BTreeMap::from([(
+            "application/json".to_string(),
+            MediaType {
+                schema,
+                example: None,
+                examples: None,
+                encoding: None,
+            },
+        )])
+    };
+    let body = SchemaRef::Inline(Box::new(Schema::string()));
+    let (mut existing, later) = if earlier_has_schema {
+        (media(Some(body.clone())), media(None))
+    } else {
+        (media(None), media(Some(body.clone())))
+    };
+    merge_error_bodies(&mut existing, later);
+    let merged = serde_json::to_value(&existing["application/json"].schema).unwrap();
+    assert_eq!(merged, serde_json::to_value(Some(body)).unwrap());
 }
 
 /// An error body of another media type than the one already documented on
