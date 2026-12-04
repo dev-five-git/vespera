@@ -32,8 +32,28 @@ final class VesperaBridgeNativeLifecycle {
     private static Duration pendingStopTimeout;
     /** True while a decided stop runs outside {@link #LOCK}. Guarded by {@link #LOCK}. */
     private static boolean stopping;
+    /**
+     * Native drains running now, whether decided by the last live context or
+     * requested by the application through {@link VesperaBridge#shutdown}.
+     * Guarded by {@link #LOCK}.
+     */
+    private static int drains;
 
     private VesperaBridgeNativeLifecycle() {
+    }
+
+    /** A drain starts; {@link #acquire()} refuses until the matching {@link #endDrain()}. */
+    static void beginDrain() {
+        synchronized (LOCK) {
+            drains++;
+        }
+    }
+
+    /** The drain started by {@link #beginDrain()} returned or threw. */
+    static void endDrain() {
+        synchronized (LOCK) {
+            drains--;
+        }
     }
 
     /** One context's hold on the runtime; {@link #release} is idempotent per lease. */
@@ -49,7 +69,7 @@ final class VesperaBridgeNativeLifecycle {
      */
     static Lease acquire() {
         synchronized (LOCK) {
-            if (stopping || VesperaBridge.isShutdown()) {
+            if (stopping || drains > 0 || VesperaBridge.isShutdown()) {
                 throw new IllegalStateException("the native runtime of this JVM is shut down"
                         + " or shutting down; a Spring context started now cannot dispatch");
             }

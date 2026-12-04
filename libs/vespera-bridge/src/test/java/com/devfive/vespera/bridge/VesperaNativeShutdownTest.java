@@ -38,6 +38,34 @@ class VesperaNativeShutdownTest {
     }
 
     @Test
+    void anApplicationDrainRefusesNewLeasesWhileItRunsAndAllowsThemAfterwards() throws Exception {
+        // Not the lifecycle's release-driven stop: VesperaBridge.shutdown drains directly,
+        // so only the drain itself marks the runtime as stopping.
+        CountDownLatch draining = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread drainer = new Thread(() -> VesperaNativeShutdown.stop(TIMEOUT, millis -> {
+            draining.countDown();
+            try {
+                release.await(BOUNDED_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return true;
+        }), "application-drain");
+        drainer.start();
+        try {
+            assertTrue(draining.await(BOUNDED_WAIT_SECONDS, TimeUnit.SECONDS), "the drain never started");
+            assertThrows(IllegalStateException.class, VesperaBridgeNativeLifecycle::acquire);
+        } finally {
+            release.countDown();
+            drainer.join(TimeUnit.SECONDS.toMillis(BOUNDED_WAIT_SECONDS));
+        }
+        // The drain returned and the runtime was not shut down through VesperaBridge.shutdown.
+        VesperaBridgeNativeLifecycle.Lease lease = VesperaBridgeNativeLifecycle.acquire();
+        VesperaBridgeNativeLifecycle.release(lease, false, TIMEOUT, ignored -> { });
+    }
+
+    @Test
     void aContextStartingDuringTheDrainIsNotBlockedByTheClassMonitorAndFailsFast() throws Exception {
         Field nativeField = VesperaBridge.class.getDeclaredField("nativeLoaded");
         Field loadedField = VesperaBridge.class.getDeclaredField("loaded");

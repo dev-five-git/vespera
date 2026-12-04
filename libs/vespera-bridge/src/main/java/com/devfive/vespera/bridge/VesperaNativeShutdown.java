@@ -25,10 +25,15 @@ final class VesperaNativeShutdown {
      */
     static boolean stop(Duration timeout, LongPredicate nativeStop) {
         synchronized (DRAIN_LOCK) {
+            // Visible to VesperaBridgeNativeLifecycle#acquire for the whole drain, so a
+            // context starting meanwhile fails fast instead of reporting UP and then 503.
+            VesperaBridgeNativeLifecycle.beginDrain();
             try {
                 return nativeStop.test(timeoutMillis(timeout));
             } catch (UnsatisfiedLinkError olderNativeLibrary) {
                 return false;
+            } finally {
+                VesperaBridgeNativeLifecycle.endDrain();
             }
         }
     }
