@@ -1,12 +1,15 @@
 package com.devfive.vespera.bridge;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -224,5 +227,51 @@ class NativeExtractionSweepTest {
         assertFalse(NativeExtractionSweep.sameKey("key", null));
         assertFalse(NativeExtractionSweep.sameKey("key", "other"));
         assertTrue(NativeExtractionSweep.sameKey("key", "key"));
+    }
+
+    @Test
+    void orphanCopySweepTakesOnlyOldOwnedTempFilesOfThatLibrary() throws IOException {
+        Path dir = Files.createTempDirectory("vespera-native-copies-");
+        try {
+            UserPrincipal owner = me(dir);
+            Path old = Files.writeString(dir.resolve("demo.dll.1.tmp"), "partial");
+            Files.setLastModifiedTime(old, OLD);
+            Path fresh = Files.writeString(dir.resolve("demo.dll.2.tmp"), "in progress");
+            Path foreign = Files.writeString(dir.resolve("other.dll.3.tmp"), "x");
+            Files.setLastModifiedTime(foreign, OLD);
+
+            assertEquals(0, NativeExtractionSweep.sweepOrphanCopies(dir, "demo.dll", NOW, SOMEONE_ELSE));
+            assertTrue(Files.exists(old), "a copy this user does not own is kept");
+
+            assertEquals(1, NativeExtractionSweep.sweepOrphanCopies(dir, "demo.dll", NOW, owner));
+            assertTrue(Files.notExists(old), "an old copy of this library is removed");
+            assertTrue(Files.isRegularFile(fresh), "a young copy may belong to a JVM still writing it");
+            assertTrue(Files.isRegularFile(foreign), "another library's temp file is never touched");
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    @Test
+    void extractionRemovesAnOrphanedCopyLeftByAKilledJvm() throws IOException {
+        Path base = Files.createTempDirectory("vespera-native-orphan-");
+        try {
+            byte[] content = "pretend cdylib".getBytes(StandardCharsets.UTF_8);
+            VesperaNativeLoader.ResourceOpener opener = () -> new ByteArrayInputStream(content);
+            Path lib = VesperaNativeLoader.extract("native/x/demo.dll", "demo.dll", base, opener);
+            Path dir = lib.getParent();
+            Files.delete(lib);
+            Path orphan = Files.writeString(dir.resolve("demo.dll.1234.tmp"), "partial");
+            Files.setLastModifiedTime(orphan, OLD);
+            Path fresh = Files.writeString(dir.resolve("demo.dll.5678.tmp"), "in progress");
+
+            Path again = VesperaNativeLoader.extract("native/x/demo.dll", "demo.dll", base, opener);
+            assertEquals(lib, again);
+            assertArrayEquals(content, Files.readAllBytes(again));
+            assertTrue(Files.notExists(orphan), "extracting again removes the old orphaned copy");
+            assertTrue(Files.isRegularFile(fresh), "a young copy is kept for the JVM writing it");
+        } finally {
+            deleteTree(base);
+        }
     }
 }
