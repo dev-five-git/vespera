@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 use std::cell::{LazyCell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use syn::Type;
 use syn::visit::Visit;
@@ -126,35 +125,40 @@ fn call_site_crate_aliases() -> Vec<(String, String)> {
     memoized_crate_aliases(file.as_deref())
 }
 
-/// The memo's entry: a file, its modification time and its aliases.
-type AliasMemo = Option<(PathBuf, Option<SystemTime>, Vec<(String, String)>)>;
+/// The memo's entry: a file, its fingerprint (modification time and length,
+/// as the file cache keys its own entries) and its aliases.
+type AliasMemo = Option<(
+    PathBuf,
+    Option<file_cache::FileFingerprint>,
+    Vec<(String, String)>,
+)>;
 
 thread_local! {
-    /// The last call-site file's crate aliases, with its path and mtime: the
+    /// The last call-site file's crate aliases, with its path and fingerprint: the
     /// conversion asks for them on every multi-segment path, and a long-lived
     /// proc-macro server may see the file edited.
     static ALIAS_MEMO: RefCell<AliasMemo> = const { RefCell::new(None) };
 }
 
 /// [`call_site_crate_aliases`] for the file at `path`, read once per path and
-/// modification time (`None`: no file is known).
+/// file fingerprint (`None`: no file is known). The fingerprint is the file
+/// cache's own mtime + length pair, so an edit that keeps the mtime on a
+/// coarse-timestamp filesystem and changes the length is seen (R80-MR4-L1).
 pub(super) fn memoized_crate_aliases(path: Option<&Path>) -> Vec<(String, String)> {
     let Some(path) = path else {
         return Vec::new();
     };
-    let mtime = std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok();
+    let fingerprint = file_cache::get_file_fingerprint(path);
     ALIAS_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if let Some((cached, cached_mtime, aliases)) = memo.as_ref()
+        if let Some((cached, cached_fingerprint, aliases)) = memo.as_ref()
             && cached == path
-            && *cached_mtime == mtime
+            && *cached_fingerprint == fingerprint
         {
             return aliases.clone();
         }
         let aliases = crate_aliases_at(Some(path));
-        *memo = Some((path.to_path_buf(), mtime, aliases.clone()));
+        *memo = Some((path.to_path_buf(), fingerprint, aliases.clone()));
         aliases
     })
 }
@@ -498,6 +502,30 @@ mod tests {
         assert_eq!(memoized_crate_aliases(None), Vec::new());
         std::fs::remove_file(&with_alias).unwrap();
         std::fs::remove_file(&without).unwrap();
+    }
+
+    /// R80-MR4-L1: an edit that changes the length but restores the mtime (a
+    /// coarse-timestamp filesystem, a `cp -p`) is not answered from the memo.
+    #[test]
+    fn memoized_crate_aliases_notice_an_edit_that_keeps_the_mtime() {
+        let path = std::env::temp_dir().join(format!("vespera-memo-{}-c.rs", std::process::id()));
+        std::fs::write(&path, "use vespera::serde_json as sj;\n").unwrap();
+        let original = std::fs::metadata(&path).unwrap().modified().unwrap();
+        file_cache::bump_epoch();
+        let before = vec![("sj".to_string(), "serde_json".to_string())];
+        assert_eq!(memoized_crate_aliases(Some(&path)), before);
+
+        std::fs::write(&path, "use vespera::serde_json as renamed;\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
+        file_cache::bump_epoch();
+        let after = vec![("renamed".to_string(), "serde_json".to_string())];
+        assert_eq!(memoized_crate_aliases(Some(&path)), after);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

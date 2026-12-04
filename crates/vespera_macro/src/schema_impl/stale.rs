@@ -31,7 +31,7 @@ use std::{
 };
 
 use crate::metadata::StructMetadata;
-use crate::schema_macro::cfg_eval::compiled_out;
+use crate::schema_macro::cfg_eval::{compiled_out, expr_compiled_out};
 use crate::schema_macro::file_cache::{
     FileFingerprint, get_file_content, get_file_fingerprint, with_fallback_parse,
 };
@@ -187,6 +187,14 @@ fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
         fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
             if !compiled_out(&stmt.attrs) {
                 syn::visit::visit_stmt_macro(self, stmt);
+            }
+        }
+        // A non-macro expression statement (`#[cfg(any())] { schema_type!(..); }`,
+        // an `if` / `match` / loop) holds its `#[cfg]` on the expression, so a
+        // false one hides the invocations inside it (R80-SMB0-L1).
+        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+            if !expr_compiled_out(expr) {
+                syn::visit::visit_expr(self, expr);
             }
         }
         // A `let` statement's initialiser can hold an invocation (`let _ =

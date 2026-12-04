@@ -275,7 +275,7 @@ fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
 // R79-SMI-L1), so the body runs past the line cap.
 #[allow(clippy::too_many_lines)]
 fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> (usize, usize) {
-    use crate::schema_macro::cfg_eval::compiled_out;
+    use crate::schema_macro::cfg_eval::{compiled_out, expr_compiled_out};
     struct Counter<'a> {
         ident: &'a str,
         count: usize,
@@ -355,6 +355,14 @@ fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> 
         fn visit_local(&mut self, local: &'ast syn::Local) {
             if !compiled_out(&local.attrs) {
                 syn::visit::visit_local(self, local);
+            }
+        }
+        // A non-macro expression statement (`#[cfg(any())] { struct X; }`, an
+        // `if` / `match` / loop) carries its `#[cfg]` on the expression, so a
+        // false one hides what it contains (R80-SMB0-L1).
+        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+            if !expr_compiled_out(expr) {
+                syn::visit::visit_expr(self, expr);
             }
         }
         // The associated items of an impl / trait block (R21-SM0-1, round 21):

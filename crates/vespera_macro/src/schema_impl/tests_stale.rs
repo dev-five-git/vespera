@@ -291,6 +291,38 @@ fn disabled_schema_type_invocation_does_not_keep_its_entry() {
     assert!(!super::stale::left_its_file(&stored));
 }
 
+/// R80-SMB0-L1: a `schema_type!` inside a disabled expression statement (a block,
+/// `if`, `match`) names no DTO either; the enabled form is the control.
+#[rstest::rstest]
+#[case::block("{ schema_type!(UserDto from Model); }")]
+#[case::if_expression("if true { schema_type!(UserDto from Model); }")]
+#[case::match_expression("match 0 { _ => { schema_type!(UserDto from Model); } }")]
+fn disabled_expression_statement_invocation_does_not_keep_its_entry(#[case] statement: &str) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("dto.rs");
+    std::fs::write(&file, "schema_type!(UserDto from Model);\n").unwrap();
+    bump_epoch();
+    let identity = format!("{}::UserDto@1:14", file.display());
+    super::stale::record(Some(&identity));
+    let stored = StructMetadata {
+        source_identity: Some(identity),
+        ..StructMetadata::new("UserDto".to_string(), String::new())
+    };
+
+    std::fs::write(&file, format!("fn f() {{ #[cfg(any())] {statement} }}\n")).unwrap();
+    bump_epoch();
+    assert!(super::stale::left_its_file(&stored));
+
+    // A different length too: Windows may give both writes the same mtime.
+    std::fs::write(
+        &file,
+        format!("fn f() {{ #[cfg(not(any()))] {statement} }}\n"),
+    )
+    .unwrap();
+    bump_epoch();
+    assert!(!super::stale::left_its_file(&stored));
+}
+
 /// SM0-L2 (IDE-only): every re-expansion of a moved `schema_type!` replaces its
 /// record, so the fingerprint map holds one entry for the DTO, not one per edit.
 #[test]
