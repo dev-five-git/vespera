@@ -1,7 +1,7 @@
 'use client'
 import { Box, Flex, Grid, Text, VStack } from '@devup-ui/react'
 import Link from 'next/link'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 
 import { SideMenuItem } from '@/constants'
 
@@ -36,6 +36,7 @@ export function SideMenu({
   children?: React.ReactNode
 }) {
   const [expanded, setExpanded] = useState(false)
+  const childRegionId = useId()
   const { selected, setSelected } = useSideMenu()
   const isSelected = selected === value
   const href = [hrefPrefix, value].join('/')
@@ -65,6 +66,7 @@ export function SideMenu({
             bg: '$vesperaHover',
           }}
           alignItems="center"
+          aria-controls={childRegionId}
           aria-expanded={expanded}
           as="button"
           bg={isSelected ? '$vesperaSelected' : 'transparent'}
@@ -118,7 +120,9 @@ export function SideMenu({
           gridTemplateRows={expanded ? '1fr' : '0fr'}
           transition="grid-template-rows 0.2s ease-in-out"
         >
-          <Box overflow="hidden">
+          {/* A collapsed region is clipped by its 0fr grid row, so it must also
+              leave the tab order and the accessibility tree. */}
+          <Box id={childRegionId} inert={!expanded} overflow="hidden">
             <Flex gap="2px">
               <Box borderRight="solid 1px $border" w="16px" />
               <VStack flexGrow="1">
