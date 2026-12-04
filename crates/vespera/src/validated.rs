@@ -512,11 +512,18 @@ fn serde_error_entry(error: &dyn std::error::Error, fallback: String) -> Envelop
 
     // serde reports `missing field `x`` at the PARENT path; point at the field.
     let entry = |path: &::serde_path_to_error::Path, message: String| {
-        let rendered = path.to_string();
-        let mut path = if rendered == "." || rendered == "?" {
+        // The root is read from the segments, not the rendered text: a map key
+        // or renamed field spelled `.` / `?` renders like the root (`.`) or
+        // an untracked position (`?`).
+        let mut segments = path.iter();
+        let root = matches!(
+            (segments.next(), segments.next()),
+            (None, _) | (Some(::serde_path_to_error::Segment::Unknown), None)
+        );
+        let mut path = if root {
             String::new()
         } else {
-            rendered
+            path.to_string()
         };
         if let Some(field) = missing_field_name(&message) {
             if !path.is_empty() {
@@ -847,6 +854,29 @@ mod tests {
         let entry = serde_error_entry(&wrapped, String::new());
         assert!(entry.path.len() < 512, "path is {} bytes", entry.path.len());
         assert!(entry.path.ends_with("... (truncated)"));
+    }
+
+    /// A root key spelled `.` or `?` renders like the root / an untracked
+    /// position; it is still reported as its own path, while a real root
+    /// error keeps the empty path.
+    #[test]
+    fn a_root_key_spelled_like_the_root_keeps_its_path() {
+        for key in [".", "?"] {
+            let body = format!(r#"{{"{key}":"not-a-number"}}"#);
+            let mut de = serde_json::Deserializer::from_str(&body);
+            let error = serde_path_to_error::deserialize::<
+                _,
+                std::collections::BTreeMap<String, u32>,
+            >(&mut de)
+            .expect_err("a string value must not deserialize as u32");
+            let entry = serde_error_entry(&Wrapped(error), String::new());
+            assert_eq!(entry.path, key);
+        }
+        let mut de = serde_json::Deserializer::from_str("[]");
+        let error =
+            serde_path_to_error::deserialize::<_, std::collections::BTreeMap<String, u32>>(&mut de)
+                .expect_err("an array is not a map");
+        assert_eq!(serde_error_entry(&Wrapped(error), String::new()).path, "");
     }
 
     /// The garde side of the envelope is bounded like the serde side: a long

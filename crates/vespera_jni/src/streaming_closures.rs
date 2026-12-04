@@ -575,8 +575,9 @@ pub fn make_push_closure(
     // `vespera_inprocess`'s `config` module),
     // so every segment length (<= chunk_size) fits an `i32`.  Precompute the
     // saturating bound once so the per-segment length conversion below needs no
-    // panic site; the `unwrap_or` fallback is the buffer size (never exceeds it),
-    // so it stays write-safe even if the clamp invariant were ever broken.
+    // panic site. The `unwrap_or` fallback (`i32::MAX`) is unreachable under
+    // the clamp; were it broken, the JVM bounds-checks `write(buf, 0, len)` and
+    // the thrown `IndexOutOfBoundsException` ends the stream as a write failure.
     let chunk_size_i32 = i32::try_from(chunk_size).unwrap_or(i32::MAX);
     // Latches once the Java OutputStream errors (e.g. the client
     // disconnected mid-download): subsequent frames become a cheap
@@ -607,8 +608,8 @@ pub fn make_push_closure(
                 arr.set_region(env, 0, crate::jni_buf::as_jbytes(seg))?;
                 // seg.len() <= chunk_size <= 8 MiB always fits i32; the
                 // `unwrap_or(chunk_size_i32)` fallback is unreachable but keeps
-                // this FFI hot path panic-free (and write-safe: the fallback is
-                // the buffer length) if the clamp invariant ever changes.
+                // this FFI hot path panic-free if the clamp invariant ever
+                // changes (an over-long `len` is then a JVM bounds error).
                 let len = i32::try_from(seg.len()).unwrap_or(chunk_size_i32);
                 call_output_stream_write(env, &stream, &buf, len)?;
                 // A thrown `write()` (e.g. the client disconnected mid-download)
