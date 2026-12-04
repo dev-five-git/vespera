@@ -23,9 +23,11 @@ import java.util.Set;
  * proxy's own plain-text errors ({@link ProxyErrors} shape).
  *
  * <p>Only {@link HttpHeaders} methods present in Spring Framework 6.2 and 7
- * are used ({@code getFirst} / {@code set} / {@code add} /
- * {@code setContentLength}). Package-private: an internal collaborator of the
- * reactive proxy.
+ * are used ({@code getFirst} / {@code set} / {@code add} / {@code addAll} /
+ * {@code clear} / {@code forEach} / {@code setContentLength}), all declared
+ * directly on {@code HttpHeaders} in both lines (Framework 7 drops the
+ * {@code MultiValueMap} supertype). Package-private: an internal collaborator
+ * of the reactive proxy.
  */
 final class ReactiveProxyResponse {
     private static final String CORS_PREFIX = "access-control-";

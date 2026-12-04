@@ -6,7 +6,7 @@ Gradle plugin `kr.devfive.vespera-bridge` (Maven Central / Plugin Portal: `kr.de
 
 | Property | Default | Purpose |
 |---|---|---|
-| `crateName` | — (required) | Cargo package (`my-app`) or its underscore form; selects the library file name |
+| `crateName` | — (required when a local cdylib is bundled, i.e. `cargoRoot` or `targetDir` is set) | Cargo package (`my-app`) or its underscore form; selects the library file name. Not needed for an `extraNativeLibs`-only setup or a `bundleNative = false` native-jar consumer |
 | `packageName` / `libName` | derived | `cargo build -p` spec / custom `[lib] name` |
 | `cargoRoot`, `targetDir`, `cargoProfile` | `<cargoRoot>/target`, `release` | where the cdylib is read from (leave both locations unset to bundle only `extraNativeLibs`) |
 | `autoBuildCargo` | `false` | run `cargoBuild` before `bundleNativeLib` |
