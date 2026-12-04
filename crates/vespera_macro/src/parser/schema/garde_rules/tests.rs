@@ -543,3 +543,40 @@ fn invisible_group_option_inner_is_documented() {
     );
     assert_eq!(length_and_minimum(&item), (Some(1), None));
 }
+
+/// `(minLength, maxLength)` of the `value` property of `item`.
+fn string_length_bounds(item: &syn::ItemStruct) -> (Option<usize>, Option<usize>) {
+    let schema = parse_struct_to_schema(
+        item,
+        &HashSet::<String>::new(),
+        &HashMap::<String, String>::new(),
+    );
+    let SchemaRef::Inline(property) = &schema.properties.as_ref().unwrap()["value"] else {
+        panic!("inline property");
+    };
+    (property.min_length, property.max_length)
+}
+
+/// A non-literal `length` bound (a const) leaves an earlier literal bound of the
+/// same rule alone, as `range` does: garde still enforces both, so both are
+/// documented.
+#[rstest]
+#[case::literal_min_kept_over_const_equal(
+    "#[garde(length(chars, min = 2, equal = EXACT))] value: String",
+    (Some(2), None)
+)]
+#[case::equal_kept_over_const_min(
+    "#[garde(length(chars, equal = 5, min = MIN_LEN))] value: String",
+    (Some(5), Some(5))
+)]
+#[case::literal_max_kept_over_const_equal(
+    "#[garde(length(chars, max = 9, equal = EXACT))] value: String",
+    (None, Some(9))
+)]
+fn non_literal_length_bound_keeps_literal_bounds(
+    #[case] field_src: &str,
+    #[case] expected: (Option<usize>, Option<usize>),
+) {
+    let item: syn::ItemStruct = syn::parse_str(&format!("struct S {{ {field_src} }}")).unwrap();
+    assert_eq!(string_length_bounds(&item), expected);
+}
