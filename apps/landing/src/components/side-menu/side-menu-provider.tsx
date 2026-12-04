@@ -31,7 +31,11 @@ export function SideMenuProvider({
     setInnerSelected(selected)
     onSelect?.(selected)
   }
-  const selected = controlledSelected ?? innerSelected
+  // Controlled/uncontrolled rule: `selected === undefined` means the parent
+  // does not control the selection, so the internal state is used. Any other
+  // value, including `null` ("nothing selected"), is the controlled selection.
+  const selected =
+    controlledSelected !== undefined ? controlledSelected : innerSelected
   return (
     <SideMenuContext.Provider value={{ selected, setSelected: handleSelect }}>
       {children}
