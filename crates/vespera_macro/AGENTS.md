@@ -14,6 +14,7 @@ vespera_macro/
 ├── src/
 │   ├── lib.rs                    # Proc-macro entry points only (thin dispatch to *_impl)
 │   ├── args.rs + args/           # #[route] attribute argument parsing (RouteArgs)
+│   ├── cargo_bins.rs             # [[bin]] manifest reader (crate layout + result-alias binary roots)
 │   ├── collector.rs + collector/ # Filesystem scanning, route discovery
 │   ├── cron_impl.rs + cron_impl/ # #[cron("...")] attribute macro implementation
 │   ├── env_access.rs             # The only environment reads (thread-local test overrides)

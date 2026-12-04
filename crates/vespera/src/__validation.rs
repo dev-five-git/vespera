@@ -57,7 +57,7 @@ impl<T: garde::Validate + ?Sized> AssertValidate for T {}
 /// takes the literal in its own type (so an out-of-range literal is still the
 /// compiler's `overflowing_literals` error), a float target takes it as an
 /// `i128` (an unsuffixed `0` never infers as `f64`).
-pub trait RangeBound: Sized {
+pub trait RangeBound: Sized + PartialOrd {
     /// The type an integer-literal bound is written in for this target.
     type Literal;
     /// The value of the lower bound `bound`.
@@ -105,6 +105,29 @@ where
     }
     max.filter(|&max| !<T::Size as RangeBound>::admits_max(max))
         .map(|max| garde::Error::new(format!("greater than {max}")))
+}
+
+/// The error for an alias field whose documented `minimum` / `maximum` pair
+/// crosses once rounded to the field type (`minimum = 2.5, maximum = 2.7` on
+/// `type Count = u32` is `3..=2`): no value of the type lies in the declared
+/// interval, so `garde`'s `range` rule would reject every present value. Checked
+/// on the bounds after [`RangeBound`] conversion, after
+/// [`range_unsatisfiable`]; `None` when the pair holds a value. An absent value
+/// passes, like `garde`'s rule. The pair is the documented `f64` values, so an
+/// alias float pair (`2.5..2.7`) that holds `2.6` is accepted.
+pub fn range_inverted<T>(value: &T, min: f64, max: f64) -> Option<garde::Error>
+where
+    T: garde::rules::range::Bounds,
+    T::Size: RangeBound,
+{
+    if value.validate_bounds(T::MAX, T::MIN).is_ok() {
+        return None;
+    }
+    (<T::Size as RangeBound>::min(min) > <T::Size as RangeBound>::max(max)).then(|| {
+        garde::Error::new(format!(
+            "no value of the field's type lies in [{min}, {max}]"
+        ))
+    })
 }
 
 /// The error for a non-finite value of a float field with a
@@ -283,6 +306,19 @@ mod tests {
         assert!(<f64 as RangeBound>::admits_min(1e300) && <f64 as RangeBound>::admits_max(-1e300));
         assert!(<f32 as RangeBound>::admits_min(1e300) && <f32 as RangeBound>::admits_max(-1e300));
         assert!(super::range_unsatisfiable(&0u8, Some(1.5), Some(2.5)).is_none());
+        // `2.5..2.7` holds no `u32` (`3..=2` once rounded) but holds the `f64` 2.6.
+        assert!(super::range_inverted(&0u32, 2.5, 2.7).is_some());
+        assert_eq!(
+            super::range_inverted(&0u32, 2.5, 2.7).map(|e| e.to_string()),
+            Some("no value of the field's type lies in [2.5, 2.7]".to_owned())
+        );
+        assert!(super::range_inverted(&2.6f64, 2.5, 2.7).is_none());
+        assert!(super::range_inverted(&2.7f64, 2.8, 2.5).is_some());
+        assert!(super::range_inverted(&2.5f64, 2.5, 2.5).is_none());
+        assert!(super::range_inverted(&Some(Some(3u32)), 2.5, 3.5).is_none());
+        assert!(super::range_inverted(&None::<u32>, 2.5, 2.7).is_none());
+        assert!(super::range_inverted(&2.6f32, 2.5, 2.7).is_none());
+        assert!(super::range_inverted(&0u8, 300.5, 2.7).is_some());
         // `Option` layers range as their innermost type, like `garde`'s rule.
         assert!(super::range_unsatisfiable(&Some(Some(0u8)), Some(300.5), None).is_some());
         assert!(super::range_unsatisfiable(&None::<u8>, None, Some(2.5)).is_none());
