@@ -35,6 +35,15 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("Limit", "struct Limit { limit: u32 }"),
     ("OptLimit", "struct OptLimit { limit: Option<String> }"),
     ("StrLimit", "struct StrLimit { limit: String }"),
+    ("TagNum", "struct TagNum { tag: u8 }"),
+    (
+        "Meta2",
+        "struct Meta2 { tag: String, #[serde(flatten)] opt: OptBy }",
+    ),
+    (
+        "Other",
+        r#"struct Other { #[serde(rename = "Bytes")] bytes: String }"#,
+    ),
 ];
 
 /// The request and response schemas of `src`, whose flattened members are
@@ -124,21 +133,23 @@ fn leaver_keeps_a_variant_key_a_later_enum_may_take() {
     assert!(json.contains("anyOf"), "{json}");
 }
 
-/// An earlier externally tagged enum owns its variant keys: the leaver declared
-/// after it does not see them, so its `Text` schema is not joined with the
-/// enum's payload (no `{not: {}}`).
+/// An earlier externally tagged enum takes only the FIRST buffered variant key,
+/// so the leaver declared after it still sees the other variant keys (R83-P3-3):
+/// its `Text` stays lenient (`anyOf`, no `{not: {}}`), joined with the enum's
+/// payload.
 #[test]
-fn leaver_drops_a_variant_key_an_earlier_enum_owns() {
+fn leaver_keeps_a_variant_key_an_earlier_enum_may_leave() {
     let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] data: DataOnly, #[serde(flatten)] lean: LeanOpt }";
-    assert_eq!(
-        request_property(src, "Text"),
-        serde_json::json!({"type": "string"})
-    );
+    let json = request_property(src, "Text").to_string();
+    assert!(!json.contains("\"not\""), "{json}");
+    assert!(json.contains("anyOf"), "{json}");
 }
 
 /// serde writes an own field and a flattened member with the same key twice
-/// (`{"kind": "x", "kind": 5}`): the response view documents either schema,
-/// while the request view keeps the own field's schema alone.
+/// (`{"kind": "x", "kind": 5}`): the response view documents either schema.
+/// The request view refuses the key instead: serde matches the own field first,
+/// so the required `kind` of `KindNum` never arrives (R83-P3-2; the serde proof
+/// is `flatten_request_fidelity_r83.rs` in `vespera`'s tests).
 #[test]
 fn pinned_own_key_is_either_in_the_response_view() {
     let src =
@@ -146,12 +157,85 @@ fn pinned_own_key_is_either_in_the_response_view() {
     let (request, response) = views(src);
     assert_eq!(
         request["properties"]["kind"],
-        serde_json::json!({"type": "string"})
+        serde_json::json!({"not": {}})
     );
     assert!(
         response["properties"]["kind"]["anyOf"].is_array(),
         "{response}"
     );
+}
+
+/// R83-P3-2: an own field consumes a key before any flattened member reads the
+/// buffer. A non-optional member that REQUIRES that key never gets it, so the
+/// request view refuses it whether or not the outer struct denies unknown
+/// fields.
+#[rstest]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Ev { kind: String, #[serde(flatten)] num: KindNum }"
+)]
+#[case::open("struct Ev { kind: String, #[serde(flatten)] num: KindNum }")]
+fn own_field_shadowing_a_required_key_refuses_it(#[case] src: &str) {
+    assert_eq!(
+        request_property(src, "kind"),
+        serde_json::json!({"not": {}}),
+        "{src}"
+    );
+}
+
+/// An OPTIONAL flattened member is `None` when its key fails, so an own field
+/// shadowing its key keeps the own schema (serde then never rejects the body).
+#[test]
+fn own_field_shadowing_a_key_of_an_optional_member_keeps_it() {
+    let src = "#[serde(deny_unknown_fields)] struct Ev { kind: String, #[serde(flatten)] num: Option<KindNum> }";
+    assert_eq!(
+        request_property(src, "kind"),
+        serde_json::json!({"type": "string"})
+    );
+}
+
+/// R83-P3-1: `TagPage` takes `tag` before `Meta2` (a leaver with its own
+/// flatten field) reads the buffer, so `Meta2` never gets its required `tag`.
+/// The request view refuses every value: the open view references no `tag`
+/// (`{not: {}}`); the denied one merges `TagPage`'s string first, so the refusal
+/// joins it (`allOf`).
+#[rstest]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] meta: Meta2 }",
+    serde_json::json!({"allOf": [{"type": "string"}, {"not": {}}]})
+)]
+#[case::open(
+    "struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] meta: Meta2 }",
+    serde_json::json!({"not": {}})
+)]
+fn leaver_refuses_a_required_key_an_earlier_taker_took(
+    #[case] src: &str,
+    #[case] expected: serde_json::Value,
+) {
+    assert_eq!(request_property(src, "tag"), expected, "{src}");
+}
+
+/// An optional leaver (`Option<Meta2>`) is `None` when its key fails: the key
+/// is only removed from it, and the earlier taker's schema stands.
+#[test]
+fn optional_leaver_keeps_an_earlier_takers_required_key() {
+    let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] meta: Option<Meta2> }";
+    assert_eq!(
+        request_property(src, "tag"),
+        serde_json::json!({"type": "string"})
+    );
+}
+
+/// R83-P3-3: an earlier externally tagged enum takes only the FIRST buffered
+/// variant key (`Text`). `Other` reads `Bytes` whenever the enum took another
+/// variant key first, so its `Bytes` is lenient (`anyOf`, joined with the enum's
+/// payload) instead of `{not: {}}`, which would refuse `{"Text": .., "Bytes": ..}`
+/// that serde accepts.
+#[test]
+fn later_member_keeps_a_variant_key_an_earlier_enum_may_take() {
+    let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] data: DataOnly, #[serde(flatten)] other: Other }";
+    let json = request_property(src, "Bytes").to_string();
+    assert!(!json.contains("\"not\""), "{json}");
+    assert!(json.contains("anyOf"), "{json}");
 }
 
 /// serde gives `limit` to the first taker (`Limit`), so the `Option<String>`

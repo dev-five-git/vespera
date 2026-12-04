@@ -103,7 +103,7 @@ use crate::schema_macro::type_utils::option_inner;
 mod combinators;
 mod leaving;
 use combinators::{any_of_branches, both, either, lenient};
-use leaving::{drop_taken, earlier_keys, later_members, request_member};
+use leaving::{drop_taken, earlier_keys, later_members, never_present, request_member};
 mod keyed;
 use keyed::exclusive_enum;
 
@@ -697,7 +697,9 @@ pub(in crate::parser::schema) fn resolve_reference(
 /// from those members first (`drop_taken`), so only the members that still
 /// read a key reach this merge. A `pinned` key (an own
 /// field of the object) keeps its schema in the request view: serde matches own
-/// named fields before any flattened member sees the key. The response view
+/// named fields before any flattened member sees the key. A non-optional member
+/// that REQUIRES a pinned key never gets it, so the request view refuses every
+/// value of that key (`{not: {}}`, R83-P3-2). The response view
 /// writes both entries (`{"kind": "x", "kind": 5}`), so a pinned key there
 /// documents either schema.
 fn merge(
@@ -707,6 +709,16 @@ fn merge(
     pinned: &BTreeSet<String>,
 ) -> bool {
     let request = request_view::in_request_view();
+    let consumed: Vec<String> = if request && !optional {
+        parts
+            .required
+            .iter()
+            .filter(|key| pinned.contains(*key))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (key, schema) in parts.properties {
         match target.properties.entry(key) {
             Entry::Vacant(slot) => {
@@ -724,6 +736,9 @@ fn merge(
                 slot.insert(joined);
             }
         }
+    }
+    for key in consumed {
+        target.properties.insert(key, never_present());
     }
     let open = !parts.opaque.is_empty();
     // An optional member is `None` when any of its keys fail, so it never
@@ -785,14 +800,21 @@ pub(super) fn assemble(
     let pinned: BTreeSet<String> = own.properties.keys().cloned().collect();
     let mut open = false;
     let mut earlier_maps: Option<SchemaRef> = None;
-    for ((part, (later_maps, later_keys)), taken_before) in
+    for ((part, (later_maps, mut later_keys)), earlier_before) in
         flattened.into_iter().zip(later).zip(earlier)
     {
-        // A member sharing a key an earlier member took cannot be referenced: its
-        // `$ref` would still declare that key (request view only, see below).
+        let taken_before = earlier_before.taken;
+        // An earlier externally tagged enum may take a variant key before this
+        // member reads it (or leave it for this member): a key it lists stays
+        // lenient here, like a later enum's (see `request_member`).
+        later_keys.variant.extend(earlier_before.variant);
+        // A member sharing a key an earlier member took, or requiring a key an own
+        // field pins (R83-P3-2), cannot be referenced: its `$ref` would still
+        // declare that key (request view only, see below).
         let shares_taken = request
             && matches!(&part, FlatPart::Known { parts, .. }
-                if parts.properties.keys().any(|key| taken_before.contains(key)));
+                if parts.properties.keys().any(|key| taken_before.contains(key))
+                    || parts.required.iter().any(|key| pinned.contains(key)));
         match part {
             FlatPart::Opaque {
                 mut schema,
@@ -848,7 +870,7 @@ pub(super) fn assemble(
                 if request {
                     // serde has taken the earlier members' keys from the buffer
                     // before this member reads it: it never sees them.
-                    drop_taken(&mut parts, &taken_before, leaves);
+                    drop_taken(&mut parts, &taken_before, leaves && optional);
                     let left = leaves.then_some((later_maps, deny_unknown_fields));
                     earlier_maps =
                         request_member(&mut parts, optional, earlier_maps, left, &later_keys);
