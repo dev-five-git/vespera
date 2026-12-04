@@ -15,7 +15,9 @@
 //! code on a virtual thread.  A handler that has to wait (I/O, timers, locks)
 //! returns `Pending`: the half-polled future moves to a Tokio worker, which
 //! completes the Java `CompletableFuture`, and the virtual thread parks on it
-//! — the carrier is never held across a wait.
+//! — the carrier is never held across a wait (one exception: when the JVM
+//! handle or the global ref to the future cannot be obtained, e.g. on OOM,
+//! the dispatch finishes on the caller under `block_on`, pinned but correct).
 //!
 //! # Task context of the first poll
 //!

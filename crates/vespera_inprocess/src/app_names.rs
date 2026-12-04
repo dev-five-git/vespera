@@ -74,6 +74,7 @@ mod tests {
     #[case::same_len_differs(&["abc", "abd"], true, true)]
     #[case::empty(&["  "], false, true)]
     #[case::bad_char(&["ad min"], false, true)]
+    #[case::exactly_64(&["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], true, true)]
     #[case::too_long(&["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], false, true)]
     fn compile_time_app_name_checks(
         #[case] names: &[&str],
