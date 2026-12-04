@@ -111,6 +111,9 @@ final class NativePlatformDetector {
         String arch = osArch.toLowerCase(Locale.ROOT);
         if (arch.contains("amd64") || arch.contains("x86_64")) return "x86_64";
         if (arch.contains("aarch64") || arch.contains("arm64")) return "aarch64";
+        // A 32-bit Linux JVM reports i386/i486/i586/i686; Windows reports x86. The
+        // Gradle plugin accepts only the x86 spelling for targets, so fold them here.
+        if (arch.matches("i[3-6]86")) return "x86";
         return arch;
     }
 

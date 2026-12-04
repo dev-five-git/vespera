@@ -41,9 +41,14 @@ internal object NativePlatform {
         return when {
             "amd64" in arch || "x86_64" in arch -> "x86_64"
             "aarch64" in arch || "arm64" in arch -> "aarch64"
+            // A 32-bit Linux JVM reports i386/i486/i586/i686; Windows reports x86.
+            X86_32_ARCH.matches(arch) -> "x86"
             else -> arch
         }
     }
+
+    /** The 32-bit x86 `os.arch` spellings a Linux JVM reports (Windows reports `x86`). */
+    private val X86_32_ARCH = Regex("i[3-6]86")
 
     /**
      * Whether a Linux process runs on musl libc, with the same probe order as
