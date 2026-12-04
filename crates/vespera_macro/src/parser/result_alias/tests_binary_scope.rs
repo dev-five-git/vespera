@@ -3,7 +3,9 @@
 //! `src/main.rs` items are not the library's, so they never stop a library
 //! alias from expanding (R68-P1-L1). The reverse holds in a binary build: the
 //! binary does not see `src/lib.rs`, so the library's alias does not expand
-//! there (R89-P1-L1). Sidecar of `result_alias`, `use super::*` semantics.
+//! there (R89-P1-L1). A `[[bin]]` table's `path` decides which file is the
+//! built binary's root (R91-PARSER1-M1). Sidecar of `result_alias`, `use
+//! super::*` semantics.
 
 use rstest::rstest;
 
@@ -18,8 +20,24 @@ fn expand_in(
     handler: Option<&str>,
     sig_src: &str,
 ) -> (bool, String) {
+    expand_in_manifest(None, files, built, handler, sig_src)
+}
+
+/// [`expand_in`] with `manifest` as the package's `Cargo.toml`. The crate's
+/// `src/` is `<tempdir>/src`, so the manifest directory is the tempdir, as in
+/// a real build.
+fn expand_in_manifest(
+    manifest: Option<&str>,
+    files: &[(&str, &str)],
+    built: Option<&str>,
+    handler: Option<&str>,
+    sig_src: &str,
+) -> (bool, String) {
     let dir = tempfile::tempdir().unwrap();
-    let src = dir.path();
+    let src = dir.path().join("src");
+    if let Some(manifest) = manifest {
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+    }
     for (path, content) in files {
         let path = src.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -33,7 +51,7 @@ fn expand_in(
     crate::schema_macro::file_cache::bump_epoch();
     let handler = handler.map(|src| syn::parse_str::<syn::File>(src).unwrap());
     let mut sig: syn::Signature = syn::parse_str(sig_src).unwrap();
-    let expanded = expand_return_type_alias(&mut sig, None, handler.as_ref(), Some(src));
+    let expanded = expand_return_type_alias(&mut sig, None, handler.as_ref(), Some(&src));
     let output = &sig.output;
     (expanded, quote::quote!(#output).to_string())
 }
@@ -105,6 +123,35 @@ fn own_binary_root_is_the_crate_root(#[case] bin_file: &str) {
     assert_eq!(output, "-> crate :: ApiResponse < u8 >");
 }
 
+/// R91-PARSER1-M1: a `[[bin]]` table whose `path` is the binary's root roots
+/// that file even when its name differs from the file stem (`name =
+/// "tool-cli"`, `path = "src/bin/tool.rs"`), and a declared directory root
+/// roots its `main.rs`. `crate::ApiResponse` there names the struct, not the
+/// library alias of `routes.rs`.
+#[rstest]
+#[case::declared_file("src/bin/tool.rs", "bin/tool.rs")]
+#[case::declared_dir("src/bin/tool/main.rs", "bin/tool/main.rs")]
+fn declared_bin_path_is_the_crate_root(#[case] declared: &str, #[case] bin_file: &str) {
+    let manifest = format!("[[bin]]\nname = \"tool-cli\"\npath = \"{declared}\"\n");
+    let files = [
+        ("lib.rs", "pub mod routes;"),
+        (
+            "routes.rs",
+            "pub type ApiResponse<T> = Result<Json<T>, RoutesErr>;",
+        ),
+        (bin_file, BIN_STRUCT),
+    ];
+    let (expanded, output) = expand_in_manifest(
+        Some(&manifest),
+        &files,
+        Some("tool-cli"),
+        Some(BIN_STRUCT),
+        "fn h() -> crate::ApiResponse<u8>",
+    );
+    assert!(!expanded, "{bin_file}: {output}");
+    assert_eq!(output, "-> crate :: ApiResponse < u8 >");
+}
+
 /// The binary's own root alias is the `crate::` target too (its file is
 /// the root, so the alias is found there, not in a module).
 #[test]
@@ -126,14 +173,20 @@ fn own_binary_root_alias_expands_for_crate_path() {
     assert_eq!(output, "-> Result < Json < u8 > , AdminErr >");
 }
 
+const SERVER_MANIFEST: &str = "[[bin]]\nname = \"server\"\npath = \"src/main.rs\"\n";
+
 /// Without a `src/lib.rs` the package's `src/main.rs` is a root of its
-/// own: a build of another binary (`CARGO_BIN_NAME` differs from
-/// `CARGO_PKG_NAME`) keeps it out, while the package's own build keeps it
-/// (R90-PARSER1-L1).
+/// own. A build of another binary keeps it out, and the package's own build
+/// keeps it (R90-PARSER1-L1). A `[[bin]]` table whose `path` is `src/main.rs`
+/// makes it the root of that binary, whatever the package is named
+/// (R91-PARSER1-M1).
 #[rstest]
-#[case::other_binary_built(Some("admin"), false)]
-#[case::package_binary_built(Some("api"), true)]
-fn main_without_library_is_the_package_binary_only(
+#[case::other_binary_built(None, Some("admin"), false)]
+#[case::package_binary_built(None, Some("api"), true)]
+#[case::declared_binary_built(Some(SERVER_MANIFEST), Some("server"), true)]
+#[case::declared_main_not_built(Some(SERVER_MANIFEST), Some("admin"), false)]
+fn main_without_library_is_the_built_binary_only(
+    #[case] manifest: Option<&str>,
     #[case] built: Option<&str>,
     #[case] expanded: bool,
 ) {
@@ -144,6 +197,15 @@ fn main_without_library_is_the_package_binary_only(
         ),
         ("bin/admin.rs", BIN_STRUCT),
     ];
-    let (got, output) = expand_in(&files, built, None, "fn h() -> crate::ApiResponse<u8>");
+    let (got, output) = expand_in_manifest(
+        manifest,
+        &files,
+        built,
+        None,
+        "fn h() -> crate::ApiResponse<u8>",
+    );
     assert_eq!(got, expanded, "{built:?}: {output}");
+    if expanded {
+        assert_eq!(output, "-> Result < Json < u8 > , AppError >");
+    }
 }

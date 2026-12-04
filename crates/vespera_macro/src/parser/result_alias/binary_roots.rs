@@ -1,8 +1,10 @@
-//! Cargo binary roots under `src/bin/` in the crate-wide alias scan (sidecar of
-//! `result_alias`; `use super::*` semantics not needed).
+//! Cargo binary roots under `src/bin/` (and `src/main.rs` beside no library)
+//! in the crate-wide alias scan (sidecar of `result_alias`; `use super::*`
+//! semantics not needed).
 
 use std::path::{Path, PathBuf};
 
+use crate::cargo_bins::{is_built_bin_entry, manifest_bin_path, same_path};
 use crate::schema_macro::file_cache;
 
 /// The `.rs` files of the crate under `src_dir` that belong to the library or
@@ -20,20 +22,19 @@ pub(super) fn own_source_files(src_dir: &Path) -> Vec<PathBuf> {
 
 /// A file that is a Cargo binary root is a crate of its own, not a module of
 /// the library: it is one only when it is the binary being built
-/// (`CARGO_BIN_NAME`) or the crate root declares `mod bin;`. Every file under
-/// `src/bin/` belongs to the binary named by its first component after `bin`
-/// (`bin/x.rs` -> `x`, `bin/tool/report.rs` -> `tool`). The package's own
-/// `src/main.rs` is the binary named after the package: a root beside a
-/// `src/lib.rs` (a second root would join the library's `crate::` lookup), and
-/// without one a root only in a build of the package's own binary (R90-PARSER1-L1). `mod bin;` loads `src/bin.rs` or `src/bin/mod.rs`, never
-/// `src/main.rs`, so it does not make `main.rs` part of the library.
+/// (`CARGO_BIN_NAME`) or the crate root declares `mod bin;`.
 ///
-/// Limit: Cargo does not hand a proc macro the path of the target being built,
-/// only its name, and only the package name is compared with `main.rs`. A
-/// `[[bin]] name = "server" path = "src/main.rs"` in package `api` is
-/// therefore excluded from its own build (`CARGO_BIN_NAME` is not the package
-/// name). Reading the `[[bin]]` tables of `Cargo.toml` would lift it; no
-/// `Cargo.toml` parser is wired into this crate.
+/// The built binary's root is the file its `[[bin]]` table declares (`path`
+/// in `Cargo.toml`, read by [`crate::cargo_bins`], also when the table's name
+/// differs from the file stem: R91-PARSER1-M1). Without such a table the
+/// file-name convention applies: every file under `src/bin/` belongs to the
+/// binary named by its first component after `bin` (`bin/x.rs` -> `x`,
+/// `bin/tool/report.rs` -> `tool`), and the package's own `src/main.rs` is the
+/// binary named after the package. That `main.rs` is a root beside a
+/// `src/lib.rs` (a second root would join the library's `crate::` lookup), and
+/// without one a root only in a build of the package's own binary (R90-PARSER1-L1).
+/// `mod bin;` loads `src/bin.rs` or `src/bin/mod.rs`, never `src/main.rs`, so
+/// it does not make `main.rs` part of the library.
 ///
 /// The other way round: in a binary build (`CARGO_BIN_NAME` set) `src/lib.rs`
 /// is the library crate's root, not a file of the binary, so it is excluded
@@ -47,31 +48,62 @@ pub(super) fn is_other_binary_root(path: &Path, src_dir: &Path) -> bool {
         // binary build it is another binary's root unless it is the one built.
         ["main.rs"] => built.as_deref().map_or_else(
             || src_dir.join("lib.rs").is_file(),
-            |bin| crate::env_access::var("CARGO_PKG_NAME").ok().as_deref() != Some(bin),
+            |bin| !is_built_main(src_dir, path, bin),
         ),
-        ["bin", file] => {
-            let target = Path::new(file).file_stem().and_then(|stem| stem.to_str());
-            built.as_deref() != target && !root_declares_bin(src_dir)
-        }
-        ["bin", dir, ..] => built.as_deref() != Some(*dir) && !root_declares_bin(src_dir),
+        ["bin", file] => !is_built_entry(src_dir, path, file) && !root_declares_bin(src_dir),
+        ["bin", dir, ..] => !is_built_entry(src_dir, path, dir) && !root_declares_bin(src_dir),
         _ => false,
     }
 }
 
 /// Whether `file` is the root of the binary being built (`CARGO_BIN_NAME`):
-/// `src/bin/<name>.rs` or `src/bin/<name>/main.rs`. That file is the crate
-/// root of the binary, so `crate::` names its items (see `file_module`).
+/// the file its `[[bin]]` table declares, else `src/bin/<name>.rs` or
+/// `src/bin/<name>/main.rs`. That file is the crate root of the binary, so
+/// `crate::` names its items (see `file_module`).
 pub(super) fn is_own_binary_root(file: &Path, src_dir: &Path) -> bool {
     let Some(built) = crate::env_access::var("CARGO_BIN_NAME").ok() else {
         return false;
     };
+    declared_path(src_dir, &built).map_or_else(
+        || is_convention_bin_root(file, src_dir, &built),
+        |declared| same_path(&declared, file),
+    )
+}
+
+/// The file-name convention of [`is_own_binary_root`] for a binary without a
+/// `[[bin]]` `path`: `src/bin/<built>.rs` or `src/bin/<built>/main.rs`.
+fn is_convention_bin_root(file: &Path, src_dir: &Path, built: &str) -> bool {
     match relative_parts(file, src_dir).as_slice() {
-        ["bin", file] => {
-            Path::new(file).file_stem().and_then(|stem| stem.to_str()) == Some(built.as_str())
-        }
+        ["bin", file] => Path::new(file).file_stem().and_then(|stem| stem.to_str()) == Some(built),
         ["bin", dir, "main.rs"] => *dir == built,
         _ => false,
     }
+}
+
+/// Whether the `src/bin/` entry `entry` (the name of `file` or of its
+/// directory) is the binary being built, by its `[[bin]]` table or else by the
+/// file-name convention (see [`crate::cargo_bins::is_built_bin_entry`]).
+fn is_built_entry(src_dir: &Path, file: &Path, entry: &str) -> bool {
+    src_dir
+        .parent()
+        .is_some_and(|manifest| is_built_bin_entry(manifest, file, entry))
+}
+
+/// Whether `main` (`src/main.rs`) is the binary being built `bin`: the file its
+/// `[[bin]]` table declares, else the package's own binary (`CARGO_PKG_NAME`).
+fn is_built_main(src_dir: &Path, main: &Path, bin: &str) -> bool {
+    declared_path(src_dir, bin).map_or_else(
+        || crate::env_access::var("CARGO_PKG_NAME").ok().as_deref() == Some(bin),
+        |declared| same_path(&declared, main),
+    )
+}
+
+/// The file the `[[bin]]` table named `bin` declares, below the manifest
+/// directory of `src_dir` (`<manifest>/src`); `None` without such a table.
+fn declared_path(src_dir: &Path, bin: &str) -> Option<PathBuf> {
+    src_dir
+        .parent()
+        .and_then(|manifest| manifest_bin_path(manifest, bin).map(|path| manifest.join(path)))
 }
 
 /// The components of `path` below `src_dir` (empty when it is not under it).
