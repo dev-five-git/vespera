@@ -448,31 +448,43 @@ fn reflected_field_name_is_bounded_and_printable(#[case] name: &str, #[case] sho
     assert_eq!(body["errors"][0]["path"], shown);
 }
 
-/// Every variant whose name is client-chosen (taken from the request part) is
-/// bounded. The matched-field variants (`MissingField`, `DuplicateField`,
-/// `WrongFieldType`, `InvalidEnumValue`) carry the server-declared form name
-/// and are not bounded (see `declared_field_name_is_never_truncated`).
+/// Every variant whose name can be client-chosen (a part no field matched) is
+/// bounded. `RequestTooLarge` is raised while reading whichever part crossed the
+/// aggregate cap, so it is bounded. The matched-field variants (`MissingField`,
+/// `DuplicateField`, `WrongFieldType`, `InvalidEnumValue`, `FieldTooLarge`)
+/// carry the server-declared form name and are not bounded (see
+/// `declared_field_name_is_never_truncated`).
 #[test]
 fn every_client_named_variant_bounds_its_field_name() {
     let long = "x".repeat(1000);
     let shown = format!("{}…", "x".repeat(64));
-    let errors = [
-        TypedMultipartError::FieldTooLarge {
-            field_name: long.clone(),
-            limit_bytes: 1,
-        },
-        TypedMultipartError::RequestTooLarge {
-            field_name: long.clone(),
-            limit_bytes: 1,
-        },
-    ];
-    for err in errors {
-        let message = err.to_string();
-        assert!(
-            message.contains(&shown) && !message.contains(&long),
-            "{message}"
-        );
-    }
+    let err = TypedMultipartError::RequestTooLarge {
+        field_name: long.clone(),
+        limit_bytes: 1,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains(&shown) && !message.contains(&long),
+        "{message}"
+    );
+}
+
+/// A `FieldTooLarge` names a matched field, so an over-limit declared name is
+/// shown whole in the message and the envelope `path` (the client maps the 413
+/// back to the field it has to resend).
+#[test]
+fn field_too_large_names_the_declared_field_whole() {
+    let declared = format!("{}_declared_form_field_name", "f".repeat(45));
+    let err = TypedMultipartError::FieldTooLarge {
+        field_name: declared.clone(),
+        limit_bytes: 8,
+    };
+    assert_eq!(
+        err.to_string(),
+        format!("Field `{declared}` exceeds size limit of 8 bytes")
+    );
+    let body: serde_json::Value = serde_json::from_slice(&err.error_body()).unwrap();
+    assert_eq!(body["errors"][0]["path"], declared);
 }
 
 /// Reflected values (an enum variant, a scalar parse message quoting the

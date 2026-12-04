@@ -902,21 +902,30 @@ fn a_job_is_started_again_once_its_runtime_is_dropped() {
 
 /// A finished job keeps its claim: after a process-wide shutdown, and also
 /// when the scheduler ended on its own (no occurrence left), so a later factory
-/// call does not start it again.
+/// call does not start it again. A future dropped unpolled releases the claim
+/// only while the controller is live.
 #[tokio::test]
 async fn a_finished_job_keeps_its_claim() {
-    let job_with = |flag| CronJob {
+    let leak = |value| -> &'static AtomicBool { Box::leak(Box::new(AtomicBool::new(value))) };
+    let job_with = |flag, expr| CronJob {
         claim: Some(flag),
-        ..CronJob::new("0 0 0 1 1 * 1970", tick)
+        ..CronJob::new(expr, tick)
     };
     let stopped = controller();
     stopped.shutdown();
-    let kept: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
-    run_job(job_with(kept), stopped).await;
+    let kept = leak(true);
+    drop(run_job(job_with(kept, "* * * * * *"), stopped));
     assert!(kept.load(Ordering::SeqCst), "a shutdown keeps the claim");
 
-    let finished: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
-    run_job(job_with(finished), controller()).await;
+    let released = leak(true);
+    drop(run_job(job_with(released, "* * * * * *"), controller()));
+    assert!(
+        !released.load(Ordering::SeqCst),
+        "a dropped live job releases its claim"
+    );
+
+    let finished = leak(true);
+    run_job(job_with(finished, "0 0 0 1 1 * 1970"), controller()).await;
     assert!(
         finished.load(Ordering::SeqCst),
         "an exhausted job keeps its claim"
