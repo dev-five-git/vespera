@@ -258,7 +258,9 @@ mod tests {
     #[case::absent(None, 0)]
     #[case::invalid(Some("5s"), 0)]
     #[case::explicit(Some("2500"), 2500)]
-    #[case::clamped(Some("99999999999999"), MAX_DISPATCH_TIMEOUT_MS)]
+    // Above the cap yet within a 32-bit `usize`, so the case also holds on
+    // 32-bit targets (a larger literal would fail to parse there).
+    #[case::clamped(Some("4000000000"), MAX_DISPATCH_TIMEOUT_MS)]
     fn dispatch_timeout_policy(#[case] raw: Option<&str>, #[case] expected: usize) {
         assert_eq!(
             parse_config_value(
