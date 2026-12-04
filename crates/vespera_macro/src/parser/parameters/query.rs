@@ -5,21 +5,22 @@ use quote::ToTokens;
 use syn::Type;
 use vespera_core::{
     route::{Parameter, ParameterLocation, ParameterStyle},
-    schema::{Schema, SchemaRef, SchemaType, schema_name_of_ref},
+    schema::{Schema, SchemaRef, SchemaType},
 };
 
 use super::shared::{
     convert_to_inline_schema, deserialized_instead, deserialized_source, input_rename_all,
-    is_defined_struct, is_known_type, is_primitive_or_like, named_struct_fields, newtype_source,
-    serde_field_name, struct_definition_keyed,
+    is_defined_struct, is_known_type, is_primitive_or_like, named_struct_fields,
+    nested_struct_definition, newtype_source, serde_field_name, struct_definition_keyed,
 };
 use crate::{
     parser::{
         schema::{
             SerdeSide, apply_field_rules, extract_aliases, extract_default, extract_doc_comment,
             extract_field_codec, extract_flatten, extract_serde_skip_flags, parse_struct_to_schema,
-            parse_type_to_schema_ref, request_view::component_of_input,
-            schema_attrs::extract_schema_constraints, wire_override::field_schema_ref,
+            parse_type_to_schema_ref,
+            schema_attrs::extract_schema_constraints,
+            wire_override::{field_documented_type, field_schema_ref},
         },
         type_groups::{strip_type_groups, unwrap_option},
     },
@@ -289,17 +290,7 @@ fn collect_query_struct_parameters(
             struct_definitions,
         );
 
-        if let SchemaRef::Ref(ref_ref) = &field_schema
-            && let Some(type_name) = schema_name_of_ref(&ref_ref.ref_path)
-            // A request-view `$ref` names the `Input` component.
-            && let type_name = component_of_input(&type_name).unwrap_or(type_name)
-            && let Some(struct_def) = struct_definitions.get(type_name.as_str())
-            && let Ok(nested_struct_item) = syn::parse_str::<syn::ItemStruct>(struct_def)
-        {
-            let nested_schema =
-                parse_struct_to_schema(&nested_struct_item, known_schemas, struct_definitions);
-            field_schema = SchemaRef::Inline(Box::new(nested_schema));
-        }
+        inline_nested_definition(&mut field_schema, field, known_schemas, struct_definitions);
         // `#[schema(..)]` / `#[garde(..)]` rules a `Validated<Query<T>>` enforces.
         apply_field_rules(
             &mut field_schema,
@@ -325,6 +316,29 @@ fn collect_query_struct_parameters(
         });
     }
     visiting.pop();
+}
+
+/// Inlines the `$ref` of a nested struct field with the field type's own
+/// definition: a `#[schema(name)]` may give an unrelated struct the component
+/// name the `$ref` carries, so that name is not looked up.
+fn inline_nested_definition(
+    field_schema: &mut SchemaRef,
+    field: &syn::Field,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) {
+    if matches!(field_schema, SchemaRef::Ref(_))
+        && let Some(nested_struct_item) = field_documented_type(
+            field,
+            &extract_schema_constraints(&field.attrs),
+            SerdeSide::Deserialize,
+        )
+        .and_then(|ty| nested_struct_definition(&ty, struct_definitions))
+    {
+        let nested_schema =
+            parse_struct_to_schema(&nested_struct_item, known_schemas, struct_definitions);
+        *field_schema = SchemaRef::Inline(Box::new(nested_schema));
+    }
 }
 
 /// The wire names a struct's own named fields read (aliases included), the

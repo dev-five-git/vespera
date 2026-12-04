@@ -153,6 +153,28 @@ pub fn field_schema_ref(
     }
 }
 
+/// The Rust type [`field_schema_ref`] builds the schema of `field` on `side`
+/// from (`value_type`, else the field's own type or a documented codec's wire
+/// type). `None` when the field documents no type (`#[schema(any)]`, a codec of
+/// unknown shape).
+pub fn field_documented_type(
+    field: &syn::Field,
+    constraints: &SchemaConstraints,
+    side: SerdeSide,
+) -> Option<syn::Type> {
+    if let Some(value_type) = &constraints.value_type {
+        return Some(value_type.0.clone());
+    }
+    if constraints.is_any() {
+        return None;
+    }
+    match codec_wire(field, side) {
+        CodecWire::RustType => Some(field.ty.clone()),
+        CodecWire::Documented(ty) => Some(*ty),
+        CodecWire::Unknown => None,
+    }
+}
+
 /// What the custom serde codec of `field` documents on `side`.
 pub fn codec_wire(field: &syn::Field, side: SerdeSide) -> CodecWire {
     if !extract_field_codec(&field.attrs).custom_for(side) {
