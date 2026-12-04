@@ -1,8 +1,9 @@
 //! The nominal and module lookups of the alias expansion read the same crate
 //! as the definition scan: another binary's `src/bin/**` or beside-lib
 //! `src/main.rs` items are not the library's, so they never stop a library
-//! alias from expanding (R68-P1-L1; sidecar of `result_alias`, `use super::*`
-//! semantics).
+//! alias from expanding (R68-P1-L1). The reverse holds in a binary build: the
+//! binary does not see `src/lib.rs`, so the library's alias does not expand
+//! there (R89-P1-L1). Sidecar of `result_alias`, `use super::*` semantics.
 
 use rstest::rstest;
 
@@ -33,13 +34,16 @@ fn expands(files: &[(&str, &str)], built: Option<&str>) -> bool {
 const LIB: &str = "mod routes; pub type ApiResponse<T> = Result<Json<T>, AppError>;";
 const BIN_STRUCT: &str = "pub struct ApiResponse<T>(pub T);";
 
-/// The library's alias expands past a binary's same-named struct, whatever the
-/// binary is and whichever binary is being built, unless it is the built one.
+/// The library's alias expands past a binary's same-named struct in a library
+/// build. In a binary build the library is another crate (`lib.rs` is not
+/// the binary's), so its alias does not expand there (R89-P1-L1); a
+/// binary's own same-named struct then stops the lookup too.
 #[rstest]
-#[case::other_bin_file_ignored("bin/x.rs", Some("api"), true)]
-#[case::other_bin_file_ignored_when_other_built("bin/x.rs", Some("other"), true)]
+#[case::library_build_other_bin_file_ignored("bin/x.rs", None, true)]
+#[case::other_bin_file_hides_lib_when_built("bin/x.rs", Some("api"), false)]
+#[case::other_bin_file_hides_lib_when_other_built("bin/x.rs", Some("other"), false)]
 #[case::built_bin_file_is_the_crate("bin/x.rs", Some("x"), false)]
-#[case::other_bin_dir_ignored("bin/x/main.rs", Some("api"), true)]
+#[case::other_bin_dir_hides_lib_when_built("bin/x/main.rs", Some("api"), false)]
 #[case::built_bin_dir_is_the_crate("bin/x/main.rs", Some("x"), false)]
 #[case::main_beside_lib_ignored("main.rs", None, true)]
 #[case::main_beside_lib_built_is_the_crate("main.rs", Some("api"), false)]

@@ -157,3 +157,36 @@ fn crate_wide_lookup_skips_main_beside_lib(
     assert_eq!(found.len(), expected, "{has_lib} {built:?}");
     assert!(found.iter().any(|def| def.file.ends_with("api.rs")));
 }
+
+/// In a binary build `src/lib.rs` is the library crate's root, not a file of
+/// the binary (R89-P1-L1): the library's `ApiResult` and the binary's own
+/// `ApiResult` in `main.rs` are two roots, so only one may be read. A library
+/// build keeps `lib.rs` and skips `main.rs` (beside it).
+#[rstest]
+#[case::library_build_keeps_lib(None, "lib.rs")]
+#[case::binary_build_skips_lib(Some("api"), "main.rs")]
+fn crate_wide_lookup_skips_lib_in_a_binary_build(
+    #[case] built: Option<&str>,
+    #[case] expected_file: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, LibErr>;",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("main.rs"),
+        "type ApiResult<T> = Result<Json<T>, BinErr>;",
+    )
+    .unwrap();
+    let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "api");
+    let _bin = built.map_or_else(
+        || crate::env_access::test_env::remove_var("CARGO_BIN_NAME"),
+        |name| crate::env_access::test_env::set_var("CARGO_BIN_NAME", name),
+    );
+    let found = scan_src_definitions(src, "ApiResult");
+    assert_eq!(found.len(), 1, "{built:?}");
+    assert!(found[0].file.ends_with(expected_file), "{built:?}");
+}
