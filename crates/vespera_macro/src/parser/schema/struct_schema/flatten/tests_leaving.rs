@@ -125,12 +125,20 @@ fn request_components() -> HashMap<String, serde_json::Value> {
     let (known, definitions) = catalog();
     DEFINITIONS
         .iter()
-        .filter_map(|(name, _)| {
-            let item: syn::ItemStruct = syn::parse_str(&definitions[*name]).ok()?;
-            let schema = request_view::with_request_view(|| {
-                parse_struct_to_schema(&item, &known, &definitions)
+        .map(|(name, _)| {
+            // A dropped entry would make its `$ref` refuse everything vacuously.
+            let item: syn::Item = syn::parse_str(&definitions[*name])
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let schema = request_view::with_request_view(|| match &item {
+                syn::Item::Struct(item) => parse_struct_to_schema(item, &known, &definitions),
+                syn::Item::Enum(item) => crate::parser::schema::enum_schema::parse_enum_to_schema(
+                    item,
+                    &known,
+                    &definitions,
+                ),
+                _ => unreachable!("only structs and enums are defined here"),
             });
-            Some(((*name).to_string(), serde_json::to_value(schema).unwrap()))
+            ((*name).to_string(), serde_json::to_value(schema).unwrap())
         })
         .collect()
 }
