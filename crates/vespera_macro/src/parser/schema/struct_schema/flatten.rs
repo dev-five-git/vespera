@@ -101,7 +101,9 @@ use super::{
 use crate::schema_macro::type_utils::option_inner;
 
 mod combinators;
+mod leaving;
 use combinators::{any_of_branches, both, either, lenient};
+use leaving::{earlier_keys, later_members, request_member};
 mod keyed;
 use keyed::exclusive_enum;
 
@@ -690,23 +692,31 @@ pub(in crate::parser::schema) fn resolve_reference(
 ///
 /// serde hands one buffered value to every member that reads its key, so a
 /// key two members declare must satisfy both schemas. A `pinned` key (an own
-/// field of the object) keeps its schema: serde matches own named fields before
-/// any flattened member sees the key.
+/// field of the object) keeps its schema in the request view: serde matches own
+/// named fields before any flattened member sees the key. The response view
+/// writes both entries (`{"kind": "x", "kind": 5}`), so a pinned key there
+/// documents either schema.
 fn merge(
     target: &mut ObjectParts,
     parts: ObjectParts,
     optional: bool,
     pinned: &BTreeSet<String>,
 ) -> bool {
+    let request = request_view::in_request_view();
     for (key, schema) in parts.properties {
         match target.properties.entry(key) {
             Entry::Vacant(slot) => {
                 slot.insert(schema);
             }
             Entry::Occupied(slot)
-                if pinned.contains(slot.key()) || same_schema(slot.get(), &schema) => {}
+                if (request && pinned.contains(slot.key())) || same_schema(slot.get(), &schema) => {
+            }
             Entry::Occupied(mut slot) => {
-                let joined = both(slot.get().clone(), schema);
+                let joined = if !request && pinned.contains(slot.key()) {
+                    either(slot.get().clone(), schema)
+                } else {
+                    both(slot.get().clone(), schema)
+                };
                 slot.insert(joined);
             }
         }
@@ -742,94 +752,6 @@ fn same_schema(first: &SchemaRef, second: &SchemaRef) -> bool {
     serde_json::to_value(first).ok() == serde_json::to_value(second).ok()
 }
 
-/// The request-view adjustments of one merged member, in declaration order:
-/// - an optional member (a flattened `Option`) is `None` whenever any of its
-///   keys fail, so its properties (and map values) reject nothing;
-/// - every non-optional map declared EARLIER also reads this member's keys
-///   (it borrows the buffered entries before this member takes them), so
-///   each of its properties must satisfy those maps' value schema too;
-/// - `left`: the member leaves its keys in the buffer (see the module doc):
-///   `later_maps` (the value schema of the non-optional maps declared
-///   after it) read them too, and the outer `deny_unknown_fields`
-///   (`rejected`) rejects them — every property is `{not: {}}`, unless a
-///   later member takes the key (`taken_later`): serde then accepts it, so
-///   the leaving member's schema stays (`merge` joins it with the taker's).
-///
-/// Returns the value schema later members must also satisfy.
-fn request_member(
-    parts: &mut ObjectParts,
-    optional: bool,
-    earlier_maps: Option<SchemaRef>,
-    left: Option<(Option<SchemaRef>, bool)>,
-    taken_later: &BTreeSet<String>,
-) -> Option<SchemaRef> {
-    let (later_maps, rejected) = left.unwrap_or_default();
-    let maps = [earlier_maps.clone(), later_maps]
-        .into_iter()
-        .flatten()
-        .reduce(both);
-    for (key, schema) in &mut parts.properties {
-        if rejected && !taken_later.contains(key) {
-            *schema = SchemaRef::Inline(Box::new(Schema {
-                not: Some(SchemaRef::Inline(Box::default())),
-                ..Schema::default()
-            }));
-            continue;
-        }
-        let own = std::mem::replace(schema, SchemaRef::Inline(Box::default()));
-        let own = if optional { lenient(own) } else { own };
-        *schema = match &maps {
-            Some(map_value) => both(own, map_value.clone()),
-            None => own,
-        };
-    }
-    if optional {
-        parts.additional = parts.additional.take().map(lenient);
-        return earlier_maps;
-    }
-    match (earlier_maps, parts.additional.clone()) {
-        (Some(first), Some(second)) => Some(both(first, second)),
-        (first, second) => first.or(second),
-    }
-}
-
-/// Per member, in declaration order: the value schema of the non-optional maps
-/// declared after it, and the keys the known members declared after it take.
-/// A taking member removes its keys from serde's buffer, so a member that
-/// leaves them only sees the keys no later member takes (see
-/// [`request_member`]).
-fn later_members(flattened: &[FlatPart]) -> Vec<(Option<SchemaRef>, BTreeSet<String>)> {
-    let mut later = Vec::with_capacity(flattened.len());
-    let mut maps_after: Option<SchemaRef> = None;
-    let mut taken_after = BTreeSet::new();
-    for part in flattened.iter().rev() {
-        later.push((maps_after.clone(), taken_after.clone()));
-        if let FlatPart::Known {
-            parts:
-                ObjectParts {
-                    additional: Some(value),
-                    ..
-                },
-            optional: false,
-            ..
-        } = part
-        {
-            maps_after =
-                Some(maps_after.map_or_else(|| value.clone(), |after| both(value.clone(), after)));
-        }
-        if let FlatPart::Known {
-            parts,
-            leaves: false,
-            ..
-        } = part
-        {
-            taken_after.extend(parts.properties.keys().cloned());
-        }
-    }
-    later.reverse();
-    later
-}
-
 /// The object of `own` fields with the `flattened` members merged in.
 ///
 /// A plain struct member (no map, nothing to close) keeps its `$ref` as an
@@ -855,10 +777,13 @@ pub(super) fn assemble(
             matches!(part, FlatPart::Known { parts, .. } if parts.additional.is_some() || parts.closed)
         });
     let later = later_members(&flattened);
+    let earlier = earlier_keys(&flattened);
     let pinned: BTreeSet<String> = own.properties.keys().cloned().collect();
     let mut open = false;
     let mut earlier_maps: Option<SchemaRef> = None;
-    for (part, (later_maps, taken_later)) in flattened.into_iter().zip(later) {
+    for ((part, (later_maps, later_keys)), taken_before) in
+        flattened.into_iter().zip(later).zip(earlier)
+    {
         match part {
             FlatPart::Opaque {
                 mut schema,
@@ -912,9 +837,16 @@ pub(super) fn assemble(
                 // so, like its own keys, they are not listed.
                 let rejected = request && deny_unknown_fields && leaves;
                 if request {
+                    // serde has taken the earlier members' keys from the buffer
+                    // before this member reads it: it never sees them.
+                    if leaves {
+                        parts
+                            .properties
+                            .retain(|key, _| !taken_before.contains(key));
+                    }
                     let left = leaves.then_some((later_maps, deny_unknown_fields));
                     earlier_maps =
-                        request_member(&mut parts, optional, earlier_maps, left, &taken_later);
+                        request_member(&mut parts, optional, earlier_maps, left, &later_keys);
                 }
                 open |= merge(&mut own, parts, optional, &pinned) && !rejected;
             }
@@ -952,3 +884,6 @@ pub(super) fn assemble(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_leaving;
