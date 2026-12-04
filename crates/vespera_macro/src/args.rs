@@ -7,7 +7,8 @@ pub struct RouteArgs {
     pub path: Option<syn::LitStr>,
     pub error_status: Option<syn::ExprArray>,
     pub responses: Option<syn::ExprArray>,
-    /// Declared non-200 success status from `status = <u16>` (validated 2xx).
+    /// Declared success status from `status = <u16>`, validated to 200-299. `Some(200)` and
+    /// `None` both produce the 200 response key.
     pub success_status: Option<u16>,
     pub tags: Option<syn::ExprArray>,
     pub security: Option<syn::ExprArray>,

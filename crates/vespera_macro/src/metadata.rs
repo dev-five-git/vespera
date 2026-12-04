@@ -28,7 +28,8 @@ pub struct RouteMetadata {
     /// File path
     pub file_path: String,
 
-    /// Declared non-200 success status from the `status` attribute.
+    /// Declared success status (200-299) from the `status` attribute; `Some(200)` and `None`
+    /// both produce the 200 response key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub success_status: Option<u16>,
     /// Additional error status codes from `error_status` attribute
