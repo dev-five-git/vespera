@@ -81,6 +81,8 @@ public class VesperaBridge {
     private static volatile boolean shutDown = false;
     /** Library of the first successful {@link #init(String)}; a re-init with another name is rejected. */
     private static String loadedLibraryName;
+    /** Failure of the first {@link #initWith} after the name was recorded; reported on retry. */
+    private static Throwable loadFailure;
 
     /**
      * Decoded wire-format response.
@@ -187,14 +189,21 @@ public class VesperaBridge {
             }
             if (!loaded) {
                 throw new IllegalStateException("VesperaBridge configuration of '" + libraryName
-                        + "' did not complete; the cdylib cannot be reloaded, restart the JVM.");
+                        + "' did not complete; the cdylib cannot be reloaded, restart the JVM."
+                        + (loadFailure == null ? "" : " The first attempt failed: "
+                                + loadFailure.getMessage()), loadFailure);
             }
             return;
         }
         VesperaNativeLoader.loadNativeLibrary(libraryName, bundled, system);
         loadedLibraryName = libraryName;
-        verify.run();
-        completeLoad(libraryName, VesperaNativeConfig::applyAfterLoad);
+        try {
+            verify.run();
+            completeLoad(libraryName, VesperaNativeConfig::applyAfterLoad);
+        } catch (RuntimeException | Error failure) {
+            loadFailure = failure;
+            throw failure;
+        }
     }
 
     /**
@@ -226,36 +235,18 @@ public class VesperaBridge {
      * {@code 503}. Returns {@code false} when never loaded, already shut down, or
      * predating the hook; a failed pending configuration still counts as loaded.
      */
-    public static synchronized boolean shutdown(Duration timeout) {
+    public static boolean shutdown(Duration timeout) {
         Objects.requireNonNull(timeout, "timeout");
-        if (!nativeLoaded) {
-            return false;
+        boolean loadedNow;
+        synchronized (VesperaBridge.class) {
+            loadedNow = nativeLoaded;
         }
-        long millis = shutdownTimeoutMillis(timeout);
-        try {
-            boolean stopped = shutdown0(millis);
-            shutDown |= stopped;
-            return stopped;
-        } catch (UnsatisfiedLinkError olderNativeLibrary) {
-            return false;
+        // The drain runs outside the class monitor (see VesperaNativeShutdown).
+        boolean stopped = loadedNow && VesperaNativeShutdown.stop(timeout, VesperaBridge::shutdown0);
+        if (stopped) {
+            shutDown = true;
         }
-    }
-
-    /**
-     * {@code timeout} in milliseconds for {@link #shutdown0}: {@code 0} when
-     * negative, {@link Long#MAX_VALUE} when it does not fit a {@code long}
-     * ({@code ChronoUnit.FOREVER.getDuration()} — "wait as long as it takes";
-     * the native side saturates the deadline).
-     */
-    static long shutdownTimeoutMillis(Duration timeout) {
-        if (timeout.isNegative()) {
-            return 0;
-        }
-        try {
-            return timeout.toMillis();
-        } catch (ArithmeticException tooLong) {
-            return Long.MAX_VALUE;
-        }
+        return stopped;
     }
 
     static native boolean shutdown0(long timeoutMillis);
