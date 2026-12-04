@@ -48,10 +48,16 @@ pub fn rename_garde_peers(
 /// not listed: only its condition is an expression ([`rename_if_args`]).
 const EXPRESSION_RULES: &[&str] = &["custom", "pattern", "contains", "prefix", "suffix"];
 
-/// The arguments of `if(cond = <expr>, <rules>)`: the tokens up to the first
-/// top-level comma are the condition (an expression, so `matches` is a call);
-/// the rule list after it is ordinary, so `matches(peer)` there is renamed
-/// with the caller's `rules`.
+/// The arguments of `if(cond = <expr>, <rules>)`: the tokens up to the rule
+/// list's comma are the condition (an expression, so `matches` is a call); the
+/// rule list after it is ordinary, so `matches(peer)` there is renamed with
+/// the caller's `rules`.
+///
+/// The rule list's comma is the first top-level comma whose remaining items
+/// are all garde rules ([`is_rule_list`]). A comma inside a turbofish
+/// (`HashMap::<String, u8>`) or a closure parameter list (`|a, b|`) is
+/// followed by an item that is not a rule (it carries the rest of the
+/// expression), so it does not end the condition (R78-SM-1).
 fn rename_if_args(
     stream: TokenStream,
     rename_map: &HashMap<String, String>,
@@ -61,12 +67,33 @@ fn rename_if_args(
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let comma = tokens
         .iter()
-        .position(|token| matches!(token, TokenTree::Punct(punct) if punct.as_char() == ','))
+        .enumerate()
+        .position(|(index, token)| is_comma(token) && is_rule_list(&tokens[index + 1..]))
         .unwrap_or(tokens.len());
     let (condition, rule_list) = tokens.split_at(comma);
     let condition = rename_tokens(condition.iter().cloned().collect(), rename_map, refs, false);
     let rule_list = rename_tokens(rule_list.iter().cloned().collect(), rename_map, refs, rules);
     condition.into_iter().chain(rule_list).collect()
+}
+
+fn is_comma(token: &TokenTree) -> bool {
+    matches!(token, TokenTree::Punct(punct) if punct.as_char() == ',')
+}
+
+/// Whether the tokens after a top-level comma are a garde rule list: every
+/// non-empty comma-separated item is one rule (a bare name or `name(..)`).
+/// A trailing comma leaves an empty item, which is ignored.
+fn is_rule_list(tokens: &[TokenTree]) -> bool {
+    tokens
+        .split(is_comma)
+        .filter(|item| !item.is_empty())
+        .all(|item| match item {
+            [TokenTree::Ident(_)] => true,
+            [TokenTree::Ident(_), TokenTree::Group(args)] => {
+                args.delimiter() == Delimiter::Parenthesis
+            }
+            _ => false,
+        })
 }
 
 /// [`rename_garde_peers`] over a token stream (groups walked). `rules` is
@@ -307,6 +334,39 @@ mod tests {
         quote!(garde(custom(|v: &str, _| Re::matches(pattern)))),
         "garde (custom (| v : & str , _ | Re :: matches (pattern)))",
         &[]
+    )]
+    // R78-SM-1: a comma inside a turbofish or closure parameter list is not
+    // the condition's end; the rule list is the part after the comma that
+    // starts a run of garde rules.
+    #[case::turbofish_comma_in_condition_is_not_the_end(
+        quote!(garde(if(cond = HashMap::<String, u8>::new().len() > 0 && matches(password), length(min = 1)))),
+        "garde (if (cond = HashMap :: < String , u8 > :: new () . len () > 0 && matches (password) , length (min = 1)))",
+        &[]
+    )]
+    #[case::turbofish_comma_then_self_peer_in_condition(
+        quote!(garde(if(cond = HashMap::<String, u8>::new().len() > self.password.len(), matches(password)))),
+        "garde (if (cond = HashMap :: < String , u8 > :: new () . len () > self . pw . len () , matches (pw)))",
+        &[("password", false), ("password", true)]
+    )]
+    #[case::closure_comma_in_condition_is_not_the_end(
+        quote!(garde(if(cond = |a: u8, b: u8| a + b == 3 && matches(password), length(min = 1)))),
+        "garde (if (cond = | a : u8 , b : u8 | a + b == 3 && matches (password) , length (min = 1)))",
+        &[]
+    )]
+    #[case::comparison_in_condition_rule_list_renamed(
+        quote!(garde(if(cond = self.n < 3, matches(password)))),
+        "garde (if (cond = self . n < 3 , matches (pw)))",
+        &[("n", false), ("password", true)]
+    )]
+    #[case::bare_rule_after_if_condition_renamed(
+        quote!(garde(if(cond = self.n > 0, required, matches(password)))),
+        "garde (if (cond = self . n > 0 , required , matches (pw)))",
+        &[("n", false), ("password", true)]
+    )]
+    #[case::trailing_comma_after_if_rule_list_renamed(
+        quote!(garde(if(cond = self.password.is_empty(), matches(password),))),
+        "garde (if (cond = self . pw . is_empty () , matches (pw) ,))",
+        &[("password", false), ("password", true)]
     )]
     fn rewrites_renamed_peers(
         #[case] meta: TokenStream,
