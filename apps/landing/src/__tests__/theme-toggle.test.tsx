@@ -70,6 +70,10 @@ describe('ThemeToggle', () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
     })
     expect(closed).toBe(0)
+
+    // Positive control: the listener is live, so a click outside closes it.
+    fireEvent.click(document.body)
+    await waitFor(() => expect(closed).toBe(1))
   })
 
   it('still dismisses the dimmed search when the header toggle is clicked', async () => {

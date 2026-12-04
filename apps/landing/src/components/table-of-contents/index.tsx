@@ -78,7 +78,11 @@ export function TableOfContentsProvider({
           pathname: pathname ?? '',
         }
         setContents((prev) =>
-          prev.some((content) => content.value === item.value)
+          prev.some(
+            (content) =>
+              content.value === item.value &&
+              content.pathname === item.pathname,
+          )
             ? prev
             : [...prev, item],
         )
@@ -89,7 +93,13 @@ export function TableOfContentsProvider({
         } else {
           setIntersectingContents((prev) =>
             sortContentsByDomOrder(
-              prev.filter((content) => content.value !== entry.target.id),
+              prev.filter(
+                (content) =>
+                  !(
+                    content.value === item.value &&
+                    content.pathname === item.pathname
+                  ),
+              ),
             ),
           )
         }
@@ -116,7 +126,10 @@ export function TableOfContentsProvider({
       elements.forEach((element) => {
         io.unobserve(element)
         setContents((prev) =>
-          prev.filter((content) => content.value !== element.id),
+          prev.filter(
+            (content) =>
+              !(content.value === element.id && content.pathname === pathname),
+          ),
         )
       })
     }
