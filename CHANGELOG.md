@@ -66,6 +66,15 @@ Pending breaking changes (0.x `Minor`) that are not in a release yet.
   **Migration:** the same `#[schema(value_type = T)]` as the serde codec entry
   above, where a codec field has no well-known shape.
 
+### Dependencies (`vespera`, `vespera_core`, `vespera_macro`, `vespera_inprocess`, `vespera_jni`)
+
+- Dependency lower bounds were raised to the releases the crates are tested
+  with: `tokio` 1.54, `axum` 0.8.9, `serde` 1.0.229, `serde_json` 1.0.154,
+  `chrono` 0.4.45, `bytes` 1.12, `proc-macro2` 1.0.107, `syn` 3.0.10, `quote`
+  1.0.47, `mimalloc` 0.1.52 and others (`croner` 5 is the cron entry above).
+  **Migration:** a build that resolves older versions of these must update
+  them (`cargo update -p <crate>`).
+
 ## 0.8.0
 
 Breaking changes that need migration work since 0.7.0.
