@@ -108,11 +108,18 @@ public class VesperaBridgeProperties {
      * proxy always dispatches asynchronously and ignores it).
      *
      * <ul>
-     *   <li>{@code smart} (default since 0.2.0) — small bounded safe
+     *   <li>{@code smart} (default since 0.2.0) — a request whose
+     *       {@code Accept} asks for {@code text/event-stream},
+     *       {@code application/x-ndjson} or {@code application/stream+json}
+     *       is response-streamed first ({@code STREAMING}, or bidirectional
+     *       past its size gate). Otherwise small bounded safe
      *       requests (Content-Length absent/bodyless or &le; 1 MiB;
      *       GET/HEAD/OPTIONS) take the pooled
      *       direct-buffer path, skipping JNI array copies and
-     *       per-request stream setup; small unsafe requests
+     *       per-request stream setup, except on a virtual thread, where
+     *       they stream the response instead (the pooled buffers bind to
+     *       the virtual thread; the parking SYNC alternative needs a custom
+     *       resolver); small unsafe requests
      *       (POST/PUT/PATCH/DELETE) take heap-buffered SYNC; everything else
      *       falls back to bidirectional streaming.  Measured 2.2 µs
      *       (DIRECT) / 3.2 µs (SYNC) vs 24.1 µs (bidirectional) on
