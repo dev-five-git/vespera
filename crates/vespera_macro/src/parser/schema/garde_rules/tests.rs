@@ -243,6 +243,12 @@ fn numeric_bounds(field_src: &str) -> (Option<f64>, Option<f64>) {
     "#[garde(range(max = 9007199254740992))] value: i64",
     (None, Some(9_007_199_254_740_992.0))
 )]
+// Round 85: a u128 literal past `i128::MAX` rounds to `2^127`, below it; the
+// maximum goes up one float (`from_bits(0x47E0..01)`, `2^127 + 2^75`).
+#[case::integer_maximum_past_i128_max_rounds_up(
+    "#[garde(range(max = 170141183460469231731687303715884105729))] value: u128",
+    (Some(0.0), Some(f64::from_bits(0x47E0_0000_0000_0001)))
+)]
 fn repeated_range_rules_document_the_tightest_bound(
     #[case] field_src: &str,
     #[case] expected: (Option<f64>, Option<f64>),
