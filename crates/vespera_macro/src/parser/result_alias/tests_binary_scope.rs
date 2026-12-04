@@ -70,20 +70,19 @@ fn expands(files: &[(&str, &str)], built: Option<&str>) -> bool {
 
 const LIB: &str = "mod routes; pub type ApiResponse<T> = Result<Json<T>, AppError>;";
 const BIN_STRUCT: &str = "pub struct ApiResponse<T>(pub T);";
+const BIN_ALIAS: &str = "pub type ApiResponse<T> = Result<Json<T>, BinErr>;";
 
 /// The library's alias expands past a binary's same-named struct in a library
-/// build. In a binary build the library is another crate (`lib.rs` is not
-/// the binary's), so its alias does not expand there (R89-P1-L1); a
-/// binary's own same-named struct then stops the lookup too.
+/// build (the other binary roots are not the library's, so they never stop
+/// it). In a binary build the library is another crate (`lib.rs` is not the
+/// binary's), so its alias does not expand there (R89-P1-L1): the row checks
+/// that, a `lib.rs` wrongly kept in a binary build would expand it. The
+/// binary-build rows that depend on which binary root is the crate are in
+/// [`binary_build_crate_alias_is_the_built_root`].
 #[rstest]
 #[case::library_build_other_bin_file_ignored("bin/x.rs", None, true)]
-#[case::other_bin_file_hides_lib_when_built("bin/x.rs", Some("api"), false)]
-#[case::other_bin_file_hides_lib_when_other_built("bin/x.rs", Some("other"), false)]
-#[case::built_bin_file_is_the_crate("bin/x.rs", Some("x"), false)]
-#[case::other_bin_dir_hides_lib_when_built("bin/x/main.rs", Some("api"), false)]
-#[case::built_bin_dir_is_the_crate("bin/x/main.rs", Some("x"), false)]
-#[case::main_beside_lib_ignored("main.rs", None, true)]
-#[case::main_beside_lib_built_is_the_crate("main.rs", Some("api"), false)]
+#[case::library_build_main_beside_lib_ignored("main.rs", None, true)]
+#[case::lib_is_not_the_binary_crate("bin/x.rs", Some("api"), false)]
 fn library_alias_expands_past_other_binary_items(
     #[case] bin_file: &str,
     #[case] built: Option<&str>,
@@ -95,6 +94,35 @@ fn library_alias_expands_past_other_binary_items(
         (bin_file, BIN_STRUCT),
     ];
     assert_eq!(expands(&files, built), expanded, "{bin_file} {built:?}");
+}
+
+/// In a binary build the crate is the built binary's root, so `crate::
+/// ApiResponse` expands the alias defined in that file and only there: an
+/// alias in another binary's root (`bin/x.rs`, `bin/x/main.rs`, a beside-lib
+/// `main.rs` that is not built) is not the crate's and does not expand. Each
+/// row flips if the root classification of [`binary_roots`] flips
+/// (R92-PARSER1-T1: the alias, not a struct, sits in the candidate root).
+#[rstest]
+#[case::other_bin_file_alias_ignored("bin/x.rs", Some("api"), false)]
+#[case::other_built_bin_file_alias_ignored("bin/x.rs", Some("other"), false)]
+#[case::built_bin_file_alias_is_the_crate("bin/x.rs", Some("x"), true)]
+#[case::other_bin_dir_alias_ignored("bin/x/main.rs", Some("api"), false)]
+#[case::built_bin_dir_alias_is_the_crate("bin/x/main.rs", Some("x"), true)]
+#[case::main_beside_lib_built_alias_is_the_crate("main.rs", Some("api"), true)]
+#[case::main_beside_lib_other_built_alias_ignored("main.rs", Some("other"), false)]
+fn binary_build_crate_alias_is_the_built_root(
+    #[case] bin_file: &str,
+    #[case] built: Option<&str>,
+    #[case] expanded: bool,
+) {
+    let files = [("lib.rs", "pub mod routes;"), (bin_file, BIN_ALIAS)];
+    let (got, output) = expand_in(&files, built, None, "fn h() -> crate::ApiResponse<u8>");
+    assert_eq!(got, expanded, "{bin_file} {built:?}: {output}");
+    if expanded {
+        assert_eq!(output, "-> Result < Json < u8 > , BinErr >");
+    } else {
+        assert_eq!(output, "-> crate :: ApiResponse < u8 >");
+    }
 }
 
 /// In a binary build the binary's own root (`src/bin/<name>.rs` or
