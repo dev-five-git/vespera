@@ -60,6 +60,15 @@ pub(super) fn has_alias_position(ty: &Type, body: bool) -> bool {
         Type::Paren(syn::TypeParen { elem, .. }) | Type::Group(syn::TypeGroup { elem, .. }) => {
             has_alias_position(elem, body)
         }
+        // An array, a slice or a reference is transparent to the schema layer
+        // inside a body (`Json<[Row; 2]>`); a top-level one is not a position.
+        Type::Array(syn::TypeArray { elem, .. })
+        | Type::Slice(syn::TypeSlice { elem, .. })
+        | Type::Reference(syn::TypeReference { elem, .. })
+            if body =>
+        {
+            has_alias_position(elem, body)
+        }
         _ => false,
     }
 }
@@ -243,6 +252,16 @@ fn expand_position(
             }
         }
         Type::Paren(syn::TypeParen { elem, .. }) | Type::Group(syn::TypeGroup { elem, .. }) => {
+            expand_position(elem, scope, src_dir, depth + 1, active, body);
+        }
+        // The element of an array / slice / reference inside a body is that
+        // body's element (`Json<[Row; 2]>`, `Json<&[Row]>`, `Json<&Row>`); a
+        // top-level one is left as written.
+        Type::Array(syn::TypeArray { elem, .. })
+        | Type::Slice(syn::TypeSlice { elem, .. })
+        | Type::Reference(syn::TypeReference { elem, .. })
+            if body =>
+        {
             expand_position(elem, scope, src_dir, depth + 1, active, body);
         }
         Type::Path(type_path) => {

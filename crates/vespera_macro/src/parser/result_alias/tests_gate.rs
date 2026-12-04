@@ -41,6 +41,11 @@ fn nesting_at_the_depth_bound(#[case] wrappers: usize, #[case] expanded: bool) {
 #[case::plain_result("-> Result<u8, u16>", true)]
 #[case::plain_tuple("-> (u8, String)", true)]
 #[case::reference("-> &'static str", false)]
+// An array, a slice or a reference inside a body is transparent to the schema
+// layer, so an alias element there is a position; a top-level reference is not.
+#[case::json_slice_of_alias("-> Json<&[Created<User>]>", true)]
+#[case::json_array_of_alias("-> Json<[Created<User>; 2]>", true)]
+#[case::top_level_reference_of_alias("-> &Created<User>", false)]
 #[case::bare_result("-> Result", false)]
 #[case::no_return("", false)]
 fn needs_alias_expansion_follows_response_positions(#[case] ret: &str, #[case] expected: bool) {
