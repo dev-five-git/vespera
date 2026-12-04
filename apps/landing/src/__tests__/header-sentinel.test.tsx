@@ -153,4 +153,26 @@ describe('header sentinel visibility', () => {
     fire([entry(top as Element, false)])
     expect(getByText('hidden')).toBeTruthy()
   })
+
+  it('ignores a queued entry that arrives after its sentinel unmounted', () => {
+    const app = (show: boolean) => (
+      <SheetRouter>
+        <HeaderProvider>
+          <Probe />
+          {show ? <HeaderSentinel /> : null}
+        </HeaderProvider>
+      </SheetRouter>
+    )
+    const { getByText, rerender } = render(app(true))
+    const node = FakeIntersectionObserver.instances.at(-1)?.observed[0]
+    expect(node).toBeTruthy()
+
+    // The sentinel unmounts (unobserve + forget), then the observer delivers
+    // an entry it had already queued for that node.
+    rerender(app(false))
+    expect(getByText('hidden')).toBeTruthy()
+    fire([entry(node as Element, true)])
+
+    expect(getByText('hidden')).toBeTruthy()
+  })
 })

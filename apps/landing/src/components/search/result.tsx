@@ -4,6 +4,7 @@ import { Center, css, Grid, Text, VStack } from '@devup-ui/react'
 import Link from 'next/link'
 import { ComponentProps, useEffect, useLayoutEffect, useState } from 'react'
 
+import { composeRefs } from '../compose-refs'
 import { MarkdownParser } from '../markdown-parser'
 import { useOptionalSheetRouter } from '../sheet/router'
 import { splitByQuery } from './highlight'
@@ -15,18 +16,28 @@ type Hit = {
   url: string
 }
 
-// Left offset of the desktop results panel, aligned to the search input. An
-// input that is not laid out (phone layout, 0-width rect) gives no anchor.
+// Width of the desktop results panel: the `w` below is 500px as a literal
+// (devup-ui extracts style values at build time), so keep the two in step.
+const DESKTOP_PANEL_WIDTH = 500
+
+// Left offset of the desktop results panel: its right border edge sits on the
+// search input's right border edge (the reset sets border-box sizing, so the
+// 500px width includes the panel's padding). An input that is not laid out
+// (phone layout, 0-width rect) gives no anchor.
 export function desktopResultLeft(refs: Iterable<HTMLElement>) {
   for (const el of refs) {
     if (el.tagName !== 'INPUT') continue
     const rect = el.getBoundingClientRect()
-    if (rect.width > 0) return rect.left - rect.width + 16 + 'px'
+    if (rect.width > 0)
+      return rect.left + rect.width - DESKTOP_PANEL_WIDTH + 'px'
   }
   return '50%'
 }
 
-export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
+export function Result({
+  ref: refProp,
+  ...props
+}: Omit<ComponentProps<typeof VStack>, 'children'>) {
   const {
     debouncedValue: query,
     insideClickRefs,
@@ -87,15 +98,15 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
   }, [query])
   return (
     <Grid
-      ref={(el) => {
-        // A click inside the results must not count as an outside click
-        // (provider.tsx dims / closes on document clicks outside these).
+      // A click inside the results must not count as an outside click
+      // (provider.tsx dims / closes on document clicks outside these).
+      ref={composeRefs(refProp, (el: HTMLElement | null) => {
         if (!el) return
         insideClickRefs.current.add(el)
         return () => {
           insideClickRefs.current.delete(el)
         }
-      }}
+      })}
       bg="$containerBackground"
       borderRadius="16px"
       h="max-content"

@@ -69,6 +69,13 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
     return new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
+          // An entry queued before unobserve() still reaches this callback (the
+          // spec does not purge queued entries), so a sentinel that has since
+          // left the document is dropped here instead of being re-added.
+          if (!entry.target.isConnected) {
+            intersectingSentinels.delete(entry.target)
+            continue
+          }
           if (entry.isIntersecting) intersectingSentinels.add(entry.target)
           else intersectingSentinels.delete(entry.target)
         }

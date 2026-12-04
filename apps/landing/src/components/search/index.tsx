@@ -3,12 +3,15 @@ import { Input } from '@devup-ui/components'
 import { Box, css } from '@devup-ui/react'
 import { ComponentProps } from 'react'
 
+import { composeRefs } from '../compose-refs'
 import { useSearchContext } from './provider'
 
 // The context owns the query and the dimmed state. onChange / onClick /
 // value therefore stay after the caller's spread: a caller's handler is
-// composed with the context update, never replaces it.
+// composed with the context update, never replaces it. The same goes for
+// ref: a caller's ref is composed with the outside-click registration.
 export function Search({
+  ref: refProp,
   onChange: propOnChange,
   onClick: propOnClick,
   ...props
@@ -16,13 +19,13 @@ export function Search({
   const { value, setValue, setDimmed, insideClickRefs } = useSearchContext()
   return (
     <Input
-      ref={(el) => {
+      ref={composeRefs(refProp, (el: HTMLElement | null) => {
         if (!el) return
         insideClickRefs.current.add(el)
         return () => {
           insideClickRefs.current.delete(el)
         }
-      }}
+      })}
       classNames={{
         container: css({ flex: '1' }),
         input: css({
