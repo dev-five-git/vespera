@@ -515,7 +515,8 @@ schema_type!(CreatePostRequest from crate::models::post::Model, omit_default);
 // Combine omit_default with add
 schema_type!(CreateItemRequest from crate::models::item::Model, omit_default, add = [("tags": Vec<String>)]);
 
-// Custom serde rename strategy
+// Custom serde rename strategy: only for a documented external wire format;
+// API DTOs stay camelCase (see the API Naming Contract)
 schema_type!(UserSnakeCase from crate::models::user::Model, rename_all = "snake_case");
 
 // Custom OpenAPI schema name
@@ -613,7 +614,7 @@ Json(model.into())  // Easy conversion!
 |-----------|-------------|-------------|
 | `partial` | Make fields optional | PATCH endpoints only |
 | `rename` | Rename fields | API naming differs from model |
-| `rename_all` | Serde rename strategy | Different casing needed |
+| `rename_all` | Serde rename strategy | `"camelCase"` for API DTOs; another casing only for a documented external wire format |
 | `add` | Add new fields | New fields not in model (breaks `From` impl) |
 | `multipart` | Derive `Multipart` | Multipart form-data endpoints |
 
