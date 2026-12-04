@@ -178,6 +178,24 @@ fn moved_item_replacement(#[case] source: &str, #[case] replaced: bool) {
 )]
 #[case::inactive_loop_statement("fn f() { #[cfg(any())] loop { struct X; } } struct X;", 1)]
 #[case::active_if_statement_control("fn f() { #[cfg(all())] if true { struct X; } } struct X;", 2)]
+// R91-SMB0-L1: a false `#[cfg]` on a `match` arm or a struct-literal field
+// hides the items inside it; the active forms are the controls.
+#[case::inactive_match_arm(
+    "fn f(x: u8) { match x { #[cfg(any())] _ => { struct X; } _ => {} } } struct X;",
+    1
+)]
+#[case::active_match_arm_control(
+    "fn f(x: u8) { match x { #[cfg(all())] _ => { struct X; } _ => {} } } struct X;",
+    2
+)]
+#[case::inactive_struct_field(
+    "fn f() { let _ = S { #[cfg(any())] a: { struct X; 1 } }; } struct X;",
+    1
+)]
+#[case::active_struct_field_control(
+    "fn f() { let _ = S { #[cfg(all())] a: { struct X; 1 } }; } struct X;",
+    2
+)]
 fn count_items_named_descends_into_nested_items(#[case] source: &str, #[case] expected: usize) {
     let parsed: syn::File = syn::parse_str(source).unwrap();
     assert_eq!(count_items_named(&parsed.items, "X"), expected);
@@ -221,6 +239,19 @@ fn count_items_named_descends_into_nested_items(#[case] source: &str, #[case] ex
     0
 )]
 #[case::active_block_statement_control("fn f() { #[cfg(all())] { gen!(struct X); } } struct X;", 1)]
+// R91-SMB0-L1: the same for a macro in a disabled match arm or struct-literal field.
+#[case::inactive_match_arm_declares_it(
+    "fn f(x: u8) { match x { #[cfg(any())] _ => { gen!(struct X); } _ => {} } } struct X;",
+    0
+)]
+#[case::active_match_arm_declares_it_control(
+    "fn f(x: u8) { match x { #[cfg(all())] _ => { gen!(struct X); } _ => {} } } struct X;",
+    1
+)]
+#[case::inactive_struct_field_declares_it(
+    "fn f() { let _ = S { #[cfg(any())] a: { gen!(struct X); 1 } }; } struct X;",
+    0
+)]
 fn macro_items_naming_the_item(#[case] source: &str, #[case] expected: usize) {
     let parsed: syn::File = syn::parse_str(source).unwrap();
     assert_eq!(count_named(&parsed.items, "X").1, expected);
