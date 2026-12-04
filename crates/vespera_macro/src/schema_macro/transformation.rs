@@ -527,6 +527,15 @@ fn name_self(tokens: TokenStream, name: &SelfName, mode: SelfMode) -> TokenStrea
                 out.extend(name.tokens.clone());
                 out.push(TokenTree::Punct(colon));
             }
+            // The `Self` of a garde rule's qualified path (`<Self as T>::f`):
+            // the source struct, not the DTO (R81-SM4-L1).
+            TokenTree::Ident(ident)
+                if mode == SelfMode::Garde
+                    && ident == "Self"
+                    && matches!(out.last(), Some(TokenTree::Punct(lt)) if lt.as_char() == '<') =>
+            {
+                out.extend(name.tokens.clone());
+            }
             other => out.push(other),
         }
     }

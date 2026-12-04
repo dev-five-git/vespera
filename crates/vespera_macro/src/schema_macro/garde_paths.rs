@@ -217,13 +217,38 @@ struct RerootExpr<'a>(&'a [String]);
 impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
         match expr {
-            syn::Expr::Path(path) if path.qself.is_none() && !path.path.is_ident("self") => {
-                reroot_syn_path(&mut path.path, self.0, Namespace::Value);
-            }
+            syn::Expr::Path(path) => match &mut path.qself {
+                Some(qself) => reroot_qself(qself, &mut path.path, self.0),
+                None if !path.path.is_ident("self") => {
+                    reroot_syn_path(&mut path.path, self.0, Namespace::Value);
+                }
+                None => {}
+            },
             syn::Expr::Closure(_) => {}
             _ => syn::visit_mut::visit_expr_mut(self, expr),
         }
     }
+}
+
+/// A qualified path `<T as Trait>::f` (or `<T>::f`, `position` 0): `T` (a
+/// type) and `Trait` (a type path) re-rooted at `module_path`, the member
+/// `f` kept (R81-SM4-L1: the call site cannot see the source's `super::T`).
+fn reroot_qself(qself: &mut syn::QSelf, path: &mut syn::Path, module_path: &[String]) {
+    reroot_type(&mut qself.ty, module_path);
+    if qself.position == 0 {
+        return;
+    }
+    let mut segments: Vec<syn::PathSegment> =
+        std::mem::take(&mut path.segments).into_iter().collect();
+    let member = segments.split_off(qself.position);
+    let mut trait_path = syn::Path {
+        leading_colon: path.leading_colon,
+        segments: segments.into_iter().collect(),
+    };
+    reroot_syn_path(&mut trait_path, module_path, Namespace::Type);
+    qself.position = trait_path.segments.len();
+    trait_path.segments.extend(member);
+    *path = trait_path;
 }
 
 /// `path` resolved in `module_path` (its last segment in `ns`), when the
@@ -241,17 +266,22 @@ mod tests {
     use super::*;
 
     /// `crate::models::user` defines `check_name` / `Ctx` and imports
-    /// `crate::util::make_check`; `std_fn` is unknown there.
+    /// `crate::util::{make_check, Check}`; `crate::models` defines `Limits`
+    /// (`super::Limits`); `std_fn` is unknown there.
     fn garde_crate() -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
         let dir = tempfile::TempDir::new().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(src.join("models")).unwrap();
         std::fs::write(src.join("lib.rs"), "pub mod models; pub mod util;").unwrap();
-        std::fs::write(src.join("models.rs"), "pub mod user;").unwrap();
-        std::fs::write(src.join("util.rs"), "pub fn make_check() {}").unwrap();
+        std::fs::write(src.join("models.rs"), "pub mod user; pub struct Limits;").unwrap();
+        std::fs::write(
+            src.join("util.rs"),
+            "pub fn make_check() {} pub trait Check {}",
+        )
+        .unwrap();
         std::fs::write(
             src.join("models").join("user.rs"),
-            "use crate::util::make_check; fn check_name() {} pub struct Ctx; \
+            "use crate::util::{make_check, Check}; fn check_name() {} pub struct Ctx; \
              pub const MAX_NAME: usize = 50; static EMAIL_RE: u8 = 0; \
              pub mod checks { pub fn apply() {} }",
         )
@@ -310,6 +340,18 @@ mod tests {
     #[case::generic_fn(
         "#[garde(custom(Ctx::<u8>::check))]",
         "# [garde (custom (crate :: models :: user :: Ctx :: < u8 > :: check))]"
+    )]
+    #[case::qself_trait(
+        "#[garde(custom(<super::Limits as Check>::check))]",
+        "# [garde (custom (< crate :: models :: Limits as crate :: util :: Check > :: check))]"
+    )]
+    #[case::qself_bare_type(
+        "#[garde(custom(<super::Limits>::check))]",
+        "# [garde (custom (< crate :: models :: Limits > :: check))]"
+    )]
+    #[case::qself_unknown_kept(
+        "#[garde(custom(<std_ty as std_tr>::f))]",
+        "# [garde (custom (< std_ty as std_tr > :: f))]"
     )]
     #[case::non_meta_list_kept(
         r#"#[garde(pattern(r"^a"), skip)]"#,

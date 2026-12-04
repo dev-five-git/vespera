@@ -699,9 +699,15 @@ pub(super) fn serde_path_crate() -> (tempfile::TempDir, crate::env_access::test_
     "#[cfg_attr(a, garde(custom(Self::check)), serde(default = \"Self::limit\"))]",
     "#[cfg_attr(a, garde(custom(Query::check)), serde(default = \"Query::limit\"))]"
 )]
-#[case::garde_self_value_kept(
+// R81-SM4-L1: the qualified self type is the source struct (`<Query as T>`,
+// the DTO does not impl `T`); `matches(self)` / `f(Self)` stay as written.
+#[case::garde_qself_self_named(
     "#[garde(custom(<Self as T>::f), matches(self), custom(f(Self)))]",
-    "#[garde(custom(<Self as T>::f), matches(self), custom(f(Self)))]"
+    "#[garde(custom(<Query as T>::f), matches(self), custom(f(Self)))]"
+)]
+#[case::garde_qself_bare_self_named(
+    "#[garde(custom(<Self>::f), custom(<Vec<Self> as T>::g))]",
+    "#[garde(custom(<Query>::f), custom(<Vec<Query> as T>::g))]"
 )]
 #[case::garde_outside_kept(
     "#[cfg_attr(Self::a, doc = \"x\")] #[schema(x = Self::y)]",
