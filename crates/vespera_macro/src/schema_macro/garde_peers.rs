@@ -42,11 +42,32 @@ pub fn rename_garde_peers(
     syn::parse_quote!(#path(#tokens))
 }
 
-/// The garde rules whose argument is a Rust expression (or a condition
-/// over one): inside them `matches` is an ordinary call, not a rule
-/// (R54-SM2-L1 for `custom`, R76-SCM2-L1 for the rest). `self.peer` is
-/// still renamed there.
-const EXPRESSION_RULES: &[&str] = &["custom", "if", "pattern", "contains", "prefix", "suffix"];
+/// The garde rules whose argument is a Rust expression: inside them
+/// `matches` is an ordinary call, not a rule (R54-SM2-L1 for `custom`,
+/// R76-SCM2-L1 for the rest). `self.peer` is still renamed there. `if` is
+/// not listed: only its condition is an expression ([`rename_if_args`]).
+const EXPRESSION_RULES: &[&str] = &["custom", "pattern", "contains", "prefix", "suffix"];
+
+/// The arguments of `if(cond = <expr>, <rules>)`: the tokens up to the first
+/// top-level comma are the condition (an expression, so `matches` is a call);
+/// the rule list after it is ordinary, so `matches(peer)` there is renamed
+/// with the caller's `rules`.
+fn rename_if_args(
+    stream: TokenStream,
+    rename_map: &HashMap<String, String>,
+    refs: &mut Vec<(String, bool)>,
+    rules: bool,
+) -> TokenStream {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let comma = tokens
+        .iter()
+        .position(|token| matches!(token, TokenTree::Punct(punct) if punct.as_char() == ','))
+        .unwrap_or(tokens.len());
+    let (condition, rule_list) = tokens.split_at(comma);
+    let condition = rename_tokens(condition.iter().cloned().collect(), rename_map, refs, false);
+    let rule_list = rename_tokens(rule_list.iter().cloned().collect(), rename_map, refs, rules);
+    condition.into_iter().chain(rule_list).collect()
+}
 
 /// [`rename_garde_peers`] over a token stream (groups walked). `rules` is
 /// false inside an expression-argument rule (see [`EXPRESSION_RULES`]).
@@ -99,13 +120,20 @@ fn rename_tokens(
                 continue;
             }
             (TokenTree::Group(group), _, _) => {
-                let in_expression = index > 0
-                    && matches!(&tokens[index - 1], TokenTree::Ident(name)
-                        if EXPRESSION_RULES.iter().any(|rule| name == *rule));
-                let mut rewritten = Group::new(
-                    group.delimiter(),
-                    rename_tokens(group.stream(), rename_map, refs, rules && !in_expression),
-                );
+                let previous = index
+                    .checked_sub(1)
+                    .and_then(|before| match &tokens[before] {
+                        TokenTree::Ident(name) => Some(name.to_string()),
+                        _ => None,
+                    });
+                let inner = match previous.as_deref() {
+                    Some("if") => rename_if_args(group.stream(), rename_map, refs, rules),
+                    Some(name) if EXPRESSION_RULES.contains(&name) => {
+                        rename_tokens(group.stream(), rename_map, refs, false)
+                    }
+                    _ => rename_tokens(group.stream(), rename_map, refs, rules),
+                };
+                let mut rewritten = Group::new(group.delimiter(), inner);
                 rewritten.set_span(group.span());
                 out.push(rewritten.into());
                 index += 1;
@@ -252,6 +280,23 @@ mod tests {
         quote!(garde(if(cond = matches(password) && self.password.is_empty(), length(min = 1)))),
         "garde (if (cond = matches (password) && self . pw . is_empty () , length (min = 1)))",
         &[("password", false)]
+    )]
+    // R77-SM2-M1: only the `if` condition (up to the first top-level comma) is
+    // an expression; the rule list after it is renamed like any other rule.
+    #[case::if_rule_list_still_renamed(
+        quote!(garde(if(cond = self.n > 0, matches(password)))),
+        "garde (if (cond = self . n > 0 , matches (pw)))",
+        &[("n", false), ("password", true)]
+    )]
+    #[case::if_condition_and_rule_list_both_renamed(
+        quote!(garde(if(cond = self.password.is_empty(), matches(password)))),
+        "garde (if (cond = self . pw . is_empty () , matches (pw)))",
+        &[("password", false), ("password", true)]
+    )]
+    #[case::if_condition_matches_is_a_call_rule_list_renamed(
+        quote!(garde(if(cond = matches(password), matches(password)))),
+        "garde (if (cond = matches (password) , matches (pw)))",
+        &[("password", true)]
     )]
     #[case::path_call_is_not_a_rule(
         quote!(garde(custom(|v: &str, _| Re::matches(pattern)))),
