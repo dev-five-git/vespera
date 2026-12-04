@@ -176,3 +176,35 @@ describe('header sentinel visibility', () => {
     expect(getByText('hidden')).toBeTruthy()
   })
 })
+
+describe('header sentinel across an observer rebuild', () => {
+  it('keeps the visible state while the observer is rebuilt on resize', () => {
+    const { getByText } = render(
+      <SheetRouter>
+        <HeaderProvider>
+          <Probe />
+          <HeaderSentinel />
+        </HeaderProvider>
+      </SheetRouter>,
+    )
+    const node = FakeIntersectionObserver.instances.at(-1)?.observed[0]
+    expect(node).toBeTruthy()
+
+    fire([entry(node as Element, true)])
+    expect(getByText('visible')).toBeTruthy()
+
+    // A height change rebuilds the observer. The old observer's cleanup must
+    // not clear the sentinel state before the new observer reports.
+    act(() => {
+      window.innerHeight = 1000
+      window.dispatchEvent(new Event('resize'))
+    })
+    const rebuilt = FakeIntersectionObserver.instances.at(-1)
+    expect(rebuilt?.observed).toContain(node as Element)
+    expect(getByText('visible')).toBeTruthy()
+
+    // The rebuilt observer then reports the sentinel leaving.
+    fire([entry(node as Element, false)])
+    expect(getByText('hidden')).toBeTruthy()
+  })
+})

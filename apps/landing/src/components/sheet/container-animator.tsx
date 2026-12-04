@@ -62,6 +62,12 @@ export function ContainerAnimator({
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const [innerOpen, setInnerOpen] = useState(false)
+  // Mark the sheet mounted as soon as it starts opening. Otherwise closing it
+  // during the open animation unmounts it at once, and the close animation
+  // never plays. animationend turns innerOpen back off after the close. This
+  // is set while rendering (React's pattern for state derived from a prop), so
+  // the sheet is never rendered closed for a frame.
+  if (isOpen && !innerOpen) setInnerOpen(true)
   const render = isOpen || innerOpen
 
   useEffect(() => {

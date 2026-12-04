@@ -124,3 +124,27 @@ describe('ContainerAnimator animation end', () => {
     expect(queryByLabelText('side-bar')).toBeNull()
   })
 })
+
+describe('ContainerAnimator close during open', () => {
+  it('keeps the sheet mounted for its close animation when closed before the open animation ends', () => {
+    const { getByLabelText, queryByLabelText, rerender } = render(
+      <ContainerAnimator isOpen setIsOpen={() => {}}>
+        <p>inside</p>
+      </ContainerAnimator>,
+    )
+    // Closed while the open animation is still running (no animationend yet).
+    rerender(
+      <ContainerAnimator isOpen={false} setIsOpen={() => {}}>
+        <p>inside</p>
+      </ContainerAnimator>,
+    )
+    expect(getByLabelText('side-bar')).toBeTruthy()
+
+    // The close animation ends, so the sheet unmounts.
+    fireEvent(
+      getByLabelText('side-bar'),
+      new Event('animationend', { bubbles: true }),
+    )
+    expect(queryByLabelText('side-bar')).toBeNull()
+  })
+})

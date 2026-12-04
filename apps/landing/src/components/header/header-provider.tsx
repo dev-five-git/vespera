@@ -5,7 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useMemo,
+  useRef,
   useState,
 } from 'react'
 
@@ -16,8 +16,8 @@ const HeaderContext = createContext<{
   setMenuOpen: (menuOpen: boolean) => void
   transparent: boolean
   isSentinelVisible: boolean
-  forgetSentinel: (node: Element) => void
-  intersectionObserver: IntersectionObserver | null
+  observeSentinel: (node: Element) => void
+  unobserveSentinel: (node: Element) => void
 } | null>(null)
 
 export function useHeader() {
@@ -58,15 +58,44 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
-  // The observer callback records each sentinel's state; sentinels drop their
-  // node through `forgetSentinel` when they detach.
-  const intersectionObserver = useMemo(() => {
-    if (viewportHeight === null) return null
+  // Every sentinel node currently observed. It outlives the observer: when the
+  // viewport height changes the observer is rebuilt and these nodes are
+  // observed again, so a rebuild never clears the intersecting state above.
+  const [observedSentinels] = useState(() => new Set<Element>())
+  const observerRef = useRef<IntersectionObserver | null>(null)
+
+  // Sentinels register through these stable callbacks, not the observer itself,
+  // so a rebuild does not detach and re-attach them.
+  const observeSentinel = useCallback(
+    (node: Element) => {
+      observedSentinels.add(node)
+      observerRef.current?.observe(node)
+    },
+    [observedSentinels],
+  )
+
+  const unobserveSentinel = useCallback(
+    (node: Element) => {
+      observedSentinels.delete(node)
+      observerRef.current?.unobserve(node)
+      // The provider drops the node here instead of trusting the last state.
+      // Entries the observer already queued for this node can still arrive
+      // after this call; the observer callback ignores those once the node has
+      // left the document.
+      if (!intersectingSentinels.delete(node)) return
+      setIsSentinelVisible(intersectingSentinels.size > 0)
+    },
+    [observedSentinels, intersectingSentinels],
+  )
+
+  // The observer callback records each sentinel's state.
+  useEffect(() => {
+    if (viewportHeight === null) return
     // A viewport shorter than the header would make the bottom margin negative,
     // which the IntersectionObserver constructor rejects (it throws a SyntaxError
     // during render), so clamp it at zero.
     const bottomInset = Math.max(viewportHeight - HEADER_HEIGHT, 0)
-    return new IntersectionObserver(
+    const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           // An entry queued before unobserve() still reaches this callback (the
@@ -85,21 +114,16 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
         rootMargin: `-${HEADER_HEIGHT}px 0px -${bottomInset}px 0px`,
       },
     )
-  }, [viewportHeight, intersectingSentinels])
-
-  useEffect(() => {
+    observerRef.current = observer
+    for (const node of observedSentinels) observer.observe(node)
     return () => {
-      intersectionObserver?.disconnect()
+      // Disconnecting discards the old observer's queued entries. The new
+      // observer reports every observed sentinel on its first callback, so the
+      // shared state is reconciled without ever being cleared here.
+      observer.disconnect()
+      if (observerRef.current === observer) observerRef.current = null
     }
-  }, [intersectionObserver])
-
-  const forgetSentinel = useCallback(
-    (node: Element) => {
-      if (!intersectingSentinels.delete(node)) return
-      setIsSentinelVisible(intersectingSentinels.size > 0)
-    },
-    [intersectingSentinels],
-  )
+  }, [viewportHeight, observedSentinels, intersectingSentinels])
 
   return (
     <HeaderContext.Provider
@@ -108,8 +132,8 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
         setMenuOpen,
         transparent,
         isSentinelVisible: isSentinelVisible && transparent,
-        forgetSentinel,
-        intersectionObserver,
+        observeSentinel,
+        unobserveSentinel,
       }}
     >
       {children}
