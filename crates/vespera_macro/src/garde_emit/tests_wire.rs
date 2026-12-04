@@ -94,8 +94,11 @@ fn satisfiable_integer_ranges_emit_no_error(#[case] src: &str) {
     assert!(!out.contains("compile_error"), "{out}");
 }
 
-/// A float or alias range whose ends cross is a compile error, as the integer
-/// one is (R83-MR2-M1). An `f32` pair is compared after its inward rounding:
+/// A float range whose ends cross is a compile error, as the integer one is
+/// (R83-MR2-M1); so is an alias pair of two integer literals that cross. An
+/// alias pair with a fractional end is compile-time unknowable: it crosses only
+/// once rounded to the field type, and that is the runtime `range_inverted`
+/// guard (tested below), not a compile error. An `f32` pair is compared after its inward rounding:
 /// `1.00000001` and `1.00000002` both round to `1.0`, and the minimum then
 /// steps up past the maximum. Only a declared pair that crosses gets the
 /// "is above" message; a pair that crosses only once rounded names the rounding
@@ -420,4 +423,18 @@ fn literal_wider_than_i128_on_an_alias_uses_the_f64_path(#[case] field: &str, #[
 fn only_the_f64_path_bound_is_range_checked(#[case] field: &str, #[case] checks: usize) {
     let out = emit(&format!("struct S {{ {field} }}"));
     assert_eq!(out.matches("range_unsatisfiable").count(), checks, "{out}");
+}
+
+/// An alias pair whose documented ends cross once rounded to the field type
+/// (`2.5..2.7` on an integer alias is `3..=2`) gets the `range_inverted` guard
+/// ahead of the range rule. Only an alias with both bounds gets it: a known
+/// numeric type is checked at compile time, and a one-sided bound has no pair.
+#[rstest]
+#[case::fractional_pair("#[schema(minimum = 2.5, maximum = 2.7)] f: Count", 1)]
+#[case::literal_and_fraction("#[schema(minimum = 2, maximum = 2.7)] f: Count", 1)]
+#[case::one_sided("#[schema(minimum = 2.5)] f: Count", 0)]
+#[case::known_type("#[schema(minimum = 2.5, maximum = 3.5)] f: u32", 0)]
+fn inverted_guard_only_for_an_aliased_pair(#[case] field: &str, #[case] checks: usize) {
+    let out = emit(&format!("struct S {{ {field} }}"));
+    assert_eq!(out.matches("range_inverted").count(), checks, "{out}");
 }

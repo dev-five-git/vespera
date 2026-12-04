@@ -425,7 +425,9 @@ fn emit_rule_blocks(
         } else {
             TokenStream::new()
         };
-        blocks.push(quote! { #finite #guard #range });
+        // An alias pair crossing once rounded holds no value (`range_inverted`).
+        let inverted = inverted_guard(numeric_kind, runtime_min, runtime_max);
+        blocks.push(quote! { #finite #guard #inverted #range });
     }
 
     // ── Pattern (pattern = "..." → static LazyLock<Regex>) ────────────
@@ -871,7 +873,9 @@ fn numeric_some(
         // goes through the documented `f64` like a fractional one does.
         if let Some(exact) = exact.filter(alias_literal_used) {
             // The documented `f64` travels with the literal, so the validator
-            // loosens to it exactly like a known integer type does.
+            // loosens to it exactly like a known integer type does. (A negative
+            // literal on an unsigned alias is rustc's E0600, not the vespera
+            // message: the macro cannot see the alias target.)
             let literal: TokenStream = exact
                 .to_string()
                 .parse()
@@ -984,7 +988,7 @@ fn rust_numeric_kind(ty: &Type) -> Option<String> {
 mod range_unsatisfiable;
 #[cfg(feature = "validation")]
 use range_unsatisfiable::{
-    float_range_unsatisfiable, inverted_length, literal_range_unsatisfiable,
+    float_range_unsatisfiable, inverted_guard, inverted_length, literal_range_unsatisfiable,
 };
 
 // ── tests ────────────────────────────────────────────────────────────
