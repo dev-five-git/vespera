@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -20,6 +21,7 @@ import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -251,19 +253,24 @@ class CurrentUserTest {
     }
 
     /**
-     * The Everyone group. Its well-known SID (S-1-1-0) resolves on any locale; the
-     * name is only a fallback. {@code null} when neither resolves.
+     * The Everyone group, located by its well-known SID (S-1-1-0) and not by a name:
+     * the account name is localized (e.g. a Korean Windows shows it in Korean), so
+     * PowerShell translates the SID to the local name, base64-encoded so the output
+     * is plain ASCII whatever the console codepage, and the name is then looked up.
+     * {@code lookupPrincipalByName} does not take SID strings, hence the translation.
      */
-    private static UserPrincipal everyonePrincipal() {
-        for (String name : List.of("S-1-1-0", "Everyone")) {
-            try {
-                return FileSystems.getDefault().getUserPrincipalLookupService()
-                        .lookupPrincipalByName(name);
-            } catch (IOException | UnsupportedOperationException unresolvable) {
-                // Try the next name.
-            }
-        }
-        return null;
+    private static UserPrincipal everyonePrincipal() throws IOException, InterruptedException {
+        Process translate = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
+                "-Command",
+                "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("
+                        + "(New-Object Security.Principal.SecurityIdentifier 'S-1-1-0')"
+                        + ".Translate([Security.Principal.NTAccount]).Value))")
+                .start();
+        String encoded = new String(translate.getInputStream().readAllBytes(),
+                StandardCharsets.US_ASCII).trim();
+        assertEquals(0, translate.waitFor(), "PowerShell could not translate S-1-1-0");
+        String name = new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8);
+        return FileSystems.getDefault().getUserPrincipalLookupService().lookupPrincipalByName(name);
     }
 
     @Test
@@ -283,7 +290,7 @@ class CurrentUserTest {
             assertTrue(CurrentUser.trustedTmpdir(tmp, me), "owned, and only the owner can write");
             // Everyone may add files here: another user could plant or swap the probe.
             UserPrincipal everyone = everyonePrincipal();
-            assumeTrue(everyone != null, "Everyone cannot be resolved on this Windows host");
+            assertNotNull(everyone, "the Everyone group must resolve on a Windows test host");
             AclEntry open = AclEntry.newBuilder()
                     .setType(AclEntryType.ALLOW)
                     .setPrincipal(everyone)

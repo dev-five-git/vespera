@@ -102,10 +102,11 @@ class ProxyResolverAndCorsTest {
             VesperaProxyController controller = new VesperaProxyController(
                     request -> null, request -> DispatchMode.DIRECT, Runnable::run, retry);
             MockHttpServletResponse response = new MockHttpServletResponse();
-            // A virtual thread under oversize-policy=throw: rejected before any
-            // dispatch, so the request is streamed (the native streaming
-            // symbol is missing here) instead of answering a "DIRECT overflow"
-            // 500 or remembering the route as an overflowing one. Both paths
+            // The virtual-thread flag is forced (Boolean.TRUE) on a platform
+            // thread. Under oversize-policy=throw the request is rejected before
+            // any dispatch, so it is streamed (the native streaming symbol is
+            // missing here) instead of answering a "DIRECT overflow" 500 or
+            // remembering the route as an overflowing one. Both paths
             // end in UnsatisfiedLinkError, so the stack says which one ran: the
             // heap fallback reaches ParkingDispatch, the streamed one does not.
             UnsatisfiedLinkError failure = assertThrows(UnsatisfiedLinkError.class,

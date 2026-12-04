@@ -104,6 +104,49 @@ class VesperaBridgeInitTest {
     }
 
     @Test
+    void aLibraryRejectedByTheVersionCheckIsNotReloadedUnderAnyName() throws Exception {
+        Field nativeField = VesperaBridge.class.getDeclaredField("nativeLoaded");
+        Field loadedField = VesperaBridge.class.getDeclaredField("loaded");
+        Field nameField = VesperaBridge.class.getDeclaredField("loadedLibraryName");
+        nativeField.setAccessible(true);
+        loadedField.setAccessible(true);
+        nameField.setAccessible(true);
+        boolean prevNative = nativeField.getBoolean(null);
+        boolean prevLoaded = loadedField.getBoolean(null);
+        Object prevName = nameField.get(null);
+        try {
+            nativeField.setBoolean(null, false);
+            loadedField.setBoolean(null, false);
+            nameField.set(null, null);
+            AtomicInteger loads = new AtomicInteger();
+            VesperaNativeLoader.NativeLibraryLoader loader = name -> loads.incrementAndGet();
+
+            // The library loads, then the version check rejects it: it stays bound.
+            assertThrows(IllegalStateException.class, () -> VesperaBridge.initWith(
+                    "libA", loader, loader, () -> {
+                        throw new IllegalStateException("version mismatch");
+                    }));
+            assertEquals(1, loads.get());
+            assertFalse(VesperaBridge.isInitialized());
+
+            // The same name is refused with the restart guidance, not reloaded.
+            IllegalStateException same = assertThrows(IllegalStateException.class,
+                    () -> VesperaBridge.initWith("libA", loader, loader, () -> { }));
+            assertTrue(same.getMessage().contains("restart the JVM"), same.getMessage());
+            // A different name is refused too: the JVM keeps the first, rejected library.
+            IllegalStateException other = assertThrows(IllegalStateException.class,
+                    () -> VesperaBridge.initWith("libB", loader, loader, () -> { }));
+            assertTrue(other.getMessage().contains("already initialised"), other.getMessage());
+            assertEquals(1, loads.get(), "no second cdylib is loaded");
+            assertFalse(VesperaBridge.isInitialized());
+        } finally {
+            nativeField.setBoolean(null, prevNative);
+            loadedField.setBoolean(null, prevLoaded);
+            nameField.set(null, prevName);
+        }
+    }
+
+    @Test
     void nativeLoadDecisionFallsBackOnlyForAbsentBundledResource() {
         AtomicInteger bundledCalls = new AtomicInteger();
         AtomicInteger systemCalls = new AtomicInteger();
