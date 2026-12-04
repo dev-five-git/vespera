@@ -567,6 +567,11 @@ pub struct ModuleScope {
     value_locals: HashSet<String>,
     /// Normalized bases of `use base::*` imports.
     pub globs: Vec<Vec<String>>,
+    /// Each glob's readable scope (`visibility.rs`), index-aligned with
+    /// `globs`: a private glob import brings nothing into a module outside
+    /// its scope, so a name re-exported through it is not followed there
+    /// (R87-SM3-B3-L1).
+    glob_read_scopes: Vec<Option<Vec<String>>>,
     /// Each type / module / import's readable scope (`visibility.rs`): `None`
     /// for a `pub` item.
     read_scopes: HashMap<String, Option<Vec<String>>>,
@@ -615,7 +620,15 @@ impl ModuleScope {
                     // reads the imports so far), then fold it in: the names it
                     // newly adds are known without cloning every earlier key.
                     let earlier = std::mem::take(&mut scope.imports);
+                    let globs_before = scope.globs.len();
                     scope.collect_use(&item_use.tree, &mut prefix, module_path);
+                    // The globs this `use` added read at its own visibility
+                    // (R87-SM3-B3-L1).
+                    let glob_scope = visibility::read_scope(&item_use.vis, module_path);
+                    scope.glob_read_scopes.extend(std::iter::repeat_n(
+                        glob_scope,
+                        scope.globs.len() - globs_before,
+                    ));
                     (
                         std::mem::replace(&mut scope.imports, earlier),
                         &item_use.vis,
@@ -920,8 +933,11 @@ fn glob_lookup_through(
     ns: Namespace,
     chain: &mut Vec<Vec<String>>,
 ) -> Option<Vec<String>> {
-    for glob in &scope.globs {
-        if glob.first().is_none_or(|s| s != "crate") || chain.contains(glob) {
+    for (index, glob) in scope.globs.iter().enumerate() {
+        // A glob reached through another glob (`chain` is not empty) is only
+        // followed when the importer can read that glob (R87-SM3-B3-L1).
+        let unreadable_nested = !chain.is_empty() && !scope.glob_admits(index, module_path);
+        if glob.first().is_none_or(|s| s != "crate") || chain.contains(glob) || unreadable_nested {
             continue;
         }
         let Some(target) = module_scope(glob) else {
@@ -955,3 +971,5 @@ mod tests;
 mod tests_round71;
 #[cfg(test)]
 mod tests_round72;
+#[cfg(test)]
+mod tests_round87;
