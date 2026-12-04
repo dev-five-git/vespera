@@ -13,7 +13,7 @@ import {
 
 ## Basic Usage
 
-Declare constraints with `#[schema(...)]` on a `#[derive(Schema)]` type. The derive generates the validator itself — **no extra dependency** — and the same constraints are written into the OpenAPI schema (`minLength`, `pattern`, `format`, `minimum`, …):
+Declare constraints with `#[schema(...)]` on a `#[derive(Schema)]` type. For these constraints the derive generates the validator itself, so **no extra dependency** is needed, and the same constraints are written into the OpenAPI schema (`minLength`, `pattern`, `format`, `minimum`, …):
 
 ```toml
 [dependencies]
@@ -157,7 +157,15 @@ Every route with a `Validated` or `ValidatedWith` argument documents the `422` r
 
 ## Context-Aware Validation: `ValidatedWith<C, T>`
 
-`ValidatedWith<C, T>` works like `Validated<T>`, but validates with a context `C` borrowed from the router state. Use it for garde rules declared with `#[garde(context(C))]`. The state provides the context through `vespera::ValidationContext<C>`. A state of type `C` implements it automatically. App state can expose a field without cloning it per request:
+`ValidatedWith<C, T>` works like `Validated<T>`, but validates with a context `C` borrowed from the router state. Use it for garde rules declared with `#[garde(context(C))]`. The state provides the context through `vespera::ValidationContext<C>`. A state of type `C` implements it automatically. The example derives `garde::Validate` itself, so add garde with the same version and features as [Alternative: Using `garde` Directly](#alternative-using-garde-directly):
+
+```toml
+[dependencies]
+vespera = "0.8"
+garde = { version = "0.23", features = ["derive", "email", "url"] }
+```
+
+App state can expose a field without cloning it per request:
 
 ```rust
 use std::sync::Arc;
