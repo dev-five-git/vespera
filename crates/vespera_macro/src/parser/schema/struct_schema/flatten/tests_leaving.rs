@@ -32,6 +32,9 @@ const DEFINITIONS: &[(&str, &str)] = &[
         r#"#[serde(tag = "t", content = "c")] enum Adjacent { A(u8), B(String) }"#,
     ),
     ("KindNum", "struct KindNum { kind: u8 }"),
+    ("Limit", "struct Limit { limit: u32 }"),
+    ("OptLimit", "struct OptLimit { limit: Option<String> }"),
+    ("StrLimit", "struct StrLimit { limit: String }"),
 ];
 
 /// The request and response schemas of `src`, whose flattened members are
@@ -148,5 +151,41 @@ fn pinned_own_key_is_either_in_the_response_view() {
     assert!(
         response["properties"]["kind"]["anyOf"].is_array(),
         "{response}"
+    );
+}
+
+/// serde gives `limit` to the first taker (`Limit`), so the `Option<String>`
+/// member declared after it never sees the key (R82-P3-M1). The open request
+/// view must not document that member's `limit` (no `OptLimit` reference or
+/// string schema is joined in).
+#[test]
+fn taker_after_taker_does_not_document_a_key_an_earlier_taker_took() {
+    let src = "struct Req { #[serde(flatten)] a: Limit, #[serde(flatten)] b: OptLimit }";
+    let (request, _) = views(src);
+    let json = request.to_string();
+    assert!(!json.contains("OptLimit"), "{json}");
+    assert!(!json.contains("string"), "{json}");
+}
+
+/// Under the outer `deny_unknown_fields` the merged object used to join the
+/// two `limit` schemas (`u32` and `Option<String>`), rejecting `{"limit": 5}`
+/// that serde accepts. The later taker's `limit` is dropped instead.
+#[test]
+fn denied_taker_after_taker_drops_a_key_an_earlier_taker_took() {
+    let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] a: Limit, #[serde(flatten)] b: OptLimit }";
+    let json = request_property(src, "limit").to_string();
+    assert!(json.contains("uint32"), "{json}");
+    assert!(!json.contains("string"), "{json}");
+}
+
+/// A later member that REQUIRES the shared key can never get it from serde
+/// (the earlier taker removed it, and a missing required field is an error), so
+/// its `limit` documents as `{not: {}}` rather than being dropped.
+#[test]
+fn taker_after_taker_rejects_a_required_key_an_earlier_taker_took() {
+    let src = "struct Req { #[serde(flatten)] a: Limit, #[serde(flatten)] b: StrLimit }";
+    assert_eq!(
+        request_property(src, "limit"),
+        serde_json::json!({"not": {}})
     );
 }

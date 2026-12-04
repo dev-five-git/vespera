@@ -510,3 +510,154 @@ fn serde_accepts_duplicate_aliases() {
     assert!(serde_json::from_str::<A>(r#"{"userId":1,"a":2}"#).is_ok());
     assert!(serde_json::from_str::<A>(r#"{"userId":1,"a":2,"b":3}"#).is_err());
 }
+
+/// Whether `value` is one of the JSON types `kind` names (only the ones the
+/// request view emits for the structs of [`request_schema_accepts_a_key_an_earlier_member_took`]).
+fn is_kind(kind: &str, value: &serde_json::Value) -> bool {
+    [
+        ("integer", value.is_u64() || value.is_i64()),
+        ("string", value.is_string()),
+        ("null", value.is_null()),
+        ("object", value.is_object()),
+    ]
+    .iter()
+    .any(|(name, matches)| *name == kind && *matches)
+}
+
+/// Whether `value` is valid under `schema`, for the JSON Schema keywords the
+/// request view emits (`$ref` into `components`, `type`, `properties`,
+/// `required`, `additionalProperties`, `allOf`, `anyOf`, `oneOf`, `not`).
+fn accepts(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    components: &HashMap<String, serde_json::Value>,
+) -> bool {
+    use serde_json::Value;
+    // Every schema the request view emits is an object (`{}` for "any").
+    let schema = schema.as_object().expect("schemas are objects");
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let name = reference.trim_start_matches("#/components/schemas/");
+        return components
+            .get(name)
+            .is_some_and(|target| accepts(target, value, components));
+    }
+    let list = |key: &str| {
+        schema
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let holds = |member: &Value| accepts(member, value, components);
+    let kinds: Vec<String> = match schema.get("type") {
+        Some(Value::String(kind)) => vec![kind.clone()],
+        _ => list("type")
+            .iter()
+            .filter_map(|kind| kind.as_str().map(str::to_string))
+            .collect(),
+    };
+    let object = value.as_object();
+    let required = list("required");
+    let properties = schema.get("properties").and_then(Value::as_object);
+    list("allOf").iter().all(holds)
+        && (list("anyOf").is_empty() || list("anyOf").iter().any(holds))
+        && (list("oneOf").is_empty() || list("oneOf").iter().filter(|m| holds(m)).count() == 1)
+        && !schema.get("not").is_some_and(holds)
+        && (kinds.is_empty() || kinds.iter().any(|kind| is_kind(kind, value)))
+        && object.is_none_or(|object| {
+            required
+                .iter()
+                .filter_map(Value::as_str)
+                .all(|key| object.contains_key(key))
+                && object.iter().all(|(key, child)| {
+                    properties.and_then(|p| p.get(key)).map_or_else(
+                        || schema.get("additionalProperties") != Some(&Value::Bool(false)),
+                        |child_schema| accepts(child_schema, child, components),
+                    )
+                })
+        })
+}
+
+/// serde reads `{"limit": 5}` into a struct whose earlier flattened member takes
+/// `limit` (`u32`) while a later one declares `limit: Option<String>` (it never
+/// sees the key). The request schema must accept that body too, closed or not
+/// (R82-P3-M1).
+#[test]
+#[allow(dead_code)]
+fn request_schema_accepts_a_key_an_earlier_member_took() {
+    #[derive(serde::Deserialize)]
+    struct Limit {
+        limit: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct OptLimit {
+        limit: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Open {
+        #[serde(flatten)]
+        a: Limit,
+        #[serde(flatten)]
+        b: OptLimit,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Closed {
+        #[serde(flatten)]
+        a: Limit,
+        #[serde(flatten)]
+        b: OptLimit,
+    }
+    let body = serde_json::json!({"limit": 5});
+    assert!(serde_json::from_value::<Open>(body.clone()).is_ok());
+    assert!(serde_json::from_value::<Closed>(body.clone()).is_ok());
+
+    let mut definitions = definitions();
+    definitions.insert(
+        "Limit".to_string(),
+        "struct Limit { limit: u32 }".to_string(),
+    );
+    definitions.insert(
+        "OptLimit".to_string(),
+        "struct OptLimit { limit: Option<String> }".to_string(),
+    );
+    let mut known = known();
+    known.extend(["Limit", "OptLimit"].map(str::to_string));
+    let render = |src: &str| {
+        let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+        serde_json::to_value(with_request_view(|| {
+            parse_struct_to_schema(&item, &known, &definitions)
+        }))
+        .unwrap()
+    };
+    let components: HashMap<String, serde_json::Value> = [
+        ("Limit", "struct Limit { limit: u32 }"),
+        ("OptLimit", "struct OptLimit { limit: Option<String> }"),
+    ]
+    .into_iter()
+    .map(|(name, def)| (name.to_string(), render(def)))
+    .collect();
+    // An unlisted key: the open object takes it (serde ignores it), the closed
+    // one rejects it (serde refuses it too).
+    let extra = serde_json::json!({"limit": 5, "extra": 1});
+    assert!(serde_json::from_value::<Open>(extra.clone()).is_ok());
+    assert!(serde_json::from_value::<Closed>(extra.clone()).is_err());
+    for (src, closed) in [
+        (
+            "struct Req { #[serde(flatten)] a: Limit, #[serde(flatten)] b: OptLimit }",
+            false,
+        ),
+        (
+            "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] a: Limit, #[serde(flatten)] b: OptLimit }",
+            true,
+        ),
+    ] {
+        let schema = render(src);
+        assert!(accepts(&schema, &body, &components), "{src}: {schema}");
+        assert_eq!(
+            accepts(&schema, &extra, &components),
+            !closed,
+            "{src}: {schema}"
+        );
+    }
+}

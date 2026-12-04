@@ -68,7 +68,7 @@ parser/schema/
 | Add struct/enum schema shape | `schema/struct_schema.rs`, `schema/enum_schema.rs` | Re-exported via `schema/mod.rs` |
 | Change serde attribute handling | `schema/serde_attrs/` | `extract.rs`, `enum_repr.rs`, `rename_case.rs` |
 | Handle new extractor | `parameters.rs` | `parse_function_parameter()`, dispatching into `parameters/` |
-| Unwrap `Validated<T>` / `Result<T, Rejection>` / `WithRejection<T, R>` / `Cached<T>` | `extractors.rs` | `request_extractor()` |
+| Unwrap `Validated<T>` / `ValidatedWith<C, T>` (last generic argument) / `Result<T, Rejection>` / `WithRejection<T, R>` / `Cached<T>` | `extractors.rs` | `request_extractor()` |
 | Reject non-`Schema` extractor types | `extractor_validation.rs` | Compile-time diagnostic |
 | Modify operation generation | `operation.rs` | `build_operation_from_function()` |
 | Add response type | `response.rs` | `parse_return_type()` |
@@ -120,7 +120,7 @@ not from their defining submodule.
 | `Form<T>` | requestBody `application/x-www-form-urlencoded` (query parameters with `form_in_query`, e.g. GET) |
 | `Json<T>` | requestBody `application/json` |
 | `TypedMultipart<T>` / `TypedMultipartWithLimits<T, ..>` / `Multipart` | requestBody `multipart/form-data` |
-| `Validated<E>` / `Result<E, R>` / `WithRejection<E, R>` / `Cached<E>` | documented as the wrapped extractor `E` |
+| `Validated<E>` / `ValidatedWith<C, E>` (last generic argument) / `Result<E, R>` / `WithRejection<E, R>` / `Cached<E>` | documented as the wrapped extractor `E` |
 | `State<T>` | ignored |
 | `TypedHeader<T>` | header parameter (reserved names `Accept` / `Content-Type` / `Authorization` are dropped; route-level `headers = [...]` keeps them as written) |
 

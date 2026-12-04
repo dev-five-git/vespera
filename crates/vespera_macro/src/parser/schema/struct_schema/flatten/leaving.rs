@@ -58,10 +58,7 @@ pub(super) fn request_member(
     for (key, schema) in &mut parts.properties {
         let variant = later.variant.contains(key);
         if rejected && !later.taken.contains(key) && !variant {
-            *schema = SchemaRef::Inline(Box::new(Schema {
-                not: Some(SchemaRef::Inline(Box::default())),
-                ..Schema::default()
-            }));
+            *schema = never_present();
             continue;
         }
         let own = std::mem::replace(schema, SchemaRef::Inline(Box::default()));
@@ -83,6 +80,34 @@ pub(super) fn request_member(
         (Some(first), Some(second)) => Some(both(first, second)),
         (first, second) => first.or(second),
     }
+}
+
+/// Drops the keys an earlier member took from serde's buffer from a known
+/// member's request-view properties: serde has removed them before this member
+/// reads the buffer, so it never sees them (R82-P3-M1; a leaving member keeps
+/// its round-81 rule, see `request_member`). A REQUIRED key of a TAKING member
+/// can then never be present for it: serde reports a missing field, so it stays
+/// as `{not: {}}` (a request holding the key is rejected) instead of being
+/// dropped, which would accept bodies serde refuses.
+pub(super) fn drop_taken(parts: &mut ObjectParts, taken: &BTreeSet<String>, leaves: bool) {
+    let required = &parts.required;
+    let kept = |key: &String| !leaves && required.contains(key);
+    parts
+        .properties
+        .retain(|key, _| !taken.contains(key) || kept(key));
+    for (key, schema) in &mut parts.properties {
+        if taken.contains(key) {
+            *schema = never_present();
+        }
+    }
+}
+
+/// `{not: {}}`: a key whose every value is rejected.
+fn never_present() -> SchemaRef {
+    SchemaRef::Inline(Box::new(Schema {
+        not: Some(SchemaRef::Inline(Box::default())),
+        ..Schema::default()
+    }))
 }
 
 /// The keys one member takes from serde's buffer: a known member that does not
