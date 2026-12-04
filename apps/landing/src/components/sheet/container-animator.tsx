@@ -96,6 +96,13 @@ export function ContainerAnimator({
     return node.getClientRects().length > 0
   }
 
+  const animationName = {
+    left: { open: keyframes.leftOpen, close: keyframes.leftClose },
+    right: { open: keyframes.rightOpen, close: keyframes.rightClose },
+    top: { open: keyframes.topOpen, close: keyframes.topClose },
+    bottom: { open: keyframes.bottomOpen, close: keyframes.bottomClose },
+  }[position as keyof typeof positions][isOpen ? 'open' : 'close']
+
   return (
     render && (
       <Box
@@ -127,6 +134,7 @@ export function ContainerAnimator({
         }}
         animationDuration="0.3s"
         animationFillMode="forwards"
+        animationName={animationName}
         animationTimingFunction="ease-in-out"
         aria-label="side-bar"
         bg="$containerBackground"
@@ -134,19 +142,12 @@ export function ContainerAnimator({
           positions[position as keyof typeof positions],
           className,
         )}
-        onAnimationEnd={() => setInnerOpen(isOpen)}
-        pos="fixed"
-        style={{
-          animationName: {
-            left: { open: keyframes.leftOpen, close: keyframes.leftClose },
-            right: { open: keyframes.rightOpen, close: keyframes.rightClose },
-            top: { open: keyframes.topOpen, close: keyframes.topClose },
-            bottom: {
-              open: keyframes.bottomOpen,
-              close: keyframes.bottomClose,
-            },
-          }[position as keyof typeof positions][isOpen ? 'open' : 'close'],
+        onAnimationEnd={(event) => {
+          // animationend bubbles from animated descendants; only the
+          // container's own animation may end the sheet's open / close state.
+          if (event.target === event.currentTarget) setInnerOpen(isOpen)
         }}
+        pos="fixed"
         styleOrder={1}
         w={['100%', null, null, null, 'unset']}
         zIndex={100}

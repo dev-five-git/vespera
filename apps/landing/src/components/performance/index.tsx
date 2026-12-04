@@ -30,7 +30,7 @@ const STATS: Stat[] = [
   {
     value: '19.6',
     unit: '%',
-    label: 'Faster sync dispatch',
+    label: 'Lower sync dispatch latency',
     detail: 'v0.2 zero-copy decode vs v0.1.1, same wire format',
   },
 ]

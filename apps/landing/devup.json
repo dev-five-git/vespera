@@ -479,14 +479,7 @@
                 },
                 null,
                 null
-            ],
-            "dispalySm": {
-                "fontFamily": "Pretendard",
-                "fontWeight": 700,
-                "fontSize": "32px",
-                "lineHeight": 1.3,
-                "letterSpacing": "-0.02em"
-            }
+            ]
         }
     }
 }

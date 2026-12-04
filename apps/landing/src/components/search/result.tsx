@@ -56,6 +56,15 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
   }, [query])
   return (
     <Grid
+      ref={(el) => {
+        // A click inside the results must not count as an outside click
+        // (provider.tsx dims / closes on document clicks outside these).
+        if (!el) return
+        insideClickRefs.current.add(el)
+        return () => {
+          insideClickRefs.current.delete(el)
+        }
+      }}
       bg="$containerBackground"
       borderRadius="16px"
       h="max-content"
@@ -128,7 +137,7 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
                               part.toLowerCase() === query.toLowerCase() ? (
                                 <Text
                                   key={idx}
-                                  color="$vespertidePrimary"
+                                  color="$vesperaPrimary"
                                   fontWeight="bold"
                                 >
                                   {part}
