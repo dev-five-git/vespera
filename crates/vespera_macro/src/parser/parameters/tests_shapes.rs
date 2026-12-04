@@ -288,3 +288,47 @@ fn generic_container_and_value_type_read_the_instance_arguments() {
     let wired = schemas_by_name("fn f(q: Query<Filter<u32>>) {}", &[], &from_defs);
     assert!(wired["limit"].contains("\"integer\""), "{wired:?}");
 }
+
+/// An `Option` extractor is read as its `Some` payload (axum's `visit_some`),
+/// whatever the payload's shape, and every segment stays required.
+#[test]
+fn option_path_extractor_is_unwrapped_before_the_shape_is_read() {
+    let names = vec!["org_id".to_string(), "repo_id".to_string()];
+    let defs = HashMap::from([(
+        "Ids",
+        "pub struct Ids { pub org_id: u64, pub repo_id: u64 }",
+    )]);
+    let ids: syn::Type = syn::parse_quote!(Option<Ids>);
+    let documented = path_extractor_parameters(&ids, &names, &HashSet::new(), &defs);
+    assert_eq!(documented.len(), 2);
+    for param in &documented {
+        assert_eq!(param.required, Some(true), "{}", param.name);
+        let json = serde_json::to_string(&param.schema).unwrap();
+        assert!(json.contains("\"integer\""), "{}: {json}", param.name);
+    }
+
+    let tuple: syn::Type = syn::parse_quote!(Option<(u64, String)>);
+    let typed = path_extractor_parameters(&tuple, &names, &HashSet::new(), &HashMap::new());
+    assert_eq!(typed.len(), 2);
+    assert_eq!(typed[0].required, Some(true));
+    assert!(
+        serde_json::to_string(&typed[0].schema)
+            .unwrap()
+            .contains("\"integer\"")
+    );
+    assert!(
+        serde_json::to_string(&typed[1].schema)
+            .unwrap()
+            .contains("\"string\"")
+    );
+
+    let single: syn::Type = syn::parse_quote!(Option<u64>);
+    let one = path_extractor_parameters(&single, &names[..1], &HashSet::new(), &HashMap::new());
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].required, Some(true));
+    let json = serde_json::to_string(&one[0].schema).unwrap();
+    assert!(
+        json.contains("\"integer\"") && !json.contains("null"),
+        "{json}"
+    );
+}

@@ -92,6 +92,14 @@ fn expand_return(file_src: &str, ret: &str) -> String {
     "-> Result<Json<Vec<Row>>, AppError>",
     "-> Result < Json < Vec < User > > , AppError >"
 )]
+// An array, a slice or a reference is transparent to the schema layer, so an
+// alias element is a body position too.
+#[case::json_array_of_alias("type Row = User;", "-> Json<[Row; 2]>", "-> Json < [User ; 2] >")]
+#[case::json_slice_of_alias("type Row = User;", "-> Json<&[Row]>", "-> Json < & [User] >")]
+#[case::json_reference_of_alias("type Row = User;", "-> Json<&Row>", "-> Json < & User >")]
+// The same shapes at the top level are left as written.
+#[case::top_level_array_untouched("type Row = User;", "-> [Row; 2]", "-> [Row ; 2]")]
+#[case::top_level_slice_untouched("type Row = User;", "-> [Row]", "-> [Row]")]
 // Outside a body a container is not a response position: the top-level
 // `Vec<Row>` and `Option<Row>` keep the alias as written.
 #[case::top_level_vec_of_alias_untouched("type Row = User;", "-> Vec<Row>", "-> Vec < Row >")]

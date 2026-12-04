@@ -64,8 +64,10 @@ pub(in crate::parser) fn path_extractor_parameters(
     known_schemas: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
 ) -> Vec<Parameter> {
-    // A `$t:ty` / `(T)` argument is the type it wraps.
-    let inner_ty = strip_type_groups(inner_ty);
+    // A `$t:ty` / `(T)` argument is the type it wraps, and axum reads an
+    // `Option<T>` extractor as its `Some` (`visit_some`): `Path<Option<Ids>>`
+    // is read as `Path<Ids>` in every shape below.
+    let inner_ty = unwrap_option(inner_ty);
     if let Type::Tuple(tuple) = inner_ty {
         // axum fills the tuple in full-path order, so a tuple LONGER than the
         // route's own parameters starts with the ones a nest prefix
