@@ -70,7 +70,10 @@ class BundledNativeIndexTest {
         Files.createDirectories(dir.resolve("native/linux-aarch64"));
         Files.writeString(dir.resolve("native/linux-aarch64/libdemo.so"), "dir");
         Files.writeString(dir.resolve("native/README.txt"), "not a platform folder");
+        // A classpath entry that cannot be opened as a jar: the scan skips it and keeps the rest.
+        Path unlistable = Files.writeString(tmp.resolve("corrupt-native.jar"), "not a zip archive");
         try (URLClassLoader loader = classpath(
+                unlistable,
                 nativeJar("linux-x86_64", "libdemo.so", true),
                 nativeJar("windows-x86_64", "other.dll", true),
                 // No directory entries: invisible to getResources("native/"),
