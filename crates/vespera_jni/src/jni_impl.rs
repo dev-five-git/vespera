@@ -429,10 +429,11 @@ use support::{AbortReason, setup_full_stream, setup_stream, throw_streaming_abor
 /// read AND the dispatch run inside a single `catch_unwind`, so a panic
 /// anywhere in that work (including an allocation failure in the ingress
 /// read) degrades to a valid wire-format `500` response rather than
-/// surfacing as a thrown Java exception.  The only step outside the guard
-/// is the final `byte_array_from_slice` that hands the bytes back, itself
-/// covered by the `with_env`/`resolve` FFI boundary — so a panic can never
-/// unwind across the `extern "system"` boundary into the JVM.
+/// surfacing as a thrown Java exception.  The request read, the dispatch and
+/// the final byte-array conversion (`wire_byte_array`) all run inside
+/// `guard_byte_array_symbol`'s `catch_unwind`, itself wrapped in the
+/// `with_env`/`resolve` FFI boundary — so a panic can never unwind across
+/// the `extern "system"` boundary into the JVM.
 ///
 /// The response body is buffered whole, so an endless `text/event-stream`
 /// is never finished by this call: it is bounded only by the buffered
@@ -590,8 +591,12 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
 ///   (just the 4-byte length prefix + JSON header).  Send the
 ///   request body via `inputStream`, not embedded in this buffer.
 /// - `inputStream.read(byte[])` semantics: returns `-1` on EOF,
-///   `0` for an empty read (will be retried), or `>0` for the
-///   number of bytes read into the supplied buffer.
+///   `0` for an empty read (retried), or `>0` for the
+///   number of bytes read into the supplied buffer.  An unbroken run of
+///   `0` results lasting 10 s ends the request body as a failed upload
+///   (the stalled-stream abort, surfacing as the failure described below);
+///   a read that is still blocked, or that keeps returning data, is never
+///   timed out.
 ///
 /// Failure modes mirror [`Java_...dispatchStreaming`]: malformed
 /// wire / unknown version / no app / Rust panic / a failure before the first
