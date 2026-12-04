@@ -657,8 +657,12 @@ pub fn dispatch_into(
 /// body is drained (counting, not writing) to compute the size.  Either way
 /// the body is held to [`crate::max_buffered_response_bytes`] exactly like
 /// the buffered path — for every status, whether or not it fits `out`: a
-/// body past the cap writes the `500` wire response naming the limit
-/// instead (never an `Overflow` the buffered path would refuse).  On an
+/// body past the cap answers the `500` wire response naming the limit
+/// instead (never an `Overflow` the buffered path would refuse).  That
+/// `500` is written into `out` when `out` holds it (any `out` of at least
+/// [`crate::MIN_DIRECT_OUT_BYTES`] does); a smaller `out` reports
+/// [`DirectWriteResult::Overflow`] with that `500`'s size (the bytes of
+/// `out` are then unspecified, so the caller must not read them).  On an
 /// overflow the handler has already run; retrying runs it again — callers
 /// must gate retries on idempotency,
 /// or use [`dispatch_into_async_borrowed_resumable`], which keeps the

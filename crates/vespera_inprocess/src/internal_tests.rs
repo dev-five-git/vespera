@@ -80,8 +80,8 @@ fn malformed_path_split_returns_error_not_panic() {
         .await
     });
     assert!(
-        result.is_err(),
-        "dispatch_and_split must reject malformed path"
+        matches!(result, Err((400, _))),
+        "dispatch_and_split must reject a malformed path with 400"
     );
 }
 
