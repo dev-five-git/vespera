@@ -154,6 +154,9 @@ fn test_extract_schema_name_attr_non_name_meta_key() {
 /// function cache): `defaults` is the file text, `fields` the struct body.
 fn defaults_from(defaults: &str, fields: &str) -> BTreeMap<String, serde_json::Value> {
     let temp_dir = tempfile::TempDir::new().unwrap();
+    // R85-SM0-T1: the temp file is outside the crate; without its own manifest
+    // dir the real crate's module tree is walked for it (see tests_defaults).
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
     let file_path = temp_dir.path().join("defaults.rs");
     std::fs::write(&file_path, format!("{defaults}\nstruct S {{ {fields} }}")).unwrap();
     crate::schema_macro::file_cache::bump_epoch();

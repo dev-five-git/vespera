@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{ToTokens as _, quote};
 
 use super::{
     default_checks::default_check,
@@ -56,14 +56,16 @@ impl InlineRelationType {
 /// `Parent_User1`: two structs of one name (E0428) and a duplicate OpenAPI
 /// component. The name is public, so it stays; the second of two colliding
 /// relation fields is refused with a spanned error instead (R84-SM3-L1).
-/// Fields gated by different `cfg`s may never be active together, so only
-/// the same `cfg` collides.
+/// Only fields whose `cfg`s are provably exclusive (one `#[cfg(P)]`, the
+/// other `#[cfg(not(P))]`) may share a name: any other pair, an ungated
+/// field included, can be active together (R85-SM3-L1).
 #[derive(Default)]
-pub struct InlineTypeClaims(BTreeMap<String, Vec<(String, syn::Ident)>>);
+pub struct InlineTypeClaims(BTreeMap<String, Vec<(TokenStream, syn::Ident)>>);
 
 impl InlineTypeClaims {
     /// Refuses `ty` when its serde paths are unreadable (R41-B2-02) or when
-    /// another relation field under the same `cfg` already named it.
+    /// another relation field that is not provably exclusive with `cfg`
+    /// already named it.
     pub fn claim(
         &mut self,
         ty: &InlineRelationType,
@@ -71,9 +73,12 @@ impl InlineTypeClaims {
         cfg: &TokenStream,
     ) -> syn::Result<()> {
         ty.check_serde_path()?;
-        let (field, cfg) = (&rel.field_name, cfg.to_string());
+        let field = &rel.field_name;
         let claims = self.0.entry(ty.type_name.to_string()).or_default();
-        if let Some((_, other)) = claims.iter().find(|(other_cfg, _)| *other_cfg == cfg) {
+        if let Some((_, other)) = claims
+            .iter()
+            .find(|(other_cfg, _)| !provably_exclusive(other_cfg, cfg))
+        {
             return Err(syn::Error::new_spanned(
                 field,
                 format!(
@@ -82,9 +87,43 @@ impl InlineTypeClaims {
                 ),
             ));
         }
-        claims.push((cfg, field.clone()));
+        claims.push((cfg.clone(), field.clone()));
         Ok(())
     }
+}
+
+/// The predicate of a field's single `#[cfg(..)]` (the `field_cfg` tokens).
+/// `None` for no `cfg` and for several stacked ones: those are not
+/// compared, so they stay refused.
+fn single_cfg_predicate(cfg: &TokenStream) -> Option<syn::Meta> {
+    let attrs = syn::parse::Parser::parse2(syn::Attribute::parse_outer, cfg.clone()).ok()?;
+    match attrs.as_slice() {
+        [
+            syn::Attribute {
+                meta: syn::Meta::List(list),
+                ..
+            },
+        ] if list.path.is_ident("cfg") => syn::parse2(list.tokens.clone()).ok(),
+        _ => None,
+    }
+}
+
+/// Whether two field `cfg`s are never active together: one predicate is
+/// `not(..)` around exactly the other.
+fn provably_exclusive(a: &TokenStream, b: &TokenStream) -> bool {
+    let (Some(a), Some(b)) = (single_cfg_predicate(a), single_cfg_predicate(b)) else {
+        return false;
+    };
+    let negated = |meta: &syn::Meta| match meta {
+        syn::Meta::List(list) if list.path.is_ident("not") => Some(list.tokens.to_string()),
+        _ => None,
+    };
+    let (a_text, b_text) = (
+        a.to_token_stream().to_string(),
+        b.to_token_stream().to_string(),
+    );
+    negated(&a).is_some_and(|inner| inner == b_text)
+        || negated(&b).is_some_and(|inner| inner == a_text)
 }
 
 /// A field in an inline relation type
