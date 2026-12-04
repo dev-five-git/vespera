@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'bun:test'
-import { render, waitFor } from 'bun-test-env-dom'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import { act, render, waitFor } from 'bun-test-env-dom'
 
 import { sourceUrlForPath } from '@/app/documentation/_components/edit'
 import { MarkdownParser } from '@/components/markdown-parser'
+import * as markdownParse from '@/components/markdown-parser/parse'
 import { buildSearchHref } from '@/components/search/form'
 import { escapeRegExp, splitByQuery } from '@/components/search/highlight'
 import { SearchContext } from '@/components/search/provider'
@@ -97,30 +98,85 @@ describe('buildSearchHref', () => {
   })
 })
 
+describe('search loading state', () => {
+  it('shows a loading row, not the empty message, before the first search resolves', () => {
+    globalThis.fetch = (() =>
+      new Promise<Response>(() => {})) as unknown as typeof fetch
+
+    const { getByText, queryByText } = render(
+      <SearchContext.Provider value={searchValue('alpha')}>
+        <SearchResult />
+      </SearchContext.Provider>,
+    )
+
+    expect(getByText('Searching...')).toBeTruthy()
+    expect(queryByText('No search results found.')).toBeNull()
+  })
+
+  it('hides hits for the previous query while the new query loads', async () => {
+    const pending: ((body: unknown) => void)[] = []
+    globalThis.fetch = (() =>
+      new Promise<Response>((resolve) => {
+        pending.push((body) => resolve(new Response(JSON.stringify(body))))
+      })) as unknown as typeof fetch
+
+    const alpha = [{ title: 'alpha doc', text: 'alpha body', url: '/a' }]
+    const tree = (query: string) => (
+      <SearchContext.Provider value={searchValue(query)}>
+        <SearchResult />
+      </SearchContext.Provider>
+    )
+
+    const { rerender, getByText, queryByText } = render(tree('alpha'))
+    pending[0](alpha)
+    await waitFor(() => expect(getByText('alpha doc')).toBeTruthy())
+
+    rerender(tree('beta'))
+
+    expect(queryByText('alpha doc')).toBeNull()
+    expect(queryByText('No search results found.')).toBeNull()
+    expect(getByText('Searching...')).toBeTruthy()
+  })
+})
+
 describe('MarkdownParser', () => {
-  it('keeps the content of the latest markdown when an older parse finishes last', async () => {
-    const slow = Array.from(
-      { length: 4000 },
-      (_, i) =>
-        `paragraph ${i} with *emphasis* and [link](https://example.com/${i})`,
-    ).join('\n\n')
-
-    const probe = (markdown: string) => (
-      <MarkdownParser
-        markdown={markdown}
-        render={(content) => <p data-testid="out">{content}</p>}
-      />
+  it('drops a slow parse that finishes after a newer markdown', async () => {
+    const realParse = markdownParse.parseMarkdownToText
+    // The slow parse stays pending until the test releases it, so it finishes
+    // strictly after the newer markdown has been shown.
+    let releaseSlow!: (text: string) => void
+    const slowParse = new Promise<string>((resolve) => {
+      releaseSlow = resolve
+    })
+    const parseSpy = spyOn(
+      markdownParse,
+      'parseMarkdownToText',
+    ).mockImplementation((markdown) =>
+      markdown === 'slow body' ? slowParse : realParse(markdown),
     )
 
-    const { rerender, getByTestId } = render(probe(slow))
-    rerender(probe('fast body'))
+    try {
+      const probe = (markdown: string) => (
+        <MarkdownParser
+          markdown={markdown}
+          render={(content) => <p data-testid="out">{content}</p>}
+        />
+      )
 
-    await waitFor(() =>
-      expect(getByTestId('out').textContent).toBe('fast body'),
-    )
-    // Give the slow parse time to finish; its result must be discarded.
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-    expect(getByTestId('out').textContent).toBe('fast body')
+      const { rerender, getByTestId } = render(probe('slow body'))
+      rerender(probe('fast body'))
+
+      await waitFor(() =>
+        expect(getByTestId('out').textContent).toBe('fast body'),
+      )
+      await act(async () => {
+        releaseSlow('slow body')
+      })
+
+      expect(getByTestId('out').textContent).toBe('fast body')
+    } finally {
+      parseSpy.mockRestore()
+    }
   })
 })
 

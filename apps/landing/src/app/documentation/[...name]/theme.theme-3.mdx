@@ -23,8 +23,8 @@ Call before `VesperaBridge.init(...)` for guaranteed precedence:
 
 ```java
 VesperaBridge.configureStreaming(
-    131072,  // chunkBytes: 128 KiB (clamped to 4 KiB – 8 MiB)
-    32       // channelCapacity: 32 slots (clamped to 1 – 1024)
+    131072,  // chunkBytes: 128 KiB (must be 4 KiB – 8 MiB)
+    32       // channelCapacity: 32 slots (must be 1 – 1024)
 );
 VesperaBridge.init("my_rust_lib");
 ```

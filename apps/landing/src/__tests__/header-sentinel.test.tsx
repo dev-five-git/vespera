@@ -82,4 +82,13 @@ describe('HeaderSentinel', () => {
     const latest = FakeIntersectionObserver.instances.at(-1)
     expect(latest?.options?.rootMargin).toBe('-68px 0px -932px 0px')
   })
+
+  it('clamps the bottom margin when the viewport is shorter than the header', () => {
+    window.innerHeight = 60
+
+    expect(() => render(tree('short'))).not.toThrow()
+    const latest = FakeIntersectionObserver.instances.at(-1)
+    expect(latest?.options?.rootMargin).toBe('-68px 0px -0px 0px')
+    expect(latest?.options?.rootMargin).not.toContain('--')
+  })
 })
