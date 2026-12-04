@@ -212,14 +212,11 @@ fn optional_flattened_member_documents_the_tag_serde_writes() {
     let defs = HashMap::from([("Meta".to_string(), "struct Meta { kind: u8 }".to_string())]);
     let schema = serde_json::to_value(parse_struct_to_schema(&item, &known, &defs)).unwrap();
     assert_eq!(schema["required"], serde_json::json!(["kind", "id"]));
-    assert_eq!(
-        schema["properties"]["kind"]["anyOf"][0]["enum"],
-        serde_json::json!(["Ev"])
-    );
-    assert_eq!(
-        schema["properties"]["kind"]["anyOf"][1]["type"],
-        serde_json::json!("integer")
-    );
+    // serde writes the placeholder `kind` and the member's `kind`: the response
+    // documents either of them (the pinned own key joins them with `anyOf`).
+    let kind = &schema["properties"]["kind"]["anyOf"][0]["anyOf"];
+    assert_eq!(kind[0]["enum"], serde_json::json!(["Ev"]));
+    assert_eq!(kind[1]["type"], serde_json::json!("integer"));
 }
 
 /// An internally tagged flattened enum writes its own `type` after the outer

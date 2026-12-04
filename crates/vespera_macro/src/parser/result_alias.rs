@@ -103,12 +103,13 @@ impl Scope<'_> {
 
 /// The inline module path of the function `name` among `items`, preferring
 /// the shallowest one: a same-named helper in an inline module never shadows
-/// a top-level handler, and test-only (`#[cfg(test)]`) modules are skipped.
+/// a top-level handler, and test-only (`#[cfg(test)]`) modules and functions
+/// are skipped (a test twin of the handler is not the handler).
 fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
-    if items
-        .iter()
-        .any(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident.unraw() == name.unraw()))
-    {
+    if items.iter().any(|item| {
+        matches!(item, syn::Item::Fn(function)
+            if !attrs_test_only(&function.attrs) && function.sig.ident.unraw() == name.unraw())
+    }) {
         return Some(Vec::new());
     }
     items.iter().find_map(|item| match item {

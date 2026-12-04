@@ -7,7 +7,17 @@ response: {
   "type": "object",
   "properties": {
     "tag": {
-      "type": "string"
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        }
+      ]
     }
   },
   "required": [

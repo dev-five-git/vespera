@@ -12,14 +12,14 @@ parser/
 ├── mod.rs                          # Re-exports public API
 ├── schema/                         # Rust types → JSON Schema (see below)
 ├── parameters.rs + parameters/     # Handler params → OpenAPI Parameters
-│                                   #   parameters/{header,path,query,shared}.rs
+│                                   #   parameters/{header,path,query,shared}.rs (+ query/tests.rs)
 │                                   #   + parameters/{tests_groups,tests_shapes}.rs
 ├── operation.rs + operation/       # Function → OpenAPI Operation
 │                                   #   operation/{tests,tests_extractor_wrappers,tests_form_query,
 │                                   #   tests_bare_path,tests_path_extractors,tests_request_shapes,tests_status,tests_validated}.rs
-├── request_body.rs                 # Json<T> / Form<T> / TypedMultipart<T> / raw bodies → requestBody
+├── request_body.rs + request_body/ # Json<T> / Form<T> / TypedMultipart<T> / raw bodies → requestBody (request_body/tests_raw_idents.rs)
 ├── response.rs + response/         # Return type → responses (response/{tests,tests_names,tests_parts,tests_raw_idents}.rs)
-├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules}.rs + tests_*.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan; inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins)
+├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules}.rs + tests_*.rs; expansion/tests_arg_count.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan; inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins)
 ├── path.rs                         # Path parameter extraction
 ├── extractors.rs                   # Validated<T> / Result / WithRejection / Cached unwrapping
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check
@@ -35,10 +35,11 @@ parser/schema/
 ├── mod.rs                          # Re-exports the schema public API
 ├── type_schema.rs + type_schema/   # Type → SchemaRef
 │                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
-│                                   #   tests_groups,tests_instances,tests_path_keyword,tests_projection,time_schemas,tuple_schema,
-│                                   #   unsigned_int}.rs, generic_instances.rs, nullable.rs}
+│                                   #   tests_groups,tests_instances,tests_path_keyword,tests_projection,tests_raw_idents,time_schemas,
+│                                   #   tuple_schema,unsigned_int}.rs, generic_instances.rs, nullable.rs}
 ├── struct_schema.rs + struct_schema/ # Struct → JSON Schema
-│                                   #   struct_schema/{flatten.rs + flatten/tests.rs, tests, tests_option_output, tests_ref_escape, tests_serde_fidelity,
+│                                   #   struct_schema/{flatten.rs + flatten/{combinators,keyed,leaving,tests,tests_leaving}.rs,
+│                                   #   tests, tests_option_output, tests_ref_escape, tests_self, tests_serde_fidelity,
 │                                   #   tests_transparent,tests_wire_names,tests_wire_override}.rs
 ├── enum_schema.rs + enum_schema/   # Enum → JSON Schema
 │                                   #   enum_schema/{representations.rs + representations/
@@ -47,13 +48,15 @@ parser/schema/
 ├── serde_attrs.rs + serde_attrs/   # Serde attribute extraction
 │                                   #   serde_attrs/{codec,common,enum_repr,extract,fallback,rename_case}.rs (fallback/tests.rs)
 ├── garde_rules.rs + garde_rules/   # #[garde(..)] rules → JSON Schema keywords (garde_rules/tests.rs)
-├── generics.rs                     # Generic type parameter substitution
+├── generics.rs + generics/         # Generic type parameter substitution (generics/tests.rs)
 ├── schema_attrs.rs + schema_attrs/   # #[schema(...)] constraint extraction (incl. value_type; schema_attrs/tests_bounds.rs)
 ├── scoped_ident.rs                 # Module-scoped keys for renames sharing an ident
+├── self_type.rs                    # `Self` in a derive's definition replaced by the item's own path
 ├── wire_override.rs                # value_type / serde with / into / from schema overrides
 ├── embedded.rs + embedded/         # Reopen embedded objects for flatten / tagged payloads
 │                                   #   (embedded/tests.rs)
-├── request_view.rs + request_view/ # {Name}Input request views (request_view/{idents,input_map,tests,tests_external,tests_field_type,tests_groups}.rs)
+├── request_view.rs + request_view/ # {Name}Input request views (request_view/{flat_keys,idents,input_map,tests,tests_external,
+│                                   #   tests_field_type,tests_flat_params,tests_groups,tests_raw}.rs)
 └── snapshots/                      # insta test snapshots
 ```
 

@@ -39,14 +39,7 @@ request: {
       "maximum": 4294967295
     },
     "tag": {
-      "allOf": [
-        {
-          "type": "string"
-        },
-        {
-          "not": {}
-        }
-      ]
+      "type": "string"
     }
   },
   "required": [
