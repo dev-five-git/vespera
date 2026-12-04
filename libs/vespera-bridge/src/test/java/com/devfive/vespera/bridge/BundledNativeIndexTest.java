@@ -15,6 +15,7 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -26,6 +27,7 @@ import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import org.junit.jupiter.api.Test;
@@ -89,6 +91,28 @@ class BundledNativeIndexTest {
                     "windows-x86_64", new TreeSet<>(List.of("other.dll")))), found);
         }
         assertTrue(BundledNativeIndex.scan(null, "x").isEmpty());
+    }
+
+    /**
+     * One unreadable platform folder must not hide the folders listed after it:
+     * the seam fails the first folder it is asked for, the second one still counts.
+     */
+    @Test
+    void anUnreadablePlatformFolderDoesNotHideTheOthers() throws IOException {
+        Path nativeDir = tmp.resolve("native-root");
+        Files.createDirectories(nativeDir.resolve("linux-x86_64"));
+        Files.writeString(nativeDir.resolve("linux-x86_64/libdemo.so"), "a");
+        Files.createDirectories(nativeDir.resolve("windows-x86_64"));
+        Files.writeString(nativeDir.resolve("windows-x86_64/other.dll"), "b");
+        AtomicBoolean failedOnce = new AtomicBoolean();
+        SortedMap<String, SortedSet<String>> found = new TreeMap<>();
+        BundledNativeIndex.listDirectory(nativeDir, found, platform -> {
+            if (failedOnce.compareAndSet(false, true)) {
+                throw new AccessDeniedException(platform.toString());
+            }
+            return Files.newDirectoryStream(platform, Files::isRegularFile);
+        });
+        assertEquals(1, found.size(), "the folder after the unreadable one is still listed");
     }
 
     @Test

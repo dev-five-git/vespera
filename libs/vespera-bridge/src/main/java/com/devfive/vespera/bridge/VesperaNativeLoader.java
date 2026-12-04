@@ -43,8 +43,9 @@ import java.util.regex.Pattern;
  * {@code <base>/vespera-native-<sha256-prefix>/<libname>}, where
  * {@code <base>} is the first of: system property {@code vespera.native.dir},
  * environment variable {@code VESPERA_NATIVE_DIR}, or the per-user default
- * {@code <java.io.tmpdir>/vespera-<sanitized user.name>} (user name restricted to
- * {@code [A-Za-z0-9._-]}).
+ * {@code <java.io.tmpdir>/vespera-<user.name>} (user name restricted to
+ * {@code [A-Za-z0-9._-]}; a name that had to be sanitized gets a SHA-256
+ * suffix, see {@link UserDirectoryName}).
  * A JVM restart reuses the existing file when its SHA-256 matches the bundled
  * resource (no new copy per start, nothing to clean up on exit — which
  * {@code deleteOnExit} never managed for a loaded Windows DLL). Point
@@ -359,8 +360,8 @@ final class VesperaNativeLoader {
 
     /**
      * {@code vespera.native.dir} → {@code VESPERA_NATIVE_DIR} →
-     * {@code <java.io.tmpdir>/vespera-<sanitized user.name>}; blank values
-     * are ignored.
+     * {@code <java.io.tmpdir>/vespera-<user.name component>} (see
+     * {@link UserDirectoryName}); blank values are ignored.
      */
     static Path resolveBaseDir(UnaryOperator<String> properties, UnaryOperator<String> env) {
         String configured = properties.apply(NATIVE_DIR_PROPERTY);
@@ -371,17 +372,7 @@ final class VesperaNativeLoader {
             return Paths.get(configured.trim());
         }
         return Paths.get(properties.apply("java.io.tmpdir").trim())
-                .resolve("vespera-" + sanitizeUserName(properties.apply("user.name")));
-    }
-
-    /** File-name-safe form of {@code user.name} ({@code [A-Za-z0-9._-]}, never empty). */
-    static String sanitizeUserName(String userName) {
-        if (userName == null || userName.isBlank()) {
-            return "user";
-        }
-        String safe = userName.trim().replaceAll("[^A-Za-z0-9._-]", "_");
-        // "." / ".." must never become a path component.
-        return safe.chars().allMatch(c -> c == '.') ? "user" : safe;
+                .resolve("vespera-" + UserDirectoryName.of(properties.apply("user.name")));
     }
 
     /** Where to extract and whether a cached copy found there may be trusted. */
