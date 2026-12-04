@@ -453,6 +453,11 @@ fn std_default_fn_is_the_type_default(
 #[test]
 fn std_and_associated_default_fns_resolve_and_flag_only_unresolved() {
     let temp_dir = tempfile::TempDir::new().unwrap();
+    // R77-CI-M1: the temp file is outside any crate. Without its own
+    // manifest dir, the real crate's module tree is walked for a `#[path]`
+    // declaration of it (383 files, ~1.6 s here, past tarpaulin's per-test
+    // timeout); the temp dir has no `src`, so that walk is empty.
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
     let file_path = temp_dir.path().join("tags.rs");
     let source = "pub struct S {
         #[serde(default = \"Vec::new\")] tags: Vec<String>,
