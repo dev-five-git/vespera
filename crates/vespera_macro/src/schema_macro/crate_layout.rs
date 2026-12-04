@@ -728,6 +728,16 @@ mod tests {
         "src/bin/tool.rs",
         "crate"
     )]
+    // R93-PARSER1-M1: the declared file's directory is the binary's too, so
+    // `tool/helper.rs` (loaded by the root's `mod helper;`) is `crate::tool::helper`.
+    #[case::declared_file_roots_its_directory(
+        "[[bin]]\nname = \"tool-cli\"\npath = \"src/bin/tool.rs\"\n",
+        "tool-cli",
+        "src/bin/tool/helper.rs",
+        "src/bin",
+        "src/bin/tool.rs",
+        "crate::tool::helper"
+    )]
     #[case::unterminated_name_is_ignored(
         "[[bin]]\nname = \"tool-cli\n",
         "tool-cli",

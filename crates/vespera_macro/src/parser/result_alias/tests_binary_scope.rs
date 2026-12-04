@@ -237,3 +237,72 @@ fn main_without_library_is_the_built_binary_only(
         assert_eq!(output, "-> Result < Json < u8 > , AppError >");
     }
 }
+
+/// R93-PARSER1-M1: a `[[bin]]` `path` naming a file directly under `src/bin/`
+/// roots that file's directory too. `tool/helper.rs`, loaded by the root's
+/// `mod helper;`, is the built binary's module, not another binary's root, so
+/// the alias it defines expands for `crate::helper::`.
+#[test]
+fn declared_bin_file_roots_its_directory_modules() {
+    let manifest = "[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n";
+    let files = [
+        ("bin/tool.rs", "mod helper;"),
+        (
+            "bin/tool/helper.rs",
+            "pub type ApiResponse<T> = Result<Json<T>, ToolErr>;",
+        ),
+    ];
+    let (expanded, output) = expand_in_manifest(
+        Some(manifest),
+        &files,
+        Some("tool"),
+        None,
+        "fn h() -> crate::helper::ApiResponse<u8>",
+    );
+    assert!(expanded, "{output}");
+    assert_eq!(output, "-> Result < Json < u8 > , ToolErr >");
+}
+
+/// R93-PARSER1-L1: the `[[bin]]` manifest is read through the file cache, so
+/// the crate-wide scan memo sees a `path` edit alone. The same `src/` with a
+/// new `Cargo.toml` makes the built root another file: the memoised alias is
+/// not served any more.
+#[test]
+fn manifest_edit_invalidates_the_scan_memo() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let files = [
+        ("bin/tool.rs", "mod helper;"),
+        (
+            "bin/tool/helper.rs",
+            "pub type ApiResponse<T> = Result<Json<T>, ToolErr>;",
+        ),
+    ];
+    for (path, content) in files {
+        let path = src.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "api");
+    let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", "tool");
+    let expand = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        let mut sig: syn::Signature = syn::parse_str("fn h() -> ApiResponse<u8>").unwrap();
+        expand_return_type_alias(&mut sig, None, None, Some(src.as_path()));
+        let output = &sig.output;
+        quote::quote!(#output).to_string()
+    };
+    let manifest = dir.path().join("Cargo.toml");
+    std::fs::write(
+        &manifest,
+        "[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n",
+    )
+    .unwrap();
+    assert_eq!(expand(), "-> Result < Json < u8 > , ToolErr >");
+    std::fs::write(
+        &manifest,
+        "[[bin]]\nname = \"tool\"\npath = \"src/bin/other.rs\"\n",
+    )
+    .unwrap();
+    assert_eq!(expand(), "-> ApiResponse < u8 >");
+}
