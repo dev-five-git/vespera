@@ -580,7 +580,13 @@ pub(super) fn accepts(
                 .all(|key| object.contains_key(key))
                 && object.iter().all(|(key, child)| {
                     properties.and_then(|p| p.get(key)).map_or_else(
-                        || schema.get("additionalProperties") != Some(&Value::Bool(false)),
+                        // A key no property names: `false` refuses it, an object
+                        // schema (a flattened map's value type) must accept it.
+                        || match schema.get("additionalProperties") {
+                            Some(Value::Bool(false)) => false,
+                            Some(extra @ Value::Object(_)) => accepts(extra, child, components),
+                            _ => true,
+                        },
                         |child_schema| accepts(child_schema, child, components),
                     )
                 })
@@ -852,4 +858,38 @@ fn request_schema_matches_serde_for_a_key_an_own_field_or_enum_takes() {
             "{src} {body}: {schema}"
         );
     }
+}
+
+/// R91-3B-L2: a flattened map gives the request schema a schema-valued
+/// `additionalProperties` (its value type). A key no property names must satisfy
+/// it, as serde's `u8` value does: `{"x": "s"}` is refused, `{"x": 1}` accepted.
+#[test]
+#[allow(dead_code)]
+fn request_schema_checks_a_flattened_map_value_type() {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        #[serde(flatten)]
+        extra: HashMap<String, u8>,
+    }
+    assert!(serde_json::from_value::<Req>(serde_json::json!({"x": 1})).is_ok());
+    assert!(serde_json::from_value::<Req>(serde_json::json!({"x": "s"})).is_err());
+
+    let item: syn::ItemStruct =
+        syn::parse_str("struct Req { #[serde(flatten)] extra: HashMap<String, u8> }").unwrap();
+    let known = known();
+    let definitions = definitions();
+    let schema = serde_json::to_value(with_request_view(|| {
+        parse_struct_to_schema(&item, &known, &definitions)
+    }))
+    .unwrap();
+    assert!(schema["additionalProperties"].is_object(), "{schema}");
+    let components = HashMap::new();
+    assert!(
+        accepts(&schema, &serde_json::json!({"x": 1}), &components),
+        "{schema}"
+    );
+    assert!(
+        !accepts(&schema, &serde_json::json!({"x": "s"}), &components),
+        "{schema}"
+    );
 }
