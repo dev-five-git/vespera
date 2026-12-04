@@ -8,6 +8,8 @@ build_rs_cov.profraw
 .claude
 .DS_Store
 coverage-report
+cobertura.xml
+tarpaulin-report.html
 
 # Java build artifacts
 *.class
