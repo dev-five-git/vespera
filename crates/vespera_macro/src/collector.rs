@@ -716,8 +716,12 @@ pub fn collect_metadata_from_files<'a>(
         // Per-file invariants (`module_path`, `file_path`) are CLONED for
         // every non-last route but MOVED into the last route's push —
         // refcount-free amortization of two String allocations per file.
-        // The file's module declaration chain and inner `#![cfg(..)]`s, the
-        // gate the slow path reads too: both paths judge a gated file alike.
+        // The file's module declaration chain and inner `#![cfg(..)]`s. The
+        // only writer of ROUTE_STORAGE is `#[route]` expansion
+        // (`route_impl::register_route`), which runs only when the gate held
+        // in this rustc process: a stored entry implies the gate held, so its
+        // routes stay in `routes` (the slow path sends the handlers of a gated
+        // file it parses itself to `cfg_routes`).
         let module_cfg = [modules.cfg_predicates(&segments), inner_cfgs(file)].concat();
         if let Some(stored_routes) = storage_by_file.get(&file_key) {
             reject_stored_inline_module(file, stored_routes, !module_cfg.is_empty())?;

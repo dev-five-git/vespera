@@ -258,7 +258,9 @@ fn export_include_matches_only_the_spec_its_sidecar_carries() {
     assert!(!export_include_matches(&include, &sidecar));
     fs::write(&include, r#"{"openapi":"3.1.1"}"#).unwrap();
     assert!(!export_include_matches(&include, &sidecar));
-    // A sidecar without its catch-all key carries no spec to compare with.
+    // A sidecar without its catch-all key carries no spec to compare with. The
+    // include holds the matching spec, so only the missing key can fail it.
+    fs::write(&include, spec).unwrap();
     assert!(!export_include_matches(&include, spec));
     assert!(!export_include_matches(
         &dir.path().join("missing.json"),

@@ -233,6 +233,43 @@ fn min_max_items_on_vec_emits_length_simple() {
     assert!(out.contains("length :: simple :: apply"));
 }
 
+/// A length window that holds no length (`min` above `max`) is a compile error
+/// naming both keys, not a rule that rejects every value (R83-MR2-M1). An equal
+/// window is accepted, and so is a window with only one end.
+#[rstest::rstest]
+#[case::chars(
+    parse_quote! { struct User { #[schema(min_length = 5, max_length = 3)] name: String } },
+    "`min_length` (5) is above `max_length` (3)"
+)]
+#[case::items(
+    parse_quote! { struct User { #[schema(min_items = 5, max_items = 3)] tags: Vec<String> } },
+    "`min_items` (5) is above `max_items` (3)"
+)]
+fn inverted_length_window_is_a_compile_error(#[case] s: DeriveInput, #[case] message: &str) {
+    let out = emit_to_string(s);
+    assert!(
+        out.contains("compile_error") && out.contains(message),
+        "{out}"
+    );
+    assert!(!out.contains("apply"), "no length rule is emitted: {out}");
+}
+
+#[test]
+fn equal_or_one_sided_length_window_is_accepted() {
+    let s: DeriveInput = parse_quote! {
+        struct User {
+            #[schema(min_length = 3, max_length = 3)]
+            name: String,
+            #[schema(min_items = 4)]
+            tags: Vec<String>,
+        }
+    };
+    let out = emit_to_string(s);
+    assert!(!out.contains("compile_error"), "{out}");
+    // one `length::chars` rule (both ends) and one `length::simple` rule
+    assert_eq!(out.matches("apply").count(), 2, "{out}");
+}
+
 #[test]
 fn enum_emits_nothing() {
     let e: DeriveInput = parse_quote! {

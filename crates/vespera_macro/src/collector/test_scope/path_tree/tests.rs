@@ -1,0 +1,90 @@
+use super::*;
+
+/// Writes `files` (relative path, content) under a fresh temp dir.
+fn source_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, content) in files {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    file_cache::bump_epoch();
+    dir
+}
+
+/// A directory link `link` -> `target`, or the reason the platform refused it.
+/// Windows uses a junction, which needs no privilege.
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("mklink /J failed"))
+    }
+}
+
+/// `src/routes/loop_back` links back to `src/routes`, and `routes/mod.rs`
+/// declares both the link (`mod loop_back;`) and a `#[path]` module. Returns
+/// `None` when the platform refuses the link (skipped locally, fatal in CI, as
+/// in `module_tree`'s directory loop test).
+fn looped_routes() -> Option<tempfile::TempDir> {
+    let dir = source_tree(&[
+        ("src/lib.rs", "pub mod routes;"),
+        (
+            "src/routes/mod.rs",
+            "pub mod loop_back;\n#[path = \"extra.rs\"]\npub mod extra;",
+        ),
+        ("src/routes/extra.rs", ""),
+    ]);
+    let routes = dir.path().join("src").join("routes");
+    if let Err(error) = link_dir(&routes, &routes.join("loop_back")) {
+        assert!(
+            crate::env_access::var_os("CI").is_none(),
+            "cannot create directory links in CI, the symlink loop went unchecked: {error}"
+        );
+        eprintln!("skipping directory symlink loop test: cannot create directory links: {error}");
+        return None;
+    }
+    file_cache::bump_epoch();
+    Some(dir)
+}
+
+/// A directory loop lists the looped file's `#[path]` declaration once, not
+/// once per trip around the loop (R83-MR1-L1).
+#[test]
+fn path_declarations_lists_a_looped_file_once() {
+    let Some(dir) = looped_routes() else {
+        return;
+    };
+    let decls = path_declarations(&dir.path().join("src"));
+    let routes_mod = Path::new("routes").join("mod.rs");
+    let looped: Vec<&PathDecl> = decls
+        .iter()
+        .filter(|decl| decl.declarer.ends_with(&routes_mod))
+        .collect();
+    assert_eq!(looped.len(), 1, "one #[path] declaration, listed once");
+}
+
+/// The walk over a directory loop ends and finds the looped file. (A by-name
+/// child that does not exist is a candidate, as `tree_of` always lists them.)
+#[test]
+fn tree_of_terminates_on_a_directory_loop() {
+    let Some(dir) = looped_routes() else {
+        return;
+    };
+    let routes_mod = dir.path().join("src").join("routes").join("mod.rs");
+    let found = tree_of(&TreeRoot::File(routes_mod.clone()), Reach::Any);
+    let canonical = same_spelling_key(&routes_mod).unwrap();
+    assert!(found.contains(&canonical));
+}

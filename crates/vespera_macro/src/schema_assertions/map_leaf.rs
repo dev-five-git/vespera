@@ -9,6 +9,7 @@ use syn::Type;
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
 
+use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
 
 /// Whether the call-site file imports `Map` from serde_json, read on first use
@@ -36,7 +37,7 @@ pub(super) fn crate_alias_import() -> CrateAliasImport {
 
 /// `leaf` with its root segment replaced by the crate it aliases in the
 /// call-site file (`sj::Map` with `use vespera::serde_json as sj;` becomes
-/// `serde_json::Map`), so the leaf classifiers see the crate. A single
+/// `vespera::serde_json::Map`), so the leaf classifiers see the crate. A single
 /// segment, an unaliased root and a non-path type come back unchanged.
 pub(super) fn through_crate_alias(leaf: &Type, aliases: &[(String, String)]) -> Type {
     let Type::Path(type_path) = leaf else {
@@ -101,6 +102,29 @@ impl VisitMut for AliasRewriter<'_> {
             type_path.path = resolved;
         }
         visit_mut::visit_type_path_mut(self, type_path);
+    }
+
+    /// A trait bound's path (`T: sj::Trait`, `dyn sj::Trait`, `impl sj::Trait`)
+    /// is not a `TypePath`, so it is resolved here; its generic arguments are
+    /// visited by the default walk, and each type there goes through
+    /// `visit_type_path_mut` once.
+    fn visit_trait_bound_mut(&mut self, bound: &mut syn::TraitBound) {
+        if let Some(resolved) = resolve_root(&bound.path, self.0) {
+            bound.path = resolved;
+        }
+        visit_mut::visit_trait_bound_mut(self, bound);
+    }
+
+    /// The types a `#[schema(..)]` / `#[serde(..)]` list carries
+    /// (`value_type = sj::Value`, `into = "sj::Dto"`) are stored as tokens the
+    /// `vespera!` expansion re-parses, so they are rewritten like the type tree.
+    fn visit_attribute_mut(&mut self, attr: &mut syn::Attribute) {
+        let aliases = self.0;
+        rewrite_attribute_types(std::slice::from_mut(attr), &|ty: &Type| {
+            let mut ty = ty.clone();
+            AliasRewriter(aliases).visit_type_mut(&mut ty);
+            ty
+        });
     }
 }
 
@@ -304,12 +328,22 @@ fn crate_rooted(path: &[String]) -> bool {
 /// The target a `use path::name as alias;` rename gives the alias, `None` when
 /// it binds neither serde_json, an `--extern` crate nor a `std` / `core` item.
 /// A `std` / `core` item keeps its whole path, so `resolve_root` can expand it.
+/// Any other crate keeps the path it is reached by (`vespera::serde_json`,
+/// `vespera::chrono`): the stored text is re-emitted in a crate that may depend
+/// only on vespera, where the bare `serde_json` / `chrono` does not resolve
+/// (R83-AL-1). Only a bare `use serde_json as sj;` or `extern crate` names the
+/// crate itself.
 fn alias_target(path: &[String], name: &str) -> Option<String> {
     let std_root = |root: &str| root == "std" || root == "core";
     if path.first().is_some_and(|root| std_root(root)) {
         Some(format!("{}::{name}", path.join("::")))
     } else if name == "serde_json" || is_extern_crate(name) || std_root(name) {
-        Some(name.to_string())
+        let segments: Vec<&str> = path
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(name))
+            .collect();
+        Some(segments.join("::"))
     } else {
         None
     }
@@ -349,18 +383,23 @@ fn flatten_use_tree(
         syn::UseTree::Name(name) => {
             out.push((prefix.clone(), Binding::Name(name.ident.to_string())));
         }
-        syn::UseTree::Rename(rename) => out.push((
-            prefix.clone(),
-            Binding::Rename {
-                // `a::{self as b}` renames the module `a` itself.
-                name: if rename.ident == "self" {
-                    prefix.last().cloned().unwrap_or_else(|| "self".to_string())
-                } else {
-                    rename.ident.to_string()
+        syn::UseTree::Rename(rename) => {
+            // `a::{self as b}` renames the module `a` itself: it is named `a` and
+            // sits under `a`'s parent, so its target is the whole path `a`
+            // (`std::time` for `use std::time::{self as t}`, not `std::time::time`;
+            // R83-MR4-1).
+            let (path, name) = match (rename.ident == "self", prefix.split_last()) {
+                (true, Some((last, parent))) => (parent.to_vec(), last.clone()),
+                _ => (prefix.clone(), rename.ident.to_string()),
+            };
+            out.push((
+                path,
+                Binding::Rename {
+                    name,
+                    alias: rename.rename.to_string(),
                 },
-                alias: rename.rename.to_string(),
-            },
-        )),
+            ));
+        }
         syn::UseTree::Glob(_) => out.push((prefix.clone(), Binding::Glob)),
         syn::UseTree::Group(group) => {
             for tree in &group.items {
@@ -410,8 +449,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::crate_alias("use vespera::serde_json as sj;", &[("sj", "serde_json")])]
-    #[case::self_alias_in_group("use vespera::serde_json::{self as sj};", &[("sj", "serde_json")])]
+    #[case::crate_alias("use vespera::serde_json as sj;", &[("sj", "vespera::serde_json")])]
+    #[case::self_alias_in_group("use vespera::serde_json::{self as sj};", &[("sj", "vespera::serde_json")])]
     #[case::crate_root_alias("use serde_json as sj;", &[("sj", "serde_json")])]
     #[case::extern_crate_alias("extern crate serde_json as sj;", &[("sj", "serde_json")])]
     #[case::crate_rooted_alias("use crate::serde_json as sj;", &[])]
@@ -422,6 +461,8 @@ mod tests {
     #[case::std_module_alias("use std::time as st;", &[("st", "std::time")])]
     #[case::core_module_in_group("use core::{time as ct};", &[("ct", "core::time")])]
     #[case::std_root_alias("use std as s;", &[("s", "std")])]
+    #[case::std_module_self_alias("use std::time::{self as t};", &[("t", "std::time")])]
+    #[case::std_root_self_alias("use std::{self as s};", &[("s", "std")])]
     #[case::std_item_alias("use std::time::Duration as D;", &[("D", "std::time::Duration")])]
     #[case::crate_rooted_std_alias("use crate::std::time as st;", &[])]
     fn crate_aliases_bind_serde_json_extern_and_std_items(
@@ -433,6 +474,33 @@ mod tests {
             .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
             .collect();
         assert_eq!(crate_aliases_of(src), expected, "{src}");
+    }
+
+    /// Every aliased root the stored derive text names is rewritten: a type
+    /// inside a `#[schema(..)]` token list, a trait bound (generic, `where`,
+    /// `dyn`) and a plain field type alike (R83-MR4-2). The text is re-parsed in
+    /// whichever file the `vespera!` expansion sits in, so none may keep `sj`.
+    #[test]
+    fn resolve_rewrites_attribute_tokens_and_trait_bounds() {
+        let mut input: syn::DeriveInput = syn::parse_quote! {
+            struct S<T: sj::Trait> where T: sj::Other {
+                #[schema(value_type = sj::Value)]
+                v: u8,
+                #[serde(into = "sj::Dto")]
+                w: u8,
+                d: Box<dyn sj::Trait>,
+                t: T,
+            }
+        };
+        let aliases = vec![("sj".to_string(), "serde_json".to_string())];
+        AliasRewriter(&aliases).visit_derive_input_mut(&mut input);
+        let out = quote::ToTokens::to_token_stream(&input).to_string();
+        assert!(out.contains("T : serde_json :: Trait"), "{out}");
+        assert!(out.contains("T : serde_json :: Other"), "{out}");
+        assert!(out.contains("dyn serde_json :: Trait"), "{out}");
+        assert!(out.contains("value_type = serde_json :: Value"), "{out}");
+        assert!(out.contains("into = \"serde_json :: Dto\""), "{out}");
+        assert!(!out.contains("sj"), "{out}");
     }
 
     #[rstest]
@@ -563,7 +631,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let text = quote::quote!(#input).to_string().replace(' ', "");
         assert!(
-            text.contains("serde_json::Map<String,std::time::Duration>"),
+            text.contains("vespera::serde_json::Map<String,std::time::Duration>"),
             "{text}"
         );
         assert!(text.contains("chrono::Utc"), "{text}");
@@ -578,7 +646,7 @@ mod tests {
         let without = dir.join(format!("vespera-memo-{}-b.rs", std::process::id()));
         std::fs::write(&with_alias, "use vespera::serde_json as sj;\n").unwrap();
         std::fs::write(&without, "use crate::game::Map;\n").unwrap();
-        let expected = vec![("sj".to_string(), "serde_json".to_string())];
+        let expected = vec![("sj".to_string(), "vespera::serde_json".to_string())];
         assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
         assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
         assert_eq!(memoized_crate_aliases(Some(&without)), Vec::new());
@@ -595,7 +663,7 @@ mod tests {
         std::fs::write(&path, "use vespera::serde_json as sj;\n").unwrap();
         let original = std::fs::metadata(&path).unwrap().modified().unwrap();
         file_cache::bump_epoch();
-        let before = vec![("sj".to_string(), "serde_json".to_string())];
+        let before = vec![("sj".to_string(), "vespera::serde_json".to_string())];
         assert_eq!(memoized_crate_aliases(Some(&path)), before);
 
         std::fs::write(&path, "use vespera::serde_json as renamed;\n").unwrap();
@@ -606,7 +674,7 @@ mod tests {
             .set_modified(original)
             .unwrap();
         file_cache::bump_epoch();
-        let after = vec![("renamed".to_string(), "serde_json".to_string())];
+        let after = vec![("renamed".to_string(), "vespera::serde_json".to_string())];
         assert_eq!(memoized_crate_aliases(Some(&path)), after);
         std::fs::remove_file(&path).unwrap();
     }
@@ -674,7 +742,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             crate_aliases_at(Some(&file)),
-            vec![("sj".to_string(), "serde_json".to_string())]
+            vec![("sj".to_string(), "vespera::serde_json".to_string())]
         );
         assert_eq!(crate_aliases_at(None), Vec::new());
         std::fs::remove_file(&file).unwrap();

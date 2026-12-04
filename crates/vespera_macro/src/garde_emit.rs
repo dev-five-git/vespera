@@ -316,6 +316,15 @@ fn emit_rule_blocks(
     let field_name = &field_ident.to_string();
     let mut blocks: Vec<TokenStream> = Vec::new();
 
+    // A length window with no value in it (`min_length > max_length`) rejects
+    // every value at runtime while the schema advertises it: a compile error.
+    let inverted = inverted_length(c.min_length, c.max_length, "min_length", "max_length")
+        .or_else(|| inverted_length(c.min_items, c.max_items, "min_items", "max_items"));
+    if let Some(msg) = inverted {
+        let msg = format!("vespera: `#[schema(...)]` on field `{field_name}`: {msg}");
+        return syn::Error::new(field_ident.span(), msg).to_compile_error();
+    }
+
     // ── String length (min_length / max_length → length::chars) ───────
     if c.min_length.is_some() || c.max_length.is_some() {
         let min = c.min_length.unwrap_or(0);
@@ -363,6 +372,8 @@ fn emit_rule_blocks(
             })
             .and_then(|bounds| {
                 empty_integer_range(numeric_kind, runtime_min, runtime_max, exact)
+                    .or_else(|| float_range_unsatisfiable(numeric_kind, runtime_min, runtime_max))
+                    .or_else(|| literal_range_unsatisfiable(numeric_kind, exact))
                     .map_or(Ok(bounds), Err)
             });
         let (min_expr, max_expr) = match bounds {
@@ -809,6 +820,7 @@ fn empty_integer_range(
     })
 }
 
+/// path instead, which the range check in `emit_garde_validate` then covers.
 /// Whether an alias bound's integer literal is emitted as an `i128` literal
 /// (`i128::MIN`'s magnitude for a negative one); a wider one takes the `f64`
 /// path instead, which the range check in `emit_garde_validate` then covers.
@@ -967,6 +979,13 @@ fn rust_numeric_kind(ty: &Type) -> Option<String> {
     )
     .then_some(name)
 }
+
+#[cfg(feature = "validation")]
+mod range_unsatisfiable;
+#[cfg(feature = "validation")]
+use range_unsatisfiable::{
+    float_range_unsatisfiable, inverted_length, literal_range_unsatisfiable,
+};
 
 // ── tests ────────────────────────────────────────────────────────────
 
