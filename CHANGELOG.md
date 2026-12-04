@@ -10,7 +10,136 @@ This file only summarises breaking changes that need migration work; see the
 [migration guide](https://vespera.devfive.kr/documentation/migration) for
 details.
 
-## 0.6.0 (unreleased)
+## Unreleased
+
+Pending breaking changes (0.x `Minor`) that are not in a release yet.
+
+### Serde codecs (`vespera_macro`)
+
+- A field whose serde `with` / `serialize_with` / `deserialize_with` codec has
+  no well-known wire shape and no `#[schema(value_type = ..)]` is a compile
+  error, spanned on the `#[serde(..)]` attribute. Well-known codecs (chrono
+  `ts_*` integers, `time` rfc3339 / iso8601 / timestamp, `humantime_serde`
+  strings, `serde_with` `display_fromstr` strings, `serde_bytes` integer
+  arrays) keep their documented shape, and a string type behind a codec is a
+  string. Responses no longer document such fields as `{}`. A codec on one
+  side only affects that side's schema.
+  **Migration:** add `#[schema(value_type = T)]` to each reported field, for
+  example `value_type = String` for a hex-string codec, or
+  `value_type = serde_json::Value` for any JSON.
+
+### Cron (`vespera_core`, `vespera`, `vespera_macro`)
+
+- croner 4 → 5. Parsing is stricter: weekday and month names are accepted
+  only in their own fields, and a bare `L` in the weekday field is rejected.
+  The compile-time validator of `#[vespera::cron]` uses the same parser, so an
+  expression that used to be accepted can now fail the build.
+  **Migration:** write names only in the day-of-week / month fields, and use
+  `5L` (last Friday) rather than a bare `L` in the weekday field. `vespera_core`
+  re-exports croner's `Cron` and `CronError`, which are croner 5 types.
+
+## 0.8.0
+
+Breaking changes that need migration work since 0.7.0.
+
+### Spring Boot (`vespera-bridge`)
+
+- `VesperaBridgeCoreAutoConfiguration` is new. The `VesperaClient` bean, the
+  `vespera.bridge.native.*` forwarding, `library-name` initialisation and
+  `shutdown-on-close` now come from it, so non-web applications
+  (`spring.main.web-application-type=none`) get them too. Bean names and
+  `@ConditionalOnMissingBean` behaviour are unchanged.
+  **Migration:** a test or slice that lists `VesperaBridgeAutoConfiguration` or
+  `VesperaBridgeReactiveAutoConfiguration` explicitly must also list
+  `VesperaBridgeCoreAutoConfiguration`.
+- WebFlux streamed (SSE / NDJSON) responses run on a dedicated, bounded
+  `VesperaStreamingExecutor` instead of Reactor's `boundedElastic` scheduler.
+  Beyond `vespera.bridge.reactive-streaming.max-threads` plus
+  `max-queued`, streaming requests get `503`.
+  **Migration:** size the two properties for the number of concurrent streams
+  the application serves.
+- `dispatchAsync` (and `VesperaClient.sendAsync` and the WebFlux proxy) that
+  runs after `VesperaBridge.shutdown` completes with the retryable `503`
+  instead of `500`. Clients that matched `500` should treat `503` as retryable.
+- `bundleNativeLib` (Gradle plugin) is a `Sync` task, no longer a `Copy`, into
+  the plugin-owned generated resources directory. A removed target or a renamed
+  crate no longer leaves a stale `native/<platform>/` library in the jar.
+  **Migration:** build scripts that look the task up as a `Copy` should use
+  `Sync` or `AbstractCopyTask`.
+- `Serve` gained `serve_listener(listener)` and
+  `serve_listener_with_graceful_shutdown(listener, signal)` for an
+  already-bound `tokio::net::TcpListener`. **Migration:** custom `Serve`
+  implementors must add both methods.
+
+### Dependencies (`vespera`, `vespera_core`, `vespera_macro`, `vespera_inprocess`, `vespera_jni`)
+
+- Dependency lower bounds were raised after a direct-minimal-versions check:
+  `tokio` 1.44, `axum` 0.8.4, `serde` 1.0.221, `proc-macro2` 1.0.100 and
+  others. **Migration:** a build that resolves older versions of these must
+  update them (`cargo update -p <crate>`).
+
+### `schema_type!` (`vespera_macro`)
+
+- The DTO keeps the source's wire format. A field renamed with
+  `rename = [("old", "new")]` keeps the source JSON key (its explicit
+  `#[serde(rename)]`, else `rename_all` applied to the source field name), so
+  `userName` where it used to be `user_name`. Multipart DTOs take the form
+  field name from `form_data(field_name)`, then the serde rename, then
+  `rename_all`. `partial` fields drop the type-dependent serde keys
+  (`default = "f"`, `with`, `deserialize_with`, ...) and use
+  `skip_serializing_if = "Option::is_none"`.
+  **Migration:** compare the JSON keys and multipart field names of renamed
+  fields with what clients send, and update the clients.
+
+### Routing and macros (`vespera_macro`)
+
+- `#[route]` `error_status` and `responses` codes must be `100`..=`599`
+  (compile error otherwise).
+- A `Path<T>` extractor that cannot deserialize the route's path parameters is
+  a compile error, spanned on the `Path` type: a tuple whose length differs
+  from the parameter count, a primitive scalar on a route without exactly one
+  parameter, or a same-file struct whose required field has no matching
+  segment (or, with `deny_unknown_fields`, a segment without a field). Maps,
+  `Vec`s, `flatten` structs and types declared elsewhere stay accepted.
+- Malformed `#[route(path = ..)]` values (unbalanced or nested braces, empty
+  `{}` / `:`, duplicate parameter names, a catch-all that is not the last
+  segment) are compile errors. The axum 0.7 `:name` and `*name` notation is
+  accepted and normalised to `{name}` / `{*name}`.
+- `#[vespera::cron]` without vespera's `cron` feature is a compile error that
+  names the feature. **Migration:** `vespera = { features = ["cron"] }`.
+- `vespera!` mounts cfg-gated route modules and handlers under the same `cfg`
+  instead of dropping them (they are still left out of the OpenAPI document).
+  A route that was silently absent in a build with the `cfg` on is now served.
+
+### OpenAPI output (`vespera_macro`)
+
+- Unknown custom types and unresolved generic parameters are `{}` (any value)
+  instead of `{type: object}`, because the type may serialize as a string or
+  number. Unsigned integers `u8`..`u64` carry `minimum: 0` (and `u8`, `u16`,
+  `u32` a `maximum`). Naive date-times and times drop the offset-requiring
+  `date-time` / `time` format. Unit structs are `{type: null}`.
+- `#[serde(default)]` fields stay `required` in response schemas; only the
+  `{Name}Input` request view makes them optional.
+- `Form<T>` on GET and HEAD is documented as query parameters, and
+  `TypedHeader<T>` header names come from `T`.
+- Enum request views (`{Name}Input`) follow the deserialize side (renames,
+  `skip_serializing` / `skip_deserializing` variants, struct-variant field
+  defaults). `serde_repr` enums are documented as integers with their
+  discriminants.
+  **Migration:** regenerate `openapi.json` and review the generated clients.
+
+## 0.7.0
+
+### Tracing (`vespera_inprocess`, feature `tracing`)
+
+- The `vespera.dispatch` span records the matched route template as `route`
+  (for example `/users/{id}`) instead of the raw request `path`. The field is
+  unset when no route matched.
+  **Migration:** dashboards and log queries that read `path` must read
+  `route`. The raw path is no longer logged, so path-segment secrets stay out of
+  logs.
+
+## 0.6.0
 
 A hardening release. Every item below can change behaviour or break the build
 of an existing 0.5 application.
