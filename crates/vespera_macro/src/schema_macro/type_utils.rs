@@ -967,6 +967,8 @@ mod tests;
 #[cfg(test)]
 mod tests_alias;
 #[cfg(test)]
+mod tests_crate_local;
+#[cfg(test)]
 mod tests_glob;
 #[cfg(test)]
 mod tests_round57;

@@ -23,14 +23,18 @@ pub(super) fn macro_counts(mac: &syn::Macro, ident: &str, generators: &[String])
 }
 
 /// The file-local `macro_rules!` names (in `items`, at any depth) whose body
-/// produces an item from a `$` metavariable (`struct $name`).
+/// produces an item from a `$` metavariable (`struct $name`). A `#[cfg]`
+/// that is false on the definition leaves it out: it generates nothing
+/// (R79-SMI-L1).
 pub(super) fn generator_names(items: &[syn::Item]) -> Vec<String> {
+    use crate::schema_macro::cfg_eval::compiled_out;
     struct Generators(Vec<String>);
     impl<'ast> syn::visit::Visit<'ast> for Generators {
         fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
             if let Some(name) = &item.ident
                 && item.mac.path.is_ident("macro_rules")
                 && produces_item(item.mac.tokens.clone())
+                && !compiled_out(&item.attrs)
             {
                 self.0.push(name.to_string());
             }

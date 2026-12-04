@@ -44,6 +44,27 @@ fn test_parse_empty_pick_is_rejected() {
     assert!(syn::parse2::<SchemaTypeInput>(quote::quote!(All from User, omit = [])).is_ok());
 }
 
+/// R79-SM3-L1: `name = ..` is a `components.schemas` key, refused at parse
+/// time with the name's span (only an empty name was refused before, and a
+/// name with a space reached the component key as written).
+#[test]
+fn test_parse_name_must_be_a_component_key() {
+    for (name, valid) in [
+        ("UserDto", true),
+        ("user.v2-dto_x", true),
+        ("User Dto", false),
+        ("a/b", false),
+        ("회원", false),
+    ] {
+        let lit = syn::LitStr::new(name, proc_macro2::Span::call_site());
+        let parsed = syn::parse2::<SchemaTypeInput>(quote::quote!(Dto from User, name = #lit));
+        assert_eq!(parsed.is_ok(), valid, "{name}");
+        if let Err(err) = parsed {
+            assert!(err.to_string().contains("components.schemas"), "{err}");
+        }
+    }
+}
+
 #[test]
 fn test_parse_empty_add_is_rejected() {
     let err = syn::parse2::<SchemaTypeInput>(quote::quote!(Dto from User, add = []))

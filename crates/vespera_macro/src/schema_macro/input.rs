@@ -473,6 +473,8 @@ impl Parse for SchemaTypeInput {
                             "schema_type!: `name` is the OpenAPI component name: it must not be empty",
                         ));
                     }
+                    // The name is a `components.schemas` key (R79-SM3-L1).
+                    crate::schema_impl::require_component_key(&name_lit.value(), name_lit.span())?;
                     schema_name = Some(name_lit.value());
                 }
                 "rename_all" => {
