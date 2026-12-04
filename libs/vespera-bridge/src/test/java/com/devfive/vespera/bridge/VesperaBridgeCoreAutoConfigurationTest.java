@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.lang.reflect.Field;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -40,6 +41,9 @@ class VesperaBridgeCoreAutoConfigurationTest {
 
     @Test
     void nonWebApplicationGetsTheClientAndTheNativeSettings() {
+        // The pending value is stored only while the flag Knob.set reads is still false.
+        Assumptions.assumeFalse(NativeConfigReset.nativeLoaded(),
+                "pending values exist only before the library loads");
         new ApplicationContextRunner()
                 .withConfiguration(ALL)
                 .withPropertyValues("vespera.bridge.native.worker-threads=3")
