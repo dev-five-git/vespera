@@ -67,7 +67,8 @@ fn path_declarations_lists_a_looped_file_once() {
     let Some(dir) = looped_routes() else {
         return;
     };
-    let decls = path_declarations(&dir.path().join("src"));
+    let src = dir.path().join("src");
+    let decls = finishes(move || path_declarations(&src));
     let routes_mod = Path::new("routes").join("mod.rs");
     let looped: Vec<&PathDecl> = decls
         .iter()
@@ -83,8 +84,31 @@ fn tree_of_terminates_on_a_directory_loop() {
     let Some(dir) = looped_routes() else {
         return;
     };
-    let routes_mod = dir.path().join("src").join("routes").join("mod.rs");
-    let found = tree_of(&TreeRoot::File(routes_mod.clone()), Reach::Any);
-    let canonical = same_spelling_key(&routes_mod).unwrap();
-    assert!(found.contains(&canonical));
+    let src = dir.path().join("src");
+    let routes_mod = src.join("routes").join("mod.rs");
+    let target = routes_mod.clone();
+    let found = finishes(move || tree_of(&TreeRoot::File(target), Reach::Any));
+    // The walk's whole answer: the looped mod-rs file, its `#[path]` child, and
+    // the by-name candidate `loop_back` (a missing file, keyed lexically).
+    let expected: HashSet<PathBuf> = [
+        routes_mod,
+        src.join("routes").join("extra.rs"),
+        src.join("routes").join("loop_back.rs"),
+    ]
+    .iter()
+    .map(|path| same_spelling_key(path).unwrap_or_else(|| path.clone()))
+    .collect();
+    assert_eq!(found, expected);
+}
+
+/// Runs `walk` on a spawned thread and returns its result, failing the test
+/// (instead of hanging the whole run) when a regressed cycle guard never ends.
+fn finishes<T: Send + 'static>(walk: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(walk());
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the directory-loop walk did not terminate")
 }

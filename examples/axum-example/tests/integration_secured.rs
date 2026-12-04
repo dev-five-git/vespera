@@ -1,5 +1,5 @@
 //! Security schemes + operation metadata (`routes/secured.rs`), server-sent
-//! events (`routes/events.rs`) and `Serve::serve_with_graceful_shutdown`.
+//! events (`routes/events.rs`) and `Serve::serve_listener_with_graceful_shutdown`.
 
 use std::io::{Read, Write};
 

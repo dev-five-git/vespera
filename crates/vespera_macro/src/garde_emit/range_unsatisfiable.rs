@@ -2,15 +2,20 @@
 //! whose ends cross (an `f32` compared after its inward rounding), an alias
 //! range of two integer literals that cross, and a length window with
 //! `min > max` (R83-MR2-M1). Each returns the message of the spanned compile
-//! error the emitter reports; an equal pair is accepted.
+//! error the emitter reports. An equal pair is accepted when its bound is
+//! representable in the field type (an `f32` bound that rounds past itself is
+//! refused, see [`float_range_unsatisfiable`]).
 
 use super::{Bound, ExactBounds};
 
 /// The message for a float field (`f32` / `f64`) whose declared interval holds
-/// no value (`minimum` above `maximum`). An `f64` is compared as written; an
-/// `f32` is compared as the validator sees it, after the inward rounding of
-/// [`f32_bound`], so `minimum = 0.15, maximum = 0.1500001` on `f32` is refused
-/// when the two ends round past each other. An equal pair stays accepted.
+/// no value. An `f64` is compared as written; an `f32` is compared as the
+/// validator sees it, after the inward rounding of [`f32_bound`]. When the
+/// declared ends themselves cross (`minimum` above `maximum`) the message says
+/// so; when they do not, but the rounded ends do (`minimum = 1.00000001,
+/// maximum = 1.00000002` on `f32`, or an equal `16777217` pair, which rounds
+/// to `16777218` / `16777216`), the message names the rounding instead. An
+/// equal pair whose bound is representable in the field type stays accepted.
 #[cfg(feature = "validation")]
 pub(super) fn float_range_unsatisfiable(
     kind: Option<&str>,
@@ -29,9 +34,15 @@ pub(super) fn float_range_unsatisfiable(
         (lower, upper)
     };
     (low > high).then(|| {
-        format!(
-            "`minimum` ({lower}) is above `maximum` ({upper}) for the field type `{kind}`, so no value satisfies the range"
-        )
+        if lower > upper {
+            format!(
+                "`minimum` ({lower}) is above `maximum` ({upper}) for the field type `{kind}`, so no value satisfies the range"
+            )
+        } else {
+            format!(
+                "`minimum` ({lower}) and `maximum` ({upper}) leave no `{kind}` value between them once rounded to the field type, so no value satisfies the range"
+            )
+        }
     })
 }
 
