@@ -327,6 +327,24 @@ fn inline_path_block_in_sibling_file_resolves_beside_the_file() {
     assert_eq!(table.cfg_predicates(&segments), ["unix"]);
 }
 
+/// An inline `#[path = ""] mod h { mod x; }` in `routes/mod.rs` names the
+/// declarer's own directory (rustc: `dir.join("")`), so `x` loads
+/// `routes/x.rs`, not `routes/h/x.rs` (round-80 L80-MR1-1).
+#[test]
+fn inline_empty_path_block_resolves_beside_the_declarer() {
+    let dir = tree(&[
+        (
+            "routes/mod.rs",
+            "#[cfg(unix)]\n#[path = \"\"]\nmod h {\n    mod x;\n}\n",
+        ),
+        ("routes/x.rs", ""),
+    ]);
+    let table = ModuleTable::new(&dir.path().join("routes"));
+    let segments = segs(&["x"]);
+    assert_eq!(table.declared_segments(&segments), ["h", "x"]);
+    assert_eq!(table.cfg_predicates(&segments), ["unix"]);
+}
+
 /// A declarer's inner `#![cfg(..)]` gates every `mod` it declares: a
 /// folder's `mod.rs` gating `users` gates `routes/users.rs`, the same as an
 /// outer `#[cfg]` on the declaration (round-41 R41-MR0-M1).

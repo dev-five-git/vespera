@@ -178,6 +178,26 @@ struct InheritedName {
     local: String,
     /// Whether it comes from the crate root (`crate::`) rather than the parent.
     from_root: bool,
+    /// Whether the import sits under an undecided `#[cfg]` (see
+    /// [`CronImports::conditional_foreign`]); only a `cron` local name uses it.
+    conditional: bool,
+}
+
+/// Records a single-name import of the parent's (or, with `parent_or_root`
+/// `Some(true)`, the crate root's) `source` bound as `local`.
+fn inherit_name(
+    out: &mut CronImports,
+    source: &str,
+    local: &str,
+    parent_or_root: Option<bool>,
+    conditional: bool,
+) {
+    out.inherited_names.push(InheritedName {
+        source: source.to_owned(),
+        local: local.to_owned(),
+        from_root: parent_or_root == Some(true),
+        conditional,
+    });
 }
 
 /// A module's effective `use` state, as a glob or an explicit import of a child
@@ -306,9 +326,13 @@ impl CronImports {
             } else if name.local == "cron" {
                 // `use super::job as cron;` is an explicit `cron` import of
                 // the parent's `job`: vespera's when that is a vespera alias,
-                // else not (another crate's, or no cron macro at all).
+                // else not (another crate's, or no cron macro at all). An
+                // undecided gate makes it foreign only when nothing else decides
+                // (the same rule as the `rename.local == "cron"` arm of `inheriting`).
                 if source.imports.cron_aliases.contains(&name.source) {
                     effective.explicit_vespera = true;
+                } else if name.conditional {
+                    effective.conditional_foreign = true;
                 } else {
                     effective.explicit_foreign = true;
                 }
@@ -533,26 +557,18 @@ fn collect(
                 // still an explicit `cron` import, which shadows the globs
                 // (R46-MR5-M1). Which macro it binds is the parent's or the
                 // root's `job`, so it is resolved in `inheriting`.
-                out.inherited_names.push(InheritedName {
-                    source: rename.ident.unraw().to_string(),
-                    local: "cron".to_owned(),
-                    from_root: from_parent_or_root == Some(true),
-                });
+                let source = rename.ident.unraw().to_string();
+                inherit_name(out, &source, "cron", from_parent_or_root, conditional);
             }
         }
         syn::UseTree::Name(name) if from_parent_or_root.is_some() => {
-            out.inherited_names.push(InheritedName {
-                source: name.ident.unraw().to_string(),
-                local: name.ident.unraw().to_string(),
-                from_root: from_parent_or_root == Some(true),
-            });
+            let name = name.ident.unraw().to_string();
+            inherit_name(out, &name, &name, from_parent_or_root, conditional);
         }
         syn::UseTree::Rename(rename) if !module_self && from_parent_or_root.is_some() => {
-            out.inherited_names.push(InheritedName {
-                source: rename.ident.unraw().to_string(),
-                local: rename.rename.unraw().to_string(),
-                from_root: from_parent_or_root == Some(true),
-            });
+            let source = rename.ident.unraw().to_string();
+            let local = rename.rename.unraw().to_string();
+            inherit_name(out, &source, &local, from_parent_or_root, conditional);
         }
         // `use <root>::cron;` / `use <root>::job as cron;`: an explicit `cron`
         // import whose root is vespera, a local module, or a crate alias. A

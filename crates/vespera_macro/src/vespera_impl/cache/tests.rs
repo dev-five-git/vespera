@@ -643,3 +643,28 @@ fn merge_spec_cache_reads_call_site_aliases_lazily() {
     assert!(cache.aliases.get().is_none(), "no merge, no parse");
     assert_eq!(cache.aliases().paths["Child"], ["child", "App"]);
 }
+
+/// R80-M5-L2: without a `CARGO_MANIFEST_DIR` the export check cannot run, but
+/// an ambiguous `use` alias is refused all the same; a merge path that is not
+/// ambiguous passes.
+#[test]
+fn merge_alias_ambiguity_is_refused_without_a_manifest_dir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let call_site = dir.path().join("main.rs");
+    std::fs::write(
+        &call_site,
+        "mod a { use one::App; }\nmod b { use two::App; }\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let mut cache = MergeSpecCache::with_call_site(Some(&call_site));
+    cache.dir = None;
+    let ambiguous: syn::Path = syn::parse_str("App").unwrap();
+    let error = cache.check_unambiguous(&[ambiguous]).unwrap_err();
+    assert!(
+        error.to_string().contains("`App` is bound by `use` items"),
+        "{error}"
+    );
+    let plain: syn::Path = syn::parse_str("Other").unwrap();
+    cache.check_unambiguous(&[plain]).unwrap();
+}

@@ -196,15 +196,13 @@ impl Walk<'_> {
     fn module(&mut self, dir: &Path, children_dir: &Path, module: &DeclaredMod) {
         if let Some(content) = &module.inline {
             // An inline block loads no file itself: its `mod`s sit in the
-            // directory it names (`#[path]`, else `<children_dir>/<name>`).
-            let inline_dir = module
-                .path
-                .as_deref()
-                .filter(|path| !path.is_empty())
-                .map_or_else(
-                    || children_dir.join(&module.name),
-                    |path| fold_dots(&dir.join(path)),
-                );
+            // directory it names (`#[path]`, else `<children_dir>/<name>`). An
+            // empty `#[path = ""]` names the declarer's own directory, as rustc
+            // resolves `dir.join("")` (verified with a scratch crate).
+            let inline_dir = module.path.as_deref().map_or_else(
+                || children_dir.join(&module.name),
+                |path| fold_dots(&dir.join(path)),
+            );
             self.chain.push(Step {
                 name: module.name.clone(),
                 cfgs: module.cfgs.clone(),

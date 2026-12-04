@@ -191,10 +191,9 @@ impl MergeSpecCache {
     /// Reject a merge path whose export several crates published (see
     /// `merge_lookup::ambiguous_export_error`), spanned on that path.
     pub(super) fn check_unambiguous(&self, merge: &[syn::Path]) -> syn::Result<()> {
-        let Some(dir) = self.dir.as_ref() else {
-            return Ok(());
-        };
         merge.iter().try_for_each(|merge_path| {
+            // The alias check needs no directory: it runs even without a
+            // `CARGO_MANIFEST_DIR` (R80-M5-L2); only the export check does.
             if let Some(message) =
                 super::merge_lookup::ambiguous_alias_error(merge_path, self.aliases())
             {
@@ -203,6 +202,9 @@ impl MergeSpecCache {
                     message,
                 ));
             }
+            let Some(dir) = self.dir.as_ref() else {
+                return Ok(());
+            };
             super::merge_lookup::ambiguous_export_error(merge_path, self.aliases(), dir).map_or(
                 Ok(()),
                 |message| {
