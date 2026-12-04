@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use syn::Type;
 use syn::visit::Visit;
+use syn::visit_mut::{self, VisitMut};
 
 use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
 
@@ -64,9 +65,13 @@ pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Op
                 .iter()
                 .find(|(alias, _)| root.ident == alias.as_str())
         })?;
+    let span = segments[0].ident.span();
     let mut resolved = path.clone();
-    let root = &mut resolved.segments[0];
-    root.ident = syn::Ident::new(target, root.ident.span());
+    resolved.segments = target
+        .split("::")
+        .map(|part| syn::PathSegment::from(syn::Ident::new(part, span)))
+        .chain(segments.iter().skip(1).cloned())
+        .collect();
     Some(resolved)
 }
 
@@ -75,6 +80,28 @@ pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Op
 /// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
 pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
     resolve_path_with(path, &call_site_crate_aliases())
+}
+
+/// `input` with every type path whose root the file at `file` aliases rewritten
+/// to the crate (or `std` item) it names. The derive stores the item's text and
+/// the `vespera!` expansion parses it in whichever file that is, so its paths
+/// must already name what the declaring file meant (R82-P4-L1).
+pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
+    let aliases = memoized_crate_aliases(file);
+    let mut rewriter = AliasRewriter(&aliases);
+    rewriter.visit_derive_input_mut(input);
+}
+
+/// Replaces the aliased root of every type path (see [`resolve_file_aliases`]).
+struct AliasRewriter<'a>(&'a [(String, String)]);
+
+impl VisitMut for AliasRewriter<'_> {
+    fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
+        if let Some(resolved) = resolve_root(&type_path.path, self.0) {
+            type_path.path = resolved;
+        }
+        visit_mut::visit_type_path_mut(self, type_path);
+    }
 }
 
 /// [`call_site_path`] with the crate `aliases` given: borrowed when `path`
@@ -220,17 +247,17 @@ struct UseCollector {
 }
 
 impl UseCollector {
-    /// The `(alias, crate)` pairs of the renames that bind a serde_json or an
-    /// `--extern` crate. A path rooted at `crate` / `self` / `super` names a
-    /// module of this crate, never an external one.
+    /// The `(alias, target)` pairs of the renames that bind a serde_json, an
+    /// `--extern` crate or a `std` / `core` item. The target is the crate name,
+    /// or the whole `std::time` style path of a `std` / `core` item (`use
+    /// std::time as st;` gives `("st", "std::time")`). A path rooted at `crate` /
+    /// `self` / `super` names a module of this crate, never an external one.
     fn crate_aliases(&self) -> Vec<(String, String)> {
         self.bindings
             .iter()
             .filter_map(|(path, binding)| match binding {
-                Binding::Rename { name, alias }
-                    if (name == "serde_json" || is_extern_crate(name)) && !crate_rooted(path) =>
-                {
-                    Some((alias.clone(), name.clone()))
+                Binding::Rename { name, alias } if !crate_rooted(path) => {
+                    alias_target(path, name).map(|target| (alias.clone(), target))
                 }
                 _ => None,
             })
@@ -272,6 +299,20 @@ impl UseCollector {
 /// crate, see [`is_crate_local_root`](crate::schema_macro::is_crate_local_root)).
 fn crate_rooted(path: &[String]) -> bool {
     path.first().is_some_and(|root| is_crate_local_root(root))
+}
+
+/// The target a `use path::name as alias;` rename gives the alias, `None` when
+/// it binds neither serde_json, an `--extern` crate nor a `std` / `core` item.
+/// A `std` / `core` item keeps its whole path, so `resolve_root` can expand it.
+fn alias_target(path: &[String], name: &str) -> Option<String> {
+    let std_root = |root: &str| root == "std" || root == "core";
+    if path.first().is_some_and(|root| std_root(root)) {
+        Some(format!("{}::{name}", path.join("::")))
+    } else if name == "serde_json" || is_extern_crate(name) || std_root(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
 }
 
 impl<'ast> Visit<'ast> for UseCollector {
@@ -378,7 +419,12 @@ mod tests {
     #[case::plain_import("use serde_json::Map;", &[])]
     #[case::crate_rooted_serde_json_alias("use crate::serde_json as sj;", &[])]
     #[case::self_rooted_extern_alias("use self::serde_json::{self as sj};", &[])]
-    fn crate_aliases_bind_serde_json_and_extern_crates(
+    #[case::std_module_alias("use std::time as st;", &[("st", "std::time")])]
+    #[case::core_module_in_group("use core::{time as ct};", &[("ct", "core::time")])]
+    #[case::std_root_alias("use std as s;", &[("s", "std")])]
+    #[case::std_item_alias("use std::time::Duration as D;", &[("D", "std::time::Duration")])]
+    #[case::crate_rooted_std_alias("use crate::std::time as st;", &[])]
+    fn crate_aliases_bind_serde_json_extern_and_std_items(
         #[case] src: &str,
         #[case] expected: &[(&str, &str)],
     ) {
@@ -484,6 +530,43 @@ mod tests {
             resolve_path_with(&plain, &aliases),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn std_module_alias_expands_to_the_whole_module_path() {
+        // `use std::time as st;` binds a module: `st::Duration` is std's Duration.
+        let aliases = crate_aliases_of("use std::time as st;");
+        let duration = parse_ty("st::Duration");
+        let resolved = through_crate_alias(&duration, &aliases);
+        assert_eq!(
+            quote::quote!(#resolved).to_string().replace(' ', ""),
+            "std::time::Duration"
+        );
+    }
+
+    /// R82-P4-L1: the derive rewrites the aliased roots of its field types to
+    /// the crates they name in the file that declares the struct; a root the
+    /// file does not alias is kept.
+    #[test]
+    fn resolve_file_aliases_rewrites_the_declaring_files_roots() {
+        let path = std::env::temp_dir().join(format!("vespera-resolve-{}.rs", std::process::id()));
+        std::fs::write(
+            &path,
+            "use vespera::serde_json as sj;\nuse std::time as st;\n",
+        )
+        .unwrap();
+        let mut input: syn::DeriveInput = syn::parse_str(
+            "struct Page { extra: Option<sj::Map<String, st::Duration>>, plain: chrono::Utc }",
+        )
+        .unwrap();
+        resolve_file_aliases(&mut input, Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        let text = quote::quote!(#input).to_string().replace(' ', "");
+        assert!(
+            text.contains("serde_json::Map<String,std::time::Duration>"),
+            "{text}"
+        );
+        assert!(text.contains("chrono::Utc"), "{text}");
     }
 
     /// The memo answers a file's aliases from its path and mtime: a second

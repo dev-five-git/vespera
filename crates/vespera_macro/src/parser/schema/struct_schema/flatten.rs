@@ -103,7 +103,7 @@ use crate::schema_macro::type_utils::option_inner;
 mod combinators;
 mod leaving;
 use combinators::{any_of_branches, both, either, lenient};
-use leaving::{earlier_keys, later_members, request_member};
+use leaving::{drop_taken, earlier_keys, later_members, request_member};
 mod keyed;
 use keyed::exclusive_enum;
 
@@ -691,7 +691,11 @@ pub(in crate::parser::schema) fn resolve_reference(
 /// members whose keys are unknown (they keep the object open).
 ///
 /// serde hands one buffered value to every member that reads its key, so a
-/// key two members declare must satisfy both schemas. A `pinned` key (an own
+/// key two members declare must satisfy both schemas. Which members read a
+/// key (request view): a taking member removes it from serde's buffer, so a
+/// member declared after that taker never sees it. `assemble` drops such keys
+/// from those members first (`drop_taken`), so only the members that still
+/// read a key reach this merge. A `pinned` key (an own
 /// field of the object) keeps its schema in the request view: serde matches own
 /// named fields before any flattened member sees the key. The response view
 /// writes both entries (`{"kind": "x", "kind": 5}`), so a pinned key there
@@ -784,6 +788,11 @@ pub(super) fn assemble(
     for ((part, (later_maps, later_keys)), taken_before) in
         flattened.into_iter().zip(later).zip(earlier)
     {
+        // A member sharing a key an earlier member took cannot be referenced: its
+        // `$ref` would still declare that key (request view only, see below).
+        let shares_taken = request
+            && matches!(&part, FlatPart::Known { parts, .. }
+                if parts.properties.keys().any(|key| taken_before.contains(key)));
         match part {
             FlatPart::Opaque {
                 mut schema,
@@ -823,7 +832,7 @@ pub(super) fn assemble(
                 reference: Some(reference),
                 optional: false,
                 ..
-            } if !merge_all => own.opaque.push(reference),
+            } if !merge_all && !shares_taken => own.opaque.push(reference),
             FlatPart::Known {
                 mut parts,
                 optional,
@@ -839,11 +848,7 @@ pub(super) fn assemble(
                 if request {
                     // serde has taken the earlier members' keys from the buffer
                     // before this member reads it: it never sees them.
-                    if leaves {
-                        parts
-                            .properties
-                            .retain(|key, _| !taken_before.contains(key));
-                    }
+                    drop_taken(&mut parts, &taken_before, leaves);
                     let left = leaves.then_some((later_maps, deny_unknown_fields));
                     earlier_maps =
                         request_member(&mut parts, optional, earlier_maps, left, &later_keys);

@@ -408,7 +408,12 @@ fn build_struct_metadata(
     schema_name: String,
     call_site_file: Option<&Path>,
 ) -> StructMetadata {
-    let metadata = StructMetadata::new(schema_name, quote::quote!(#input).to_string());
+    // The stored text is parsed later by the `vespera!` expansion, which may sit
+    // in another file: its type paths must name what the declaring file meant
+    // (its crate aliases resolved here, R82-P4-L1).
+    let mut declared = input.clone();
+    crate::schema_assertions::resolve_file_aliases(&mut declared, call_site_file);
+    let metadata = StructMetadata::new(schema_name, quote::quote!(#declared).to_string());
     match derive_source_identity(input, call_site_file) {
         Some(identity) => metadata.with_source_identity(identity),
         None => metadata,
