@@ -2,7 +2,6 @@ import { describe, expect, it } from 'bun:test'
 import { fireEvent, render } from 'bun-test-env-dom'
 import Link from 'next/link'
 
-import { SearchSheetRouteContainer } from '@/app/documentation/_components/search-sheet/route-container'
 import { ExampleContainer, ExampleProvider } from '@/components/app/example'
 import { Dimmer } from '@/components/dimmer'
 import { HeaderGnbIcon } from '@/components/header/header-gnb-icon'
@@ -11,6 +10,7 @@ import { SideMenuClickDetector } from '@/components/mobile-menu/side-menu-click-
 import { Search } from '@/components/search'
 import { SearchContext } from '@/components/search/provider'
 import { SearchResult } from '@/components/search/result'
+import { SearchSheetRouteContainer } from '@/components/search-sheet/route-container'
 import { SheetBoundary, SheetProvider, SheetTrigger } from '@/components/sheet'
 import { ContainerAnimator } from '@/components/sheet/container-animator'
 import {

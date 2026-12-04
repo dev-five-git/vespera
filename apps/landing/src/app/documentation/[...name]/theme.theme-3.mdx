@@ -134,7 +134,7 @@ The autoconfigured default already avoids this path. On a virtual thread, `Smart
 
 ### 1. Default DispatchModeResolver Flipped to SmartDispatchModeResolver
 
-Pre-0.2.0 the autoconfigured default was `BidirectionalStreamingDispatchModeResolver` — requests that may carry a body streamed both ways (~24.1 µs per round-trip), while provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with no body-framing header) took response-only `STREAMING` (~7.7 µs). Since 0.2.0 the default is `SmartDispatchModeResolver`.
+Pre-0.2.0 the autoconfigured default was `BidirectionalStreamingDispatchModeResolver` — requests that may carry a body streamed both ways (~24.1 µs per round-trip), while provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with neither `Content-Length` nor `Transfer-Encoding`, on HTTP/1.x or once an HTTP/2+ request stream has ended) took response-only `STREAMING` (~7.7 µs). Since 0.2.0 the default is `SmartDispatchModeResolver`.
 
 | Request shape | Pre-0.2.0 mode | 0.2.0+ mode |
 |---------------|----------------|-------------|

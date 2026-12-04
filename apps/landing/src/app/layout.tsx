@@ -12,13 +12,12 @@ import {
   SearchProvider,
 } from '@/components/search/provider'
 import { SearchResult } from '@/components/search/result'
+import { SearchSheet } from '@/components/search-sheet'
 import {
   SheetRoute,
   SheetRouteBoundary,
   SheetRouter,
 } from '@/components/sheet/router'
-
-import { SearchSheet } from './documentation/_components/search-sheet'
 
 resetCss()
 

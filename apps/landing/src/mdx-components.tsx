@@ -26,17 +26,21 @@ export const _components = {
     )
   },
   table({ children }: { children: React.ReactNode }) {
+    // Wide cells (long unbreakable inline code) scroll inside this wrapper
+    // instead of widening the whole page on narrow viewports.
     return (
-      <Box
-        as="table"
-        border="none"
-        selectors={{
-          '& thead, & tbody': {
-            border: 'none',
-          },
-        }}
-      >
-        {children}
+      <Box maxW="100%" overflow="auto" w="100%">
+        <Box
+          as="table"
+          border="none"
+          selectors={{
+            '& thead, & tbody': {
+              border: 'none',
+            },
+          }}
+        >
+          {children}
+        </Box>
       </Box>
     )
   },
