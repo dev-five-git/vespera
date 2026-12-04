@@ -414,6 +414,16 @@ fn ecma_compatible_patterns(#[case] pattern: &str, #[case] expected: bool) {
         {"format": "uri"}
     ]})
 )]
+// An outer rule already set `format`: the `Option<T>` inner rule's formats
+// are members too (garde enforces both), not dropped.
+#[case::outer_then_inner_option(
+    "#[garde(email, inner(url))] value: Option<String>",
+    serde_json::json!({"anyOf": [{"type": "string", "format": "email", "allOf": [{"format": "uri"}]}, {"type": "null"}]})
+)]
+#[case::outer_attr_then_inner_option(
+    "#[garde(email)] #[garde(inner(url))] value: Option<String>",
+    serde_json::json!({"anyOf": [{"type": "string", "format": "email", "allOf": [{"format": "uri"}]}, {"type": "null"}]})
+)]
 fn repeated_format_rules_are_all_documented(
     #[case] field_src: &str,
     #[case] expected: serde_json::Value,

@@ -13,6 +13,10 @@ pub fn extract_path_parameters(path: &str) -> Vec<String> {
             if check_v07_name(path, ':', param).is_ok() {
                 params.push(param.to_string());
             }
+        } else if let Some(param) = segment.strip_prefix('*') {
+            if check_v07_name(path, '*', param).is_ok() {
+                params.push(param.to_string());
+            }
         } else {
             let found = brace_params(path, segment).unwrap_or_default();
             params.extend(found.into_iter().map(|(name, _)| name));
@@ -283,6 +287,10 @@ mod tests {
     #[case("/a/:", vec![])]
     #[case("/a/:{id}", vec![])]
     #[case("/a/:id/:x*y", vec!["id"])]
+    // The axum 0.7 `*name` catch-all is a parameter too (normalized to `{*name}`).
+    #[case("/files/*rest", vec!["rest"])]
+    #[case("/a/:id/*rest", vec!["id", "rest"])]
+    #[case("/a/*", vec![])]
     fn test_extract_path_parameters(#[case] path: &str, #[case] expected: Vec<&str>) {
         assert_eq!(extract_path_parameters(path), expected);
     }

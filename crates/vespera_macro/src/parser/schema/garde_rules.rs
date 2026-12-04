@@ -353,12 +353,19 @@ fn apply_string_rules(schema: &mut Schema, rules: &GardeRules, explicit: &Schema
 
     // The first format rule documents the schema's `format` (`ip`: `anyOf`),
     // the others are `allOf` members: a value must pass every one of them.
-    let formats: &[FormatRule] = if schema.format.is_none() && explicit.format.is_none() {
+    // An explicit `#[schema(format)]` wins and drops them all. When an outer
+    // rule or the type already set the format (`#[garde(email)]` +
+    // `#[garde(inner(url))]` on `Option<T>`), every inner format is a member.
+    let formats: &[FormatRule] = if explicit.format.is_none() {
         &rules.formats
     } else {
         &[]
     };
-    if let Some((first, rest)) = formats.split_first() {
+    let mut members = formats;
+    if schema.format.is_none()
+        && schema.any_of.is_none()
+        && let Some((first, rest)) = formats.split_first()
+    {
         match first {
             FormatRule::Email => schema.format = Some("email".to_owned()),
             FormatRule::Url => schema.format = Some("uri".to_owned()),
@@ -366,10 +373,11 @@ fn apply_string_rules(schema: &mut Schema, rules: &GardeRules, explicit: &Schema
             FormatRule::Ipv6 => schema.format = Some("ipv6".to_owned()),
             FormatRule::Ip => schema.any_of = Some(ip_alternatives()),
         }
-        if !rest.is_empty() {
-            let members = rest.iter().map(|format| format_member(*format));
-            schema.all_of.get_or_insert_with(Vec::new).extend(members);
-        }
+        members = rest;
+    }
+    if !members.is_empty() {
+        let extra = members.iter().map(|format| format_member(*format));
+        schema.all_of.get_or_insert_with(Vec::new).extend(extra);
     }
 
     let mut patterns = rules.patterns.iter().cloned();
