@@ -699,3 +699,58 @@ fn split_rename_all_keeps_both_sides() {
         "# [serde (rename_all (serialize = \"camelCase\" , deserialize = \"snake_case\"))]"
     );
 }
+
+/// R84-SM3-L1: `user_1` and `user1` both name `MemoSchema_User1`. The second
+/// relation field is refused under the same `cfg`, and a `cfg`-gated twin is
+/// let through (the two fields may never be active together).
+#[test]
+fn colliding_circular_inline_names_are_refused() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let models_dir = temp_dir.path().join("src").join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(
+        models_dir.join("user.rs"),
+        r"
+    pub struct Model {
+        pub id: i32,
+        pub memo: BelongsTo<memo::Entity>,
+    }
+    ",
+    )
+    .unwrap();
+    let module = module_path(&MEMO_MODULE);
+    let parent = syn::Ident::new("MemoSchema", proc_macro2::Span::call_site());
+    let (first_rel, second_rel) = (
+        rel("user_1", "BelongsTo", quote!(crate::models::user::Schema)),
+        rel("user1", "BelongsTo", quote!(crate::models::user::Schema)),
+    );
+    let (first, second) = with_manifest_dir(temp_dir.path(), || {
+        (
+            generate_inline_relation_type(&parent, &first_rel, &module, None)
+                .expect("circular reference present"),
+            generate_inline_relation_type(&parent, &second_rel, &module, None)
+                .expect("circular reference present"),
+        )
+    });
+    assert_eq!(first.type_name, "MemoSchema_User1");
+    assert_eq!(second.type_name, "MemoSchema_User1");
+
+    let mut claims = InlineTypeClaims::default();
+    claims
+        .claim(&first, &first_rel, &TokenStream::new())
+        .expect("first claim of the name is accepted");
+    let err = claims
+        .claim(&second, &second_rel, &TokenStream::new())
+        .expect_err("the second field with the same inline name is refused");
+    let message = err.to_string();
+    assert!(message.contains("`user_1` and `user1`"), "{message}");
+    assert!(message.contains("MemoSchema_User1"), "{message}");
+
+    let mut gated = InlineTypeClaims::default();
+    gated
+        .claim(&first, &first_rel, &quote!(#[cfg(feature = "a")]))
+        .expect("first gated claim");
+    gated
+        .claim(&second, &second_rel, &quote!(#[cfg(not(feature = "a"))]))
+        .expect("differently gated twin is accepted");
+}

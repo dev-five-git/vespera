@@ -228,6 +228,39 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
             _ => syn::visit_mut::visit_expr_mut(self, expr),
         }
     }
+
+    /// A macro's argument tokens are not visited by syn's default walker, so
+    /// `vec![MAX_NAME]` / `format!("{}", PREFIX)` kept a bare const name the
+    /// call site cannot resolve (R84-SM2B-L1). The arguments are re-rooted
+    /// when they parse as a comma list (`vec![a, b]`, `format!(..)`) or as
+    /// an array repeat (`vec![x; n]`); other tokens stay as written.
+    fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        let list = syn::parse::Parser::parse2(
+            Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            mac.tokens.clone(),
+        );
+        if let Ok(mut args) = list {
+            for arg in &mut args {
+                self.visit_expr_mut(arg);
+            }
+            mac.tokens = args.to_token_stream();
+            return;
+        }
+        let repeat = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream<'_>| {
+                let value: syn::Expr = input.parse()?;
+                input.parse::<syn::Token![;]>()?;
+                let count: syn::Expr = input.parse()?;
+                Ok((value, count))
+            },
+            mac.tokens.clone(),
+        );
+        if let Ok((mut value, mut count)) = repeat {
+            self.visit_expr_mut(&mut value);
+            self.visit_expr_mut(&mut count);
+            mac.tokens = quote!(#value ; #count);
+        }
+    }
 }
 
 /// A qualified path `<T as Trait>::f` (or `<T>::f`, `position` 0): `T` (a
@@ -388,6 +421,22 @@ mod tests {
     #[case::custom_const_arg(
         "#[garde(custom(make_check(MAX_NAME, Self::X, self)))]",
         "# [garde (custom (crate :: util :: make_check (crate :: models :: user :: MAX_NAME , Self :: X , self)))]"
+    )]
+    #[case::vec_macro_const(
+        "#[garde(custom(make_check(vec![MAX_NAME])))]",
+        "# [garde (custom (crate :: util :: make_check (vec ! [crate :: models :: user :: MAX_NAME])))]"
+    )]
+    #[case::format_macro_const(
+        r#"#[garde(custom(make_check(format!("{}", MAX_NAME))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{}" , crate :: models :: user :: MAX_NAME))))]"#
+    )]
+    #[case::vec_repeat_const(
+        "#[garde(custom(make_check(vec![MAX_NAME; 3])))]",
+        "# [garde (custom (crate :: util :: make_check (vec ! [crate :: models :: user :: MAX_NAME ; 3])))]"
+    )]
+    #[case::unparseable_macro_kept(
+        "#[garde(custom(make_check(vec![MAX_NAME 1])))]",
+        "# [garde (custom (crate :: util :: make_check (vec ! [MAX_NAME 1])))]"
     )]
     #[case::bad_pattern_kept("#[garde(pattern(,))]", "# [garde (pattern (,))]")]
     #[case::bad_list_kept("#[garde(length(min 1))]", "# [garde (length (min 1))]")]

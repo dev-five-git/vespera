@@ -1,0 +1,22 @@
+---
+source: crates/vespera_macro/src/schema_macro/generate_type/tests_alias_rooted.rs
+assertion_line: 62
+expression: "prettyplease::unparse(&file)"
+---
+#[derive(serde::Serialize, serde::Deserialize, Clone, vespera::Schema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDto {
+    pub id: u32,
+    pub extra: vespera::serde_json::Map<String, vespera::serde_json::Value>,
+    pub data: vespera::serde_json::Value,
+}
+#[allow(deprecated)]
+impl From<crate::models::model::Model> for ModelDto {
+    fn from(source: crate::models::model::Model) -> Self {
+        Self {
+            id: source.id,
+            extra: source.extra,
+            data: source.data,
+        }
+    }
+}
