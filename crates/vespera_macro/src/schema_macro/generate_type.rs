@@ -19,7 +19,7 @@ use super::from_model::{
 use super::garde_paths::reroot_garde_attr;
 use super::garde_peers::{PeerContext, PeerRef, check_garde_peers};
 use super::inline_types::{
-    generate_inline_relation_type, generate_inline_relation_type_no_relations,
+    InlineTypeClaims, generate_inline_relation_type, generate_inline_relation_type_no_relations,
     generate_inline_type_definition,
 };
 use super::input::{PartialMode, SchemaTypeInput};
@@ -232,6 +232,7 @@ pub fn generate_schema_type_code(
     let mut relation_fields: Vec<RelationFieldInfo> = Vec::new();
     // Track inline types that need to be generated for circular relations
     let mut inline_type_definitions: Vec<TokenStream> = Vec::new();
+    let mut inline_claims = InlineTypeClaims::default();
     // Track default value functions generated from sea_orm(default_value)
     let mut default_functions: Vec<TokenStream> = Vec::new();
     // Track same-file relation override helpers
@@ -377,20 +378,16 @@ pub fn generate_schema_type_code(
                                 &source_module_path,
                                 input.schema_name.as_deref(),
                             ) {
-                                inline_type.check_serde_path()?;
+                                inline_claims.claim(&inline_type, &rel_info, &field_cfg)?;
                                 let inline_type_def = generate_inline_type_definition(&inline_type);
                                 inline_type_definitions
                                     .push(assignments::gate_items(&field_cfg, inline_type_def));
 
                                 let inline_type_name = &inline_type.type_name;
-                                let included_fields: Vec<String> = inline_type
-                                    .fields
-                                    .iter()
-                                    .map(|f| f.name.to_string())
-                                    .collect();
-
-                                rel_info.inline_type_info =
-                                    Some((inline_type.type_name.clone(), included_fields));
+                                rel_info.inline_type_info = Some((
+                                    inline_type.type_name.clone(),
+                                    inline_type.field_names(),
+                                ));
 
                                 let inline_field_ty = quote! { Vec<#inline_type_name> };
                                 (Box::new(inline_field_ty), Some(rel_info))
@@ -434,7 +431,7 @@ pub fn generate_schema_type_code(
                                 &source_module_path,
                                 input.schema_name.as_deref(),
                             ) {
-                                inline_type.check_serde_path()?;
+                                inline_claims.claim(&inline_type, &rel_info, &field_cfg)?;
                                 // Generate inline type definition
                                 let inline_type_def = generate_inline_type_definition(&inline_type);
                                 inline_type_definitions
@@ -442,15 +439,11 @@ pub fn generate_schema_type_code(
 
                                 // Use inline type instead of direct schema reference
                                 let inline_type_name = &inline_type.type_name;
-                                let circular_fields: Vec<String> = inline_type
-                                    .fields
-                                    .iter()
-                                    .map(|f| f.name.to_string())
-                                    .collect();
-
                                 // Store inline type info
-                                rel_info.inline_type_info =
-                                    Some((inline_type.type_name.clone(), circular_fields));
+                                rel_info.inline_type_info = Some((
+                                    inline_type.type_name.clone(),
+                                    inline_type.field_names(),
+                                ));
 
                                 // Generate field type using inline type
                                 let inline_field_ty = if rel_info.is_optional {
@@ -994,6 +987,8 @@ mod tests_round47;
 #[cfg(test)]
 mod tests_round48;
 
+#[cfg(test)]
+mod tests_alias_rooted;
 #[cfg(test)]
 mod tests_round53;
 #[cfg(test)]

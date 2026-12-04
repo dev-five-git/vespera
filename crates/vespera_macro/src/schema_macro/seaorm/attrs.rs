@@ -216,9 +216,12 @@ fn literal_value(expr: &syn::Expr) -> Option<String> {
 
 /// The SQL function of SeaORM's `default_expr = "Expr::cust(\"NOW()\")"`, the
 /// spelling of the database default `default_value = "NOW()"` gives the
-/// serde / schema default code (DEFERRED-X1, round 40). Any other expression
-/// (`Expr::current_timestamp()`, a literal `Expr::cust("'draft'")`) has no SQL
-/// function text here: `None`.
+/// serde / schema default code (DEFERRED-X1, round 40). The callee is matched
+/// by its last two path segments (`Expr::cust`), so the qualified spellings
+/// `sea_query::Expr::cust(..)` / `sea_orm::sea_query::Expr::cust(..)` count
+/// too (R84-SM4-L1). Any other expression (`Expr::current_timestamp()`, a
+/// literal `Expr::cust("'draft'")`, `other::cust(..)`) has no SQL function
+/// text here: `None`.
 pub fn extract_sea_orm_default_expr_sql(attrs: &[syn::Attribute]) -> Option<String> {
     let entries = sea_orm_entries(attrs);
     let text = string_value(entry(&entries, "default_expr")?.value.as_ref()?)?;
@@ -228,12 +231,16 @@ pub fn extract_sea_orm_default_expr_sql(attrs: &[syn::Attribute]) -> Option<Stri
     let syn::Expr::Path(func) = call.func.as_ref() else {
         return None;
     };
-    let is_cust = func
+    let names: Vec<String> = func
         .path
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .eq(["Expr", "cust"]);
+        .collect();
+    let is_cust = matches!(
+        names.as_slice(),
+        [.., owner, name] if owner == "Expr" && name == "cust"
+    );
     match call.args.first() {
         Some(syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Str(sql),
@@ -569,6 +576,20 @@ mod tests {
     #[case::cust_literal(r#"#[sea_orm(default_expr = "Expr::cust(\"'draft'\")")]"#, None)]
     #[case::current_timestamp(r#"#[sea_orm(default_expr = "Expr::current_timestamp()")]"#, None)]
     #[case::cust_two_args(r#"#[sea_orm(default_expr = "Expr::cust(\"NOW()\", 1)")]"#, None)]
+    #[case::sea_query_qualified(
+        r#"#[sea_orm(default_expr = "sea_query::Expr::cust(\"NOW()\")")]"#,
+        Some("NOW()")
+    )]
+    #[case::sea_orm_qualified(
+        r#"#[sea_orm(default_expr = "sea_orm::sea_query::Expr::cust(\"NOW()\")")]"#,
+        Some("NOW()")
+    )]
+    #[case::qualified_current_timestamp(
+        r#"#[sea_orm(default_expr = "sea_query::Expr::current_timestamp()")]"#,
+        None
+    )]
+    #[case::other_owner_cust(r#"#[sea_orm(default_expr = "other::cust(\"NOW()\")")]"#, None)]
+    #[case::bare_cust_call(r#"#[sea_orm(default_expr = "cust(\"NOW()\")")]"#, None)]
     #[case::not_a_call(r#"#[sea_orm(default_expr = "NOW()")]"#, None)]
     #[case::not_a_call_expr(r#"#[sea_orm(default_expr = "CURRENT_TIMESTAMP")]"#, None)]
     #[case::not_a_string(r"#[sea_orm(default_expr = 1)]", None)]

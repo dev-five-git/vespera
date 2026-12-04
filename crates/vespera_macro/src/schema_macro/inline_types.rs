@@ -3,6 +3,7 @@
 //! When schemas have circular references, we generate inline types that
 //! exclude the circular fields to prevent infinite recursion.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use proc_macro2::TokenStream;
@@ -40,6 +41,49 @@ impl InlineRelationType {
     /// call site, where the type is emitted (R41-B2-02).
     pub fn check_serde_path(&self) -> syn::Result<()> {
         self.serde_path_error.clone().map_or(Ok(()), Err)
+    }
+
+    /// The names of the kept fields (the circular-field list the parent keeps).
+    pub fn field_names(&self) -> Vec<String> {
+        self.fields.iter().map(|f| f.name.to_string()).collect()
+    }
+}
+
+/// The inline relation types of one `schema_type!`, keyed by type name.
+///
+/// The name is the parent's name plus the relation field's Rust name in
+/// PascalCase with every `_` dropped, so `user_1` and `user1` both name
+/// `Parent_User1`: two structs of one name (E0428) and a duplicate OpenAPI
+/// component. The name is public, so it stays; the second of two colliding
+/// relation fields is refused with a spanned error instead (R84-SM3-L1).
+/// Fields gated by different `cfg`s may never be active together, so only
+/// the same `cfg` collides.
+#[derive(Default)]
+pub struct InlineTypeClaims(BTreeMap<String, Vec<(String, syn::Ident)>>);
+
+impl InlineTypeClaims {
+    /// Refuses `ty` when its serde paths are unreadable (R41-B2-02) or when
+    /// another relation field under the same `cfg` already named it.
+    pub fn claim(
+        &mut self,
+        ty: &InlineRelationType,
+        rel: &RelationFieldInfo,
+        cfg: &TokenStream,
+    ) -> syn::Result<()> {
+        ty.check_serde_path()?;
+        let (field, cfg) = (&rel.field_name, cfg.to_string());
+        let claims = self.0.entry(ty.type_name.to_string()).or_default();
+        if let Some((_, other)) = claims.iter().find(|(other_cfg, _)| *other_cfg == cfg) {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!(
+                    "schema_type!: relation fields `{other}` and `{field}` both name their inline type `{}` (the field name in PascalCase with `_` dropped); rename one of the two Rust fields so the names differ, keeping the JSON key with `#[serde(rename = \"..\")]`",
+                    ty.type_name
+                ),
+            ));
+        }
+        claims.push((cfg, field.clone()));
+        Ok(())
     }
 }
 

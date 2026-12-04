@@ -3,6 +3,10 @@
 //! so it must name the crate through vespera (`vespera::serde_json::Map`), not
 //! the bare `serde_json` that a crate depending only on vespera does not have.
 //! The DTO compiles and documents the map and the value like the model does.
+//! This file is a compile smoke test. This crate has serde_json as a normal
+//! dependency, so the bare spelling would compile here too: the spelling
+//! itself is pinned by the `vespera_macro` unit test
+//! `generate_type::tests_alias_rooted` (R84-P4-L1).
 #![deny(warnings)]
 
 use serde::{Deserialize, Serialize};
