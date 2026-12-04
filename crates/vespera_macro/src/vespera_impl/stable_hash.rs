@@ -10,6 +10,9 @@
 //! UTF-8 bytes followed by `0xff`, a byte UTF-8 never contains. Strings are not
 //! fed through their `Hash` impl, whose byte stream (`Hasher::write_str`) is
 //! std's to change, so a std change cannot rename these files (R90-MR6-L1).
+//! One input is still std's: a merging `vespera!`'s call-site file goes in
+//! through `Path`'s `Hash` (see `invocation_tag_at`), so a std change to that
+//! stream renames the files of merging invocations only.
 //! Hashes that only compare values within one build may keep `DefaultHasher`.
 
 use std::hash::Hasher;

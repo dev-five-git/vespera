@@ -60,6 +60,8 @@ fn invocation_tag_at(
         None => hash_invocation_settings(processed, &mut hasher),
     }
     if !processed.merge.is_empty() {
+        // Kept on `Path`'s own `Hash` (std's component stream): feeding it
+        // explicitly would rename every merging invocation's files once.
         call_site.hash(&mut hasher);
     }
     format!("{}-{:016x}", current_crate_tag(), hasher.finish())
