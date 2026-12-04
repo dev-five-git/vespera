@@ -43,7 +43,8 @@ import java.util.regex.Pattern;
  * {@code <base>/vespera-native-<sha256-prefix>/<libname>}, where
  * {@code <base>} is the first of: system property {@code vespera.native.dir},
  * environment variable {@code VESPERA_NATIVE_DIR}, or the per-user default
- * {@code <java.io.tmpdir>/vespera-<user.name>}.
+ * {@code <java.io.tmpdir>/vespera-<sanitized user.name>} (user name restricted to
+ * {@code [A-Za-z0-9._-]}).
  * A JVM restart reuses the existing file when its SHA-256 matches the bundled
  * resource (no new copy per start, nothing to clean up on exit — which
  * {@code deleteOnExit} never managed for a loaded Windows DLL). Point
