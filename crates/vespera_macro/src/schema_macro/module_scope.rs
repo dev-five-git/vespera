@@ -717,12 +717,18 @@ impl ModuleScope {
     }
 
     /// The crate-wide path of `name`, named in `ns`, when this module (at
-    /// `module_path`) imports it or defines it in that namespace.
+    /// `module_path`) imports it or defines it in that namespace. A local
+    /// definition in `ns` beats an import whose readable target does not
+    /// define `name` there (`use super::Status;` a struct beside a local
+    /// `fn Status`, R89-SM3-L1).
     fn lookup(&self, name: &str, module_path: &[String], ns: Namespace) -> Option<Vec<String>> {
-        if let Some(import) = self.import_in(name, ns) {
+        let local = self.defines(name, ns);
+        if let Some(import) = self.import_in(name, ns)
+            && !(local && import_namespace::target_defines(import, ns) == Some(false))
+        {
             return Some(import.clone());
         }
-        self.defines(name, ns).then(|| {
+        local.then(|| {
             module_path
                 .iter()
                 .cloned()

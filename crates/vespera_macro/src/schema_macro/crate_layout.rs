@@ -75,7 +75,14 @@ impl CrateLayout {
         let is_bin = |target: &str| bin_target.as_deref() == Some(target);
         let is_root = root_rules
             && match names.as_slice() {
-                [file] => *file == "main.rs" || *file == "lib.rs",
+                // `src/main.rs` is a root unless the library declares it as a
+                // module (`pub mod main;`) and no binary is being built.
+                [file] => {
+                    *file == "lib.rs"
+                        || (*file == "main.rs"
+                            && (bin_target.is_some()
+                                || !lib_declares_mod(&self.module_dir.join("lib.rs"), "main")))
+                }
                 [bin, file] => {
                     let path = Path::new(file);
                     *bin == "bin"
@@ -199,6 +206,8 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
     let (lib, main) = (src.join("lib.rs"), src.join("main.rs"));
     let roots = if crate::env_access::var("CARGO_BIN_NAME").is_ok() {
         vec![main, lib]
+    } else if lib_declares_mod(&lib, "main") {
+        vec![lib]
     } else {
         vec![lib, main]
     };
@@ -230,6 +239,22 @@ fn is_default_src_root(roots: &[PathBuf], src: &Path) -> bool {
     roots
         .iter()
         .any(|root| same_path(root, &src.join("lib.rs")) || same_path(root, &src.join("main.rs")))
+}
+
+/// Whether the library root `lib` declares a top-level `mod <name>;` the build
+/// compiles (a `src/main.rs` declared that way is a module, not a root).
+fn lib_declares_mod(lib: &Path, name: &str) -> bool {
+    // Read directly: only a `src/main.rs` lookup asks, and the file cache is
+    // already borrowed while a module path is being computed.
+    std::fs::read_to_string(lib)
+        .ok()
+        .and_then(|content| syn::parse_file(&content).ok())
+        .is_some_and(|file| {
+            file.items.iter().any(|item| {
+                matches!(item, syn::Item::Mod(module)
+                    if module.ident == name && !super::cfg_eval::compiled_out(&module.attrs))
+            })
+        })
 }
 
 fn crate_var(name: &str) -> Option<String> {
@@ -920,5 +945,34 @@ mod tests {
         let layout = layout_for(dir.path(), None);
         let file = dir.path().join("src").join("models").join("UserDto.rs");
         assert_eq!(layout.module_path_of(&file), ["crate", "models", "UserDto"]);
+    }
+
+    /// R89-SMB1-L1: a library that declares `pub mod main;` makes `src/main.rs`
+    /// the module `crate::main`, not a second crate root; without that
+    /// declaration (or with it compiled out) the file stays a root.
+    #[rstest]
+    #[case::declared("pub mod main;", "crate::main")]
+    #[case::undeclared("pub mod other;", "crate")]
+    #[case::compiled_out("#[cfg(any())] pub mod main;", "crate")]
+    fn library_declared_main_module(#[case] lib: &str, #[case] module: &str) {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), lib).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/other.rs"), "").unwrap();
+        let _bin = crate::env_access::test_env::remove_var("CARGO_BIN_NAME");
+        super::file_cache::bump_epoch();
+        let layout = layout_for(dir.path(), None);
+        let main = dir.path().join("src/main.rs");
+        assert_eq!(
+            layout.module_path_of(&main).join("::"),
+            module,
+            "{layout:?}"
+        );
+        assert_eq!(
+            layout.roots.iter().any(|root| same_path(root, &main)),
+            module == "crate",
+            "{layout:?}"
+        );
     }
 }

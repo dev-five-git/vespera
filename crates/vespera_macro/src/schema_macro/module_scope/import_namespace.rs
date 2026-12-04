@@ -21,16 +21,15 @@ impl ModuleScope {
             paths => paths
                 .iter()
                 .rev()
-                .find(|path| target_defines(path, ns))
+                .find(|path| target_defines(path, ns) == Some(true))
                 .or_else(|| paths.last()),
         }
     }
 }
 
 /// Whether the item `path` names (`crate::types::Status`) is defined in `ns`
-/// by its own module. `false` when that module cannot be read.
-fn target_defines(path: &[String], ns: Namespace) -> bool {
-    path.split_last()
-        .and_then(|(name, module)| Some(module_scope(module)?.defines(name, ns)))
-        .unwrap_or(false)
+/// by its own module; `None` when that module cannot be read.
+pub(super) fn target_defines(path: &[String], ns: Namespace) -> Option<bool> {
+    let (name, module) = path.split_last()?;
+    Some(module_scope(module)?.defines(name, ns))
 }
