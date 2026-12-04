@@ -11,9 +11,11 @@ use quote::quote;
 use super::default_checks::default_check;
 use super::field_attrs::field_cfgs;
 use super::file_cache;
+use super::module_scope::segment_ident;
 use super::seaorm::RelationFieldInfo;
 use super::transformation::{rebuild_serde_attrs, serde_key};
 use crate::metadata::StructMetadata;
+use crate::parser::strip_raw_prefix_owned;
 
 mod adapter_ref;
 mod derives;
@@ -99,12 +101,15 @@ pub(super) fn related_model_type_from_schema_path(schema_path: &TokenStream) -> 
     let last = type_path.path.segments.last_mut()?;
     // Only the `Schema` SUFFIX names the DTO: `FooSchemaBarSchema` is the
     // DTO of `FooSchemaBarModel`, not `FooModelBarModel`.
-    let ident = last.ident.to_string();
+    // R83-SM3-L1: the `r#` prefix of a raw ident (`r#type`) is dropped before
+    // renaming, and the result is rebuilt by `segment_ident` (raw for a
+    // keyword): `Ident::new("r#type")` panicked the proc macro.
+    let ident = strip_raw_prefix_owned(last.ident.to_string());
     let renamed = ident.strip_suffix("Schema").map_or_else(
         || ident.replace("Schema", "Model"),
         |stem| format!("{stem}Model"),
     );
-    last.ident = syn::Ident::new(&renamed, last.ident.span());
+    last.ident = segment_ident(&renamed);
     Some(syn::Type::Path(type_path))
 }
 
@@ -647,3 +652,5 @@ mod tests_round60;
 mod tests_round65;
 #[cfg(test)]
 mod tests_round71;
+#[cfg(test)]
+mod tests_round83;
