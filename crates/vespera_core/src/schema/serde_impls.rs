@@ -533,9 +533,11 @@ impl Schema {
 
     /// Whether `null` validates against the composition keywords, as a
     /// three-valued judgement (see [`NullAdmission`]).  Deciding whether a
-    /// deserialized `type: [T, "null"]` keeps its `null`: only `Admits` keeps
-    /// it (as `nullable`), `Rejects` drops it, and `Unknown` (a `$ref` that
-    /// cannot be resolved here is involved) keeps the type array as written.
+    /// deserialized `type: [T, "null"]` keeps its `null`: `Admits` keeps it
+    /// (as `nullable`).  With no `$ref` in the composition, `Rejects` drops
+    /// it; with one, both `Rejects` and `Unknown` (a `$ref` that cannot be
+    /// resolved here) keep the type array as the `anyOf: [{type: T},
+    /// {type: null}]` wrapper (`PendingFlags::finish` in `schema_ref.rs`).
     /// A schema without composition keywords trivially admits it.
     pub(super) fn composition_null_admission(&self) -> NullAdmission {
         let any_of = self
