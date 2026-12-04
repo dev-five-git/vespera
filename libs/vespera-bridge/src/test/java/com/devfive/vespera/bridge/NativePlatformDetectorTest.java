@@ -154,7 +154,11 @@ class NativePlatformDetectorTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"amd64, x86_64", "x86_64, x86_64", "aarch64, aarch64", "ARM64, aarch64", "riscv64, riscv64"})
+    @CsvSource({
+        "amd64, x86_64", "x86_64, x86_64", "aarch64, aarch64", "ARM64, aarch64", "riscv64, riscv64",
+        // A 32-bit Linux JVM's i386..i686 is the x86 arch (Windows already reports x86).
+        "x86, x86", "i386, x86", "i486, x86", "i586, x86", "i686, x86",
+    })
     void detectsTheArchSegment(String osArch, String expected) {
         assertEquals(expected, NativePlatformDetector.detectArch(osArch));
     }
