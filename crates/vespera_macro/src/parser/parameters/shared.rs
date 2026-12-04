@@ -12,7 +12,7 @@ use crate::{
         single_emitted_field, strip_raw_prefix_owned, substitute_type,
         wire_override::container_override_type,
     },
-    parser::type_groups::strip_type_groups,
+    parser::type_groups::{strip_type_groups, unwrap_option},
     schema_macro::type_utils::is_primitive_like as utils_is_primitive_like,
 };
 
@@ -333,6 +333,52 @@ pub(super) fn is_defined_struct(ty: &Type, struct_definitions: &HashMap<&str, &s
         .is_some_and(|definition| syn::parse_str::<syn::ItemStruct>(definition).is_ok())
 }
 
+/// The struct definition a documented field type names, for inlining the
+/// `$ref` its field schema carries. The definition is read from the type, not
+/// looked up by the ref's component name: `#[schema(name)]` may give another
+/// struct that name (`Pagination` documented as `Page`, beside an unrelated
+/// `Page`). `Option` and the transparent pointers are read through; a generic
+/// instance keeps its `$ref` (a materialised component).
+pub(super) fn nested_struct_definition(
+    ty: &Type,
+    struct_definitions: &HashMap<&str, &str>,
+) -> Option<syn::ItemStruct> {
+    let mut ty = unwrap_option(ty);
+    while let Some(inner) = transparent_pointer_inner(ty) {
+        ty = inner;
+    }
+    let generic = matches!(
+        strip_type_groups(ty),
+        Type::Path(type_path) if type_path.path.segments.last().is_some_and(|segment| !segment.arguments.is_none())
+    );
+    if generic {
+        return None;
+    }
+    struct_definition(ty, struct_definitions)
+}
+
+/// The `T` of a `Box<T>` / `Arc<T>` / `Rc<T>` / `Cow<'_, T>`, which a schema
+/// reads through (see `parse_type_impl`).
+fn transparent_pointer_inner(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = strip_type_groups(ty) else {
+        return None;
+    };
+    let segment = type_path.path.segments.last()?;
+    let transparent = matches!(
+        segment.ident.unraw().to_string().as_str(),
+        "Box" | "Arc" | "Rc" | "Cow"
+    );
+    match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) if transparent => {
+            args.args.iter().find_map(|arg| match arg {
+                syn::GenericArgument::Type(inner) => Some(inner),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The container `rename_all` rule serde applies when DESERIALIZING — path
 /// and query parameters are input only.
 pub(super) fn input_rename_all(attrs: &[syn::Attribute]) -> Option<String> {
@@ -539,6 +585,26 @@ mod tests {
         assert_eq!(
             quote::quote!(#value_type).to_string(),
             quote::quote!(HashMap<fn() -> u8, u64>).to_string()
+        );
+    }
+
+    /// R89-P0-L1: the nested definition is read from the documented type
+    /// through `Option` and the transparent pointers; a generic instance and a
+    /// type that is no path name none.
+    #[rstest]
+    #[case::plain("Inner", true)]
+    #[case::option_box("Option<Box<Inner>>", true)]
+    #[case::cow_lifetime_first("Cow<'static, Inner>", true)]
+    #[case::generic_instance("Page<Inner>", false)]
+    #[case::reference("&Inner", false)]
+    #[case::unknown("Missing", false)]
+    fn nested_struct_definition_reads_the_documented_type(#[case] src: &str, #[case] found: bool) {
+        let definitions = HashMap::from([("Inner", "struct Inner { a: u8 }")]);
+        let ty: Type = syn::parse_str(src).unwrap();
+        let item = nested_struct_definition(&ty, &definitions);
+        assert_eq!(
+            item.map(|item| item.ident.to_string()),
+            found.then(|| "Inner".to_string())
         );
     }
 }

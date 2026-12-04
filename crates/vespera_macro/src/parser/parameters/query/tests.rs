@@ -630,3 +630,27 @@ fn flattened_non_string_fields_are_documented_as_strings() {
         string
     );
 }
+
+/// A nested field documents its own struct even when another struct carries
+/// the component name its `$ref` names (`#[schema(name = "Page")]` on
+/// `Pagination`, beside an unrelated `Page`).
+#[rstest::rstest]
+#[case::plain("pub struct Listing { pub pagination: Pagination }")]
+#[case::boxed("pub struct Listing { pub pagination: Box<Pagination> }")]
+fn nested_field_inlines_its_own_struct_beside_a_colliding_component_name(#[case] listing: &str) {
+    let struct_definitions: HashMap<&str, &str> = HashMap::from([
+        ("Listing", listing),
+        (
+            "Pagination",
+            r#"#[schema(name = "Page")] pub struct Pagination { pub page: u32 }"#,
+        ),
+        ("Page", "pub struct Page { pub title: String }"),
+    ]);
+    let known_schemas: HashSet<&str> = HashSet::from(["Pagination", "Page"]);
+    let ty: Type = syn::parse_str("Listing").unwrap();
+    let parameters =
+        parse_query_struct_to_parameters(&ty, &known_schemas, &struct_definitions).unwrap();
+    let schema = serde_json::to_value(&parameters[0].schema).unwrap();
+    assert!(schema.pointer("/properties/page").is_some(), "{schema}");
+    assert!(schema.pointer("/properties/title").is_none(), "{schema}");
+}

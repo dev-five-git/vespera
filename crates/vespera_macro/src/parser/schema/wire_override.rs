@@ -153,6 +153,28 @@ pub fn field_schema_ref(
     }
 }
 
+/// The Rust type [`field_schema_ref`] builds the schema of `field` on `side`
+/// from (`value_type`, else the field's own type or a documented codec's wire
+/// type). `None` when the field documents no type (`#[schema(any)]`, a codec of
+/// unknown shape).
+pub fn field_documented_type(
+    field: &syn::Field,
+    constraints: &SchemaConstraints,
+    side: SerdeSide,
+) -> Option<syn::Type> {
+    if let Some(value_type) = &constraints.value_type {
+        return Some(value_type.0.clone());
+    }
+    if constraints.is_any() {
+        return None;
+    }
+    match codec_wire(field, side) {
+        CodecWire::RustType => Some(field.ty.clone()),
+        CodecWire::Documented(ty) => Some(*ty),
+        CodecWire::Unknown => None,
+    }
+}
+
 /// What the custom serde codec of `field` documents on `side`.
 pub fn codec_wire(field: &syn::Field, side: SerdeSide) -> CodecWire {
     if !extract_field_codec(&field.attrs).custom_for(side) {
@@ -803,6 +825,26 @@ mod tests {
         insta::assert_snapshot!(
             name.to_string(),
             format!("{src} => {}", serde_json::to_string(&schema).unwrap())
+        );
+    }
+
+    /// R89-P0-L1: the type a field documents, as `field_schema_ref` reads it.
+    #[rstest]
+    #[case::value_type("#[schema(value_type = String)] x: Vec<u8>", Some("String"))]
+    #[case::any("#[schema(any)] x: u8", None)]
+    #[case::own_type("x: u8", Some("u8"))]
+    #[case::documented_codec(
+        "#[serde(with = \"chrono::serde::ts_seconds\")] x: DateTime<Utc>",
+        Some("i64")
+    )]
+    #[case::unknown_codec("#[serde(deserialize_with = \"f\")] x: u8", None)]
+    fn documented_type_of_a_field(#[case] src: &str, #[case] expected: Option<&str>) {
+        let field = field(src);
+        let constraints = extract_schema_constraints(&field.attrs);
+        let ty = field_documented_type(&field, &constraints, SerdeSide::Deserialize);
+        assert_eq!(
+            ty.map(|ty| ty.to_token_stream().to_string()).as_deref(),
+            expected
         );
     }
 }

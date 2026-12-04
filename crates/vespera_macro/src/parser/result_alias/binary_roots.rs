@@ -34,6 +34,10 @@ pub(super) fn own_source_files(src_dir: &Path) -> Vec<PathBuf> {
 /// therefore excluded from its own build (`CARGO_BIN_NAME` is not the package
 /// name). Reading the `[[bin]]` tables of `Cargo.toml` would lift it; no
 /// `Cargo.toml` parser is wired into this crate.
+///
+/// The other way round: in a binary build (`CARGO_BIN_NAME` set) `src/lib.rs`
+/// is the library crate's root, not a file of the binary, so it is excluded
+/// (R89-P1-L1). A library build keeps it.
 pub(super) fn is_other_binary_root(path: &Path, src_dir: &Path) -> bool {
     let names: Vec<&str> = path.strip_prefix(src_dir).map_or_else(
         |_| Vec::new(),
@@ -41,6 +45,7 @@ pub(super) fn is_other_binary_root(path: &Path, src_dir: &Path) -> bool {
     );
     let built = crate::env_access::var("CARGO_BIN_NAME").ok();
     match names.as_slice() {
+        ["lib.rs"] => built.is_some(),
         ["main.rs"] if src_dir.join("lib.rs").is_file() => {
             let package = crate::env_access::var("CARGO_PKG_NAME").ok();
             !(built.is_some() && built == package)
