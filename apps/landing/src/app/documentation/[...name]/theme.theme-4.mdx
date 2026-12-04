@@ -218,7 +218,7 @@ vespera.bridge:
   shutdown-timeout: 10s
 ```
 
-`VesperaBridge.shutdown(Duration)` stops the shared Tokio runtime once: new dispatches answer `503` at once, in-flight dispatches of every mode are drained for up to the timeout, a pending `ASYNC` dispatch completes with `503`, and cron jobs stop. It cannot be undone in the same process. `shutdown-on-close` only acts when the autoconfiguration loaded the library itself through `library-name`; a library you initialised yourself is never shut down by Spring.
+`VesperaBridge.shutdown(Duration)` stops the shared Tokio runtime once: new dispatches answer `503` at once, in-flight dispatches of every mode are drained for up to the timeout, and cron jobs stop. An `ASYNC` dispatch still running when that timeout ends is dropped and completes with `503`. It cannot be undone in the same process. `shutdown-on-close` only acts when the autoconfiguration loaded the library itself through `library-name`; a library you initialised yourself is never shut down by Spring.
 
 A JVM loads a native library through one class loader only and never unloads it, so a redeployed web app cannot load it again. On servlet containers that redeploy or host several apps, put `vespera-bridge` and the library in the container's shared lib (e.g. Tomcat `$CATALINA_BASE/lib`) or run one deployment per JVM.
 
