@@ -75,28 +75,54 @@ export function ContainerAnimator({
   }, [setIsOpen, isOpen])
 
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.setProperty('overflow', 'hidden')
-    } else {
+    if (!isOpen) {
+      document.body.style.removeProperty('overflow')
+      return
+    }
+    document.body.style.setProperty('overflow', 'hidden')
+    // Unmounting while open must not leave the page scroll locked.
+    return () => {
       document.body.style.removeProperty('overflow')
     }
   }, [isOpen])
+
+  // Element.checkVisibility is missing in older browsers (Safari < 17.4,
+  // Firefox < 106); fall back to "has at least one client rect".
+  const isVisible = (node: HTMLDivElement | null) => {
+    if (!node) return false
+    if (typeof node.checkVisibility === 'function') {
+      return node.checkVisibility()
+    }
+    return node.getClientRects().length > 0
+  }
 
   return (
     render && (
       <Box
         ref={(node) => {
+          // A callback ref that returns a cleanup stops React from calling it
+          // with null on unmount, so the cleanup has to forward the detach
+          // itself: to refProp's own cleanup, or to refProp(null) when it has
+          // none (what React would have done).
+          let propCleanup: (() => void) | void = undefined
           if (refProp) {
             if (typeof refProp === 'function') {
-              refProp(node)
+              propCleanup = refProp(node)
             } else {
               refProp.current = node
             }
           }
-          if (!node?.checkVisibility()) return () => {}
-          ref.current = node
+          const visible = isVisible(node)
+          if (visible) ref.current = node
           return () => {
-            ref.current = null
+            if (typeof propCleanup === 'function') {
+              propCleanup()
+            } else if (typeof refProp === 'function') {
+              refProp(null)
+            } else if (refProp) {
+              refProp.current = null
+            }
+            if (visible) ref.current = null
           }
         }}
         animationDuration="0.3s"

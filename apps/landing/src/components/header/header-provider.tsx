@@ -21,9 +21,12 @@ export function useHeader() {
   return context
 }
 
-// The header band is 68px tall; the observer watches the strip of viewport
-// below it. That margin depends on the viewport height, so the observer is
-// rebuilt whenever the height changes.
+// The header band is 68px tall. The observer's root is therefore a zero-height
+// line at y = HEADER_HEIGHT (the header band's bottom edge): the top margin
+// insets the root by the header height, and the bottom margin insets it from
+// the bottom of the viewport up to that same line. A sentinel counts as
+// intersecting when it crosses that line. The bottom margin depends on the
+// viewport height, so the observer is rebuilt whenever the height changes.
 const HEADER_HEIGHT = 68
 
 export function HeaderProvider({ children }: { children: React.ReactNode }) {
@@ -47,6 +50,10 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
   // sentinels just observe and unobserve their own nodes.
   const intersectionObserver = useMemo(() => {
     if (viewportHeight === null) return null
+    // A viewport shorter than the header would make the bottom margin negative,
+    // which the IntersectionObserver constructor rejects (it throws a SyntaxError
+    // during render), so clamp it at zero.
+    const bottomInset = Math.max(viewportHeight - HEADER_HEIGHT, 0)
     return new IntersectionObserver(
       (entries) => {
         entries.some((entry) => entry.isIntersecting)
@@ -54,7 +61,7 @@ export function HeaderProvider({ children }: { children: React.ReactNode }) {
           : setIsSentinelVisible(false)
       },
       {
-        rootMargin: `-${HEADER_HEIGHT}px 0px -${viewportHeight - HEADER_HEIGHT}px 0px`,
+        rootMargin: `-${HEADER_HEIGHT}px 0px -${bottomInset}px 0px`,
       },
     )
   }, [viewportHeight])

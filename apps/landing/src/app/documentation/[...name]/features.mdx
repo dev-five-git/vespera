@@ -87,7 +87,7 @@ pub async fn reindex() {}
 
 ### Where Jobs Run
 
-- **Started once per process.** Each `vespera!` invocation starts its jobs once, no matter how many times its router factory runs (tests, `jni_app!`, several `serve` calls).
+- **Started once per process.** Each job starts once, however many `vespera!` invocations name it or however many times its router factory runs (tests, `jni_app!`, several `serve` calls): jobs are claimed by crate and job name.
 - **Where jobs run:** on the current Tokio runtime when there is one; in a JNI library loaded by the JVM, on the shared JNI runtime (they honour `configureRuntime` and stop when `VesperaBridge.shutdown(...)` shuts it down); otherwise on a dedicated `vespera-cron` background thread, such as in a plain `#[test]`.
 
 ### Requirements

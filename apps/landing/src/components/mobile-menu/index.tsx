@@ -56,17 +56,25 @@ export function MobileMenu() {
                 ),
               )}
             </VStack>
-            <Flex
-              alignItems="center"
-              borderRadius="$spacingSpacing08"
-              px="20px"
-              py="$spacingSpacing12"
-              w="100%"
+            {/* aria-label "side menu" makes SideMenuClickDetector close the
+                sheet when this link navigates, as it does for the side menu. */}
+            <Link
+              aria-label="side menu"
+              className={css({ display: 'contents' })}
+              href="/about-us"
             >
-              <Text color="$title" flex="1" typography="buttonSm">
-                About us
-              </Text>
-            </Flex>
+              <Flex
+                alignItems="center"
+                borderRadius="$spacingSpacing08"
+                px="20px"
+                py="$spacingSpacing12"
+                w="100%"
+              >
+                <Text color="$title" flex="1" typography="buttonSm">
+                  About us
+                </Text>
+              </Flex>
+            </Link>
           </VStack>
           <Flex alignItems="center">
             <Link

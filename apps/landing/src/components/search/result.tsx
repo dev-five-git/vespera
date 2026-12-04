@@ -8,6 +8,12 @@ import { MarkdownParser } from '../markdown-parser'
 import { splitByQuery } from './highlight'
 import { useSearchContext } from './provider'
 
+type Hit = {
+  title: string
+  text: string
+  url: string
+}
+
 export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
   const { debouncedValue: query, insideClickRefs } = useSearchContext()
   const inputRef = Array.from(insideClickRefs.current).find(
@@ -18,41 +24,31 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
     ? inputRect.left - inputRect.width + 16 + 'px'
     : '50%'
 
-  const [data, setData] = useState<
-    {
-      title: string
-      text: string
-      url: string
-    }[]
-  >()
+  // Hits are stored with the query they answer, so hits for an older query
+  // are never shown for the current one.
+  const [result, setResult] = useState<{ query: string; hits: Hit[] }>()
+  const hits = result?.query === query ? result.hits : undefined
   useEffect(() => {
     if (!query) return
     // A response for an older query must not overwrite the newer one.
     let active = true
     fetch('/search.json')
       .then((response) => response.json())
-      .then(
-        (
-          data: {
-            title: string
-            text: string
-            url: string
-          }[],
-        ) => {
-          if (!active) return
-          setData(
-            data
-              .filter(Boolean)
-              .filter(
-                (item) =>
-                  item.title.toLowerCase().includes(query.toLowerCase()) ||
-                  item.text.toLowerCase().includes(query.toLowerCase()),
-              ),
-          )
-        },
-      )
+      .then((data: Hit[]) => {
+        if (!active) return
+        setResult({
+          query,
+          hits: data
+            .filter(Boolean)
+            .filter(
+              (item) =>
+                item.title.toLowerCase().includes(query.toLowerCase()) ||
+                item.text.toLowerCase().includes(query.toLowerCase()),
+            ),
+        })
+      })
       .catch(() => {
-        if (active) setData([])
+        if (active) setResult({ query, hits: [] })
       })
     return () => {
       active = false
@@ -92,9 +88,15 @@ export function Result(props: Omit<ComponentProps<typeof VStack>, 'children'>) {
         }}
         w={[null, null, null, '468px']}
       >
-        {data?.length ? (
+        {hits === undefined ? (
+          <Center py="40px">
+            <Text color="$caption" textAlign="center" typography="caption">
+              Searching...
+            </Text>
+          </Center>
+        ) : hits.length ? (
           <VStack gap="16px">
-            {data.map((item, i) => (
+            {hits.map((item, i) => (
               <Link
                 key={item.url + i}
                 className={css({ display: 'contents' })}

@@ -80,7 +80,7 @@ pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
     </TableRow>
     <TableRow>
       <TableCell>Field `#[serde(with / serialize_with / deserialize_with)]` without `value_type`</TableCell>
-      <TableCell>Responses (`with` / `serialize_with`): `{}` (any value) with a description. Requests: the field's Rust type, like any other field (add `value_type` when the custom function reads another shape)</TableCell>
+      <TableCell>Compile error on the `#[serde(..)]` attribute, unless the codec is well-known (`chrono::serde::ts_*` integers, `time::serde::rfc3339` / `iso8601` / `timestamp`, `humantime_serde` strings, `serde_with::rust::display_fromstr` strings, `serde_bytes` integer arrays; their `_option` / `::option` variants too) or the field type is a string (`String`, `&str`, `Cow<str>`, `Box<str>`, `Arc<str>`, or an `Option` of one). The codec's documented shape is used on each side it applies to. Otherwise add `value_type` (for example `value_type = String`)</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>Container `#[serde(into = "T")]`</TableCell>
