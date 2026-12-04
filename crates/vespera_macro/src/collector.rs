@@ -399,9 +399,10 @@ fn production_twin_routes(
 ///
 /// The candidates are the non-test-only `#[route]` fns of the name. The one
 /// with the stored method and signature is the twin; without one, a sole
-/// candidate is. Several candidates with neither are feature-gated production
-/// alternatives this build cannot tell apart: nothing is documented for them
-/// (a known gap, see the changepack note).
+/// candidate is, unless its own cfg gates it outside every production build
+/// (a feature or a platform: this build may not compile it). Several candidates
+/// with neither are feature-gated production alternatives this build cannot tell
+/// apart: nothing is documented for them (a known gap, see the changepack note).
 fn production_route(
     file_ast: &syn::File,
     file: &Path,
@@ -430,7 +431,9 @@ fn production_route(
     let index = candidates
         .iter()
         .position(|(_, _, exact)| *exact)
-        .or_else(|| (candidates.len() == 1).then_some(0))?;
+        .or_else(|| {
+            (candidates.len() == 1 && own_cfg_is_production(candidates[0].0)).then_some(0)
+        })?;
     let (fn_item, route_info, _) = candidates.swap_remove(index);
     let route_path = build_route_path(base_path, route_info.path.as_deref());
     Some(parsed_route_metadata(
@@ -447,6 +450,13 @@ fn production_route(
 fn has_production_twin(defs: &[test_scope::FnDefinition], stored: &StoredRouteInfo) -> bool {
     let name = stored.fn_name.trim_start_matches("r#");
     defs.iter().any(|def| !def.test_only && def.name == name)
+}
+
+/// Whether the fn `item` is compiled in every production build by its own
+/// attributes: no `cfg` at all, or one `only_outside_test` accepts.
+fn own_cfg_is_production(item: &syn::ItemFn) -> bool {
+    let cfg = module_scope::cfg_predicates(&item.attrs);
+    cfg.is_empty() || only_outside_test(&cfg)
 }
 
 /// Whether `cfg` (the predicates gating one route, its module chain's and its

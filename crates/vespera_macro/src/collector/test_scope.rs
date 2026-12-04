@@ -823,6 +823,8 @@ impl<'ast> syn::visit::Visit<'ast> for GatedCollector<'_> {
     fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
         let attrs: &[syn::Attribute] = match item {
             syn::TraitItem::Fn(item) => &item.attrs,
+            syn::TraitItem::Const(item) => &item.attrs,
+            syn::TraitItem::Macro(item) => &item.attrs,
             _ => &[],
         };
         self.scoped(attrs, item, |this| syn::visit::visit_trait_item(this, item));

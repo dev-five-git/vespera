@@ -70,10 +70,20 @@ pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Op
     let mut resolved = path.clone();
     resolved.segments = target
         .split("::")
-        .map(|part| syn::PathSegment::from(syn::Ident::new(part, span)))
+        .map(|part| syn::PathSegment::from(target_ident(part, span)))
         .chain(segments.iter().skip(1).cloned())
         .collect();
     Some(resolved)
+}
+
+/// The identifier of one `::`-separated part of an alias target. A raw use
+/// segment (`use std::r#try as t`) is stored with its `r#` prefix, which
+/// `Ident::new` rejects (a panic in the derive), so it is a raw identifier.
+fn target_ident(part: &str, span: proc_macro2::Span) -> syn::Ident {
+    part.strip_prefix("r#").map_or_else(
+        || syn::Ident::new(part, span),
+        |raw| syn::Ident::new_raw(raw, span),
+    )
 }
 
 /// `path` with its root replaced by the crate a call-site alias names, as
@@ -99,6 +109,13 @@ struct AliasRewriter<'a>(&'a [(String, String)]);
 impl VisitMut for AliasRewriter<'_> {
     fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
         if let Some(resolved) = resolve_root(&type_path.path, self.0) {
+            // `<T as sj::Tr>::X`: `position` counts the trait path's segments, so
+            // a root that grew into more segments moves it along (never shrinks:
+            // a target has at least one segment).
+            let grown = resolved.segments.len() - type_path.path.segments.len();
+            if let Some(qself) = type_path.qself.as_mut() {
+                qself.position += grown;
+            }
             type_path.path = resolved;
         }
         visit_mut::visit_type_path_mut(self, type_path);
@@ -474,6 +491,32 @@ mod tests {
             .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
             .collect();
         assert_eq!(crate_aliases_of(src), expected, "{src}");
+    }
+
+    /// A raw-ident use segment (`use std::r#try as t`) is stored as `r#try`
+    /// in the alias target: the rewrite names the raw identifier instead of
+    /// panicking in `Ident::new` (round-85 MR4-L2).
+    #[test]
+    fn resolve_names_a_raw_ident_segment_of_an_alias_target() {
+        let aliases = aliased(&[("t", "std::r#try")]);
+        let resolved = through_crate_alias(&parse_ty("t::Foo"), &aliases);
+        assert_eq!(
+            quote::quote!(#resolved).to_string().replace(' ', ""),
+            "std::r#try::Foo"
+        );
+    }
+
+    /// The qualified self's `position` follows the root it sits in: in
+    /// `<T as sj::Tr>::X` the trait path is `sj::Tr`, which grows to
+    /// `vespera::serde_json::Tr`, so `as` must still bound the whole trait path
+    /// (round-85 MR4-L2 nit).
+    #[test]
+    fn alias_rewrite_moves_the_qualified_self_position_with_a_grown_root() {
+        let mut ty = parse_ty("<T as sj::Tr>::X");
+        let aliases = vec![("sj".to_string(), "vespera::serde_json".to_string())];
+        AliasRewriter(&aliases).visit_type_mut(&mut ty);
+        let out = quote::quote!(#ty).to_string();
+        assert!(out.contains("as vespera :: serde_json :: Tr >"), "{out}");
     }
 
     /// Every aliased root the stored derive text names is rewritten: a type

@@ -71,3 +71,35 @@ fn ungated_twin_helper_file_keeps_the_first_declared_name() {
         .collect();
     assert_eq!(modules, ["routes::shared_alias"]);
 }
+
+/// A feature-gated fn is no production twin of a stored `#[cfg(test)]` route
+/// when it is the sole candidate: this build may not compile it, so the
+/// document must not list a route the plain build does not have (round-85
+/// MR0-L1).
+#[test]
+fn feature_gated_sole_candidate_is_not_the_production_twin() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = temp_dir.path().join("ping.rs");
+    fs::write(
+        &file,
+        "#[cfg(test)]\n\
+         #[route(get, path = \"/x\")]\n\
+         pub async fn ping() {}\n\
+         #[cfg(feature = \"extra\")]\n\
+         #[route(get, path = \"/x\")]\n\
+         pub async fn ping() {}\n",
+    )
+    .expect("Failed to write temp file");
+    crate::schema_macro::file_cache::bump_epoch();
+    let stored = StoredRouteInfo {
+        fn_name: "ping".to_string(),
+        method: Some("get".to_string()),
+        file_path: Some(file.display().to_string()),
+        own_test_only: true,
+        ..Default::default()
+    };
+
+    let (metadata, _) = collect_metadata(temp_dir.path(), "routes", &[stored]).unwrap();
+
+    assert!(metadata.documented_twins.is_empty());
+}

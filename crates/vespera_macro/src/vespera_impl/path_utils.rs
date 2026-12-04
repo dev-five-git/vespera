@@ -688,7 +688,12 @@ mod tests {
             resolve_against(None, Path::new("openapi.json")),
             Path::new("openapi.json")
         );
-        assert!(resolve_manifest_relative("openapi.json").ends_with("openapi.json"));
+        let manifest = TempDir::new().expect("Failed to create temp dir");
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", manifest.path());
+        assert_eq!(
+            resolve_manifest_relative("openapi.json"),
+            manifest.path().join("openapi.json")
+        );
     }
 
     #[test]
