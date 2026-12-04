@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::path_utils::{current_crate_tag, find_target_dir};
+use super::stable_hash::{feed_opt_str, feed_str, feed_strs};
 
 /// Current cache format. Bump when the on-disk layout changes —
 /// old caches deserialize with `cache_format: 0` (serde default) and
@@ -362,28 +363,46 @@ pub(super) fn hash_invocation_settings(
     processed: &ProcessedVesperaInput,
     hasher: &mut impl Hasher,
 ) {
-    processed.folder_name.hash(hasher);
-    processed.title.hash(hasher);
-    processed.version.hash(hasher);
-    processed.info.hash(hasher);
-    processed.docs_url.hash(hasher);
-    processed.redoc_url.hash(hasher);
-    processed.spec_url.hash(hasher);
-    processed.openapi_file_names.hash(hasher);
+    feed_str(hasher, &processed.folder_name);
+    feed_opt_str(hasher, processed.title.as_deref());
+    feed_opt_str(hasher, processed.version.as_deref());
+    // `InfoArgs` fields in declaration order (the bytes its derived `Hash`
+    // would feed, written here so every string comes from `stable_hash`).
+    let info = &processed.info;
+    for field in [
+        &info.description,
+        &info.summary,
+        &info.terms_of_service,
+        &info.contact_name,
+        &info.contact_url,
+        &info.contact_email,
+        &info.license,
+        &info.license_name,
+        &info.license_url,
+    ] {
+        feed_opt_str(hasher, field.as_deref());
+    }
+    feed_opt_str(hasher, processed.docs_url.as_deref());
+    feed_opt_str(hasher, processed.redoc_url.as_deref());
+    feed_opt_str(hasher, processed.spec_url.as_deref());
+    feed_strs(
+        hasher,
+        processed.openapi_file_names.iter().map(String::as_str),
+    );
     match &processed.servers {
-        None => "servers:none".hash(hasher),
+        None => feed_str(hasher, "servers:none"),
         Some(servers) => {
-            "servers:some".hash(hasher);
-            servers.len().hash(hasher);
+            feed_str(hasher, "servers:some");
+            hasher.write_usize(servers.len());
             for s in servers {
-                s.url.hash(hasher);
-                s.description.hash(hasher);
+                feed_str(hasher, &s.url);
+                feed_opt_str(hasher, s.description.as_deref());
             }
         }
     }
     if let Some(ref schemes) = processed.security_schemes {
         for (name, scheme) in schemes {
-            name.hash(hasher);
+            feed_str(hasher, name);
             // Hash a STABLE serialized representation of the whole scheme
             // rather than a hand-picked field subset.  The previous list
             // omitted `flows` and `open_id_connect_url`, so changing only an
@@ -399,37 +418,49 @@ pub(super) fn hash_invocation_settings(
         }
     }
     match &processed.security {
-        None => "security:none".hash(hasher),
+        None => feed_str(hasher, "security:none"),
         Some(security) => {
-            "security:some".hash(hasher);
-            security.len().hash(hasher);
+            feed_str(hasher, "security:some");
+            hasher.write_usize(security.len());
             // Hash each requirement's scheme names AND scopes (BTreeMap →
             // sorted, deterministic). Scopes alone changing (`oauth2:
             // ["read"]` → `["read", "write"]`) must invalidate the cache.
             for requirement in security {
-                requirement.len().hash(hasher);
+                hasher.write_usize(requirement.len());
                 for (name, scopes) in requirement {
-                    name.hash(hasher);
-                    scopes.hash(hasher);
+                    feed_str(hasher, name);
+                    feed_strs(hasher, scopes.iter().map(String::as_str));
                 }
             }
         }
     }
     // Declaration order is part of the output (`tags[]` order), so it is
-    // hashed as declared.
-    processed.tag_descriptions.hash(hasher);
+    // hashed as declared. `None` / `Some` tag as `Option` does (`0` / `1`).
+    match &processed.tag_descriptions {
+        None => hasher.write_usize(0),
+        Some(tags) => {
+            hasher.write_usize(1);
+            hasher.write_usize(tags.len());
+            for (name, description) in tags {
+                feed_str(hasher, name);
+                feed_opt_str(hasher, description.as_deref());
+            }
+        }
+    }
     for merge_path in &processed.merge {
-        quote!(#merge_path).to_string().hash(hasher);
+        feed_str(hasher, &quote!(#merge_path).to_string());
     }
 }
 
 /// Hashes one complete security scheme, preserving the stable serialization
 /// fallback while taking the destination hasher explicitly for loop reuse.
 fn hash_security_scheme(scheme: &SecurityScheme, hasher: &mut impl Hasher) {
-    serde_json::to_string(scheme)
-        .as_deref()
-        .unwrap_or("scheme:unserializable")
-        .hash(hasher);
+    feed_str(
+        hasher,
+        serde_json::to_string(scheme)
+            .as_deref()
+            .unwrap_or("scheme:unserializable"),
+    );
 }
 
 /// Compute a deterministic hash for `export_app!` inputs. It names the export
@@ -437,10 +468,10 @@ fn hash_security_scheme(scheme: &SecurityScheme, hasher: &mut impl Hasher) {
 /// toolchain upgrade must not orphan the cache (R57-MR6-L1).
 pub(super) fn compute_export_config_hash(app_name: &str, folder_name: &str, prefix: &str) -> u64 {
     let mut hasher = super::stable_hash::StableHasher::new();
-    "export_app:v1".hash(&mut hasher);
-    app_name.hash(&mut hasher);
-    folder_name.hash(&mut hasher);
-    prefix.hash(&mut hasher);
+    feed_str(&mut hasher, "export_app:v1");
+    feed_str(&mut hasher, app_name);
+    feed_str(&mut hasher, folder_name);
+    feed_str(&mut hasher, prefix);
     hasher.finish()
 }
 
