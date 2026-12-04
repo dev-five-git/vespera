@@ -827,11 +827,19 @@ pub(super) fn assemble(
                     || parts.required.iter().any(|key| pinned.contains(key)));
         match part {
             FlatPart::Opaque(member) => {
+                // serde has taken an earlier member's keys from the buffer before
+                // this enum reads it (R85-P3-1), so they shadow its variants like
+                // an own field's keys do.
+                let shadowed: BTreeSet<String> = if request {
+                    pinned.union(&taken_before).cloned().collect()
+                } else {
+                    pinned.clone()
+                };
                 open |= opaque_member(
                     &mut own,
                     member,
                     &later_keys.required,
-                    &pinned,
+                    &shadowed,
                     deny_unknown_fields,
                 );
             }

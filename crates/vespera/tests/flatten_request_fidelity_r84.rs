@@ -3,8 +3,8 @@
 //! versus later takers (R84-P3-M3) and taker-before-enum strictness (R84-P3-M4)
 //! are built on. Each case runs serde_json on a body and asserts the outcome the
 //! request schema documents (the schema side is pinned structurally by the unit
-//! tests in `vespera_macro`'s `struct_schema/flatten/tests_leaving.rs` and
-//! `tests_shadow`): a body the schema accepts is one serde accepts, and the
+//! tests in `vespera_macro`'s `struct_schema/flatten/tests_leaving.rs` and the
+//! inline tests of `struct_schema/flatten/shadow.rs`): a body the schema accepts is one serde accepts, and the
 //! other way round for the refused ones.
 
 use serde::Deserialize;
