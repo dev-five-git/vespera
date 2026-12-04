@@ -179,7 +179,7 @@ pub async fn me(principal: Principal) -> String { // 401 when anonymous
 Spring WebFlux applications (`spring-boot-starter-webflux`, reactor-netty) get a non-blocking proxy from the same JAR instead of `VesperaProxyController`: `VesperaBridgeReactiveAutoConfiguration` activates only for `REACTIVE` web applications, so an app gets exactly one of the two proxies. WebFlux and Reactor are compile-only dependencies of the bridge. Initialisation is the same (`VesperaBridge.init(...)` or `library-name`).
 
 - Requests go through `dispatchAsync`, so a Netty event loop never blocks. The request body is aggregated (capped by `max-buffered-request-bytes`, `413`); a client disconnect cancels the native task.
-- A request whose `Accept` asks for `text/event-stream` or NDJSON is streamed on a dedicated, bounded `VesperaStreamingExecutor` — one thread per stream:
+- A request whose `Accept` names `text/event-stream`, `application/x-ndjson` or `application/stream+json` (non-zero q) is streamed on a dedicated, bounded `VesperaStreamingExecutor` — one thread per stream:
 
   ```yaml
   vespera.bridge.reactive-streaming:

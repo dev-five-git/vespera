@@ -19,7 +19,7 @@ const STATS: Stat[] = [
     value: '2,930',
     unit: 'ns/op',
     label: 'Sync dispatch',
-    detail: 'Length-prefixed binary wire, no JSON envelope',
+    detail: 'Length-prefixed wire: small JSON header, raw body bytes',
   },
   {
     value: '14,458.3',
@@ -51,7 +51,7 @@ export function Performance() {
           </Text>
           <Text color="$text" typography="body">
             Vespera embeds your Axum router inside the JVM via JNI — zero TCP,
-            zero JSON envelope, raw bytes end-to-end. Numbers below are measured
+            no base64, raw body bytes end-to-end. Numbers below are measured
             through the real JNI boundary on AMD Ryzen 9 9950X, JDK 21.
           </Text>
         </VStack>

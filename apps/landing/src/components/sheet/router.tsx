@@ -79,6 +79,9 @@ function RouteTrigger({
   name: string
 }) {
   const { route, setRoute } = useSheetRouter()
+  // Taken out of the spread so a caller's onClick is composed with the route
+  // toggle instead of replacing it.
+  const { onClick: propOnClick, ...rest } = props
 
   if (asChild) {
     const child = isValidElement<SheetClickableProps>(children)
@@ -86,7 +89,6 @@ function RouteTrigger({
       : null
     if (!child) return null
     const childOnClick = child.props.onClick
-    const { onClick: propOnClick, ...rest } = props
     // The child's own onClick (and one passed to the trigger) keep running
     // alongside the route toggle.
     return cloneElement(child, {
@@ -103,10 +105,13 @@ function RouteTrigger({
     <Button
       bg="transparent"
       border="none"
-      onClick={() => setRoute(route === name ? null : name)}
       p="0"
       styleOrder={1}
-      {...props}
+      {...rest}
+      onClick={(e) => {
+        propOnClick?.(e)
+        setRoute(route === name ? null : name)
+      }}
     >
       {children}
     </Button>

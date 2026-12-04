@@ -8,7 +8,8 @@ import { useSearchContext } from './provider'
 export function Dimmer(props: ComponentProps<typeof BaseDimmer>) {
   const { dimmed } = useSearchContext()
   const { route } = useSheetRouter()
-  return <BaseDimmer dimmed={dimmed || route === 'search'} {...props} />
+  // `dimmed` comes last so a caller cannot override the search state.
+  return <BaseDimmer {...props} dimmed={dimmed || route === 'search'} />
 }
 
 export { Dimmer as SearchDimmer }

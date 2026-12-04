@@ -57,6 +57,8 @@ export function TableOfContentsProvider({
 
   const highlightedContent = intersectingContents[0] ?? null
 
+  // An observer replaced by a navigation can still have callbacks queued; those
+  // entries carry the old pathname, so the render-time filters drop them.
   const io = useMemo(() => {
     if (typeof window === 'undefined') return null
     return new IntersectionObserver((entries) => {
@@ -89,6 +91,13 @@ export function TableOfContentsProvider({
 
   useEffect(() => {
     if (!io) return
+    return () => {
+      io.disconnect()
+    }
+  }, [io])
+
+  useEffect(() => {
+    if (!io) return
     const elements = document.querySelectorAll(
       '.markdown-body h2, .markdown-body h3, .markdown-body h4, .markdown-body h5, .markdown-body h6',
     )
@@ -105,10 +114,17 @@ export function TableOfContentsProvider({
     }
   }, [io, pathname])
 
+  // Entries from an earlier page can linger until their elements unmount, so
+  // the list shown is filtered to the current pathname at render.
+  const pageContents = useMemo(
+    () => contents.filter((content) => content.pathname === pathname),
+    [contents, pathname],
+  )
+
   return (
     <TableOfContentsContext.Provider
       value={{
-        contents,
+        contents: pageContents,
         setContents,
         highlightedContent,
         intersectionObserver: io,

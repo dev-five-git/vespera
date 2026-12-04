@@ -81,6 +81,9 @@ export function SheetTrigger({
   ...props
 }: ComponentProps<typeof Button> & { asChild?: boolean }) {
   const { setIsOpen } = useSheet()
+  // Taken out of the spread so a caller's onClick is composed with the toggle
+  // instead of replacing it.
+  const { onClick: propOnClick, ...rest } = props
 
   if (asChild) {
     const child = isValidElement<SheetClickableProps>(children)
@@ -88,7 +91,6 @@ export function SheetTrigger({
       : null
     if (!child) return null
     const childOnClick = child.props.onClick
-    const { onClick: propOnClick, ...rest } = props
     // The child's own onClick (and one passed to the trigger) keep running
     // alongside the toggle.
     return cloneElement(child, {
@@ -105,10 +107,13 @@ export function SheetTrigger({
     <Button
       bg="transparent"
       border="none"
-      onClick={() => setIsOpen((prev) => !prev)}
       p="0"
       styleOrder={1}
-      {...props}
+      {...rest}
+      onClick={(e) => {
+        propOnClick?.(e)
+        setIsOpen((prev) => !prev)
+      }}
     >
       {children}
     </Button>

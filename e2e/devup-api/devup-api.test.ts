@@ -4,7 +4,7 @@
 // `@devup-api/fetch` builds from the same document (stubbed `fetch`).
 import { join } from 'node:path'
 
-import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'bun:test'
 
 import { generate } from './generate'
 
@@ -34,9 +34,16 @@ afterAll(() => {
   globalThis.fetch = realFetch
 })
 
-function lastRequest(): Request {
-  const req = sent.at(-1)
-  if (!req) throw new Error('no request sent')
+beforeEach(() => {
+  sent.length = 0
+})
+
+function takeRequest(): Request {
+  // Exactly one request per call: a call that sends nothing fails here instead
+  // of being checked against an earlier test's request.
+  expect(sent).toHaveLength(1)
+  const req = sent[0]
+  sent.length = 0
   return req
 }
 
@@ -60,18 +67,18 @@ describe('devup-api client generated from examples/axum-example/openapi.json', (
   it('fills path params by operationId', async () => {
     const api = createApi('http://vespera.test')
     await api.get('getMemo', { params: { id: 42 } })
-    const req = lastRequest()
+    const req = takeRequest()
     expect(req.method).toBe('GET')
     expect(req.url).toBe('http://vespera.test/memos/42')
 
     await api.get('itemByPath', { params: { itemId: 7, slug: 'a b' } })
-    expect(lastRequest().url).toBe('http://vespera.test/shapes/items/7/a%20b')
+    expect(takeRequest().url).toBe('http://vespera.test/shapes/items/7/a%20b')
   })
 
   it('repeats array query params (style: form, explode: true)', async () => {
     const api = createApi('http://vespera.test')
     await api.get('search', { query: { q: 'rust', tags: ['a', 'b'] } })
-    expect(lastRequest().url).toBe(
+    expect(takeRequest().url).toBe(
       'http://vespera.test/shapes/search?q=rust&tags=a&tags=b',
     )
   })
@@ -81,7 +88,7 @@ describe('devup-api client generated from examples/axum-example/openapi.json', (
     await api.post('createUuidItem', {
       body: { name: 'widget', tags: ['x'], externalRef: null },
     })
-    const req = lastRequest()
+    const req = takeRequest()
     expect(req.method).toBe('POST')
     expect(req.url).toBe('http://vespera.test/uuid-items')
     expect(req.headers.get('content-type')).toBe('application/json')
@@ -95,7 +102,7 @@ describe('devup-api client generated from examples/axum-example/openapi.json', (
   it('sends a urlencoded form body', async () => {
     const api = createApi('http://vespera.test')
     await api.post('subscribe', { body: { name: 'n', email: 'e@x.io' } })
-    const req = lastRequest()
+    const req = takeRequest()
     expect(req.headers.get('content-type')).toStartWith(
       'application/x-www-form-urlencoded',
     )
@@ -110,7 +117,7 @@ describe('devup-api client generated from examples/axum-example/openapi.json', (
         document: new File(['%PDF'], 'a.pdf', { type: 'application/pdf' }),
       },
     })
-    const req = lastRequest()
+    const req = takeRequest()
     expect(req.url).toBe('http://vespera.test/typed-form')
     expect(req.headers.get('content-type')).toStartWith('multipart/form-data')
     const form = await req.formData()

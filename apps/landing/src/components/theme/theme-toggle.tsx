@@ -3,7 +3,10 @@
 import { Button, setTheme, useTheme } from '@devup-ui/react'
 import { ComponentProps } from 'react'
 
-export function ThemeToggle(props: ComponentProps<typeof Button>) {
+export function ThemeToggle({
+  onClick: propOnClick,
+  ...props
+}: ComponentProps<typeof Button>) {
   const theme = useTheme() as 'light' | 'dark' | null
   return (
     <Button
@@ -11,7 +14,8 @@ export function ThemeToggle(props: ComponentProps<typeof Button>) {
       bg="transparent"
       border="none"
       cursor="pointer"
-      onClick={() => {
+      onClick={(e) => {
+        propOnClick?.(e)
         const next = theme === 'light' ? 'dark' : 'light'
         // The theme swap replaces this button (LightThemeBoundary renders the
         // other icon). Swapping it synchronously would detach the target before

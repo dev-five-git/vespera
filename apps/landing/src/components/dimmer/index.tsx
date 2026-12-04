@@ -24,6 +24,7 @@ export const brighten = keyframes({
 export function Dimmer({
   dimmed = false,
   className,
+  onAnimationEnd: propOnAnimationEnd,
   ...props
 }: { dimmed?: boolean } & ComponentProps<typeof Box>) {
   const [innerDimmed, setInnerDimmed] = useState(false)
@@ -37,7 +38,10 @@ export function Dimmer({
         bg="#000000B2"
         className={clsx(innerDimmed && 'dimmed', className)}
         inset="0"
-        onAnimationEnd={() => setInnerDimmed(dimmed)}
+        onAnimationEnd={(event) => {
+          propOnAnimationEnd?.(event)
+          setInnerDimmed(dimmed)
+        }}
         pos="fixed"
         styleOrder={1}
         zIndex="90"
