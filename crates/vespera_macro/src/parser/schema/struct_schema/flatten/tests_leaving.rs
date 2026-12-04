@@ -565,4 +565,16 @@ fn later_member_sharing_an_earlier_enum_variant_key_is_merged() {
     let src = "struct Req { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaOpt }";
     let (request, _) = views(src);
     assert!(!request.to_string().contains("MetaOpt"), "{request}");
+    // The merged `tag` stays lenient: no `$ref`, no `{not: {}}` refusal.
+    let tag = request_property(src, "tag");
+    assert!(!tag.is_null(), "{request}");
+    let json = tag.to_string();
+    assert!(!json.contains("$ref"), "{json}");
+    assert!(!json.contains("\"not\""), "{json}");
+    // The enum's own `Tag` branch survives the merge.
+    let branch = enum_branches(src)
+        .into_iter()
+        .find(|branch| branch["properties"]["tag"].is_object())
+        .expect("the tag branch");
+    assert!(branch.get("anyOf").is_none(), "{branch}");
 }
