@@ -474,9 +474,10 @@ fn find_alias<'a>(
         // nothing. A named module (or the crate root) that declares a struct /
         // enum of that name holds the return type itself, so a same-named
         // alias elsewhere is unrelated.
-        if named.is_empty()
+        if (named.is_empty()
             && (matches!(qualifier, Qualifier::Super | Qualifier::Unresolved)
-                || scope.is_some_and(|scope| imported_nominal(name, qualifier, scope, src_dir)))
+                || scope.is_some_and(|scope| imported_nominal(name, qualifier, scope, src_dir))))
+            || imports::inline_super_nominal(name, qualifier, scope, src_dir)
         {
             return None;
         }
@@ -994,3 +995,6 @@ mod tests_raw_idents;
 
 #[cfg(test)]
 mod tests_result_arity;
+
+#[cfg(test)]
+mod tests_inline_super;

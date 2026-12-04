@@ -3,12 +3,13 @@
 //!
 //! `Query<T>` / `OptionalQuery<T>`, `Json<T>`, `Form<T>`, `TypedMultipart<T>`
 //! (also `TypedMultipartWithLimits<T, ..>`)
-//! and `Path<T>` only appear in the generated OpenAPI when `T` is known to
+//! and `Path<T>` describe `T` in the generated OpenAPI only when `T` is known to
 //! Vespera (i.e. it derives `Schema`).
 //! When `T` is a struct or enum that does **not** derive `Schema`, Vespera
-//! silently drops it — `Query<T>` yields no parameters and `Json<T>` falls back
-//! to an unconstrained `{}` (any value) schema — so the spec lies about the
-//! route.
+//! silently drops the body / query type: `Query<T>` yields no parameters and
+//! `Json<T>` falls back to an unconstrained `{}` (any value) schema. `Path<T>`
+//! is not dropped: each path segment falls back to a `string` placeholder
+//! instead of the real type. Either way the spec lies about the route.
 //!
 //! This pass turns that silent footgun into a hard compile error, scoped to the
 //! cases the macro can prove: a struct or enum **declared in the handler's own
