@@ -4,8 +4,13 @@
 //! are built on. Each case runs serde_json on a body and asserts the outcome the
 //! request schema documents (the schema side is pinned structurally by the unit
 //! tests in `vespera_macro`'s `struct_schema/flatten/tests_leaving.rs` and the
-//! inline tests of `struct_schema/flatten/shadow.rs`): a body the schema accepts is one serde accepts, and the
-//! other way round for the refused ones.
+//! inline tests of `struct_schema/flatten/shadow.rs`): a body the schema accepts
+//! is one serde accepts, and the other way round for the refused ones.
+//!
+//! The same rule for a LEAVING later member (its own flattened struct) that
+//! requires a key an earlier enum takes (R87-P3-L1) is pinned by
+//! `flatten_request_fidelity_r87.rs`, next to the own-field key sharing of
+//! R87-P3-M1.
 
 use serde::Deserialize;
 

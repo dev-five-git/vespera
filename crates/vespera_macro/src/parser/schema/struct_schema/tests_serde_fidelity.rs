@@ -714,3 +714,106 @@ fn request_schema_refuses_a_required_key_serde_never_gives() {
     );
     assert!(accepts(&optional, &shadow_body, &components), "{optional}");
 }
+
+/// R87-P3-M1 and R87-P3-L1 as bodies. A key an own field pins, or an earlier
+/// externally tagged enum lists, is merged into the object instead of referenced,
+/// so the request schema accepts exactly the bodies serde accepts (serde's side is
+/// pinned by `crates/vespera/tests/flatten_request_fidelity_r87.rs`). The `MetaTag`
+/// member is a LEAVING one (its own flattened `Audit`) that requires the enum's
+/// `tag`: the enum takes it first, so the body is refused.
+#[test]
+fn request_schema_matches_serde_for_a_key_an_own_field_or_enum_takes() {
+    let mut definitions = definitions();
+    for (name, def) in [
+        ("KindNum", "struct KindNum { kind: u8 }"),
+        ("KindOpt", "struct KindOpt { kind: Option<u8> }"),
+        (
+            "TagExt",
+            r#"enum TagExt { #[serde(rename = "tag")] Tag(u8), Other(String) }"#,
+        ),
+        ("MetaOpt", "struct MetaOpt { tag: Option<String> }"),
+        ("MetaU8", "struct MetaU8 { tag: u8 }"),
+        (
+            "MetaTag",
+            "struct MetaTag { tag: u8, #[serde(flatten)] audit: Audit }",
+        ),
+    ] {
+        definitions.insert(name.to_string(), def.to_string());
+    }
+    let names = [
+        "KindNum", "KindOpt", "TagExt", "MetaOpt", "MetaU8", "MetaTag",
+    ];
+    let mut known = known();
+    known.extend(names.map(str::to_string));
+    let render = |src: &str| -> serde_json::Value {
+        let item: syn::Item = syn::parse_str(src).unwrap();
+        let schema = with_request_view(|| match &item {
+            syn::Item::Struct(item) => parse_struct_to_schema(item, &known, &definitions),
+            syn::Item::Enum(item) => {
+                crate::parser::schema::enum_schema::parse_enum_to_schema(item, &known, &definitions)
+            }
+            _ => unreachable!("only structs and enums are defined here"),
+        });
+        serde_json::to_value(schema).unwrap()
+    };
+    let components: HashMap<String, serde_json::Value> = names
+        .into_iter()
+        .map(|name| (name.to_string(), render(&definitions[name])))
+        .collect();
+    // (request struct, body, whether serde accepts the body)
+    let cases = [
+        (
+            "struct Own { kind: String, #[serde(flatten)] num: KindNum }",
+            serde_json::json!({"kind": "x"}),
+            false,
+        ),
+        (
+            "#[serde(deny_unknown_fields)] struct Own { kind: String, #[serde(flatten)] num: KindNum }",
+            serde_json::json!({"kind": "x"}),
+            false,
+        ),
+        (
+            "struct Own { kind: String, #[serde(flatten)] opt: KindOpt }",
+            serde_json::json!({"kind": "x"}),
+            true,
+        ),
+        (
+            "struct Own { kind: String, #[serde(flatten)] opt: KindOpt }",
+            serde_json::json!({"kind": 5}),
+            false,
+        ),
+        (
+            "struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaOpt }",
+            serde_json::json!({"tag": 5}),
+            true,
+        ),
+        (
+            "struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaOpt }",
+            serde_json::json!({"tag": "x"}),
+            false,
+        ),
+        (
+            "struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaU8 }",
+            serde_json::json!({"tag": 5}),
+            false,
+        ),
+        (
+            "struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }",
+            serde_json::json!({"tag": 5}),
+            false,
+        ),
+        (
+            "#[serde(deny_unknown_fields)] struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }",
+            serde_json::json!({"tag": 5}),
+            false,
+        ),
+    ];
+    for (src, body, serde_accepts) in cases {
+        let schema = render(src);
+        assert_eq!(
+            accepts(&schema, &body, &components),
+            serde_accepts,
+            "{src} {body}: {schema}"
+        );
+    }
+}
