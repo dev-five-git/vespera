@@ -106,7 +106,7 @@ scheduler (24 carriers).
 - **`pollfirst` gets both**: pinned-call cost for the ready handler (`/health`:
   1.3 µs p50 at 1 caller; 6.1M ops/s at 64 and 1000 callers) and park-level
   throughput for the waiting one (`/diag/sleep/vtbench/1` 1000 threads: 71k ops/s,
-  bystander ~0.1 ms) for the waiting one.
+  bystander ~0.1 ms).
 - The `starved` bystander on the `/health` rows of `pinned` / `pollfirst` /
   `direct` is a property of the benchmark, not of JNI: 64+ virtual threads
   in a tight loop that never blocks never yield their carriers (virtual

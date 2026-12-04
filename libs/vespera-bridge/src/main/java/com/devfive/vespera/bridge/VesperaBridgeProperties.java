@@ -604,8 +604,13 @@ public class VesperaBridgeProperties {
         private Long maxStreamingRequestBytes;
 
         /**
-         * Buffered response-body cap in bytes ({@code 0} = unlimited). When this
-         * property is unset and {@code -Dvespera.limits.maxBufferedResponseBytes}
+         * Buffered response-body cap in bytes ({@code 0} = unlimited for the
+         * native cap only). {@code 0} here lifts the Rust-side cap and nothing
+         * else: the Spring proxy's own SYNC/ASYNC check still uses
+         * {@code vespera.bridge.max-buffered-response-bytes} (default 64 MiB),
+         * so that property must also be {@code 0} for unlimited buffered
+         * responses. When this property is unset and
+         * {@code -Dvespera.limits.maxBufferedResponseBytes}
          * and {@code VESPERA_MAX_BUFFERED_RESPONSE_BYTES} are both unset, Spring
          * forwards {@code vespera.bridge.max-buffered-response-bytes} (64 MiB)
          * instead, so the native 256 MiB default applies only outside Spring.
