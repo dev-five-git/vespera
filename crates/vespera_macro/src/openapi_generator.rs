@@ -241,8 +241,10 @@ pub fn try_generate_openapi_doc_with_metadata(
 /// that are not declared in `vespera!(security_schemes = [...])`, and scopes an
 /// `oauth2` scheme's flows do not declare.
 ///
-/// Only enforced when the app declares `security_schemes` at all — an app that
-/// relies on schemes supplied elsewhere (none declared here) is left alone.
+/// This is the caller's contract: the caller runs it only when the app declares
+/// `security_schemes` at all, so an app that relies on schemes supplied
+/// elsewhere (none declared here) is left alone. This function itself checks
+/// `schemes` unconditionally, even when it is empty.
 /// An undeclared name produces a security requirement that points at nothing,
 /// which OpenAPI tooling rejects and which silently disables auth in clients.
 ///
@@ -427,13 +429,14 @@ mod tests {
         BTreeMap::from([(name.to_string(), scopes.collect())])
     }
 
-    /// Route / top-level security names must exist in `security_schemes`
-    /// (only enforced when schemes are declared at all).
+    /// Route / top-level security names must exist in `security_schemes`.
+    /// Undeclared schemes make every name unknown (the caller skips the check
+    /// for apps that declare none; see `security_without_doc_skips_unusable_children`).
     #[rstest::rstest]
     #[case::route_unknown("route_unknown", Some(vec!["bearerAuth", "apiKey"]), None, true, true)]
     #[case::global_unknown("global_unknown", None, Some("oauth"), true, true)]
     #[case::all_known("all_known", Some(vec!["bearerAuth"]), Some("bearerAuth"), true, false)]
-    #[case::no_schemes_declared("no_schemes", Some(vec!["anything"]), None, false, false)]
+    #[case::no_schemes_declared("no_schemes", Some(vec!["anything"]), None, false, true)]
     #[case::route_known_scope("route_known_scope", Some(vec!["oauth2=read:users"]), None, true, false)]
     #[case::route_unknown_scope("route_unknown_scope", Some(vec!["oauth2=read:users,admin"]), None, true, true)]
     #[case::global_unknown_scope("global_unknown_scope", None, Some("oauth2=admin"), true, true)]
@@ -496,9 +499,10 @@ mod tests {
             security: global.map(|g| vec![requirement(g)]),
             tag_descriptions: None,
         };
-        let result = config.security_schemes.as_ref().map_or(Ok(()), |schemes| {
-            validate_security_references(&metadata, schemes, config.security.as_deref())
-        });
+        // Always checked, against the declared schemes or none at all: the
+        // "no schemes declared => no check" rule lives in the caller.
+        let schemes = config.security_schemes.clone().unwrap_or_default();
+        let result = validate_security_references(&metadata, &schemes, config.security.as_deref());
         assert_eq!(result.is_err(), is_error, "{name}");
         if let Err(error) = result {
             insta::assert_snapshot!(format!("unknown_security_scheme_{name}"), error.to_string());

@@ -356,6 +356,10 @@ src/routes/
     └── stats.rs     → /admin/stats
 ```
 
+Only files under the scanned folder are discovered. A `#[route]` function in any
+other file (e.g. `src/handlers.rs`) is a plain handler: it is not mounted or
+documented, so mount it yourself.
+
 Handler path is: `{file_path} + {#[route] path}`
 
 ```rust

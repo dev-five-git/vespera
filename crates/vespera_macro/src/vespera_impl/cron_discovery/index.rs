@@ -69,7 +69,7 @@ impl ModuleTree {
     pub(super) fn add_cron_fn(
         &mut self,
         function_name: &str,
-        job: Option<&CronJob>,
+        jobs: &[&CronJob],
         gate: &CfgGate,
         scope: &Scope<'_>,
     ) {
@@ -103,14 +103,14 @@ impl ModuleTree {
             scoped_key,
             scope.module_path,
         );
-        if let Some((expression, options, cfg)) = job {
+        for (expression, options, cfg) in jobs {
             self.jobs.push(CronMetadata {
                 expression: expression.clone(),
                 function_name: function_name.to_owned(),
                 module_path: scope.module_path.to_owned(),
                 file_path: scope.file.to_owned(),
                 options: options.clone(),
-                cfg: gate.predicates.iter().chain(cfg).cloned().collect(),
+                cfg: gate.predicates.iter().chain(cfg.iter()).cloned().collect(),
             });
         }
     }

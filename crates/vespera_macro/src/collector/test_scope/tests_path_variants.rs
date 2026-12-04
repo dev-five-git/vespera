@@ -112,3 +112,29 @@ fn undecided_path_declaration_is_gated_by_its_predicate(
         .expect("the path variant is listed");
     assert_eq!(decl.gated, expected_gated);
 }
+
+/// A file loaded from two directories (R82-MR1-L1): `src/a/b.rs` is reached by
+/// name from `src/a/mod.rs` (its `mod x;` child is `src/a/b/x.rs`) and through
+/// `#[path = "a/b.rs"]` from lib.rs (its child is `src/a/x.rs`). Only the second
+/// walk reaches `src/a/x.rs`, whose `#[path]` declaration must be listed in
+/// either pop order: the walk that comes first must not hide the other.
+#[rstest]
+// The walk stack pops the last declaration first, so each case names the walk
+// that runs first: the `#[path]` walk, or the by-name walk through `mod a;`.
+#[case::path_walk_first("mod a;\n#[path = \"a/b.rs\"]\nmod c;\n")]
+#[case::by_name_walk_first("#[path = \"a/b.rs\"]\nmod c;\nmod a;\n")]
+fn file_loaded_from_two_directories_keeps_both_children(#[case] lib: &str) {
+    let dir = crate_with(&[
+        ("lib.rs", lib),
+        ("a/mod.rs", "pub mod b;\n"),
+        ("a/b.rs", "mod x;\n"),
+        ("a/x.rs", "#[path = \"hidden.rs\"]\nmod p;\n"),
+        ("a/hidden.rs", "pub fn f() {}\n"),
+    ]);
+    let decls = path_tree::path_declarations(&dir.path().join("src"));
+    assert!(
+        decls.iter().any(|decl| decl.declarer.ends_with("a/x.rs")),
+        "the #[path] declaration of a/x.rs is missed: {:?}",
+        decls.iter().map(|decl| &decl.declarer).collect::<Vec<_>>()
+    );
+}

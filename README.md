@@ -1328,6 +1328,8 @@ let app = vespera!("api");
 let app = vespera!(dir = "api");
 ```
 
+Only files under that folder are discovered. A `#[vespera::route]` function in any other file (e.g. `src/handlers.rs`) is a plain handler: it is neither mounted nor in the spec, so mount it yourself.
+
 ### Merging Multiple Vespera Apps
 
 Combine routes and OpenAPI specs from multiple vespera apps at compile time:

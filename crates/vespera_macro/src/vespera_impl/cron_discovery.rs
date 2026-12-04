@@ -592,19 +592,23 @@ impl ModuleTree {
                         continue;
                     }
                     // The attributes this module's imports (its own, and the
-                    // aliases its globs inherit) name vespera's `cron`. The job
-                    // is the first of them, skipping a foreign bare `#[cron]`;
-                    // a fn none of them names is not a cron fn at all.
+                    // aliases its globs inherit) name vespera's `cron`; a fn
+                    // none of them names is not a cron fn at all. Each claimed
+                    // attribute that carries a job (skipping a foreign bare
+                    // `#[cron]`) is a job under its own `cfg_attr` gate: rustc
+                    // expands one of `#[cfg_attr(unix, cron(..))]` /
+                    // `#[cfg_attr(windows, cron(..))]` per build (R82-MR5-L1).
                     let claimed: Vec<&CronAttr> = attrs
                         .iter()
                         .filter(|attr| imports.is_cron_segments(&attr.segments))
                         .collect();
                     if !claimed.is_empty() {
-                        let job = claimed
+                        let jobs: Vec<&CronJob> = claimed
                             .iter()
-                            .find(|attr| !(foreign && attr.is_bare()))
-                            .and_then(|attr| attr.job.as_ref());
-                        self.add_cron_fn(name, job, &gate.inside(&scope.gate), scope);
+                            .filter(|attr| !(foreign && attr.is_bare()))
+                            .filter_map(|attr| attr.job.as_ref())
+                            .collect();
+                        self.add_cron_fn(name, &jobs, &gate.inside(&scope.gate), scope);
                     }
                 }
             }

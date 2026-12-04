@@ -97,3 +97,33 @@ fn malformed_cfg_attr_beside_a_plain_cron_still_scans_the_job() {
         rows(&[("", "tick", "1 * * * * *")])
     );
 }
+
+/// Two `cfg_attr` twins of one fn, each a job under its own predicate (R82-MR5-L1):
+/// rustc expands one of them per build, so each is registered, gated by its
+/// predicate, whichever of them the scan reads first.
+#[rstest]
+#[case::unix_first(
+    "#[cfg_attr(unix, cron(\"1 * * * * *\"))]\n#[cfg_attr(windows, cron(\"2 * * * * *\"))]\n"
+)]
+#[case::windows_first(
+    "#[cfg_attr(windows, cron(\"2 * * * * *\"))]\n#[cfg_attr(unix, cron(\"1 * * * * *\"))]\n"
+)]
+fn cfg_attr_cron_twins_each_register_their_job(#[case] attrs: &str) {
+    let live = format!("{attrs}pub async fn tick() {{}}\n");
+    let krate = crate_with(&[("lib.rs", "mod live;\n"), ("live.rs", live.as_str())]);
+    crate::schema_macro::file_cache::bump_epoch();
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), Some(&src.join("lib.rs")));
+    let mut found: Vec<(String, Vec<String>)> = jobs
+        .iter()
+        .map(|job| (job.expression.clone(), job.cfg.clone()))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        vec![
+            ("1 * * * * *".to_owned(), vec!["unix".to_owned()]),
+            ("2 * * * * *".to_owned(), vec!["windows".to_owned()]),
+        ]
+    );
+}
