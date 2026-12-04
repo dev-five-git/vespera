@@ -309,7 +309,8 @@ class FormBodySupportTest {
     @Test
     void aFormBodyDrainedByAFilterWithNoParametersIsAServerSideFailure() {
         // Nothing to rebuild from and the stream was already at its end: the server consumed the
-        // body, so the proxy answers 500 (FORM_CONSUMED_MSG) instead of blaming the client's 400.
+        // body, so the proxy answers 500 (FormBodySupport.CONSUMED_MSG) instead of blaming the
+        // client's 400.
         HttpServletRequest request = withStream(form("POST"), 3, emptyStream(true));
 
         ResponseStatusException thrown = assertThrows(ResponseStatusException.class,

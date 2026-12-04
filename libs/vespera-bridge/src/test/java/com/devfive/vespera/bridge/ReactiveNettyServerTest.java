@@ -136,7 +136,8 @@ class ReactiveNettyServerTest {
             Thread.sleep(5);
         }
         assertTrue(nativeFuture.isCancelled(), "disconnect cancels the native future");
-        // A fresh budget: a late cancel must not leave the events wait no time.
+        // The DispatchEvent for the disconnect is recorded on the cancel path, which runs
+        // asynchronously after the future reports cancelled, so wait for it on a fresh budget.
         deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (events.isEmpty() && System.nanoTime() < deadline) {
             Thread.sleep(5);
