@@ -51,6 +51,30 @@ fn struct_and_fn_imports_of_one_name_split_by_namespace(#[case] imports: &str) {
     );
 }
 
+/// R89-SM3-L1: a type import and a local fn of one name. The value path takes
+/// the local fn (the imported struct is not a value); the type path takes the
+/// import.
+#[test]
+fn local_fn_beats_a_type_import_of_its_name_in_the_value_namespace() {
+    let (_dir, _guard) = temp_crate(&[
+        ("lib.rs", "pub mod types;\npub mod routes;"),
+        ("types.rs", "pub struct Status { pub y: i32 }"),
+        (
+            "routes.rs",
+            "use crate::types::Status;\npub fn Status() -> i32 { 0 }",
+        ),
+    ]);
+    let call_site = segs("crate::routes");
+    assert_eq!(
+        resolve_value_name(&segs("Status"), &call_site),
+        Resolved::Path(segs("crate::routes::Status"))
+    );
+    assert_eq!(
+        resolve_name(&segs("Status"), &call_site),
+        Resolved::Path(segs("crate::types::Status"))
+    );
+}
+
 /// `models.rs` defines a module `status`, `defaults.rs` a fn `status`;
 /// `routes.rs` imports both (in the order `imports` gives).
 #[rstest]

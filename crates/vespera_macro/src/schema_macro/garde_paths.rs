@@ -5,7 +5,7 @@
 //! `if(cond = ..)`) of the source module does not resolve (E0425 / E0412). Paths the source module neither defines nor
 //! imports are kept as written, like the re-rooted serde paths.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
@@ -240,8 +240,24 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
             mac.tokens.clone(),
         );
         if let Ok(mut args) = list {
+            let captures = format_captures(mac, &args);
+            let mut named: Vec<String> = args.iter().filter_map(named_arg).collect();
             for arg in &mut args {
-                self.visit_expr_mut(arg);
+                self.visit_macro_arg(arg);
+            }
+            // `format!("{MAX_NAME}")` names its constant inside the literal: the
+            // capture becomes an explicit `MAX_NAME = <re-rooted path>` argument
+            // (the literal stays as written).
+            for capture in captures {
+                if named.contains(&capture) {
+                    continue;
+                }
+                let ident = syn::Ident::new(&capture, Span::call_site());
+                let path = syn::Path::from(ident.clone());
+                if let Some(rerooted) = shared_reroot(&path, self.0, Namespace::Value) {
+                    args.push(syn::parse_quote!(#ident = #rerooted));
+                    named.push(capture);
+                }
             }
             mac.tokens = args.to_token_stream();
             return;
@@ -261,6 +277,115 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
             mac.tokens = quote!(#value ; #count);
         }
     }
+}
+
+impl RerootExpr<'_> {
+    /// A macro argument: a `name = value` format argument keeps its name (a
+    /// format argument, not a path of the source module) and re-roots its value.
+    fn visit_macro_arg(&mut self, arg: &mut syn::Expr) {
+        match arg {
+            syn::Expr::Assign(assign) if ident_of(&assign.left).is_some() => {
+                syn::visit_mut::VisitMut::visit_expr_mut(self, &mut assign.right);
+            }
+            _ => syn::visit_mut::VisitMut::visit_expr_mut(self, arg),
+        }
+    }
+}
+
+/// Macros whose first string-literal argument is a format string.
+const FORMAT_MACROS: &[&str] = &[
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+];
+
+/// The implicit captures of a format macro's string literal (`{name}` /
+/// `{name:spec}` / `{:width$}`), `None` for any other macro.
+fn format_captures(mac: &syn::Macro, args: &Punctuated<syn::Expr, syn::Token![,]>) -> Vec<String> {
+    let is_format = mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| FORMAT_MACROS.contains(&seg.ident.to_string().as_str()));
+    let format = args.iter().find_map(|arg| match arg {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) => Some(lit.value()),
+        _ => None,
+    });
+    match format {
+        Some(format) if is_format => implicit_captures(&format),
+        _ => Vec::new(),
+    }
+}
+
+/// The identifier a `name = value` format argument names.
+fn named_arg(arg: &syn::Expr) -> Option<String> {
+    match arg {
+        syn::Expr::Assign(assign) => ident_of(&assign.left),
+        _ => None,
+    }
+}
+
+/// The single-identifier path `expr` is (`MAX` in `MAX as usize`'s operand).
+fn ident_of(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(path) if path.qself.is_none() => {
+            path.path.get_ident().map(ToString::to_string)
+        }
+        _ => None,
+    }
+}
+
+/// The implicit named captures of a format string: `{name}` and
+/// `{name:spec}` plus the `name$` width / precision references of a spec.
+/// Escaped braces (`{{`), positional placeholders (`{}`, `{0}`) and
+/// `name$` references to positions (`0$`) are not captures.
+fn implicit_captures(format: &str) -> Vec<String> {
+    let mut captures = Vec::new();
+    let mut rest = format;
+    while let Some(open) = rest.find('{') {
+        rest = &rest[open + 1..];
+        if let Some(escaped) = rest.strip_prefix('{') {
+            rest = escaped;
+            continue;
+        }
+        let Some(close) = rest.find('}') else {
+            break;
+        };
+        let (placeholder, after) = rest.split_at(close);
+        rest = &after[1..];
+        let (arg, spec) = placeholder.split_once(':').unwrap_or((placeholder, ""));
+        captures.extend(identifier(arg));
+        // Every `$`-terminated word of the spec is a reference (`width$`).
+        let mut parts: Vec<&str> = spec.split('$').collect();
+        parts.pop();
+        captures.extend(parts.into_iter().filter_map(|part| {
+            identifier(
+                part.rsplit(|c: char| !is_ident_char(c))
+                    .next()
+                    .unwrap_or_default(),
+            )
+        }));
+    }
+    captures
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `text` when it is a plain identifier (not a position like `0`).
+fn identifier(text: &str) -> Option<String> {
+    let starts = text.chars().next().is_some_and(|c| !c.is_ascii_digit());
+    (starts && text.chars().all(is_ident_char)).then(|| text.to_string())
 }
 
 /// A qualified path `<T as Trait>::f` (or `<T>::f`, `position` 0): `T` (a
@@ -429,6 +554,40 @@ mod tests {
     #[case::format_macro_const(
         r#"#[garde(custom(make_check(format!("{}", MAX_NAME))))]"#,
         r#"# [garde (custom (crate :: util :: make_check (format ! ("{}" , crate :: models :: user :: MAX_NAME))))]"#
+    )]
+    // R89-SM2-L1: an implicit `{NAME}` capture is an argument of the source
+    // module too; it becomes an explicit `NAME = path` argument.
+    #[case::format_inline_capture(
+        r#"#[garde(custom(make_check(format!("{MAX_NAME}"))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{MAX_NAME}" , MAX_NAME = crate :: models :: user :: MAX_NAME))))]"#
+    )]
+    #[case::format_escaped_braces_kept(
+        r#"#[garde(custom(make_check(format!("{{MAX_NAME}}"))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{{MAX_NAME}}"))))]"#
+    )]
+    #[case::format_explicit_named_kept(
+        r#"#[garde(custom(make_check(format!("{check_name}", check_name = MAX_NAME))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{check_name}" , check_name = crate :: models :: user :: MAX_NAME))))]"#
+    )]
+    #[case::format_spec_width_capture(
+        r#"#[garde(custom(make_check(format!("{}{:>MAX_NAME$}", MAX_NAME, 1))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{}{:>MAX_NAME$}" , crate :: models :: user :: MAX_NAME , 1 , MAX_NAME = crate :: models :: user :: MAX_NAME))))]"#
+    )]
+    #[case::format_unknown_capture_kept(
+        r#"#[garde(custom(make_check(format!("{nope}"))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{nope}"))))]"#
+    )]
+    #[case::format_unclosed_brace_kept(
+        r#"#[garde(custom(make_check(format!("{MAX_NAME"))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{MAX_NAME"))))]"#
+    )]
+    #[case::format_non_path_named_arg_kept(
+        r#"#[garde(custom(make_check(format!("{}", self.n = MAX_NAME))))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (format ! ("{}" , self . n = crate :: models :: user :: MAX_NAME))))]"#
+    )]
+    #[case::non_format_literal_kept(
+        r#"#[garde(custom(make_check(vec!["{MAX_NAME}"])))]"#,
+        r#"# [garde (custom (crate :: util :: make_check (vec ! ["{MAX_NAME}"])))]"#
     )]
     #[case::vec_repeat_const(
         "#[garde(custom(make_check(vec![MAX_NAME; 3])))]",
