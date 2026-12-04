@@ -587,4 +587,24 @@ mod tests {
             quote::quote!(HashMap<fn() -> u8, u64>).to_string()
         );
     }
+
+    /// R89-P0-L1: the nested definition is read from the documented type
+    /// through `Option` and the transparent pointers; a generic instance and a
+    /// type that is no path name none.
+    #[rstest]
+    #[case::plain("Inner", true)]
+    #[case::option_box("Option<Box<Inner>>", true)]
+    #[case::cow_lifetime_first("Cow<'static, Inner>", true)]
+    #[case::generic_instance("Page<Inner>", false)]
+    #[case::reference("&Inner", false)]
+    #[case::unknown("Missing", false)]
+    fn nested_struct_definition_reads_the_documented_type(#[case] src: &str, #[case] found: bool) {
+        let definitions = HashMap::from([("Inner", "struct Inner { a: u8 }")]);
+        let ty: Type = syn::parse_str(src).unwrap();
+        let item = nested_struct_definition(&ty, &definitions);
+        assert_eq!(
+            item.map(|item| item.ident.to_string()),
+            found.then(|| "Inner".to_string())
+        );
+    }
 }

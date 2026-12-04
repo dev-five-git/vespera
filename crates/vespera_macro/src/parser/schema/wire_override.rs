@@ -827,4 +827,24 @@ mod tests {
             format!("{src} => {}", serde_json::to_string(&schema).unwrap())
         );
     }
+
+    /// R89-P0-L1: the type a field documents, as `field_schema_ref` reads it.
+    #[rstest]
+    #[case::value_type("#[schema(value_type = String)] x: Vec<u8>", Some("String"))]
+    #[case::any("#[schema(any)] x: u8", None)]
+    #[case::own_type("x: u8", Some("u8"))]
+    #[case::documented_codec(
+        "#[serde(with = \"chrono::serde::ts_seconds\")] x: DateTime<Utc>",
+        Some("i64")
+    )]
+    #[case::unknown_codec("#[serde(deserialize_with = \"f\")] x: u8", None)]
+    fn documented_type_of_a_field(#[case] src: &str, #[case] expected: Option<&str>) {
+        let field = field(src);
+        let constraints = extract_schema_constraints(&field.attrs);
+        let ty = field_documented_type(&field, &constraints, SerdeSide::Deserialize);
+        assert_eq!(
+            ty.map(|ty| ty.to_token_stream().to_string()).as_deref(),
+            expected
+        );
+    }
 }
