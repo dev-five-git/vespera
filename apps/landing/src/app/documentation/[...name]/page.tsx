@@ -2,18 +2,11 @@ import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
 
 import { SIDE_MENU_ITEMS, SideMenuItem } from '@/constants'
-
-function getPageNamesFromSideMenuItems(items: SideMenuItem[]): string[] {
-  function joinNames(item: SideMenuItem, prefix: string = ''): string[] {
-    const name = [...(prefix ? [prefix] : []), item.value].join('.')
-    return [
-      name,
-      ...(item.children?.flatMap((child) => joinNames(child, name)) ?? []),
-    ]
-  }
-
-  return items.flatMap((item) => joinNames(item))
-}
+import {
+  documentationModuleName,
+  getDocumentationPagePaths,
+  isDocumentationPage,
+} from '@/lib/documentation-pages'
 
 function findLabelFromSegments(
   items: SideMenuItem[],
@@ -29,8 +22,11 @@ function findLabelFromSegments(
 export const dynamicParams = false
 
 export function generateStaticParams() {
-  const names = getPageNamesFromSideMenuItems(SIDE_MENU_ITEMS.documentation)
-  return names.map((name) => ({ name: name.split('.') }))
+  return getDocumentationPagePaths(SIDE_MENU_ITEMS.documentation).map(
+    (name) => ({
+      name,
+    }),
+  )
 }
 
 export async function generateMetadata({
@@ -65,8 +61,9 @@ export default async function Page({
   params: Promise<{ name: string[] }>
 }) {
   const { name } = await params
-  const names = getPageNamesFromSideMenuItems(SIDE_MENU_ITEMS.documentation)
-  if (!names.includes(name.join('.'))) notFound()
-  const { default: Documentation } = await import(`./${name.join('.')}.mdx`)
+  if (!isDocumentationPage(SIDE_MENU_ITEMS.documentation, name)) notFound()
+  const { default: Documentation } = await import(
+    `./${documentationModuleName(name)}.mdx`
+  )
   return <Documentation />
 }

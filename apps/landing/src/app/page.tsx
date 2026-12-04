@@ -75,9 +75,7 @@ export default function HomePage() {
                 inside Spring Boot with microsecond round-trips.
               </Text>
             </VStack>
-            <Link href="/documentation/installation">
-              <Button>Get started</Button>
-            </Link>
+            <Button href="/documentation/installation">Get started</Button>
           </VStack>
         </Center>
 
@@ -199,9 +197,7 @@ export default function HomePage() {
                     pos="absolute"
                     transform="translateX(-50%)"
                   >
-                    <Link href="/documentation">
-                      <Button>Learn more</Button>
-                    </Link>
+                    <Button href="/documentation">Learn more</Button>
                   </Box>
                 </Flex>
                 <VStack gap="$spacingSpacing12" w="100%">
