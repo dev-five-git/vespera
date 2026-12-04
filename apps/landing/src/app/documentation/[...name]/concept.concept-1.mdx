@@ -98,3 +98,5 @@ pub async fn get_user(
     Ok(Json(User { id, name: "Alice".into() }))
 }
 ```
+
+The inferred error body is documented under `400`, the default error status, because the macro cannot read the runtime `StatusCode`. So the `NOT_FOUND` branch above is documented as `400`, not `404`. Declare the real statuses with `responses` (typed bodies) or `error_status` (schema-less); see [Error Responses](/documentation/api/api-2#error-responses).

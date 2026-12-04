@@ -103,7 +103,13 @@ export function ExampleContainer({
       }}
       onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
         propOnKeyDown?.(event)
-        if (value && (event.key === 'Enter' || event.key === ' ')) {
+        // Only the container's own key press selects it. A focusable element
+        // nested inside (a link or button) keeps its native activation.
+        if (
+          value &&
+          event.target === event.currentTarget &&
+          (event.key === 'Enter' || event.key === ' ')
+        ) {
           event.preventDefault()
           setSelected(value)
         }

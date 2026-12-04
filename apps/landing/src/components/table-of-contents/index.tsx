@@ -9,17 +9,25 @@ export interface Content {
   pathname: string
 }
 
+// Entries whose element is in the document are ordered by DOM position; entries
+// without one keep their relative order after them. The comparator only ever
+// compares two elements, so the order stays consistent.
 function sortContentsByDomOrder(items: Content[]): Content[] {
   if (items.length <= 1) return items
-  return [...items].sort((a, b) => {
-    const elA = document.getElementById(a.value)
-    const elB = document.getElementById(b.value)
-    if (!elA || !elB) return 0
-    const bit = elA.compareDocumentPosition(elB)
+  const located: { content: Content; el: HTMLElement }[] = []
+  const missing: Content[] = []
+  for (const content of items) {
+    const el = document.getElementById(content.value)
+    if (el) located.push({ content, el })
+    else missing.push(content)
+  }
+  located.sort((a, b) => {
+    const bit = a.el.compareDocumentPosition(b.el)
     if (bit & Node.DOCUMENT_POSITION_FOLLOWING) return -1
     if (bit & Node.DOCUMENT_POSITION_PRECEDING) return 1
     return 0
   })
+  return [...located.map(({ content }) => content), ...missing]
 }
 
 const TableOfContentsContext = createContext<{

@@ -65,14 +65,23 @@ export function ContainerAnimator({
   const render = isOpen || innerOpen
 
   useEffect(() => {
+    if (!isOpen) return
     function handleOutsideClick(event: MouseEvent) {
-      if (!isOpen) return
       if (ref.current && !ref.current.contains(event.target as Node)) {
         setIsOpen(false)
       }
     }
-    document.addEventListener('click', handleOutsideClick)
-    return () => document.removeEventListener('click', handleOutsideClick)
+    // The click that opened the sheet can still be dispatching when this
+    // effect runs (React flushes it before the event reaches `document`), so
+    // the listener is only attached once that click has finished.
+    let attach: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      attach = undefined
+      document.addEventListener('click', handleOutsideClick)
+    }, 0)
+    return () => {
+      if (attach !== undefined) clearTimeout(attach)
+      document.removeEventListener('click', handleOutsideClick)
+    }
   }, [setIsOpen, isOpen])
 
   useEffect(() => {

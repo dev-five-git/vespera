@@ -66,6 +66,9 @@ describe('ContainerAnimator ref', () => {
     )
     expect(getByLabelText('side-bar')).toBeTruthy()
 
+    // The outside-click listener attaches after the opening click has
+    // finished, so let that task end first, as a user's later click would.
+    await new Promise((resolve) => setTimeout(resolve, 0))
     // The container is tracked, so a click outside it closes the sheet.
     fireEvent.click(document.body)
     await waitFor(() => expect(closed).toBe(1))
