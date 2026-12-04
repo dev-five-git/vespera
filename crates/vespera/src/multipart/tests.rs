@@ -448,14 +448,15 @@ fn reflected_field_name_is_bounded_and_printable(#[case] name: &str, #[case] sho
     assert_eq!(body["errors"][0]["path"], shown);
 }
 
-/// Every variant whose name can be client-chosen (a part no field matched) is
-/// bounded. `RequestTooLarge` is raised while reading whichever part crossed the
-/// aggregate cap, so it is bounded. The matched-field variants (`MissingField`,
-/// `DuplicateField`, `WrongFieldType`, `InvalidEnumValue`, `FieldTooLarge`)
+/// `RequestTooLarge` carries the client-chosen name of the part that crossed the
+/// aggregate cap, so its `field_name` is bounded in the message. Only that
+/// variant is asserted here; `UnknownField` is covered by
+/// `client_field_name_is_truncated_in_message_and_path` and
+/// `reflected_field_name_is_bounded_and_printable`. The matched-field variants
 /// carry the server-declared form name and are not bounded (see
 /// `declared_field_name_is_never_truncated`).
 #[test]
-fn every_client_named_variant_bounds_its_field_name() {
+fn request_too_large_field_name_is_bounded() {
     let long = "x".repeat(1000);
     let shown = format!("{}…", "x".repeat(64));
     let err = TypedMultipartError::RequestTooLarge {
