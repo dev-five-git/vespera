@@ -22,6 +22,8 @@ export function SideMenuIcon({ expanded = false }: { expanded?: boolean }) {
   )
 }
 
+// A parent item only toggles its children, so it is a button (a disclosure
+// control: no history entry, no `#` in the URL). Only leaf items are links.
 export function SideMenu({
   hrefPrefix = '/documentation',
   value,
@@ -37,13 +39,24 @@ export function SideMenu({
   const { selected, setSelected } = useSideMenu()
   const isSelected = selected === value
   const href = [hrefPrefix, value].join('/')
+  const label = (
+    <Text
+      _groupActive={{
+        color: '$title',
+      }}
+      _groupHover={{
+        color: '$title',
+      }}
+      color={isSelected ? '$title' : '$textSub'}
+      flex="1"
+      typography="buttonSm"
+    >
+      {children}
+    </Text>
+  )
   return (
     <>
-      <Link
-        aria-expanded={childMenus ? expanded : undefined}
-        aria-label="side menu"
-        href={!childMenus ? href : '#'}
-      >
+      {childMenus ? (
         <Flex
           _active={{
             bg: '$vesperaActive',
@@ -52,8 +65,12 @@ export function SideMenu({
             bg: '$vesperaHover',
           }}
           alignItems="center"
+          aria-expanded={expanded}
+          as="button"
           bg={isSelected ? '$vesperaSelected' : 'transparent'}
+          border="none"
           borderRadius="$spacingSpacing08"
+          cursor="pointer"
           data-group
           gap="$spacingSpacing08"
           onClick={() => {
@@ -63,23 +80,38 @@ export function SideMenu({
           pl="$spacingSpacing16"
           pr="$spacingSpacing12"
           py={['$spacingSpacing12', null, null, null, '$spacingSpacing08']}
+          textAlign="left"
+          type="button"
+          w="100%"
         >
-          <Text
-            _groupActive={{
-              color: '$title',
-            }}
-            _groupHover={{
-              color: '$title',
-            }}
-            color={isSelected ? '$title' : '$textSub'}
-            flex="1"
-            typography="buttonSm"
-          >
-            {children}
-          </Text>
-          {childMenus && <SideMenuIcon expanded={expanded} />}
+          {label}
+          <SideMenuIcon expanded={expanded} />
         </Flex>
-      </Link>
+      ) : (
+        <Link aria-label="side menu" href={href}>
+          <Flex
+            _active={{
+              bg: '$vesperaActive',
+            }}
+            _hover={{
+              bg: '$vesperaHover',
+            }}
+            alignItems="center"
+            bg={isSelected ? '$vesperaSelected' : 'transparent'}
+            borderRadius="$spacingSpacing08"
+            data-group
+            gap="$spacingSpacing08"
+            onClick={() => {
+              setSelected(value ?? null)
+            }}
+            pl="$spacingSpacing16"
+            pr="$spacingSpacing12"
+            py={['$spacingSpacing12', null, null, null, '$spacingSpacing08']}
+          >
+            {label}
+          </Flex>
+        </Link>
+      )}
 
       {childMenus && (
         <Grid

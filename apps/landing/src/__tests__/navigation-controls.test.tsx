@@ -9,8 +9,8 @@ import {
   SheetRouter,
   SheetRouteTrigger,
 } from '@/components/sheet/router'
-
-const expandableHref = '#'
+import { SideMenu } from '@/components/side-menu'
+import { SideMenuProvider } from '@/components/side-menu/side-menu-provider'
 
 describe('SheetRouteTrigger', () => {
   it('opens its own route while another route is open', () => {
@@ -64,14 +64,15 @@ describe('SideMenuClickDetector', () => {
     const { getByText, queryByText } = render(
       <SheetProvider defaultOpen>
         <SideMenuClickDetector>
-          {/* Expandable parents link to '#', as SideMenu does. */}
-          <Link
-            aria-expanded="false"
-            aria-label="side menu"
-            href={expandableHref}
-          >
-            Parent item
-          </Link>
+          {/* Expandable parents are buttons (no link), as SideMenu renders them. */}
+          <SideMenuProvider>
+            <SideMenu
+              childMenus={[{ label: 'Child one', value: 'child-1' }]}
+              value="parent"
+            >
+              Parent item
+            </SideMenu>
+          </SideMenuProvider>
         </SideMenuClickDetector>
         <SheetBoundary>sheet is open</SheetBoundary>
       </SheetProvider>,

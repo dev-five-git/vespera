@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
-import { SIDE_MENU_ITEMS } from '@/constants'
+import { SIDE_MENU_ITEMS, SideMenuItem } from '@/constants'
 import {
   documentationModuleName,
   getDocumentationPagePaths,
@@ -33,6 +33,25 @@ describe('isDocumentationPage', () => {
     expect(isDocumentationPage(DOCUMENTATION, ['api', 'api-9'])).toBe(false)
     expect(isDocumentationPage(DOCUMENTATION, ['api-3'])).toBe(false)
     expect(isDocumentationPage(DOCUMENTATION, [])).toBe(false)
+  })
+})
+
+describe('dotted segments', () => {
+  // `a.b` as one value and the nested page `a` > `b` would both map to
+  // `a.b.mdx`, so only the nested page may be served.
+  const DOTTED: SideMenuItem[] = [
+    { label: 'Dotted', value: 'a.b' },
+    { label: 'A', value: 'a', children: [{ label: 'B', value: 'b' }] },
+  ]
+
+  it('accepts only the nested page, never the dotted single segment', () => {
+    expect(isDocumentationPage(DOTTED, ['a', 'b'])).toBe(true)
+    expect(isDocumentationPage(DOTTED, ['a.b'])).toBe(false)
+    expect(getDocumentationPagePaths(DOTTED)).toEqual([['a'], ['a', 'b']])
+  })
+
+  it('refuses to name a module for a dotted segment', () => {
+    expect(() => documentationModuleName(['a.b'])).toThrow()
   })
 })
 
