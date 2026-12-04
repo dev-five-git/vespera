@@ -49,6 +49,7 @@
 //! - `vespera_impl` - Main macro orchestration
 
 mod args;
+mod cargo_bins;
 mod collector;
 mod cron_impl;
 mod env_access;
