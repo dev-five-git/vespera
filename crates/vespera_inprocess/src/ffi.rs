@@ -207,8 +207,8 @@ pub unsafe extern "C" fn vespera_dispatch(
 /// 0`); `out` must be writable for `out_capacity` bytes (or
 /// `out_capacity == 0`); `written` must be non-NULL and valid for one write
 /// (a NULL pointer is rejected with `VESPERA_ERR_INVALID_ARGUMENT`).
-/// The request and output buffers must not overlap (checked: overlapping
-/// ranges are rejected).  An `out_capacity` below [`MIN_DIRECT_OUT_BYTES`]
+/// The request and output buffers must not overlap, and `*written` must lie
+/// outside both (checked: overlapping ranges are rejected).  An `out_capacity` below [`MIN_DIRECT_OUT_BYTES`]
 /// is answered with [`VESPERA_OVERFLOW`] and `*written = MIN_DIRECT_OUT_BYTES`
 /// without dispatching; a NULL `out` with `out_capacity == 0` (the size probe)
 /// takes that path too, while a NULL `out` with a non-zero capacity is
@@ -235,6 +235,10 @@ pub unsafe extern "C" fn vespera_dispatch_into(
         || (out.is_null() && out_capacity != 0)
         || isize::try_from(out_capacity).is_err()
         || ranges_overlap(request.addr(), request_extent, out.addr(), out_capacity)
+        // `*written` is stored after the response: inside `out` it would
+        // overwrite response bytes, inside `request` the caller's request.
+        || ranges_overlap(written.addr(), size_of::<usize>(), out.addr(), out_capacity)
+        || ranges_overlap(written.addr(), size_of::<usize>(), request.addr(), request_extent)
     {
         return VESPERA_ERR_INVALID_ARGUMENT;
     }
@@ -693,6 +697,42 @@ mod tests {
                 .unwrap()
                 .contains("\"status\":400")
         );
+    }
+
+    /// A `written` pointer inside `out` or inside the request is rejected
+    /// before anything is read or written: storing the size there would
+    /// corrupt the response (or the caller's request).
+    #[test]
+    fn written_inside_a_buffer_is_rejected() {
+        // `usize` storage, so a `written` pointer into either buffer is aligned.
+        let words = MIN_DIRECT_OUT_BYTES / size_of::<usize>();
+        let mut buf = vec![usize::MAX; words];
+        let mut request = vec![0usize; 8];
+        let out = buf.as_mut_ptr();
+        let req = request.as_mut_ptr();
+        // SAFETY: every pointer is live; the call is rejected before any
+        // read or write.
+        let codes = unsafe {
+            [
+                vespera_dispatch_into(
+                    req.cast_const().cast::<u8>(),
+                    request.len() * size_of::<usize>(),
+                    out.cast::<u8>(),
+                    MIN_DIRECT_OUT_BYTES,
+                    out.add(1),
+                ),
+                vespera_dispatch_into(
+                    req.cast_const().cast::<u8>(),
+                    request.len() * size_of::<usize>(),
+                    out.cast::<u8>(),
+                    MIN_DIRECT_OUT_BYTES,
+                    req.add(1),
+                ),
+            ]
+        };
+        assert_eq!(codes, [VESPERA_ERR_INVALID_ARGUMENT; 2]);
+        assert!(buf.iter().all(|&w| w == usize::MAX));
+        assert!(request.iter().all(|&w| w == 0));
     }
 
     /// A delivered completion builds no `503` on drop (it used to build one
