@@ -62,3 +62,24 @@ fn test_only_use_items_do_not_shadow_a_glob_import(#[case] import: &str, #[case]
         "{import}"
     );
 }
+
+/// Round 80: a `#[cfg(test)] mod api` twin of the handler's inline module is
+/// not that module. The handler `list` in the non-test `api` expands that
+/// module's `ApiResult`, not the test twin's (the module lookup skips
+/// test-only modules, as the function lookup does).
+#[test]
+fn test_only_twin_module_does_not_supply_the_alias() {
+    let file: syn::File = syn::parse_str(
+        "#[cfg(test)] mod api { pub type ApiResult<T> = Result<Json<T>, TestErr>; } \
+         #[cfg(not(test))] mod api { pub type ApiResult<T> = Result<Json<T>, AppErr>; \
+         pub fn list() -> ApiResult<u8> { todo!() } }",
+    )
+    .unwrap();
+    let mut sig: syn::Signature = syn::parse_str("fn list() -> ApiResult<u8>").unwrap();
+    assert!(expand_return_type_alias(&mut sig, None, Some(&file), None));
+    let output = &sig.output;
+    assert_eq!(
+        quote::quote!(#output).to_string(),
+        "-> Result < Json < u8 > , AppErr >"
+    );
+}

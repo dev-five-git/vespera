@@ -25,6 +25,8 @@ const DEFINITIONS: &[(&str, &str)] = &[
         "Mid",
         "struct Mid { mid: u8, #[serde(flatten)] strict: Strict }",
     ),
+    ("TagPage", "struct TagPage { tag: String, page: u32 }"),
+    ("TagNum", "struct TagNum { tag: u8 }"),
     (
         "Kind",
         r#"#[serde(tag = "kind")] enum Kind { A { x: u8 }, B }"#,
@@ -227,6 +229,29 @@ fn both_views(src: &str) -> String {
 #[case::flatten_leaving_enum_outer_deny(
     "flatten_leaving_enum_outer_deny",
     "#[serde(deny_unknown_fields)] struct Req { id: i32, #[serde(flatten)] kind: Kind }"
+)]
+// Meta borrows `tag` and TagPage (declared after it) takes it: serde accepts
+// `{"tag": "x", "page": 1}`, so `tag` is the String both read, not `{not: {}}`.
+// Declared the other way round, Meta finds `tag` already taken (missing).
+#[case::flatten_leaving_key_taken_later_deny(
+    "flatten_leaving_key_taken_later_deny",
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] meta: Meta, #[serde(flatten)] page: TagPage }"
+)]
+#[case::flatten_leaving_key_taken_earlier_deny(
+    "flatten_leaving_key_taken_earlier_deny",
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] meta: Meta }"
+)]
+// Both members read `tag` (a value must satisfy both schemas): the merged
+// object joins the two `tag` schemas (`allOf`) instead of keeping the first.
+#[case::flatten_leaving_key_taken_later_differing(
+    "flatten_leaving_key_taken_later_differing",
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] meta: Meta, #[serde(flatten)] num: TagNum }"
+)]
+// serde matches an own named field first: the flattened `tag` never reaches
+// `TagNum`, so the own `tag` schema stands alone.
+#[case::flatten_own_key_shadows_flattened_one(
+    "flatten_own_key_shadows_flattened_one",
+    "#[serde(deny_unknown_fields)] struct Req { tag: String, #[serde(flatten)] num: TagNum }"
 )]
 // Round 18 M-B: a flattened newtype around a map reads every buffered key.
 #[case::flatten_newtype_map_outer_deny(

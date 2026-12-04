@@ -1,0 +1,51 @@
+---
+source: crates/vespera_macro/src/parser/schema/struct_schema/tests_serde_fidelity.rs
+expression: both_views(src)
+---
+#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] meta: Meta, #[serde(flatten)] page: TagPage }
+response: {
+  "type": "object",
+  "properties": {
+    "by": {
+      "type": "string"
+    },
+    "page": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "tag": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "tag",
+    "by",
+    "page"
+  ],
+  "additionalProperties": false
+}
+request: {
+  "type": "object",
+  "properties": {
+    "by": {
+      "not": {}
+    },
+    "page": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "tag": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "tag",
+    "by",
+    "page"
+  ],
+  "additionalProperties": false
+}

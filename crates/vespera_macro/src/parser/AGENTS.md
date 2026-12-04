@@ -19,7 +19,7 @@ parser/
 │                                   #   tests_bare_path,tests_path_extractors,tests_request_shapes,tests_status,tests_validated}.rs
 ├── request_body.rs                 # Json<T> / Form<T> / TypedMultipart<T> / raw bodies → requestBody
 ├── response.rs + response/         # Return type → responses (response/{tests,tests_names,tests_parts,tests_raw_idents}.rs)
-├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports}.rs + tests_*.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan)
+├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules}.rs + tests_*.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan; inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins)
 ├── path.rs                         # Path parameter extraction
 ├── extractors.rs                   # Validated<T> / Result / WithRejection / Cached unwrapping
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check
