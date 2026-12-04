@@ -809,6 +809,7 @@ pub(super) fn assemble(
         flattened.into_iter().zip(later).zip(earlier)
     {
         let taken_before = earlier_before.taken;
+        let earlier_variant = earlier_before.variant;
         // Only a leaving member sees the keys a LATER externally tagged enum may
         // take (see `request_member`): a taker reads its keys before that enum.
         if !matches!(&part, FlatPart::Known { leaves: true, .. }) {
@@ -817,14 +818,20 @@ pub(super) fn assemble(
         // An earlier externally tagged enum may take a variant key before this
         // member reads it (or leave it for this member): a key it lists stays
         // lenient here, like a later enum's (see `request_member`).
-        later_keys.variant.extend(earlier_before.variant);
-        // A member sharing a key an earlier member took, or requiring a key an own
-        // field pins (R83-P3-2), cannot be referenced: its `$ref` would still
-        // declare that key (request view only, see below).
-        let shares_taken = request
-            && matches!(&part, FlatPart::Known { parts, .. }
-                if parts.properties.keys().any(|key| taken_before.contains(key))
-                    || parts.required.iter().any(|key| pinned.contains(key)));
+        later_keys.variant.extend(earlier_variant.iter().cloned());
+        // A member cannot be referenced when it shares a key an own field pins (in
+        // either view: the `$ref` would contradict the own schema, R87-P3-M1, or
+        // document only one of the two entries), when it shares a key an earlier
+        // member took or an earlier externally tagged enum lists (request view:
+        // serde reads its keys after they are gone, or only the first variant key
+        // of the enum), or when it requires a key an own field pins (R83-P3-2,
+        // request view). Its keys are then merged instead.
+        let shares_taken = matches!(&part, FlatPart::Known { parts, .. }
+                if parts.properties.keys().any(|key| pinned.contains(key))
+                    || request
+                        && (parts.properties.keys().any(|key| {
+                            taken_before.contains(key) || earlier_variant.contains(key)
+                        }) || parts.required.iter().any(|key| pinned.contains(key))));
         match part {
             FlatPart::Opaque(member) => {
                 // serde has taken an earlier member's keys from the buffer before

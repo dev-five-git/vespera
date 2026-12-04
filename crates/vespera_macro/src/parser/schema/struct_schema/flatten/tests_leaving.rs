@@ -38,6 +38,16 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("TagNum", "struct TagNum { tag: u8 }"),
     ("Ext", "enum Ext { A(u8), B(String) }"),
     (
+        "TagExt",
+        r#"enum TagExt { #[serde(rename = "tag")] Tag(u8), Other(String) }"#,
+    ),
+    ("KindOpt", "struct KindOpt { kind: Option<u8> }"),
+    ("MetaOpt", "struct MetaOpt { tag: Option<String> }"),
+    (
+        "MetaTag",
+        "struct MetaTag { tag: u8, #[serde(flatten)] audit: Audit }",
+    ),
+    (
         "AdjUnit",
         r#"#[serde(tag = "t", content = "c")] enum AdjUnit { U, B(String) }"#,
     ),
@@ -495,4 +505,64 @@ fn taker_before_a_later_enum_keeps_a_strict_key(#[case] src: &str) {
     let json = request_property(src, "tag").to_string();
     assert!(!json.contains("anyOf"), "{json}");
     assert!(!json.contains("\"not\""), "{json}");
+}
+
+/// R87-P3-L1: a later LEAVING member REQUIRES `tag`, which the earlier enum
+/// lists. The enum takes `tag` first, so the leaver never sees it: the `Tag`
+/// branch needs another listed key too (`anyOf: [{required: [Other]}]`), as for a
+/// later non-leaving taker (R84-P3-M3). Open and denied alike.
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }"
+)]
+fn earlier_enum_branch_of_a_key_a_later_leaver_requires_needs_another_key(#[case] src: &str) {
+    let tag = enum_branches(src)
+        .into_iter()
+        .find(|branch| branch["properties"]["tag"].is_object())
+        .expect("the tag branch");
+    assert_eq!(
+        tag["anyOf"],
+        serde_json::json!([{"required": ["Other"]}]),
+        "{src}"
+    );
+}
+
+/// R87-P3-M1: an own `kind` pins the key the referenced `KindNum` declares. The
+/// member is merged, not referenced: a `$ref` would make the response's `kind`
+/// unsatisfiable (`string` and `u8`), and the request view refuses the key
+/// (serde matches the own field first, so the required `kind` never arrives).
+#[test]
+fn pinned_key_of_a_referenced_member_is_merged_not_referenced() {
+    let src = "struct Ev { kind: String, #[serde(flatten)] num: KindNum }";
+    let (request, response) = views(src);
+    assert!(response.get("allOf").is_none(), "{response}");
+    assert!(!request.to_string().contains("KindNum"), "{request}");
+    assert!(!response.to_string().contains("KindNum"), "{response}");
+}
+
+/// R87-P3-M1: an own `kind` pins the key of a member whose `kind` is
+/// `Option<u8>`. serde gives the key to the own field alone, so the request view
+/// keeps the own `string` (no `$ref` that would also declare `u8`).
+#[test]
+fn pinned_key_of_an_optional_keyed_member_keeps_the_own_schema() {
+    let src = "struct Ev { kind: String, #[serde(flatten)] opt: KindOpt }";
+    assert_eq!(
+        request_property(src, "kind"),
+        serde_json::json!({"type": "string"}),
+        "{src}"
+    );
+    let (request, _) = views(src);
+    assert!(!request.to_string().contains("KindOpt"), "{request}");
+}
+
+/// R87-P3-M1: an earlier externally tagged enum lists `tag` (its `Tag` variant).
+/// The later member declares `tag` too: serde's enum takes the key first, so the
+/// member is merged and its `tag` stays lenient (`Option<String>` documents no
+/// `$ref`, and the enum's branch is kept).
+#[test]
+fn later_member_sharing_an_earlier_enum_variant_key_is_merged() {
+    let src = "struct Req { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaOpt }";
+    let (request, _) = views(src);
+    assert!(!request.to_string().contains("MetaOpt"), "{request}");
 }

@@ -28,7 +28,7 @@ pub(super) struct LaterKeys {
     /// in [`earlier_keys`]): a leaving member sees them unless that enum takes
     /// them, so they stay lenient.
     pub(super) variant: BTreeSet<String>,
-    /// Keys a later NON-optional known taker REQUIRES (see [`takes`]): an
+    /// Keys a later NON-optional known member REQUIRES (see [`takes`]): an
     /// externally tagged enum listing one of them must take another key too
     /// (R84-P3-M3), see `shadow::relax_required`.
     pub(super) required: BTreeSet<String>,
@@ -122,16 +122,21 @@ pub(super) fn never_present() -> SchemaRef {
 /// The keys one member takes from serde's buffer: a known member that does not
 /// leave its keys (its keys are known, see [`request_member`]), an adjacently tagged
 /// enum's tag and content, and the variant keys of an externally tagged enum.
+/// A non-optional known member REQUIRES its keys whether it leaves them or
+/// takes them (R87-P3-L1: a leaver borrows the buffer, so an earlier enum that
+/// took a required key leaves the leaver without it too).
 fn takes(part: &FlatPart) -> LaterKeys {
     let mut keys = LaterKeys::default();
     match part {
         FlatPart::Known {
             parts,
-            leaves: false,
+            leaves,
             optional,
             ..
         } => {
-            keys.taken.extend(parts.properties.keys().cloned());
+            if !*leaves {
+                keys.taken.extend(parts.properties.keys().cloned());
+            }
             if !*optional {
                 keys.required.extend(parts.required.iter().cloned());
             }
@@ -148,7 +153,6 @@ fn takes(part: &FlatPart) -> LaterKeys {
             listed,
             ..
         }) => keys.taken.extend(listed.iter().map(|(key, _)| key.clone())),
-        FlatPart::Known { .. } => {}
     }
     keys
 }
