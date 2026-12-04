@@ -313,7 +313,12 @@ fn disabled_expression_statement_invocation_does_not_keep_its_entry(#[case] stat
     bump_epoch();
     assert!(super::stale::left_its_file(&stored));
 
-    std::fs::write(&file, format!("fn f() {{ #[cfg(all())] {statement} }}\n")).unwrap();
+    // A different length too: Windows may give both writes the same mtime.
+    std::fs::write(
+        &file,
+        format!("fn f() {{ #[cfg(not(any()))] {statement} }}\n"),
+    )
+    .unwrap();
     bump_epoch();
     assert!(!super::stale::left_its_file(&stored));
 }

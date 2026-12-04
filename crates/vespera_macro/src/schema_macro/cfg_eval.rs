@@ -356,4 +356,17 @@ mod tests {
         ];
         assert!(!statically_inactive(&kept));
     }
+
+    /// R80-SMB0-L1: an attributed expression honours its `cfg`; a variant that
+    /// carries no attributes (`Verbatim`) is never compiled out.
+    #[rstest]
+    #[case::disabled_block(syn::parse_quote!(#[cfg(any())] {}), true)]
+    #[case::enabled_block(syn::parse_quote!(#[cfg(all())] {}), false)]
+    #[case::verbatim(syn::Expr::Verbatim(quote::quote!(x)), false)]
+    fn expression_cfg_is_read_from_its_own_attributes(
+        #[case] expr: syn::Expr,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(expr_compiled_out(&expr), expected);
+    }
 }
