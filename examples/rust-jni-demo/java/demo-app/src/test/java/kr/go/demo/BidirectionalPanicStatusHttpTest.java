@@ -60,7 +60,11 @@ class BidirectionalPanicStatusHttpTest {
     enum Upload {
         /** Unknown length (chunked), fits one streaming chunk: the inline pull path. */
         SMALL_CHUNKED(4 * 1024, true),
-        /** Known length past the SYNC/DIRECT caps, many chunks: the producer path. */
+        /**
+         * Known length past the SYNC gate (256 KiB) and exactly at the DIRECT gate
+         * (1 MiB, inclusive); POST never takes DIRECT, so it streams many chunks
+         * on the producer path.
+         */
         LARGE(1024 * 1024, false);
 
         final int bytes;

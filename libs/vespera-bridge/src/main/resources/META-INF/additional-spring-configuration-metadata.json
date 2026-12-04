@@ -12,7 +12,7 @@
       "type": "com.devfive.vespera.bridge.VesperaBridgeProperties$ReactiveStreaming",
       "sourceType": "com.devfive.vespera.bridge.VesperaBridgeProperties",
       "sourceMethod": "getReactiveStreaming()",
-      "description": "WebFlux proxy only: the dedicated, bounded thread pool (VesperaStreamingExecutor) streamed text/event-stream / NDJSON responses run on, one thread per stream for its lifetime, instead of Reactor's shared boundedElastic scheduler. Once max-threads streams run and max-queued more wait, further streaming requests are answered 503 before anything is committed. Negative max-threads / max-queued values are rejected at binding (IllegalArgumentException). Closed with the application context."
+      "description": "WebFlux proxy only: the dedicated, bounded thread pool (VesperaStreamingExecutor) streamed text/event-stream / NDJSON responses run on, one thread per stream for its lifetime, instead of Reactor's shared boundedElastic scheduler. Once max-threads streams run and max-queued more wait, further requests that explicitly ask for a stream are answered 503 before anything is committed (a bodyless GET whose Accept only may match a stream, such as */*, falls back to the buffered path). Negative max-threads / max-queued values are rejected at binding (IllegalArgumentException). Closed with the application context."
     },
     {
       "name": "vespera.bridge.springdoc",
