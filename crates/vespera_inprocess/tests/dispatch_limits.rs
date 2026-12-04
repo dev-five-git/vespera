@@ -444,6 +444,31 @@ async fn direct_write_overflow_counting_is_capped(#[case] path: &str) {
     assert!(String::from_utf8_lossy(body).contains(&MAX_RESPONSE.to_string()));
 }
 
+/// The over-cap `500` is written when the buffer holds it; a buffer smaller
+/// than that `500` (below `MIN_DIRECT_OUT_BYTES`, which the JNI/C ABI never
+/// pass) reports `Overflow` with the `500`'s exact size instead, and the
+/// handler-side size is the same one the fitting call wrote.
+#[rstest]
+#[case::unknown_length("/big_stream")]
+#[case::exact_length("/big_full")]
+#[tokio::test]
+async fn direct_write_over_cap_below_the_500_size_reports_overflow(#[case] path: &str) {
+    ensure();
+    let mut full = vec![0u8; 512];
+    let DirectWriteResult::Complete(n) =
+        dispatch_into_async(encode("GET", path, b""), &mut full).await
+    else {
+        panic!("the 500 naming the cap fits");
+    };
+    let mut tiny = vec![0u8; 16];
+    match dispatch_into_async(encode("GET", path, b""), &mut tiny).await {
+        DirectWriteResult::Overflow(required) => assert_eq!(required, n),
+        DirectWriteResult::Complete(_) => {
+            panic!("a 16-byte buffer cannot hold the 500 and must report Overflow({n})")
+        }
+    }
+}
+
 /// Round 23: the resumable direct write answers an exact-length body past the
 /// cap with the legacy path's `500`.  It used to return `Overflow` with the
 /// body's exact size (past the cap) as `required_bytes()`, which a caller

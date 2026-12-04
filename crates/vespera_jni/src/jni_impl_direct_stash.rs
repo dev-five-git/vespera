@@ -579,6 +579,14 @@ fn write_error_wire(out: &mut [u8], wire: &[u8]) -> jint {
 /// `com.devfive.vespera.bridge.DirectStash.discard0(long) -> void`
 ///
 /// Drop the stashed response `token` (no-op when unknown).
+///
+/// A discard that races a `fetch0` on the same token is not applied: while a
+/// fetch holds the entry checked out, the entry is not in the stash, so the
+/// discard finds nothing; the fetch re-stashes it and it expires after
+/// [`STASH_TTL`].  No Java caller issues that race: every `discard` on a
+/// token runs on the thread that just finished its `fetch0` (or owns the
+/// [`StashedOverflowException`] the fetch raised), so the calls on one token
+/// are sequential.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_discard0<'local>(
     _unowned_env: EnvUnowned<'local>,

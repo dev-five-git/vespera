@@ -61,6 +61,9 @@ const MAX_STREAMING_REQUEST_PRODUCERS_LIMIT: usize = 1 << 20;
 /// overflows the caller's buffer, the remaining body is drained only to
 /// count its exact size, and that counting drain stops with the same `500`
 /// once the body exceeds this cap (with `0` = unlimited it is unbounded).
+/// That `500` is written into the caller's buffer when it holds it (see
+/// [`crate::dispatch_into_async`]); a smaller buffer reports `Overflow` with
+/// the `500`'s size.
 /// The resumable variant ([`crate::dispatch_into_async_borrowed_resumable`])
 /// does not drain past the caller's buffer either — it hands the unread
 /// remainder back as a [`crate::PendingDirectResponse`] — except that a
