@@ -166,6 +166,14 @@ fn describe(conflict: &RouteConflict, route: &str, owner: &str) -> String {
         RouteConflict::Duplicate { previous, .. } => {
             format!("route `{route}` is served by both {previous} and {owner}")
         }
+        RouteConflict::OpenApiCollision {
+            previous_path,
+            previous,
+            template,
+        } => format!(
+            "route `{route}` of {owner} and `{previous_path}` of {previous} are both documented \
+             as `{template}`"
+        ),
         RouteConflict::ParamNames {
             previous_path,
             previous,
@@ -343,6 +351,22 @@ mod tests {
         )
         .unwrap_err();
         insta::assert_snapshot!("merge_conflict_parent_child", err);
+    }
+
+    /// An escaped `{{x}}` brace of the parent and a child's literal `%7Bx%7D`
+    /// are two axum paths but one OpenAPI template: the merge names that
+    /// collision (round-86 MR3-L1).
+    #[test]
+    fn escaped_brace_and_child_literal_percent_collide_in_openapi() {
+        let err = run(
+            &[("get", "/a/{{x}}")],
+            &[("AApp", spec(&[("get", "/a/%7Bx%7D")]))],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("are both documented as `/a/%7Bx%7D`"),
+            "unexpected message: {err}"
+        );
     }
 
     /// A child's spec template drops the `*` of a catch-all, so its path-final

@@ -6,7 +6,34 @@ import {
   checkDocumentedVersions,
   minorOf,
   parseChangepackLog,
+  workspacePackageTable,
 } from './check-version-alignment'
+
+describe('workspacePackageTable', () => {
+  const versionOf = (cargo: string) =>
+    workspacePackageTable(cargo).match(/^version\s*=\s*"([^"]+)"/m)?.[1]
+
+  it('finds the version past an array-valued key', () => {
+    const cargo =
+      '[workspace.package]\nauthors = ["devfive"]\nversion = "0.8.0"\n\n' +
+      '[workspace.dependencies]\nversion = "9.9.9"\n'
+    expect(versionOf(cargo)).toBe('0.8.0')
+  })
+
+  it('does not read a version from a later table', () => {
+    expect(
+      versionOf('[workspace.package]\nname = "x"\n[package]\nversion = "1.0.0"\n'),
+    ).toBeUndefined()
+  })
+
+  it('reads the table at the end of the file and across CRLF', () => {
+    expect(versionOf('[workspace.package]\r\nversion = "0.8.0"')).toBe('0.8.0')
+  })
+
+  it('is empty without the table', () => {
+    expect(workspacePackageTable('[package]\nversion = "1.0.0"\n')).toBe('')
+  })
+})
 
 describe('parseChangepackLog', () => {
   it('returns the parsed log for valid JSON', () => {

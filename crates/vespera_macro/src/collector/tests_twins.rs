@@ -103,3 +103,67 @@ fn feature_gated_sole_candidate_is_not_the_production_twin() {
 
     assert!(metadata.documented_twins.is_empty());
 }
+
+/// The `fn_sig_str` a stored route of `src`'s fn carries: what `production_route`
+/// compares a candidate's signature against.
+fn stored_sig(src: &str, file: &std::path::Path) -> String {
+    let item: syn::ItemFn = syn::parse_str(src).expect("parse fn");
+    let sig = crate::route_impl::stored_signature(&item.sig, Some(file));
+    quote::quote!(#sig).to_string()
+}
+
+/// `ping.rs`: a `#[cfg(test)]` route and a feature-gated production route of
+/// the same name, method and signature. The stored entries are the test twin,
+/// plus the compiled production twin when `compiled_production` holds.
+fn same_signature_feature_twin(compiled_production: bool) -> CollectedMetadata {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = temp_dir.path().join("ping.rs");
+    fs::write(
+        &file,
+        "#[cfg(test)]\n\
+         #[route(get, path = \"/x\")]\n\
+         pub async fn ping() {}\n\
+         #[cfg(feature = \"extra\")]\n\
+         #[route(get, path = \"/x\")]\n\
+         pub async fn ping() {}\n",
+    )
+    .expect("Failed to write temp file");
+    crate::schema_macro::file_cache::bump_epoch();
+    let sig = stored_sig("pub async fn ping() {}", &file);
+    let stored = |own_test_only: bool| StoredRouteInfo {
+        fn_name: "ping".to_string(),
+        method: Some("get".to_string()),
+        file_path: Some(file.display().to_string()),
+        fn_sig_str: sig.clone(),
+        own_test_only,
+        ..Default::default()
+    };
+    let mut storage = vec![stored(true)];
+    if compiled_production {
+        storage.push(stored(false));
+    }
+
+    let (metadata, _) = collect_metadata(temp_dir.path(), "routes", &storage).unwrap();
+    metadata
+}
+
+/// The feature-gated production twin with the stored test twin's exact
+/// signature is not in this build (feature off), and nothing compiled it: the
+/// document must not list it (round-86 MR1-M1). The exact-match branch needs
+/// the same refusal the sole-candidate branch has.
+#[test]
+fn same_signature_feature_twin_without_compiled_twin_is_not_documented() {
+    let metadata = same_signature_feature_twin(false);
+
+    assert!(metadata.documented_twins.is_empty());
+}
+
+/// With the production twin compiled and stored too (feature on), the exact
+/// twin is documented in place of the test-only route.
+#[test]
+fn same_signature_feature_twin_with_compiled_twin_is_documented() {
+    let metadata = same_signature_feature_twin(true);
+
+    assert_eq!(metadata.documented_twins.len(), 1);
+    assert_eq!(metadata.documented_twins[0].function_name, "ping");
+}

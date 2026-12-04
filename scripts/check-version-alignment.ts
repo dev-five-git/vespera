@@ -223,6 +223,19 @@ function checkUniformLevels(
 }
 
 /**
+ * The body of the `[workspace.package]` table: from its header to the next
+ * table header (or the end of the file). An array-valued key above `version`
+ * (`authors = ["x"]`) must not end the search early. Empty when absent.
+ */
+export function workspacePackageTable(cargoToml: string): string {
+  return (
+    cargoToml.match(
+      /^\[workspace\.package\][^\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/m,
+    )?.[1] ?? ''
+  )
+}
+
+/**
  * The parsed JSON of a changepack log, or the error naming the file when its
  * text is not JSON. A bare `JSON.parse` failure does not say which log it was.
  */
@@ -252,8 +265,8 @@ function main(): number {
   // 1. current versions
   const workspaceVersion = match(
     'Cargo.toml',
-    read('Cargo.toml'),
-    /\[workspace\.package\][^[]*?\nversion\s*=\s*"([^"]+)"/,
+    workspacePackageTable(read('Cargo.toml')),
+    /^version\s*=\s*"([^"]+)"/m,
   )
   const versions = new Map<string, string>()
   for (const crate of CRATES) {

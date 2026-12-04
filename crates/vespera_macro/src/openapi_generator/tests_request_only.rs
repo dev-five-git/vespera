@@ -110,8 +110,7 @@ fn single_option_serde_default_still_documents_null() {
         )],
     );
     let note = &doc["components"]["schemas"]["NoteUpdate"]["properties"]["note"];
-    assert_eq!(note["default"], Value::Null);
-    assert!(note.get("default").is_some());
+    assert_eq!(note.get("default"), Some(&Value::Null));
 }
 
 /// An `Option` field of a request-only type is optional on input: serde reads
