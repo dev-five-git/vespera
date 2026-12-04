@@ -906,6 +906,9 @@ mod tests_groups;
 mod tests_raw;
 
 #[cfg(test)]
+mod tests_relation_scoped;
+
+#[cfg(test)]
 mod tests_field_type;
 #[cfg(test)]
 mod tests_flat_params;

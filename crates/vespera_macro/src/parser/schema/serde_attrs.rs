@@ -11,8 +11,8 @@ pub use codec::{
     extract_codec_module, extract_container_conversion, extract_field_codec, skips_none_on_output,
 };
 pub use common::{
-    EntityTarget, capitalize_first, entity_candidates, entity_target, extract_doc_comment,
-    extract_schema_default, extract_schema_ref_override, extract_transparent,
+    EntityTarget, capitalize_first, entity_candidates, entity_schema_path, entity_target,
+    extract_doc_comment, extract_schema_default, extract_schema_ref_override, extract_transparent,
     strip_raw_prefix_owned,
 };
 pub use enum_repr::{SerdeEnumRepr, extract_enum_repr, extract_tag, extract_untagged};

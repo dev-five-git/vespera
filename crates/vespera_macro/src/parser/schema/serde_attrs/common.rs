@@ -175,6 +175,20 @@ pub fn entity_candidates(ty: &syn::Type) -> Option<[String; 4]> {
     ])
 }
 
+/// `<module>::Schema` for a `<module>::Entity` path: the path a relation's
+/// module-scoped `Schema` key is looked up by (`None` for any other type,
+/// see [`entity_candidates`]).
+pub fn entity_schema_path(ty: &syn::Type) -> Option<syn::Path> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    entity_candidates(ty)?;
+    let mut path = type_path.path.clone();
+    let last = path.segments.last_mut()?;
+    last.ident = syn::Ident::new("Schema", last.ident.span());
+    Some(path)
+}
+
 /// The known component a `<module>::Entity` path names (`None` when `ty` is
 /// not such a path), see [`entity_candidates`]: the `$ref` never dangles.
 pub fn entity_target(
@@ -493,6 +507,21 @@ mod tests {
             extract_schema_ref_override(&item.attrs),
             expected.map(|(name, nullable)| (name.to_string(), nullable))
         );
+    }
+
+    /// R90-P4-L1: the module's `Schema` path of a `<module>::Entity`; none
+    /// for a type that is no path or no entity path.
+    #[rstest::rstest]
+    #[case::entity("super::user::Entity", Some("super :: user :: Schema"))]
+    #[case::reference("&user::Entity", None)]
+    #[case::not_an_entity("user::Model", None)]
+    fn entity_schema_path_names_the_module_schema(
+        #[case] ty: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let ty: syn::Type = syn::parse_str(ty).unwrap();
+        let path = entity_schema_path(&ty).map(|path| quote::quote!(#path).to_string());
+        assert_eq!(path.as_deref(), expected);
     }
 
     #[rstest::rstest]

@@ -529,8 +529,13 @@ fn inline_parent_alias<'a>(
 /// The module a source file under `src_dir` declares: its stem, the directory
 /// name for a `mod.rs`, nothing for the crate root (`lib.rs` / `main.rs`
 /// directly in `src_dir`). A `main.rs` / `lib.rs` deeper down (`src/admin/
-/// main.rs`, `src/bin/tool/main.rs`) is an ordinary module named by its stem.
+/// main.rs`, `src/bin/tool/main.rs`) is an ordinary module named by its stem,
+/// except the binary being built: `src/bin/<CARGO_BIN_NAME>.rs` and
+/// `src/bin/<CARGO_BIN_NAME>/main.rs` are its crate root.
 fn file_module(file: &Path, src_dir: &Path) -> Option<String> {
+    if binary_roots::is_own_binary_root(file, src_dir) {
+        return None;
+    }
     let stem = file.file_stem()?.to_str()?;
     let parent = file.parent()?;
     let at_root = parent
