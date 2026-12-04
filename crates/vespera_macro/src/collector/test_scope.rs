@@ -466,7 +466,7 @@ fn chain_starts_with(rest: &[String], path: &str) -> bool {
 
 /// The spelling two paths are compared in: the canonical one when the file
 /// exists (one file has one canonical path), else the lexical one.
-fn same_spelling_key(path: &Path) -> Option<PathBuf> {
+pub(super) fn same_spelling_key(path: &Path) -> Option<PathBuf> {
     file_cache::canonicalize_cached(path).or_else(|| lexical(path))
 }
 

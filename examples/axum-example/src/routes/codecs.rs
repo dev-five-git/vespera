@@ -1,7 +1,9 @@
 //! serde attributes that change the wire shape: field-level `with` /
 //! `serialize_with` / `deserialize_with` and container-level `into` /
-//! `from` / `try_from`, documented with `#[schema(value_type = ..)]` — plus
-//! SeaORM's `Json` / `JsonValue` aliases of `serde_json::Value`.
+//! `from` / `try_from`. A container-level conversion is documented from its
+//! conversion type; field-level codecs, and a container that wants a
+//! different shape, use `#[schema(value_type = ..)]` — plus SeaORM's `Json` /
+//! `JsonValue` aliases of `serde_json::Value`.
 
 use serde::{Deserialize, Serialize};
 use vespera::{

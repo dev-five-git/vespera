@@ -620,3 +620,54 @@ fn collected_route_in_a_path_loaded_file_is_called_through_its_chain() {
         )]
     );
 }
+
+#[cfg(unix)]
+fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+/// A junction, not a directory symlink: it needs no privilege (Developer Mode),
+/// so the test runs on a local Windows build too.
+fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "mklink /J exited with {status}"
+        )))
+    }
+}
+
+/// A directory symlink back onto its own folder (`routes/loop_back ->
+/// routes`, declared by `routes/mod.rs`) reaches the declaring file under a
+/// longer lexical path at every level: the walk keys its cycle guard on the
+/// canonical spelling, so the loop ends after the first chain.
+#[test]
+fn directory_symlink_loop_terminates() {
+    let dir = tree(&[("routes/mod.rs", "pub mod loop_back;")]);
+    let routes = dir.path().join("routes");
+    // Creating links can need privileges (Windows: Developer Mode). Where they
+    // are refused the walk goes unchecked, so CI fails rather than pass without
+    // checking anything; a local run without the privilege skips the test.
+    if let Err(error) = symlink_dir(&routes, &routes.join("loop_back")) {
+        assert!(
+            crate::env_access::var_os("CI").is_none(),
+            "cannot create directory links in CI, the symlink loop went unchecked: {error}"
+        );
+        eprintln!("skipping directory symlink loop test: cannot create directory links: {error}");
+        return;
+    }
+    file_cache::bump_epoch();
+    let table = ModuleTable::new(&routes);
+    assert_eq!(
+        table.by_segments.keys().collect::<Vec<_>>(),
+        vec![&segs(&["loop_back"])]
+    );
+}

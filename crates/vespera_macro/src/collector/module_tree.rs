@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use super::module_scope::{cfg_predicates, path_arms, sibling_rs_file};
+use super::test_scope::same_spelling_key;
 use crate::{file_utils::file_to_segments, schema_macro::file_cache};
 
 /// One `mod` declaration on the way to a route file: the Rust name it is
@@ -173,14 +174,17 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Reads the `mod`s `declarer` declares, whose children sit in `children_dir`.
     fn declarer(&mut self, declarer: &Path, children_dir: &Path) {
-        if !self.on_path.insert(declarer.to_path_buf()) {
+        // Keyed by the canonical spelling: a directory symlink loop reaches the
+        // same declaring file under a longer lexical path at every level.
+        let key = same_spelling_key(declarer).unwrap_or_else(|| declarer.to_path_buf());
+        if !self.on_path.insert(key.clone()) {
             return;
         }
         let dir = declarer.parent().unwrap_or(children_dir);
         for module in declared_mods(declarer) {
             self.module(dir, children_dir, &module);
         }
-        self.on_path.remove(declarer);
+        self.on_path.remove(&key);
     }
 
     /// One `mod` of a declarer whose `mod`s sit in `dir` (a `#[path]` is

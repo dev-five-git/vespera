@@ -17,6 +17,7 @@
 #>
 param(
   [int[]]$Sizes = @(10, 100, 500),
+  [ValidateRange(1, 2147483647)]
   [int]$Runs = 3,
   [switch]$MacroStats,
   [switch]$Control,
@@ -101,6 +102,7 @@ function Invoke-CargoClean([string]$manifest) {
 function Median($xs) {
   $s = @($xs | Sort-Object)
   $n = $s.Count
+  if ($n -eq 0) { throw "Median of an empty sample: no measured runs" }
   if ($n % 2 -eq 1) { return $s[[int](($n - 1) / 2)] }
   $upper = [int]($n / 2)
   return ($s[$upper - 1] + $s[$upper]) / 2
