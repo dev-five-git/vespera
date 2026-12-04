@@ -357,6 +357,18 @@ fn count_named_with(items: &[syn::Item], ident: &str, generators: &[String]) -> 
                 syn::visit::visit_local(self, local);
             }
         }
+        // A `match` arm and a struct-literal field carry their `#[cfg]` on the
+        // arm / field, so a false one hides the items in its body (R91-SMB0-L1).
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if !compiled_out(&arm.attrs) {
+                syn::visit::visit_arm(self, arm);
+            }
+        }
+        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+            if !compiled_out(&field.attrs) {
+                syn::visit::visit_field_value(self, field);
+            }
+        }
         // A non-macro expression statement (`#[cfg(any())] { struct X; }`, an
         // `if` / `match` / loop) carries its `#[cfg]` on the expression, so a
         // false one hides what it contains (R80-SMB0-L1).

@@ -128,6 +128,10 @@ fn ident_lines(tokens: proc_macro2::TokenStream, ident: &str, lines: &mut Vec<us
 }
 
 /// The lines where a `schema_type!` invocation of `items` names `ident`.
+// One override per item / statement / expression kind that can hold an
+// invocation (R91-SMB0-L1 adds the arm and field values), so the body runs
+// past the line cap; the same shape as `count_named_with`.
+#[allow(clippy::too_many_lines)]
 fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
     struct Invocations<'a> {
         ident: &'a str,
@@ -203,6 +207,18 @@ fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
         fn visit_local(&mut self, local: &'ast syn::Local) {
             if !compiled_out(&local.attrs) {
                 syn::visit::visit_local(self, local);
+            }
+        }
+        // A `match` arm / struct-literal field holds its `#[cfg]` itself, so a
+        // false one hides the invocations in its body (R91-SMB0-L1).
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if !compiled_out(&arm.attrs) {
+                syn::visit::visit_arm(self, arm);
+            }
+        }
+        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+            if !compiled_out(&field.attrs) {
+                syn::visit::visit_field_value(self, field);
             }
         }
         fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {

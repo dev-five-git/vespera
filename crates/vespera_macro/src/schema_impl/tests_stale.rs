@@ -323,6 +323,38 @@ fn disabled_expression_statement_invocation_does_not_keep_its_entry(#[case] stat
     assert!(!super::stale::left_its_file(&stored));
 }
 
+/// R91-SMB0-L1: a `schema_type!` in the body of a `match` arm or a struct-literal
+/// field is disabled by a false `#[cfg]` on that arm / field, so it names no DTO;
+/// the enabled form is the control. `{cfg}` is replaced by the attribute.
+#[rstest::rstest]
+#[case::match_arm(
+    "fn f(x: u8) { match x { {cfg} _ => { schema_type!(UserDto from Model); } _ => {} } }\n"
+)]
+#[case::struct_field(
+    "fn f() { let _ = S { {cfg} a: { schema_type!(UserDto from Model); 1 } }; }\n"
+)]
+fn disabled_arm_or_field_invocation_does_not_keep_its_entry(#[case] template: &str) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("dto.rs");
+    std::fs::write(&file, "schema_type!(UserDto from Model);\n").unwrap();
+    bump_epoch();
+    let identity = format!("{}::UserDto@1:14", file.display());
+    super::stale::record(Some(&identity));
+    let stored = StructMetadata {
+        source_identity: Some(identity),
+        ..StructMetadata::new("UserDto".to_string(), String::new())
+    };
+
+    std::fs::write(&file, template.replace("{cfg}", "#[cfg(any())]")).unwrap();
+    bump_epoch();
+    assert!(super::stale::left_its_file(&stored));
+
+    // A different length too: Windows may give both writes the same mtime.
+    std::fs::write(&file, template.replace("{cfg}", "#[cfg(not(any()))]")).unwrap();
+    bump_epoch();
+    assert!(!super::stale::left_its_file(&stored));
+}
+
 /// SM0-L2 (IDE-only): every re-expansion of a moved `schema_type!` replaces its
 /// record, so the fingerprint map holds one entry for the DTO, not one per edit.
 #[test]
