@@ -132,7 +132,7 @@ class GatedRequestInputStreamTest {
 
         release.countDown();
         producer.join(10_000);
-        assertEquals('x', got.get(), "the in-flight read finishes on its own");
+        assertEquals((int) 'x', got.get(), "the in-flight read finishes on its own");
         assertEquals(-1, gate.read(), "but no later read reaches the servlet stream");
 
         GatedRequestInputStream drained = new GatedRequestInputStream(InputStream.nullInputStream());

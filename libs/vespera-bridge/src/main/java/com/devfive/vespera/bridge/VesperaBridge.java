@@ -171,12 +171,14 @@ public class VesperaBridge {
      */
     public static synchronized void init(String libraryName) {
         Objects.requireNonNull(libraryName, "libraryName");
-        if (nativeLoaded) {
-            // Re-init with the SAME library is a no-op (friendly for test
-            // harness resets / repeated Spring context starts). A DIFFERENT
-            // name is a bug — a JVM process loads exactly one vespera cdylib
-            // for its lifetime — so surface it instead of silently keeping
-            // the first library and dispatching to the wrong Rust app.
+        initWith(libraryName, VesperaNativeLoader::loadBundled, System::loadLibrary,
+                () -> VesperaVersions.verify(VesperaBridge::nativeVersion0));
+    }
+
+    /** Seam of {@link #init(String)}: the name is recorded before the version check. */
+    static synchronized void initWith(String libraryName, VesperaNativeLoader.NativeLibraryLoader bundled,
+            VesperaNativeLoader.NativeLibraryLoader system, Runnable verify) {
+        if (loadedLibraryName != null) {
             if (!loadedLibraryName.equals(libraryName)) {
                 throw new IllegalStateException(
                         "VesperaBridge is already initialised with native library '"
@@ -189,11 +191,9 @@ public class VesperaBridge {
             }
             return;
         }
-        VesperaNativeLoader.loadNativeLibrary(
-                libraryName, VesperaNativeLoader::loadBundled, System::loadLibrary);
-        // Bridge JAR <-> native library release check (VesperaVersions); a
-        // major.minor mismatch throws before the library is marked loaded.
-        VesperaVersions.verify(VesperaBridge::nativeVersion0);
+        VesperaNativeLoader.loadNativeLibrary(libraryName, bundled, system);
+        loadedLibraryName = libraryName;
+        verify.run();
         completeLoad(libraryName, VesperaNativeConfig::applyAfterLoad);
     }
 

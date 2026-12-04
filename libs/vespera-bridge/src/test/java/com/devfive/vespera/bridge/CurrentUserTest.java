@@ -251,19 +251,17 @@ class CurrentUserTest {
     }
 
     /**
-     * The Everyone group. Its well-known SID (S-1-1-0) resolves on any locale; the
-     * name is only a fallback. {@code null} when neither resolves.
+     * The Everyone group, by its English name. {@code S-1-1-0} is not accepted by
+     * {@code lookupPrincipalByName} (LookupAccountName takes names only), so it is not
+     * tried. {@code null} when the name does not resolve.
      */
     private static UserPrincipal everyonePrincipal() {
-        for (String name : List.of("S-1-1-0", "Everyone")) {
-            try {
-                return FileSystems.getDefault().getUserPrincipalLookupService()
-                        .lookupPrincipalByName(name);
-            } catch (IOException | UnsupportedOperationException unresolvable) {
-                // Try the next name.
-            }
+        try {
+            return FileSystems.getDefault().getUserPrincipalLookupService()
+                    .lookupPrincipalByName("Everyone");
+        } catch (IOException | UnsupportedOperationException unresolvable) {
+            return null;
         }
-        return null;
     }
 
     @Test
@@ -283,7 +281,7 @@ class CurrentUserTest {
             assertTrue(CurrentUser.trustedTmpdir(tmp, me), "owned, and only the owner can write");
             // Everyone may add files here: another user could plant or swap the probe.
             UserPrincipal everyone = everyonePrincipal();
-            assumeTrue(everyone != null, "Everyone cannot be resolved on this Windows host");
+            assertNotNull(everyone, "the Everyone group must resolve on a Windows test host");
             AclEntry open = AclEntry.newBuilder()
                     .setType(AclEntryType.ALLOW)
                     .setPrincipal(everyone)
