@@ -591,3 +591,77 @@ fn cfg_split_import_of_a_schema_type_is_not_flagged() {
     let sibling = "#[derive(Schema)] pub struct Body { pub a: i32 }";
     assert!(check_with_sibling(handler, sibling).is_ok());
 }
+
+/// [`check_extractors`] over the `x.rs` handler `handler_src` plus the route
+/// files `siblings` as `(module_path, file_path, source)`.
+fn check_with_siblings(handler_src: &str, siblings: &[(&str, &str, &str)]) -> syn::Result<()> {
+    let mut metadata = CollectedMetadata::new();
+    metadata.routes.push(handler_route("get"));
+    let mut file_cache = HashMap::from([(
+        "x.rs".to_string(),
+        syn::parse_str(handler_src).expect("handler parses"),
+    )]);
+    for (index, (module_path, file_path, src)) in siblings.iter().enumerate() {
+        let mut sibling = handler_route("get");
+        sibling.function_name = format!("sibling{index}");
+        sibling.module_path = (*module_path).to_string();
+        sibling.file_path = (*file_path).to_string();
+        metadata.routes.push(sibling);
+        file_cache.insert(
+            (*file_path).to_string(),
+            syn::parse_str(src).expect("sibling parses"),
+        );
+    }
+    check_extractors(&metadata, &file_cache)
+}
+
+/// An import the file binds undecidedly is not flagged: cfg-gated (one side
+/// of a `v1`/`v2` pair, or a `cfg(test)` import beside a `Schema` declaration)
+/// or bound twice. The ungated imports stay flagged (positive controls).
+#[rstest]
+#[case::cfg_split_pair_of_imports(
+    "#[cfg(feature = \"v1\")] use super::v1::Item;\n\
+     #[cfg(not(feature = \"v1\"))] use super::v2::Item;\n\
+     pub fn handler(Json(b): Json<Item>) {}",
+    false
+)]
+#[case::cfg_split_module_alias(
+    "#[cfg(not(feature = \"v1\"))] use super::v2 as api;\n\
+     #[cfg(feature = \"v1\")] use super::v1 as api;\n\
+     pub fn handler(Json(b): Json<api::Item>) {}",
+    false
+)]
+#[case::cfg_test_import_beside_schema_declaration(
+    "#[cfg(test)] use super::fixtures::Body;\n\
+     #[cfg(not(test))] #[derive(Schema)] pub struct Body { pub a: i32 }\n\
+     pub fn handler(Json(b): Json<Body>) {}",
+    false
+)]
+#[case::ungated_import_still_flagged(
+    "use super::v1::Item;\npub fn handler(Json(b): Json<Item>) {}",
+    true
+)]
+#[case::ungated_module_alias_still_flagged(
+    "use super::v1 as api;\npub fn handler(Json(b): Json<api::Item>) {}",
+    true
+)]
+fn cfg_and_duplicate_imports_are_undecided(#[case] handler: &str, #[case] flagged: bool) {
+    let siblings = [
+        ("routes::v1", "v1.rs", "pub struct Item { pub a: i32 }"),
+        (
+            "routes::v2",
+            "v2.rs",
+            "#[derive(Schema)] pub struct Item { pub a: i32 }",
+        ),
+        (
+            "routes::fixtures",
+            "fixtures.rs",
+            "pub struct Body { pub a: i32 }",
+        ),
+    ];
+    assert_eq!(
+        check_with_siblings(handler, &siblings).is_err(),
+        flagged,
+        "{handler}"
+    );
+}

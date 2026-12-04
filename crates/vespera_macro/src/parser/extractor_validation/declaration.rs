@@ -75,30 +75,85 @@ pub(super) fn non_schema_type_names(ast: &syn::File) -> HashSet<String> {
 /// The in-scope names the top-level `use` items of `ast` bind, under any cfg
 /// (a leaf's name or its `as` alias; a glob binds no name).
 fn use_bound_names(ast: &syn::File) -> HashSet<String> {
-    fn collect(tree: &syn::UseTree, out: &mut HashSet<String>) {
-        match tree {
-            syn::UseTree::Path(path) => collect(&path.tree, out),
-            syn::UseTree::Name(name) => {
-                out.insert(name.ident.unraw().to_string());
-            }
-            syn::UseTree::Rename(rename) => {
-                out.insert(rename.rename.unraw().to_string());
-            }
-            syn::UseTree::Group(group) => {
-                for item in &group.items {
-                    collect(item, out);
-                }
-            }
-            syn::UseTree::Glob(_) => {}
-        }
-    }
     let mut bound = HashSet::new();
     for item in &ast.items {
         if let syn::Item::Use(item_use) = item {
-            collect(&item_use.tree, &mut bound);
+            let mut names = Vec::new();
+            use_leaf_names(&item_use.tree, None, &mut names);
+            bound.extend(names);
         }
     }
     bound
+}
+
+/// Push the in-scope names a use-tree binds: a leaf's name, its `as` alias, or
+/// for a `self` leaf (`use a::b::{self}`) the name of the module it sits under
+/// (`parent`). A glob binds no name.
+pub(super) fn use_leaf_names(
+    tree: &syn::UseTree,
+    parent: Option<&syn::Ident>,
+    out: &mut Vec<String>,
+) {
+    match tree {
+        syn::UseTree::Path(path) => use_leaf_names(&path.tree, Some(&path.ident), out),
+        syn::UseTree::Name(name) => {
+            let bound = if name.ident == "self" {
+                parent
+            } else {
+                Some(&name.ident)
+            };
+            out.extend(bound.map(|ident| ident.unraw().to_string()));
+        }
+        syn::UseTree::Rename(rename) => out.push(rename.rename.unraw().to_string()),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                use_leaf_names(item, parent, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+/// Whether `attrs` carry a `cfg` (or a `cfg_attr`, which may add one).
+fn cfg_gated(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+}
+
+/// The names whose import from `ast` is undecided: a name a cfg-gated top-level
+/// `use` binds (the build that matters may take another side of it), or a name
+/// bound more than once across the top-level `use` leaves and the struct, enum
+/// and type declarations of the file. Such a name cannot be pinned to one
+/// declaration without cfg evaluation, so the import checks leave it alone.
+pub(super) fn undecided_import_names(ast: &syn::File) -> HashSet<String> {
+    let mut undecided = HashSet::new();
+    let mut bindings: HashMap<String, usize> = HashMap::new();
+    for item in &ast.items {
+        let (names, gated) = match item {
+            syn::Item::Use(item_use) => {
+                let mut names = Vec::new();
+                use_leaf_names(&item_use.tree, None, &mut names);
+                (names, cfg_gated(&item_use.attrs))
+            }
+            syn::Item::Struct(s) => (vec![s.ident.unraw().to_string()], false),
+            syn::Item::Enum(e) => (vec![e.ident.unraw().to_string()], false),
+            syn::Item::Type(t) => (vec![t.ident.unraw().to_string()], false),
+            _ => continue,
+        };
+        for name in names {
+            if gated {
+                undecided.insert(name.clone());
+            }
+            *bindings.entry(name).or_insert(0) += 1;
+        }
+    }
+    undecided.extend(
+        bindings
+            .into_iter()
+            .filter_map(|(name, count)| (count > 1).then_some(name)),
+    );
+    undecided
 }
 
 #[cfg(test)]
@@ -167,6 +222,50 @@ mod tests {
         assert_eq!(
             non_schema_type_names(&ast),
             HashSet::from(["Plain".to_string(), "Untouched".to_string()])
+        );
+    }
+
+    #[test]
+    fn undecided_imports_are_cfg_gated_or_bound_more_than_once() {
+        // `Item` is bound by two cfg-gated uses, `Twice` by a use and a struct,
+        // `Kind` by a use and a type alias, `Mode` by a use and an enum, and
+        // `Renamed` by a gated rename. `Plain` and `Grouped` are bound once,
+        // ungated, `v5` by a `self` leaf, and `helper` is no import at all.
+        let ast: syn::File = syn::parse_quote! {
+            #[cfg(feature = "v1")] use super::v1::Item;
+            #[cfg(not(feature = "v1"))] use super::v2::Item;
+            use super::v3::Twice;
+            pub struct Twice { pub a: i32 }
+            use super::v7::Kind;
+            pub type Kind = u8;
+            use super::v8::Mode;
+            pub enum Mode { A }
+            pub fn helper() {}
+            use super::v4::Plain;
+            use super::v5::{self, Grouped};
+            #[cfg(test)] use super::v6::Gated as Renamed;
+        };
+        assert_eq!(
+            undecided_import_names(&ast),
+            HashSet::from([
+                "Item".to_string(),
+                "Twice".to_string(),
+                "Kind".to_string(),
+                "Mode".to_string(),
+                "Renamed".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn cfg_gated_self_leaf_binds_its_module_name() {
+        let ast: syn::File = syn::parse_quote! {
+            #[cfg(test)] use crate::routes::other::{self};
+            use crate::routes::plain::{self};
+        };
+        assert_eq!(
+            undecided_import_names(&ast),
+            HashSet::from(["other".to_string()])
         );
     }
 }
