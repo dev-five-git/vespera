@@ -297,20 +297,16 @@ fn find_path_field(
     depth: usize,
 ) -> Option<(syn::Field, bool)> {
     let rename_all = input_rename_all(&struct_item.attrs);
+    let mut flattened = Vec::new();
+    // serde matches the own named fields first: the flattened structs only see
+    // a segment none of them reads, so they are searched after the loop.
     for field in &struct_item.fields {
         let flags = extract_serde_skip_flags(&field.attrs);
         if flags.skip || flags.skip_deserializing {
             continue;
         }
         if extract_flatten(&field.attrs) {
-            let flattened = unwrap_option(&field.ty);
-            if depth < MAX_CONVERSION_DEPTH
-                && let Some(inner) = named_struct_fields(flattened, struct_definitions)
-                && let Some((found, _)) =
-                    find_path_field(&inner, name, struct_definitions, depth + 1)
-            {
-                return Some((found, true));
-            }
+            flattened.push(unwrap_option(&field.ty));
             continue;
         }
         if serde_field_name(field, rename_all.as_deref()) == name
@@ -321,7 +317,11 @@ fn find_path_field(
             return Some((field.clone(), false));
         }
     }
-    None
+    flattened.into_iter().find_map(|ty| {
+        let inner =
+            named_struct_fields(ty, struct_definitions).filter(|_| depth < MAX_CONVERSION_DEPTH)?;
+        find_path_field(&inner, name, struct_definitions, depth + 1).map(|(found, _)| (found, true))
+    })
 }
 
 /// An inline `{type: string, ..}` schema (a string field, `Uuid`, ...).

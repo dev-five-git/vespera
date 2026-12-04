@@ -60,6 +60,13 @@ const DEFINITIONS: &[(&str, &str)] = &[
         "pub struct Slugged { pub org_id: u64, #[serde(flatten)] pub key: SlugKey }",
     ),
     ("SlugKey", "pub struct SlugKey { pub slug: uuid::Uuid }"),
+    // serde reads the own `id` (an integer) before the flattened `Inner`'s
+    // (a uuid), so the segment is the integer one, not a string placeholder.
+    (
+        "Shadowed",
+        "pub struct Shadowed { #[serde(flatten)] pub key: Inner, pub id: u32 }",
+    ),
+    ("Inner", "pub struct Inner { pub id: uuid::Uuid }"),
     (
         "WrapPath",
         "#[serde(transparent)] pub struct WrapPath(TwoIds);",
@@ -208,6 +215,7 @@ fn render(func_src: &str, path_params: &[&str]) -> String {
 // Round 12: a field reached through `flatten` is buffered as a string; a
 // string field keeps its schema.
 #[case::path_flatten_string("path_flatten_string", "fn f(p: Path<Slugged>) {}", &["org_id", "slug"])]
+#[case::path_own_field_shadows_flatten("path_own_field_shadows_flatten", "fn f(p: Path<Shadowed>) {}", &["id"])]
 #[case::raw_identifier_bare("raw_identifier_bare", "fn f(r#type: i32) {}", &["type"])]
 // Round 13: a plain newtype with several segments is typed from its field.
 #[case::path_newtype_struct_fields("path_newtype_struct_fields", "fn f(p: Path<NewIds>) {}", &["a", "b"])]

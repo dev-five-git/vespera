@@ -101,21 +101,6 @@ impl Scope<'_> {
     }
 }
 
-/// The items of the inline module at `path` below `items`.
-fn module_items<'a>(items: &'a [syn::Item], path: &[String]) -> Option<&'a [syn::Item]> {
-    let Some((first, rest)) = path.split_first() else {
-        return Some(items);
-    };
-    items.iter().find_map(|item| match item {
-        syn::Item::Mod(syn::ItemMod {
-            ident,
-            content: Some((_, inner)),
-            ..
-        }) if ident.unraw() == first => module_items(inner, rest),
-        _ => None,
-    })
-}
-
 /// The inline module path of the function `name` among `items`, preferring
 /// the shallowest one: a same-named helper in an inline module never shadows
 /// a top-level handler, and test-only (`#[cfg(test)]`) modules are skipped.
@@ -143,11 +128,13 @@ fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
 mod binary_roots;
 mod expansion;
 mod imports;
+mod inline_modules;
 pub use expansion::expand_return_type_alias;
 use expansion::has_alias_position;
 use imports::{
     declares_mod, glob_declares_module, imported_nominal, reexported_alias, renamed_import,
 };
+use inline_modules::module_items;
 
 /// Identifies one alias definition: its tokens, its file (`None` for the
 /// handler's own, already parsed file) and the inline module path inside it.

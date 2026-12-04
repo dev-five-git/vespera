@@ -1,5 +1,5 @@
 ---
-source: crates/vespera_macro/src/parser/parameters/query.rs
+source: crates/vespera_macro/src/parser/parameters/query/tests.rs
 expression: "schemas.join(\"\\n\")"
 ---
 {"type":"integer","format":"int64"}
