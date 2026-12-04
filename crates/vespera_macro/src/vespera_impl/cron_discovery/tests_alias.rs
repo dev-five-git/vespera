@@ -362,6 +362,35 @@ fn renamed_parent_import_of_a_foreign_cron_is_not_vespera(
     assert_eq!(placed(&jobs), expected(expected_jobs));
 }
 
+/// R80-M5-L1: an inherited `use super::job as cron;` under an undecided `#[cfg]`
+/// is foreign only when nothing else decides the bare `cron`. The vespera
+/// import gated by the opposite predicate is in effect in the build where the
+/// inherited one is not, so its job is scheduled (the inherited rename used to
+/// set `explicit_foreign` unconditionally and dropped it).
+#[rstest]
+#[case::undecided_inherited_foreign_loses_to_the_opposite_vespera_gate(
+    r#"use other::cron as job; mod jobs { #[cfg(feature = "x")] use super::job as cron; #[cfg(not(feature = "x"))] use vespera::cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::undecided_inherited_foreign_alone_stays_foreign(
+    r#"use other::cron as job; mod jobs { #[cfg(feature = "x")] use super::job as cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+#[case::ungated_inherited_foreign_beats_an_undecided_vespera_import(
+    r#"use other::cron as job; mod jobs { use super::job as cron; #[cfg(feature = "x")] use vespera::cron; #[cron("1 * * * * *")] pub async fn tick() {} }"#,
+    &[]
+)]
+fn undecided_inherited_cron_rename_is_conditionally_foreign(
+    #[case] source: &str,
+    #[case] expected_jobs: &[(&str, &str, &str)],
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_jobs));
+}
+
 /// R63-MR5-L1: a raw spelling of the `cron` name (`as r#cron`) is the same
 /// name as the plain one, so each guard compares the unraw identifier.
 #[rstest]
