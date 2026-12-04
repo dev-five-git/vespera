@@ -700,11 +700,14 @@ fn split_rename_all_keeps_both_sides() {
     );
 }
 
-/// R84-SM3-L1: `user_1` and `user1` both name `MemoSchema_User1`. The second
-/// relation field is refused under the same `cfg`, and a `cfg`-gated twin is
-/// let through (the two fields may never be active together).
-#[test]
-fn colliding_circular_inline_names_are_refused() {
+/// The two colliding relation fields (`user_1` / `user1`) and the inline
+/// types they generate, both named `MemoSchema_User1`.
+fn colliding_relation_pair() -> (
+    InlineRelationType,
+    RelationFieldInfo,
+    InlineRelationType,
+    RelationFieldInfo,
+) {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let models_dir = temp_dir.path().join("src").join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -734,7 +737,14 @@ fn colliding_circular_inline_names_are_refused() {
     });
     assert_eq!(first.type_name, "MemoSchema_User1");
     assert_eq!(second.type_name, "MemoSchema_User1");
+    (first, first_rel, second, second_rel)
+}
 
+/// R84-SM3-L1: `user_1` and `user1` both name `MemoSchema_User1`. The second
+/// relation field is refused when ungated (the message names both fields).
+#[test]
+fn colliding_circular_inline_names_are_refused() {
+    let (first, first_rel, second, second_rel) = colliding_relation_pair();
     let mut claims = InlineTypeClaims::default();
     claims
         .claim(&first, &first_rel, &TokenStream::new())
@@ -745,12 +755,50 @@ fn colliding_circular_inline_names_are_refused() {
     let message = err.to_string();
     assert!(message.contains("`user_1` and `user1`"), "{message}");
     assert!(message.contains("MemoSchema_User1"), "{message}");
+}
 
-    let mut gated = InlineTypeClaims::default();
-    gated
-        .claim(&first, &first_rel, &quote!(#[cfg(feature = "a")]))
+/// R85-SM3-L1: only a complementary `cfg` pair (`P` and `not(P)`) can never be
+/// active together, so it is the one pair let through, in either order.
+#[rstest]
+#[case::complementary(quote!(#[cfg(feature = "a")]), quote!(#[cfg(not(feature = "a"))]))]
+#[case::complementary_reversed(quote!(#[cfg(not(feature = "a"))]), quote!(#[cfg(feature = "a")]))]
+#[case::complementary_compound(quote!(#[cfg(all(unix, feature = "a"))]), quote!(#[cfg(not(all(unix, feature = "a")))]))]
+fn complementary_gated_twins_are_accepted(
+    #[case] first_cfg: TokenStream,
+    #[case] second_cfg: TokenStream,
+) {
+    let (first, first_rel, second, second_rel) = colliding_relation_pair();
+    let mut claims = InlineTypeClaims::default();
+    claims
+        .claim(&first, &first_rel, &first_cfg)
         .expect("first gated claim");
-    gated
-        .claim(&second, &second_rel, &quote!(#[cfg(not(feature = "a"))]))
-        .expect("differently gated twin is accepted");
+    claims
+        .claim(&second, &second_rel, &second_cfg)
+        .expect("complementary gated twin is accepted");
+}
+
+/// R85-SM3-L1: every other pair may be active together (an ungated field, two
+/// different gates, a stacked pair, the same gate twice) and is refused.
+#[rstest]
+#[case::ungated_then_gated(quote!(), quote!(#[cfg(feature = "x")]))]
+#[case::gated_then_ungated(quote!(#[cfg(feature = "x")]), quote!())]
+#[case::two_different_gates(quote!(#[cfg(feature = "a")]), quote!(#[cfg(feature = "b")]))]
+#[case::same_gate(quote!(#[cfg(feature = "a")]), quote!(#[cfg(feature = "a")]))]
+#[case::negated_different_gate(quote!(#[cfg(not(feature = "a"))]), quote!(#[cfg(feature = "b")]))]
+#[case::both_negated(quote!(#[cfg(not(feature = "a"))]), quote!(#[cfg(not(feature = "a"))]))]
+#[case::stacked_gates(quote!(#[cfg(feature = "a")] #[cfg(feature = "b")]), quote!(#[cfg(not(feature = "a"))]))]
+#[case::not_a_cfg_attribute(quote!(#[doc = "x"]), quote!(#[cfg(not(feature = "a"))]))]
+fn colliding_relation_fields_not_provably_exclusive_are_refused(
+    #[case] first_cfg: TokenStream,
+    #[case] second_cfg: TokenStream,
+) {
+    let (first, first_rel, second, second_rel) = colliding_relation_pair();
+    let mut claims = InlineTypeClaims::default();
+    claims
+        .claim(&first, &first_rel, &first_cfg)
+        .expect("first claim of the name is accepted");
+    let err = claims
+        .claim(&second, &second_rel, &second_cfg)
+        .expect_err("a second claim that is not provably exclusive is refused");
+    assert!(err.to_string().contains("MemoSchema_User1"), "{err}");
 }

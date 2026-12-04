@@ -139,6 +139,10 @@ fn default_fn_is_resolved_from_the_struct_module(
     #[case] expected: Option<&str>,
 ) {
     let temp_dir = tempfile::TempDir::new().unwrap();
+    // R85-SM0-T1: the temp file is outside the crate. Without its own manifest
+    // dir the real crate's module tree is walked for it (every module file of
+    // vespera_macro, repeated per case), past tarpaulin's per-test timeout.
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
     let file_path = temp_dir.path().join("nested.rs");
     std::fs::write(&file_path, NESTED_DEFAULTS).unwrap();
     crate::schema_macro::file_cache::bump_epoch();
