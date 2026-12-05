@@ -32,7 +32,16 @@ const DEFINITIONS: &[(&str, &str)] = &[
         "Adjacent",
         r#"#[serde(tag = "t", content = "c")] enum Adjacent { A(u8), B(String) }"#,
     ),
+    (
+        "AdjOpt",
+        r#"#[serde(tag = "type", content = "data")] enum AdjOpt { A(u8), B(String) }"#,
+    ),
+    (
+        "TypeReq",
+        r#"struct TypeReq { #[serde(rename = "type")] kind: String }"#,
+    ),
     ("KindNum", "struct KindNum { kind: u8 }"),
+    ("ExtAKC", "enum ExtAKC { A(u8), K(u8), C(u8) }"),
     ("Limit", "struct Limit { limit: u32 }"),
     ("OptLimit", "struct OptLimit { limit: Option<String> }"),
     ("StrLimit", "struct StrLimit { limit: String }"),
@@ -106,9 +115,9 @@ fn views(src: &str) -> (serde_json::Value, serde_json::Value) {
     )
 }
 
-/// The first `key` property the request view of `src` documents, in its
-/// object or in one of its `allOf` members (`Null` when none does).
-fn request_property(src: &str, key: &str) -> serde_json::Value {
+/// Every `key` property the request view of `src` documents: one per object
+/// (the view itself, or each of its `allOf` members) that documents it.
+fn request_properties(src: &str, key: &str) -> Vec<serde_json::Value> {
     let (request, _) = views(src);
     let members = request
         .get("allOf")
@@ -118,8 +127,20 @@ fn request_property(src: &str, key: &str) -> serde_json::Value {
     members
         .iter()
         .map(|member| member["properties"][key].clone())
-        .find(|property| !property.is_null())
-        .unwrap_or(serde_json::Value::Null)
+        .filter(|property| !property.is_null())
+        .collect()
+}
+
+/// The `key` property the request view of `src` documents (`Null` when none
+/// does). Two objects documenting it would be ambiguous, so it fails then.
+fn request_property(src: &str, key: &str) -> serde_json::Value {
+    let mut properties = request_properties(src, key);
+    assert!(
+        properties.len() <= 1,
+        "{src}: `{key}` documented {} times: {properties:?}",
+        properties.len()
+    );
+    properties.pop().unwrap_or(serde_json::Value::Null)
 }
 
 /// The request views of the struct members of [`DEFINITIONS`], by name, the
@@ -192,9 +213,16 @@ fn leaver_does_not_see_a_key_taken_earlier(#[case] src: &str, #[case] alone_acce
 #[test]
 fn leaver_does_not_join_a_key_taken_earlier_when_open() {
     let src = "struct Req { #[serde(flatten)] page: TagPage, #[serde(flatten)] lean: LeanU8 }";
-    let json = request_property(src, "tag").to_string();
-    assert!(!json.contains("integer"), "{json}");
-    assert!(!json.contains("\"not\""), "{json}");
+    // The `TagPage` member is a `$ref`: only the inline leaver's view is listed.
+    for property in &request_properties(src, "tag") {
+        let json = property.to_string();
+        assert!(!json.contains("integer"), "{json}");
+        assert!(!json.contains("\"not\""), "{json}");
+    }
+    assert!(
+        request_accepts(src, &serde_json::json!({"tag": "x", "page": 1, "by": "me"})),
+        "{src}"
+    );
 }
 
 /// A later adjacently tagged enum takes its tag key: the leaver declared before
@@ -653,14 +681,25 @@ fn optional_enum_key_a_later_taker_requires_needs_another_key(#[case] src: &str)
     );
 }
 
-/// R96-P3-L1, denied view: the enum takes exactly one key, so a second listed
-/// key that the taker does not need is still refused (`{"A": 1, "K": 2}` is
-/// the only two-key body accepted, and `{"A": 1}` alone is refused by the taker).
+/// R96-P3-L1, denied view, with a third listed key: the optional enum takes
+/// exactly one listed key, so `C` (listed, not required) beside the required
+/// `K` is refused by the one-key rule, not by `additionalProperties`. serde
+/// takes the first listed key (`A`, or `C` in `{"C":2,"K":3}`) and leaves any
+/// other one to the outer `deny_unknown_fields`. `{"A":1}` alone is refused by
+/// the taker.
 #[test]
-fn optional_enum_denied_refuses_a_second_listed_key_besides_the_required_one() {
-    let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: Option<ExtAK>, #[serde(flatten)] m: MK }";
+fn optional_enum_denied_takes_one_listed_key_besides_the_required_one() {
+    let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: Option<ExtAKC>, #[serde(flatten)] m: MK }";
     assert!(
-        !request_accepts(src, &serde_json::json!({"A": 1, "K": 2, "B": 3})),
+        !request_accepts(src, &serde_json::json!({"A": 1, "C": 2, "K": 3})),
+        "{src}"
+    );
+    assert!(
+        request_accepts(src, &serde_json::json!({"A": 1, "K": 2})),
+        "{src}"
+    );
+    assert!(
+        request_accepts(src, &serde_json::json!({"C": 2, "K": 3})),
         "{src}"
     );
     assert!(!request_accepts(src, &serde_json::json!({"A": 1})), "{src}");
@@ -677,4 +716,31 @@ fn optional_enum_denied_refuses_a_second_listed_key_besides_the_required_one() {
 fn optional_enum_whose_only_key_a_later_taker_requires_refuses_every_body(#[case] src: &str) {
     assert!(!request_accepts(src, &serde_json::json!({"K": 2})), "{src}");
     assert!(!request_accepts(src, &serde_json::json!({})), "{src}");
+}
+
+/// R97-P3-L1: an OPTIONAL adjacently tagged enum whose tag `type` a later
+/// non-optional taker REQUIRES. serde's adjacent enum takes `type` (and its
+/// content) whole, so the taker never sees `type`: every body is refused, open
+/// and denied alike (serde-proven in `flatten_request_fidelity_r97.rs`). The
+/// enum's payload keys are not documented either, since no body can use them.
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] e: Option<AdjOpt>, #[serde(flatten)] m: TypeReq }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: Option<AdjOpt>, #[serde(flatten)] m: TypeReq }"
+)]
+fn optional_adjacent_enum_whose_tag_a_later_taker_requires_refuses_every_body(#[case] src: &str) {
+    for body in [
+        serde_json::json!({"type": "A", "data": 1}),
+        serde_json::json!({"type": "B", "data": "x"}),
+        serde_json::json!({"type": "x"}),
+        serde_json::json!({"data": 1}),
+        serde_json::json!({}),
+    ] {
+        assert!(!request_accepts(src, &body), "{src} {body}");
+    }
+    assert_eq!(
+        request_property(src, "data"),
+        serde_json::Value::Null,
+        "{src}"
+    );
 }

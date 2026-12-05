@@ -73,17 +73,25 @@ pub(super) fn opaque_member(
     // enum keeps its branches (`None` when they fail), but not the keys an own
     // field consumes.
     let mut relaxed = false;
-    if request
-        && !optional
-        && shadowed(
-            &mut schema,
-            &mut listed,
-            tag.as_deref(),
-            content.as_deref(),
-            pinned,
-            definition.as_deref(),
-        )
-    {
+    // An adjacently or internally tagged enum takes its tag and content keys
+    // whole, so a later non-optional taker REQUIRING one of them never sees it
+    // and serde refuses every body (serde-proven, R97-P3-L1). Optional or not,
+    // the member is unsatisfiable (and not `lenient`-wrapped below, which would
+    // accept every body).
+    let taken_by_taker =
+        request && !variant_keyed && listed.iter().any(|(key, _)| later_required.contains(key));
+    let unsatisfiable = taken_by_taker
+        || (request
+            && !optional
+            && shadowed(
+                &mut schema,
+                &mut listed,
+                tag.as_deref(),
+                content.as_deref(),
+                pinned,
+                definition.as_deref(),
+            ));
+    if unsatisfiable {
         schema = never_present();
         listed.clear();
     } else {
@@ -106,7 +114,7 @@ pub(super) fn opaque_member(
         any_of_branches(&mut schema);
     }
     // serde turns any failure of an optional member into `None`.
-    if optional {
+    if optional && !unsatisfiable {
         schema = lenient(schema);
         // Outside the wrap, which would hide it (R96-P3-L1).
         if relaxed && !enforce {

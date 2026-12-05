@@ -24,7 +24,9 @@
 //! that serde's order-dependent choice refuses.
 //!
 //! An OPTIONAL enum is `None` instead of failing (serde turns its failure into
-//! `None`), so the callers leave it as it is.
+//! `None`), so [`shadowed`] is not applied to it: its branches stay, and the
+//! caller relaxes them through [`relax_required`] and `keyed::needs_another_key`
+//! instead (see `opaque::opaque_member`).
 
 use std::collections::BTreeSet;
 
