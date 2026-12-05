@@ -11,9 +11,8 @@ use syn::Type;
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 
-use super::{
-    Binding, DeriveSite, UseCollector, alias_target, crate_rooted, glob_target, memoized_collector,
-};
+use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
+use super::{Binding, DeriveSite, UseCollector, memoized_collector};
 
 /// One name an ancestor module binds that a glob would bring into the derive's module.
 pub(in crate::schema_assertions) struct InheritedName {
@@ -25,6 +24,9 @@ pub(in crate::schema_assertions) struct InheritedName {
     pub(super) import: String,
     /// What the name stands for (`std::collections::BTreeMap`, `serde_json::Map`).
     pub(super) target: String,
+    /// Whether the name is decided by an undecided `#[cfg]` (R103-SCOPE-2): `import`
+    /// is then the gated item, and the name is refused, not rewritten.
+    pub(super) gated: bool,
 }
 
 /// The lazy [`InheritedName`]s of the derive of `site` (read on first use, like
@@ -42,10 +44,14 @@ fn call_site_inherited(site: &DeriveSite) -> Vec<InheritedName> {
     let file = proc_macro2::Span::call_site().local_file();
     let collector = memoized_collector(file.as_deref());
     let scopes = collector.scopes_of(site).unwrap_or_default();
-    scopes
-        .first()
-        .filter(|_| scopes.len() == 1)
-        .map_or_else(Vec::new, |scope| collector.inherited_aliases(scope))
+    // The derive's module is its innermost scope's module (a block derive sits in one).
+    scopes.last().map_or_else(Vec::new, |deepest| {
+        collector
+            .inherited_aliases(module_of(deepest))
+            .into_iter()
+            .chain(collector.undecided_glob_names(&scopes))
+            .collect()
+    })
 }
 
 impl UseCollector {
@@ -88,6 +94,35 @@ impl UseCollector {
             }
         }
         found
+    }
+
+    /// The glob-reachable names a `#[cfg]` decides (R103-SCOPE-2): a bare `Map` a
+    /// serde_json glob binds, or a bare `JsonValue` a SeaORM glob binds, when every
+    /// binding of that name the derive sees is `#[cfg]`-gated and one of them is not
+    /// serde_json's own. vespera does not evaluate the cfg, so the field is refused.
+    pub(super) fn undecided_glob_names(&self, scopes: &[Vec<String>]) -> Vec<InheritedName> {
+        [("Map", "serde_json"), ("JsonValue", "sea_orm")]
+            .into_iter()
+            .filter_map(|(name, krate)| {
+                let glob = self.visible_bindings(Some(scopes)).find_map(
+                    |(path, binding, glob_scope)| {
+                        (matches!(binding, Binding::Glob)
+                            && !crate_rooted(path)
+                            && !is_ancestor_glob(glob_scope, path)
+                            && path.iter().any(|segment| segment == krate))
+                        .then_some(path)
+                    },
+                )?;
+                let shadow = self.undecided_shadow(scopes, name)?;
+                Some(InheritedName {
+                    name: name.to_owned(),
+                    module: module_of(scopes.last()?).to_vec(),
+                    import: shadow.written.clone(),
+                    target: format!("{}::{name}", glob.join("::")),
+                    gated: true,
+                })
+            })
+            .collect()
     }
 
     /// The names `module` binds (a `use`, renamed or not) or declares.
@@ -148,6 +183,7 @@ impl UseCollector {
             module: module.to_vec(),
             import: written,
             target,
+            gated: false,
         })
     }
 }
@@ -163,6 +199,7 @@ pub(in crate::schema_assertions) fn inherited_names_of(names: &[(&str, &str)]) -
             module: Vec::new(),
             import: format!("{target} as {name}"),
             target: (*target).to_owned(),
+            gated: false,
         })
         .collect();
     LazyCell::new(Box::new(move || names))
@@ -206,13 +243,19 @@ impl<'ast> Visit<'ast> for InheritedRoots<'_> {
                 } else {
                     format!("module `{}`", found.module.join("::"))
                 };
-                self.errors.push(syn::Error::new(
-                    root.ident.span(),
+                let message = if found.gated {
+                    format!(
+                        "`{name}` here may be the glob-imported `{}`: a `#[cfg]`-gated {} in {module} shadows that glob in some builds, and vespera does not evaluate cfg - write the full path (`{}`) or drop the cfg",
+                        found.target, found.import, found.target
+                    )
+                } else {
                     format!(
                         "`{name}` here comes from the glob import of `use {}` in {module}; vespera does not follow aliases through glob imports - write the full path (`{}`) or import it in this module",
                         found.import, found.target
-                    ),
-                ));
+                    )
+                };
+                self.errors
+                    .push(syn::Error::new(root.ident.span(), message));
             }
         }
         syn::visit::visit_type_path(self, type_path);
