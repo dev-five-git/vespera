@@ -7,9 +7,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use syn::Type;
+use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
+use syn::{Token, Type};
 
 use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
@@ -150,7 +151,8 @@ fn target_ident(part: &str, span: proc_macro2::Span) -> syn::Ident {
 /// `resolve_path_with` against the call-site file's aliases. The type-schema
 /// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
 pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
-    resolve_path_with(path, &call_site_crate_aliases(None))
+    let declaring = DECLARING_ITEM.with(|current| current.borrow().clone());
+    resolve_path_with(path, &call_site_crate_aliases(declaring.as_deref()))
 }
 
 /// `input` with every type path whose root the file at `file` aliases rewritten
@@ -256,6 +258,27 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare: &BareImports) -> bool {
                 .skip(1)
                 .any(|segment| segment.ident == "serde_json")
     }
+}
+
+thread_local! {
+    /// The derived item whose schema is being converted, see [`with_declaring_item`].
+    static DECLARING_ITEM: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Runs `convert` with `ident` as the item the call-site type paths belong to, so
+/// [`call_site_path`] applies the aliases visible in that item's module
+/// (R98-P4-L1). Nested items restore the outer one on return.
+pub fn with_declaring_item<T>(ident: &str, convert: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            DECLARING_ITEM.with(|current| *current.borrow_mut() = outer);
+        }
+    }
+    let outer = DECLARING_ITEM.with(|current| current.replace(Some(ident.to_owned())));
+    let _restore = Restore(outer);
+    convert()
 }
 
 /// The call-site file's crate aliases (see [`CrateAliasImport`]): the ones
@@ -367,6 +390,8 @@ struct UseCollector {
     /// The type, trait and module items the file declares (`struct Map`,
     /// `mod Map`, ...), at any depth, each with the module it sits in.
     declared: Vec<(Vec<String>, String)>,
+    /// The `declared` type items that derive `Schema` (see [`derives_schema`]).
+    derived: Vec<(Vec<String>, String)>,
 }
 
 impl UseCollector {
@@ -395,30 +420,65 @@ impl UseCollector {
             .collect()
     }
 
-    /// The module scopes the derived item `ident` is declared in (`declared`).
-    /// Empty when the file declares no item of that name (a derive expanded
-    /// from a macro body): the bindings of the whole file then count.
+    /// The module scopes the derived item `ident` is declared in. The modules
+    /// whose `ident` carries `#[derive(Schema)]` are preferred (a sibling module's
+    /// same-named struct without the derive is not the derived item, R98-M4-H1);
+    /// without any, every module declaring that name. Empty when the file declares
+    /// no item of that name (a derive expanded from a macro body): the bindings of
+    /// the whole file then count.
     fn scopes_of(&self, ident: &str) -> Vec<Vec<String>> {
-        self.declared
-            .iter()
-            .filter(|(_, declared)| declared == ident)
-            .map(|(scope, _)| scope.clone())
-            .collect()
+        let named = |items: &[(Vec<String>, String)]| -> Vec<Vec<String>> {
+            items
+                .iter()
+                .filter(|(_, declared)| declared == ident)
+                .map(|(scope, _)| scope.clone())
+                .collect()
+        };
+        let derived = named(&self.derived);
+        if derived.is_empty() {
+            named(&self.declared)
+        } else {
+            derived
+        }
     }
 
-    /// The bindings a derive declared in each of `scopes` sees: those of its own
-    /// module and of the modules enclosing it. A binding of a sibling or child
-    /// module is not visible there (`use` is private to its module), so it does
-    /// not apply (R97-MR4-M1). With several declaring modules a binding must be
-    /// visible in each of them. No `scopes` (a file-wide view) sees all of them.
+    /// The bindings a derive declared in `scopes` sees. A `use` is private to
+    /// its module and is not inherited by a child module, so a binding counts only
+    /// where `reaches` says it is in scope (R98-M4-M1). The derive sits in one of
+    /// the declaring modules (`scopes`), so a binding visible in any of them may
+    /// apply (R98-M4-H1). No `scopes` (a file-wide view) sees all of them.
     fn visible_bindings<'a>(
         &'a self,
         scopes: &'a [Vec<String>],
     ) -> impl Iterator<Item = &'a (Vec<String>, Binding, Vec<String>)> + 'a {
         self.bindings.iter().filter(move |(_, _, binding_scope)| {
-            scopes
-                .iter()
-                .all(|derive_scope| derive_scope.starts_with(binding_scope))
+            scopes.is_empty()
+                || scopes
+                    .iter()
+                    .any(|derive_scope| self.reaches(binding_scope, derive_scope))
+        })
+    }
+
+    /// Whether a binding of `binding_scope` is in scope in the module
+    /// `derive_scope`: the module's own bindings, the parent's when the module
+    /// glob-imports it (`use super::*;`, and so on up the chain), or the crate
+    /// root's when it globs `use crate::*;`.
+    fn reaches(&self, binding_scope: &[String], derive_scope: &[String]) -> bool {
+        if binding_scope == derive_scope {
+            return true;
+        }
+        let up = derive_scope.split_last().is_some_and(|(_, parent)| {
+            self.globs(derive_scope, "super") && self.reaches(binding_scope, parent)
+        });
+        up || (binding_scope.is_empty() && self.globs(derive_scope, "crate"))
+    }
+
+    /// Whether the module `scope` has a `use <root>::*;` glob (`super` or `crate`).
+    fn globs(&self, scope: &[String], root: &str) -> bool {
+        self.bindings.iter().any(|(path, binding, binding_scope)| {
+            binding_scope.as_slice() == scope
+                && matches!(binding, Binding::Glob)
+                && path.as_slice() == [root]
         })
     }
 
@@ -488,6 +548,22 @@ impl UseCollector {
     }
 }
 
+/// Whether the attributes derive `Schema` (`#[derive(Schema)]`, `vespera::Schema`).
+fn derives_schema(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("derive")
+            && attr
+                .parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
+                .is_ok_and(|paths| {
+                    paths.iter().any(|path| {
+                        path.segments
+                            .last()
+                            .is_some_and(|last| last.ident == "Schema")
+                    })
+                })
+    })
+}
+
 /// Whether a `use` path starts at `crate` / `self` / `super` (a module of this
 /// crate, see [`is_crate_local_root`](crate::schema_macro::is_crate_local_root)).
 fn crate_rooted(path: &[String]) -> bool {
@@ -520,17 +596,22 @@ fn alias_target(path: &[String], name: &str) -> Option<String> {
 
 impl<'ast> Visit<'ast> for UseCollector {
     fn visit_item(&mut self, item: &'ast syn::Item) {
-        let declared = match item {
-            syn::Item::Struct(item) => Some(&item.ident),
-            syn::Item::Enum(item) => Some(&item.ident),
-            syn::Item::Union(item) => Some(&item.ident),
-            syn::Item::Type(item) => Some(&item.ident),
-            syn::Item::Trait(item) => Some(&item.ident),
-            syn::Item::Mod(item) => Some(&item.ident),
-            _ => None,
+        let (declared, attrs) = match item {
+            syn::Item::Struct(item) => (Some(&item.ident), item.attrs.as_slice()),
+            syn::Item::Enum(item) => (Some(&item.ident), item.attrs.as_slice()),
+            syn::Item::Union(item) => (Some(&item.ident), item.attrs.as_slice()),
+            syn::Item::Type(item) => (Some(&item.ident), item.attrs.as_slice()),
+            syn::Item::Trait(item) => (Some(&item.ident), item.attrs.as_slice()),
+            syn::Item::Mod(item) => (Some(&item.ident), item.attrs.as_slice()),
+            _ => (None, &[][..]),
         };
         self.declared
             .extend(declared.map(|ident| (self.scope.clone(), ident.to_string())));
+        self.derived.extend(
+            declared
+                .filter(|_| derives_schema(attrs))
+                .map(|ident| (self.scope.clone(), ident.to_string())),
+        );
         // An inline module's items are visited inside its own scope: a `use`
         // there binds in that module only.
         let outer = self.scope.len();
@@ -610,3 +691,5 @@ fn flatten_use_tree(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_scope;

@@ -247,7 +247,8 @@ fn moved_away(content: &str, name: &str, scope: &str) -> bool {
 /// invokes a macro at its own level whose arguments name `name`: such a
 /// macro (`mod b { job!(sweep); }`) generates `b::sweep`, so an entry of
 /// `b` is not a stale view even when the one textual `fn sweep` sits in
-/// another module (R58-MR2-2).
+/// another module (R58-MR2-2). A `macro_rules!` definition there mentions
+/// names without invoking them, so it does not count (R98-MR2-L1).
 fn invoked_in_module(content: &str, name: &str, scope: &str) -> bool {
     syn::parse_file(content).is_ok_and(|file| {
         let mut items: &[syn::Item] = &file.items;
@@ -255,7 +256,7 @@ fn invoked_in_module(content: &str, name: &str, scope: &str) -> bool {
             items = inline_module_items(items, segment);
         }
         items.iter().any(|item| {
-            matches!(item, syn::Item::Macro(made) if contains_ident(&made.mac.tokens.to_string(), name))
+            matches!(item, syn::Item::Macro(made) if !made.mac.path.is_ident("macro_rules") && contains_ident(&made.mac.tokens.to_string(), name))
         })
     })
 }

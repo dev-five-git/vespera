@@ -400,6 +400,30 @@ fn ide_entry_of_the_module_a_handler_left_is_dropped() {
     assert_eq!(kept, vec!["new"]);
 }
 
+/// A `macro_rules!` definition in `b` that mentions `sweep` only defines a
+/// macro: `b` invokes nothing, so its entry is a stale view of the `fn sweep`
+/// that moved to `a` (R98-MR2-L1).
+#[test]
+fn ide_macro_rules_definition_does_not_count_as_an_invocation() {
+    let (_temp, path) = write_source(
+        "ide_macro_def.rs",
+        "mod a { pub async fn def_sweep() {} }
+mod b { macro_rules! sweep_gen { () => { def_sweep() } } }",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("def_sweep", &path, Some("b"), "stale-b"),
+    );
+    let items = current_crate_items(&TEST_STORAGE);
+    let kept: Vec<&str> = retain_declared(items.as_slice())
+        .iter()
+        .filter(|found| found.fn_name == "def_sweep")
+        .map(|found| found.payload)
+        .collect();
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
 /// `mod b { job!(sweep); }` generates `b::sweep` while the one textual
 /// `fn sweep` sits in `a`: both known entries stay in the IDE, the `b` one
 /// is the macro's output, not a stale view (R58-MR2-2).

@@ -65,15 +65,18 @@ pub fn parse_struct_to_schema(
     let struct_item = &*super::self_type::struct_with_self_named(struct_item);
     // The generic definition's own component: `Tree<T>` inside `Tree<T>`
     // refers back to `Tree` instead of materialising `Tree_T`.
-    super::generic_instances::with_definition(
-        &struct_item.ident,
-        &struct_item.generics,
-        &struct_item.attrs,
-        &|path: &syn::Path| {
-            super::type_schema::scoped_component(path, known_schemas, struct_definitions)
-        },
-        || parse_struct_body(struct_item, known_schemas, struct_definitions),
-    )
+    // The field paths resolve their aliases in this struct's module (R98-P4-L1).
+    crate::schema_assertions::with_declaring_item(&struct_item.ident.to_string(), || {
+        super::generic_instances::with_definition(
+            &struct_item.ident,
+            &struct_item.generics,
+            &struct_item.attrs,
+            &|path: &syn::Path| {
+                super::type_schema::scoped_component(path, known_schemas, struct_definitions)
+            },
+            || parse_struct_body(struct_item, known_schemas, struct_definitions),
+        )
+    })
 }
 
 fn parse_struct_body(

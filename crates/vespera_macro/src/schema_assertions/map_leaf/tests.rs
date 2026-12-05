@@ -499,31 +499,39 @@ fn bare_json_value_import_follows_the_use_items(#[case] src: &str, #[case] impor
     );
 }
 
-/// R97-MR4-M1: a `use ... as Map` binds only in the module it sits in. A derive
-/// in a sibling module keeps its `Map` (the user type there); a derive in the
-/// binding's own module, or in a module nested under it, still gets the alias.
+/// R97-MR4-M1 / R98-M4-M1: a `use ... as Map` binds only in the module it sits
+/// in. A derive in a sibling module keeps its `Map` (the user type there), and a
+/// module nested under the binding's module sees it only through `use super::*;`
+/// (a `use` is not inherited by a child module).
 #[test]
 fn resolve_file_aliases_applies_an_alias_only_where_it_is_visible() {
     let path = std::env::temp_dir().join(format!("vespera-scope-{}.rs", std::process::id()));
     std::fs::write(
         &path,
-        "use std::collections::HashMap as Top;\n\
-         mod db { use std::collections::HashMap as Map; }\n\
-         mod models { pub struct Page { pub m: Map, pub t: Top } }\n\
-         mod store { use std::collections::HashMap as Map; pub struct Shelf { pub m: Map } }\n",
+        "use std::collections::HashMap as Top;
+         mod db { use std::collections::HashMap as Map; }
+         mod models { pub struct Page { pub m: Map, pub t: Top } }
+         mod store { use std::collections::HashMap as Map; pub struct Shelf { pub m: Map } }
+         mod inherits { use super::*; pub struct Pantry { pub t: Top } }
+",
     )
     .unwrap();
     let mut sibling: syn::DeriveInput = syn::parse_str("struct Page { m: Map, t: Top }").unwrap();
     let mut same: syn::DeriveInput = syn::parse_str("struct Shelf { m: Map }").unwrap();
+    let mut glob: syn::DeriveInput = syn::parse_str("struct Pantry { t: Top }").unwrap();
     resolve_file_aliases(&mut sibling, Some(&path));
     resolve_file_aliases(&mut same, Some(&path));
+    resolve_file_aliases(&mut glob, Some(&path));
     std::fs::remove_file(&path).unwrap();
     let sibling = quote::quote!(#sibling).to_string().replace(' ', "");
     let same = quote::quote!(#same).to_string().replace(' ', "");
+    let glob = quote::quote!(#glob).to_string().replace(' ', "");
     assert!(sibling.contains("m:Map"), "{sibling}");
     assert!(!sibling.contains("m:std"), "{sibling}");
-    assert!(sibling.contains("t:std::collections::HashMap"), "{sibling}");
+    assert!(sibling.contains("t:Top"), "{sibling}");
+    assert!(!sibling.contains("t:std"), "{sibling}");
     assert!(same.contains("m:std::collections::HashMap"), "{same}");
+    assert!(glob.contains("t:std::collections::HashMap"), "{glob}");
 }
 
 /// R97-MR4-L1: a bare `Map` imported from serde_json in one module does not
