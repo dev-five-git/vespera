@@ -527,3 +527,56 @@ fn crate_path_associated_default_fn_resolves() {
     assert_eq!(defaults.get("missing"), None);
     assert_eq!(defaults.get("nowhere"), None);
 }
+
+/// R97-SM0-L1: `impl other::Page` is another type's `Page`, so its `limit` is
+/// not the struct's own (`Self::limit` names the trait impl's fn, which has
+/// no readable default: `n` documents none). `level` has an inherent fn on
+/// the struct (`impl self::Page`) next to the other type's, which must not
+/// make it ambiguous; `plain` is a plain `impl Page` fn, beside a trait
+/// object's and a longer path's `plain`, neither of which is the struct.
+const SAME_NAMED_OWNER: &str = r#"
+mod m {
+    pub mod other { pub struct Page; }
+    pub trait Lim { fn limit() -> u32; }
+    pub struct Page {
+        #[serde(default = "Self::limit")] pub n: u32,
+        #[serde(default = "Self::level")] pub level: u32,
+        #[serde(default = "Self::plain")] pub plain: u32,
+    }
+    impl Lim for Page { fn limit() -> u32 { 5 } }
+    impl other::Page { pub fn limit() -> u32 { 9 } pub fn level() -> u32 { 9 } }
+    impl self::Page { pub fn level() -> u32 { 7 } }
+    impl Page { pub fn plain() -> u32 { 4 } }
+    impl dyn Lim { pub fn plain() -> u32 { 1 } }
+    impl crate::m::other::Page { pub fn plain() -> u32 { 3 } }
+}
+"#;
+
+#[test]
+fn inherent_impl_of_a_same_named_type_is_not_the_struct_owner() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let file_path = temp_dir.path().join("same_named.rs");
+    std::fs::write(&file_path, SAME_NAMED_OWNER).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let input = syn::parse_file(SAME_NAMED_OWNER)
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            syn::Item::Mod(module) if module.ident == "m" => {
+                module.content?.1.into_iter().find_map(|item| match item {
+                    syn::Item::Struct(item) if item.ident == "Page" => {
+                        Some(syn::DeriveInput::from(item))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap();
+    let defaults = extract_field_defaults_from_path(&input, &file_path);
+    assert_eq!(defaults.get("n"), None);
+    assert_eq!(defaults.get("level"), Some(&serde_json::json!(7)));
+    assert_eq!(defaults.get("plain"), Some(&serde_json::json!(4)));
+}

@@ -300,3 +300,29 @@ fn glob_supplied_const_generic_argument_resolves_in_the_value_namespace(
         format!("crate :: models :: card :: Digest < {expected} >")
     );
 }
+
+/// R97-SM4-L1: `use crate::consts::*;` exports only the `const Foo`, so the
+/// field type `Foo` (a type position, never a value) is the external glob's
+/// type, not the const's path (`crate::consts::Foo` is E0573 in a DTO).
+#[test]
+fn glob_const_does_not_shadow_an_external_glob_type_in_a_field_type() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("models")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod consts;\npub mod models;").unwrap();
+    std::fs::write(src.join("consts.rs"), "pub const Foo: u8 = 1;").unwrap();
+    std::fs::write(src.join("models.rs"), "pub mod dto;").unwrap();
+    std::fs::write(
+        src.join("models").join("dto.rs"),
+        "use crate::consts::*;\nuse ext_crate::*;\npub struct Dto { pub f: Foo }",
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "dto"].map(String::from);
+    let ty: syn::Type = syn::parse_str("Foo").unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        "ext_crate :: Foo"
+    );
+}
