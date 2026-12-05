@@ -73,11 +73,14 @@ pub(super) fn opaque_member(
     // enum keeps its branches (`None` when they fail), but not the keys an own
     // field consumes.
     let mut relaxed = false;
-    // An adjacently or internally tagged enum takes its tag and content keys
-    // whole, so a later non-optional taker REQUIRING one of them never sees it
-    // and serde refuses every body (serde-proven, R97-P3-L1). Optional or not,
-    // the member is unsatisfiable (and not `lenient`-wrapped below, which would
-    // accept every body).
+    // An adjacently tagged enum takes its tag and content keys whole (serde's
+    // `deserialize_struct` path, FlatStructAccess), so a later non-optional
+    // taker REQUIRING one of them never sees it and serde refuses every body
+    // (serde-proven, R97-P3-L1). An internally tagged or untagged enum borrows
+    // its buffered entries instead (serde's `deserialize_any` path,
+    // FlatMapAccess), so it takes nothing: its `listed` is empty (flatten.rs).
+    // Optional or not, the member is unsatisfiable (and not `lenient`-wrapped
+    // below, which would accept every body).
     let taken_by_taker =
         request && !variant_keyed && listed.iter().any(|(key, _)| later_required.contains(key));
     let unsatisfiable = taken_by_taker
