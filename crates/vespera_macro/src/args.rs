@@ -34,12 +34,15 @@ impl syn::parse::Parse for RouteArgs {
                 let ident: syn::Ident = input.parse()?;
                 args.parse_ident(input, &ident)?;
 
-                // Check if there's a comma
-                if input.peek(syn::Token![,]) {
-                    input.parse::<syn::Token![,]>()?;
-                } else {
+                // Arguments are comma-separated; only the end of input may follow
+                // an argument without one.
+                if input.is_empty() {
                     break;
                 }
+                if !input.peek(syn::Token![,]) {
+                    return Err(input.error("expected `,` between #[route] arguments"));
+                }
+                input.parse::<syn::Token![,]>()?;
             } else {
                 return Err(lookahead.error());
             }
@@ -124,7 +127,7 @@ impl RouteArgsBuilder {
             "summary" => self.parse_summary(input, ident),
             "request_example" => self.parse_request_example(input, ident),
             "response_example" => self.parse_response_example(input, ident),
-            "deprecated" => self.parse_deprecated(ident),
+            "deprecated" => self.parse_deprecated(input, ident),
             "description" => self.parse_description(input, ident),
             _ => Err(unknown_argument(ident)),
         }
@@ -268,7 +271,14 @@ impl RouteArgsBuilder {
         Self::parse_lit_str_slot(input, ident, &mut self.response_example, "response_example")
     }
 
-    fn parse_deprecated(&mut self, ident: &syn::Ident) -> syn::Result<()> {
+    fn parse_deprecated(
+        &mut self,
+        input: syn::parse::ParseStream,
+        ident: &syn::Ident,
+    ) -> syn::Result<()> {
+        if input.peek(syn::Token![=]) {
+            return Err(input.error("`deprecated` takes no value"));
+        }
         if self.deprecated {
             return Err(duplicate_error(ident, "deprecated"));
         }

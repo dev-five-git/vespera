@@ -600,7 +600,12 @@ impl ModuleTree {
                     // `#[cfg_attr(windows, cron(..))]` per build (R82-MR5-L1).
                     let claimed: Vec<&CronAttr> = attrs
                         .iter()
-                        .filter(|attr| imports.is_cron_segments(&attr.segments))
+                        .filter(|attr| {
+                            imports.is_cron_segments(&attr.segments)
+                                || self
+                                    .index
+                                    .claims_module_cron(scope.module_path, &attr.segments)
+                        })
                         .collect();
                     if !claimed.is_empty() {
                         let jobs: Vec<&CronJob> = claimed

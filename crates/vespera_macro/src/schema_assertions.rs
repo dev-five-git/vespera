@@ -55,8 +55,8 @@ use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
 use map_leaf::{
-    BareMapImport, CrateAliasImport, bare_map_import, crate_alias_import, is_serde_json_map_leaf,
-    through_crate_alias,
+    BareImports, CrateAliasImport, bare_imports, crate_alias_import, expand_std_aliases,
+    is_serde_json_map_leaf, through_crate_alias,
 };
 pub use map_leaf::{call_site_path, resolve_file_aliases};
 
@@ -176,8 +176,10 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 /// - Leaf's last segment is `PhantomData` and the path is not a user-module
 ///   path: std's `PhantomData` has no `Schema` impl and serde writes it as a
 ///   unit.
-/// - Leaf is `serde_json::Value` (bare `Value`, SeaORM's `JsonValue`, OR
-///   any path containing a `serde_json` segment ending in `Value`).
+/// - Leaf is `serde_json::Value` (bare `Value`, OR any path containing a
+///   `serde_json` segment ending in `Value`; SeaORM's `JsonValue` under a
+///   `sea_orm` path, or bare only when the call-site file imports it from
+///   serde_json / SeaORM, see [`is_bare_json_value_leaf`]).
 /// - Leaf is `serde_json::Map<String, V>` (see [`is_serde_json_map_leaf`]:
 ///   a bare `Map` only when the call-site file imports it from serde_json, or
 ///   through a glob or a crate alias):
@@ -220,20 +222,13 @@ fn emit_field_assertions(
 
     let mut blocks: Vec<TokenStream> = Vec::new();
     // Read at most once, and only when a bare `Map` leaf needs it.
-    let bare_map = bare_map_import();
+    let bare = bare_imports();
     // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
     let aliases = crate_alias_import();
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| container_override_type(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        push_leaf_assertions(
-            ty,
-            ty.span(),
-            &generic_idents,
-            &bare_map,
-            &aliases,
-            &mut blocks,
-        );
+        push_leaf_assertions(ty, ty.span(), &generic_idents, &bare, &aliases, &mut blocks);
     }
     let fields_documented = overrides.iter().any(Option::is_none);
     if fields_documented
@@ -269,7 +264,7 @@ fn emit_field_assertions(
                 documented,
                 field.span(),
                 &generic_idents,
-                &bare_map,
+                &bare,
                 &aliases,
                 &mut blocks,
             );
@@ -284,24 +279,29 @@ fn push_leaf_assertions(
     ty: &Type,
     span: proc_macro2::Span,
     generic_idents: &HashSet<String>,
-    bare_map: &BareMapImport,
+    bare: &BareImports,
     aliases: &CrateAliasImport,
     blocks: &mut Vec<TokenStream>,
 ) {
-    for (leaf, last_ident) in collect_leaf_custom_types(ty) {
+    // A `std` / `core` item alias (`Map` for `use std::collections::HashMap as
+    // Map;`) is walked as the item, so its container unwrapping and builtin
+    // check see the std name.
+    let expanded = expand_std_aliases(ty, aliases);
+    for (leaf, last_ident) in collect_leaf_custom_types(&expanded) {
         // Every classifier below reads the leaf through the call-site crate
         // aliases (`sj::Value` with `use vespera::serde_json as sj;` is
-        // serde_json's `Value`); the assertion itself names the leaf as written.
+        // serde_json's `Value`); the assertion names the leaf as written, except
+        // a std alias, which is already the std path (`expand_std_aliases`).
         let resolved = through_crate_alias(&leaf, aliases);
         // A `serde_json::Map<String, V>` is a JSON object whose members are
         // `V` (the conversion documents that), so `V`'s leaves are asserted
         // instead of the map itself.
-        if is_serde_json_map_leaf(&resolved, bare_map) {
+        if is_serde_json_map_leaf(&resolved, bare) {
             if let Type::Path(type_path) = &leaf
                 && let Some(segment) = type_path.path.segments.last()
                 && let Some(value) = second_generic_type_arg(segment)
             {
-                push_leaf_assertions(value, span, generic_idents, bare_map, aliases, blocks);
+                push_leaf_assertions(value, span, generic_idents, bare, aliases, blocks);
             }
             continue;
         }
@@ -323,6 +323,7 @@ fn push_leaf_assertions(
             || phantom
             || chrono_time_delta
             || is_serde_json_value_leaf(&resolved)
+            || is_bare_json_value_leaf(&resolved, bare)
         {
             continue;
         }
@@ -498,6 +499,14 @@ fn is_user_module_path(ty: &Type) -> bool {
     }
 }
 
+/// The bare `JsonValue` (SeaORM's alias of `serde_json::Value`) is exempt only
+/// when the call-site file binds it to that alias (`use sea_orm::JsonValue;`,
+/// or a glob, see `UseCollector::imports_json_value`). Without the import a
+/// user `JsonValue` type keeps its `Schema` assertion, like a bare `Map`.
+fn is_bare_json_value_leaf(ty: &Type, bare: &BareImports) -> bool {
+    matches!(ty, Type::Path(type_path) if type_path.path.is_ident("JsonValue")) && bare.json_value
+}
+
 /// `serde_json::Value` allowlist — bare `Value`, or any qualified path
 /// whose final segment is `Value` and which contains a `serde_json`
 /// segment somewhere (catches `serde_json::Value`, `::serde_json::Value`,
@@ -521,13 +530,12 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
         .first()
         .is_some_and(|root| is_crate_local_root(&root.ident.to_string()))
         && segments.iter().any(|segment| segment.ident == "serde_json");
-    // SeaORM's `JsonValue` alias of `serde_json::Value` (bare or
-    // `sea_orm::JsonValue`); its `Json` alias is already a builtin ident. A
-    // `JsonValue` under another path is a user type, not the alias.
+    // SeaORM's `JsonValue` alias of `serde_json::Value` under a qualified path
+    // (`sea_orm::JsonValue`); its `Json` alias is already a builtin ident. A
+    // `JsonValue` under another path is a user type, not the alias. The bare
+    // spelling is decided by `is_bare_json_value_leaf`.
     if last.ident == "JsonValue" {
-        return segments.len() == 1
-            || serde_json
-            || segments.iter().any(|segment| segment.ident == "sea_orm");
+        return serde_json || segments.iter().any(|segment| segment.ident == "sea_orm");
     }
     if last.ident != "Value" {
         return false;

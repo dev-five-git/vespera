@@ -100,7 +100,7 @@ impl TryFrom<String> for Rgb {
     }
 }
 
-/// The serialized shape of [`Money`].
+/// The serialized shape of `Money`.
 #[derive(Debug, Clone, Serialize, Deserialize, Schema)]
 pub struct MoneyWire {
     /// Decimal amount as a string, e.g. `"12.34"`.

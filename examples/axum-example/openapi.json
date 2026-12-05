@@ -3696,7 +3696,7 @@
       },
       "Audit": {
         "type": "object",
-        "description": "Optional audit block flattened into [`Telemetry`].",
+        "description": "Optional audit block flattened into `Telemetry`.",
         "properties": {
           "actor": {
             "type": "string"
@@ -6164,7 +6164,7 @@
       },
       "MoneyWire": {
         "type": "object",
-        "description": "The serialized shape of [`Money`].",
+        "description": "The serialized shape of `Money`.",
         "properties": {
           "amount": {
             "type": "string",
