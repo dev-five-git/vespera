@@ -363,19 +363,16 @@ describe('design tokens', () => {
   })
 
   it('hands an apostrophe in JSX prose to the scanner inside a double-quoted literal', () => {
-    // Pinned on the transformSync output rather than by a probe: the printer
-    // breaks the element's object literal across lines, so no `$name` can sit
-    // on the same output line after the prose, and a scanner mutation that
-    // ends a quote at a `'` would not reach the probe.
+    // The printer breaks the element's object literal across lines, so a probe
+    // on a later line is found whatever the scanner does with the apostrophe:
+    // only a `$name` after the apostrophe inside the same prose checks that a
+    // `'` does not end the double-quoted literal.
     expect(transpiled('page.tsx', "<p>It's plain prose</p>")).toContain(
       'children: "It\'s plain prose"',
     )
-    expect(
-      undefinedTokens(
-        'page.tsx',
-        "<p>It's plain prose</p>\nconst v = '$boder'",
-      ),
-    ).toEqual(['boder'])
+    expect(undefinedTokens('page.tsx', "<p>It's $boder here</p>")).toEqual([
+      'boder',
+    ])
   })
 
   it('checks a $name written as JSX prose', () => {
