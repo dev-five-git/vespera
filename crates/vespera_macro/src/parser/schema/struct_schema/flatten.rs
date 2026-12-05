@@ -332,10 +332,11 @@ fn flat_item(
 
 /// The way serde takes keys from the buffer for the enum `ty` names (seen
 /// through `depth` newtype / transparent wrappers): an externally tagged enum
-/// takes its first variant key, an adjacently tagged one its tag and content.
-/// `None` for anything else: a struct (its keys are known, see
-/// [`request_view::flat_read`]), an internally tagged or untagged enum (they
-/// borrow every key, see `FlatRead::Leaves`), or an unresolved type.
+/// takes its first variant key, an adjacently tagged one its tag and content,
+/// and an internally tagged one borrows every key but needs its tag
+/// ([`FlatEnum::Internal`]). `None` for anything else: a struct (its keys are
+/// known, see [`request_view::flat_read`]), an untagged enum (it borrows every
+/// key, see `FlatRead::Leaves`), or an unresolved type.
 fn flat_enum(
     ty: &syn::Type,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
