@@ -15,9 +15,7 @@ use syn::visit_mut::{self, VisitMut};
 use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 use crate::schema_macro::{file_cache, is_crate_local_root};
-use use_tree::{
-    alias_target, chain, crate_rooted, derives_schema, flatten_use_tree, is_ancestor_glob,
-};
+use use_tree::{chain, crate_rooted, derives_schema, flatten_use_tree};
 
 /// The derived item the call-site file is read for: its name and, when the
 /// compiler gives one, the position of its name in the file. The position tells
@@ -539,31 +537,6 @@ struct UseCollector {
 }
 
 impl UseCollector {
-    /// The `(alias, target)` pairs of the renames that bind a serde_json, an
-    /// `--extern` crate or a `std` / `core` item. The target is the crate name,
-    /// or the whole `std::time` style path of a `std` / `core` item (`use
-    /// std::time as st;` gives `("st", "std::time")`). A path rooted at `crate` /
-    /// `self` / `super` names a module of this crate, never an external one.
-    /// An alias the binding's own module also declares as an item is left out
-    /// (R95-MR4-L1, scoped per module by R96-M4-L2): the scan is file-wide, so a
-    /// `use std::collections::HashMap as Map;` in `mod db` must not rewrite a
-    /// `Map` that `mod db` declares, while a `Map` declared by another module of
-    /// the same file does not drop it.
-    ///
-    /// Only the bindings visible in `scopes` count (see [`Self::visible_bindings`]).
-    fn crate_aliases(&self, scopes: Option<&[Vec<String>]>) -> Vec<(String, String)> {
-        self.visible_bindings(scopes)
-            .filter_map(|(path, binding, scope)| match binding {
-                Binding::Rename { name, alias }
-                    if !crate_rooted(path) && !self.declares(scope, alias) =>
-                {
-                    alias_target(path, name).map(|target| (alias.clone(), target))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The module scopes the derive `site` is declared in, `None` when the file
     /// declares no item of that name (a derive expanded from a macro body). An
     /// item at the site's position is the derived item outright. Otherwise the
@@ -626,82 +599,6 @@ impl UseCollector {
             .any(|item| item.scope.as_slice() == scope && item.name == name)
     }
 
-    /// Whether the file may bind the name `Map` to serde_json's.
-    ///
-    /// A glob (`use x::*;`) counts: a prelude re-exports `Map` through one that
-    /// the scanner cannot follow, so globs stay lenient, unless the module shadows
-    /// the name (see [`Self::shadows_glob`]). A rename to another name
-    /// (`use serde_json::Map as Json;`) does not count: that spelling is not the
-    /// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
-    /// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
-    /// serde_json as sj;`) makes a `sj::Map` import a serde_json one. A glob of an
-    /// ancestor module is inherited, not the module's own, so it does not count.
-    fn imports_serde_json_map(&self, scopes: Option<&[Vec<String>]>) -> bool {
-        self.serde_json_map_import(scopes, true)
-    }
-
-    /// [`Self::imports_serde_json_map`] over the module's explicit `use`s only
-    /// (no glob counts): the spelling a stored derive text is pre-resolved for.
-    fn imports_serde_json_map_explicitly(&self, scopes: &[Vec<String>]) -> bool {
-        self.serde_json_map_import(Some(scopes), false)
-    }
-
-    fn serde_json_map_import(&self, scopes: Option<&[Vec<String>]>, lenient_globs: bool) -> bool {
-        let mut serde_json_names = vec!["serde_json"];
-        serde_json_names.extend(
-            self.visible_bindings(scopes)
-                .filter_map(|(path, binding, _)| match binding {
-                    Binding::Rename { name, alias }
-                        if name == "serde_json" && !crate_rooted(path) =>
-                    {
-                        Some(alias.as_str())
-                    }
-                    _ => None,
-                }),
-        );
-        let explicit = self.visible_bindings(scopes).any(|(path, binding, _)| {
-            let bound = match binding {
-                Binding::Name(name) => name,
-                // `a::Map as Map` binds the bare `Map` too; `a::Map as Json` does not.
-                Binding::Rename { name, alias } if name == alias => name,
-                Binding::Glob | Binding::Rename { .. } => return false,
-            };
-            bound == "Map"
-                && !crate_rooted(path)
-                && path
-                    .iter()
-                    .any(|segment| serde_json_names.contains(&segment.as_str()))
-        });
-        explicit
-            || (lenient_globs
-                && !self.shadows_glob(scopes, "Map")
-                && self
-                    .visible_bindings(scopes)
-                    .any(|(path, binding, glob_scope)| {
-                        matches!(binding, Binding::Glob) && !is_ancestor_glob(glob_scope, path)
-                    }))
-    }
-
-    /// Whether a glob of the module `scopes` cannot bind `name`, because the
-    /// module (or a block of it that the derive sits in, see [`chain`]) declares an
-    /// item of that name or explicitly imports one (`use crate::models::Map;` beside
-    /// `use serde_json::*;`: rustc's explicit import beats the glob). An item or
-    /// `use` in another block of the module does not count: rustc scopes a block's
-    /// items to that block (R103-SCOPE-1). A file-wide view (`None`) tells no module
-    /// apart, so it shadows nothing (the lenient reading).
-    fn shadows_glob(&self, scopes: Option<&[Vec<String>]>, name: &str) -> bool {
-        let Some(scopes) = scopes else {
-            return false;
-        };
-        scopes.iter().any(|scope| self.declares(scope, name))
-            || self
-                .visible_bindings(Some(scopes))
-                .any(|(_, binding, _)| match binding {
-                    Binding::Name(bound) | Binding::Rename { alias: bound, .. } => bound == name,
-                    Binding::Glob => false,
-                })
-    }
-
     /// The gated name that decides whether the glob's `name` is the glob's
     /// (R103-SCOPE-2). Every binding and item of `name` that `scopes` sees is
     /// written under an undecided `#[cfg]` and at least one is not serde_json's /
@@ -731,98 +628,6 @@ impl UseCollector {
             .copied()
             .find(|gated| !gated.external)
             .filter(|_| bindings + declared == gated.len())
-    }
-
-    /// Whether the file may bind the bare `JsonValue` to SeaORM's alias of
-    /// `serde_json::Value`: `use sea_orm::JsonValue;`, `use
-    /// sea_orm::prelude::JsonValue;`, `use serde_json::Value as JsonValue;`,
-    /// or a glob (lenient, as for `Map`, but not an ancestor's glob, and not one
-    /// the module shadows). A user `JsonValue` imported from a module of this
-    /// crate, or never imported, is not the alias.
-    fn imports_json_value(&self, scopes: Option<&[Vec<String>]>) -> bool {
-        let shadowed = self.shadows_glob(scopes, "JsonValue");
-        self.visible_bindings(scopes)
-            .any(|(path, binding, glob_scope)| {
-                let external = !crate_rooted(path)
-                    && path
-                        .iter()
-                        .any(|segment| segment == "sea_orm" || segment == "serde_json");
-                match binding {
-                    Binding::Glob => !shadowed && !is_ancestor_glob(glob_scope, path),
-                    Binding::Name(name) => name == "JsonValue" && external,
-                    Binding::Rename { name, alias } => {
-                        alias == "JsonValue" && external && (name == "JsonValue" || name == "Value")
-                    }
-                }
-            })
-    }
-
-    /// Whether the derive's module `scopes` binds the bare `Map` to serde_json's:
-    /// an explicit import (see [`Self::imports_serde_json_map_explicitly`]), or a
-    /// serde_json glob the module does not shadow with a `Map` of its own or an
-    /// explicit import of another `Map` (see [`Self::shadows_glob`]). Only that
-    /// spelling is pre-resolved: a glob of another crate may bring a user `Map`,
-    /// whose stored text stays bare.
-    fn binds_bare_map(&self, scopes: &[Vec<String>]) -> bool {
-        let serde_json_glob =
-            self.visible_bindings(Some(scopes))
-                .any(|(path, binding, glob_scope)| {
-                    matches!(binding, Binding::Glob)
-                        && !crate_rooted(path)
-                        && !is_ancestor_glob(glob_scope, path)
-                        && path.iter().any(|segment| segment == "serde_json")
-                });
-        self.imports_serde_json_map_explicitly(scopes)
-            || (serde_json_glob && !self.shadows_glob(Some(scopes), "Map"))
-    }
-
-    /// The full path a bare `JsonValue` of the derive's module stands for, when the
-    /// module binds it to SeaORM's or serde_json's item: an explicit `use` (or a
-    /// rename to `JsonValue`) or a SeaORM glob (the first such binding wins).
-    /// An explicit `JsonValue` of any other source, or an item of the module's own
-    /// named `JsonValue`, shadows the glob, so the glob gives no target
-    /// (R102-SCOPE-1, R102-SCHEMA-2). Read as [`Self::imports_json_value`] reads
-    /// them, without its lenient crate-rooted globs, whose target is not known.
-    fn bare_json_value_target(&self, scopes: &[Vec<String>]) -> Option<syn::Path> {
-        let explicit = self
-            .visible_bindings(Some(scopes))
-            .find_map(|(path, binding, _)| {
-                let (name, alias) = match binding {
-                    Binding::Name(name) => (name, name),
-                    Binding::Rename { name, alias } => (name, alias),
-                    Binding::Glob => return None,
-                };
-                if alias != "JsonValue" {
-                    return None;
-                }
-                let external = !crate_rooted(path)
-                    && path
-                        .iter()
-                        .any(|segment| segment == "sea_orm" || segment == "serde_json");
-                Some(
-                    (external && (name == "JsonValue" || name == "Value"))
-                        .then(|| format!("{}::{name}", path.join("::"))),
-                )
-            });
-        let target = match explicit {
-            Some(target) => target?,
-            None if self.shadows_glob(Some(scopes), "JsonValue") => return None,
-            None => {
-                self.visible_bindings(Some(scopes))
-                    .find_map(|(path, binding, glob_scope)| {
-                        let external = !crate_rooted(path)
-                            && path
-                                .iter()
-                                .any(|segment| segment == "sea_orm" || segment == "serde_json");
-                        (matches!(binding, Binding::Glob)
-                            && external
-                            && path.iter().any(|segment| segment == "sea_orm")
-                            && !is_ancestor_glob(glob_scope, path))
-                        .then(|| format!("{}::JsonValue", path.join("::")))
-                    })?
-            }
-        };
-        syn::parse_str(&target).ok()
     }
 }
 
@@ -940,6 +745,7 @@ impl UseCollector {
 
 mod bare_map;
 mod inherited;
+mod scoped;
 mod use_tree;
 #[cfg(test)]
 pub(super) use inherited::inherited_names_of;
@@ -947,6 +753,8 @@ pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_block;
 #[cfg(test)]
 mod tests_scope;
 #[cfg(test)]
