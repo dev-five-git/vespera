@@ -114,7 +114,19 @@ class VesperaBridgeReactiveAutoConfigurationTest {
             assertEquals(1, ctx.getBeansOfType(VesperaClient.class).size());
         });
         reactive.withPropertyValues("vespera.bridge.include-patterns=/{bad").run(ctx ->
-                assertTrue(ctx.getStartupFailure() != null, "invalid pattern fails startup"));
+                assertTrue(causedByInvalidIncludePattern(ctx.getStartupFailure()),
+                        "invalid pattern fails startup, naming the property and the bad entry"));
+    }
+
+    private static boolean causedByInvalidIncludePattern(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof IllegalArgumentException
+                    && String.valueOf(cause.getMessage()).contains("include-patterns")
+                    && String.valueOf(cause.getMessage()).contains("'/{bad'")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Test
