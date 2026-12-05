@@ -91,8 +91,10 @@ pub struct WireRequestHeader<'a> {
     )]
     pub headers: CowPairs<'a>,
     /// Optional name of the target app for multi-app routing.  When
-    /// omitted (or empty), the request is dispatched to the default
-    /// app registered via [`crate::register_app`].  Use [`crate::register_app_named`]
+    /// omitted, or empty / whitespace-only after ASCII trimming, the request
+    /// is dispatched to the default app registered via
+    /// [`crate::register_app`].  A non-empty name is trimmed (ASCII
+    /// whitespace) before lookup.  Use [`crate::register_app_named`]
     /// to register additional named apps.
     #[cfg_attr(
         any(test, feature = "bench-support"),
@@ -100,7 +102,8 @@ pub struct WireRequestHeader<'a> {
     )]
     pub app: Option<Cow<'a, str>>,
     /// Optional client socket address (`"ip:port"`, IPv6 as `"[ip]:port"`)
-    /// the host saw for this request.  When it parses as a
+    /// the host saw for this request (surrounding ASCII whitespace ignored).
+    /// When it parses as a
     /// [`std::net::SocketAddr`], dispatch inserts an
     /// `axum::extract::ConnectInfo<SocketAddr>` request extension, so
     /// `ConnectInfo` handlers work in-process as they do behind

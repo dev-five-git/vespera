@@ -146,12 +146,13 @@ fn dispatch(path: &str, chunks: usize) -> Observed {
     }
 }
 
-/// Request bodies: one chunk (pulled inline on the `block_on` thread) and
-/// eight chunks (the inline budget is spent, the producer takes the rest).
+/// Request bodies: one chunk (both pulls, the chunk and the EOF, run inline on
+/// the `block_on` thread) and eight chunks (exactly `INLINE_PULL_BUDGET` = 2
+/// pulls run inline, the producer takes the other seven).
 #[rstest]
-#[case::inline_pull(1, true)]
-#[case::producer(8, false)]
-fn panic_before_the_header_never_delivers_one(#[case] chunks: usize, #[case] all_inline: bool) {
+#[case::inline_pull(1, 2)]
+#[case::producer(8, 2)]
+fn panic_before_the_header_never_delivers_one(#[case] chunks: usize, #[case] inline_pulls: usize) {
     let seen = dispatch("/read-then-panic", chunks);
     assert!(seen.panicked, "the handler panic must unwind to the host");
     assert!(
@@ -165,10 +166,15 @@ fn panic_before_the_header_never_delivers_one(#[case] chunks: usize, #[case] all
         "the whole body was read"
     );
     let here = std::thread::current().id();
+    let inline = seen.pull_threads.iter().filter(|t| **t == here).count();
     assert_eq!(
-        seen.pull_threads.iter().all(|t| *t == here),
-        all_inline,
-        "inline pulls run on the block_on caller"
+        inline, inline_pulls,
+        "exactly the inline budget runs on the block_on caller"
+    );
+    assert_eq!(
+        seen.pull_threads.len() - inline,
+        chunks + 1 - inline_pulls,
+        "every later pull runs on the producer thread"
     );
     assert_eq!(seen.closes, 1, "the request source is closed on the panic");
 }
