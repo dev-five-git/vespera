@@ -212,9 +212,11 @@ vespera!(title = "My API").serve_listener(listener).await
 ## Cron Jobs (`#[vespera::cron]`)
 
 Feature `cron`. Put the attribute on any `pub async fn` with **no
-parameters** in any module of the crate (a free function, not an associated fn
-or a fn nested in another fn's body); `vespera!()` discovers and starts it once
-per process. Expressions have 6 fields (`sec min hour day month weekday`,
+parameters** that returns `()` and is neither generic nor `unsafe`, in any
+module of the crate (a free function, not an associated fn or a fn nested in
+another fn's body); each of these is a compile error otherwise. A job that can
+fail handles (or logs) its error itself: `-> Result<..>` is rejected.
+`vespera!()` discovers and starts it once per process. Expressions have 6 fields (`sec min hour day month weekday`,
 optional trailing year) and are validated at compile time.
 
 ```rust
