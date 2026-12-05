@@ -138,7 +138,15 @@ pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
 /// the `vespera!` expansion parses it in whichever file that is, so its paths
 /// must already name what the declaring file meant (R82-P4-L1).
 pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
-    let aliases = memoized_crate_aliases(file);
+    // A type parameter of the derived item shadows a file alias of its name
+    // (`struct Holder<Map> { m: Map }`), so that `Map` is not rewritten (R95-MR4-L1).
+    let params: Vec<String> = input
+        .generics
+        .type_params()
+        .map(|param| param.ident.to_string())
+        .collect();
+    let mut aliases = memoized_crate_aliases(file);
+    aliases.retain(|(alias, _)| !params.contains(alias));
     let mut rewriter = AliasRewriter(&aliases);
     rewriter.visit_derive_input_mut(input);
 }
@@ -317,6 +325,9 @@ enum Binding {
 #[derive(Default)]
 struct UseCollector {
     bindings: Vec<(Vec<String>, Binding)>,
+    /// The type, trait and module items the file declares (`struct Map`,
+    /// `mod Map`, ...), at any depth.
+    declared: Vec<String>,
 }
 
 impl UseCollector {
@@ -325,11 +336,16 @@ impl UseCollector {
     /// or the whole `std::time` style path of a `std` / `core` item (`use
     /// std::time as st;` gives `("st", "std::time")`). A path rooted at `crate` /
     /// `self` / `super` names a module of this crate, never an external one.
+    /// An alias the file also declares as an item is left out (R95-MR4-L1): the
+    /// scan is file-wide, so a `use std::collections::HashMap as Map;` in one
+    /// module must not rewrite a `Map` the file declares elsewhere.
     fn crate_aliases(&self) -> Vec<(String, String)> {
         self.bindings
             .iter()
             .filter_map(|(path, binding)| match binding {
-                Binding::Rename { name, alias } if !crate_rooted(path) => {
+                Binding::Rename { name, alias }
+                    if !crate_rooted(path) && !self.declared.contains(alias) =>
+                {
                     alias_target(path, name).map(|target| (alias.clone(), target))
                 }
                 _ => None,
@@ -428,6 +444,20 @@ fn alias_target(path: &[String], name: &str) -> Option<String> {
 }
 
 impl<'ast> Visit<'ast> for UseCollector {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let declared = match item {
+            syn::Item::Struct(item) => Some(&item.ident),
+            syn::Item::Enum(item) => Some(&item.ident),
+            syn::Item::Union(item) => Some(&item.ident),
+            syn::Item::Type(item) => Some(&item.ident),
+            syn::Item::Trait(item) => Some(&item.ident),
+            syn::Item::Mod(item) => Some(&item.ident),
+            _ => None,
+        };
+        self.declared.extend(declared.map(ToString::to_string));
+        syn::visit::visit_item(self, item);
+    }
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut self.bindings);
     }
@@ -547,6 +577,19 @@ mod tests {
     #[case::std_root_self_alias("use std::{self as s};", &[("s", "std")])]
     #[case::std_item_alias("use std::time::Duration as D;", &[("D", "std::time::Duration")])]
     #[case::crate_rooted_std_alias("use crate::std::time as st;", &[])]
+    // R95-MR4-L1: an alias the file declares as an item of its own is not an alias.
+    #[case::std_alias_of_a_declared_struct(
+        "use std::collections::HashMap as Map;\nstruct Map { v: u8 }",
+        &[]
+    )]
+    #[case::std_alias_of_a_declared_module_at_depth(
+        "use std::collections::HashMap as Map;\nmod other { mod Map {} }",
+        &[]
+    )]
+    #[case::std_alias_beside_other_declarations(
+        "use std::collections::HashMap as Map;\nmod other { enum E {} union U { a: u8 } type T = u8; trait Tr {} }",
+        &[("Map", "std::collections::HashMap")]
+    )]
     fn crate_aliases_bind_serde_json_extern_and_std_items(
         #[case] src: &str,
         #[case] expected: &[(&str, &str)],
@@ -780,6 +823,26 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("chrono::Utc"), "{text}");
+    }
+
+    /// R95-MR4-L1: a type parameter of the derived item named like a std alias
+    /// of the file stays the parameter (the stored definition would otherwise
+    /// lose it), while the same name outside the generics is still rewritten.
+    #[test]
+    fn resolve_file_aliases_keeps_a_generic_parameter_named_like_a_std_alias() {
+        let path = std::env::temp_dir().join(format!("vespera-generic-{}.rs", std::process::id()));
+        std::fs::write(&path, "use std::collections::HashMap as Map;\n").unwrap();
+        let mut generic: syn::DeriveInput =
+            syn::parse_str("struct Holder<Map> { m: Map }").unwrap();
+        let mut plain: syn::DeriveInput = syn::parse_str("struct Page { m: Map }").unwrap();
+        resolve_file_aliases(&mut generic, Some(&path));
+        resolve_file_aliases(&mut plain, Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        let generic = quote::quote!(#generic).to_string().replace(' ', "");
+        let plain = quote::quote!(#plain).to_string().replace(' ', "");
+        assert!(generic.contains("m:Map"), "{generic}");
+        assert!(!generic.contains("HashMap"), "{generic}");
+        assert!(plain.contains("std::collections::HashMap"), "{plain}");
     }
 
     /// The memo answers a file's aliases from its path and mtime: a second

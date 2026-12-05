@@ -775,6 +775,38 @@ fn self_module_alias_named_cron_is_not_a_cron_import(
     "mod macros { pub use vespera::cron as job; }\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
     &[]
 )]
+#[case::root_module_renamed_reexport_used_by_new_name(
+    "mod macros { pub use vespera::cron as job; }\n#[macros::job(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::named_import_of_a_module_alias_is_a_documented_limit(
+    "mod macros { pub use vespera::cron as job; }\nuse macros::job;\n#[job(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+#[case::root_module_reexport_of_inherited_cron(
+    "use vespera::cron;\nmod macros { pub use super::cron; }\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::root_module_reexport_of_inherited_foreign_cron_is_not_vespera(
+    "use other::cron;\nmod macros { pub use super::cron; }\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+#[case::self_path_to_cron_import(
+    "use vespera::cron;\n#[self::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::self_path_to_renamed_cron_import(
+    "use vespera::cron as job;\n#[self::job(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::crate_path_at_the_root(
+    "use vespera::cron;\n#[crate::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::crate_path_from_a_child_module(
+    "use vespera::cron;\nmod jobs {\n    #[crate::cron(\"1 * * * * *\")]\n    pub async fn tick() {}\n}\n",
+    &[("jobs", "tick", "1 * * * * *")]
+)]
 #[case::child_module(
     "mod jobs { pub mod macros { pub use vespera::cron; } #[macros::cron(\"1 * * * * *\")] pub async fn tick() {} }\n",
     &[("jobs", "tick", "1 * * * * *")]

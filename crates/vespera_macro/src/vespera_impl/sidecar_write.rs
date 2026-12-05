@@ -75,7 +75,34 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
             return Err(err);
         }
     }
+    prune_interrupted_temps(path, &file_name);
     Ok(())
+}
+
+/// Removes `.<file_name>.<pid>-<n>.tmp` siblings of `path`: the temp files an
+/// interrupted [`write_atomic`] of that same file left behind (R95-MR6-L1).
+/// Only ones older than [`PRUNE_AFTER`] go, so a live writer's temp file stays.
+/// Best-effort, like the rest of the pruning.
+fn prune_interrupted_temps(path: &Path, file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(path.parent().unwrap_or(Path::new(""))) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.");
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let leftover = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(is_pid_and_counter);
+        let aged = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| now.duration_since(modified).unwrap_or_default() >= PRUNE_AFTER);
+        if leftover && aged {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `<dir>/<stem>-<hash>.json`, the content-addressed name for `content`.
@@ -215,7 +242,10 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
 /// Whether `name` is a temp file of `write_atomic` for this stem: one of a
 /// `<stem>-<16 hex>.json` sidecar (`.<stem>-<16 hex>.json.<pid>-<n>.tmp`) or of
 /// the `<stem>.selected` marker (`.<stem>.selected.<pid>-<n>.tmp`, R53-MR6-L1),
-/// left behind when the process died between the write and the rename.
+/// left behind when the process died between the write and the rename. The
+/// temp files of a plain file (the stable `<App>.openapi.json` export, a user
+/// `openapi` output) are swept by [`prune_interrupted_temps`] instead, from
+/// `write_atomic` of that file.
 fn is_temp_leftover(name: &str, stem: &str) -> bool {
     let Some(rest) = name
         .strip_prefix('.')
@@ -382,6 +412,39 @@ mod tests {
         assert!(!leftover.exists());
         assert!(live.exists());
         assert!(other.exists());
+    }
+
+    /// R95-MR6-L1: a write of a plain file sweeps the temp files an interrupted
+    /// write of that same file left behind, once they are older than the grace
+    /// period. A fresh one (a live writer) stays, and so does the temp file of
+    /// another target. A missing directory is a no-op.
+    #[test]
+    fn write_atomic_sweeps_old_interrupted_temps_of_its_own_target() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let path = dir.join("App.openapi.json");
+        let old = dir.join(".App.openapi.json.123-4.tmp");
+        let live = dir.join(".App.openapi.json.123-5.tmp");
+        let other_target = dir.join(".Other.openapi.json.1-1.tmp");
+        let not_a_counter = dir.join(".App.openapi.json.x.tmp");
+        for file in [&old, &live, &other_target, &not_a_counter] {
+            fs::write(file, "{}").unwrap();
+        }
+        set_age(&old, Duration::from_secs(60 * 60));
+        set_age(&other_target, Duration::from_secs(60 * 60));
+        set_age(&not_a_counter, Duration::from_secs(60 * 60));
+
+        write_atomic(&path, "{}").unwrap();
+        assert!(!old.exists());
+        assert!(live.exists());
+        assert!(other_target.exists());
+        assert!(not_a_counter.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+
+        prune_interrupted_temps(
+            &dir.join("missing").join("App.openapi.json"),
+            "App.openapi.json",
+        );
     }
 
     /// A dot-file of this stem that is neither a sidecar temp nor a marker

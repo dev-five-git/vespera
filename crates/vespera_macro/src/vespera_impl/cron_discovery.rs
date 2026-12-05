@@ -46,7 +46,7 @@ use crate::schema_macro::cfg_eval::{Predicate, compiled_out, statically_active, 
 use crate::schema_macro::field_attrs::field_cfgs;
 use crate::schema_macro::file_cache;
 
-use imports::{CronImports, Inherited, ModuleImports, cron_imports};
+use imports::{CronImports, Inherited, ModuleImports, cron_imports, in_module_form};
 use module_index::ModuleIndex;
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
@@ -598,10 +598,11 @@ impl ModuleTree {
                     // `#[cron]`) is a job under its own `cfg_attr` gate: rustc
                     // expands one of `#[cfg_attr(unix, cron(..))]` /
                     // `#[cfg_attr(windows, cron(..))]` per build (R82-MR5-L1).
+                    let at_root = scope.module_path.is_empty();
                     let claimed: Vec<&CronAttr> = attrs
                         .iter()
                         .filter(|attr| {
-                            imports.is_cron_segments(&attr.segments)
+                            imports.is_cron_segments(in_module_form(&attr.segments, at_root))
                                 || self
                                     .index
                                     .claims_module_cron(scope.module_path, &attr.segments)
@@ -610,7 +611,7 @@ impl ModuleTree {
                     if !claimed.is_empty() {
                         let jobs: Vec<&CronJob> = claimed
                             .iter()
-                            .filter(|attr| !(foreign && attr.is_bare()))
+                            .filter(|attr| !(foreign && attr.is_bare(at_root)))
                             .filter_map(|attr| attr.job.as_ref())
                             .collect();
                         self.add_cron_fn(name, &jobs, &gate.inside(&scope.gate), scope);
@@ -718,9 +719,10 @@ struct CronAttr {
 }
 
 impl CronAttr {
-    /// Written bare (`#[cron]`, not `#[vespera::cron]`).
-    fn is_bare(&self) -> bool {
-        matches!(self.segments.as_slice(), [name] if name == "cron")
+    /// Written bare (`#[cron]`, not `#[vespera::cron]`), or as the module's own
+    /// name (`#[self::cron]`, and `#[crate::cron]` in the crate root).
+    fn is_bare(&self, at_root: bool) -> bool {
+        matches!(in_module_form(&self.segments, at_root), [name] if name == "cron")
     }
 }
 
