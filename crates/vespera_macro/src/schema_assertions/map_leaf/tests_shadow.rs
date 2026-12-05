@@ -270,6 +270,7 @@ fn a_cfg_gated_inherited_name_is_refused_with_the_cfg_message() {
         import: "`use crate::models::Map`".to_owned(),
         target: "serde_json::Map".to_owned(),
         gated: true,
+        pair: false,
     };
     let errors = inherited_errors(&ty, &HashSet::new(), &[gated]);
     assert_eq!(errors.len(), 1);
@@ -282,4 +283,107 @@ fn a_cfg_gated_inherited_name_is_refused_with_the_cfg_message() {
         message.contains("(`serde_json::Map`) or drop the cfg"),
         "{message}"
     );
+}
+
+/// R106-MLF-1: a `cfg` twin pair of a serde_json / SeaORM binding and a crate binding of
+/// one name in one module is undecided in either source order, since a build that drops
+/// the gated one reads the other: rustc decided it by source order before. A pair whose
+/// members are all ungated has no cfg to decide it, and a gated pair of two serde_json
+/// imports is no crate member.
+#[rstest::rstest]
+#[case::serde_map_first(
+    "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; }",
+    &["Map"]
+)]
+#[case::crate_map_first(
+    "mod api { #[cfg(not(test))] use crate::models::Map; #[cfg(test)] use serde_json::Map; }",
+    &["Map"]
+)]
+#[case::sea_orm_json_value_first(
+    "mod api { #[cfg(test)] use sea_orm::JsonValue; #[cfg(not(test))] use crate::models::JsonValue; }",
+    &["JsonValue"]
+)]
+#[case::crate_json_value_first(
+    "mod api { #[cfg(not(test))] use crate::models::JsonValue; #[cfg(test)] use sea_orm::JsonValue; }",
+    &["JsonValue"]
+)]
+#[case::serde_value_renamed_to_json_value(
+    "mod api { #[cfg(test)] use serde_json::Value as JsonValue; #[cfg(not(test))] use crate::models::JsonValue; }",
+    &["JsonValue"]
+)]
+#[case::gated_serde_map_beside_a_gated_crate_item(
+    "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] pub struct Map; }",
+    &["Map"]
+)]
+#[case::ungated_crate_map_beside_a_gated_serde_map(
+    "mod api { use crate::models::Map; #[cfg(test)] use serde_json::Map; }",
+    &["Map"]
+)]
+#[case::two_gated_serde_imports("mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use serde_json::Map; }", &[])]
+#[case::ungated_pair_has_no_cfg("mod api { use serde_json::Map; use crate::models::Map; }", &[])]
+#[case::gated_pair_in_another_module(
+    "mod api { } mod other { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; }",
+    &[]
+)]
+fn a_cfg_twin_pair_of_serde_and_crate_names_is_undecided(
+    #[case] src: &str,
+    #[case] names: &[&str],
+) {
+    let collector = collected(src);
+    let scopes = vec![vec!["api".to_string()]];
+    let found: Vec<String> = collector
+        .undecided_glob_names(&scopes)
+        .into_iter()
+        .map(|name| name.name)
+        .collect();
+    assert_eq!(found, names, "{src}");
+}
+
+/// The pair's refusal names the crate member as written and the serde_json / SeaORM
+/// member's full path, whichever source order (R106-MLF-1).
+#[rstest::rstest]
+#[case::serde_first(
+    "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; }"
+)]
+#[case::crate_first(
+    "mod api { #[cfg(not(test))] use crate::models::Map; #[cfg(test)] use serde_json::Map; }"
+)]
+fn a_cfg_twin_pair_names_both_members(#[case] src: &str) {
+    let collector = collected(src);
+    let found = collector.undecided_glob_names(&[vec!["api".to_string()]]);
+    assert_eq!(found.len(), 1, "{src}");
+    assert!(found[0].pair, "{src}");
+    assert_eq!(found[0].import, "`use crate::models::Map`", "{src}");
+    assert_eq!(found[0].target, "serde_json::Map", "{src}");
+}
+
+/// The pair refusal reads as a cfg-gated disagreement, with the full path to write
+/// (R106-MLF-1), and the glob refusal keeps its own message.
+#[test]
+fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
+    let ty: syn::Type = syn::parse_str("Map<String, u8>").expect("type");
+    let pair = super::inherited::InheritedName {
+        name: "Map".to_owned(),
+        module: vec!["api".to_owned()],
+        import: "`use crate::models::Map`".to_owned(),
+        target: "serde_json::Map".to_owned(),
+        gated: true,
+        pair: true,
+    };
+    let errors = inherited_errors(&ty, &HashSet::new(), &[pair]);
+    assert_eq!(errors.len(), 1);
+    let message = errors[0].to_string();
+    assert!(
+        message.contains("bound by `#[cfg]`-gated bindings in module `api` that disagree"),
+        "{message}"
+    );
+    assert!(
+        message.contains("`use crate::models::Map` and `use serde_json::Map`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("(`serde_json::Map`) or drop the cfg"),
+        "{message}"
+    );
+    assert!(!message.contains("glob-imported"), "{message}");
 }

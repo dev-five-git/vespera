@@ -515,6 +515,9 @@ struct GatedName {
     /// Whether its path is serde_json / SeaORM's (`use serde_json::Map;`): it binds
     /// the name the glob would bind, so it cannot make the glob's name undecided.
     external: bool,
+    /// The full path it binds (`serde_json::Map`, the original name under a rename),
+    /// empty for an item.
+    target: String,
     /// The item as written, for the diagnostic (`crate::models::Map`, `struct Map`).
     written: String,
 }
@@ -652,6 +655,7 @@ impl<'ast> Visit<'ast> for UseCollector {
                 scope: self.scope.clone(),
                 name: ident.to_string(),
                 external: false,
+                target: String::new(),
                 written: format!("item `{ident}`"),
             });
         }
@@ -717,15 +721,23 @@ impl<'ast> Visit<'ast> for UseCollector {
 impl UseCollector {
     /// Records the name a `use` under an undecided `#[cfg]` binds (see [`GatedName`]).
     fn gate_use(&mut self, path: &[String], binding: &Binding) {
-        let (name, leaf) = match binding {
-            Binding::Name(name) => (name.clone(), name.clone()),
-            Binding::Rename { name, alias } => (alias.clone(), format!("{name} as {alias}")),
+        let (name, original, leaf) = match binding {
+            Binding::Name(name) => (name.clone(), name.clone(), name.clone()),
+            Binding::Rename { name, alias } => {
+                (alias.clone(), name.clone(), format!("{name} as {alias}"))
+            }
             Binding::Glob => return,
         };
         let external = !crate_rooted(path)
             && path
                 .iter()
                 .any(|segment| segment == "serde_json" || segment == "sea_orm");
+        let target = path
+            .iter()
+            .cloned()
+            .chain([original])
+            .collect::<Vec<_>>()
+            .join("::");
         let written = format!(
             "`use {}`",
             path.iter()
@@ -738,6 +750,7 @@ impl UseCollector {
             scope: self.scope.clone(),
             name,
             external,
+            target,
             written,
         });
     }

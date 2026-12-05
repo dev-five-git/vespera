@@ -1,0 +1,11 @@
+error: `Map` here is bound by `#[cfg]`-gated bindings in module `serde_first` that disagree in some builds: `use crate::models::Map` and `use serde_json::Map`; vespera does not evaluate cfg - write the full path (`serde_json::Map`) or drop the cfg
+  --> tests/ui/schema_cfg_twin_map.rs:25:16
+   |
+25 |         pub m: Map,
+   |                ^^^
+
+error: `Map` here is bound by `#[cfg]`-gated bindings in module `crate_first` that disagree in some builds: `use crate::models::Map` and `use serde_json::Map`; vespera does not evaluate cfg - write the full path (`serde_json::Map`) or drop the cfg
+  --> tests/ui/schema_cfg_twin_map.rs:38:16
+   |
+38 |         pub m: Map,
+   |                ^^^
