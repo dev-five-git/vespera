@@ -1,0 +1,39 @@
+//! The inherited-name refusal of the fields `emit_field_assertions` does not walk
+//! as named struct fields: tuple-struct fields and enum variant payloads
+//! (R101-SCOPE-1). A unit test's call site declares no file, so the inherited
+//! names are given (`inherited_names_of`) rather than read.
+
+use super::map_leaf::inherited_names_of;
+use super::*;
+
+/// The number of refusals of the fields of `src` that name the inherited `Map`.
+fn refusals(src: &str) -> usize {
+    let input: syn::DeriveInput = syn::parse_str(src).unwrap();
+    let inherited = inherited_names_of(&[("Map", "std::collections::BTreeMap")]);
+    let generics = HashSet::new();
+    let mut blocks = Vec::new();
+    for field in other_documented_fields(&input.data) {
+        push_undocumented_inherited_error(field, &generics, &inherited, &mut blocks);
+    }
+    blocks.len()
+}
+
+#[rstest::rstest]
+#[case::tuple_struct_field("struct Wrap(pub Map<String, u8>);", 1)]
+#[case::variant_tuple_payload("enum E { V(Map<String, u8>) }", 1)]
+#[case::variant_named_field("enum E { V { m: Map<String, u8> } }", 1)]
+#[case::serde_skipped_field("struct Wrap(#[serde(skip)] Map<String, u8>);", 0)]
+#[case::serde_skipped_variant("enum E { #[serde(skip)] V(Map<String, u8>) }", 0)]
+#[case::schema_any_field("struct Wrap(#[schema(any)] Map<String, u8>);", 0)]
+#[case::value_type_replaces_the_type("struct Wrap(#[schema(value_type = u8)] Map<String, u8>);", 0)]
+#[case::serde_with_pair(
+    r#"enum E { V(#[serde(serialize_with = "f", deserialize_with = "g")] Map<String, u8>) }"#,
+    0
+)]
+#[case::a_user_type_of_another_name("struct Wrap(pub Other<String, u8>);", 0)]
+fn an_inherited_alias_of_an_unnamed_or_variant_field_is_refused(
+    #[case] src: &str,
+    #[case] expected: usize,
+) {
+    assert_eq!(refusals(src), expected, "{src}");
+}

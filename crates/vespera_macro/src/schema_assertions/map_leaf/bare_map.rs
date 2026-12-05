@@ -1,25 +1,34 @@
-//! The bare `Map` of a derive whose own module imports serde_json's `Map`, stored
-//! as the full `vespera::serde_json::Map` path (sidecar of `map_leaf`, R100-SCOPE-1).
+//! The bare `Map` / `JsonValue` of a derive whose own module binds serde_json's or
+//! SeaORM's item of that name, stored as the full path (sidecar of `map_leaf`,
+//! R100-SCOPE-1, R101-SCOPE-3).
 
 use syn::Type;
 use syn::visit_mut::{self, VisitMut};
 
 use crate::parser::schema::rewrite_attribute_types;
 
-/// Rewrites every bare `Map` type path (not a type parameter named `Map` of the
-/// derived item) to `vespera::serde_json::Map`, keeping its generic arguments.
-pub(super) struct BareMapRewriter<'a>(pub(super) &'a [String]);
+/// Rewrites every bare type path `bare` (a single segment, not a type parameter
+/// of the derived item of the same name) to `target`, keeping its generic arguments.
+#[derive(Clone, Copy)]
+pub(super) struct BareRewriter<'a> {
+    /// The type parameters of the derived item.
+    pub(super) params: &'a [String],
+    /// The bare name rewritten (`Map`, `JsonValue`).
+    pub(super) bare: &'a str,
+    /// The full path it becomes.
+    pub(super) target: &'a syn::Path,
+}
 
-impl VisitMut for BareMapRewriter<'_> {
+impl VisitMut for BareRewriter<'_> {
     fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
         let bare = type_path.qself.is_none()
             && type_path.path.leading_colon.is_none()
             && type_path.path.segments.len() == 1
-            && type_path.path.segments[0].ident == "Map"
-            && !self.0.iter().any(|param| param == "Map");
+            && type_path.path.segments[0].ident == self.bare
+            && !self.params.iter().any(|param| param == self.bare);
         if bare {
             let arguments = type_path.path.segments[0].arguments.clone();
-            let mut path: syn::Path = syn::parse_quote!(vespera::serde_json::Map);
+            let mut path = self.target.clone();
             if let Some(last) = path.segments.last_mut() {
                 last.arguments = arguments;
             }
@@ -31,10 +40,11 @@ impl VisitMut for BareMapRewriter<'_> {
     /// The types a `#[schema(..)]` / `#[serde(..)]` list carries are stored as
     /// tokens, so they are rewritten like the type tree (see `AliasRewriter`).
     fn visit_attribute_mut(&mut self, attr: &mut syn::Attribute) {
-        let params = self.0;
+        let rewriter = *self;
         rewrite_attribute_types(std::slice::from_mut(attr), &|ty: &Type| {
             let mut ty = ty.clone();
-            BareMapRewriter(params).visit_type_mut(&mut ty);
+            let mut rewriter = rewriter;
+            rewriter.visit_type_mut(&mut ty);
             ty
         });
     }
