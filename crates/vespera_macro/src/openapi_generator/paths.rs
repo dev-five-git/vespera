@@ -63,6 +63,33 @@ fn expanded_signature<'a>(
     }
 }
 
+/// The per-file function index of the route fns (see `build_path_items`). In a
+/// file that declares a test-only route (`test_only_files`, normalized), a
+/// test-only fn of the same name is not the route's handler: the document
+/// describes the production twin, so the index resolves that one instead of
+/// calling the name ambiguous (R96-MR0-M2). Every other file keeps the
+/// ambiguity rule.
+fn route_fn_index<'a>(
+    file_cache: &'a HashMap<String, syn::File>,
+    test_only_files: &HashSet<String>,
+    cwd: &std::path::Path,
+) -> FnIndex<'a> {
+    file_cache
+        .iter()
+        .map(|(path, ast)| {
+            let key = normalize_path_key(path, cwd);
+            let index = if test_only_files.contains(&key) {
+                super::defaults::function_index_where(ast, |fn_item| {
+                    !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
+                })
+            } else {
+                super::defaults::function_index_by_name(ast)
+            };
+            (key, index)
+        })
+        .collect()
+}
+
 /// Build path items and collect tags from route metadata.
 ///
 /// Uses `route_storage` (from `#[route]` macro) as the primary source for function
@@ -94,15 +121,12 @@ pub(super) fn build_path_items(
     // and the main-loop AST lookup match regardless of path format — a raw
     // key misses when the `#[route]` span path differs from the collector's
     // `file_cache` key, needlessly re-parsing the signature on a worker.
-    let fn_index: FnIndex<'_> = file_cache
+    let test_only_files: HashSet<String> = metadata
+        .test_only_routes
         .iter()
-        .map(|(path, ast)| {
-            (
-                normalize_path_key(path, &cwd),
-                super::defaults::function_index_by_name(ast),
-            )
-        })
+        .map(|test_only| normalize_path_key(&test_only.file_path, &cwd))
         .collect();
+    let fn_index = route_fn_index(file_cache, &test_only_files, &cwd);
     let file_by_key: HashMap<String, &syn::File> = file_cache
         .iter()
         .map(|(path, ast)| (normalize_path_key(path, &cwd), ast))
