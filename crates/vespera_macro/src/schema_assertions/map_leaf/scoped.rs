@@ -4,7 +4,9 @@
 //! outward: in each scope an explicit `use` / `extern crate` binding or an item of
 //! the name decides it; else the scope's globs (not an ancestor's, see
 //! `is_ancestor_glob`) may bind it, and within one scope the globs are unordered
-//! (rustc gives them equal precedence); else the next outer scope. The walk ends at
+//! (rustc gives them equal precedence). A scope whose globs do not bind the name
+//! blocks the outer scopes: the walk stops there, it does not fall through to them. A
+//! scope with no glob either leaves the name to the next outer scope. The walk ends at
 //! the derive's named module, since a `mod` item does not see the names of the scopes
 //! it sits in.
 
@@ -266,8 +268,9 @@ impl UseCollector {
     /// serde_json `Map`, or a serde_json glob the innermost binding scope holds. A
     /// nearer glob of another crate may bring its own `Map`, which would shadow the
     /// serde_json one that is further out: vespera cannot tell, so the name is left
-    /// bare (R104-MLF-2), and so is a serde_json glob that shares its scope with
-    /// another glob of the other crate (the globs of one scope are unordered, R105-1).
+    /// bare (R104-MLF-2). A serde_json glob that shares its scope with a glob of the
+    /// other crate is pre-resolved all the same: the globs of one scope are unordered
+    /// (R105-1), so the serde_json one decides the name (R106-MLF-2).
     pub(super) fn binds_bare_map(&self, scopes: &[Vec<String>]) -> bool {
         self.map_decided(scopes)
     }
@@ -305,8 +308,9 @@ impl UseCollector {
     /// `Value` renamed to it) or a SeaORM glob (R102-SCOPE-1, R102-SCHEMA-2). An
     /// explicit `JsonValue` of any other source, or an item of the scope named
     /// `JsonValue`, gives no target (`None`), as does a glob that is not SeaORM's,
-    /// and a SeaORM glob that shares its scope with a glob of another crate: the
-    /// globs of one scope are unordered (R105-1).
+    /// and a SeaORM glob that shares its scope with a glob of another crate still
+    /// targets SeaORM's `JsonValue`: the globs of one scope are unordered, so the SeaORM
+    /// one decides the name (R105-1, R106-MLF-2).
     pub(super) fn bare_json_value_target(&self, scopes: &[Vec<String>]) -> Option<syn::Path> {
         let target = self.decide(
             scopes,

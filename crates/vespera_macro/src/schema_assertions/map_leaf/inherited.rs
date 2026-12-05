@@ -27,6 +27,10 @@ pub(in crate::schema_assertions) struct InheritedName {
     /// Whether the name is decided by an undecided `#[cfg]` (R103-SCOPE-2): `import`
     /// is then the gated item, and the name is refused, not rewritten.
     pub(super) gated: bool,
+    /// Whether the gated name is decided by two `#[cfg]`-gated bindings of the same scope
+    /// that disagree (a serde_json / SeaORM one and a crate one) rather than by a glob
+    /// (R106-MLF-1): `import` is the crate one and `target` the serde_json / SeaORM path.
+    pub(super) pair: bool,
 }
 
 /// The lazy [`InheritedName`]s of the derive of `site` (read on first use, like
@@ -96,33 +100,108 @@ impl UseCollector {
         found
     }
 
-    /// The glob-reachable names a `#[cfg]` decides (R103-SCOPE-2): a bare `Map` a
-    /// serde_json glob binds, or a bare `JsonValue` a SeaORM glob binds, when every
-    /// binding of that name the derive sees is `#[cfg]`-gated and one of them is not
-    /// serde_json's own. vespera does not evaluate the cfg, so the field is refused.
+    /// The glob-reachable names a `#[cfg]` decides (R103-SCOPE-2, R106-MLF-1): a bare
+    /// `Map` a serde_json glob binds, or a bare `JsonValue` a SeaORM glob binds, when
+    /// every binding of that name the derive sees is `#[cfg]`-gated and one of them is
+    /// not serde_json's own. With no such glob, the same holds for the bindings of the
+    /// name that disagree (see [`Self::undecided_pair`]). vespera does not evaluate the
+    /// cfg, so the field is refused.
     pub(super) fn undecided_glob_names(&self, scopes: &[Vec<String>]) -> Vec<InheritedName> {
         [("Map", "serde_json"), ("JsonValue", "sea_orm")]
             .into_iter()
             .filter_map(|(name, krate)| {
-                let glob = self.visible_bindings(Some(scopes)).find_map(
-                    |(path, binding, glob_scope)| {
-                        (matches!(binding, Binding::Glob)
-                            && !crate_rooted(path)
-                            && !is_ancestor_glob(glob_scope, path)
-                            && path.iter().any(|segment| segment == krate))
-                        .then_some(path)
-                    },
-                )?;
-                let shadow = self.undecided_shadow(scopes, name)?;
+                let glob =
+                    self.visible_bindings(Some(scopes))
+                        .find_map(|(path, binding, glob_scope)| {
+                            (matches!(binding, Binding::Glob)
+                                && !crate_rooted(path)
+                                && !is_ancestor_glob(glob_scope, path)
+                                && path.iter().any(|segment| segment == krate))
+                            .then_some(path)
+                        });
+                let (import, target, pair) = if let Some(glob) = glob {
+                    let shadow = self.undecided_shadow(scopes, name)?;
+                    (
+                        shadow.written.clone(),
+                        format!("{}::{name}", glob.join("::")),
+                        false,
+                    )
+                } else {
+                    let (import, target) = self.undecided_pair(scopes, name)?;
+                    (import, target, true)
+                };
                 Some(InheritedName {
                     name: name.to_owned(),
                     module: module_of(scopes.last()?).to_vec(),
-                    import: shadow.written.clone(),
-                    target: format!("{}::{name}", glob.join("::")),
+                    import,
+                    target,
                     gated: true,
+                    pair,
                 })
             })
             .collect()
+    }
+
+    /// The pair route of [`Self::undecided_glob_names`] (R106-MLF-1): the explicit
+    /// bindings and items of `name` that `scopes` see disagree on being serde_json's /
+    /// SeaORM's (one external, one not) and one of them is `#[cfg]`-gated, so a build
+    /// that drops the gated one decides the name differently from one that keeps it.
+    /// Returns the non-external member as written and the external member's full path,
+    /// whichever source order they come in. Members that are all ungated are not a
+    /// pair (a duplicate name without a cfg does not compile).
+    fn undecided_pair(&self, scopes: &[Vec<String>], name: &str) -> Option<(String, String)> {
+        // (external, gated, written, full path) of each binding or item of the name.
+        let mut members: Vec<(bool, bool, String, String)> = Vec::new();
+        for (path, binding, scope) in self.visible_bindings(Some(scopes)) {
+            let (original, leaf) = match binding {
+                Binding::Name(bound) if bound == name => (bound.clone(), bound.clone()),
+                Binding::Rename {
+                    name: original,
+                    alias,
+                } if alias == name => (original.clone(), format!("{original} as {alias}")),
+                _ => continue,
+            };
+            let target = path
+                .iter()
+                .cloned()
+                .chain([original])
+                .collect::<Vec<_>>()
+                .join("::");
+            let external = !crate_rooted(path)
+                && path
+                    .iter()
+                    .any(|segment| segment == "serde_json" || segment == "sea_orm");
+            let written = format!(
+                "`use {}`",
+                path.iter()
+                    .cloned()
+                    .chain([leaf])
+                    .collect::<Vec<_>>()
+                    .join("::")
+            );
+            let gated = self.is_gated(scope, name, &target);
+            members.push((external, gated, written, target));
+        }
+        for item in self
+            .declared
+            .iter()
+            .filter(|item| item.name == name && scopes.contains(&item.scope))
+        {
+            let gated = self.is_gated(&item.scope, name, "");
+            members.push((false, gated, format!("item `{name}`"), String::new()));
+        }
+        let gated = members.iter().any(|member| member.1);
+        let external = members.iter().find(|member| member.0)?;
+        let import = members.iter().find(|member| !member.0)?;
+        gated.then(|| (import.2.clone(), external.3.clone()))
+    }
+
+    /// Whether the `#[cfg]`-gated binding or item `name` of the module `scope` (its
+    /// full `target`, empty for an item) is recorded as undecided.
+    fn is_gated(&self, scope: &[String], name: &str, target: &str) -> bool {
+        self.gated.iter().any(|gated| {
+            gated.scope.as_slice() == scope && gated.name == name && gated.target == target
+        })
     }
 
     /// The names `module` binds (a `use`, renamed or not) or declares.
@@ -184,6 +263,7 @@ impl UseCollector {
             import: written,
             target,
             gated: false,
+            pair: false,
         })
     }
 }
@@ -200,6 +280,7 @@ pub(in crate::schema_assertions) fn inherited_names_of(names: &[(&str, &str)]) -
             import: format!("{target} as {name}"),
             target: (*target).to_owned(),
             gated: false,
+            pair: false,
         })
         .collect();
     LazyCell::new(Box::new(move || names))
@@ -243,7 +324,12 @@ impl<'ast> Visit<'ast> for InheritedRoots<'_> {
                 } else {
                     format!("module `{}`", found.module.join("::"))
                 };
-                let message = if found.gated {
+                let message = if found.gated && found.pair {
+                    format!(
+                        "`{name}` here is bound by `#[cfg]`-gated bindings in {module} that disagree in some builds: {} and `use {}`; vespera does not evaluate cfg - write the full path (`{}`) or drop the cfg",
+                        found.import, found.target, found.target
+                    )
+                } else if found.gated {
                     format!(
                         "`{name}` here may be the glob-imported `{}`: a `#[cfg]`-gated {} in {module} shadows that glob in some builds, and vespera does not evaluate cfg - write the full path (`{}`) or drop the cfg",
                         found.target, found.import, found.target

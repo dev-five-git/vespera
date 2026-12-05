@@ -198,8 +198,8 @@ fn a_cfg_twin_item_of_the_module_drops_the_alias() {
 #[case::crate_glob_and_sea_orm_glob("use crate::prelude::*; use sea_orm::*;", false, true)]
 #[case::serde_json_glob_alone("use serde_json::*;", true, true)]
 #[case::renamed_serde_map_does_not_bind_map(
-    "use serde_json::Map as Json; use serde_json::*;",
-    true,
+    "use serde_json::Map as Json; use crate::prelude::*;",
+    false,
     true
 )]
 #[case::std_alias_named_map_shadows_the_glob(
