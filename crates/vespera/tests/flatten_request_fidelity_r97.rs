@@ -50,7 +50,7 @@ fn optional_adjacent_enum_takes_the_tag_a_later_taker_requires() {
         r#"{"type":"B","data":"x"}"#,
         r#"{"type":"x"}"#,
         r#"{"data":1}"#,
-        r#"{}"#,
+        "{}",
     ] {
         assert!(
             serde_json::from_str::<AdjacentThenTaker>(body).is_err(),
