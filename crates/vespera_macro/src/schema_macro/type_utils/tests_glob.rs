@@ -352,3 +352,60 @@ fn glob_const_does_not_shadow_an_external_glob_type_in_a_std_generic_argument() 
         "Option < ext_crate :: Foo >"
     );
 }
+
+/// R99-SM4-1: a fully qualified user `Cell<HASH_LEN>` is no std type-only
+/// constructor (only a bare or std-rooted `Cell` is one), so its const argument
+/// keeps the value-namespace fallback and resolves to the glob's `const`.
+#[test]
+fn glob_const_argument_of_a_qualified_user_generic_resolves_in_the_value_namespace() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("models")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod consts;\npub mod models;").unwrap();
+    std::fs::write(src.join("consts.rs"), "pub const HASH_LEN: usize = 32;").unwrap();
+    std::fs::write(src.join("models.rs"), "pub mod card;\npub mod other;").unwrap();
+    std::fs::write(
+        src.join("models").join("card.rs"),
+        "use crate::consts::*;\npub struct Card { pub f: crate::models::other::Cell<HASH_LEN> }",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("models").join("other.rs"),
+        "pub struct Cell<const N: usize> { pub bytes: [u8; N] }",
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "card"].map(String::from);
+    let ty: syn::Type = syn::parse_str("crate::models::other::Cell<HASH_LEN>").unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        "crate :: models :: other :: Cell < crate :: consts :: HASH_LEN >"
+    );
+}
+
+/// R99-SM4-1: a std-rooted `std::option::Option<Foo>` is the std type-only
+/// constructor whatever the imports, so its `Foo` is the external glob's type,
+/// not the const glob's `const Foo` (as the bare `Option<Foo>` is, R98-SM4-L1).
+#[test]
+fn glob_const_does_not_shadow_an_external_glob_type_in_a_std_rooted_generic_argument() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("models")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod consts;\npub mod models;").unwrap();
+    std::fs::write(src.join("consts.rs"), "pub const Foo: u8 = 1;").unwrap();
+    std::fs::write(src.join("models.rs"), "pub mod dto;").unwrap();
+    std::fs::write(
+        src.join("models").join("dto.rs"),
+        "use crate::consts::*;\nuse ext_crate::*;\npub struct Dto { pub f: Foo }",
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "dto"].map(String::from);
+    let ty: syn::Type = syn::parse_str("std::option::Option<Foo>").unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        "std :: option :: Option < ext_crate :: Foo >"
+    );
+}

@@ -12,6 +12,7 @@ use super::module_scope::{
     segment_ident,
 };
 use refusal::{refuse_unreadable, unreadable};
+use value_fallback::{PathOrigin, path_origin};
 
 mod nested;
 mod refusal;
@@ -450,10 +451,16 @@ impl TypeResolver<'_> {
         {
             return Some(converted);
         }
+        let origin = path_origin(path);
         let mut segments: Vec<(String, TokenStream)> = path
             .segments
             .iter()
-            .map(|segment| (strip_raw(&segment.ident), self.segment_args(segment)))
+            .map(|segment| {
+                (
+                    strip_raw(&segment.ident),
+                    self.segment_args(segment, origin),
+                )
+            })
             .collect();
         if path.leading_colon.is_some() {
             segments[0].0.insert_str(0, "::");
@@ -512,7 +519,7 @@ impl TypeResolver<'_> {
     fn single(&self, segment: &syn::PathSegment, const_arg: bool) -> TokenStream {
         let name = strip_raw(&segment.ident);
         let ident = &segment.ident;
-        let args = self.segment_args(segment);
+        let args = self.segment_args(segment, PathOrigin::Bare);
         if self.generic_params.contains(&name) {
             return quote! { #ident #args };
         }

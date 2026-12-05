@@ -80,3 +80,9 @@ pub fn is_std_type_constructor(name: &str) -> bool {
             | "PhantomData"
     )
 }
+
+/// A crate every module reaches by its bare name (`std::collections::HashMap`,
+/// `::core::option::Option`) without an import of its own (R99-SM4-1).
+pub fn is_std_root(name: &str) -> bool {
+    matches!(name, "std" | "core" | "alloc")
+}
