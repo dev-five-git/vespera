@@ -1,7 +1,13 @@
 'use client'
 import { Box, css } from '@devup-ui/react'
 import clsx from 'clsx'
-import { ComponentProps, useEffect, useRef, useState } from 'react'
+import {
+  ComponentProps,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 
 import * as keyframes from './keyframes'
 
@@ -75,6 +81,19 @@ export function ContainerAnimator({
   if (isOpen && !innerOpen) setInnerOpen(true)
   const render = isOpen || innerOpen
 
+  // The outside-click listener reads the latest `setIsOpen` / `isInsideClick`
+  // through these refs instead of depending on them. Callers pass inline
+  // functions, so a new one on every parent render would otherwise detach and
+  // re-attach the listener mid-dispatch: a click that an earlier document
+  // listener caused to re-render the parent would then miss this one and leave
+  // the sheet open.
+  const setIsOpenRef = useRef(setIsOpen)
+  const isInsideClickRef = useRef(isInsideClick)
+  useLayoutEffect(() => {
+    setIsOpenRef.current = setIsOpen
+    isInsideClickRef.current = isInsideClick
+  })
+
   useEffect(() => {
     if (!isOpen) return
     function handleOutsideClick(event: MouseEvent) {
@@ -82,9 +101,9 @@ export function ContainerAnimator({
       if (
         ref.current &&
         !ref.current.contains(target) &&
-        !isInsideClick?.(target)
+        !isInsideClickRef.current?.(target)
       ) {
-        setIsOpen(false)
+        setIsOpenRef.current(false)
       }
     }
     // The click that opened the sheet can still be dispatching when this
@@ -98,7 +117,7 @@ export function ContainerAnimator({
       if (attach !== undefined) clearTimeout(attach)
       document.removeEventListener('click', handleOutsideClick)
     }
-  }, [setIsOpen, isOpen, isInsideClick])
+  }, [isOpen])
 
   useEffect(() => {
     if (!isOpen) {

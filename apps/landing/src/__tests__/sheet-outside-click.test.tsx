@@ -51,6 +51,45 @@ describe('ContainerAnimator outside click', () => {
     expect(calls).toEqual([false])
   })
 
+  it('keeps its document listener attached when the parent re-renders while open', async () => {
+    useClientRectVisibility()
+    const calls: boolean[] = []
+    // The parent passes an inline setIsOpen, as the sheet router does, so every
+    // parent render hands the sheet a new function. The listener must stay
+    // attached across those renders: a click that an earlier document listener
+    // turns into a parent re-render would otherwise detach it mid-dispatch.
+    const sheet = () => (
+      <ContainerAnimator isOpen setIsOpen={(next) => calls.push(next)}>
+        <p>inside</p>
+      </ContainerAnimator>
+    )
+    const { rerender } = render(sheet())
+    await tick()
+
+    const originalRemove = document.removeEventListener
+    const realRemove = originalRemove.bind(document)
+    const removedClick: unknown[] = []
+    try {
+      document.removeEventListener = ((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | EventListenerOptions,
+      ) => {
+        if (type === 'click') removedClick.push(listener)
+        realRemove(type, listener, options)
+      }) as typeof document.removeEventListener
+      rerender(sheet())
+      rerender(sheet())
+      await tick()
+
+      expect(removedClick).toEqual([])
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      expect(calls).toEqual([false])
+    } finally {
+      document.removeEventListener = originalRemove
+    }
+  })
+
   it('does not close on a click inside the sheet', async () => {
     useClientRectVisibility()
     const calls: boolean[] = []
