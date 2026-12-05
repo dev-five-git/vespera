@@ -386,3 +386,37 @@ fn a_stored_item_keeps_its_text_under_the_call_site_path() {
     assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
     assert_eq!(kept.segments.len(), 2);
 }
+
+/// Coverage of the three glob / own-binding shapes the inherited-name walk and the
+/// serde_json visibility check read: a plain `use` in the derive's own module
+/// (its name is an own binding, not a candidate), an external crate's glob in an
+/// ancestor (binds nothing vespera follows), and a `self::`-rooted glob (the
+/// module's own `self`, climbed back to its parent).
+#[rstest::rstest]
+#[case::a_plain_use_in_the_derive_module_is_an_own_binding(
+    "use std::collections::HashMap as Map;\nmod child { use std::fmt::Debug; use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("Map", "std::collections::HashMap")]
+)]
+#[case::an_external_glob_in_an_ancestor_binds_nothing_followed(
+    "mod a { use std::collections::HashMap as Map; use some_crate::*; mod b { use super::*; #[derive(Schema)] pub struct Page; } }",
+    &[("Map", "std::collections::HashMap")]
+)]
+#[case::a_self_rooted_glob_reaches_the_parent(
+    "mod a { use std::collections::HashMap as Map; mod b { use self::super::*; #[derive(Schema)] pub struct Page; } }",
+    &[("Map", "std::collections::HashMap")]
+)]
+fn a_glob_shape_brings_in_only_what_it_names(#[case] src: &str, #[case] expected: &[(&str, &str)]) {
+    let expected: Vec<(String, String)> = expected
+        .iter()
+        .map(|(name, target)| ((*name).to_owned(), (*target).to_owned()))
+        .collect();
+    assert_eq!(inherited_for_page(src), expected, "{src}");
+}
+
+/// A serde_json `Map` glob of the module's own `self::super` parent is not
+/// followed (the ancestor glob rule), so the bare `Map` is not serde_json's there.
+#[test]
+fn a_self_rooted_ancestor_glob_does_not_import_serde_json_map() {
+    let src = "use vespera::serde_json::Map;\nmod child { use self::super::*; #[derive(Schema)] pub struct Page; }";
+    assert!(!bare_map_import(src, "Page"), "{src}");
+}
