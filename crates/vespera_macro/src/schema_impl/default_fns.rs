@@ -80,27 +80,32 @@ fn crate_fn_value(module: &[String], fn_name: &str) -> Option<serde_json::Value>
     // `crate::m::Type::f` (what `schema_type!` makes of a source field's
     // `Self::f`): an associated function of an inherent `impl Type` in `m`.
     let (owner, parent) = module.split_last()?;
-    associated_fn(&module_scope::module_items(parent)?, owner, fn_name).into_value()
+    associated_fn(&module_scope::module_items(parent)?, owner, fn_name, parent).into_value()
 }
 
 /// The associated function `fn_name` of an inherent `impl owner` among the
 /// items of the struct's module (the file's top level plus `chain`).
 fn inherent_fn(chain: &[String], owner: &str, fn_name: &str, file_path: &Path) -> Found {
+    // The absolute module the items below `chain` belong to: a qualified
+    // `impl` path is compared against it.
+    let mut here = module_scope::file_module(file_path).unwrap_or_default();
+    here.extend(chain.iter().cloned());
     file_cache::get_parsed_file(file_path)
         .and_then(|file| inline_module_items(file.items, chain))
         .map_or(Found::Missing, |items| {
-            associated_fn(&items, owner, fn_name)
+            associated_fn(&items, owner, fn_name, &here)
         })
 }
 
-/// The associated function `fn_name` of an inherent `impl owner` among `items`.
-fn associated_fn(items: &[syn::Item], owner: &str, fn_name: &str) -> Found {
+/// The associated function `fn_name` of an inherent `impl owner` among `items`,
+/// the items of the absolute module `here`.
+fn associated_fn(items: &[syn::Item], owner: &str, fn_name: &str, here: &[String]) -> Found {
     let candidates = items
         .iter()
         .filter_map(|item| match item {
             syn::Item::Impl(block)
                 if block.trait_.is_none()
-                    && impl_owner_is(&block.self_ty, owner)
+                    && impl_owner_is(&block.self_ty, owner, here)
                     && !compiled_out(&block.attrs) =>
             {
                 Some(block.items.iter().filter_map(|item| match item {
@@ -118,10 +123,14 @@ fn associated_fn(items: &[syn::Item], owner: &str, fn_name: &str) -> Found {
     })
 }
 
-/// `self_ty` is the type `owner` (`impl Owner` / `impl<T> Owner<T>` /
-/// `impl self::Owner`). Another type that only shares the last segment
-/// (`impl other::Owner`) is not the owner (R97-SM0-L1).
-fn impl_owner_is(self_ty: &syn::Type, owner: &str) -> bool {
+/// `self_ty` is the type `owner` written in the module `here`: `impl Owner` /
+/// `impl<T> Owner<T>` / `impl self::Owner`, or a qualified spelling whose
+/// leading segments name `here` itself (`impl crate::m::Owner` inside `m`,
+/// `impl super::m::Owner` inside `m`, `impl crate::Owner` at the root). Another
+/// type that only shares the last segment (`impl other::Owner`, or `impl
+/// super::Owner` inside `m`, which is the crate root's type) is not the owner
+/// (R97-SM0-L1, R98-SM0-1).
+fn impl_owner_is(self_ty: &syn::Type, owner: &str, here: &[String]) -> bool {
     let syn::Type::Path(path) = self_ty else {
         return false;
     };
@@ -131,12 +140,32 @@ fn impl_owner_is(self_ty: &syn::Type, owner: &str) -> bool {
         .iter()
         .map(|s| ident_name(&s.ident))
         .collect();
+    // A path type has at least one segment: the last one is the owner's name.
     path.qself.is_none()
-        && match names.as_slice() {
-            [name] => name == owner,
-            [root, name] => root == "self" && name == owner,
-            _ => false,
+        && names.last().is_some_and(|name| name == owner)
+        && qualifier_names_module(&names[..names.len() - 1], here)
+}
+
+/// Whether the leading segments `qualifier` of a type path, written in the
+/// module `here` (absolute, `crate` first), name `here`: `crate` restarts
+/// from the crate root, `self` stays, `super` steps out, a child name steps in.
+fn qualifier_names_module(qualifier: &[String], here: &[String]) -> bool {
+    let (mut module, rest) = match qualifier.split_first() {
+        Some((first, rest)) if first == "crate" => (vec!["crate".to_string()], rest),
+        _ => (here.to_vec(), qualifier),
+    };
+    for segment in rest {
+        match segment.as_str() {
+            "self" => {}
+            "super" => {
+                if module.pop().is_none() {
+                    return false;
+                }
+            }
+            child => module.push(child.to_string()),
         }
+    }
+    module == here
 }
 
 /// The value a std default function returns for a field of type `ty`:
@@ -382,7 +411,32 @@ fn inline_module_found(items: Vec<syn::Item>, chain: &[String]) -> Found<Vec<syn
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    /// R98-SM0-1: the qualifier of an `impl` path resolves to the module it is
+    /// written in (`here`) only through `crate`, `self`, `super` steps and
+    /// child names; a `super` past the crate root names nothing.
+    #[rstest]
+    #[case::bare(&[], &["crate", "m"], true)]
+    #[case::crate_root(&["crate"], &["crate"], true)]
+    #[case::crate_path(&["crate", "m"], &["crate", "m"], true)]
+    #[case::self_path(&["self"], &["crate", "m"], true)]
+    #[case::super_then_child(&["super", "m"], &["crate", "m"], true)]
+    #[case::super_is_another_module(&["super"], &["crate", "m"], false)]
+    #[case::super_past_the_root(&["super", "super"], &["crate"], false)]
+    #[case::other_child(&["other"], &["crate", "m"], false)]
+    #[case::crate_to_another_module(&["crate", "other"], &["crate", "m"], false)]
+    fn qualifier_names_the_module_it_is_written_in(
+        #[case] qualifier: &[&str],
+        #[case] here: &[&str],
+        #[case] expected: bool,
+    ) {
+        let qualifier: Vec<String> = qualifier.iter().map(ToString::to_string).collect();
+        let here: Vec<String> = here.iter().map(ToString::to_string).collect();
+        assert_eq!(qualifier_names_module(&qualifier, &here), expected);
+    }
 
     fn items(source: &str) -> Vec<syn::Item> {
         syn::parse_file(source).expect("valid source").items

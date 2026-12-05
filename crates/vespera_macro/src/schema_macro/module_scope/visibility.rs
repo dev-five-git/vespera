@@ -77,8 +77,7 @@ impl ModuleScope {
     /// from `call_site` (the type namespace). Names it does not define (prelude)
     /// are taken as readable: their own module decides.
     pub fn item_readable_from(&self, name: &str, call_site: Option<&[String]>) -> bool {
-        self.read_scopes
-            .get(name)
+        self.read_scope_in(name, Namespace::Type)
             .is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
     }
 
@@ -94,14 +93,34 @@ impl ModuleScope {
         ns: Namespace,
         call_site: Option<&[String]>,
     ) -> bool {
-        let scope = match ns {
-            Namespace::Type => self.read_scopes.get(name),
+        self.read_scope_in(name, ns)
+            .is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
+    }
+
+    /// The readable scope `name` has in `ns` (`None` inside: `pub`), or
+    /// `None` outside when the module does not define or import it there. A
+    /// local item of the namespace wins; otherwise the import `ns` selects
+    /// (`import_namespace.rs`) decides, read at its own visibility (R98-SM3-L1).
+    /// A value name that is only a type here (a tuple struct's constructor)
+    /// takes that type's scope.
+    fn read_scope_in(&self, name: &str, ns: Namespace) -> Option<&Option<Vec<String>>> {
+        match ns {
+            Namespace::Type => self
+                .read_scopes
+                .get(name)
+                .or_else(|| self.import_scope_in(name, ns)),
             Namespace::Value => self
                 .value_read_scopes
                 .get(name)
+                .or_else(|| self.import_scope_in(name, ns))
                 .or_else(|| self.read_scopes.get(name)),
-        };
-        scope.is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
+        }
+    }
+
+    /// The readable scope of the import `ns` selects for `name`.
+    fn import_scope_in(&self, name: &str, ns: Namespace) -> Option<&Option<Vec<String>>> {
+        let index = self.import_index_in(name, ns)?;
+        self.import_read_scopes.get(name)?.get(index)
     }
 }
 

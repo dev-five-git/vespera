@@ -580,3 +580,88 @@ fn inherent_impl_of_a_same_named_type_is_not_the_struct_owner() {
     assert_eq!(defaults.get("level"), Some(&serde_json::json!(7)));
     assert_eq!(defaults.get("plain"), Some(&serde_json::json!(4)));
 }
+
+/// R98-SM0-1: a qualified spelling of the struct's own module names that
+/// module, so it owns the `impl` (`impl crate::m::Query`, `impl
+/// super::m::Query`, `impl self::Query`); `impl super::Query` inside `m` is
+/// the crate root's `Query` (a different type) and does not.
+const QUALIFIED_OWNER: &str = r#"
+pub struct Query;
+mod m {
+    pub struct Query {
+        #[serde(default = "Self::a")] pub a: u32,
+        #[serde(default = "Self::b")] pub b: u32,
+        #[serde(default = "Self::c")] pub c: u32,
+        #[serde(default = "Self::d")] pub d: u32,
+    }
+    impl crate::m::Query { pub fn a() -> u32 { 11 } }
+    impl super::m::Query { pub fn b() -> u32 { 12 } }
+    impl self::Query { pub fn c() -> u32 { 13 } }
+    impl super::Query { pub fn d() -> u32 { 14 } }
+}
+"#;
+
+/// The root-level struct with `impl crate::Page` (the crate root's own name).
+const ROOT_QUALIFIED_OWNER: &str = r#"
+pub struct Page {
+    #[serde(default = "Self::limit")] pub n: u32,
+}
+impl crate::Page { pub fn limit() -> u32 { 6 } }
+"#;
+
+/// The defaults of `struct_name` in `file_path`'s `module` (`None` = the
+/// file's top level) of `source`.
+fn defaults_of(
+    source: &str,
+    file_path: &std::path::Path,
+    module: Option<&str>,
+    struct_name: &str,
+) -> BTreeMap<String, serde_json::Value> {
+    std::fs::write(file_path, source).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let file = syn::parse_file(source).unwrap();
+    let items = match module {
+        None => file.items,
+        Some(name) => file
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                syn::Item::Mod(module) if module.ident == name => {
+                    module.content.map(|(_, items)| items)
+                }
+                _ => None,
+            })
+            .unwrap(),
+    };
+    let input = items
+        .into_iter()
+        .find_map(|item| match item {
+            syn::Item::Struct(item) if item.ident == struct_name => {
+                Some(syn::DeriveInput::from(item))
+            }
+            _ => None,
+        })
+        .unwrap();
+    extract_field_defaults_from_path(&input, file_path)
+}
+
+#[test]
+fn qualified_owner_inside_the_struct_module_resolves() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let file_path = temp_dir.path().join("qualified_owner.rs");
+    let defaults = defaults_of(QUALIFIED_OWNER, &file_path, Some("m"), "Query");
+    assert_eq!(defaults.get("a"), Some(&serde_json::json!(11)));
+    assert_eq!(defaults.get("b"), Some(&serde_json::json!(12)));
+    assert_eq!(defaults.get("c"), Some(&serde_json::json!(13)));
+    assert_eq!(defaults.get("d"), None);
+}
+
+#[test]
+fn qualified_owner_at_the_crate_root_resolves() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let file_path = temp_dir.path().join("root_qualified_owner.rs");
+    let defaults = defaults_of(ROOT_QUALIFIED_OWNER, &file_path, None, "Page");
+    assert_eq!(defaults.get("n"), Some(&serde_json::json!(6)));
+}

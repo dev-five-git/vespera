@@ -54,3 +54,29 @@ pub fn is_std_resolved(name: &str) -> bool {
             | "align_of_val"
     )
 }
+
+/// A std type-only constructor: the name of a generic type whose type
+/// arguments are types, never a const (`Option<Foo>` takes a type even when a
+/// glob supplies a const `Foo`; R98-SM4-L1).
+pub fn is_std_type_constructor(name: &str) -> bool {
+    matches!(
+        name,
+        "Option"
+            | "Vec"
+            | "VecDeque"
+            | "Box"
+            | "Rc"
+            | "Arc"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "Result"
+            | "Cow"
+            | "PhantomData"
+    )
+}

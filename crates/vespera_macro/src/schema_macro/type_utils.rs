@@ -393,12 +393,12 @@ impl TypeResolver<'_> {
         }
     }
 
-    fn args(&self, args: &PathArguments) -> TokenStream {
+    fn args(&self, args: &PathArguments, consts: bool) -> TokenStream {
         match args {
             PathArguments::None => TokenStream::new(),
             PathArguments::AngleBracketed(angle) => {
                 let items = angle.args.iter().map(|arg| match arg {
-                    GenericArgument::Type(inner) => self.generic_arg(inner),
+                    GenericArgument::Type(inner) => self.generic_arg(inner, consts),
                     // A const argument (`Digest<{ HASH_LEN }>`) is re-rooted
                     // like an array length (R20-S4-L3, round 20).
                     GenericArgument::Const(expr) => self.array_len(expr),
@@ -453,7 +453,7 @@ impl TypeResolver<'_> {
         let mut segments: Vec<(String, TokenStream)> = path
             .segments
             .iter()
-            .map(|segment| (strip_raw(&segment.ident), self.args(&segment.arguments)))
+            .map(|segment| (strip_raw(&segment.ident), self.segment_args(segment)))
             .collect();
         if path.leading_colon.is_some() {
             segments[0].0.insert_str(0, "::");
@@ -512,7 +512,7 @@ impl TypeResolver<'_> {
     fn single(&self, segment: &syn::PathSegment, const_arg: bool) -> TokenStream {
         let name = strip_raw(&segment.ident);
         let ident = &segment.ident;
-        let args = self.args(&segment.arguments);
+        let args = self.segment_args(segment);
         if self.generic_params.contains(&name) {
             return quote! { #ident #args };
         }
@@ -742,7 +742,7 @@ impl TypeResolver<'_> {
             "ChronoDateTime" if bare && sea_orm_scope => quote! { vespera::chrono::NaiveDateTime },
             "ChronoUtc" if bare && sea_orm_scope => quote! { vespera::chrono::Utc },
             "DateTime" => {
-                let args = self.args(args);
+                let args = self.args(args, true);
                 quote! { vespera::chrono::DateTime #args }
             }
             "Date" | "ChronoDate" if bare && sea_orm_scope => quote! { vespera::chrono::NaiveDate },
@@ -758,7 +758,7 @@ impl TypeResolver<'_> {
             // prelude's), not `serde_json::Value`.
             "Value" if bare && !sea_orm_scope => quote! { vespera::serde_json::Value },
             "FieldData" => {
-                let args = self.args(args);
+                let args = self.args(args, true);
                 quote! { vespera::multipart::FieldData #args }
             }
             "NamedTempFile" => quote! { vespera::tempfile::NamedTempFile },

@@ -16,13 +16,20 @@ impl ModuleScope {
         name: &str,
         ns: Namespace,
     ) -> Option<&Vec<String>> {
-        match self.imports.get(name)?.as_slice() {
-            [only] => Some(only),
-            paths => paths
+        let paths = self.imports.get(name)?;
+        paths.get(self.import_index_in(name, ns)?)
+    }
+
+    /// The position, among the imports of `name`, of the import `ns` resolves
+    /// to (see [`Self::import_in`]); its read scope sits at the same index.
+    pub(super) fn import_index_in(&self, name: &str, ns: Namespace) -> Option<usize> {
+        let paths = self.imports.get(name)?;
+        match paths.as_slice() {
+            [_] => Some(0),
+            _ => paths
                 .iter()
-                .rev()
-                .find(|path| target_defines(path, ns) == Some(true))
-                .or_else(|| paths.last()),
+                .rposition(|path| target_defines(path, ns) == Some(true))
+                .or_else(|| paths.len().checked_sub(1)),
         }
     }
 }
