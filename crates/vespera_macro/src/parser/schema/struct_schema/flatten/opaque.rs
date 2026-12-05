@@ -9,8 +9,8 @@ use vespera_core::schema::{Schema, SchemaRef};
 use super::super::super::request_view;
 use super::{
     ObjectParts,
-    combinators::{any_of_branches, lenient},
-    keyed::exclusive_enum,
+    combinators::{any_of_branches, both, lenient},
+    keyed::{exclusive_enum, needs_another_key},
     leaving::never_present,
     list_keys,
     shadow::{relax_required, shadowed},
@@ -73,22 +73,28 @@ pub(super) fn opaque_member(
     // enum keeps its branches (`None` when they fail), but not the keys an own
     // field consumes.
     let mut relaxed = false;
-    if request && !optional {
-        if shadowed(
+    if request
+        && !optional
+        && shadowed(
             &mut schema,
             &mut listed,
             tag.as_deref(),
             content.as_deref(),
             pinned,
             definition.as_deref(),
-        ) {
-            schema = never_present();
-            listed.clear();
-        } else {
+        )
+    {
+        schema = never_present();
+        listed.clear();
+    } else {
+        if !request || optional {
+            listed.retain(|(key, _)| !pinned.contains(key));
+        }
+        // An optional enum is relaxed too (R96-P3-L1): serde takes the same
+        // first key whether or not its payload fails (`None` keeps the key taken).
+        if request {
             relaxed = relax_required(&mut schema, &listed, later_required);
         }
-    } else {
-        listed.retain(|(key, _)| !pinned.contains(key));
     }
     // serde takes the FIRST buffered key naming a variant and leaves any other
     // one to the outer struct, so without the outer `deny_unknown_fields`
@@ -102,8 +108,12 @@ pub(super) fn opaque_member(
     // serde turns any failure of an optional member into `None`.
     if optional {
         schema = lenient(schema);
+        // Outside the wrap, which would hide it (R96-P3-L1).
+        if relaxed && !enforce {
+            schema = both(schema, needs_another_key(&listed, later_required));
+        }
     }
-    schema = exclusive_enum(schema, &listed, enforce);
+    schema = exclusive_enum(schema, &listed, enforce, later_required);
     // serde takes ONE of the keys it lists (or the tag and content of an
     // adjacently tagged enum) and leaves the others for the outer
     // `deny_unknown_fields`: the closed request view lists them instead of

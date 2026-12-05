@@ -38,6 +38,9 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("StrLimit", "struct StrLimit { limit: String }"),
     ("TagNum", "struct TagNum { tag: u8 }"),
     ("Ext", "enum Ext { A(u8), B(String) }"),
+    ("ExtAK", "enum ExtAK { A(u8), K(u8) }"),
+    ("MK", "struct MK { K: u8 }"),
+    ("OneK", "enum OneK { K(u8) }"),
     (
         "TagExt",
         r#"enum TagExt { #[serde(rename = "tag")] Tag(u8), Other(String) }"#,
@@ -629,4 +632,49 @@ fn later_member_sharing_an_earlier_enum_variant_key_is_merged() {
         .find(|branch| branch["properties"]["tag"].is_object())
         .expect("the tag branch");
     assert!(branch.get("anyOf").is_none(), "{branch}");
+}
+
+/// R96-P3-L1: an OPTIONAL externally tagged enum whose key `K` a later
+/// non-optional taker REQUIRES. serde takes the enum's first variant key, so
+/// the taker sees `K` only when the enum took another key: `{"K": 2}` is
+/// refused (the enum takes `K`, `MK` misses it) and `{"A": 1, "K": 2}` is
+/// accepted, open and denied alike (the denied view keeps the one-key rule,
+/// with `K` as the key the taker needs).
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] e: Option<ExtAK>, #[serde(flatten)] m: MK }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: Option<ExtAK>, #[serde(flatten)] m: MK }"
+)]
+fn optional_enum_key_a_later_taker_requires_needs_another_key(#[case] src: &str) {
+    assert!(!request_accepts(src, &serde_json::json!({"K": 2})), "{src}");
+    assert!(
+        request_accepts(src, &serde_json::json!({"A": 1, "K": 2})),
+        "{src}"
+    );
+}
+
+/// R96-P3-L1, denied view: the enum takes exactly one key, so a second listed
+/// key that the taker does not need is still refused (`{"A": 1, "K": 2}` is
+/// the only two-key body accepted, and `{"A": 1}` alone is refused by the taker).
+#[test]
+fn optional_enum_denied_refuses_a_second_listed_key_besides_the_required_one() {
+    let src = "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: Option<ExtAK>, #[serde(flatten)] m: MK }";
+    assert!(
+        !request_accepts(src, &serde_json::json!({"A": 1, "K": 2, "B": 3})),
+        "{src}"
+    );
+    assert!(!request_accepts(src, &serde_json::json!({"A": 1})), "{src}");
+}
+
+/// R96-P3-L1: an optional enum whose ONLY variant key is the one a later taker
+/// requires can never be satisfied: serde gives the key to the enum, so the
+/// taker misses it. Every body is refused, open and denied alike.
+#[rstest]
+#[case::open("struct Req { #[serde(flatten)] e: Option<OneK>, #[serde(flatten)] m: MK }")]
+#[case::denied(
+    "#[serde(deny_unknown_fields)] struct Req { #[serde(flatten)] e: Option<OneK>, #[serde(flatten)] m: MK }"
+)]
+fn optional_enum_whose_only_key_a_later_taker_requires_refuses_every_body(#[case] src: &str) {
+    assert!(!request_accepts(src, &serde_json::json!({"K": 2})), "{src}");
+    assert!(!request_accepts(src, &serde_json::json!({})), "{src}");
 }
