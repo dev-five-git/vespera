@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cell::{LazyCell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use syn::Type;
 use syn::visit::Visit;
@@ -15,7 +16,7 @@ use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
 
 /// The bare names the call-site file imports from serde_json / SeaORM (see
 /// [`BareNames`]), read on first use (a derive without a bare leaf reads no file).
-pub(super) type BareImports = LazyCell<BareNames, fn() -> BareNames>;
+pub(super) type BareImports = LazyCell<BareNames, Box<dyn FnOnce() -> BareNames>>;
 
 /// Which bare leaf names the call-site file binds to serde_json / SeaORM items.
 #[derive(Clone, Copy, Default)]
@@ -26,9 +27,11 @@ pub(super) struct BareNames {
     pub(super) json_value: bool,
 }
 
-/// The lazy [`BareImports`] of one derive.
-pub(super) fn bare_imports() -> BareImports {
-    LazyCell::new(call_site_bare_names)
+/// The lazy [`BareImports`] of the derive of `ident`: only the bindings visible
+/// in the module that declares it count (see [`UseCollector::visible_bindings`]).
+pub(super) fn bare_imports(ident: &str) -> BareImports {
+    let ident = ident.to_owned();
+    LazyCell::new(Box::new(move || call_site_bare_names(&ident)))
 }
 
 /// The call-site file's crate aliases: `(alias, crate)` for every
@@ -40,14 +43,16 @@ pub(super) type CrateAliasImport = LazyCell<Vec<(String, String)>, AliasReader>;
 /// How a [`CrateAliasImport`] reads the call-site file (boxed: the tests hand it a captured list).
 type AliasReader = Box<dyn FnOnce() -> Vec<(String, String)>>;
 
-/// The lazy [`CrateAliasImport`] of one derive. A generic parameter of the derived
+/// The lazy [`CrateAliasImport`] of the derive of `ident`. A generic parameter of the derived
 /// item named like an alias shadows it (`struct Holder<Text> { t: Text }` with
-/// `use std::ffi::OsString as Text;`), so that alias is left out (R96-M4-L1).
-pub(super) fn crate_alias_import(generics: &HashSet<String>) -> CrateAliasImport {
+/// `use std::ffi::OsString as Text;`), so that alias is left out (R96-M4-L1). The
+/// aliases are those visible in the module declaring `ident` (R97-MR4-M1).
+pub(super) fn crate_alias_import(generics: &HashSet<String>, ident: &str) -> CrateAliasImport {
     let generics = generics.clone();
-    LazyCell::new(
-        Box::new(move || drop_generic_aliases(call_site_crate_aliases(), &generics)) as AliasReader,
-    )
+    let ident = ident.to_owned();
+    LazyCell::new(Box::new(move || {
+        drop_generic_aliases(call_site_crate_aliases(Some(&ident)), &generics)
+    }) as AliasReader)
 }
 
 /// `aliases` without the ones named like one of the `generics`.
@@ -145,7 +150,7 @@ fn target_ident(part: &str, span: proc_macro2::Span) -> syn::Ident {
 /// `resolve_path_with` against the call-site file's aliases. The type-schema
 /// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
 pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
-    resolve_path_with(path, &call_site_crate_aliases())
+    resolve_path_with(path, &call_site_crate_aliases(None))
 }
 
 /// `input` with every type path whose root the file at `file` aliases rewritten
@@ -160,7 +165,10 @@ pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
         .type_params()
         .map(|param| param.ident.to_string())
         .collect();
-    let mut aliases = memoized_crate_aliases(file);
+    // Only the aliases visible where the derived item is declared apply (R97-MR4-M1).
+    let collector = memoized_collector(file);
+    let scopes = collector.scopes_of(&input.ident.to_string());
+    let mut aliases = collector.crate_aliases(&scopes);
     aliases.retain(|(alias, _)| !params.contains(alias));
     let mut rewriter = AliasRewriter(&aliases);
     rewriter.visit_derive_input_mut(input);
@@ -250,80 +258,93 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare: &BareImports) -> bool {
     }
 }
 
-/// The call-site file's crate aliases (see [`CrateAliasImport`]).
-fn call_site_crate_aliases() -> Vec<(String, String)> {
+/// The call-site file's crate aliases (see [`CrateAliasImport`]): the ones
+/// visible in the module declaring `ident`, or all of the file's when `ident` is
+/// `None` (a `schema_type!` path has no derive scope).
+fn call_site_crate_aliases(ident: Option<&str>) -> Vec<(String, String)> {
     let file = proc_macro2::Span::call_site().local_file();
-    memoized_crate_aliases(file.as_deref())
+    let collector = memoized_collector(file.as_deref());
+    collector.crate_aliases(&ident.map_or_else(Vec::new, |ident| collector.scopes_of(ident)))
 }
 
 /// The memo's entry: a file, its fingerprint (modification time and length,
-/// as the file cache keys its own entries) and its aliases.
-type AliasMemo = Option<(
+/// as the file cache keys its own entries) and its parsed bindings.
+type CollectorMemo = Option<(
     PathBuf,
     Option<file_cache::FileFingerprint>,
-    Vec<(String, String)>,
+    Rc<UseCollector>,
 )>;
 
 thread_local! {
-    /// The last call-site file's crate aliases, with its path and fingerprint: the
-    /// conversion asks for them on every multi-segment path, and a long-lived
+    /// The last call-site file's bindings, with its path and fingerprint: the
+    /// conversion asks for the aliases on every multi-segment path, and a long-lived
     /// proc-macro server may see the file edited.
-    static ALIAS_MEMO: RefCell<AliasMemo> = const { RefCell::new(None) };
+    static COLLECTOR_MEMO: RefCell<CollectorMemo> = const { RefCell::new(None) };
 }
 
-/// [`call_site_crate_aliases`] for the file at `path`, read once per path and
-/// file fingerprint (`None`: no file is known). The fingerprint is the file
-/// cache's own mtime + length pair, so an edit that keeps the mtime on a
-/// coarse-timestamp filesystem and changes the length is seen (R80-MR4-L1).
-pub(super) fn memoized_crate_aliases(path: Option<&Path>) -> Vec<(String, String)> {
+/// The bindings of the file at `path`, read once per path and file fingerprint
+/// (`None`: no file is known). The fingerprint is the file cache's own mtime +
+/// length pair, so an edit that keeps the mtime on a coarse-timestamp filesystem
+/// and changes the length is seen (R80-MR4-L1).
+fn memoized_collector(path: Option<&Path>) -> Rc<UseCollector> {
     let Some(path) = path else {
-        return Vec::new();
+        return Rc::default();
     };
     let fingerprint = file_cache::get_file_fingerprint(path);
-    ALIAS_MEMO.with(|memo| {
+    COLLECTOR_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if let Some((cached, cached_fingerprint, aliases)) = memo.as_ref()
+        if let Some((cached, cached_fingerprint, collector)) = memo.as_ref()
             && cached == path
             && *cached_fingerprint == fingerprint
         {
-            return aliases.clone();
+            return Rc::clone(collector);
         }
-        let aliases = crate_aliases_at(Some(path));
-        *memo = Some((path.to_path_buf(), fingerprint, aliases.clone()));
-        aliases
+        let collector = Rc::new(collector_at(path));
+        *memo = Some((path.to_path_buf(), fingerprint, Rc::clone(&collector)));
+        collector
     })
 }
 
-/// [`call_site_crate_aliases`] for the file at `path` (`None`: no file is known).
-pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
-    path.and_then(file_cache::get_parsed_file)
-        .map(|file| {
-            let mut collector = UseCollector::default();
-            collector.visit_file(&file);
-            collector.crate_aliases()
-        })
-        .unwrap_or_default()
+/// The bindings of the file at `path` (empty when it cannot be read).
+fn collector_at(path: &Path) -> UseCollector {
+    let mut collector = UseCollector::default();
+    if let Some(file) = file_cache::get_parsed_file(path) {
+        collector.visit_file(&file);
+    }
+    collector
 }
 
-/// The bare names the file the derive is expanded in imports from serde_json /
-/// SeaORM.
-fn call_site_bare_names() -> BareNames {
+/// The file-wide crate aliases of the file at `path` (`None`: no file is known).
+#[cfg(test)]
+pub(super) fn memoized_crate_aliases(path: Option<&Path>) -> Vec<(String, String)> {
+    memoized_collector(path).crate_aliases(&[])
+}
+
+/// [`memoized_crate_aliases`] without the memo, for the file at `path`.
+#[cfg(test)]
+pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
+    path.map(collector_at)
+        .unwrap_or_default()
+        .crate_aliases(&[])
+}
+
+/// The bare names the file the derive `ident` is expanded in imports from
+/// serde_json / SeaORM.
+fn call_site_bare_names(ident: &str) -> BareNames {
     let file = proc_macro2::Span::call_site().local_file();
-    bare_names_at(file.as_deref())
+    bare_names_at(file.as_deref(), Some(ident))
 }
 
 /// [`call_site_bare_names`] for the file at `path` (`None`: no file is known,
-/// as in a unit test, so nothing is imported).
-pub(super) fn bare_names_at(path: Option<&Path>) -> BareNames {
-    path.and_then(file_cache::get_parsed_file)
-        .map_or_else(BareNames::default, |file| {
-            let mut collector = UseCollector::default();
-            collector.visit_file(&file);
-            BareNames {
-                map: collector.imports_serde_json_map(),
-                json_value: collector.imports_json_value(),
-            }
-        })
+/// as in a unit test, so nothing is imported). The bindings count only in the
+/// module declaring the derive `ident` (all of the file's when `None`).
+pub(super) fn bare_names_at(path: Option<&Path>, ident: Option<&str>) -> BareNames {
+    let collector = memoized_collector(path);
+    let scopes = ident.map_or_else(Vec::new, |ident| collector.scopes_of(ident));
+    BareNames {
+        map: collector.imports_serde_json_map(&scopes),
+        json_value: collector.imports_json_value(&scopes),
+    }
 }
 
 /// What one `use` / `extern crate` binding brings into scope.
@@ -359,9 +380,10 @@ impl UseCollector {
     /// `use std::collections::HashMap as Map;` in `mod db` must not rewrite a
     /// `Map` that `mod db` declares, while a `Map` declared by another module of
     /// the same file does not drop it.
-    fn crate_aliases(&self) -> Vec<(String, String)> {
-        self.bindings
-            .iter()
+    ///
+    /// Only the bindings visible in `scopes` count (see [`Self::visible_bindings`]).
+    fn crate_aliases(&self, scopes: &[Vec<String>]) -> Vec<(String, String)> {
+        self.visible_bindings(scopes)
             .filter_map(|(path, binding, scope)| match binding {
                 Binding::Rename { name, alias }
                     if !crate_rooted(path) && !self.declares(scope, alias) =>
@@ -371,6 +393,33 @@ impl UseCollector {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The module scopes the derived item `ident` is declared in (`declared`).
+    /// Empty when the file declares no item of that name (a derive expanded
+    /// from a macro body): the bindings of the whole file then count.
+    fn scopes_of(&self, ident: &str) -> Vec<Vec<String>> {
+        self.declared
+            .iter()
+            .filter(|(_, declared)| declared == ident)
+            .map(|(scope, _)| scope.clone())
+            .collect()
+    }
+
+    /// The bindings a derive declared in each of `scopes` sees: those of its own
+    /// module and of the modules enclosing it. A binding of a sibling or child
+    /// module is not visible there (`use` is private to its module), so it does
+    /// not apply (R97-MR4-M1). With several declaring modules a binding must be
+    /// visible in each of them. No `scopes` (a file-wide view) sees all of them.
+    fn visible_bindings<'a>(
+        &'a self,
+        scopes: &'a [Vec<String>],
+    ) -> impl Iterator<Item = &'a (Vec<String>, Binding, Vec<String>)> + 'a {
+        self.bindings.iter().filter(move |(_, _, binding_scope)| {
+            scopes
+                .iter()
+                .all(|derive_scope| derive_scope.starts_with(binding_scope))
+        })
     }
 
     /// Whether the module `scope` declares an item called `name`.
@@ -388,17 +437,20 @@ impl UseCollector {
     /// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
     /// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
     /// serde_json as sj;`) makes a `sj::Map` import a serde_json one.
-    fn imports_serde_json_map(&self) -> bool {
+    fn imports_serde_json_map(&self, scopes: &[Vec<String>]) -> bool {
         let mut serde_json_names = vec!["serde_json"];
-        serde_json_names.extend(self.bindings.iter().filter_map(
-            |(path, binding, _)| match binding {
-                Binding::Rename { name, alias } if name == "serde_json" && !crate_rooted(path) => {
-                    Some(alias.as_str())
-                }
-                _ => None,
-            },
-        ));
-        self.bindings.iter().any(|(path, binding, _)| {
+        serde_json_names.extend(
+            self.visible_bindings(scopes)
+                .filter_map(|(path, binding, _)| match binding {
+                    Binding::Rename { name, alias }
+                        if name == "serde_json" && !crate_rooted(path) =>
+                    {
+                        Some(alias.as_str())
+                    }
+                    _ => None,
+                }),
+        );
+        self.visible_bindings(scopes).any(|(path, binding, _)| {
             let bound = match binding {
                 Binding::Glob => return true,
                 Binding::Name(name) => name,
@@ -419,8 +471,8 @@ impl UseCollector {
     /// sea_orm::prelude::JsonValue;`, `use serde_json::Value as JsonValue;`,
     /// or a glob (lenient, as for `Map`). A user `JsonValue` imported from a
     /// module of this crate, or never imported, is not the alias.
-    fn imports_json_value(&self) -> bool {
-        self.bindings.iter().any(|(path, binding, _)| {
+    fn imports_json_value(&self, scopes: &[Vec<String>]) -> bool {
+        self.visible_bindings(scopes).any(|(path, binding, _)| {
             let external = !crate_rooted(path)
                 && path
                     .iter()

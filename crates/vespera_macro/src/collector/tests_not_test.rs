@@ -65,11 +65,19 @@ fn not_test_module_gate_documents_its_route_without_storage() {
     );
     crate::schema_macro::file_cache::bump_epoch();
 
-    let (metadata, _) = collect_metadata(temp_dir.path(), "routes", &[]).unwrap();
+    let (metadata, file_asts) = collect_metadata(temp_dir.path(), "routes", &[]).unwrap();
 
     assert_eq!(metadata.cfg_routes.len(), 1);
     assert_eq!(paths(&metadata.documented_twins), ["/users"]);
     assert!(metadata.routes.is_empty());
+    // The twin reads its signature off the file AST (R97-MRO-0-M1).
+    assert!(
+        file_asts.values().any(|ast| ast
+            .items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Fn(f) if f.sig.ident == "list"))),
+        "the gated file keeps its AST"
+    );
 }
 
 /// Routes the test build may also compile out but whose gate is undecided or

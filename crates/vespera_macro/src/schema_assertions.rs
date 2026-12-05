@@ -222,9 +222,9 @@ fn emit_field_assertions(
 
     let mut blocks: Vec<TokenStream> = Vec::new();
     // Read at most once, and only when a bare `Map` leaf needs it.
-    let bare = bare_imports();
+    let bare = bare_imports(&input.ident.to_string());
     // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
-    let aliases = crate_alias_import(&generic_idents);
+    let aliases = crate_alias_import(&generic_idents, &input.ident.to_string());
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| container_override_type(&input.attrs, side));
     for ty in overrides.iter().flatten() {

@@ -107,3 +107,43 @@ fn test_only_twin_documents_the_production_signature() {
     let parameter = &json["paths"]["/users/{id}"]["get"]["parameters"][0];
     assert_eq!(parameter["schema"]["type"], "integer", "{parameter}");
 }
+
+/// A whole module gated `cfg(not(test))`: the test build never compiles
+/// `legacy`, so nothing is stored for it, and its route is documented only as a
+/// twin. The document keeps it; the file AST the twin reads is returned by the
+/// collector (R97-MRO-0-M1).
+#[test]
+fn not_test_module_route_is_documented_in_the_test_build_document() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    fs::write(
+        temp_dir.path().join("mod.rs"),
+        "#[cfg(not(test))]\npub mod legacy;\n",
+    )
+    .expect("write mod file");
+    fs::write(
+        temp_dir.path().join("legacy.rs"),
+        "#[route(get, path = \"/old\")] pub async fn old() {}\n",
+    )
+    .expect("write legacy file");
+    crate::schema_macro::file_cache::bump_epoch();
+
+    let (metadata, file_asts) = collect_metadata(temp_dir.path(), "routes", &[]).unwrap();
+    let documented = test_scope::documented_view(&metadata);
+    let doc = try_generate_openapi_doc_with_metadata(
+        None,
+        None,
+        None,
+        None,
+        &documented,
+        Some(file_asts),
+        &[],
+    )
+    .expect("document builds");
+
+    let json = serde_json::to_value(&doc).expect("document serializes");
+    assert!(
+        json["paths"].get("/legacy/old").is_some(),
+        "{}",
+        json["paths"]
+    );
+}
