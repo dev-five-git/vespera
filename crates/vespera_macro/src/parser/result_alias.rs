@@ -130,6 +130,7 @@ mod binary_roots;
 mod expansion;
 mod imports;
 mod inline_modules;
+use binary_roots::{BuildIdentity, build_identity};
 pub use expansion::expand_return_type_alias;
 use expansion::has_alias_position;
 use imports::{
@@ -270,11 +271,11 @@ struct SrcDefinition {
 /// is unchanged (`file_cache::Tracked`): each `#[route]` returning an alias
 /// otherwise re-listed `src/` and re-parsed every file declaring the name.
 fn src_definitions(src_dir: &Path, name: &str) -> Rc<[SrcDefinition]> {
-    type Memo = HashMap<(PathBuf, String), file_cache::Tracked<Rc<[SrcDefinition]>>>;
+    type Memo = HashMap<(PathBuf, String, BuildIdentity), file_cache::Tracked<Rc<[SrcDefinition]>>>;
     thread_local! {
         static MEMO: RefCell<Memo> = RefCell::new(Memo::new());
     }
-    let key = (src_dir.to_path_buf(), name.to_owned());
+    let key = (src_dir.to_path_buf(), name.to_owned(), build_identity());
     let hit = MEMO.with(|memo| {
         memo.borrow_mut()
             .get_mut(&key)

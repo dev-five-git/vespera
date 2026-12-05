@@ -190,3 +190,44 @@ fn crate_wide_lookup_skips_lib_in_a_binary_build(
     assert_eq!(found.len(), 1, "{built:?}");
     assert!(found[0].file.ends_with(expected_file), "{built:?}");
 }
+
+/// The crate-wide definition memo is keyed by the build identity too: one
+/// process can expand the library (`CARGO_BIN_NAME` unset, `lib.rs` is the
+/// root) and a binary (`admin`, `bin/admin.rs` is the root) over the same
+/// `src/` unchanged, and each must read its own roots (R95-PARSER1-L1).
+#[test]
+fn crate_wide_memo_is_keyed_by_the_build_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, LibErr>;",
+    )
+    .unwrap();
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::write(
+        src.join("bin/admin.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, BinErr>;",
+    )
+    .unwrap();
+    let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "api");
+    let found_as = |built: Option<&str>| {
+        let _bin = built.map_or_else(
+            || crate::env_access::test_env::remove_var("CARGO_BIN_NAME"),
+            |name| crate::env_access::test_env::set_var("CARGO_BIN_NAME", name),
+        );
+        crate::schema_macro::file_cache::bump_epoch();
+        src_definitions(src, "ApiResult")
+    };
+
+    let library = found_as(None);
+    assert_eq!(library.len(), 1);
+    assert!(library[0].file.ends_with("lib.rs"));
+
+    let admin = found_as(Some("admin"));
+    assert_eq!(admin.len(), 1);
+    assert!(admin[0].file.ends_with("admin.rs"));
+
+    let library_again = found_as(None);
+    assert!(library_again[0].file.ends_with("lib.rs"));
+}
