@@ -756,6 +756,8 @@ mod tests;
 #[cfg(test)]
 mod tests_block;
 #[cfg(test)]
+mod tests_glob_order;
+#[cfg(test)]
 mod tests_scope;
 #[cfg(test)]
 mod tests_shadow;

@@ -1,26 +1,15 @@
 //! The bare-name lookup of the call-site scan (sidecar of `map_leaf`, R104-MLF-1,
-//! R104-MLF-2): the one rule every question about a name a derive sees is answered
-//! by. Rustc resolves a bare name from the innermost scope outward: in each scope an
-//! explicit `use` / `extern crate` binding or an item of the name wins; else the
-//! scope's globs (not an ancestor's, see `is_ancestor_glob`) may bind it; else the
-//! next outer scope. The walk ends at the derive's named module, since a `mod` item
-//! does not see the names of the scopes it sits in.
+//! R104-MLF-2, R105-1, R105-2, R105-3): the one rule every question about a name a
+//! derive sees is answered by. Rustc resolves a bare name from the innermost scope
+//! outward: in each scope an explicit `use` / `extern crate` binding or an item of
+//! the name decides it; else the scope's globs (not an ancestor's, see
+//! `is_ancestor_glob`) may bind it, and within one scope the globs are unordered
+//! (rustc gives them equal precedence); else the next outer scope. The walk ends at
+//! the derive's named module, since a `mod` item does not see the names of the scopes
+//! it sits in.
 
 use super::use_tree::{alias_target, crate_rooted, is_ancestor_glob};
 use super::{Binding, UseCollector};
-
-/// What a name binds in the scope chain of a derive (see [`UseCollector::resolve`]).
-pub(super) enum Bound<'a> {
-    /// An explicit `use` / `extern crate` binding the name (`binding`, written at `path`).
-    Explicit {
-        path: &'a [String],
-        binding: &'a Binding,
-    },
-    /// An item the scope declares under the name.
-    Item,
-    /// A glob (`use path::*;`) of the scope that may bind the name.
-    Glob(&'a [String]),
-}
 
 /// The name an explicit binding binds and the leaf it brings (`use a::Map as J;`
 /// binds `J` to `Map`); `None` for a glob.
@@ -72,72 +61,85 @@ fn serde_json_glob(path: &[String]) -> bool {
     !crate_rooted(path) && path.iter().any(|segment| segment == "serde_json")
 }
 
+/// Whether an explicit binding is a rename that targets an external crate or a
+/// `std` / `core` item (the renames [`UseCollector::crate_aliases`] can apply).
+fn is_alias_rename(path: &[String], binding: &Binding) -> bool {
+    !crate_rooted(path)
+        && matches!(binding, Binding::Rename { name, .. } if alias_target(path, name).is_some())
+}
+
 impl UseCollector {
-    /// What `name` binds in the derive's `scopes` (outermost first, as [`chain`]
-    /// builds them): the first scope, walking from the innermost, that binds it,
-    /// with its explicit binding first, then its item, then its globs. `glob_counts`
-    /// says which globs may bind the name (the others are skipped, as if they did not
-    /// name it). `None` when no scope of the chain binds it.
+    /// The decision the derive's `scopes` make on `name` (outermost first, as
+    /// [`chain`] builds them): the innermost scope that binds it decides. Its first
+    /// explicit binding is read by `explicit`, an item of the scope gives no decision,
+    /// and its globs are read by `glob`, of which the first one that gives a decision
+    /// wins (the globs of one scope are unordered). A scope whose globs give none
+    /// blocks the name from the scopes further out (R105-1, R104-MLF-2). `None` when
+    /// no scope binds it, or the binding gives no decision.
     ///
     /// [`chain`]: super::use_tree::chain
-    pub(super) fn resolve<'a>(
-        &'a self,
+    fn decide<T>(
+        &self,
         scopes: &[Vec<String>],
         name: &str,
-        glob_counts: impl Fn(&[String]) -> bool,
-    ) -> Option<Bound<'a>> {
+        explicit: impl Fn(&[String], &Binding) -> Option<T>,
+        glob: impl Fn(&[String]) -> Option<T>,
+    ) -> Option<T> {
         for scope in scopes.iter().rev() {
-            let here = || {
-                self.bindings
-                    .iter()
-                    .filter(move |(_, _, binding_scope)| binding_scope == scope)
-            };
-            if let Some((path, binding, _)) = here().find(|(_, binding, _)| {
-                explicit_names(binding).is_some_and(|(bound, _)| bound == name)
-            }) {
-                return Some(Bound::Explicit {
-                    path: path.as_slice(),
-                    binding,
-                });
+            let found = self.bindings.iter().find(|(_, binding, binding_scope)| {
+                binding_scope == scope
+                    && explicit_names(binding).is_some_and(|(bound, _)| bound == name)
+            });
+            if let Some((path, binding, _)) = found {
+                return explicit(path.as_slice(), binding);
             }
             if self.declares(scope, name) {
-                return Some(Bound::Item);
+                return None;
             }
-            if let Some((path, _, _)) = here().find(|(path, binding, _)| {
-                matches!(binding, Binding::Glob)
-                    && !is_ancestor_glob(scope, path)
-                    && glob_counts(path.as_slice())
-            }) {
-                return Some(Bound::Glob(path.as_slice()));
+            let globs: Vec<&[String]> = self
+                .bindings
+                .iter()
+                .filter(|(path, binding, binding_scope)| {
+                    binding_scope == scope
+                        && matches!(binding, Binding::Glob)
+                        && !is_ancestor_glob(scope, path)
+                })
+                .map(|(path, _, _)| path.as_slice())
+                .collect();
+            if !globs.is_empty() {
+                return globs.into_iter().find_map(&glob);
             }
         }
         None
     }
 
-    /// Whether the explicit binding `binding` is the one `alias` resolves to in
-    /// `scopes`: no nearer item or import of the alias shadows it. Globs do not
-    /// shadow an alias (they carry no alias names; see `inherited_aliases`).
-    fn binds_alias(&self, scopes: &[Vec<String>], alias: &str, binding: &Binding) -> bool {
-        matches!(
-            self.resolve(scopes, alias, |_| false),
-            Some(Bound::Explicit { binding: found, .. }) if std::ptr::eq(found, binding)
-        )
-    }
-
-    /// The serde_json crate's names in the chain: `serde_json` and the aliases a
-    /// visible `use serde_json as sj;` / `extern crate serde_json as sj;` gives it.
-    /// `None` reads the whole file.
-    fn serde_crate_names<'a>(&'a self, scopes: Option<&'a [Vec<String>]>) -> Vec<&'a str> {
-        let mut names = vec!["serde_json"];
-        names.extend(self.visible_bindings(scopes).filter_map(
-            |(path, binding, _)| match binding {
-                Binding::Rename { name, alias } if name == "serde_json" && !crate_rooted(path) => {
-                    Some(alias.as_str())
-                }
-                _ => None,
-            },
-        ));
-        names
+    /// Whether `name` is left to the lenient reading of a glob (a prelude may
+    /// re-export it through one the scanner cannot follow): no explicit import or item
+    /// of the name in the `scopes`, a glob of them that is not an ancestor's, and no
+    /// `external` glob (serde_json's `Map` / SeaORM's `JsonValue`, which
+    /// [`Self::decide`] follows). A name the chain also binds by an explicit import
+    /// beside such a glob is undecided, and its assertion stays (R105-2).
+    fn lenient_glob_only(
+        &self,
+        scopes: &[Vec<String>],
+        name: &str,
+        external: impl Fn(&[String]) -> bool,
+    ) -> bool {
+        let named = scopes.iter().any(|scope| self.declares(scope, name))
+            || self.visible_bindings(Some(scopes)).any(|(_, binding, _)| {
+                explicit_names(binding).is_some_and(|(bound, _)| bound == name)
+            });
+        if named {
+            return false;
+        }
+        let globs: Vec<&[String]> = self
+            .visible_bindings(Some(scopes))
+            .filter(|(path, binding, scope)| {
+                matches!(binding, Binding::Glob) && !is_ancestor_glob(scope, path)
+            })
+            .map(|(path, _, _)| path.as_slice())
+            .collect();
+        !globs.is_empty() && !globs.iter().any(|path| external(path))
     }
 
     /// The `(alias, target)` pairs of the renames that bind a serde_json, an
@@ -146,7 +148,7 @@ impl UseCollector {
     /// std::time as st;` gives `("st", "std::time")`). A path rooted at `crate` /
     /// `self` / `super` names a module of this crate, never an external one.
     /// An alias a nearer scope declares or imports under the same name is shadowed
-    /// (R104-MLF-2), so it is left out (see [`Self::resolve`]).
+    /// (R104-MLF-2), so it is left out (see [`Self::binds_alias`]).
     ///
     /// `None` (a file-wide view) reads every rename, and only the rename's own
     /// module's item of the alias drops it.
@@ -168,10 +170,79 @@ impl UseCollector {
             .collect()
     }
 
-    /// Whether the bare `Map` the derive sees is serde_json's: its resolution is an
-    /// explicit serde_json `Map`, or a glob (lenient: a prelude re-exports `Map`
-    /// through one the scanner cannot follow, see [`Self::bare_map_binding`]). A
-    /// rename to another name (`use serde_json::Map as Json;`) does not bind `Map`.
+    /// Whether the explicit binding `binding` is the one `alias` resolves to in
+    /// `scopes`. In the innermost scope that declares the alias or imports it, an
+    /// item of the scope shadows it (also a `cfg` twin's item, as before R104), and
+    /// otherwise the first explicit binding of the alias that targets an external
+    /// crate or a std / core item wins, so a `cfg` twin pair applies the one that
+    /// is an alias target (R105-3). Globs do not shadow an alias (they carry no alias
+    /// names; see `inherited_aliases`).
+    fn binds_alias(&self, scopes: &[Vec<String>], alias: &str, binding: &Binding) -> bool {
+        scopes
+            .iter()
+            .rev()
+            .find_map(|scope| {
+                if self.declares(scope, alias) {
+                    return Some(false);
+                }
+                let explicit: Vec<&(Vec<String>, Binding, Vec<String>)> = self
+                    .bindings
+                    .iter()
+                    .filter(|(_, found, binding_scope)| {
+                        binding_scope == scope
+                            && explicit_names(found).is_some_and(|(bound, _)| bound == alias)
+                    })
+                    .collect();
+                (!explicit.is_empty()).then(|| {
+                    explicit
+                        .into_iter()
+                        .find(|(path, found, _)| is_alias_rename(path, found))
+                        .is_some_and(|(_, found, _)| std::ptr::eq(found, binding))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// The serde_json crate's names in the chain: `serde_json` and the aliases a
+    /// visible `use serde_json as sj;` / `extern crate serde_json as sj;` gives it.
+    /// `None` reads the whole file.
+    fn serde_crate_names<'a>(&'a self, scopes: Option<&'a [Vec<String>]>) -> Vec<&'a str> {
+        let mut names = vec!["serde_json"];
+        names.extend(self.visible_bindings(scopes).filter_map(
+            |(path, binding, _)| match binding {
+                Binding::Rename { name, alias } if name == "serde_json" && !crate_rooted(path) => {
+                    Some(alias.as_str())
+                }
+                _ => None,
+            },
+        ));
+        names
+    }
+
+    /// Whether the bare `Map` of the derive's `scopes` is serde_json's by a decided
+    /// binding: an explicit serde_json `Map`, or a serde_json glob that the innermost
+    /// binding scope holds.
+    fn map_decided(&self, scopes: &[Vec<String>]) -> bool {
+        let serde = self.serde_crate_names(Some(scopes));
+        self.decide(
+            scopes,
+            "Map",
+            |path, binding| is_serde_map(path, binding, &serde).then_some(()),
+            |path| serde_json_glob(path).then_some(()),
+        )
+        .is_some()
+    }
+
+    /// Whether the file may bind the name `Map` to serde_json's.
+    ///
+    /// A glob (`use x::*;`) counts: a prelude re-exports `Map` through one that
+    /// the scanner cannot follow, so globs stay lenient, unless the module shadows
+    /// the name (see [`Self::lenient_glob_only`]). A rename to another name
+    /// (`use serde_json::Map as Json;`) does not count: that spelling is not the
+    /// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
+    /// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
+    /// serde_json as sj;`) makes a `sj::Map` import a serde_json one. A glob of an
+    /// ancestor module is inherited, not the module's own, so it does not count.
     /// A file-wide view (`None`, a macro-expanded derive) reads every binding.
     pub(super) fn imports_serde_json_map(&self, scopes: Option<&[Vec<String>]>) -> bool {
         scopes.map_or_else(
@@ -184,37 +255,21 @@ impl UseCollector {
                         _ => is_serde_map(path, binding, &serde),
                     })
             },
-            |scopes| self.bare_map_binding(scopes, |_| true),
+            |scopes| {
+                self.map_decided(scopes) || self.lenient_glob_only(scopes, "Map", serde_json_glob)
+            },
         )
     }
 
     /// Whether the derive's bare `Map` is serde_json's through a binding that
     /// `resolve_file_aliases` pre-resolves to `vespera::serde_json::Map`: an explicit
-    /// serde_json `Map`, or a serde_json glob the walk reaches (a glob of another
-    /// crate may bring a user `Map`, whose stored text stays bare). A nearer glob of
-    /// another crate may bring its own `Map`, which would shadow the serde_json one
-    /// that is further out: vespera cannot tell, so the name is left bare (R104-MLF-2).
+    /// serde_json `Map`, or a serde_json glob the innermost binding scope holds. A
+    /// nearer glob of another crate may bring its own `Map`, which would shadow the
+    /// serde_json one that is further out: vespera cannot tell, so the name is left
+    /// bare (R104-MLF-2), and so is a serde_json glob that shares its scope with
+    /// another glob of the other crate (the globs of one scope are unordered, R105-1).
     pub(super) fn binds_bare_map(&self, scopes: &[Vec<String>]) -> bool {
-        match self.resolve(scopes, "Map", |_| true) {
-            Some(Bound::Glob(path)) if !serde_json_glob(path) => false,
-            _ => self.bare_map_binding(scopes, serde_json_glob),
-        }
-    }
-
-    /// Whether the bare `Map` of the `scopes` resolves to serde_json's, with the
-    /// globs `glob_counts` admits. An explicit `Map` decides by its path, an item of
-    /// the scope never is serde_json's, and a glob that counts is.
-    fn bare_map_binding(
-        &self,
-        scopes: &[Vec<String>],
-        glob_counts: impl Fn(&[String]) -> bool,
-    ) -> bool {
-        let serde = self.serde_crate_names(Some(scopes));
-        match self.resolve(scopes, "Map", glob_counts) {
-            Some(Bound::Explicit { path, binding }) => is_serde_map(path, binding, &serde),
-            Some(Bound::Glob(_)) => true,
-            Some(Bound::Item) | None => false,
-        }
+        self.map_decided(scopes)
     }
 
     /// Whether the file may bind the bare `JsonValue` to SeaORM's alias of
@@ -232,36 +287,36 @@ impl UseCollector {
                         _ => is_json_value_import(path, binding),
                     })
             },
-            |scopes| match self.resolve(scopes, "JsonValue", |_| true) {
-                Some(Bound::Explicit { path, binding }) => is_json_value_import(path, binding),
-                Some(Bound::Glob(_)) => true,
-                Some(Bound::Item) | None => false,
+            |scopes| {
+                self.decide(
+                    scopes,
+                    "JsonValue",
+                    |path, binding| is_json_value_import(path, binding).then_some(()),
+                    |path| sea_orm_glob(path).then_some(()),
+                )
+                .is_some()
+                    || self.lenient_glob_only(scopes, "JsonValue", sea_orm_glob)
             },
         )
     }
 
-    /// The full path a bare `JsonValue` of the derive's `scopes` stands for, when its
-    /// resolution is an explicit SeaORM / serde_json `JsonValue` (or `Value`
-    /// renamed to it) or a SeaORM glob, which the walk reaches only when no nearer
-    /// scope binds or declares the name (R102-SCOPE-1, R102-SCHEMA-2). An explicit
-    /// `JsonValue` of any other source, or an item of the scope named `JsonValue`,
-    /// gives no target (`None`), as does a glob that is not SeaORM's.
+    /// The full path a bare `JsonValue` of the derive's `scopes` stands for, when the
+    /// innermost binding scope holds an explicit SeaORM / serde_json `JsonValue` (or
+    /// `Value` renamed to it) or a SeaORM glob (R102-SCOPE-1, R102-SCHEMA-2). An
+    /// explicit `JsonValue` of any other source, or an item of the scope named
+    /// `JsonValue`, gives no target (`None`), as does a glob that is not SeaORM's,
+    /// and a SeaORM glob that shares its scope with a glob of another crate: the
+    /// globs of one scope are unordered (R105-1).
     pub(super) fn bare_json_value_target(&self, scopes: &[Vec<String>]) -> Option<syn::Path> {
-        // A nearer glob of another crate may bring its own `JsonValue` (R104-MLF-2): left bare.
-        if let Some(Bound::Glob(path)) = self.resolve(scopes, "JsonValue", |_| true)
-            && !sea_orm_glob(path)
-        {
-            return None;
-        }
-        let target = match self.resolve(scopes, "JsonValue", sea_orm_glob)? {
-            Bound::Explicit { path, binding } => {
+        let target = self.decide(
+            scopes,
+            "JsonValue",
+            |path, binding| {
                 let (_, leaf) = explicit_names(binding)?;
-                is_json_value_import(path, binding)
-                    .then(|| format!("{}::{leaf}", path.join("::")))?
-            }
-            Bound::Glob(path) => format!("{}::JsonValue", path.join("::")),
-            Bound::Item => return None,
-        };
+                is_json_value_import(path, binding).then(|| format!("{}::{leaf}", path.join("::")))
+            },
+            |path| sea_orm_glob(path).then(|| format!("{}::JsonValue", path.join("::"))),
+        )?;
         syn::parse_str(&target).ok()
     }
 }
