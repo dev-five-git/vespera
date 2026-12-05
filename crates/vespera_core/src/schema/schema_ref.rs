@@ -402,15 +402,15 @@ impl serde::de::Visitor<'_> for SchemaFieldVisitor {
 }
 
 /// Reads a JSON array of schema payload values (`examples`, `enum`) with the
-/// repeated-key refusal of [`StrictValue`] at every depth.
+/// repeated-key refusal of [`StrictValue`] at every depth.  A JSON `null` is
+/// absent (`None`), like every other typed keyword; a `null` array element is
+/// still a value.
 fn strict_values<'de, M: MapAccess<'de>>(
     access: &mut M,
-) -> Result<Vec<serde_json::Value>, M::Error> {
+) -> Result<Option<Vec<serde_json::Value>>, M::Error> {
     Ok(access
-        .next_value::<Vec<StrictValue>>()?
-        .into_iter()
-        .map(|value| value.0)
-        .collect())
+        .next_value::<Option<Vec<StrictValue>>>()?
+        .map(|values| values.into_iter().map(|value| value.0).collect()))
 }
 
 fn apply_schema_field<'de, M>(
@@ -423,7 +423,7 @@ where
     M: MapAccess<'de>,
 {
     match field {
-        SchemaField::RefPath => schema.ref_path = Some(access.next_value()?),
+        SchemaField::RefPath => schema.ref_path = access.next_value()?,
         SchemaField::Type => {
             let (schema_type, next_nullable) = access
                 .next_value::<super::serde_impls::SchemaTypeWire>()?
@@ -431,49 +431,55 @@ where
             schema.schema_type = schema_type;
             pending.type_nullable = next_nullable;
         }
-        SchemaField::Format => schema.format = Some(access.next_value()?),
-        SchemaField::Title => schema.title = Some(access.next_value()?),
-        SchemaField::Description => schema.description = Some(access.next_value()?),
+        SchemaField::Format => schema.format = access.next_value()?,
+        SchemaField::Title => schema.title = access.next_value()?,
+        SchemaField::Description => schema.description = access.next_value()?,
         SchemaField::Default => schema.default = Some(access.next_value::<StrictValue>()?.0),
         SchemaField::Example => schema.example = Some(access.next_value::<StrictValue>()?.0),
-        SchemaField::Examples => schema.examples = Some(strict_values(access)?),
-        SchemaField::Minimum => schema.minimum = Some(access.next_value()?),
-        SchemaField::Maximum => schema.maximum = Some(access.next_value()?),
-        SchemaField::ExclusiveMinimum => pending.exclusive_minimum = Some(access.next_value()?),
-        SchemaField::ExclusiveMaximum => pending.exclusive_maximum = Some(access.next_value()?),
-        SchemaField::MultipleOf => schema.multiple_of = Some(access.next_value()?),
-        SchemaField::MinLength => schema.min_length = Some(access.next_value()?),
-        SchemaField::MaxLength => schema.max_length = Some(access.next_value()?),
-        SchemaField::Pattern => schema.pattern = Some(access.next_value()?),
-        SchemaField::Items => schema.items = Some(access.next_value()?),
-        SchemaField::PrefixItems => schema.prefix_items = Some(access.next_value()?),
-        SchemaField::MinItems => schema.min_items = Some(access.next_value()?),
-        SchemaField::MaxItems => schema.max_items = Some(access.next_value()?),
-        SchemaField::UniqueItems => schema.unique_items = Some(access.next_value()?),
+        SchemaField::Examples => schema.examples = strict_values(access)?,
+        SchemaField::Minimum => schema.minimum = access.next_value()?,
+        SchemaField::Maximum => schema.maximum = access.next_value()?,
+        SchemaField::ExclusiveMinimum => pending.exclusive_minimum = access.next_value()?,
+        SchemaField::ExclusiveMaximum => pending.exclusive_maximum = access.next_value()?,
+        SchemaField::MultipleOf => schema.multiple_of = access.next_value()?,
+        SchemaField::MinLength => schema.min_length = access.next_value()?,
+        SchemaField::MaxLength => schema.max_length = access.next_value()?,
+        SchemaField::Pattern => schema.pattern = access.next_value()?,
+        SchemaField::Items => schema.items = access.next_value()?,
+        SchemaField::PrefixItems => schema.prefix_items = access.next_value()?,
+        SchemaField::MinItems => schema.min_items = access.next_value()?,
+        SchemaField::MaxItems => schema.max_items = access.next_value()?,
+        SchemaField::UniqueItems => schema.unique_items = access.next_value()?,
         SchemaField::Properties => {
-            schema.properties = Some(access.next_value::<UniqueMap<SchemaRef>>()?.0);
+            schema.properties = access
+                .next_value::<Option<UniqueMap<SchemaRef>>>()?
+                .map(|map| map.0);
         }
-        SchemaField::Required => schema.required = Some(access.next_value()?),
+        SchemaField::Required => schema.required = access.next_value()?,
         SchemaField::AdditionalProperties => {
-            schema.additional_properties = Some(access.next_value()?);
+            schema.additional_properties = access.next_value()?;
         }
-        SchemaField::MinProperties => schema.min_properties = Some(access.next_value()?),
-        SchemaField::MaxProperties => schema.max_properties = Some(access.next_value()?),
-        SchemaField::PropertyNames => schema.property_names = Some(access.next_value()?),
-        SchemaField::Enum => schema.r#enum = Some(strict_values(access)?),
-        SchemaField::AllOf => schema.all_of = Some(access.next_value()?),
-        SchemaField::AnyOf => schema.any_of = Some(access.next_value()?),
-        SchemaField::OneOf => schema.one_of = Some(access.next_value()?),
-        SchemaField::Not => schema.not = Some(access.next_value()?),
-        SchemaField::Discriminator => schema.discriminator = Some(access.next_value()?),
-        SchemaField::Nullable => pending.nullable = Some(access.next_value()?),
-        SchemaField::ReadOnly => schema.read_only = Some(access.next_value()?),
-        SchemaField::WriteOnly => schema.write_only = Some(access.next_value()?),
-        SchemaField::Deprecated => schema.deprecated = Some(access.next_value()?),
-        SchemaField::ExternalDocs => schema.external_docs = Some(access.next_value()?),
-        SchemaField::Defs => schema.defs = Some(access.next_value::<UniqueMap<Schema>>()?.0),
-        SchemaField::DynamicAnchor => schema.dynamic_anchor = Some(access.next_value()?),
-        SchemaField::DynamicRef => schema.dynamic_ref = Some(access.next_value()?),
+        SchemaField::MinProperties => schema.min_properties = access.next_value()?,
+        SchemaField::MaxProperties => schema.max_properties = access.next_value()?,
+        SchemaField::PropertyNames => schema.property_names = access.next_value()?,
+        SchemaField::Enum => schema.r#enum = strict_values(access)?,
+        SchemaField::AllOf => schema.all_of = access.next_value()?,
+        SchemaField::AnyOf => schema.any_of = access.next_value()?,
+        SchemaField::OneOf => schema.one_of = access.next_value()?,
+        SchemaField::Not => schema.not = access.next_value()?,
+        SchemaField::Discriminator => schema.discriminator = access.next_value()?,
+        SchemaField::Nullable => pending.nullable = access.next_value()?,
+        SchemaField::ReadOnly => schema.read_only = access.next_value()?,
+        SchemaField::WriteOnly => schema.write_only = access.next_value()?,
+        SchemaField::Deprecated => schema.deprecated = access.next_value()?,
+        SchemaField::ExternalDocs => schema.external_docs = access.next_value()?,
+        SchemaField::Defs => {
+            schema.defs = access
+                .next_value::<Option<UniqueMap<Schema>>>()?
+                .map(|map| map.0);
+        }
+        SchemaField::DynamicAnchor => schema.dynamic_anchor = access.next_value()?,
+        SchemaField::DynamicRef => schema.dynamic_ref = access.next_value()?,
         SchemaField::Unknown | SchemaField::Extension => {
             let _ = access.next_value::<IgnoredAny>()?;
         }

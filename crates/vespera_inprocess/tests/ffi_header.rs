@@ -350,7 +350,7 @@ fn directive(line: &str) -> Option<(&str, &str)> {
 /// skipped silently by the comparisons below (nor by [`declarations`],
 /// which drops every `#` line).
 fn defines(src: &str) -> BTreeMap<String, i64> {
-    strip_comments(src)
+    let pairs: Vec<(String, i64)> = strip_comments(src)
         .lines()
         .filter_map(directive)
         .filter_map(|(kind, rest)| {
@@ -377,7 +377,15 @@ fn defines(src: &str) -> BTreeMap<String, i64> {
                 .unwrap_or_else(|_| panic!("#define {name} {value}: not a decimal integer"));
             Some((name.to_owned(), parsed))
         })
-        .collect()
+        .collect();
+    let mut out = BTreeMap::new();
+    for (name, value) in pairs {
+        assert!(
+            out.insert(name.clone(), value).is_none(),
+            "#define {name} defined twice"
+        );
+    }
+    out
 }
 
 #[rstest::rstest]
@@ -399,6 +407,12 @@ fn an_unknown_directive_is_not_skipped() {
 #[should_panic(expected = "not a decimal integer")]
 fn a_non_decimal_define_is_not_skipped() {
     let _ = defines("#define VESPERA_H\n#define VESPERA_FLAG 0x10\n");
+}
+
+#[test]
+#[should_panic(expected = "#define VESPERA_OVERFLOW defined twice")]
+fn a_duplicated_define_is_rejected() {
+    let _ = defines("#define VESPERA_OVERFLOW 2\n#define VESPERA_OVERFLOW 1\n");
 }
 
 #[test]

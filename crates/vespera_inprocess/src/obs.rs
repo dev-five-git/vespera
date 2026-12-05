@@ -330,6 +330,23 @@ pub fn stream_outcome(outcome: crate::StreamOutcome) {
     }
 }
 
+/// Run a streaming `tail` inside `span`, the dispatch span of the call that
+/// produced its response, and report its outcome there ([`stream_outcome`]).
+/// A resumable overflow streams its body after that span has closed.
+pub async fn in_span(
+    span: Span,
+    tail: impl Future<Output = crate::StreamOutcome>,
+) -> crate::StreamOutcome {
+    use tracing::Instrument;
+    async move {
+        let outcome = tail.await;
+        stream_outcome(outcome);
+        outcome
+    }
+    .instrument(span)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;

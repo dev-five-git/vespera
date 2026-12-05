@@ -121,8 +121,8 @@ fn exclusive_bound_rejects_a_non_number_non_boolean() {
     json!({"type": "object", "allOf": [{"type": "object"}]})
 )]
 #[case::enum_with_null(
-    json!({"type": ["string", "null"], "enum": ["a", null]}),
-    json!({"type": ["string", "null"], "enum": ["a", null]})
+    json!({"type": "string", "enum": ["a", null]}),
+    json!({"type": "string", "enum": ["a", null]})
 )]
 #[case::any_of_with_null_branch(
     json!({"type": ["object", "null"], "anyOf": [{"type": "object"}, {"type": "null"}]}),
@@ -398,5 +398,49 @@ fn unmodelled_schema_keywords_are_dropped_on_load() {
     assert_eq!(
         serde_json::to_value(&schema).unwrap(),
         json!({"type": "string"})
+    );
+}
+
+#[rstest]
+#[case::description("description")]
+#[case::title("title")]
+#[case::format("format")]
+#[case::pattern("pattern")]
+#[case::required("required")]
+#[case::items("items")]
+#[case::minimum("minimum")]
+#[case::nullable("nullable")]
+#[case::enum_values("enum")]
+#[case::examples("examples")]
+#[case::properties("properties")]
+#[case::defs("$defs")]
+fn null_typed_keyword_reads_as_absent(#[case] key: &str) {
+    // The derived reader took `null` as "absent" for these `Option` fields;
+    // a typed keyword must not fail the whole document instead.
+    let schema: Schema = serde_json::from_value(json!({"type": "string", key: null})).unwrap();
+    assert_eq!(
+        serde_json::to_value(&schema).unwrap(),
+        json!({"type": "string"})
+    );
+}
+
+#[test]
+fn null_default_and_example_are_values_not_absence() {
+    let schema: Schema =
+        serde_json::from_value(json!({"type": "string", "default": null, "examples": [null]}))
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&schema).unwrap(),
+        json!({"type": "string", "default": null, "examples": [null]})
+    );
+}
+
+#[test]
+fn null_array_element_in_enum_is_still_a_value() {
+    let schema: Schema =
+        serde_json::from_value(json!({"type": "string", "enum": ["a", null]})).unwrap();
+    assert_eq!(
+        schema.r#enum,
+        Some(vec![json!("a"), serde_json::Value::Null])
     );
 }
