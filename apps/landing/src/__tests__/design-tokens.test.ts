@@ -313,7 +313,15 @@ describe('design tokens', () => {
     )
   })
 
-  it('does not end JSX text at a // inside it', () => {
+  it('hands JSX text containing // to the scanner inside a string literal', () => {
+    // The transpiler turns JSX text into a string literal, so a `//` in prose
+    // is never read as a comment: the scanner's comment branch cannot see it.
+    // Pinned on the transformSync output, since the printer breaks the
+    // element's object literal across lines and no single-line probe can sit
+    // after the literal.
+    expect(transpiled('page.tsx', '<p>See https://x</p>')).toContain(
+      'children: "See https://x"',
+    )
     expect(
       undefinedTokens(
         'page.tsx',
@@ -354,9 +362,20 @@ describe('design tokens', () => {
     ).toEqual(['boder'])
   })
 
-  it('does not let an apostrophe in JSX prose hide a later string', () => {
-    const tsx = ["<p>It's plain prose</p>", "const v = '$boder'"].join('\n')
-    expect(undefinedTokens('page.tsx', tsx)).toEqual(['boder'])
+  it('hands an apostrophe in JSX prose to the scanner inside a double-quoted literal', () => {
+    // Pinned on the transformSync output rather than by a probe: the printer
+    // breaks the element's object literal across lines, so no `$name` can sit
+    // on the same output line after the prose, and a scanner mutation that
+    // ends a quote at a `'` would not reach the probe.
+    expect(transpiled('page.tsx', "<p>It's plain prose</p>")).toContain(
+      'children: "It\'s plain prose"',
+    )
+    expect(
+      undefinedTokens(
+        'page.tsx',
+        "<p>It's plain prose</p>\nconst v = '$boder'",
+      ),
+    ).toEqual(['boder'])
   })
 
   it('checks a $name written as JSX prose', () => {
@@ -366,12 +385,11 @@ describe('design tokens', () => {
   })
 
   it('does not let a quote inside a regex literal hide a later string', () => {
-    const source = [
-      'const r = /[\'"]/g',
-      'const h = a / b / c',
-      "const v = '$boder'",
-    ].join('\n')
-    expect(undefinedTokens('page.tsx', source)).toEqual(['boder'])
+    // The regex, a division and the probe share one output line: the quote in
+    // the regex must not open a string that swallows the `$boder` after it.
+    expect(
+      undefinedTokens('page.tsx', "const v = f(/\"/g, a / b / c, '$boder')"),
+    ).toEqual(['boder'])
   })
 
   it('still checks strings inside a JSX expression and a generic call', () => {
