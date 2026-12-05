@@ -11,6 +11,8 @@ pub trait Schema {}
 
 use std::collections::BTreeMap as Map;
 
+fn root_map(_: &Map<String, u8>) {}
+
 pub mod a {
     use super::*;
 
