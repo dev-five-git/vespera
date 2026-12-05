@@ -25,6 +25,8 @@ mod tests_parser_views;
 mod tests_request_only;
 #[cfg(test)]
 mod tests_state;
+#[cfg(test)]
+mod tests_test_build_twins;
 
 use component_schemas::{
     build_file_cache, build_schema_lookups, build_struct_file_index, parse_component_schemas,

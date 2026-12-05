@@ -435,14 +435,14 @@ impl CronImports {
     /// rather than only under another name (`use vespera::cron as job;`). A
     /// `#[module::cron]` through a crate-local module needs this (see
     /// `ModuleIndex::claims_module_cron`).
+    pub(super) fn binds_vespera_cron(&self) -> bool {
+        self.explicit_vespera || self.inherits_vespera_cron
+    }
+
     /// Whether `name` is a local name of vespera's `cron` in this module (see
     /// `cron_aliases`), own or inherited.
     pub(super) fn is_cron_alias(&self, name: &str) -> bool {
         self.cron_aliases.iter().any(|alias| alias == name)
-    }
-
-    pub(super) fn binds_vespera_cron(&self) -> bool {
-        self.explicit_vespera || self.inherits_vespera_cron
     }
 
     /// Whether a path spelled `segments` names vespera's `cron` here: `cron`

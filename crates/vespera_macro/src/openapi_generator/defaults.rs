@@ -516,9 +516,19 @@ pub fn find_function_in_file<'a>(
 pub(super) fn function_index_by_name(
     file_ast: &syn::File,
 ) -> HashMap<String, Option<&syn::ItemFn>> {
+    function_index_where(file_ast, |_| true)
+}
+
+/// [`function_index_by_name`] over the top-level functions `keep` accepts.
+pub(super) fn function_index_where(
+    file_ast: &syn::File,
+    keep: impl Fn(&syn::ItemFn) -> bool,
+) -> HashMap<String, Option<&syn::ItemFn>> {
     let mut functions: HashMap<String, Option<&syn::ItemFn>> = HashMap::new();
     for item in &file_ast.items {
-        if let syn::Item::Fn(fn_item) = item {
+        if let syn::Item::Fn(fn_item) = item
+            && keep(fn_item)
+        {
             functions
                 .entry(fn_item.sig.ident.to_string())
                 .and_modify(|slot| *slot = None)

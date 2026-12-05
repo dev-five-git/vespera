@@ -192,6 +192,21 @@ fn record_test_only_routes(
     ));
 }
 
+/// Keeps the AST of `file` (keyed by `file_path`) when it contributed documented
+/// twins (`has_twins`): the path builder reads a twin's signature off that AST
+/// (`openapi_generator/paths.rs`), and a stored entry of the same name must not
+/// stand in for it (R96-MR0-M1, R96-MR0-M2).
+fn keep_twin_file_ast(
+    file_asts: &mut HashMap<String, syn::File>,
+    file: &Path,
+    file_path: &str,
+    has_twins: bool,
+) {
+    if has_twins && let Some(file_ast) = crate::schema_macro::file_cache::get_parsed_file(file) {
+        file_asts.entry(file_path.to_owned()).or_insert(file_ast);
+    }
+}
+
 /// Fast path: push one file's routes straight from its `ROUTE_STORAGE`
 /// entries, without parsing the route file for route discovery. The test-scope
 /// decision below reads the file cache's parse (`file_cache::derived`), so the
@@ -765,6 +780,7 @@ pub fn collect_metadata_from_files<'a>(
         if let Some(stored_routes) = storage_by_file.get(&file_key) {
             reject_stored_inline_module(file, stored_routes, !module_cfg.is_empty())?;
             let file_test_only = test_scope.file_test_only(file) || inner_test_only(file);
+            let twins_before = metadata.documented_twins.len();
             record_test_only_routes(
                 &mut metadata,
                 file,
@@ -773,6 +789,8 @@ pub fn collect_metadata_from_files<'a>(
                 stored_routes,
                 &module_cfg,
             );
+            let has_twins = metadata.documented_twins.len() > twins_before;
+            keep_twin_file_ast(&mut file_asts, file, &file_path, has_twins);
             push_stored_routes(
                 &mut metadata,
                 &base_path,
@@ -781,7 +799,7 @@ pub fn collect_metadata_from_files<'a>(
                 stored_routes,
             );
 
-            // No file_asts insertion needed in fast path:
+            // The other fast-path routes need no file_asts entry:
             // #[derive(Schema)] already extracts serde(default = "fn") values
             // into SCHEMA_STORAGE.field_defaults (Priority 0 in process_default_functions)
         } else {
