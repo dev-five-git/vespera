@@ -128,7 +128,8 @@ fn pushed_assertions(src: &str, import: bool) -> String {
 /// [`pushed_assertions`] with the call-site file's crate aliases `aliases`
 /// (`(alias, crate)` pairs, as `use vespera::serde_json as sj;` reads).
 fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> String {
-    let bare: BareImports = std::cell::LazyCell::new(if import { import_yes } else { import_no });
+    let bare: BareImports =
+        std::cell::LazyCell::new(Box::new(if import { import_yes } else { import_no }));
     let owned: Vec<(String, String)> = aliases
         .iter()
         .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))

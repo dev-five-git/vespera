@@ -32,3 +32,30 @@ fn an_alias_is_not_dropped_by_another_modules_declaration() {
         "{counts}"
     );
 }
+
+/// R97-MR4-M1: the `Map` alias of `db` binds in `db` only. The sibling module's
+/// `Map` is its own struct, so `Page`'s field is that user type: the derive's
+/// `Schema` assertion holds, and the file-wide std alias would have made it a
+/// bare `std::collections::HashMap` (missing its generics, a compile error).
+#[allow(dead_code)]
+pub mod shelves {
+    use vespera::Schema;
+
+    #[derive(Schema)]
+    pub struct Map {
+        pub width: u8,
+    }
+
+    #[derive(Schema)]
+    pub struct Page {
+        pub map: Map,
+    }
+}
+
+#[test]
+fn a_sibling_modules_user_map_is_its_own_type() {
+    let schema = vespera::schema!(shelves::Map);
+    let properties = schema.properties.as_ref().expect("properties");
+    let width = vespera::serde_json::to_value(&properties["width"]).expect("schema serializes");
+    assert_eq!(width["format"], "uint8", "{width}");
+}

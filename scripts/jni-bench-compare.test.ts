@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -180,7 +180,10 @@ describe('parseThreshold', () => {
 })
 
 /** Runs the gate's CLI over a results dir with the given (base, head) rounds. */
-function runGate(sides: { base: string[]; head: string[] }): number {
+function runGate(
+  sides: { base: string[]; head: string[] },
+  summary?: string,
+): number {
   const dir = mkdtempSync(join(tmpdir(), 'jni-bench-compare-'))
   try {
     sides.base.forEach((text, i) =>
@@ -190,8 +193,13 @@ function runGate(sides: { base: string[]; head: string[] }): number {
       writeFileSync(join(dir, `head-${i + 1}.txt`), text),
     )
     const script = join(import.meta.dir, 'jni-bench-compare.ts')
+    // The CI job's step summary is stripped so a test run never appends to it
+    // (R97-MR8-L1); only an explicitly given summary path is written.
+    const env: Record<string, string | undefined> = { ...process.env }
+    delete env.GITHUB_STEP_SUMMARY
+    if (summary) env.GITHUB_STEP_SUMMARY = summary
     const run = Bun.spawnSync([process.execPath, script, dir], {
-      env: { ...process.env, REGRESS_MEAN: '0.3', REGRESS_LOWER: '0.2' },
+      env: { ...env, REGRESS_MEAN: '0.3', REGRESS_LOWER: '0.2' },
       stdout: 'ignore',
       stderr: 'ignore',
     })
@@ -202,6 +210,21 @@ function runGate(sides: { base: string[]; head: string[] }): number {
 }
 
 describe('gate exit codes', () => {
+  it('writes the report only to an explicitly given step summary', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jni-bench-summary-'))
+    const summary = join(dir, 'summary.md')
+    writeFileSync(summary, '')
+    try {
+      const both = 'direct_get 1000\nsync_get 1000\n'
+      runGate({ base: [both, both], head: [both, both] }, summary)
+      expect(readFileSync(summary, 'utf8')).toContain(
+        '## JNI dispatch regression gate',
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   // Round 29 macrorest-8 S2: unusable results exit 2, a measured regression 1.
   it('exits 2 when a base mode is missing on the head', () => {
     const both = 'direct_get 1000\nsync_get 1000\n'

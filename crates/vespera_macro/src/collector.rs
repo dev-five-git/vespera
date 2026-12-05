@@ -207,6 +207,32 @@ fn keep_twin_file_ast(
     }
 }
 
+/// Pushes the handlers of a file gated by `module_cfg` (see the gated branch of
+/// `collect_metadata_from_files`). When they contribute `not(test)` twins the
+/// file's AST is kept for them: the path builder reads their signatures off it
+/// (R97-MRO-0-M1). The key is cloned first, as the push may move `file_path`.
+fn push_gated_file_routes(
+    metadata: &mut CollectedMetadata,
+    file_asts: &mut HashMap<String, syn::File>,
+    file: &Path,
+    (base_path, module_path, file_path): (&str, &mut String, &mut String),
+    file_ast: &syn::File,
+    module_cfg: &[String],
+) {
+    let twins_key = file_path.clone();
+    let twins_before = metadata.documented_twins.len();
+    push_parsed_routes(
+        metadata,
+        base_path,
+        module_path,
+        file_path,
+        file_ast,
+        module_cfg,
+    );
+    let has_twins = metadata.documented_twins.len() > twins_before;
+    keep_twin_file_ast(file_asts, file, &twins_key, has_twins);
+}
+
 /// Fast path: push one file's routes straight from its `ROUTE_STORAGE`
 /// entries, without parsing the route file for route discovery. The test-scope
 /// decision below reads the file cache's parse (`file_cache::derived`), so the
@@ -818,11 +844,11 @@ pub fn collect_metadata_from_files<'a>(
                 // never reads it. Pinned by `tests_inline_cfg`; see the
                 // inline-module rule in `module_scope`.
                 if let Some(file_ast) = parsed {
-                    push_parsed_routes(
+                    push_gated_file_routes(
                         &mut metadata,
-                        &base_path,
-                        &mut module_path,
-                        &mut file_path,
+                        &mut file_asts,
+                        file,
+                        (&base_path, &mut module_path, &mut file_path),
                         &file_ast,
                         &module_cfg,
                     );

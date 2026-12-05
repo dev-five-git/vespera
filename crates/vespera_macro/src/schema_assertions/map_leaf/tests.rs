@@ -11,19 +11,21 @@ fn parse_ty(src: &str) -> Type {
 
 /// A lazy import that must never be read: qualified spellings decide alone.
 fn unread() -> BareImports {
-    LazyCell::new(|| panic!("a qualified path does not read the file"))
+    LazyCell::new(Box::new(|| {
+        panic!("a qualified path does not read the file")
+    }))
 }
 
 /// A bare-name import that holds both names.
 fn imported() -> BareImports {
-    LazyCell::new(|| BareNames {
+    LazyCell::new(Box::new(|| BareNames {
         map: true,
         json_value: true,
-    })
+    }))
 }
 
 fn not_imported() -> BareImports {
-    LazyCell::new(BareNames::default)
+    LazyCell::new(Box::new(BareNames::default))
 }
 
 /// A crate-alias import that already holds `aliases`.
@@ -39,7 +41,7 @@ fn crate_aliases_of(src: &str) -> Vec<(String, String)> {
     let file: syn::File = syn::parse_str(src).expect("valid file");
     let mut collector = UseCollector::default();
     collector.visit_file(&file);
-    collector.crate_aliases()
+    collector.crate_aliases(&[])
 }
 
 #[rstest]
@@ -226,7 +228,7 @@ fn bare_map_is_exempt_only_when_the_file_imports_it() {
 #[test]
 fn bare_imports_read_no_file_without_a_call_site() {
     // Unit tests have no call-site file, so no import is found.
-    let bare = bare_imports();
+    let bare = bare_imports("Page");
     assert!(!bare.map && !bare.json_value);
 }
 
@@ -378,7 +380,7 @@ fn memoized_crate_aliases_notice_an_edit_that_keeps_the_mtime() {
 #[test]
 fn crate_alias_import_reads_no_file_without_a_call_site() {
     // Unit tests have no call-site file, so no alias is found.
-    assert!(crate_alias_import(&HashSet::new()).is_empty());
+    assert!(crate_alias_import(&HashSet::new(), "Page").is_empty());
 }
 
 /// A generic parameter named like an alias shadows it, and only that alias
@@ -438,7 +440,7 @@ fn import_of_map_from_serde_json(#[case] src: &str, #[case] imports: bool) {
     let file: syn::File = syn::parse_str(src).expect("valid file");
     let mut collector = UseCollector::default();
     collector.visit_file(&file);
-    assert_eq!(collector.imports_serde_json_map(), imports, "{src}");
+    assert_eq!(collector.imports_serde_json_map(&[]), imports, "{src}");
 }
 
 /// The call-site file's crate aliases are read from the same file (the
@@ -468,10 +470,10 @@ fn call_site_file_is_read_for_its_import() {
     let user_file = dir.join(format!("vespera-map-leaf-{pid}-user.rs"));
     std::fs::write(&serde_file, "use serde_json::Map;\n").unwrap();
     std::fs::write(&user_file, "use crate::game::Map;\n").unwrap();
-    assert!(bare_names_at(Some(&serde_file)).map);
-    assert!(!bare_names_at(Some(&user_file)).map);
-    assert!(!bare_names_at(Some(&dir.join("missing.rs"))).map);
-    assert!(!bare_names_at(None).map);
+    assert!(bare_names_at(Some(&serde_file), None).map);
+    assert!(!bare_names_at(Some(&user_file), None).map);
+    assert!(!bare_names_at(Some(&dir.join("missing.rs")), None).map);
+    assert!(!bare_names_at(None, None).map);
     std::fs::remove_file(&serde_file).unwrap();
     std::fs::remove_file(&user_file).unwrap();
 }
@@ -490,5 +492,53 @@ fn bare_json_value_import_follows_the_use_items(#[case] src: &str, #[case] impor
     let dir = tempfile::TempDir::new().expect("temp dir");
     let file = dir.path().join("call_site.rs");
     std::fs::write(&file, src).unwrap();
-    assert_eq!(bare_names_at(Some(&file)).json_value, imported, "{src}");
+    assert_eq!(
+        bare_names_at(Some(&file), None).json_value,
+        imported,
+        "{src}"
+    );
+}
+
+/// R97-MR4-M1: a `use ... as Map` binds only in the module it sits in. A derive
+/// in a sibling module keeps its `Map` (the user type there); a derive in the
+/// binding's own module, or in a module nested under it, still gets the alias.
+#[test]
+fn resolve_file_aliases_applies_an_alias_only_where_it_is_visible() {
+    let path = std::env::temp_dir().join(format!("vespera-scope-{}.rs", std::process::id()));
+    std::fs::write(
+        &path,
+        "use std::collections::HashMap as Top;\n\
+         mod db { use std::collections::HashMap as Map; }\n\
+         mod models { pub struct Page { pub m: Map, pub t: Top } }\n\
+         mod store { use std::collections::HashMap as Map; pub struct Shelf { pub m: Map } }\n",
+    )
+    .unwrap();
+    let mut sibling: syn::DeriveInput = syn::parse_str("struct Page { m: Map, t: Top }").unwrap();
+    let mut same: syn::DeriveInput = syn::parse_str("struct Shelf { m: Map }").unwrap();
+    resolve_file_aliases(&mut sibling, Some(&path));
+    resolve_file_aliases(&mut same, Some(&path));
+    std::fs::remove_file(&path).unwrap();
+    let sibling = quote::quote!(#sibling).to_string().replace(' ', "");
+    let same = quote::quote!(#same).to_string().replace(' ', "");
+    assert!(sibling.contains("m:Map"), "{sibling}");
+    assert!(!sibling.contains("m:std"), "{sibling}");
+    assert!(sibling.contains("t:std::collections::HashMap"), "{sibling}");
+    assert!(same.contains("m:std::collections::HashMap"), "{same}");
+}
+
+/// R97-MR4-L1: a bare `Map` imported from serde_json in one module does not
+/// exempt a user `Map` leaf of a derive in a sibling module.
+#[test]
+fn bare_serde_json_map_import_is_read_only_in_its_module() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let file = dir.path().join("scoped_map.rs");
+    std::fs::write(
+        &file,
+        "mod db { use serde_json::Map; }\nmod models { pub struct Page { pub m: Map } }\n",
+    )
+    .unwrap();
+    assert!(!bare_names_at(Some(&file), Some("Page")).map);
+    // A derive the file does not declare sees the whole file (the fallback).
+    assert!(bare_names_at(Some(&file), Some("Missing")).map);
+    assert!(bare_names_at(Some(&file), None).map);
 }
