@@ -39,9 +39,17 @@ type Frame = { k: 'code'; depth: number } | { k: 'tag' } | { k: 'children' }
 // `<` starts a JSX tag (or fragment) when a letter or `>` follows it and the
 // character before it cannot end an identifier or call, so `useState<string>`
 // (a generic) is not mistaken for a tag.
+// A TSX generic arrow (`<T,>(x: T) => x`, `<T extends object>(x: T) => x`) is
+// a type parameter list, not a tag: its `>` would otherwise open JSX children
+// and hide the quoted strings after it. It needs a comma or `extends` before
+// the `>` (TSX requires one), and a `(` right after it.
+const GENERIC_ARROW_PARAMS =
+  /^(?=<[^>]*,|<[^>]*\bextends\b)<[A-Za-z_$][\w$]*(?:\s+extends\s+[^<>=]+?)?(?:\s*,\s*[A-Za-z_$][\w$]*(?:\s+extends\s+[^<>=]+?)?)*\s*,?\s*>\s*\(/
+
 function startsJsxTag(source: string, i: number): boolean {
   const next = source[i + 1] ?? ''
   if (!/[A-Za-z>]/.test(next)) return false
+  if (GENERIC_ARROW_PARAMS.test(source.slice(i, i + 300))) return false
   return i === 0 || !/[\w$)\]]/.test(source[i - 1])
 }
 
@@ -326,7 +334,25 @@ describe('design tokens', () => {
 
   it('does not end JSX text at a // inside it', () => {
     expect(
-      undefinedTokens('page.tsx', '<p>See https://x</p>\n<Text bg="$boder" />'),
+      undefinedTokens('page.tsx', '<p>See https://x</p><Text bg="$boder" />'),
+    ).toEqual(['boder'])
+  })
+
+  it('does not treat a generic arrow as a JSX tag', () => {
+    const generic = ['const id = <T,>(x: T) => x', "const v = '$boder'"].join(
+      '\n',
+    )
+    expect(undefinedTokens('page.tsx', generic)).toEqual(['boder'])
+    const bounded = [
+      'const id = <T extends object>(x: T) => x',
+      "const v = '$boder'",
+    ].join('\n')
+    expect(undefinedTokens('page.tsx', bounded)).toEqual(['boder'])
+  })
+
+  it('still reads a JSX tag whose text starts with a parenthesis', () => {
+    expect(
+      undefinedTokens('page.tsx', "<li>(see)</li>\nconst v = '$boder'"),
     ).toEqual(['boder'])
   })
 

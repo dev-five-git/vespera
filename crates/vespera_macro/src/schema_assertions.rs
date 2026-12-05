@@ -55,8 +55,8 @@ use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
 use map_leaf::{
-    BareImports, CrateAliasImport, bare_imports, crate_alias_import, expand_std_aliases,
-    is_serde_json_map_leaf, through_crate_alias,
+    BareImports, CrateAliasImport, DeriveSite, bare_imports, crate_alias_import,
+    expand_std_aliases, is_serde_json_map_leaf, through_crate_alias,
 };
 pub use map_leaf::{call_site_path, resolve_file_aliases, with_declaring_item};
 
@@ -222,9 +222,9 @@ fn emit_field_assertions(
 
     let mut blocks: Vec<TokenStream> = Vec::new();
     // Read at most once, and only when a bare `Map` leaf needs it.
-    let bare = bare_imports(&input.ident.to_string());
+    let bare = bare_imports(DeriveSite::of(&input.ident));
     // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
-    let aliases = crate_alias_import(&generic_idents, &input.ident.to_string());
+    let aliases = crate_alias_import(&generic_idents, DeriveSite::of(&input.ident));
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| container_override_type(&input.attrs, side));
     for ty in overrides.iter().flatten() {
