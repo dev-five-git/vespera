@@ -405,6 +405,10 @@ describe('caller isInsideClick is composed with the results check', () => {
   it('keeps the sheet open on a click the caller predicate counts as inside', async () => {
     await withClientRectVisibility(async () => {
       const insideClickRefs = { current: new Set<HTMLElement>() }
+      // A mutable flag: the same predicate says "inside" first and "outside"
+      // later, so the second click proves the outside-click listener is live.
+      let inside = true
+      const predicateTargets: Node[] = []
       const { getByTestId, unmount } = render(
         <SearchContext.Provider
           value={
@@ -419,7 +423,13 @@ describe('caller isInsideClick is composed with the results check', () => {
           }
         >
           <SheetRouter defaultRoute="search">
-            <SearchSheetRouteContainer isInsideClick={() => true} name="search">
+            <SearchSheetRouteContainer
+              isInsideClick={(target) => {
+                predicateTargets.push(target)
+                return inside
+              }}
+              name="search"
+            >
               <p>route body</p>
             </SearchSheetRouteContainer>
             <RouteProbe />
@@ -429,7 +439,16 @@ describe('caller isInsideClick is composed with the results check', () => {
       await tick()
 
       document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await tick()
+      await tick()
+      // Positive control: the listener ran and reached the caller predicate,
+      // so a missing or detached listener cannot pass this case.
+      expect(predicateTargets).toContain(document.body)
       expect(getByTestId('route').textContent).toBe('search')
+
+      inside = false
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await waitFor(() => expect(getByTestId('route').textContent).toBe('null'))
       unmount()
     })
   })

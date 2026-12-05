@@ -24,16 +24,22 @@ pub async fn get_user(...) // → GET /users/{id}
 
 ## Handler Requirements
 
-Handlers must be `pub async fn`. Private or non-async functions are silently ignored by the scanner.
+Handlers must be `pub async fn`. The scanner discovers only functions that carry the `#[vespera::route]` attribute; a function without it is not a route. Putting `#[vespera::route]` on a private or non-async function is a compile error.
 
 ```rust
-// Ignored — private
+// Not a route — no #[vespera::route] attribute
+pub async fn helper() -> Json<Vec<User>> { ... }
+
+// Compile error — #[route] on a private function
+#[vespera::route(get, path = "/users")]
 async fn get_users() -> Json<Vec<User>> { ... }
 
-// Ignored — not async
+// Compile error — #[route] on a non-async function
+#[vespera::route(get, path = "/users")]
 pub fn get_users() -> Json<Vec<User>> { ... }
 
 // Discovered
+#[vespera::route(get, path = "/users")]
 pub async fn get_users() -> Json<Vec<User>> { ... }
 ```
 

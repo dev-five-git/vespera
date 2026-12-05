@@ -237,7 +237,7 @@ pub async fn delete_user(Path(id): Path<u32>) -> Result<StatusCode, (StatusCode,
 
 ## Handler Requirements
 
-- Must be `pub async fn` — private or non-async functions are ignored
+- Must be `pub async fn` — `#[vespera::route]` on a private or non-async function is a compile error
 - Must have `#[vespera::route]` attribute
 - Can live anywhere in `src/routes/` (or your configured `dir`)
 - The URL is: **file path prefix + `path` attribute value**

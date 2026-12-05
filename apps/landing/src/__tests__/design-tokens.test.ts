@@ -30,53 +30,150 @@ function tokensInText(text: string): string[] {
   return [...text.matchAll(TOKEN)].map((match) => match[1])
 }
 
+// A JSX frame stack for .tsx sources. `code` is JavaScript (its `depth` counts
+// the braces opened inside it), `tag` is the inside of an opening tag, and
+// `children` is JSX text between a tag and its closing tag, where quotes,
+// `//` and `/*` are plain text rather than string or comment delimiters.
+type Frame = { k: 'code'; depth: number } | { k: 'tag' } | { k: 'children' }
+
+// `<` starts a JSX tag (or fragment) when a letter or `>` follows it and the
+// character before it cannot end an identifier or call, so `useState<string>`
+// (a generic) is not mistaken for a tag.
+function startsJsxTag(source: string, i: number): boolean {
+  const next = source[i + 1] ?? ''
+  if (!/[A-Za-z>]/.test(next)) return false
+  return i === 0 || !/[\w$)\]]/.test(source[i - 1])
+}
+
+// The body of a quoted literal starting at `i`, and the index after its closing
+// quote. A code string cannot span lines, so an unmatched quote ends there; a
+// JSX attribute value may.
+function quoted(
+  source: string,
+  i: number,
+  multiline: boolean,
+): { text: string; end: number } {
+  const q = source[i]
+  let j = i + 1
+  while (
+    j < source.length &&
+    source[j] !== q &&
+    (multiline || source[j] !== '\n')
+  ) {
+    j += source[j] === '\\' ? 2 : 1
+  }
+  return { text: source.slice(i + 1, j), end: j + 1 }
+}
+
+// The text of a template literal starting at `i`, with each `${...}` blanked
+// out (it is code), and the index after its closing backtick.
+function template(source: string, i: number): { text: string; end: number } {
+  let text = ''
+  let j = i + 1
+  while (j < source.length && source[j] !== '`') {
+    if (source[j] === '\\') {
+      text += source.slice(j, j + 2)
+      j += 2
+    } else if (source[j] === '$' && source[j + 1] === '{') {
+      let depth = 1
+      j += 2
+      while (j < source.length && depth > 0) {
+        if (source[j] === '{') depth++
+        else if (source[j] === '}') depth--
+        j++
+      }
+      text += ' '
+    } else {
+      text += source[j]
+      j++
+    }
+  }
+  return { text, end: j + 1 }
+}
+
 // The text of every string literal ('...', "...", `...`) in a .ts/.tsx source.
 // Comments are skipped, and a template's `${...}` interpolation is code, so it
 // is blanked out. A `$name` identifier (`const $el`) or one in a comment is
-// therefore not a token, while one inside a string is.
-function stringLiterals(source: string): string[] {
+// therefore not a token, while one inside a string is. In a .tsx source, JSX
+// text is skipped (an apostrophe or `//` there is prose), while the quoted
+// attribute values of a tag and the strings of a `{...}` expression are kept.
+function stringLiterals(source: string, jsx: boolean): string[] {
   const literals: string[] = []
+  const frames: Frame[] = [{ k: 'code', depth: 0 }]
   let i = 0
   while (i < source.length) {
+    const top = frames[frames.length - 1]
     const c = source[i]
     const next = source[i + 1]
-    if (c === '/' && next === '/') {
+    if (top.k === 'tag') {
+      if (c === '"' || c === "'") {
+        const s = quoted(source, i, true)
+        literals.push(s.text)
+        i = s.end
+      } else if (c === '{') {
+        frames.push({ k: 'code', depth: 0 })
+        i++
+      } else if (c === '/' && next === '>') {
+        frames.pop()
+        i += 2
+      } else if (c === '>') {
+        frames.pop()
+        frames.push({ k: 'children' })
+        i++
+      } else {
+        i++
+      }
+    } else if (top.k === 'children') {
+      if (c === '<' && next === '/') {
+        const end = source.indexOf('>', i)
+        i = end === -1 ? source.length : end + 1
+        if (frames.length > 1) frames.pop()
+      } else if (c === '<' && /[A-Za-z>]/.test(next ?? '')) {
+        if (next === '>') {
+          frames.push({ k: 'children' })
+          i += 2
+        } else {
+          frames.push({ k: 'tag' })
+          i++
+        }
+      } else if (c === '{') {
+        frames.push({ k: 'code', depth: 0 })
+        i++
+      } else {
+        i++
+      }
+    } else if (c === '/' && next === '/') {
       const end = source.indexOf('\n', i)
       i = end === -1 ? source.length : end
     } else if (c === '/' && next === '*') {
       const end = source.indexOf('*/', i + 2)
       i = end === -1 ? source.length : end + 2
     } else if (c === '"' || c === "'") {
-      // A quoted string cannot span lines, so an unmatched quote ends there.
-      let j = i + 1
-      while (j < source.length && source[j] !== c && source[j] !== '\n') {
-        j += source[j] === '\\' ? 2 : 1
-      }
-      literals.push(source.slice(i + 1, j))
-      i = j + 1
+      const s = quoted(source, i, false)
+      literals.push(s.text)
+      i = s.end
     } else if (c === '`') {
-      let text = ''
-      let j = i + 1
-      while (j < source.length && source[j] !== '`') {
-        if (source[j] === '\\') {
-          text += source.slice(j, j + 2)
-          j += 2
-        } else if (source[j] === '$' && source[j + 1] === '{') {
-          let depth = 1
-          j += 2
-          while (j < source.length && depth > 0) {
-            if (source[j] === '{') depth++
-            else if (source[j] === '}') depth--
-            j++
-          }
-          text += ' '
-        } else {
-          text += source[j]
-          j++
-        }
+      const t = template(source, i)
+      literals.push(t.text)
+      i = t.end
+    } else if (jsx && c === '<' && startsJsxTag(source, i)) {
+      if (next === '>') {
+        frames.push({ k: 'children' })
+        i += 2
+      } else {
+        frames.push({ k: 'tag' })
+        i++
       }
-      literals.push(text)
-      i = j + 1
+    } else if (c === '{') {
+      top.depth++
+      i++
+    } else if (c === '}') {
+      if (top.depth === 0) {
+        if (frames.length > 1) frames.pop()
+      } else {
+        top.depth--
+      }
+      i++
     } else {
       i++
     }
@@ -87,8 +184,8 @@ function stringLiterals(source: string): string[] {
 // Tokens referenced by a .ts/.tsx source: every `$name` inside a string or
 // template literal, including one inside a composite value such as
 // `"solid 1px $border"`.
-function codeTokens(source: string): string[] {
-  return stringLiterals(source).flatMap(tokensInText)
+function codeTokens(file: string, source: string): string[] {
+  return stringLiterals(source, file.endsWith('.tsx')).flatMap(tokensInText)
 }
 
 // The text of each `<Tag ...>` in an .mdx source. A tag ends at the first `>`
@@ -138,12 +235,12 @@ function jsxTags(source: string): string[] {
 // token, so only JSX tags are scanned: fenced code blocks are removed first and
 // each `<Tag ...>` span is checked for `$name`.
 function mdxTokens(source: string): string[] {
-  const withoutFences = source.replace(/^```[\s\S]*?^```/gm, '')
+  const withoutFences = source.replace(/^[ \t]*```[\s\S]*?^[ \t]*```/gm, '')
   return jsxTags(withoutFences).flatMap(tokensInText)
 }
 
 function tokensIn(file: string, source: string): string[] {
-  return file.endsWith('.mdx') ? mdxTokens(source) : codeTokens(source)
+  return file.endsWith('.mdx') ? mdxTokens(source) : codeTokens(file, source)
 }
 
 function undefinedTokens(file: string, source: string): string[] {
@@ -225,5 +322,36 @@ describe('design tokens', () => {
     expect(undefinedTokens('page.mdx', '<Text color="$text">x</Text>')).toEqual(
       [],
     )
+  })
+
+  it('does not end JSX text at a // inside it', () => {
+    expect(
+      undefinedTokens('page.tsx', '<p>See https://x</p>\n<Text bg="$boder" />'),
+    ).toEqual(['boder'])
+  })
+
+  it('does not open a string at an apostrophe in JSX prose', () => {
+    const tsx = ["<p>It's $notAToken here</p>", "const v = '$boder'"].join('\n')
+    expect(undefinedTokens('page.tsx', tsx)).toEqual(['boder'])
+  })
+
+  it('still checks strings inside a JSX expression and a generic call', () => {
+    expect(undefinedTokens('page.tsx', "<p>{'$boder'}</p>")).toEqual(['boder'])
+    expect(
+      undefinedTokens('page.tsx', "const [s] = useState<string>('$boder')"),
+    ).toEqual(['boder'])
+  })
+
+  it('strips a fenced code block even when the fence is indented', () => {
+    const mdx = [
+      '1. Step one',
+      '',
+      '   ```jsx',
+      '   <Text color="$notADefinedToken" />',
+      '   ```',
+      '',
+      '<TableCell bg="$boder">a</TableCell>',
+    ].join('\n')
+    expect(undefinedTokens('page.mdx', mdx)).toEqual(['boder'])
   })
 })
