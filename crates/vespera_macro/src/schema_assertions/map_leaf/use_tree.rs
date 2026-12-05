@@ -31,24 +31,33 @@ pub(super) fn crate_rooted(path: &[String]) -> bool {
     path.first().is_some_and(|root| is_crate_local_root(root))
 }
 
-/// The scopes a derive in `scope` sees: its module, then each block it sits in
-/// (`[["db"], ["db", "{block 3}"]]` for a derive in a fn body of `mod db`). A
-/// block's items are visible only inside that block (see `UseCollector::visit_block`),
-/// and the module's own are visible in it too. A module-level derive sees its module alone.
+/// The scopes a derive in `scope` sees, outermost first: its innermost named module,
+/// then each block nested in it up to the derive's own (`[["db"], ["db", "{block 3}"]]`
+/// for a derive in a fn body of `mod db`). A block's items are visible only inside
+/// that block (see `UseCollector::visit_block`), and the module's own are visible in
+/// it too. A named `mod` is a boundary: the scopes it sits in are not in its chain.
+/// A module-level derive sees its module alone.
 pub(super) fn chain(scope: &[String]) -> Vec<Vec<String>> {
     (module_of(scope).len()..=scope.len())
         .map(|len| scope[..len].to_vec())
         .collect()
 }
 
-/// The module a scope names: `scope` up to its first block marker (`{block N}`,
-/// which no identifier can be). A glob's `self` / `super` and the ancestor test read
-/// the module, not the block.
+/// Whether a scope segment is a block marker (`{block N}`, which no identifier can be).
+fn is_block(segment: &str) -> bool {
+    segment.starts_with('{')
+}
+
+/// The module a scope names: `scope` up to its innermost named module (its last
+/// segment that is not a block marker). The blocks after that module are left out:
+/// a glob's `self` / `super` and the ancestor test read the module, not the block.
+/// A named `mod` declared in a fn body keeps the blocks before it, since its key is
+/// the whole path to it.
 pub(super) fn module_of(scope: &[String]) -> &[String] {
     let end = scope
         .iter()
-        .position(|segment| segment.starts_with('{'))
-        .unwrap_or(scope.len());
+        .rposition(|segment| !is_block(segment))
+        .map_or(0, |index| index + 1);
     &scope[..end]
 }
 
@@ -65,7 +74,13 @@ pub(super) fn glob_target(scope: &[String], path: &[String]) -> Option<Vec<Strin
     };
     for segment in rest {
         if segment == "super" {
+            // The parent module: the module segment the climb leaves, then the
+            // blocks it sat in (a `mod` declared in a fn body has its fn's blocks
+            // above it, which are not modules).
             target.pop()?;
+            while target.last().is_some_and(|last| is_block(last)) {
+                target.pop();
+            }
         } else {
             target.push(segment.clone());
         }
