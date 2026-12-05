@@ -35,7 +35,9 @@ impl DeriveSite {
         }
     }
 
-    /// A site known by its name alone (no position).
+    /// A site known by its name alone (no position). Only the tests name a
+    /// derive without its position: the expansion always has one.
+    #[cfg(test)]
     pub(super) fn named(name: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -178,21 +180,15 @@ fn target_ident(part: &str, span: proc_macro2::Span) -> syn::Ident {
 /// `resolve_path_with` against the call-site file's aliases. The type-schema
 /// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
 pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
-    let declaring = DECLARING_ITEM.with(|current| current.borrow().clone());
+    // The text of a stored derive item was resolved in its own module when it
+    // derived (`resolve_file_aliases`), wherever the `vespera!` call sits, so no
+    // call-site alias applies to it. Matching the item by its name instead would
+    // lend a same-named item's aliases to another file's text (R100-SCOPE-3).
+    if DECLARING_ITEM.with(|current| current.borrow().is_some()) {
+        return Cow::Borrowed(path);
+    }
     let file = proc_macro2::Span::call_site().local_file();
-    let collector = memoized_collector(file.as_deref());
-    // A declaring item the call-site file does not declare was resolved in its own
-    // file when it derived, so the call-site aliases do not apply to its text
-    // (R99-S-4). An ambiguous name applies none either.
-    let aliases = declaring.map_or_else(
-        || collector.crate_aliases(None),
-        |ident| {
-            let scopes = collector
-                .scopes_of(&DeriveSite::named(&ident))
-                .unwrap_or_default();
-            collector.crate_aliases(Some(&scopes))
-        },
-    );
+    let aliases = memoized_collector(file.as_deref()).crate_aliases(None);
     resolve_path_with(path, &aliases)
 }
 
@@ -215,6 +211,14 @@ pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
     aliases.retain(|(alias, _)| !params.contains(alias));
     let mut rewriter = AliasRewriter(&aliases);
     rewriter.visit_derive_input_mut(input);
+    // A bare `Map` that the derive's own module imports from serde_json is stored
+    // as the full `vespera::serde_json::Map`, so the conversion reads an object
+    // whatever crate-wide component is named `Map` (R100-SCOPE-1).
+    if let Some(scopes) = scopes.as_deref()
+        && collector.imports_serde_json_map_explicitly(scopes)
+    {
+        bare_map::BareMapRewriter(&params).visit_derive_input_mut(input);
+    }
 }
 
 /// Replaces the aliased root of every type path (see [`resolve_file_aliases`]).
@@ -317,9 +321,10 @@ impl Drop for DeclaringItemGuard {
     }
 }
 
-/// Runs `convert` with `ident` as the item the call-site type paths belong to, so
-/// [`call_site_path`] applies the aliases visible in that item's module
-/// (R98-P4-L1). Nested items restore the outer one on return.
+/// Runs `convert` for the stored item `ident` (a derive's metadata text), whose
+/// type paths were resolved in its own module when it derived, so
+/// [`call_site_path`] leaves them alone inside it (R98-P4-L1, R100-SCOPE-3).
+/// Nested items restore the outer one on return.
 pub fn with_declaring_item<T>(ident: &str, convert: impl FnOnce() -> T) -> T {
     let _restore =
         DeclaringItemGuard(DECLARING_ITEM.with(|current| current.replace(Some(ident.to_owned()))));
@@ -516,41 +521,22 @@ impl UseCollector {
         })
     }
 
-    /// The bindings a derive declared in `scopes` sees. A `use` is private to
-    /// its module and is not inherited by a child module, so a binding counts only
-    /// where `reaches` says it is in scope (R98-M4-M1). The derive sits in one of
-    /// the declaring modules (`scopes`), so a binding visible in any of them may
-    /// apply (R98-M4-H1). `None` (a file-wide view) sees all of them; `Some` of no
-    /// scope sees none.
+    /// The bindings a derive declared in `scopes` sees: only those written in the
+    /// module the derive sits in (`binding_scope == derive_scope`). A `use` is
+    /// private to its module and a child module does not get it, and a glob of an
+    /// ancestor (`use super::*;`, `use crate::a::*;`) does not bring the ancestor's
+    /// aliases in either: such a name is reported by `inherited_aliases` instead
+    /// (R100 owner decision, strict alias rule). The derive sits in one of the
+    /// declaring modules (`scopes`), so a binding of any of them may apply
+    /// (R98-M4-H1). `None` (a file-wide view) sees all of them; `Some` of no scope
+    /// sees none.
     fn visible_bindings<'a>(
         &'a self,
         scopes: Option<&'a [Vec<String>]>,
     ) -> impl Iterator<Item = &'a (Vec<String>, Binding, Vec<String>)> + 'a {
         self.bindings.iter().filter(move |(_, _, binding_scope)| {
-            scopes.is_none_or(|scopes| {
-                scopes
-                    .iter()
-                    .any(|derive_scope| self.reaches(binding_scope, derive_scope))
-            })
+            scopes.is_none_or(|scopes| scopes.contains(binding_scope))
         })
-    }
-
-    /// Whether a binding of `binding_scope` is in scope in the module
-    /// `derive_scope`: the module's own bindings, or those of an ancestor module
-    /// that the module glob-imports (`use super::*;`, `use super::super::*;`,
-    /// `use crate::a::*;` from a module under `a`), transitively (R99-S-5).
-    fn reaches(&self, binding_scope: &[String], derive_scope: &[String]) -> bool {
-        binding_scope == derive_scope
-            || self.bindings.iter().any(|(path, binding, glob_scope)| {
-                glob_scope.as_slice() == derive_scope
-                    && matches!(binding, Binding::Glob)
-                    && glob_target(derive_scope, path).is_some_and(|target| {
-                        // A strict ancestor only: the recursion then shortens.
-                        target.len() < derive_scope.len()
-                            && derive_scope.starts_with(&target)
-                            && self.reaches(binding_scope, &target)
-                    })
-            })
     }
 
     /// Whether the module `scope` declares an item called `name`.
@@ -567,8 +553,19 @@ impl UseCollector {
     /// (`use serde_json::Map as Json;`) does not count: that spelling is not the
     /// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
     /// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
-    /// serde_json as sj;`) makes a `sj::Map` import a serde_json one.
+    /// serde_json as sj;`) makes a `sj::Map` import a serde_json one. A glob of an
+    /// ancestor module is inherited, not the module's own, so it does not count.
     fn imports_serde_json_map(&self, scopes: Option<&[Vec<String>]>) -> bool {
+        self.serde_json_map_import(scopes, true)
+    }
+
+    /// [`Self::imports_serde_json_map`] over the module's explicit `use`s only
+    /// (no glob counts): the spelling a stored derive text is pre-resolved for.
+    fn imports_serde_json_map_explicitly(&self, scopes: &[Vec<String>]) -> bool {
+        self.serde_json_map_import(Some(scopes), false)
+    }
+
+    fn serde_json_map_import(&self, scopes: Option<&[Vec<String>]>, lenient_globs: bool) -> bool {
         let mut serde_json_names = vec!["serde_json"];
         serde_json_names.extend(
             self.visible_bindings(scopes)
@@ -581,41 +578,44 @@ impl UseCollector {
                     _ => None,
                 }),
         );
-        self.visible_bindings(scopes).any(|(path, binding, _)| {
-            let bound = match binding {
-                Binding::Glob => return true,
-                Binding::Name(name) => name,
-                // `a::Map as Map` binds the bare `Map` too; `a::Map as Json` does not.
-                Binding::Rename { name, alias } if name == alias => name,
-                Binding::Rename { .. } => return false,
-            };
-            bound == "Map"
-                && !crate_rooted(path)
-                && path
-                    .iter()
-                    .any(|segment| serde_json_names.contains(&segment.as_str()))
-        })
+        self.visible_bindings(scopes)
+            .any(|(path, binding, glob_scope)| {
+                let bound = match binding {
+                    Binding::Glob => return lenient_globs && !is_ancestor_glob(glob_scope, path),
+                    Binding::Name(name) => name,
+                    // `a::Map as Map` binds the bare `Map` too; `a::Map as Json` does not.
+                    Binding::Rename { name, alias } if name == alias => name,
+                    Binding::Rename { .. } => return false,
+                };
+                bound == "Map"
+                    && !crate_rooted(path)
+                    && path
+                        .iter()
+                        .any(|segment| serde_json_names.contains(&segment.as_str()))
+            })
     }
 
     /// Whether the file may bind the bare `JsonValue` to SeaORM's alias of
     /// `serde_json::Value`: `use sea_orm::JsonValue;`, `use
     /// sea_orm::prelude::JsonValue;`, `use serde_json::Value as JsonValue;`,
-    /// or a glob (lenient, as for `Map`). A user `JsonValue` imported from a
-    /// module of this crate, or never imported, is not the alias.
+    /// or a glob (lenient, as for `Map`, but not an ancestor's glob). A user
+    /// `JsonValue` imported from a module of this crate, or never imported, is not
+    /// the alias.
     fn imports_json_value(&self, scopes: Option<&[Vec<String>]>) -> bool {
-        self.visible_bindings(scopes).any(|(path, binding, _)| {
-            let external = !crate_rooted(path)
-                && path
-                    .iter()
-                    .any(|segment| segment == "sea_orm" || segment == "serde_json");
-            match binding {
-                Binding::Glob => true,
-                Binding::Name(name) => name == "JsonValue" && external,
-                Binding::Rename { name, alias } => {
-                    alias == "JsonValue" && external && (name == "JsonValue" || name == "Value")
+        self.visible_bindings(scopes)
+            .any(|(path, binding, glob_scope)| {
+                let external = !crate_rooted(path)
+                    && path
+                        .iter()
+                        .any(|segment| segment == "sea_orm" || segment == "serde_json");
+                match binding {
+                    Binding::Glob => !is_ancestor_glob(glob_scope, path),
+                    Binding::Name(name) => name == "JsonValue" && external,
+                    Binding::Rename { name, alias } => {
+                        alias == "JsonValue" && external && (name == "JsonValue" || name == "Value")
+                    }
                 }
-            }
-        })
+            })
     }
 }
 
@@ -659,6 +659,14 @@ fn glob_target(scope: &[String], path: &[String]) -> Option<Vec<String>> {
         }
     }
     Some(target)
+}
+
+/// Whether the glob `use path::*;` written in the module `scope` imports one of
+/// its ancestors (`super::*`, `crate::a::*` from under `a`): the names it brings
+/// are inherited, not written in `scope` (see [`UseCollector::visible_bindings`]).
+fn is_ancestor_glob(scope: &[String], path: &[String]) -> bool {
+    glob_target(scope, path)
+        .is_some_and(|target| target.len() < scope.len() && scope.starts_with(&target))
 }
 
 /// The target a `use path::name as alias;` rename gives the alias, `None` when
@@ -779,6 +787,10 @@ fn flatten_use_tree(
         }
     }
 }
+
+mod bare_map;
+mod inherited;
+pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};
 
 #[cfg(test)]
 mod tests;

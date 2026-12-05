@@ -531,7 +531,9 @@ fn resolve_file_aliases_applies_an_alias_only_where_it_is_visible() {
     assert!(sibling.contains("t:Top"), "{sibling}");
     assert!(!sibling.contains("t:std"), "{sibling}");
     assert!(same.contains("m:std::collections::HashMap"), "{same}");
-    assert!(glob.contains("t:std::collections::HashMap"), "{glob}");
+    // `inherits` reaches `Top` only through `use super::*;`, which is not followed (R100).
+    assert!(glob.contains("t:Top"), "{glob}");
+    assert!(!glob.contains("t:std"), "{glob}");
 }
 
 /// R97-MR4-L1: a bare `Map` imported from serde_json in one module does not
@@ -549,4 +551,45 @@ fn bare_serde_json_map_import_is_read_only_in_its_module() {
     // A derive the file does not declare sees the whole file (the fallback).
     assert!(bare_names_at(Some(&file), Some(&DeriveSite::named("Missing"))).map);
     assert!(bare_names_at(Some(&file), None).map);
+}
+
+/// R100-SCOPE-1: a derive whose own module imports serde_json's `Map` stores its
+/// bare `Map` leaves (field, attribute type) as the full path, so the conversion
+/// documents an object whatever component is named `Map`. A type parameter named
+/// `Map` shadows the import, and a derive in a module without the import keeps
+/// its bare `Map`.
+#[test]
+fn a_derive_modules_serde_json_map_import_is_stored_as_the_full_path() {
+    let path = std::env::temp_dir().join(format!("vespera-bare-map-{}.rs", std::process::id()));
+    std::fs::write(
+        &path,
+        "mod json { use serde_json::Map; pub struct Settings; pub struct Holder<Map> { pub m: Map } }\n\
+         mod user { pub struct Plain { pub m: Map } }\n",
+    )
+    .unwrap();
+    let mut settings: syn::DeriveInput = syn::parse_str(
+        "struct Settings { extra: Map<String, u8>, #[schema(value_type = Map<u8, u8>)] other: u8 }",
+    )
+    .unwrap();
+    let mut holder: syn::DeriveInput = syn::parse_str("struct Holder<Map> { m: Map }").unwrap();
+    let mut plain: syn::DeriveInput = syn::parse_str("struct Plain { m: Map }").unwrap();
+    resolve_file_aliases(&mut settings, Some(&path));
+    resolve_file_aliases(&mut holder, Some(&path));
+    resolve_file_aliases(&mut plain, Some(&path));
+    std::fs::remove_file(&path).unwrap();
+    let settings = quote::quote!(#settings).to_string().replace(' ', "");
+    let holder = quote::quote!(#holder).to_string().replace(' ', "");
+    let plain = quote::quote!(#plain).to_string().replace(' ', "");
+    assert!(
+        settings.contains("extra:vespera::serde_json::Map<String,u8>"),
+        "{settings}"
+    );
+    assert!(
+        settings.contains("value_type=vespera::serde_json::Map<u8,u8>"),
+        "{settings}"
+    );
+    assert!(holder.contains("m:Map"), "{holder}");
+    assert!(!holder.contains("serde_json"), "{holder}");
+    assert!(plain.contains("m:Map"), "{plain}");
+    assert!(!plain.contains("serde_json"), "{plain}");
 }

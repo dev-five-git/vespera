@@ -1,6 +1,9 @@
 //! Two modules of this file each derive a page with a `Map` leaf, and each derive
 //! reads the crate aliases of its own module only (R99-S-1): the `BTreeMap as Map`
 //! alias of `alias_v1` does not rewrite the user `Map` struct of `alias_v2`.
+//! The same-named pair (`Page` in both modules) is covered by the unit test
+//! `a_derive_at_its_own_position_sees_its_own_module`: `schema!` cannot address
+//! two same-named schemas of one crate, so the v2 page is named apart here.
 #![deny(warnings)]
 
 #[allow(dead_code)]
@@ -9,7 +12,7 @@ pub mod alias_v1 {
     use vespera::Schema;
 
     #[derive(Schema)]
-    pub struct AliasV1Page {
+    pub struct Page {
         pub a: Map<u8, u8>,
     }
 }
@@ -42,6 +45,6 @@ fn a_map_alias_of_another_module_does_not_rewrite_this_map() {
 
 #[test]
 fn the_alias_still_applies_in_its_own_module() {
-    let a = property(&vespera::schema!(alias_v1::AliasV1Page), "a");
+    let a = property(&vespera::schema!(alias_v1::Page), "a");
     assert_eq!(a["type"], "object", "{a}");
 }

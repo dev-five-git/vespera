@@ -54,4 +54,10 @@ fn ui_diagnostics() {
     // A codec whose wire shape is unknown and has no `value_type`: the error
     // is spanned on the `#[serde(with = "..")]` attribute.
     t.compile_fail("tests/ui/codec_unknown_shape.rs");
+    // A bare `Map` of serde_json imported in one module does not exempt another
+    // module's user `Map` (the derive asserts its `Schema`).
+    t.compile_fail("tests/ui/schema_bare_map_user_module.rs");
+    // An alias a derive's module inherits through `use super::*;` is refused
+    // with a spanned error naming the import, not followed silently.
+    t.compile_fail("tests/ui/schema_glob_inherited_alias.rs");
 }

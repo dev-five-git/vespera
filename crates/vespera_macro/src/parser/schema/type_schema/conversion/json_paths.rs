@@ -49,6 +49,12 @@ fn through_sea_orm(path: &syn::Path) -> bool {
 /// does. Here a bare `Map` is not checked for its import: the derive's `Schema`
 /// assertion rejects an unimported `Map` before the conversion sees it
 /// (`schema_assertions/map_leaf.rs`).
+///
+/// The bare `Map` that reaches here is decided by the crate-wide component set:
+/// a derive whose own module imports serde_json's `Map` already stored that field
+/// as `vespera::serde_json::Map` (`map_leaf::resolve_file_aliases`), so this rule
+/// serves only text with no derive-module information (a `schema!` /
+/// `schema_type!` written in the call-site file).
 pub(super) fn is_serde_json_map_path(
     path: &syn::Path,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
