@@ -19,9 +19,10 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use vespera_inprocess::{
-    DirectWriteResult, RequestChunk, Router, dispatch_bidirectional_streaming, dispatch_from_bytes,
-    dispatch_from_bytes_async, dispatch_into, dispatch_streaming_async, error_wire, register_app,
-    register_app_named, set_max_request_bytes,
+    DirectWriteResult, RequestChunk, Router, StreamOutcome, dispatch_bidirectional_streaming,
+    dispatch_from_bytes, dispatch_from_bytes_async, dispatch_into, dispatch_streaming_async,
+    dispatch_streaming_with_header_async, error_wire, register_app, register_app_named,
+    set_max_request_bytes,
 };
 
 const CAP: usize = 4096;
@@ -565,6 +566,39 @@ fn sink_stop_is_a_client_disconnect_not_an_error() {
             "vespera dispatch: response sink stopped (client disconnected)".to_owned(),
             Some("vespera.dispatch")
         )]
+    );
+}
+
+/// A pre-header error response (here `404` for an unknown app) whose body the
+/// host sink refuses is a client disconnect too: `499` and a DEBUG event
+/// inside the span, after the WARN for the rejection, not a WARN-only end state.
+#[test]
+fn pre_header_error_sink_stop_is_a_client_disconnect_inside_the_span() {
+    let _guard = setup();
+    let capture = Capture::default();
+    let outcome = capture.run(|| {
+        runtime().block_on(dispatch_streaming_with_header_async(
+            wire(r#"{"v":1,"method":"GET","path":"/ok","app":"nope"}"#, b""),
+            |_| {},
+            |_| ControlFlow::Break(()),
+        ))
+    });
+    assert_eq!(outcome, StreamOutcome::SinkStopped);
+    assert_eq!(field(&capture.dispatch_span(), "status"), "499");
+    assert_eq!(
+        capture.events(),
+        [
+            (
+                Level::WARN,
+                "vespera dispatch: request rejected".to_owned(),
+                Some("vespera.dispatch")
+            ),
+            (
+                Level::DEBUG,
+                "vespera dispatch: response sink stopped (client disconnected)".to_owned(),
+                Some("vespera.dispatch")
+            ),
+        ]
     );
 }
 

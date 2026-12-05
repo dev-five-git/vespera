@@ -325,7 +325,7 @@ where
 {
     let collected = match prefetched {
         None => {
-            return Err(pre_header_error(
+            return Err(deliver_pre_header_error(
                 delivery,
                 on_header,
                 on_chunk,
@@ -333,7 +333,7 @@ where
             ));
         }
         Some(Prefetched422::Failed) => {
-            return Err(pre_header_error(
+            return Err(deliver_pre_header_error(
                 delivery,
                 on_header,
                 on_chunk,
@@ -369,8 +369,28 @@ enum Delivery {
 
 /// A pre-header failure: the response is delivered whole (nothing is
 /// truncated) in the form [`Delivery`] selects.  `wire` is always an
-/// `error_wire(...)` (length-prefixed header, then body).
+/// `error_wire(...)` (length-prefixed header, then body).  The outcome is
+/// reported inside the dispatch span, so a sink that stops during the body
+/// records `499` like every other streamed response.
 fn pre_header_error<H, F>(
+    delivery: Delivery,
+    on_header: &mut H,
+    on_chunk: &mut F,
+    wire: &[u8],
+) -> StreamOutcome
+where
+    H: FnMut(&[u8]),
+    F: FnMut(&[u8]) -> ControlFlow<()>,
+{
+    reported(deliver_pre_header_error(
+        delivery, on_header, on_chunk, wire,
+    ))
+}
+
+/// [`pre_header_error`] without the span report, for
+/// [`finish_prefetched_422`]: its `Err` outcome is returned through
+/// [`emit_header_then_stream_body`], whose caller reports it.
+fn deliver_pre_header_error<H, F>(
     delivery: Delivery,
     on_header: &mut H,
     on_chunk: &mut F,
