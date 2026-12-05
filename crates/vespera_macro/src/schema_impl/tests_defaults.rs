@@ -532,7 +532,8 @@ fn crate_path_associated_default_fn_resolves() {
 /// not the struct's own (`Self::limit` names the trait impl's fn, which has
 /// no readable default: `n` documents none). `level` has an inherent fn on
 /// the struct (`impl self::Page`) next to the other type's, which must not
-/// make it ambiguous; `plain` is a plain `impl Page` fn.
+/// make it ambiguous; `plain` is a plain `impl Page` fn, beside a trait
+/// object's and a longer path's `plain`, neither of which is the struct.
 const SAME_NAMED_OWNER: &str = r#"
 mod m {
     pub mod other { pub struct Page; }
@@ -546,6 +547,8 @@ mod m {
     impl other::Page { pub fn limit() -> u32 { 9 } pub fn level() -> u32 { 9 } }
     impl self::Page { pub fn level() -> u32 { 7 } }
     impl Page { pub fn plain() -> u32 { 4 } }
+    impl dyn Lim { pub fn plain() -> u32 { 1 } }
+    impl crate::m::other::Page { pub fn plain() -> u32 { 3 } }
 }
 "#;
 
