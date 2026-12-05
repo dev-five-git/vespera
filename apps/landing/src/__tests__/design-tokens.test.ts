@@ -30,189 +30,151 @@ function tokensInText(text: string): string[] {
   return [...text.matchAll(TOKEN)].map((match) => match[1])
 }
 
-// A JSX frame stack for .tsx sources. `code` is JavaScript (its `depth` counts
-// the braces opened inside it), `tag` is the inside of an opening tag, and
-// `children` is JSX text between a tag and its closing tag, where quotes,
-// `//` and `/*` are plain text rather than string or comment delimiters.
-type Frame = { k: 'code'; depth: number } | { k: 'tag' } | { k: 'children' }
-
-// `<` starts a JSX tag (or fragment) when a letter or `>` follows it and the
-// character before it cannot end an identifier or call, so `useState<string>`
-// (a generic) is not mistaken for a tag.
-// A TSX generic arrow (`<T,>(x: T) => x`, `<T extends object>(x: T) => x`) is
-// a type parameter list, not a tag: its `>` would otherwise open JSX children
-// and hide the quoted strings after it. It needs a top-level comma or
-// `extends` before its closing `>` (TSX requires one), and a `(` right after
-// it. Bounds may nest generics (`<T extends Array<number>>`) and arrows
-// (`=>`); a quote, brace or `=` default at the top level means a tag.
-function isGenericArrowParams(source: string, i: number): boolean {
-  if (!/[A-Za-z_$]/.test(source[i + 1] ?? '')) return false
-  let depth = 0
-  let typeParams = false
-  for (let j = i; j < Math.min(source.length, i + 300); j++) {
-    const c = source[j]
-    if (c === '<') depth++
-    else if (c === '>' && source[j - 1] !== '=') {
-      depth--
-      if (depth === 0) return typeParams && /^\s*\(/.test(source.slice(j + 1))
-    } else if (depth === 1) {
-      if (/["'`{}\n]/.test(c) || (c === '=' && source[j + 1] !== '>')) {
-        return false
-      }
-      typeParams ||= c === ',' || /^\sextends\s/.test(source.slice(j - 1))
-    }
-  }
-  return false
+// A .ts/.tsx source is first run through Bun's own parser, which strips types,
+// generics and JSX syntax, so no TypeScript or JSX syntax is guessed at here
+// (`<T extends { id: string }>(x: T) => x` is a type parameter list, `<p>` an
+// element). What is left is JavaScript, whose string literals are the source's
+// string literals. JSX text children become string literals too, so a `$name`
+// written as JSX prose is checked. `deadCodeElimination: false` keeps a bare
+// JSX expression statement, which Bun would otherwise drop as pure.
+function transpiled(file: string, source: string): string {
+  return new Bun.Transpiler({
+    loader: file.endsWith('.tsx') ? 'tsx' : 'ts',
+    deadCodeElimination: false,
+    treeShaking: false,
+  }).transformSync(source)
 }
 
-function startsJsxTag(source: string, i: number): boolean {
-  const next = source[i + 1] ?? ''
-  if (!/[A-Za-z>]/.test(next)) return false
-  if (isGenericArrowParams(source, i)) return false
-  return i === 0 || !/[\w$)\]]/.test(source[i - 1])
+// After one of these tokens (or `return` and friends), a `/` starts a regex
+// literal rather than a division, so a quote inside it is not a string.
+const REGEX_AFTER =
+  /^(?:[(,=:[!&|?{};]|return|typeof|case|throw|void|delete|in|of|yield|await)$/
+
+function regexAllowed(last: string): boolean {
+  return last === '' || REGEX_AFTER.test(last)
 }
 
-// The body of a quoted literal starting at `i`, and the index after its closing
-// quote. A code string cannot span lines, so an unmatched quote ends there; a
-// JSX attribute value may.
-function quoted(
-  source: string,
-  i: number,
-  multiline: boolean,
-): { text: string; end: number } {
-  const q = source[i]
+// The body of a quoted literal starting at `i`, and the index after its
+// closing quote. A string cannot span lines, so an unmatched quote ends there.
+function quoted(js: string, i: number): { text: string; end: number } {
+  const q = js[i]
   let j = i + 1
-  while (
-    j < source.length &&
-    source[j] !== q &&
-    (multiline || source[j] !== '\n')
-  ) {
-    j += source[j] === '\\' ? 2 : 1
+  while (j < js.length && js[j] !== q && js[j] !== '\n') {
+    j += js[j] === '\\' ? 2 : 1
   }
-  return { text: source.slice(i + 1, j), end: j + 1 }
+  return { text: js.slice(i + 1, j), end: j + 1 }
 }
 
-// The text of a template literal starting at `i`, with each `${...}` blanked
-// out (it is code), and the index after its closing backtick.
-function template(source: string, i: number): { text: string; end: number } {
+// The index after the regex literal starting at `i`. A `/` inside a `[...]`
+// class does not close it, and an unterminated one ends at its line.
+function regexEnd(js: string, i: number): number {
+  let inClass = false
+  let j = i + 1
+  while (j < js.length && js[j] !== '\n') {
+    const c = js[j]
+    if (c === '\\') j++
+    else if (inClass) {
+      if (c === ']') inClass = false
+    } else if (c === '[') inClass = true
+    else if (c === '/') return j + 1
+    j++
+  }
+  return j
+}
+
+// The text of a template literal starting at `i`, and the index after its
+// closing backtick. Each `${...}` is code: it is scanned into `literals` and
+// blanked out of the text.
+function template(
+  js: string,
+  i: number,
+  literals: string[],
+): { text: string; end: number } {
   let text = ''
   let j = i + 1
-  while (j < source.length && source[j] !== '`') {
-    if (source[j] === '\\') {
-      text += source.slice(j, j + 2)
+  while (j < js.length && js[j] !== '`') {
+    if (js[j] === '\\') {
+      text += js.slice(j, j + 2)
       j += 2
-    } else if (source[j] === '$' && source[j + 1] === '{') {
-      let depth = 1
-      j += 2
-      while (j < source.length && depth > 0) {
-        if (source[j] === '{') depth++
-        else if (source[j] === '}') depth--
-        j++
-      }
+    } else if (js[j] === '$' && js[j + 1] === '{') {
+      j = scanCode(js, j + 2, true, literals)
       text += ' '
     } else {
-      text += source[j]
+      text += js[j]
       j++
     }
   }
   return { text, end: j + 1 }
 }
 
-// The text of every string literal ('...', "...", `...`) in a .ts/.tsx source.
-// Comments are skipped, and a template's `${...}` interpolation is code, so it
-// is blanked out. A `$name` identifier (`const $el`) or one in a comment is
-// therefore not a token, while one inside a string is. In a .tsx source, JSX
-// text is skipped (an apostrophe or `//` there is prose), while the quoted
-// attribute values of a tag and the strings of a `{...}` expression are kept.
-function stringLiterals(source: string, jsx: boolean): string[] {
-  const literals: string[] = []
-  const frames: Frame[] = [{ k: 'code', depth: 0 }]
-  let i = 0
-  while (i < source.length) {
-    const top = frames[frames.length - 1]
-    const c = source[i]
-    const next = source[i + 1]
-    if (top.k === 'tag') {
-      if (c === '"' || c === "'") {
-        const s = quoted(source, i, true)
-        literals.push(s.text)
-        i = s.end
-      } else if (c === '{') {
-        frames.push({ k: 'code', depth: 0 })
-        i++
-      } else if (c === '/' && next === '>') {
-        frames.pop()
-        i += 2
-      } else if (c === '>') {
-        frames.pop()
-        frames.push({ k: 'children' })
-        i++
-      } else {
-        i++
-      }
-    } else if (top.k === 'children') {
-      if (c === '<' && next === '/') {
-        const end = source.indexOf('>', i)
-        i = end === -1 ? source.length : end + 1
-        if (frames.length > 1) frames.pop()
-      } else if (c === '<' && /[A-Za-z>]/.test(next ?? '')) {
-        if (next === '>') {
-          frames.push({ k: 'children' })
-          i += 2
-        } else {
-          frames.push({ k: 'tag' })
-          i++
-        }
-      } else if (c === '{') {
-        frames.push({ k: 'code', depth: 0 })
-        i++
-      } else {
-        i++
-      }
+// Scans JavaScript from `start`, pushing the text of every string and template
+// literal into `literals`. Comments are skipped. With `inTemplate`, it stops
+// after the `}` closing a `${` and returns the index after it; otherwise it
+// returns the source length.
+function scanCode(
+  js: string,
+  start: number,
+  inTemplate: boolean,
+  literals: string[],
+): number {
+  let depth = 0
+  // The previous significant token: a punctuator, `literal`, or a word.
+  let last = ''
+  let i = start
+  while (i < js.length) {
+    const c = js[i]
+    const next = js[i + 1]
+    if (/\s/.test(c)) {
+      i++
     } else if (c === '/' && next === '/') {
-      const end = source.indexOf('\n', i)
-      i = end === -1 ? source.length : end
+      const end = js.indexOf('\n', i)
+      i = end === -1 ? js.length : end
     } else if (c === '/' && next === '*') {
-      const end = source.indexOf('*/', i + 2)
-      i = end === -1 ? source.length : end + 2
+      const end = js.indexOf('*/', i + 2)
+      i = end === -1 ? js.length : end + 2
     } else if (c === '"' || c === "'") {
-      const s = quoted(source, i, false)
+      const s = quoted(js, i)
       literals.push(s.text)
       i = s.end
+      last = 'literal'
     } else if (c === '`') {
-      const t = template(source, i)
+      const t = template(js, i, literals)
       literals.push(t.text)
       i = t.end
-    } else if (jsx && c === '<' && startsJsxTag(source, i)) {
-      if (next === '>') {
-        frames.push({ k: 'children' })
-        i += 2
-      } else {
-        frames.push({ k: 'tag' })
-        i++
-      }
+      last = 'literal'
+    } else if (c === '/' && regexAllowed(last)) {
+      i = regexEnd(js, i)
+      last = 'literal'
     } else if (c === '{') {
-      top.depth++
+      depth++
       i++
+      last = c
     } else if (c === '}') {
-      if (top.depth === 0) {
-        if (frames.length > 1) frames.pop()
-      } else {
-        top.depth--
-      }
+      if (inTemplate && depth === 0) return i + 1
+      depth = Math.max(0, depth - 1)
       i++
+      last = c
+    } else if (/[\w$]/.test(c)) {
+      let j = i
+      while (j < js.length && /[\w$]/.test(js[j])) j++
+      last = js.slice(i, j)
+      i = j
     } else {
       i++
+      last = c
     }
   }
-  return literals
+  return js.length
 }
 
 // Tokens referenced by a .ts/.tsx source: every `$name` inside a string or
-// template literal, including one inside a composite value such as
-// `"solid 1px $border"`.
+// template literal of the transpiled source, including one inside a composite
+// value such as `"solid 1px $border"`. A `$name` identifier (`const $el`) or
+// one in a comment is not a token.
 function codeTokens(file: string, source: string): string[] {
-  return stringLiterals(source, file.endsWith('.tsx')).flatMap(tokensInText)
+  const literals: string[] = []
+  scanCode(transpiled(file, source), 0, false, literals)
+  return literals.flatMap(tokensInText)
 }
 
 // The text of each `<Tag ...>` in an .mdx source. A tag ends at the first `>`
@@ -353,26 +315,37 @@ describe('design tokens', () => {
 
   it('does not end JSX text at a // inside it', () => {
     expect(
-      undefinedTokens('page.tsx', '<p>See https://x</p><Text bg="$boder" />'),
+      undefinedTokens(
+        'page.tsx',
+        '<>\n  <p>See https://x</p>\n  <Text bg="$boder" />\n</>',
+      ),
     ).toEqual(['boder'])
   })
 
-  it('does not treat a generic arrow as a JSX tag', () => {
-    const generic = ['const id = <T,>(x: T) => x', "const v = '$boder'"].join(
-      '\n',
-    )
-    expect(undefinedTokens('page.tsx', generic)).toEqual(['boder'])
-    const bounded = [
-      'const id = <T extends object>(x: T) => x',
-      "const v = '$boder'",
-    ].join('\n')
-    expect(undefinedTokens('page.tsx', bounded)).toEqual(['boder'])
-    const nested = [
-      'const f = <T extends Array<number>>(x: T) => x',
+  it.each([
+    ['a comma', 'const id = <T,>(x: T) => x'],
+    [
+      'an object-literal bound',
+      'const f = <T extends { id: string }>(x: T) => x',
+    ],
+    [
+      'a string-literal bound',
+      "const f = <K extends 'light' | 'dark'>(x: K) => x",
+    ],
+    [
+      'a newline in the type parameters',
+      'const f = <T\n  extends object>(x: T) => x',
+    ],
+    ['a plain bound', 'const f = <T extends object>(x: T) => x'],
+    ['a generic bound', 'const f = <T extends Array<number>>(x: T) => x'],
+    [
+      'an arrow bound with a comma',
       'const g = <F extends () => void,>(f: F) => f',
-      "const v = '$boder'",
-    ].join('\n')
-    expect(undefinedTokens('page.tsx', nested)).toEqual(['boder'])
+    ],
+  ])('does not treat a generic arrow with %s as a JSX tag', (_name, head) => {
+    expect(
+      undefinedTokens('page.tsx', [head, "const v = '$boder'"].join('\n')),
+    ).toEqual(['boder'])
   })
 
   it('still reads a JSX tag whose text starts with a parenthesis', () => {
@@ -381,9 +354,24 @@ describe('design tokens', () => {
     ).toEqual(['boder'])
   })
 
-  it('does not open a string at an apostrophe in JSX prose', () => {
-    const tsx = ["<p>It's $notAToken here</p>", "const v = '$boder'"].join('\n')
+  it('does not let an apostrophe in JSX prose hide a later string', () => {
+    const tsx = ["<p>It's plain prose</p>", "const v = '$boder'"].join('\n')
     expect(undefinedTokens('page.tsx', tsx)).toEqual(['boder'])
+  })
+
+  it('checks a $name written as JSX prose', () => {
+    expect(undefinedTokens('page.tsx', '<p>Use $boder here</p>')).toEqual([
+      'boder',
+    ])
+  })
+
+  it('does not let a quote inside a regex literal hide a later string', () => {
+    const source = [
+      'const r = /[\'"]/g',
+      'const h = a / b / c',
+      "const v = '$boder'",
+    ].join('\n')
+    expect(undefinedTokens('page.tsx', source)).toEqual(['boder'])
   })
 
   it('still checks strings inside a JSX expression and a generic call', () => {
