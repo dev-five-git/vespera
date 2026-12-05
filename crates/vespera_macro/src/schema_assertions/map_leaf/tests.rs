@@ -41,7 +41,7 @@ fn crate_aliases_of(src: &str) -> Vec<(String, String)> {
     let file: syn::File = syn::parse_str(src).expect("valid file");
     let mut collector = UseCollector::default();
     collector.visit_file(&file);
-    collector.crate_aliases(&[])
+    collector.crate_aliases(None)
 }
 
 #[rstest]
@@ -228,7 +228,7 @@ fn bare_map_is_exempt_only_when_the_file_imports_it() {
 #[test]
 fn bare_imports_read_no_file_without_a_call_site() {
     // Unit tests have no call-site file, so no import is found.
-    let bare = bare_imports("Page");
+    let bare = bare_imports(DeriveSite::named("Page"));
     assert!(!bare.map && !bare.json_value);
 }
 
@@ -380,7 +380,7 @@ fn memoized_crate_aliases_notice_an_edit_that_keeps_the_mtime() {
 #[test]
 fn crate_alias_import_reads_no_file_without_a_call_site() {
     // Unit tests have no call-site file, so no alias is found.
-    assert!(crate_alias_import(&HashSet::new(), "Page").is_empty());
+    assert!(crate_alias_import(&HashSet::new(), DeriveSite::named("Page")).is_empty());
 }
 
 /// A generic parameter named like an alias shadows it, and only that alias
@@ -440,7 +440,7 @@ fn import_of_map_from_serde_json(#[case] src: &str, #[case] imports: bool) {
     let file: syn::File = syn::parse_str(src).expect("valid file");
     let mut collector = UseCollector::default();
     collector.visit_file(&file);
-    assert_eq!(collector.imports_serde_json_map(&[]), imports, "{src}");
+    assert_eq!(collector.imports_serde_json_map(None), imports, "{src}");
 }
 
 /// The call-site file's crate aliases are read from the same file (the
@@ -545,8 +545,8 @@ fn bare_serde_json_map_import_is_read_only_in_its_module() {
         "mod db { use serde_json::Map; }\nmod models { pub struct Page { pub m: Map } }\n",
     )
     .unwrap();
-    assert!(!bare_names_at(Some(&file), Some("Page")).map);
+    assert!(!bare_names_at(Some(&file), Some(&DeriveSite::named("Page"))).map);
     // A derive the file does not declare sees the whole file (the fallback).
-    assert!(bare_names_at(Some(&file), Some("Missing")).map);
+    assert!(bare_names_at(Some(&file), Some(&DeriveSite::named("Missing"))).map);
     assert!(bare_names_at(Some(&file), None).map);
 }

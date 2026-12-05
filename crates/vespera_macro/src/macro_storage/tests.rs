@@ -424,6 +424,30 @@ mod b { macro_rules! sweep_gen { () => { def_sweep() } } }",
     assert!(kept.is_empty(), "{kept:?}");
 }
 
+/// R99-S-3: a `macro_rules!` body in `b` that invokes a macro naming `sweep`
+/// (`mk!` expanding to `job!(sweep)`) generates `b::sweep`, so the entry of `b`
+/// is the macro's output and stays, while the one textual `fn sweep` is in `a`.
+#[test]
+fn ide_macro_rules_body_invoking_a_macro_that_names_the_fn_keeps_the_entry() {
+    let (_temp, path) = write_source(
+        "ide_macro_invoke_body.rs",
+        "mod a { pub async fn sweep() {} }
+mod b { pub fn helper() {} macro_rules! mk { () => { job!(sweep); } } mk!(); }",
+    );
+    let _ide = test_ide::force();
+    register(
+        &TEST_STORAGE,
+        located("sweep", &path, Some("b"), "generated-b"),
+    );
+    let items = current_crate_items(&TEST_STORAGE);
+    let kept: Vec<&str> = retain_declared(items.as_slice())
+        .iter()
+        .filter(|found| found.fn_name == "sweep")
+        .map(|found| found.payload)
+        .collect();
+    assert_eq!(kept, vec!["generated-b"]);
+}
+
 /// `mod b { job!(sweep); }` generates `b::sweep` while the one textual
 /// `fn sweep` sits in `a`: both known entries stay in the IDE, the `b` one
 /// is the macro's output, not a stale view (R58-MR2-2).

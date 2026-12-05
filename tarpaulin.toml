@@ -4,3 +4,8 @@
 # but never runs them, so they only ever contribute 0%-covered lines to the
 # report. Excluding them keeps the number a statement about shipped code.
 exclude-files = ["*benches*"]
+# Tarpaulin's default 60 s per-binary response timeout is too tight: the
+# instrumented vespera_macro unit binary (~8500 tests) takes 40-60+ s on CI
+# runners, so a slow runner aborted the run with "Timed out waiting for test
+# response".
+timeout = "300s"
