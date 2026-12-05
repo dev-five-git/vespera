@@ -17,6 +17,7 @@ mod nested;
 mod refusal;
 mod std_names;
 mod type_default;
+mod value_fallback;
 pub use std_names::is_std_resolved;
 pub use type_default::get_type_default;
 
@@ -397,7 +398,7 @@ impl TypeResolver<'_> {
             PathArguments::None => TokenStream::new(),
             PathArguments::AngleBracketed(angle) => {
                 let items = angle.args.iter().map(|arg| match arg {
-                    GenericArgument::Type(inner) => self.ty(inner),
+                    GenericArgument::Type(inner) => self.generic_arg(inner),
                     // A const argument (`Digest<{ HASH_LEN }>`) is re-rooted
                     // like an array length (R20-S4-L3, round 20).
                     GenericArgument::Const(expr) => self.array_len(expr),
@@ -432,9 +433,15 @@ impl TypeResolver<'_> {
     }
 
     fn path(&self, path: &syn::Path) -> Option<TokenStream> {
+        self.path_as(path, false)
+    }
+
+    /// [`Self::path`]; `const_arg` marks a generic argument, whose bare name
+    /// may be a const (see [`Self::single`]).
+    fn path_as(&self, path: &syn::Path, const_arg: bool) -> Option<TokenStream> {
         let last = path.segments.last()?;
         if path.leading_colon.is_none() && path.segments.len() == 1 {
-            return Some(self.single(last));
+            return Some(self.single(last, const_arg));
         }
         let name = strip_raw(&last.ident);
         if SEA_ORM_PATH_ALIASES.contains(&name.as_str())
@@ -502,26 +509,7 @@ impl TypeResolver<'_> {
         Some(render_segments(&segments))
     }
 
-    /// A single name the type namespace leaves unresolved, judged in the value
-    /// namespace: a crate-internal glob supplies it there (R95-SM4-1). `None`
-    /// when the value namespace does not resolve it either.
-    fn value_name(
-        &self,
-        name: &str,
-        ident: &syn::Ident,
-        args: &TokenStream,
-    ) -> Option<TokenStream> {
-        let Resolved::Path(path) = resolve_value_name(&[name.to_string()], self.module) else {
-            return None;
-        };
-        let refusal = refuse_unreadable(ident, &path, Namespace::Value, self.call_site.as_deref());
-        Some(refusal.unwrap_or_else(|| {
-            let path = path_tokens(&path);
-            quote! { #path #args }
-        }))
-    }
-
-    fn single(&self, segment: &syn::PathSegment) -> TokenStream {
+    fn single(&self, segment: &syn::PathSegment, const_arg: bool) -> TokenStream {
         let name = strip_raw(&segment.ident);
         let ident = &segment.ident;
         let args = self.args(&segment.arguments);
@@ -558,8 +546,10 @@ impl TypeResolver<'_> {
             return quote! { #path #args };
         }
         // A const generic argument (`Digest<HASH_LEN>`) is a value: judged in the
-        // value namespace before the fallbacks below (R95-SM4-1).
-        if let Some(value) = self.value_name(&name, ident, &args) {
+        // value namespace before the fallbacks below (R95-SM4-1). A field's type
+        // is never a value, so a glob's const cannot shadow its external glob's
+        // type (R97-SM4-L1).
+        if const_arg && let Some(value) = self.value_name(&name, ident, &args) {
             return value;
         }
         let sea_orm_scope = self.scope.is_some_and(ModuleScope::has_sea_orm_glob);

@@ -118,10 +118,25 @@ fn associated_fn(items: &[syn::Item], owner: &str, fn_name: &str) -> Found {
     })
 }
 
-/// `self_ty` is the type `owner` (`impl Owner` / `impl<T> Owner<T>`).
+/// `self_ty` is the type `owner` (`impl Owner` / `impl<T> Owner<T>` /
+/// `impl self::Owner`). Another type that only shares the last segment
+/// (`impl other::Owner`) is not the owner (R97-SM0-L1).
 fn impl_owner_is(self_ty: &syn::Type, owner: &str) -> bool {
-    matches!(self_ty, syn::Type::Path(path) if path.qself.is_none()
-        && path.path.segments.last().is_some_and(|s| ident_name(&s.ident) == owner))
+    let syn::Type::Path(path) = self_ty else {
+        return false;
+    };
+    let names: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|s| ident_name(&s.ident))
+        .collect();
+    path.qself.is_none()
+        && match names.as_slice() {
+            [name] => name == owner,
+            [root, name] => root == "self" && name == owner,
+            _ => false,
+        }
 }
 
 /// The value a std default function returns for a field of type `ty`:
