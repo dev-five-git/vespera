@@ -572,9 +572,13 @@ pub struct ModuleScope {
     /// its scope, so a name re-exported through it is not followed there
     /// (R87-SM3-B3-L1).
     glob_read_scopes: Vec<Option<Vec<String>>>,
-    /// Each type / module / import's readable scope (`visibility.rs`): `None`
-    /// for a `pub` item.
+    /// Each type / module item's readable scope (`visibility.rs`): `None` for a
+    /// `pub` item. An import keeps its own in `import_read_scopes`.
     read_scopes: HashMap<String, Option<Vec<String>>>,
+    /// Each import's readable scope, index-aligned with `imports[name]`: a name
+    /// imported in two namespaces (a `pub` fn beside a private struct) reads
+    /// each namespace at its own import's visibility (R98-SM3-L1).
+    import_read_scopes: HashMap<String, Vec<Option<Vec<String>>>>,
     /// The same for the value namespace (`fn` / `const` / `static`): a name
     /// there never decides a module or type segment of the same name
     /// (R69-SM3-L1).
@@ -642,10 +646,12 @@ impl ModuleScope {
             for (key, paths) in added {
                 // A private import is not nameable from outside its module
                 // either (`crate::models::Status` through `use enums::Status;`).
+                let read_scope = visibility::read_scope(vis, module_path);
                 scope
-                    .read_scopes
+                    .import_read_scopes
                     .entry(key.clone())
-                    .or_insert_with(|| visibility::read_scope(vis, module_path));
+                    .or_default()
+                    .extend(std::iter::repeat_n(read_scope, paths.len()));
                 scope.imports.entry(key).or_default().extend(paths);
             }
         }
@@ -985,3 +991,5 @@ mod tests_round72;
 mod tests_round87;
 #[cfg(test)]
 mod tests_round92;
+#[cfg(test)]
+mod tests_round98;

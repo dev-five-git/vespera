@@ -40,33 +40,47 @@ fn generate_with(args: &str, dsl: &str) -> Result<String, String> {
 
 /// R68-SM2-L1: with the feature off no `code` field is emitted (the removed
 /// twin is not one, the live twin is dropped), so naming it is refused; with
-/// the feature on the emitted `code` is renamed / picked as usual.
+/// the feature on the emitted `code` is renamed / picked as usual. R98-SM2-LT1:
+/// the refusal names the field, the parameter and the reason, so an unrelated
+/// refusal cannot pass.
 #[rstest::rstest]
 #[case::rename_of_dropped_name_refused(
     FEATURE_OFF,
     r#"Dto from Src, omit_default, rename = [("code", "c")]"#,
-    false
+    Some(
+        "`rename` names field `code`, which this type does not include: `omit_default` drops it (a SeaORM default / primary key)"
+    )
 )]
 #[case::pick_of_dropped_name_refused(
     FEATURE_OFF,
     r#"Dto from Src, omit_default, pick = ["code"]"#,
-    false
+    Some(
+        "`pick` names field `code`, which this type does not include: `omit_default` drops it (a SeaORM default / primary key)"
+    )
 )]
 #[case::rename_of_kept_name_accepted(
     FEATURE_ON,
     r#"Dto from Src, omit_default, rename = [("code", "c")]"#,
-    true
+    None
 )]
 #[case::pick_of_kept_name_accepted(
     FEATURE_ON,
     r#"Dto from Src, omit_default, pick = ["code"]"#,
-    true
+    None
 )]
 fn cfg_removed_twin_does_not_keep_a_dropped_name(
     #[case] args: &str,
     #[case] dsl: &str,
-    #[case] accepted: bool,
+    #[case] refusal: Option<&str>,
 ) {
     let result = generate_with(args, dsl);
-    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    match refusal {
+        Some(message) => {
+            assert!(
+                result.as_ref().is_err_and(|err| err.contains(message)),
+                "{result:?}"
+            );
+        }
+        None => assert!(result.is_ok(), "{result:?}"),
+    }
 }

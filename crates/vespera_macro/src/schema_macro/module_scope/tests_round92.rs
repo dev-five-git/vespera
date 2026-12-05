@@ -11,7 +11,9 @@ use super::*;
 
 /// A temp crate: `files` are written below `src/`, `CARGO_MANIFEST_DIR` points
 /// at it for the returned guard's lifetime.
-fn temp_crate(files: &[(&str, &str)]) -> (TempDir, crate::env_access::test_env::EnvGuard) {
+pub(super) fn temp_crate(
+    files: &[(&str, &str)],
+) -> (TempDir, crate::env_access::test_env::EnvGuard) {
     let dir = TempDir::new().unwrap();
     for (path, content) in files {
         let path = dir.path().join("src").join(path);
@@ -23,7 +25,7 @@ fn temp_crate(files: &[(&str, &str)]) -> (TempDir, crate::env_access::test_env::
     (dir, guard)
 }
 
-fn segs(path: &str) -> Vec<String> {
+pub(super) fn segs(path: &str) -> Vec<String> {
     path.split("::").map(str::to_string).collect()
 }
 
