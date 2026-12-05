@@ -244,11 +244,13 @@ fn inward_f32(value: f32, bound: f64, lower: bool) -> f32 {
 
 impl RangeBound for f32 {
     type Literal = i128;
-    fn admits_min(_bound: f64) -> bool {
-        true
+    // A bound past the finite `f32` range saturates to an infinity in
+    // `min` / `max`, which would reject every value with "lower than inf".
+    fn admits_min(bound: f64) -> bool {
+        bound <= f64::from(Self::MAX)
     }
-    fn admits_max(_bound: f64) -> bool {
-        true
+    fn admits_max(bound: f64) -> bool {
+        bound >= f64::from(Self::MIN)
     }
     #[allow(clippy::cast_precision_loss)]
     fn exact(literal: i128) -> Self {
@@ -304,7 +306,11 @@ mod tests {
             18_446_744_073_709_551_615.5
         ));
         assert!(<f64 as RangeBound>::admits_min(1e300) && <f64 as RangeBound>::admits_max(-1e300));
-        assert!(<f32 as RangeBound>::admits_min(1e300) && <f32 as RangeBound>::admits_max(-1e300));
+        assert!(!<f32 as RangeBound>::admits_min(1e300));
+        assert!(!<f32 as RangeBound>::admits_max(-1e300));
+        assert!(<f32 as RangeBound>::admits_min(1.0) && <f32 as RangeBound>::admits_max(-1.0));
+        assert!(<f32 as RangeBound>::admits_min(f64::from(f32::MAX)));
+        assert!(<f32 as RangeBound>::admits_max(f64::from(f32::MIN)));
         assert!(super::range_unsatisfiable(&0u8, Some(1.5), Some(2.5)).is_none());
         // `2.5..2.7` holds no `u32` (`3..=2` once rounded) but holds the `f64` 2.6.
         assert!(super::range_inverted(&0u32, 2.5, 2.7).is_some());

@@ -217,3 +217,37 @@ fn float_alias_literal_past_2_pow_53_admits_the_documented_bound() {
         "past the documented minimum"
     );
 }
+
+#[derive(Schema, serde::Deserialize)]
+#[allow(dead_code)]
+struct F32Unreachable {
+    // Past the finite `f32` range: no `f32` satisfies either bound.
+    #[schema(value_type = f32, minimum = 1e300)]
+    huge_min: f32Alias,
+    #[schema(value_type = f32, maximum = -1e300)]
+    huge_max: f32Alias,
+}
+
+/// A float alias bound past the finite `f32` range is reported as the
+/// unsatisfiable range, not as a saturated `inf` bound that rejects every
+/// value with "lower than inf".
+#[test]
+fn f32_alias_bounds_past_the_finite_range_report_unsatisfiable() {
+    let report = F32Unreachable {
+        huge_min: 0.0,
+        huge_max: 0.0,
+    }
+    .validate()
+    .unwrap_err();
+    let messages: Vec<String> = report
+        .iter()
+        .map(|(path, e)| format!("{path}: {e}"))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            format!("huge_min: lower than {}", 1e300_f64),
+            format!("huge_max: greater than {}", -1e300_f64),
+        ]
+    );
+}

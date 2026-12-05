@@ -606,6 +606,7 @@ fn post_header_body_error_is_an_error_event_inside_the_span(#[case] mode: &str) 
 
 #[test]
 fn error_wire_events_by_status_outside_a_dispatch() {
+    let _guard = setup();
     let capture = Capture::default();
     capture.run(|| {
         // A host span with a `status` field is never written to.
