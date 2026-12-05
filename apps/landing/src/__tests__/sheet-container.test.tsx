@@ -92,6 +92,40 @@ describe('ContainerAnimator body scroll lock', () => {
   })
 })
 
+describe('ContainerAnimator scroll lock across sheets', () => {
+  // Two sheets, one state update: the opening sheet comes first in the tree so
+  // its setup runs before the closing sheet's effects.
+  function Sheets({ route }: { route: 'a' | 'b' | null }) {
+    return (
+      <>
+        <ContainerAnimator isOpen={route === 'b'} setIsOpen={() => {}}>
+          <p>b</p>
+        </ContainerAnimator>
+        <ContainerAnimator isOpen={route === 'a'} setIsOpen={() => {}}>
+          <p>a</p>
+        </ContainerAnimator>
+      </>
+    )
+  }
+
+  it('keeps the page locked when one sheet closes as another opens in the same commit', () => {
+    const { rerender } = render(<Sheets route="a" />)
+    expect(document.body.style.overflow).toBe('hidden')
+
+    rerender(<Sheets route="b" />)
+    expect(document.body.style.overflow).toBe('hidden')
+  })
+
+  it('releases the page scroll once every sheet has closed', () => {
+    const { rerender } = render(<Sheets route="a" />)
+    rerender(<Sheets route="b" />)
+    expect(document.body.style.overflow).toBe('hidden')
+
+    rerender(<Sheets route={null} />)
+    expect(document.body.style.overflow).toBe('')
+  })
+})
+
 describe('ContainerAnimator animation end', () => {
   it('ignores an animationend bubbling up from a descendant', () => {
     const { getByLabelText, queryByLabelText, rerender } = render(

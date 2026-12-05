@@ -119,13 +119,15 @@ export function ContainerAnimator({
     }
   }, [isOpen])
 
+  // Only the open effect touches the page scroll. Its cleanup (close, or unmount
+  // while open) releases the lock; React runs every cleanup of a commit before
+  // any setup, so a sheet opening in the same commit (a route switch from one
+  // sheet to another) sets the lock after it is released. A closed branch that
+  // also removed the lock would run after that setup and unlock the page under
+  // the open sheet.
   useEffect(() => {
-    if (!isOpen) {
-      document.body.style.removeProperty('overflow')
-      return
-    }
+    if (!isOpen) return
     document.body.style.setProperty('overflow', 'hidden')
-    // Unmounting while open must not leave the page scroll locked.
     return () => {
       document.body.style.removeProperty('overflow')
     }
