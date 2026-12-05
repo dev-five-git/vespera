@@ -794,6 +794,23 @@ fn request_schema_refuses_a_required_key_serde_never_gives() {
     assert!(accepts(&optional, &shadow_body, &components), "{optional}");
 }
 
+/// The request-view schema of one struct or enum declaration `src`.
+fn render_struct_or_enum(
+    src: &str,
+    known: &HashSet<String>,
+    definitions: &HashMap<String, String>,
+) -> serde_json::Value {
+    let item: syn::Item = syn::parse_str(src).unwrap();
+    let schema = with_request_view(|| match &item {
+        syn::Item::Struct(item) => parse_struct_to_schema(item, known, definitions),
+        syn::Item::Enum(item) => {
+            crate::parser::schema::enum_schema::parse_enum_to_schema(item, known, definitions)
+        }
+        _ => unreachable!("only structs and enums are defined here"),
+    });
+    serde_json::to_value(schema).unwrap()
+}
+
 /// R87-P3-M1 and R87-P3-L1 as bodies. A key an own field pins, or an earlier
 /// externally tagged enum lists, is merged into the object instead of referenced,
 /// so the request schema accepts exactly the bodies serde accepts (serde's side is
@@ -819,22 +836,14 @@ fn request_schema_matches_serde_for_a_key_an_own_field_or_enum_takes() {
     ] {
         definitions.insert(name.to_string(), def.to_string());
     }
+    // `Audit` is the flattened target of `MetaTag`: its component must exist,
+    // or `accepts` refuses every `MetaTag` body for a missing `$ref`.
     let names = [
-        "KindNum", "KindOpt", "TagExt", "MetaOpt", "MetaU8", "MetaTag",
+        "Audit", "KindNum", "KindOpt", "TagExt", "MetaOpt", "MetaU8", "MetaTag",
     ];
     let mut known = known();
     known.extend(names.map(str::to_string));
-    let render = |src: &str| -> serde_json::Value {
-        let item: syn::Item = syn::parse_str(src).unwrap();
-        let schema = with_request_view(|| match &item {
-            syn::Item::Struct(item) => parse_struct_to_schema(item, &known, &definitions),
-            syn::Item::Enum(item) => {
-                crate::parser::schema::enum_schema::parse_enum_to_schema(item, &known, &definitions)
-            }
-            _ => unreachable!("only structs and enums are defined here"),
-        });
-        serde_json::to_value(schema).unwrap()
-    };
+    let render = |src: &str| render_struct_or_enum(src, &known, &definitions);
     let components: HashMap<String, serde_json::Value> = names
         .into_iter()
         .map(|name| (name.to_string(), render(&definitions[name])))
@@ -884,6 +893,18 @@ fn request_schema_matches_serde_for_a_key_an_own_field_or_enum_takes() {
         (
             "#[serde(deny_unknown_fields)] struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }",
             serde_json::json!({"tag": 5}),
+            false,
+        ),
+        // Controls: `by` satisfies `Audit`, so only the enum's `tag` rule can
+        // refuse these bodies (serde: the enum takes `tag`, `MetaTag` then misses it).
+        (
+            "struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }",
+            serde_json::json!({"tag": 5, "by": "x"}),
+            false,
+        ),
+        (
+            "#[serde(deny_unknown_fields)] struct Own { #[serde(flatten)] e: TagExt, #[serde(flatten)] m: MetaTag }",
+            serde_json::json!({"tag": 5, "by": "x"}),
             false,
         ),
     ];
