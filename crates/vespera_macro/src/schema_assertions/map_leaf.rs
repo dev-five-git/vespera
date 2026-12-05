@@ -8,13 +8,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use proc_macro2::LineColumn;
-use syn::punctuated::Punctuated;
+use syn::Type;
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
-use syn::{Token, Type};
 
 use crate::parser::schema::rewrite_attribute_types;
-use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
+use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
+use crate::schema_macro::{file_cache, is_crate_local_root};
+use use_tree::{
+    alias_target, chain, crate_rooted, derives_schema, flatten_use_tree, is_ancestor_glob,
+};
 
 /// The derived item the call-site file is read for: its name and, when the
 /// compiler gives one, the position of its name in the file. The position tells
@@ -505,15 +508,34 @@ struct Declared {
     derives: bool,
 }
 
+/// A name a `#[cfg]` whose value is not decided here binds (an import or an item
+/// of the same name), see [`UseCollector::undecided_shadow`].
+struct GatedName {
+    /// The scope it is written in.
+    scope: Vec<String>,
+    name: String,
+    /// Whether its path is serde_json / SeaORM's (`use serde_json::Map;`): it binds
+    /// the name the glob would bind, so it cannot make the glob's name undecided.
+    external: bool,
+    /// The item as written, for the diagnostic (`crate::models::Map`, `struct Map`).
+    written: String,
+}
+
 /// Every binding of a file, with the path segments above it and the inline
 /// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top).
 #[derive(Default)]
 struct UseCollector {
-    /// The inline modules enclosing the item being visited.
+    /// The inline modules enclosing the item being visited, then the block
+    /// markers (`{block 3}`) of the fn / const / static bodies it sits in: rustc
+    /// scopes a block's items to that block (see [`Self::visit_block`]).
     scope: Vec<String>,
+    /// How many blocks the file has been visited through (the block markers' counter).
+    blocks: usize,
     bindings: Vec<(Vec<String>, Binding, Vec<String>)>,
     /// The type, trait and module items the file declares, at any depth.
     declared: Vec<Declared>,
+    /// The names bound under an undecided `#[cfg]` (see [`GatedName`]).
+    gated: Vec<GatedName>,
 }
 
 impl UseCollector {
@@ -557,7 +579,7 @@ impl UseCollector {
                 .iter()
                 .find(|item| item.name == site.name && item.at == at)
         {
-            return Some(vec![item.scope.clone()]);
+            return Some(chain(&item.scope));
         }
         let named: Vec<&Declared> = self
             .declared
@@ -573,10 +595,9 @@ impl UseCollector {
             candidates.iter().map(|item| item.scope.clone()).collect();
         scopes.sort();
         scopes.dedup();
-        Some(if scopes.len() == 1 {
-            scopes
-        } else {
-            Vec::new()
+        Some(match scopes.as_slice() {
+            [scope] => chain(scope),
+            _ => Vec::new(),
         })
     }
 
@@ -662,10 +683,12 @@ impl UseCollector {
     }
 
     /// Whether a glob of the module `scopes` cannot bind `name`, because the
-    /// module declares an item of that name or explicitly imports one (`use
-    /// crate::models::Map;` beside `use serde_json::*;`: rustc's explicit import
-    /// beats the glob). A file-wide view (`None`) tells no module apart, so it
-    /// shadows nothing (the lenient reading).
+    /// module (or a block of it that the derive sits in, see [`chain`]) declares an
+    /// item of that name or explicitly imports one (`use crate::models::Map;` beside
+    /// `use serde_json::*;`: rustc's explicit import beats the glob). An item or
+    /// `use` in another block of the module does not count: rustc scopes a block's
+    /// items to that block (R103-SCOPE-1). A file-wide view (`None`) tells no module
+    /// apart, so it shadows nothing (the lenient reading).
     fn shadows_glob(&self, scopes: Option<&[Vec<String>]>, name: &str) -> bool {
         let Some(scopes) = scopes else {
             return false;
@@ -677,6 +700,37 @@ impl UseCollector {
                     Binding::Name(bound) | Binding::Rename { alias: bound, .. } => bound == name,
                     Binding::Glob => false,
                 })
+    }
+
+    /// The gated name that decides whether the glob's `name` is the glob's
+    /// (R103-SCOPE-2). Every binding and item of `name` that `scopes` sees is
+    /// written under an undecided `#[cfg]` and at least one is not serde_json's /
+    /// SeaORM's own, so in some builds it shadows the glob and in others not, and
+    /// vespera does not evaluate the cfg. `None` when an ungated binding shadows
+    /// the glob for every build, or no gated one may.
+    fn undecided_shadow(&self, scopes: &[Vec<String>], name: &str) -> Option<&GatedName> {
+        let gated: Vec<&GatedName> = self
+            .gated
+            .iter()
+            .filter(|gated| gated.name == name && scopes.contains(&gated.scope))
+            .collect();
+        let bindings = self
+            .visible_bindings(Some(scopes))
+            .filter(|(_, binding, _)| match binding {
+                Binding::Name(bound) | Binding::Rename { alias: bound, .. } => bound == name,
+                Binding::Glob => false,
+            })
+            .count();
+        let declared = self
+            .declared
+            .iter()
+            .filter(|item| item.name == name && scopes.contains(&item.scope))
+            .count();
+        gated
+            .iter()
+            .copied()
+            .find(|gated| !gated.external)
+            .filter(|_| bindings + declared == gated.len())
     }
 
     /// Whether the file may bind the bare `JsonValue` to SeaORM's alias of
@@ -772,80 +826,6 @@ impl UseCollector {
     }
 }
 
-/// Whether the attributes derive `Schema` (`#[derive(Schema)]`, `vespera::Schema`).
-fn derives_schema(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("derive")
-            && attr
-                .parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
-                .is_ok_and(|paths| {
-                    paths.iter().any(|path| {
-                        path.segments
-                            .last()
-                            .is_some_and(|last| last.ident == "Schema")
-                    })
-                })
-    })
-}
-
-/// Whether a `use` path starts at `crate` / `self` / `super` (a module of this
-/// crate, see [`is_crate_local_root`](crate::schema_macro::is_crate_local_root)).
-fn crate_rooted(path: &[String]) -> bool {
-    path.first().is_some_and(|root| is_crate_local_root(root))
-}
-
-/// The module a glob `use path::*;` in the module `scope` names, with `crate`
-/// the root, `self` the module itself and each `super` one level up (`None`
-/// when a `super` climbs past the root). A name segment descends from there,
-/// so a non-ancestor target comes back longer than `scope` and is never reached.
-fn glob_target(scope: &[String], path: &[String]) -> Option<Vec<String>> {
-    let (mut target, rest) = match path.first().map(String::as_str) {
-        Some("crate") => (Vec::new(), &path[1..]),
-        Some("self") => (scope.to_vec(), &path[1..]),
-        _ => (scope.to_vec(), path),
-    };
-    for segment in rest {
-        if segment == "super" {
-            target.pop()?;
-        } else {
-            target.push(segment.clone());
-        }
-    }
-    Some(target)
-}
-
-/// Whether the glob `use path::*;` written in the module `scope` imports one of
-/// its ancestors (`super::*`, `crate::a::*` from under `a`): the names it brings
-/// are inherited, not written in `scope` (see [`UseCollector::visible_bindings`]).
-fn is_ancestor_glob(scope: &[String], path: &[String]) -> bool {
-    glob_target(scope, path)
-        .is_some_and(|target| target.len() < scope.len() && scope.starts_with(&target))
-}
-
-/// The target a `use path::name as alias;` rename gives the alias, `None` when
-/// it binds neither serde_json, an `--extern` crate nor a `std` / `core` item.
-/// A `std` / `core` item keeps its whole path, so `resolve_root` can expand it.
-/// Any other crate keeps the path it is reached by (`vespera::serde_json`,
-/// `vespera::chrono`): the stored text is re-emitted in a crate that may depend
-/// only on vespera, where the bare `serde_json` / `chrono` does not resolve
-/// (R83-AL-1). Only a bare `use serde_json as sj;` or `extern crate` names the
-/// crate itself.
-fn alias_target(path: &[String], name: &str) -> Option<String> {
-    let std_root = |root: &str| root == "std" || root == "core";
-    if path.first().is_some_and(|root| std_root(root)) {
-        Some(format!("{}::{name}", path.join("::")))
-    } else if name == "serde_json" || is_extern_crate(name) || std_root(name) {
-        let segments: Vec<&str> = path
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(name))
-            .collect();
-        Some(segments.join("::"))
-    } else {
-        None
-    }
-}
-
 impl<'ast> Visit<'ast> for UseCollector {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         let (declared, attrs) = match item {
@@ -857,7 +837,19 @@ impl<'ast> Visit<'ast> for UseCollector {
             syn::Item::Mod(item) => (Some(&item.ident), item.attrs.as_slice()),
             _ => (None, &[][..]),
         };
+        // A statically false `#[cfg]` removes the item, and an inline module's items with it.
+        if compiled_out(attrs) {
+            return;
+        }
         let derives = derives_schema(attrs);
+        if let Some(ident) = declared.filter(|_| undecided_cfg(attrs)) {
+            self.gated.push(GatedName {
+                scope: self.scope.clone(),
+                name: ident.to_string(),
+                external: false,
+                written: format!("item `{ident}`"),
+            });
+        }
         self.declared.extend(declared.map(|ident| Declared {
             scope: self.scope.clone(),
             name: ident.to_string(),
@@ -874,15 +866,33 @@ impl<'ast> Visit<'ast> for UseCollector {
         self.scope.truncate(outer);
     }
 
+    /// The items of a block (a fn body, a `const` initializer, a nested `{ .. }`)
+    /// belong to that block alone, as rustc scopes them: they go under a `{block N}`
+    /// marker segment, so the module-level views do not see them (R103-SCOPE-1).
+    /// A derive in the block still sees them, with its module's bindings (see
+    /// [`chain`]).
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.blocks += 1;
+        let outer = self.scope.len();
+        self.scope.push(format!("{{block {}}}", self.blocks));
+        syn::visit::visit_block(self, block);
+        self.scope.truncate(outer);
+    }
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        // A statically false `#[cfg]` leaves the `use` out; an undecided one gates its names.
+        if compiled_out(&item.attrs) {
+            return;
+        }
+        let gated = undecided_cfg(&item.attrs);
         let mut found = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut found);
-        let scope = &self.scope;
-        self.bindings.extend(
-            found
-                .into_iter()
-                .map(|(path, binding)| (path, binding, scope.clone())),
-        );
+        for (path, binding) in found {
+            if gated {
+                self.gate_use(&path, &binding);
+            }
+            self.bindings.push((path, binding, self.scope.clone()));
+        }
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
@@ -899,50 +909,38 @@ impl<'ast> Visit<'ast> for UseCollector {
     }
 }
 
-/// Appends every binding of `tree` to `out`, each with the segments above it
-/// (`prefix` is the segments above `tree` and is restored on return).
-fn flatten_use_tree(
-    tree: &syn::UseTree,
-    prefix: &mut Vec<String>,
-    out: &mut Vec<(Vec<String>, Binding)>,
-) {
-    match tree {
-        syn::UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
-            flatten_use_tree(&path.tree, prefix, out);
-            prefix.pop();
-        }
-        syn::UseTree::Name(name) => {
-            out.push((prefix.clone(), Binding::Name(name.ident.to_string())));
-        }
-        syn::UseTree::Rename(rename) => {
-            // `a::{self as b}` renames the module `a` itself: it is named `a` and
-            // sits under `a`'s parent, so its target is the whole path `a`
-            // (`std::time` for `use std::time::{self as t}`, not `std::time::time`;
-            // R83-MR4-1).
-            let (path, name) = match (rename.ident == "self", prefix.split_last()) {
-                (true, Some((last, parent))) => (parent.to_vec(), last.clone()),
-                _ => (prefix.clone(), rename.ident.to_string()),
-            };
-            out.push((
-                path,
-                Binding::Rename {
-                    name,
-                    alias: rename.rename.to_string(),
-                },
-            ));
-        }
-        syn::UseTree::Glob(_) => out.push((prefix.clone(), Binding::Glob)),
-        syn::UseTree::Group(group) => {
-            for tree in &group.items {
-                flatten_use_tree(tree, prefix, out);
-            }
-        }
+impl UseCollector {
+    /// Records the name a `use` under an undecided `#[cfg]` binds (see [`GatedName`]).
+    fn gate_use(&mut self, path: &[String], binding: &Binding) {
+        let (name, leaf) = match binding {
+            Binding::Name(name) => (name.clone(), name.clone()),
+            Binding::Rename { name, alias } => (alias.clone(), format!("{name} as {alias}")),
+            Binding::Glob => return,
+        };
+        let external = !crate_rooted(path)
+            && path
+                .iter()
+                .any(|segment| segment == "serde_json" || segment == "sea_orm");
+        let written = format!(
+            "`use {}`",
+            path.iter()
+                .cloned()
+                .chain([leaf])
+                .collect::<Vec<_>>()
+                .join("::")
+        );
+        self.gated.push(GatedName {
+            scope: self.scope.clone(),
+            name,
+            external,
+            written,
+        });
     }
 }
 
 mod bare_map;
 mod inherited;
+mod use_tree;
 #[cfg(test)]
 pub(super) use inherited::inherited_names_of;
 pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};
