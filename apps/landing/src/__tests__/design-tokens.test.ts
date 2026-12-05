@@ -26,10 +26,112 @@ for (const group of [theme.colors, theme.length]) {
 // another `$`, so `${...}` template interpolation and `a$b` never match.
 const TOKEN = /(?<![\w$])\$([A-Za-z][A-Za-z0-9]*)/g
 
-// Tokens referenced by a .ts/.tsx source. Every `$name` counts, including one
-// inside a composite value such as `"solid 1px $border"`.
+function tokensInText(text: string): string[] {
+  return [...text.matchAll(TOKEN)].map((match) => match[1])
+}
+
+// The text of every string literal ('...', "...", `...`) in a .ts/.tsx source.
+// Comments are skipped, and a template's `${...}` interpolation is code, so it
+// is blanked out. A `$name` identifier (`const $el`) or one in a comment is
+// therefore not a token, while one inside a string is.
+function stringLiterals(source: string): string[] {
+  const literals: string[] = []
+  let i = 0
+  while (i < source.length) {
+    const c = source[i]
+    const next = source[i + 1]
+    if (c === '/' && next === '/') {
+      const end = source.indexOf('\n', i)
+      i = end === -1 ? source.length : end
+    } else if (c === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      i = end === -1 ? source.length : end + 2
+    } else if (c === '"' || c === "'") {
+      // A quoted string cannot span lines, so an unmatched quote ends there.
+      let j = i + 1
+      while (j < source.length && source[j] !== c && source[j] !== '\n') {
+        j += source[j] === '\\' ? 2 : 1
+      }
+      literals.push(source.slice(i + 1, j))
+      i = j + 1
+    } else if (c === '`') {
+      let text = ''
+      let j = i + 1
+      while (j < source.length && source[j] !== '`') {
+        if (source[j] === '\\') {
+          text += source.slice(j, j + 2)
+          j += 2
+        } else if (source[j] === '$' && source[j + 1] === '{') {
+          let depth = 1
+          j += 2
+          while (j < source.length && depth > 0) {
+            if (source[j] === '{') depth++
+            else if (source[j] === '}') depth--
+            j++
+          }
+          text += ' '
+        } else {
+          text += source[j]
+          j++
+        }
+      }
+      literals.push(text)
+      i = j + 1
+    } else {
+      i++
+    }
+  }
+  return literals
+}
+
+// Tokens referenced by a .ts/.tsx source: every `$name` inside a string or
+// template literal, including one inside a composite value such as
+// `"solid 1px $border"`.
 function codeTokens(source: string): string[] {
-  return [...source.matchAll(TOKEN)].map((match) => match[1])
+  return stringLiterals(source).flatMap(tokensInText)
+}
+
+// The text of each `<Tag ...>` in an .mdx source. A tag ends at the first `>`
+// outside a quoted attribute value and outside a `{...}` expression, so the
+// `>` of an arrow function (`onClick={() => go()}`) or of a quoted value does
+// not end it. A `<` that starts no tag before the `>` ends nothing.
+function jsxTags(source: string): string[] {
+  const tags: string[] = []
+  let i = 0
+  while (i < source.length) {
+    if (source[i] !== '<' || !/[A-Za-z]/.test(source[i + 1] ?? '')) {
+      i++
+      continue
+    }
+    let depth = 0
+    let quote: string | null = null
+    let end = -1
+    for (let j = i + 1; j < source.length; j++) {
+      const c = source[j]
+      if (quote) {
+        if (c === '\\') j++
+        else if (c === quote) quote = null
+      } else if (c === '"' || c === "'" || c === '`') {
+        quote = c
+      } else if (c === '{') {
+        depth++
+      } else if (c === '}') {
+        depth--
+      } else if (depth === 0 && c === '<') {
+        break
+      } else if (depth === 0 && c === '>') {
+        end = j
+        break
+      }
+    }
+    if (end === -1) {
+      i++
+      continue
+    }
+    tags.push(source.slice(i, end + 1))
+    i = end + 1
+  }
+  return tags
 }
 
 // Tokens referenced by an .mdx source. Prose (`$ref` in backticks) is not a
@@ -37,9 +139,7 @@ function codeTokens(source: string): string[] {
 // each `<Tag ...>` span is checked for `$name`.
 function mdxTokens(source: string): string[] {
   const withoutFences = source.replace(/^```[\s\S]*?^```/gm, '')
-  return [...withoutFences.matchAll(/<[A-Za-z][^<>]*>/g)].flatMap((tag) =>
-    [...tag[0].matchAll(TOKEN)].map((match) => match[1]),
-  )
+  return jsxTags(withoutFences).flatMap(tokensInText)
 }
 
 function tokensIn(file: string, source: string): string[] {
@@ -78,6 +178,37 @@ describe('design tokens', () => {
     expect(undefinedTokens('x.ts', 'const v = `1px solid $boder`')).toEqual([
       'boder',
     ])
+  })
+
+  it('catches an undefined $token in a template string after an interpolation', () => {
+    expect(undefinedTokens('x.ts', 'const v = `${x} $boder`')).toEqual([
+      'boder',
+    ])
+  })
+
+  it('ignores a $name identifier and a $name in a comment', () => {
+    const source = [
+      'const $el = document.body',
+      '// see $scope',
+      '/* and $scope again */',
+      'use($el)',
+    ].join('\n')
+    expect(undefinedTokens('x.ts', source)).toEqual([])
+  })
+
+  it('ends a JSX tag at its own > only, not at the > of an arrow or a quoted value', () => {
+    expect(
+      undefinedTokens(
+        'page.mdx',
+        '<Button onClick={() => go()} bg="$boder">x</Button>',
+      ),
+    ).toEqual(['boder'])
+    expect(
+      undefinedTokens(
+        'page.mdx',
+        '<Text title="a > b" color="$boder">x</Text>',
+      ),
+    ).toEqual(['boder'])
   })
 
   it('checks .mdx JSX tags but not prose or fenced code', () => {

@@ -7,15 +7,18 @@ import { SheetRouteContainer } from '@/components/sheet/router'
 
 export function RouteContainer({
   ref: refProp,
+  isInsideClick: propIsInsideClick,
   ...props
 }: ComponentProps<typeof SheetRouteContainer>) {
   const { insideClickRefs } = useSearchContext()
   // Clicks on the results (also in insideClickRefs) are not outside clicks, so
   // they must not close the sheet either: the results sit beside it, not in it.
+  // A caller's isInsideClick is composed with that check, not substituted for it.
   const isInsideClick = useCallback(
     (target: Node) =>
-      Array.from(insideClickRefs.current).some((el) => el.contains(target)),
-    [insideClickRefs],
+      Array.from(insideClickRefs.current).some((el) => el.contains(target)) ||
+      (propIsInsideClick?.(target) ?? false),
+    [insideClickRefs, propIsInsideClick],
   )
   return (
     <SheetRouteContainer
@@ -26,8 +29,8 @@ export function RouteContainer({
           insideClickRefs.current.delete(el)
         }
       })}
-      isInsideClick={isInsideClick}
       {...props}
+      isInsideClick={isInsideClick}
     />
   )
 }

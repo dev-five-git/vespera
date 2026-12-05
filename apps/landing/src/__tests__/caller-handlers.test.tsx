@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { fireEvent, render } from 'bun-test-env-dom'
+import { fireEvent, render, waitFor } from 'bun-test-env-dom'
 import Link from 'next/link'
 
 import { ExampleContainer, ExampleProvider } from '@/components/app/example'
@@ -325,5 +325,112 @@ describe('caller refs are composed, not replaced', () => {
 
     unmount()
     expect(insideClickRefs.current.size).toBe(0)
+  })
+})
+
+// The search sheet's results sit beside it, so a click on them is not an
+// outside click. A caller's isInsideClick is composed with that check: it must
+// not replace it, or a caller predicate saying "outside" closes the sheet on a
+// click on a result.
+describe('caller isInsideClick is composed with the results check', () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  // Without checkVisibility the sheet node counts as visible through its client
+  // rects, so the outside-click handler has a node to test the target against.
+  async function withClientRectVisibility(run: () => Promise<void>) {
+    const realCheckVisibility = Element.prototype.checkVisibility
+    const realGetClientRects = Element.prototype.getClientRects
+    Element.prototype.checkVisibility = undefined as unknown as () => boolean
+    Element.prototype.getClientRects = (() =>
+      [{}] as unknown as DOMRectList) as () => DOMRectList
+    try {
+      await run()
+    } finally {
+      Element.prototype.checkVisibility = realCheckVisibility
+      Element.prototype.getClientRects = realGetClientRects
+    }
+  }
+
+  it('does not close on a click on a result when the caller predicate says outside', async () => {
+    await withClientRectVisibility(async () => {
+      const insideClickRefs = { current: new Set<HTMLElement>() }
+      const results = document.createElement('div')
+      document.body.appendChild(results)
+      insideClickRefs.current.add(results)
+      try {
+        const { getByTestId, unmount } = render(
+          <SearchContext.Provider
+            value={
+              {
+                value: '',
+                debouncedValue: 'vespera',
+                setValue: () => {},
+                dimmed: false,
+                setDimmed: () => {},
+                insideClickRefs,
+              } as unknown as React.ContextType<typeof SearchContext>
+            }
+          >
+            <SheetRouter defaultRoute="search">
+              <SearchSheetRouteContainer
+                isInsideClick={() => false}
+                name="search"
+              >
+                <p>route body</p>
+              </SearchSheetRouteContainer>
+              <RouteProbe />
+            </SheetRouter>
+          </SearchContext.Provider>,
+        )
+        await tick()
+
+        results.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        // A close would be a state update after this event, so let it flush.
+        await tick()
+        await tick()
+        expect(getByTestId('route').textContent).toBe('search')
+
+        // A click anywhere else still closes it, so the listener is live.
+        document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        await waitFor(() =>
+          expect(getByTestId('route').textContent).toBe('null'),
+        )
+        unmount()
+      } finally {
+        results.remove()
+      }
+    })
+  })
+
+  it('keeps the sheet open on a click the caller predicate counts as inside', async () => {
+    await withClientRectVisibility(async () => {
+      const insideClickRefs = { current: new Set<HTMLElement>() }
+      const { getByTestId, unmount } = render(
+        <SearchContext.Provider
+          value={
+            {
+              value: '',
+              debouncedValue: 'vespera',
+              setValue: () => {},
+              dimmed: false,
+              setDimmed: () => {},
+              insideClickRefs,
+            } as unknown as React.ContextType<typeof SearchContext>
+          }
+        >
+          <SheetRouter defaultRoute="search">
+            <SearchSheetRouteContainer isInsideClick={() => true} name="search">
+              <p>route body</p>
+            </SearchSheetRouteContainer>
+            <RouteProbe />
+          </SheetRouter>
+        </SearchContext.Provider>,
+      )
+      await tick()
+
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      expect(getByTestId('route').textContent).toBe('search')
+      unmount()
+    })
   })
 })
