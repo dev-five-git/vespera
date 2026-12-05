@@ -52,7 +52,9 @@ pub(in crate::parser) fn string_path_schema() -> SchemaRef {
 /// - `Path<Struct>` (a known named-field struct): each segment is typed by the
 ///   struct field with the same serde name (`rename` / `rename_all`
 ///   respected); unmatched segments fall back to `string`.
-/// - `Path<HashMap<String, V>>` / `Path<Vec<T>>`: every segment is a `V` / `T`.
+/// - `Path<HashMap<String, V>>` / `Path<Vec<T>>` / `Path<[T; N]>`: every
+///   segment is a `V` / `T` / `T` (serde reads `[T; N]` as a tuple, but all
+///   its elements share one type).
 /// - a struct with container `#[serde(from = "X")]` / `try_from`: typed from `X`.
 /// - a newtype struct `struct Ids(X);` with several segments: typed from `X`.
 /// - any other `Path<T>`: `T` types the segment when the route has exactly
@@ -85,6 +87,18 @@ pub(in crate::parser) fn path_extractor_parameters(
                         segment_schema(elem, known_schemas, struct_definitions)
                     });
                 path_parameter(name, schema)
+            })
+            .collect();
+    }
+
+    if let Type::Array(array) = inner_ty {
+        return path_params
+            .iter()
+            .map(|name| {
+                path_parameter(
+                    name,
+                    segment_schema(&array.elem, known_schemas, struct_definitions),
+                )
             })
             .collect();
     }
@@ -571,6 +585,43 @@ mod tests {
                 ("rest", Some(vespera_core::schema::SchemaType::String)),
             ]
         );
+    }
+
+    /// `[T; N]` is read through serde's tuple path, but every element has the
+    /// same type, so each route segment is a `T` (R97-PARSER0-L1: it was
+    /// documented as one array-valued parameter).
+    #[rstest::rstest]
+    #[case::single_segment_array("[u32; 1]", &["id"], &[("id", "integer")])]
+    #[case::two_segment_array("[u32; 2]", &["a", "b"], &[("a", "integer"), ("b", "integer")])]
+    #[case::array_of_strings("[String; 1]", &["slug"], &[("slug", "string")])]
+    fn array_extractor_types_each_segment_by_its_element(
+        #[case] ty: &str,
+        #[case] names: &[&str],
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let ty: syn::Type = syn::parse_str(ty).unwrap();
+        let names: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
+        let params =
+            super::path_extractor_parameters(&ty, &names, &HashSet::new(), &HashMap::new());
+        let rendered: Vec<(String, String)> = params
+            .iter()
+            .map(|p| match &p.schema {
+                Some(vespera_core::schema::SchemaRef::Inline(s)) => (
+                    p.name.clone(),
+                    serde_json::to_value(s.schema_type)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                ),
+                other => panic!("unexpected schema {other:?}"),
+            })
+            .collect();
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|(name, kind)| ((*name).to_string(), (*kind).to_string()))
+            .collect();
+        assert_eq!(rendered, expected);
     }
 
     /// `Path<T>` with an unknown `T` (another crate's type) keeps the string

@@ -167,3 +167,60 @@ fn renamed_module_qualifier_expands_its_alias() {
         "-> Result < Json < u8 > , V4Err >"
     );
 }
+
+/// `use crate::{self as x};` names the crate root, so `x::ApiResponse` is the
+/// root's struct and the `routes` module's same-named alias is unrelated
+/// (R97-PARSER1-L1: the module qualifier `crate` matched no module and fell
+/// back to every definition).
+#[test]
+fn crate_self_rename_names_the_crate_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(
+        src.join("lib.rs"),
+        "mod routes; pub struct ApiResponse<T>(pub T);",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("routes.rs"),
+        "pub type ApiResponse<T> = Result<Json<T>, RouteErr>;",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(
+        expand_with_imports(src, "use crate::{self as x};", "-> x::ApiResponse<u8>"),
+        "-> x :: ApiResponse < u8 >"
+    );
+}
+
+/// `use super::{self as p};` names the parent module, never the handler
+/// module itself: `p::ApiResponse` in `routes.rs` is not the alias `routes.rs`
+/// declares (R97-PARSER1-L1: `super` as a module name matched no module, so
+/// every definition, the handler's own included, was a candidate).
+#[test]
+fn super_self_rename_never_expands_the_handler_modules_own_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "mod routes; pub struct ApiResponse<T>(pub T);",
+    )
+    .unwrap();
+    let routes = "use super::{self as p};\npub type ApiResponse<T> = Result<Json<T>, RouteErr>;";
+    std::fs::write(src.join("routes.rs"), routes).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let handler: syn::File = syn::parse_str(routes).unwrap();
+    let mut sig: syn::Signature = syn::parse_str("fn h() -> p::ApiResponse<u8>").unwrap();
+    expand_return_type_alias(
+        &mut sig,
+        Some(&src.join("routes.rs")),
+        Some(&handler),
+        Some(&src),
+    );
+    let output = &sig.output;
+    assert_eq!(
+        quote::quote!(#output).to_string(),
+        "-> p :: ApiResponse < u8 >"
+    );
+}

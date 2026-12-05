@@ -466,21 +466,36 @@ pub(super) fn leaf_origin<'a>(
     if ident == "self" { parent } else { Some(ident) }
 }
 
-/// The module a `use` among `items` renames to `name`: `use crate::api::v2 as
-/// v3;` names `v2`, `use crate::api::{self as v3};` names `api`. `None` without
-/// such a rename, or when the renamed name is not imported from this crate.
-pub(super) fn renamed_module(items: &[syn::Item], name: &str) -> Option<String> {
-    fn walk(tree: &syn::UseTree, parent: Option<&syn::Ident>, name: &str) -> Option<String> {
+/// The [`Qualifier`] a `use` among `items` gives to `name` when it renames a
+/// module: `use crate::api::v2 as v3;` names `v2`, `use crate::api::{self as
+/// v3};` names `api`, `use crate::{self as x};` names the crate root. A
+/// `crate` / `super` chain is `Unresolved`, as in [`import_qualifier`]. `None`
+/// without such a rename, or when the renamed name is not imported from this
+/// crate.
+pub(super) fn renamed_module(items: &[syn::Item], name: &str) -> Option<Qualifier> {
+    // `parent` is the segment the tree hangs under and `parent_nested` tells
+    // whether that segment is itself preceded by another path segment.
+    fn walk(
+        tree: &syn::UseTree,
+        parent: Option<&syn::Ident>,
+        parent_nested: bool,
+        name: &str,
+    ) -> Option<Qualifier> {
         match tree {
-            syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), name),
+            syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), parent.is_some(), name),
             syn::UseTree::Rename(rename)
                 if rename.rename.unraw() == name && rename.ident.unraw() != name =>
             {
-                leaf_origin(&rename.ident, parent).map(|origin| origin.unraw().to_string())
+                if rename.ident == "self" {
+                    parent.and_then(|parent| import_qualifier(parent, parent_nested))
+                } else {
+                    import_qualifier(&rename.ident, parent.is_some())
+                }
             }
-            syn::UseTree::Group(group) => {
-                group.items.iter().find_map(|tree| walk(tree, parent, name))
-            }
+            syn::UseTree::Group(group) => group
+                .items
+                .iter()
+                .find_map(|tree| walk(tree, parent, parent_nested, name)),
             syn::UseTree::Rename(_) | syn::UseTree::Name(_) | syn::UseTree::Glob(_) => None,
         }
     }
@@ -488,7 +503,7 @@ pub(super) fn renamed_module(items: &[syn::Item], name: &str) -> Option<String> 
         .iter()
         .find_map(|item| match item {
             syn::Item::Use(item_use) if !attrs_test_only(&item_use.attrs) => {
-                walk(&item_use.tree, None, name)
+                walk(&item_use.tree, None, false, name)
             }
             _ => None,
         })
