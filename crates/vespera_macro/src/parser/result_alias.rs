@@ -134,7 +134,8 @@ use binary_roots::{BuildIdentity, build_identity};
 pub use expansion::expand_return_type_alias;
 use expansion::has_alias_position;
 use imports::{
-    declares_mod, glob_declares_module, imported_nominal, reexported_alias, renamed_import,
+    Import, declares_mod, glob_declares_module, import_kind, imported_nominal, reexported_alias,
+    renamed_import, renamed_module,
 };
 use inline_modules::module_items;
 
@@ -435,7 +436,15 @@ fn find_alias<'a>(
             return Some(found);
         }
     }
-    let qualifier = qualifier.or(imported.as_ref());
+    // `use crate::api::v2 as v3;` makes the qualifier `v3` name the module
+    // `v2`, so `v3::ApiResult` is that module's item.
+    let renamed = match (qualifier, scope) {
+        (Some(Qualifier::Module(name)), Some(scope)) => {
+            renamed_module(scope.items(), name).map(Qualifier::Module)
+        }
+        _ => None,
+    };
+    let qualifier = renamed.as_ref().or(qualifier.or(imported.as_ref()));
     let mut definitions = definitions_named(name, scope, src_dir);
     if let Some(qualifier) = qualifier {
         let own =
@@ -766,7 +775,7 @@ fn renames_to(items: &[syn::Item], name: &str) -> bool {
 }
 
 /// `crate` / `self` / `super`: a path root inside the current crate.
-fn is_local_root(ident: &syn::Ident) -> bool {
+pub(super) fn is_local_root(ident: &syn::Ident) -> bool {
     ident == "crate" || ident == "self" || ident == "super"
 }
 
@@ -793,90 +802,6 @@ fn is_external_path(path: &syn::Path, scope: Option<&Scope<'_>>, src_dir: Option
                 || named == Some(Import::Local)
                 || (named.is_none() && glob_declares_module(&first_name, scope, src_dir))
         })
-}
-
-/// Where a `use` brings a name from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Import {
-    /// `use crate::..` / `self::..` / `super::..`, or a module `items`
-    /// declare (`use error::Result;` next to `mod error;`).
-    Local,
-    /// Any other root (`use axum::response::Result;`, `use ::std::..`).
-    External,
-}
-
-/// The first `use` among the module's own `items` that brings `name` into
-/// scope (`use a::Result;`, `use a::{B as Result};`). A `use` inside another
-/// (inline) module does not reach this one. Without one, a glob of another
-/// crate (`use axum::response::*;`) is the only way the name can be in
-/// scope, unless a glob of this crate (`use crate::error::*;`) may bring it.
-fn import_kind(items: &[syn::Item], name: &str) -> Option<Import> {
-    let mut imports = Vec::new();
-    for item in items {
-        if let syn::Item::Use(item_use) = item
-            && !attrs_test_only(&item_use.attrs)
-        {
-            let root = item_use.leading_colon.is_some().then_some(None);
-            let local_module = |ident: &syn::Ident| declares_mod(items, &ident.unraw().to_string());
-            use_tree_imports(&item_use.tree, root, &local_module, &mut imports);
-        }
-    }
-    let named = imports
-        .iter()
-        .find(|(used, _)| used.as_deref() == Some(name));
-    named.map(|(_, kind)| *kind).or_else(|| {
-        let globs = || imports.iter().filter(|(used, _)| used.is_none());
-        (globs().any(|(_, kind)| *kind == Import::External)
-            && !globs().any(|(_, kind)| *kind == Import::Local))
-        .then_some(Import::External)
-    })
-}
-
-/// Every name `tree` brings into scope (`None` for a glob) with where it
-/// comes from, in source order. `root` is `None` before the first path
-/// segment, `Some(None)` after a leading `::` (always another crate),
-/// `Some(Some(first))` otherwise. `local_module` tells whether a first
-/// segment names a module of this crate.
-#[allow(clippy::option_option)]
-fn use_tree_imports(
-    tree: &syn::UseTree,
-    root: Option<Option<&syn::Ident>>,
-    local_module: &dyn Fn(&syn::Ident) -> bool,
-    out: &mut Vec<(Option<String>, Import)>,
-) {
-    // A path-less `use anyhow;` is its own first segment: an extern crate
-    // (a local item is in scope without a `use`) unless it is a module of
-    // this crate.
-    let kind = |own: Option<&syn::Ident>| match root.unwrap_or(own) {
-        Some(first) if is_local_root(first) || local_module(first) => Import::Local,
-        _ => Import::External,
-    };
-    match tree {
-        syn::UseTree::Path(path) => use_tree_imports(
-            &path.tree,
-            root.or(Some(Some(&path.ident))),
-            local_module,
-            out,
-        ),
-        syn::UseTree::Name(used) => {
-            out.push((
-                Some(used.ident.unraw().to_string()),
-                kind(Some(&used.ident)),
-            ));
-        }
-        syn::UseTree::Rename(rename) => {
-            out.push((
-                Some(rename.rename.unraw().to_string()),
-                kind(Some(&rename.ident)),
-            ));
-        }
-        syn::UseTree::Group(group) => {
-            for tree in &group.items {
-                use_tree_imports(tree, root, local_module, out);
-            }
-        }
-        syn::UseTree::Glob(_) => out.push((None, kind(None))),
-    }
 }
 
 /// The parsed file at `path`, when it may declare a `type` named `name` (see

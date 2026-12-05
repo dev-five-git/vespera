@@ -2,6 +2,8 @@
 //! name defined in several modules (sidecar of `result_alias`; `use super::*`
 //! semantics).
 
+use rstest::rstest;
+
 use super::*;
 
 /// `use crate::api::*;` brings the `v2` module of `api` into scope, so the
@@ -89,4 +91,79 @@ fn same_tokens_in_two_modules_stay_ambiguous() {
     std::fs::remove_file(src.join("b.rs")).unwrap();
     crate::schema_macro::file_cache::bump_epoch();
     assert_eq!(expand_in(src), "-> Result < Json < u8 > , AppError >");
+}
+
+/// Expands `ret` (`-> api::ApiResult<User>`) in a handler module importing
+/// `imports` (a `use` item) against the `src` directory.
+fn expand_with_imports(src: &Path, imports: &str, ret: &str) -> String {
+    let file: syn::File = syn::parse_str(imports).unwrap();
+    let mut sig: syn::Signature = syn::parse_str(&format!("fn h() {ret}")).unwrap();
+    expand_return_type_alias(&mut sig, None, Some(&file), Some(src));
+    let output = &sig.output;
+    quote::quote!(#output).to_string()
+}
+
+/// `use crate::api::{self, Json};` imports the module `api` itself, so the
+/// qualified `api::ApiResult` is that module's alias. `self` in a group binds
+/// the module the group sits under, under its own name or a renamed one.
+#[rstest]
+#[case::plain_self("use crate::api::{self, Json};", "-> api::ApiResult<User>")]
+#[case::renamed_self("use crate::api::{self as api2, Json};", "-> api2::ApiResult<User>")]
+fn group_self_imports_the_module(#[case] imports: &str, #[case] ret: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::write(
+        src.join("api.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, AppError>;",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(
+        expand_with_imports(src, imports, ret),
+        "-> Result < Json < User > , AppError >"
+    );
+}
+
+/// `use crate::api::v2 as v3;` names the module `v2`: `v3::ApiResult` is that
+/// module's item, so a struct there is the return type (never a same-named
+/// alias of another module), while an alias there still expands.
+#[test]
+fn renamed_module_qualifier_resolves_to_its_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::create_dir(src.join("api")).unwrap();
+    std::fs::write(src.join("api").join("mod.rs"), "pub mod v2;").unwrap();
+    std::fs::write(
+        src.join("api").join("v2.rs"),
+        "pub struct ApiResult<T>(pub T);",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("legacy.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, LegacyErr>;",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(
+        expand_with_imports(src, "use crate::api::v2 as v3;", "-> v3::ApiResult<u8>"),
+        "-> v3 :: ApiResult < u8 >"
+    );
+}
+
+#[test]
+fn renamed_module_qualifier_expands_its_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::create_dir(src.join("api")).unwrap();
+    std::fs::write(src.join("api").join("mod.rs"), "pub mod v4;").unwrap();
+    std::fs::write(
+        src.join("api").join("v4.rs"),
+        "pub type ApiResult<T> = Result<Json<T>, V4Err>;",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(
+        expand_with_imports(src, "use crate::api::v4 as v3;", "-> v3::ApiResult<u8>"),
+        "-> Result < Json < u8 > , V4Err >"
+    );
 }
