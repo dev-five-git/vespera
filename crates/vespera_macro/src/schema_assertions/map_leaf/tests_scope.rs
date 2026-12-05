@@ -1,7 +1,9 @@
-//! The scope rules of the call-site `use` bindings (R98-M4-M1, R98-M4-H1): a
-//! binding counts only in the module it sits in or in a child module that
-//! glob-imports it (`use super::*;`, `use crate::*;`), and a same-named item
-//! without `#[derive(Schema)]` is not the derived item.
+//! The scope rules of the call-site `use` bindings (R98-M4-M1, R98-M4-H1, the
+//! R100 strict alias rule): a binding counts only in the module it sits in. A
+//! child module that glob-imports its ancestor (`use super::*;`, `use crate::*;`)
+//! does not get the ancestor's aliases: those names are `inherited_aliases`, which
+//! the derive refuses with a compile error. A same-named item without
+//! `#[derive(Schema)]` is not the derived item.
 
 use syn::visit::Visit;
 
@@ -66,41 +68,41 @@ fn at_nth(src: &str, ident: &str, nth: usize) -> DeriveSite {
     "use std::collections::HashMap as Map;\nmod child { #[derive(Schema)] pub struct Page; }",
     false
 )]
-#[case::child_globs_its_parent(
+#[case::child_globs_its_parent_is_not_followed(
     "use std::collections::HashMap as Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
-    true
+    false
 )]
-#[case::child_globs_the_crate_root(
+#[case::child_globs_the_crate_root_is_not_followed(
     "use std::collections::HashMap as Map;\nmod child { use crate::*; #[derive(Schema)] pub struct Page; }",
-    true
+    false
 )]
 #[case::grandchild_without_glob(
     "use std::collections::HashMap as Map;\nmod a { use super::*; mod b { #[derive(Schema)] pub struct Page; } }",
     false
 )]
-#[case::grandchild_with_a_glob_chain(
+#[case::grandchild_with_a_glob_chain_is_not_followed(
     "use std::collections::HashMap as Map;\nmod a { use super::*; mod b { use super::*; #[derive(Schema)] pub struct Page; } }",
-    true
+    false
 )]
-#[case::grandchild_globs_the_crate_root(
+#[case::grandchild_globs_the_crate_root_is_not_followed(
     "use std::collections::HashMap as Map;\nmod a { mod b { use crate::*; #[derive(Schema)] pub struct Page; } }",
-    true
+    false
 )]
-#[case::grandchild_globs_its_grandparent_by_super_chain(
+#[case::grandchild_globs_its_grandparent_by_super_chain_is_not_followed(
     "use std::collections::HashMap as Map;\nmod a { mod b { use super::super::*; #[derive(Schema)] pub struct Page; } }",
-    true
+    false
 )]
-#[case::grandchild_globs_an_ancestor_by_crate_path(
+#[case::grandchild_globs_an_ancestor_by_crate_path_is_not_followed(
     "mod a { use std::collections::HashMap as Map; mod b { use crate::a::*; #[derive(Schema)] pub struct Page; } }",
-    true
+    false
 )]
-#[case::ancestor_glob_reaches_the_ancestors_globs(
+#[case::ancestor_glob_chain_is_not_followed(
     "mod a { use std::collections::HashMap as Map; mod b { use crate::a::*; mod c { use super::*; #[derive(Schema)] pub struct Page; } } }",
-    true
+    false
 )]
-#[case::self_super_glob_reaches_the_parent(
+#[case::self_super_glob_is_not_followed(
     "mod a { use std::collections::HashMap as Map; mod b { use self::super::*; #[derive(Schema)] pub struct Page; } }",
-    true
+    false
 )]
 #[case::glob_of_a_non_ancestor_module_does_not_reach(
     "mod a { mod b { use std::collections::HashMap as Map; } mod c { use crate::a::b::*; #[derive(Schema)] pub struct Page; } }",
@@ -162,9 +164,9 @@ fn a_same_named_module_item_does_not_narrow_the_alias_wrongly(
     "use vespera::serde_json::Map;\nmod child { #[derive(Schema)] pub struct Page { pub m: Map } }",
     false
 )]
-#[case::child_with_a_parent_glob_inherits_it(
+#[case::child_with_a_parent_glob_does_not_inherit_it(
     "use vespera::serde_json::Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
-    true
+    false
 )]
 #[case::derive_module_import_counts_despite_a_same_named_struct_elsewhere(
     "mod v1 { use vespera::serde_json::Map; #[derive(Schema)] pub struct Page; }\nmod v2 { pub struct Page; }",
@@ -229,4 +231,158 @@ fn a_bare_map_import_stays_with_the_derive_module_by_position() {
 fn a_name_the_file_does_not_declare_has_no_scope() {
     let collector = collect("use vespera::serde_json as sj;");
     assert!(collector.scopes_of(&by_name("Holder")).is_none());
+}
+
+/// The names the derive `Page` of `src` inherits through its ancestors' globs,
+/// as `(name, target)` pairs (`inherited_aliases` of its one module).
+fn inherited_for_page(src: &str) -> Vec<(String, String)> {
+    let collector = collect(src);
+    let scopes = collector.scopes_of(&by_name("Page")).unwrap_or_default();
+    match scopes.as_slice() {
+        [scope] => collector
+            .inherited_aliases(scope)
+            .into_iter()
+            .map(|found| (found.name, found.target))
+            .collect(),
+        _ => panic!("one module declares the derive: {src}"),
+    }
+}
+
+/// R100 rule 2: the names an ancestor binds that a glob would bring into the
+/// derive's module, and nothing the derive's module binds itself.
+#[rstest::rstest]
+#[case::parent_alias(
+    "use std::collections::HashMap as Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("Map", "std::collections::HashMap")]
+)]
+#[case::transitive_ancestor_chain(
+    "mod a { use std::collections::HashMap as Map; mod b { use crate::a::*; mod c { use super::*; #[derive(Schema)] pub struct Page; } } }",
+    &[("Map", "std::collections::HashMap")]
+)]
+#[case::crate_alias(
+    "use vespera::serde_json as sj;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("sj", "vespera::serde_json")]
+)]
+#[case::serde_json_map_import(
+    "use serde_json::Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("Map", "serde_json::Map")]
+)]
+#[case::same_name_serde_json_map_rename(
+    "use serde_json::Map as Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("Map", "serde_json::Map")]
+)]
+#[case::sea_orm_json_value(
+    "use sea_orm::JsonValue;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("JsonValue", "sea_orm::JsonValue")]
+)]
+#[case::serde_json_value_as_json_value(
+    "use serde_json::Value as JsonValue;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("JsonValue", "serde_json::Value")]
+)]
+#[case::std_item_without_alias_is_not_one(
+    "use std::collections::HashMap;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+#[case::user_map_is_not_serde_json(
+    "use crate::game::Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+#[case::user_json_value_is_not_sea_orm(
+    "use models::JsonValue;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+#[case::rename_to_another_name_is_not_serde_json_map(
+    "use serde_json::Map as Json;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+#[case::the_module_binds_the_name_itself(
+    "use std::collections::HashMap as Map;\nmod child { use std::collections::BTreeMap as Map; use super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+#[case::the_module_declares_the_name_itself(
+    "use std::collections::HashMap as Map;\nmod child { pub struct Map; use super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+#[case::a_non_ancestor_glob_is_not_followed(
+    "mod a { mod b { use std::collections::HashMap as Map; } mod c { use crate::a::b::*; #[derive(Schema)] pub struct Page; } }",
+    &[]
+)]
+#[case::a_glob_climbing_past_the_crate_root_is_ignored(
+    "use std::collections::HashMap as Map;
+mod child { use super::super::*; #[derive(Schema)] pub struct Page; }",
+    &[]
+)]
+fn a_glob_brings_in_only_the_ancestor_names_a_field_could_name(
+    #[case] src: &str,
+    #[case] expected: &[(&str, &str)],
+) {
+    let expected: Vec<(String, String)> = expected
+        .iter()
+        .map(|(name, target)| ((*name).to_owned(), (*target).to_owned()))
+        .collect();
+    assert_eq!(inherited_for_page(src), expected, "{src}");
+}
+
+/// The compile errors of a field type `ty` of the derive `Page` of `src`, with
+/// the type parameters `generics` (which shadow a name of the same spelling).
+fn loud_errors(src: &str, ty: &str, generics: &[&str]) -> Vec<String> {
+    use super::inherited::inherited_errors;
+    let collector = collect(src);
+    let scopes = collector.scopes_of(&by_name("Page")).unwrap_or_default();
+    let inherited = match scopes.as_slice() {
+        [scope] => collector.inherited_aliases(scope),
+        _ => Vec::new(),
+    };
+    let ty: syn::Type = syn::parse_str(ty).expect("the type parses");
+    let generics: std::collections::HashSet<String> = generics
+        .iter()
+        .map(|generic| (*generic).to_owned())
+        .collect();
+    inherited_errors(&ty, &generics, &inherited)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn a_field_rooting_an_inherited_alias_names_the_import_and_its_module() {
+    let src = "mod a { use std::collections::HashMap as Map; mod b { use super::*; #[derive(Schema)] pub struct Page; } }";
+    assert_eq!(
+        loud_errors(src, "Vec<Map<String, u8>>", &[]),
+        [
+            "`Map` here comes from the glob import of `use std::collections::HashMap as Map` in module `a`; vespera does not follow aliases through glob imports - write the full path (`std::collections::HashMap`) or import it in this module"
+        ]
+    );
+}
+
+#[test]
+fn an_inherited_alias_of_the_crate_root_says_so() {
+    let src = "use std::collections::HashMap as Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }";
+    let errors = loud_errors(src, "Map<String, u8>", &[]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("`use std::collections::HashMap as Map` in the crate root;"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_generic_parameter_or_a_leading_colon_path_is_not_the_inherited_name() {
+    let src = "use std::collections::HashMap as Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }";
+    assert_eq!(
+        loud_errors(src, "Map<u8, u8>", &["Map"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(loud_errors(src, "::Map", &[]), Vec::<String>::new());
+    assert_eq!(loud_errors(src, "Other", &[]), Vec::<String>::new());
+}
+
+/// A derive's own module's alias is its own, not an inherited name: a
+/// declaring item keeps its text as stored (no call-site alias applies).
+#[test]
+fn a_stored_item_keeps_its_text_under_the_call_site_path() {
+    let path: syn::Path = syn::parse_quote!(sj::Map);
+    let kept = super::with_declaring_item("Stored", || super::call_site_path(&path));
+    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(kept.segments.len(), 2);
 }

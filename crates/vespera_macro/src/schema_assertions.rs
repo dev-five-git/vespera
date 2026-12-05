@@ -55,8 +55,9 @@ use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
 use map_leaf::{
-    BareImports, CrateAliasImport, DeriveSite, bare_imports, crate_alias_import,
-    expand_std_aliases, is_serde_json_map_leaf, through_crate_alias,
+    BareImports, CrateAliasImport, DeriveSite, InheritedNames, bare_imports, crate_alias_import,
+    expand_std_aliases, inherited_errors, inherited_names, is_serde_json_map_leaf,
+    through_crate_alias,
 };
 pub use map_leaf::{call_site_path, resolve_file_aliases, with_declaring_item};
 
@@ -181,8 +182,9 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 ///   `sea_orm` path, or bare only when the call-site file imports it from
 ///   serde_json / SeaORM, see [`is_bare_json_value_leaf`]).
 /// - Leaf is `serde_json::Map<String, V>` (see [`is_serde_json_map_leaf`]:
-///   a bare `Map` only when the call-site file imports it from serde_json, or
-///   through a glob or a crate alias):
+///   a bare `Map` only when the derive's own module imports it from serde_json,
+///   or through a crate alias that module declares; a glob of an ancestor
+///   module is not followed, see `map_leaf::inherited_errors`):
 ///   the map itself is exempt, and its value type `V` is asserted like a
 ///   field type of its own.
 /// - Leaf type's path references any generic parameter of the parent
@@ -225,10 +227,16 @@ fn emit_field_assertions(
     let bare = bare_imports(DeriveSite::of(&input.ident));
     // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
     let aliases = crate_alias_import(&generic_idents, DeriveSite::of(&input.ident));
+    // The names an ancestor's glob would bring in: a field that roots one is an error.
+    let inherited = inherited_names(DeriveSite::of(&input.ident));
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| container_override_type(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        push_leaf_assertions(ty, ty.span(), &generic_idents, &bare, &aliases, &mut blocks);
+        // A field that roots an inherited name is refused by that error alone: its
+        // leaves are not asserted too (they would name the glob's item).
+        if !push_inherited_errors(ty, &generic_idents, &inherited, &mut blocks) {
+            push_leaf_assertions(ty, ty.span(), &generic_idents, &bare, &aliases, &mut blocks);
+        }
     }
     let fields_documented = overrides.iter().any(Option::is_none);
     if fields_documented
@@ -260,18 +268,35 @@ fn emit_field_assertions(
             // field's span (the design pins the diagnostic to the field,
             // not just its type, so `field.span()` covers the whole
             // `name: Type` declaration).
-            push_leaf_assertions(
-                documented,
-                field.span(),
-                &generic_idents,
-                &bare,
-                &aliases,
-                &mut blocks,
-            );
+            if !push_inherited_errors(documented, &generic_idents, &inherited, &mut blocks) {
+                push_leaf_assertions(
+                    documented,
+                    field.span(),
+                    &generic_idents,
+                    &bare,
+                    &aliases,
+                    &mut blocks,
+                );
+            }
         }
     }
 
     quote! { #(#blocks)* }
+}
+
+/// Push a compile error for each type path of `ty` that roots a name an ancestor
+/// module's glob brings in (see `map_leaf::inherited_errors`); `true` when there
+/// is one.
+fn push_inherited_errors(
+    ty: &Type,
+    generic_idents: &HashSet<String>,
+    inherited: &InheritedNames,
+    blocks: &mut Vec<TokenStream>,
+) -> bool {
+    let errors = inherited_errors(ty, generic_idents, inherited);
+    let found = !errors.is_empty();
+    blocks.extend(errors.iter().map(syn::Error::to_compile_error));
+    found
 }
 
 /// Push one `T: ::vespera::Schema` assertion per non-exempt leaf of `ty`.

@@ -1,0 +1,25 @@
+error[E0277]: the trait bound `user::Map: vespera::Schema` is not satisfied
+  --> tests/ui/schema_bare_map_user_module.rs:23:16
+   |
+23 |         pub m: Map,
+   |                ^^^ unsatisfied trait bound
+   |
+help: the trait `vespera::Schema` is not implemented for `user::Map`
+  --> tests/ui/schema_bare_map_user_module.rs:17:5
+   |
+17 |     pub struct Map {
+   |     ^^^^^^^^^^^^^^
+help: the following other types implement trait `vespera::Schema`
+  --> tests/ui/schema_bare_map_user_module.rs:8:14
+   |
+ 8 |     #[derive(Schema)]
+   |              ^^^^^^ `Settings`
+...
+21 |     #[derive(Schema)]
+   |              ^^^^^^ `Page`
+note: required by a bound in `__vespera_assert_schema`
+  --> tests/ui/schema_bare_map_user_module.rs:23:9
+   |
+23 |         pub m: Map,
+   |         ^^^ required by this bound in `__vespera_assert_schema`
+   = note: this error originates in the derive macro `Schema` (in Nightly builds, run with -Z macro-backtrace for more info)
