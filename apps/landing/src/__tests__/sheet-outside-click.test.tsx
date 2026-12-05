@@ -65,4 +65,35 @@ describe('ContainerAnimator outside click', () => {
 
     expect(calls).toEqual([])
   })
+
+  it('does not close on a click inside a target the caller counts as inside', async () => {
+    useClientRectVisibility()
+    const calls: boolean[] = []
+    // A results panel rendered beside the sheet, not inside it.
+    const panel = document.createElement('div')
+    const hit = document.createElement('p')
+    panel.appendChild(hit)
+    document.body.appendChild(panel)
+    try {
+      render(
+        <ContainerAnimator
+          isInsideClick={(target) => panel.contains(target)}
+          isOpen
+          setIsOpen={(next) => calls.push(next)}
+        >
+          <p>inside</p>
+        </ContainerAnimator>,
+      )
+      await tick()
+
+      hit.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      expect(calls).toEqual([])
+
+      // Any other outside click still closes the sheet.
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      expect(calls).toEqual([false])
+    } finally {
+      panel.remove()
+    }
+  })
 })

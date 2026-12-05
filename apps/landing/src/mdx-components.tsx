@@ -48,9 +48,9 @@ export const _components = {
     return (
       <Text
         as="thead"
-        bg="$cardBg"
+        bg="$cardBase"
         border="none"
-        color="$captionBold"
+        color="$textSub"
         m="0"
         textAlign="left"
       >
@@ -60,14 +60,7 @@ export const _components = {
   },
   th({ children }: { children: React.ReactNode }) {
     return (
-      <Text
-        as="th"
-        border="none"
-        color="$captionBold"
-        m="0"
-        px="20px"
-        py="14px"
-      >
+      <Text as="th" border="none" color="$textSub" m="0" px="20px" py="14px">
         {children}
       </Text>
     )

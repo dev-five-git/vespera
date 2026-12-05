@@ -32,7 +32,7 @@ export const TableHead = ({ ...props }: ComponentProps<'thead'>) => {
       as="thead"
       selectors={{
         '& tr': {
-          bg: '$cardBg',
+          bg: '$cardBase',
         },
       }}
     />

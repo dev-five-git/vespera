@@ -54,11 +54,16 @@ export function ContainerAnimator({
   setIsOpen,
   ref: refProp,
   onAnimationEnd: propOnAnimationEnd,
+  isInsideClick,
   ...props
 }: ComponentProps<typeof Box> & {
   position?: 'left' | 'right' | 'top' | 'bottom'
   isOpen: boolean
   setIsOpen: (isOpen: boolean) => void
+  // Targets that belong to this sheet even though they are not its DOM
+  // children (e.g. a results panel rendered beside it). A click on one of them
+  // is not an outside click.
+  isInsideClick?: (target: Node) => boolean
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const [innerOpen, setInnerOpen] = useState(false)
@@ -73,7 +78,12 @@ export function ContainerAnimator({
   useEffect(() => {
     if (!isOpen) return
     function handleOutsideClick(event: MouseEvent) {
-      if (ref.current && !ref.current.contains(event.target as Node)) {
+      const target = event.target as Node
+      if (
+        ref.current &&
+        !ref.current.contains(target) &&
+        !isInsideClick?.(target)
+      ) {
         setIsOpen(false)
       }
     }
@@ -88,7 +98,7 @@ export function ContainerAnimator({
       if (attach !== undefined) clearTimeout(attach)
       document.removeEventListener('click', handleOutsideClick)
     }
-  }, [setIsOpen, isOpen])
+  }, [setIsOpen, isOpen, isInsideClick])
 
   useEffect(() => {
     if (!isOpen) {
