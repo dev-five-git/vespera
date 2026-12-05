@@ -86,6 +86,12 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ),
     ("SkipNew", "pub struct SkipNew(#[serde(skip)] TwoIds);"),
     ("UnitPath", "pub struct UnitPath;"),
+    // Round 98: an array is a tuple of one type; a newtype hop must reach it.
+    ("ArrSegs", "pub struct ArrSegs([u32; 2]);"),
+    (
+        "ArrFrom",
+        r#"#[serde(from = "[u32; 2]")] pub struct ArrFrom(String);"#,
+    ),
     // Two `#[schema(name)]` renames sharing the ident `Foo` (`a::Foo` = `A`,
     // `b::Foo` = `B`); the bare ident aliases the first.
     (
@@ -225,6 +231,8 @@ fn render(func_src: &str, path_params: &[&str]) -> String {
 #[case::path_newtype_codec("path_newtype_codec", "fn f(p: Path<CodecIds>) {}", &["a", "b"])]
 #[case::path_newtype_skipped("path_newtype_skipped", "fn f(p: Path<SkipNew>) {}", &["a", "b"])]
 #[case::path_unit_struct("path_unit_struct", "fn f(p: Path<UnitPath>) {}", &["a", "b"])]
+#[case::path_newtype_array("path_newtype_array", "fn f(p: Path<ArrSegs>) {}", &["a", "b"])]
+#[case::path_from_array("path_from_array", "fn f(p: Path<ArrFrom>) {}", &["a", "b"])]
 fn parameter_shapes(#[case] name: &str, #[case] func_src: &str, #[case] path_params: &[&str]) {
     insta::assert_snapshot!(
         format!("parameter_shapes_{name}"),

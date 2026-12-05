@@ -91,18 +91,6 @@ pub(in crate::parser) fn path_extractor_parameters(
             .collect();
     }
 
-    if let Type::Array(array) = inner_ty {
-        return path_params
-            .iter()
-            .map(|name| {
-                path_parameter(
-                    name,
-                    segment_schema(&array.elem, known_schemas, struct_definitions),
-                )
-            })
-            .collect();
-    }
-
     path_parameters_from(inner_ty, path_params, known_schemas, struct_definitions, 0)
 }
 
@@ -119,8 +107,15 @@ fn path_parameters_from(
 
     // `Path<HashMap<String, V>>` / `Path<Vec<T>>`: axum hands every segment
     // to the map / sequence, so each one is a `V` / `T` — never the whole
-    // object or array.
-    if let Some(element) = path_collection_element(inner_ty) {
+    // object or array. `Path<[T; N]>` is the same: serde reads it as a tuple
+    // whose elements all share the type `T`. This arm also runs after a
+    // newtype / `serde(from | try_from | transparent)` hop, so
+    // `struct Segs([u32; 2]);` documents each segment as `T`.
+    let collection_element = match inner_ty {
+        Type::Array(array) => Some(array.elem.as_ref()),
+        _ => path_collection_element(inner_ty),
+    };
+    if let Some(element) = collection_element {
         return path_params
             .iter()
             .map(|name| {
