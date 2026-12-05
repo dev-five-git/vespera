@@ -129,3 +129,16 @@ fn root_declares_bin(src_dir: &Path) -> bool {
                 .any(|item| matches!(item, syn::Item::Mod(module) if module.ident == "bin"))
         })
 }
+
+/// The build identity the crate-wide scan depends on (`CARGO_BIN_NAME` picks
+/// the binary's roots, `CARGO_PKG_NAME` its own `main.rs`): the scan memo is
+/// keyed by it, so one process serving two builds never mixes their roots.
+pub(super) type BuildIdentity = (Option<String>, Option<String>);
+
+/// The current [`BuildIdentity`] (read through [`crate::env_access`]).
+pub(super) fn build_identity() -> BuildIdentity {
+    (
+        crate::env_access::var("CARGO_BIN_NAME").ok(),
+        crate::env_access::var("CARGO_PKG_NAME").ok(),
+    )
+}
