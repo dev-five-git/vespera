@@ -114,8 +114,9 @@ pub struct WireRequestHeader<'a> {
     )]
     pub remote_addr: Option<Cow<'a, str>>,
     /// Optional scheme the client used (`"http"` / `"https"`, ASCII
-    /// case-insensitive).  Inserted as an [`http::uri::Scheme`] request
-    /// extension (`Extension<Scheme>`); any other value is ignored.
+    /// case-insensitive, surrounding ASCII whitespace ignored).  Inserted as
+    /// an [`http::uri::Scheme`] request extension (`Extension<Scheme>`); any
+    /// other value (including one padded with Unicode whitespace) is ignored.
     #[cfg_attr(
         any(test, feature = "bench-support"),
         serde(default, borrow, deserialize_with = "de_opt_cow")

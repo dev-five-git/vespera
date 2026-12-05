@@ -41,7 +41,7 @@ impl ConnectionInfo {
     #[must_use]
     pub fn parse(remote_addr: Option<&str>, scheme: Option<&str>) -> Self {
         Self {
-            remote_addr: remote_addr.and_then(|addr| addr.trim().parse().ok()),
+            remote_addr: remote_addr.and_then(|addr| addr.trim_ascii().parse().ok()),
             scheme: scheme.and_then(parse_scheme),
             principal: None,
         }
@@ -69,10 +69,10 @@ impl ConnectionInfo {
     }
 }
 
-/// `http` / `https` (ASCII case-insensitive) → [`Scheme`]; anything else is
-/// ignored.
+/// `http` / `https` (ASCII case-insensitive, surrounding ASCII whitespace
+/// ignored) → [`Scheme`]; anything else is ignored.
 fn parse_scheme(raw: &str) -> Option<Scheme> {
-    let raw = raw.trim();
+    let raw = raw.trim_ascii();
     if raw.eq_ignore_ascii_case("https") {
         Some(Scheme::HTTPS)
     } else if raw.eq_ignore_ascii_case("http") {

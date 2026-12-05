@@ -155,11 +155,12 @@ static METHOD_CACHE: OnceLock<MethodCacheState> = OnceLock::new();
 const ZERO_READ_YIELD_THRESHOLD: u32 = 16;
 const ZERO_READ_BACKOFF_STEP: Duration = Duration::from_micros(50);
 const ZERO_READ_BACKOFF_CAP: Duration = Duration::from_millis(1);
-/// Total silence after which a run of empty `InputStream.read` results
-/// aborts the request body.  The stream may stay open with no data for any
-/// length of time (the keep-open contract), so the abort is not a count:
-/// only an unbroken run of empty reads lasting this long is treated as a
-/// stalled stream (matches the inprocess producer's budget).
+/// Total silence after which a run of empty (`0`) `InputStream.read` results
+/// aborts the request body.  The abort is not a count: a read that is still
+/// blocked has no bound here (the stream may stay open with no data for any
+/// length of time, the keep-open contract), and only an unbroken run of
+/// `0`-returning reads lasting this long is treated as a stalled stream
+/// (matches the inprocess producer's budget).
 const ZERO_READ_SILENCE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Whether a run of empty reads that began at `started` has been silent for

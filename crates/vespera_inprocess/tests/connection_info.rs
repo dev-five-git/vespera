@@ -78,6 +78,21 @@ const MISSING_CONNECT_INFO: &str = "Missing request extension";
     200,
     "203.0.113.9:80|-"
 )]
+#[case::ascii_padded_scheme_is_trimmed(
+    r#","remote_addr":"203.0.113.9:80","scheme":" https ""#,
+    200,
+    "203.0.113.9:80|https"
+)]
+#[case::unicode_padded_scheme_is_ignored(
+    ",\"remote_addr\":\"203.0.113.9:80\",\"scheme\":\"\u{3000}https\"",
+    200,
+    "203.0.113.9:80|-"
+)]
+#[case::unicode_padded_address_is_ignored(
+    ",\"remote_addr\":\"\u{3000}203.0.113.9:80\"",
+    500,
+    MISSING_CONNECT_INFO
+)]
 #[case::absent(r"", 500, MISSING_CONNECT_INFO)]
 #[tokio::test]
 async fn buffered_dispatch_inserts_connect_info(
