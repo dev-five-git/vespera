@@ -68,6 +68,7 @@ const DEFINITIONS: &[(&str, &str)] = &[
         "Internal",
         r#"#[serde(tag = "t")] enum Internal { A { x: u8 }, B { y: String } }"#,
     ),
+    ("TReq", "struct TReq { t: String }"),
     ("OnlyA", "enum OnlyA { A(u8) }"),
     ("ANum", "struct ANum { A: u8 }"),
     (
@@ -743,4 +744,17 @@ fn optional_adjacent_enum_whose_tag_a_later_taker_requires_refuses_every_body(#[
         serde_json::Value::Null,
         "{src}"
     );
+}
+
+/// R98-P3-L2: an internally tagged enum borrows its buffered entries (serde's
+/// `deserialize_any` path, FlatMapAccess), so a later required `t` still sees
+/// the tag: serde accepts `{"t":"A","x":1}` and the request view must too.
+#[test]
+fn internal_tag_still_satisfies_a_later_required_taker() {
+    let src = "struct Req { #[serde(flatten)] i: Internal, #[serde(flatten)] r: TReq }";
+    assert!(request_accepts(src, &serde_json::json!({"t": "A", "x": 1})));
+    assert!(request_accepts(
+        src,
+        &serde_json::json!({"t": "B", "y": "s"})
+    ));
 }
