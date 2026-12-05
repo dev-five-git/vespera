@@ -123,7 +123,7 @@ pub fn crate_layout() -> Option<CrateLayout> {
             const { std::cell::RefCell::new(None) };
     }
     let manifest_dir = file_cache::get_manifest_dir()?;
-    let call_site = proc_macro2::Span::call_site().local_file();
+    let call_site = call_site_file();
     let key: Key = (
         file_cache::current_epoch(),
         manifest_dir,
@@ -143,6 +143,19 @@ pub fn crate_layout() -> Option<CrateLayout> {
     let layout = layout_for(Path::new(&key.1), key.2.as_deref());
     MEMO.with(|memo| *memo.borrow_mut() = Some((key, layout.clone())));
     Some(layout)
+}
+
+/// The file of the macro call site (`Span::call_site().local_file()`), read
+/// through one seam so unit tests can name a call site (`src/bin/` entries
+/// need one; a fallback span has no file).
+pub fn call_site_file() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(file) = test_call_site::get() {
+            return Some(file);
+        }
+    }
+    proc_macro2::Span::call_site().local_file()
 }
 
 /// The layout for a crate in `manifest_dir` whose macro call site is
@@ -344,6 +357,37 @@ fn relative_to(file: &Path, dir: &Path) -> Option<String> {
     }
     let skip = names.len().checked_sub(count)?;
     Some(names[skip..].join("/"))
+}
+
+/// Unit-test override of [`call_site_file`] (per thread; cleared on drop).
+#[cfg(test)]
+pub mod test_call_site {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Clears the override when dropped.
+    pub struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE.with(|value| *value.borrow_mut() = None);
+        }
+    }
+
+    /// Makes [`super::call_site_file`] answer `file` on this thread.
+    pub fn set(file: PathBuf) -> Guard {
+        OVERRIDE.with(|value| *value.borrow_mut() = Some(file));
+        Guard
+    }
+
+    /// The override, when one is set.
+    pub(super) fn get() -> Option<PathBuf> {
+        OVERRIDE.with(|value| value.borrow().clone())
+    }
 }
 
 #[cfg(test)]

@@ -20,41 +20,62 @@ use std::sync::Arc;
 
 use crate::metadata::StructMetadata;
 use crate::schema_macro::circular::{CircularAnalysis, analyze_circular_refs};
+use crate::schema_macro::crate_layout::{CrateLayout, call_site_file, layout_for};
 use crate::schema_macro::file_lookup::{
     find_fk_column_from_target_entity, find_struct_from_schema_path,
 };
 
 use super::{
-    FILE_CACHE, FileCache, PathLookupEntry, ensure_file_list, get_fingerprint_cached, tracked,
+    FILE_CACHE, FileCache, PathLookupEntry, ensure_file_list, get_fingerprint_cached,
+    get_manifest_dir, tracked,
 };
 
 /// Outcome of probing a path-keyed lookup cache.
 ///
-/// `Hit` short-circuits with the cached value. `Miss` carries the
-/// `path_lookup_fingerprint` already computed during the probe, so the insert
-/// path can reuse it instead of recomputing the (potentially `src`-tree-walking)
-/// fingerprint a second time — the redundant double-fingerprint the previous
-/// read-then-insert pair paid on every cache miss — plus the number of files
-/// read so far: a resolution that reads a NEW file (a `#[path]` module
-/// outside the module directory) recomputes it, so that file is covered.
+/// `Hit` short-circuits with the cached value. `Miss` carries what the probe
+/// measured (see [`Miss`]) so the insert path can reuse it.
 enum Probe<T> {
     Hit(T),
-    Miss(u64, usize),
+    Miss(Miss),
+}
+
+/// What a cross-epoch probe of a path-keyed cache measured.
+///
+/// `fingerprint` is the `path_lookup_fingerprint` the probe already computed,
+/// so the insert path does not recompute the (potentially `src`-tree-walking)
+/// fingerprint a second time. `files_read` is the number of files read so far:
+/// a resolution that reads a NEW file (a `#[path]` module outside the module
+/// directory) recomputes the fingerprint, so that file is covered. `layout` is
+/// the crate layout the fingerprint was computed for.
+struct Miss {
+    fingerprint: u64,
+    files_read: usize,
+    layout: Option<CrateLayout>,
 }
 
 /// The fingerprint a miss stores: the probe's, unless the resolution read a
 /// file not read before (then that file may be one outside the module
 /// directory the probe's fingerprint did not cover).
-fn insert_fingerprint(
-    cache: &mut FileCache,
-    path_str: &str,
-    (fingerprint, files_read): (u64, usize),
-) -> u64 {
-    if cache.mtime_epoch_cache.len() == files_read {
-        fingerprint
+fn insert_fingerprint(cache: &mut FileCache, path_str: &str, miss: &Miss) -> u64 {
+    if cache.mtime_epoch_cache.len() == miss.files_read {
+        miss.fingerprint
     } else {
-        path_lookup_fingerprint(cache, path_str)
+        path_lookup_fingerprint(cache, miss.layout.as_ref(), path_str)
     }
+}
+
+/// The crate layout a cross-epoch probe fingerprints, computed BEFORE the
+/// caller borrows `FILE_CACHE` (R94-SMF-H1). `layout_for` reads `Cargo.toml`
+/// through the file cache when the call site is a `src/bin/` entry of the
+/// binary being built (`cargo_bins::manifest_bin_path`), so computing it under
+/// a borrow re-entered the cache and panicked. Called inside the caller's
+/// tracked computation, that read is still a dependency of the cached entry.
+fn probe_layout() -> Option<CrateLayout> {
+    let manifest_dir = get_manifest_dir()?;
+    Some(layout_for(
+        Path::new(&manifest_dir),
+        call_site_file().as_deref(),
+    ))
 }
 
 /// Every file this thread has probed that the `src_dir` `.rs` listing does
@@ -144,18 +165,21 @@ pub fn get_circular_analysis(
 /// stay warm across epoch bumps so repeated `schema_type!` /
 /// `#[derive(Schema)]` expansions in one crate build share path-resolution
 /// work, and stay correct because a disk change perturbs the fingerprint.
-fn path_lookup_fingerprint(cache: &mut FileCache, path_str: &str) -> u64 {
+///
+/// `layout` comes from [`probe_layout`], computed before the caller borrowed
+/// `FILE_CACHE`: this function must not call `layout_for` itself (it would
+/// re-enter the cache; R94-SMF-H1). `None` (no manifest dir) hashes the path
+/// string alone.
+fn path_lookup_fingerprint(
+    cache: &mut FileCache,
+    layout: Option<&CrateLayout>,
+    path_str: &str,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     path_str.hash(&mut hasher);
-
-    let Some(manifest_dir) = super::get_manifest_dir_inner(cache) else {
-        return hasher.finish();
-    };
-    let layout = crate::schema_macro::crate_layout::layout_for(
-        Path::new(&manifest_dir),
-        proc_macro2::Span::call_site().local_file().as_deref(),
-    );
-    crate_fingerprint(cache, layout).hash(&mut hasher);
+    if let Some(layout) = layout {
+        crate_fingerprint(cache, layout).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -163,10 +187,7 @@ fn path_lookup_fingerprint(cache: &mut FileCache, path_str: &str) -> u64 {
 /// layout and number of files read so far (`out_of_tree_files` grows as the
 /// invocation reads `#[path]` files): hashing every source file once per
 /// distinct lookup key made each `schema_type!` O(keys x files).
-fn crate_fingerprint(
-    cache: &mut FileCache,
-    layout: crate::schema_macro::crate_layout::CrateLayout,
-) -> u64 {
+fn crate_fingerprint(cache: &mut FileCache, layout: &CrateLayout) -> u64 {
     // The memo keeps the inputs of its computation (R24-SM1-L3): a hit must
     // report the listing and files the fingerprint covers to the enclosing
     // tracked computation, as the miss did.
@@ -183,7 +204,7 @@ fn crate_fingerprint(
     let hit = MEMO.with(|memo| {
         memo.borrow()
             .as_ref()
-            .filter(|(memo_at, memo_layout, _, _)| *memo_at == at && *memo_layout == layout)
+            .filter(|(memo_at, memo_layout, _, _)| *memo_at == at && memo_layout == layout)
             .map(|(_, _, fingerprint, deps)| (*fingerprint, deps.clone()))
     });
     if let Some((fingerprint, deps)) = hit {
@@ -210,7 +231,7 @@ fn crate_fingerprint(
     // Keyed by the probe count AFTER hashing: the first hash of an epoch
     // probes the source files itself.
     let at = (cache.epoch, cache.mtime_epoch_cache.len());
-    MEMO.with(|memo| *memo.borrow_mut() = Some((at, layout, fingerprint, deps)));
+    MEMO.with(|memo| *memo.borrow_mut() = Some((at, layout.clone(), fingerprint, deps)));
     fingerprint
 }
 
@@ -247,27 +268,35 @@ fn fingerprint_path(cache: &mut FileCache, path: &Path, hasher: &mut DefaultHash
 /// any file the resolution reads forces a re-resolution — including in a
 /// long-lived rust-analyzer proc-macro server.
 pub fn get_struct_from_schema_path(path_str: &str) -> Option<Arc<StructMetadata>> {
-    // Probe the cache; the borrow ends before the lookup below, which
-    // re-enters FILE_CACHE. The probe is tracked: its own reads (the
-    // fingerprint) and a served entry's inputs both reach the caller's frame.
+    // Probe the cache; the borrows end before the lookup below, which
+    // re-enters FILE_CACHE. The probe is tracked: its own reads (the layout's
+    // `Cargo.toml`, the fingerprint) and a served entry's inputs both reach the
+    // caller's frame.
     let (probe, mut deps) = tracked::tracked(|| {
+        // Epoch-hit fast path: an entry already validated THIS epoch is fresh
+        // WITHOUT recomputing the fingerprint — which, for a single-segment
+        // path, walks the entire `src` tree.
+        let fresh = FILE_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            cache
+                .struct_lookup
+                .get(path_str)
+                .filter(|entry| entry.last_epoch_validated == cache.epoch)
+                .map(|entry| {
+                    tracked::replay(&entry.deps);
+                    entry.value.clone()
+                })
+        });
+        if let Some(value) = fresh {
+            return Probe::Hit(value);
+        }
+        // Cross-epoch / absent: the layout first (no borrow held), then the
+        // fingerprint ONCE, reused for the insert below on a miss.
+        let layout = probe_layout();
         FILE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let epoch = cache.epoch;
-            // Epoch-hit fast path: an entry already validated THIS epoch is fresh
-            // WITHOUT recomputing the fingerprint — which, for a single-segment
-            // path, walks the entire `src` tree. The previous code computed the
-            // fingerprint unconditionally even when the epoch stamp already proved
-            // freshness.
-            if let Some(entry) = cache.struct_lookup.get(path_str)
-                && entry.last_epoch_validated == epoch
-            {
-                tracked::replay(&entry.deps);
-                return Probe::Hit(entry.value.clone());
-            }
-            // Cross-epoch / absent: compute the fingerprint ONCE and reuse it for
-            // the insert below on a miss.
-            let fingerprint = path_lookup_fingerprint(&mut cache, path_str);
+            let fingerprint = path_lookup_fingerprint(&mut cache, layout.as_ref(), path_str);
             if let Some(entry) = cache.struct_lookup.get_mut(path_str)
                 && entry.fingerprint == fingerprint
             {
@@ -276,15 +305,19 @@ pub fn get_struct_from_schema_path(path_str: &str) -> Option<Arc<StructMetadata>
                 tracked::replay(&entry.deps);
                 return Probe::Hit(entry.value.clone());
             }
-            Probe::Miss(fingerprint, cache.mtime_epoch_cache.len())
+            Probe::Miss(Miss {
+                fingerprint,
+                files_read: cache.mtime_epoch_cache.len(),
+                layout,
+            })
         })
     });
-    let fingerprint = match probe {
+    let miss = match probe {
         Probe::Hit(value) => {
             FILE_CACHE.with(|cache| cache.borrow_mut().struct_lookup_cache_hits += 1);
             return value;
         }
-        Probe::Miss(fingerprint, files_read) => (fingerprint, files_read),
+        Probe::Miss(miss) => miss,
     };
 
     let (result, resolved_deps) =
@@ -294,7 +327,7 @@ pub fn get_struct_from_schema_path(path_str: &str) -> Option<Arc<StructMetadata>
     FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let epoch = cache.epoch;
-        let fingerprint = insert_fingerprint(&mut cache, path_str, fingerprint);
+        let fingerprint = insert_fingerprint(&mut cache, path_str, &miss);
         cache.struct_lookup.insert(
             path_str.to_string(),
             PathLookupEntry {
@@ -320,22 +353,32 @@ pub fn get_fk_column(schema_path: &str, via_rel: &str) -> Option<(String, Option
 
     // Probe the cache (entries deliberately SURVIVE epoch bumps — freshness
     // comes from `last_epoch_validated` + `path_lookup_fingerprint`). The
-    // borrow ends before the lookup below, which re-enters FILE_CACHE. The
+    // borrows end before the lookup below, which re-enters FILE_CACHE. The
     // probe is tracked, as in `get_struct_from_schema_path` (R23-M1).
     let (probe, mut deps) = tracked::tracked(|| {
+        // Epoch-hit fast path: skip the (possibly `src`-tree-walking)
+        // fingerprint when the entry was already validated this epoch.
+        let fresh = FILE_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            cache
+                .fk_column_lookup
+                .get(&key)
+                .filter(|entry| entry.last_epoch_validated == cache.epoch)
+                .map(|entry| {
+                    tracked::replay(&entry.deps);
+                    entry.value.clone()
+                })
+        });
+        if let Some(value) = fresh {
+            return Probe::Hit(value);
+        }
+        // Cross-epoch / absent: the layout first (no borrow held), then the
+        // fingerprint ONCE, reused on miss.
+        let layout = probe_layout();
         FILE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let epoch = cache.epoch;
-            // Epoch-hit fast path: skip the (possibly `src`-tree-walking)
-            // fingerprint when the entry was already validated this epoch.
-            if let Some(entry) = cache.fk_column_lookup.get(&key)
-                && entry.last_epoch_validated == epoch
-            {
-                tracked::replay(&entry.deps);
-                return Probe::Hit(entry.value.clone());
-            }
-            // Cross-epoch / absent: compute the fingerprint ONCE, reuse on miss.
-            let fingerprint = path_lookup_fingerprint(&mut cache, schema_path);
+            let fingerprint = path_lookup_fingerprint(&mut cache, layout.as_ref(), schema_path);
             if let Some(entry) = cache.fk_column_lookup.get_mut(&key)
                 && entry.fingerprint == fingerprint
             {
@@ -343,15 +386,19 @@ pub fn get_fk_column(schema_path: &str, via_rel: &str) -> Option<(String, Option
                 tracked::replay(&entry.deps);
                 return Probe::Hit(entry.value.clone());
             }
-            Probe::Miss(fingerprint, cache.mtime_epoch_cache.len())
+            Probe::Miss(Miss {
+                fingerprint,
+                files_read: cache.mtime_epoch_cache.len(),
+                layout,
+            })
         })
     });
-    let fingerprint = match probe {
+    let miss = match probe {
         Probe::Hit(value) => {
             FILE_CACHE.with(|cache| cache.borrow_mut().fk_column_cache_hits += 1);
             return value;
         }
-        Probe::Miss(fingerprint, files_read) => (fingerprint, files_read),
+        Probe::Miss(miss) => miss,
     };
 
     let (result, resolved_deps) =
@@ -361,7 +408,7 @@ pub fn get_fk_column(schema_path: &str, via_rel: &str) -> Option<(String, Option
     FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let epoch = cache.epoch;
-        let fingerprint = insert_fingerprint(&mut cache, schema_path, fingerprint);
+        let fingerprint = insert_fingerprint(&mut cache, schema_path, &miss);
         cache.fk_column_lookup.insert(
             key,
             PathLookupEntry {
@@ -419,6 +466,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::schema_macro::crate_layout::test_call_site;
     use crate::schema_macro::file_cache::bump_epoch;
 
     /// Without a manifest dir the fingerprint is the path string's hash alone.
@@ -432,14 +480,16 @@ mod tests {
             path.hash(&mut hasher);
             hasher.finish()
         };
+        let layout = probe_layout();
+        assert!(layout.is_none());
         FILE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             assert_eq!(
-                path_lookup_fingerprint(&mut cache, "crate::Model"),
+                path_lookup_fingerprint(&mut cache, layout.as_ref(), "crate::Model"),
                 path_only("crate::Model")
             );
             assert_ne!(
-                path_lookup_fingerprint(&mut cache, "crate::Other"),
+                path_lookup_fingerprint(&mut cache, layout.as_ref(), "crate::Other"),
                 path_only("crate::Model")
             );
         });
@@ -676,7 +726,7 @@ mod tests {
         bump_epoch();
         let layout = crate::schema_macro::crate_layout::layout_for(temp.path(), None);
         let fingerprint = |layout: &crate::schema_macro::crate_layout::CrateLayout| {
-            FILE_CACHE.with(|cache| crate_fingerprint(&mut cache.borrow_mut(), layout.clone()))
+            FILE_CACHE.with(|cache| crate_fingerprint(&mut cache.borrow_mut(), layout))
         };
         // Outside any tracked computation: computes and memoizes the fingerprint.
         let first = fingerprint(&layout);
@@ -691,6 +741,79 @@ mod tests {
         assert!(
             !deps.still_valid(),
             "a file created in src/ must invalidate the memo-hit computation"
+        );
+    }
+
+    const BIN_MANIFEST: &str =
+        "[package]\nname = \"demo\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n";
+    const BIN_MODEL: &str = "pub struct Model {\n    pub owner_id: i32,\n    #[sea_orm(belongs_to, relation_enum = \"Owner\", from = \"owner_id\", to = \"id\")]\n    pub owner: BelongsTo<super::owner::Entity>,\n}";
+
+    /// A binary crate in a temp dir: `src/bin/tool.rs` is the binary being
+    /// built (`CARGO_BIN_NAME`) and the call site, with a model beside it.
+    fn bin_crate(
+        temp: &TempDir,
+    ) -> (
+        std::path::PathBuf,
+        Vec<crate::env_access::test_env::EnvGuard>,
+    ) {
+        let bin_dir = temp.path().join("src/bin");
+        std::fs::create_dir_all(bin_dir.join("models")).unwrap();
+        std::fs::write(temp.path().join("Cargo.toml"), BIN_MANIFEST).unwrap();
+        std::fs::write(bin_dir.join("tool.rs"), "fn main() {}").unwrap();
+        std::fs::write(bin_dir.join("models/user.rs"), BIN_MODEL).unwrap();
+        let guards = vec![
+            crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path()),
+            crate::env_access::test_env::set_var("CARGO_BIN_NAME", "tool"),
+        ];
+        (bin_dir.join("tool.rs"), guards)
+    }
+
+    /// R94-SMF-H1: a `src/bin/` call site of the binary being built reads
+    /// `Cargo.toml` (its `[[bin]]` table) through the file cache. The cross-epoch
+    /// probe used to compute that layout while `FILE_CACHE` was borrowed, so a
+    /// cold lookup panicked with `BorrowMutError`. Both lookups must resolve.
+    #[test]
+    fn bin_call_site_lookups_resolve_from_a_cold_cache() {
+        let temp = TempDir::new().unwrap();
+        let (call_site, _guards) = bin_crate(&temp);
+        let _call_site = test_call_site::set(call_site);
+
+        bump_epoch();
+        let model = get_struct_from_schema_path("crate::models::user::Model")
+            .expect("the binary's own model resolves");
+        assert!(model.definition.contains("owner_id"));
+        assert_eq!(
+            get_fk_column("crate::models::user::Schema", "Owner"),
+            Some(("owner_id".to_string(), Some("id".to_string())))
+        );
+    }
+
+    /// R93-PARSER1-L1 through the binary layout: the `Cargo.toml` read made
+    /// while the probe computes the layout is a tracked dependency, so editing
+    /// the manifest invalidates a computation that resolved the binary's model.
+    #[test]
+    fn bin_manifest_edit_invalidates_a_tracked_bin_lookup() {
+        use crate::schema_macro::file_cache::Tracked;
+        let temp = TempDir::new().unwrap();
+        let (call_site, _guards) = bin_crate(&temp);
+        let _call_site = test_call_site::set(call_site);
+
+        bump_epoch();
+        let mut memo = Tracked::compute(|| {
+            get_struct_from_schema_path("crate::models::user::Model").is_some()
+        });
+        assert_eq!(memo.get(), Some(true));
+
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            format!("{BIN_MANIFEST}# edited\n"),
+        )
+        .unwrap();
+        bump_epoch();
+        assert_eq!(
+            memo.get(),
+            None,
+            "the manifest edit must invalidate the memo"
         );
     }
 }
