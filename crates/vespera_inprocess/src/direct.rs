@@ -97,6 +97,10 @@ pub struct PendingDirectResponse {
     body: Option<Body>,
     exact_remaining: Option<u64>,
     prefers_streaming: bool,
+    /// The dispatch span of the overflowing call: [`Self::stream`] runs the
+    /// body tail inside it, possibly long after that span closed.
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
 }
 
 impl std::fmt::Debug for PendingDirectResponse {
@@ -130,6 +134,8 @@ impl PendingDirectResponse {
             body: None,
             exact_remaining: Some(0),
             prefers_streaming: false,
+            #[cfg(feature = "tracing")]
+            span: tracing::Span::none(),
         }
     }
 
@@ -141,6 +147,8 @@ impl PendingDirectResponse {
             body: Some(body),
             exact_remaining,
             prefers_streaming,
+            #[cfg(feature = "tracing")]
+            span: tracing::Span::current(),
         }
     }
 
@@ -276,11 +284,25 @@ impl PendingDirectResponse {
         F: FnMut(&[u8]) -> ControlFlow<()>,
     {
         on_header(&self.header);
+        #[cfg(feature = "tracing")]
+        let span = self.span.clone();
+        let tail = self.stream_tail(&mut on_chunk);
+        // The outcome is reported inside the overflowing dispatch's span,
+        // as for every streaming mode (`obs::in_span`).
+        #[cfg(feature = "tracing")]
+        let tail = crate::obs::in_span(span, tail);
+        tail.await
+    }
+
+    async fn stream_tail<F>(self, on_chunk: &mut F) -> StreamOutcome
+    where
+        F: FnMut(&[u8]) -> ControlFlow<()>,
+    {
         if !self.prefix.is_empty() && on_chunk(&self.prefix).is_break() {
             return StreamOutcome::SinkStopped;
         }
         match self.body {
-            Some(body) => stream_body_tail(body, &mut on_chunk, true).await,
+            Some(body) => stream_body_tail(body, on_chunk, true).await,
             None => StreamOutcome::Complete,
         }
     }

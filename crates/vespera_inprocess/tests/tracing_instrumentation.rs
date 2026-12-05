@@ -19,8 +19,9 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use vespera_inprocess::{
-    DirectWriteResult, RequestChunk, Router, StreamOutcome, dispatch_bidirectional_streaming,
-    dispatch_from_bytes, dispatch_from_bytes_async, dispatch_into, dispatch_streaming_async,
+    DirectWriteResult, RequestChunk, ResumableDirectWrite, Router, StreamOutcome,
+    dispatch_bidirectional_streaming, dispatch_from_bytes, dispatch_from_bytes_async,
+    dispatch_into, dispatch_into_async_borrowed_resumable, dispatch_streaming_async,
     dispatch_streaming_with_header_async, error_wire, register_app, register_app_named,
     set_max_request_bytes,
 };
@@ -140,10 +141,19 @@ async fn broken() -> axum::body::Body {
     ]))
 }
 
+/// An endless-looking `text/event-stream` body (one event is enough here).
+async fn events() -> axum::response::Response {
+    axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .body(axum::body::Body::from(&b"data: tick\n\n"[..]))
+        .unwrap()
+}
+
 fn app() -> Router {
     Router::new()
         .route("/ok", get(|| async { "ok" }).post(|| async { "posted" }))
         .route("/broken", get(broken))
+        .route("/events", get(events))
         .route("/panic", get(panics))
         .route("/users/{id}/tokens/{token}", get(|| async { "user" }))
 }
@@ -676,6 +686,37 @@ fn error_wire_events_by_status_outside_a_dispatch() {
     );
     let state = capture.0.lock().unwrap();
     assert!(!state.spans[0].fields.contains_key("status"));
+}
+
+/// A resumable overflow of a `text/event-stream` body is streamed after its
+/// `direct` dispatch span closed: the sink stop is still `499` plus a DEBUG
+/// event inside that span (the stash path the JNI `DirectStash.stream0` uses).
+#[test]
+fn resumable_overflow_stream_stop_is_reported_inside_the_direct_span() {
+    let _guard = setup();
+    let capture = Capture::default();
+    let outcome = capture.run(|| {
+        let rt = runtime();
+        let mut out = [0u8; 8];
+        let ResumableDirectWrite::Overflow(pending) = rt.block_on(
+            dispatch_into_async_borrowed_resumable(&get_wire("/events"), &mut out),
+        ) else {
+            panic!("the response does not fit an 8-byte buffer");
+        };
+        rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Break(())))
+    });
+    assert_eq!(outcome, StreamOutcome::SinkStopped);
+    let span = capture.dispatch_span();
+    assert_eq!(field(&span, "mode"), "direct");
+    assert_eq!(field(&span, "status"), "499");
+    assert_eq!(
+        capture.events(),
+        [(
+            Level::DEBUG,
+            "vespera dispatch: response sink stopped (client disconnected)".to_owned(),
+            Some("vespera.dispatch")
+        )]
+    );
 }
 
 /// Smoke test only: with no subscriber a dispatch still succeeds.  Which

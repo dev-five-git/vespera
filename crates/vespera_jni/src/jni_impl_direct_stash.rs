@@ -156,9 +156,9 @@ impl Stash {
         pending: PendingDirectResponse,
         limits: Limits,
         evicted: &mut Vec<(Instant, PendingDirectResponse)>,
-    ) -> Result<u64, (Refusal, PendingDirectResponse)> {
+    ) -> Result<u64, (Refusal, Box<PendingDirectResponse>)> {
         if self.closed {
-            return Err((Refusal::Closed, pending));
+            return Err((Refusal::Closed, Box::new(pending)));
         }
         self.sweep(now, evicted);
         let incoming = pending.held_bytes();
@@ -172,7 +172,7 @@ impl Stash {
             let fits = in_use < limits.entries
                 && (held == 0 || held.saturating_add(incoming) <= limits.bytes);
             if !fits {
-                return Err((Refusal::Full, pending));
+                return Err((Refusal::Full, Box::new(pending)));
             }
             let token = self.next;
             self.next = self.next.wrapping_add(1).max(1);

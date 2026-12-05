@@ -11,9 +11,11 @@
 //!   generated `Option<T>` adapters so the field keeps the source's format.
 //! - `rename = [("old", "new")]` renames the Rust field only; the JSON key
 //!   stays the old one (explicit `#[serde(rename)]`, else the DTO's `rename_all`).
-//! - Container keys that need impls on the DTO (`from` / `try_from` / `into`
-//!   / `default`) are dropped, the rest (`deny_unknown_fields`, `tag`, ...)
-//!   kept even when they share an attribute with `rename_all`; a `tag` keeps
+//! - Container keys that need impls on the DTO (`from` / `try_from` / `into`)
+//!   are dropped; a source container `default` is carried as a generated
+//!   DTO-building fn (the DTO's missing keys take the source's defaults). The
+//!   rest (`deny_unknown_fields`, `tag`, ...) is kept even when it shares an
+//!   attribute with `rename_all`; a `tag` keeps
 //!   the source's tag value (the DTO is renamed to the source's serde name).
 //!
 //! Every struct below used to be a compile error (or emitted the wrong key).
@@ -158,9 +160,14 @@ pub struct Settings {
 schema_type!(SettingsDto from Settings);
 
 #[test]
-fn container_default_dropped_but_deny_unknown_fields_kept() {
+fn container_default_carried_and_deny_unknown_fields_kept() {
     let ok: SettingsDto = serde_json::from_value(json!({ "darkMode": true })).unwrap();
     assert!(ok.dark_mode);
+    assert!(
+        !serde_json::from_value::<SettingsDto>(json!({}))
+            .unwrap()
+            .dark_mode
+    );
     assert!(serde_json::from_value::<SettingsDto>(json!({ "darkMode": true, "x": 1 })).is_err());
 }
 
