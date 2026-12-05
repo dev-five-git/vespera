@@ -418,6 +418,11 @@ fn crate_rooted_serde_json_value_is_not_allowlisted() {
         "self::serde_json::Value",
         "super::serde_json::Value",
         "crate::serde_json::JsonValue",
+        // R95-MR5-L3: the same holds for a SeaORM `JsonValue` under those roots,
+        // which is the user's own type, not serde_json's alias.
+        "crate::sea_orm::JsonValue",
+        "self::sea_orm::JsonValue",
+        "super::sea_orm::JsonValue",
     ] {
         assert!(!is_serde_json_value_leaf(&parse_ty(src)), "{src}");
     }
@@ -425,6 +430,7 @@ fn crate_rooted_serde_json_value_is_not_allowlisted() {
         "vespera::serde_json::Value"
     )));
     assert!(is_serde_json_value_leaf(&parse_ty("sea_orm::JsonValue")));
+    assert!(is_serde_json_value_leaf(&parse_ty("::sea_orm::JsonValue")));
 }
 
 #[test]

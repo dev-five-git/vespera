@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use vespera_core::route::{HttpMethod, PathItem};
 
+use super::route_claims::spelling;
 use crate::{
     file_utils::normalize_path_key,
     metadata::CollectedMetadata,
@@ -247,6 +248,8 @@ fn assemble_path_items(
     // read inside the duplicate-route error branch below, so cloning the path
     // and handler name for every route was two wasted allocations per route.
     let mut claimed: HashMap<(String, HttpMethod), (&str, &str)> = HashMap::new();
+    // The first spelling of each template (R95-MR3-L1).
+    let mut first_spelling: HashMap<String, (&str, &str)> = HashMap::new();
     for (idx, method, operation) in results {
         let route_meta = &metadata.routes[idx];
         if let Some(tags) = &route_meta.tags {
@@ -257,13 +260,23 @@ fn assemble_path_items(
         // Keyed by the OpenAPI template (the `PathItem` key), so `{*rest}`
         // and `{rest}` spellings of one entry name the earlier handler.
         let template = openapi_path_template(&route_meta.path);
+        let (path, current) = (route_meta.path.as_str(), route_meta.function_name.as_str());
+        // A different spelling of the template collides under any method: the
+        // merged entry would otherwise carry the other spelling's operations.
+        let first = *first_spelling
+            .entry(template.clone())
+            .or_insert((current, path));
         let path_item = paths.entry(template.clone()).or_default();
-        if path_item.try_set_operation(method, operation).is_some() {
-            let (previous, previous_path) = claimed
-                .get(&(template.clone(), method))
-                .copied()
-                .unwrap_or(("<unknown>", "<unknown>"));
-            let (path, current) = (route_meta.path.as_str(), route_meta.function_name.as_str());
+        let other_spelling = spelling(first.1) != spelling(path);
+        if other_spelling || path_item.try_set_operation(method, operation).is_some() {
+            let (previous, previous_path) = if other_spelling {
+                first
+            } else {
+                claimed
+                    .get(&(template.clone(), method))
+                    .copied()
+                    .unwrap_or(("<unknown>", "<unknown>"))
+            };
             // Two spellings of one template (`{{x}}` next to `%7Bx%7D`) are two
             // routes axum serves, but one OpenAPI entry: name that collision.
             let message = if previous_path == path {

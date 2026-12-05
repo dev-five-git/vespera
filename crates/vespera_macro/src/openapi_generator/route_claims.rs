@@ -169,11 +169,35 @@ impl RouteConflict {
     }
 }
 
+/// The spelling of an axum path with the `*` of its catch-alls dropped. A
+/// catch-all `{*rest}` and a merged child's template `{rest}` are one route
+/// (their kind is the wildcard check's business), so only a difference in the
+/// escaped braces (`{{x}}` against `%7Bx%7D`) makes two spellings of one
+/// OpenAPI template (R95-MR3-L1).
+pub(super) fn spelling(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.next_if_eq(&'{').is_some() => out.push_str("{{"),
+            '{' => {
+                chars.next_if_eq(&'*');
+                out.push('{');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Every path one router serves, keyed both exactly and by shape.
 #[derive(Clone, Default)]
 pub struct RouteClaims {
     /// `(METHOD, OpenAPI path template)` → (first spelling, owner).
     exact: HashMap<(String, String), (String, String)>,
+    /// OpenAPI path template → (first spelling, owner), whatever the method:
+    /// every other spelling of the template is an `OpenApiCollision`.
+    templates: HashMap<String, (String, String)>,
     /// Path shape → (first spelling, its parameter names, owner).
     shapes: HashMap<String, (String, Vec<String>, String)>,
     /// Shape prefix before a wildcard → (its kind, its parameter name, first
@@ -244,7 +268,19 @@ impl RouteClaims {
                 });
             }
         }
-        let key = (method, openapi_path_template(path));
+        // One OpenAPI template documents one spelling, whatever the methods: a
+        // different spelling of it collides even under another method (R95-MR3-L1).
+        let template = openapi_path_template(path);
+        if let Some((previous_path, previous)) = self.templates.get(&template)
+            && spelling(previous_path) != spelling(path)
+        {
+            return Err(RouteConflict::OpenApiCollision {
+                previous_path: previous_path.clone(),
+                previous: previous.clone(),
+                template,
+            });
+        }
+        let key = (method, template);
         if let Some((previous_path, previous)) = self.exact.get(&key) {
             return Err(if previous_path == path {
                 RouteConflict::Duplicate {
@@ -259,6 +295,9 @@ impl RouteClaims {
                 }
             });
         }
+        self.templates
+            .entry(key.1.clone())
+            .or_insert_with(|| (path.to_owned(), owner.to_owned()));
         for ((prefix, kind), name) in positions.into_iter().zip(&names) {
             let claim = || (kind, name.clone(), path.to_owned(), owner.to_owned());
             let entry = self.wildcards.entry(prefix).or_insert_with(claim);
@@ -326,6 +365,11 @@ mod tests {
         &[("get", "/a/{{x}}"), ("get", "/a/%7Bx%7D")],
         Some("OpenAPI path collision: `/a/%7Bx%7D` (`second`) and `/a/{{x}}` (`first`) are both documented as `/a/%7Bx%7D` — axum serves them as two paths, but an OpenAPI document has one entry per path; give one of them another path")
     )]
+    #[case::escaped_brace_and_literal_percent_collide_across_methods(
+        &[("get", "/a/{{x}}"), ("post", "/a/%7Bx%7D")],
+        Some("OpenAPI path collision: `/a/%7Bx%7D` (`second`) and `/a/{{x}}` (`first`) are both documented as `/a/%7Bx%7D` — axum serves them as two paths, but an OpenAPI document has one entry per path; give one of them another path")
+    )]
+    #[case::same_spelling_other_method_is_allowed(&[("get", "/a/{{x}}"), ("post", "/a/{{x}}")], None)]
     #[case::same_method_same_path(
         &[("get", "/u/{id}"), ("GET", "/u/{id}")],
         Some("duplicate route: `GET /u/{id}` is defined by both `first` and `second` — each (method, path) pair must map to exactly one handler")
@@ -382,6 +426,45 @@ mod template_tests {
             matches!(result, Err(RouteConflict::ParamNames { .. })),
             "{result:?}"
         );
+    }
+
+    /// The same method on one template whose catch-all `*` is spelled in only one
+    /// of the two paths is the same route up to that `*`: the exact entry names
+    /// the first spelling, so the second is an OpenAPI collision (not a duplicate).
+    #[test]
+    fn same_method_hit_on_a_template_names_the_other_spelling() {
+        let mut claims = RouteClaims::default();
+        claims.claim_template("get", "/f/{*rest}", "first").unwrap();
+        let result = claims.claim_template("get", "/f/{rest}", "second");
+        assert!(
+            matches!(result, Err(RouteConflict::OpenApiCollision { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// R95-MR3-L1: a merged child's template is claimed by its OpenAPI spelling,
+    /// so the other spelling collides with it under any method, in either order;
+    /// the same spelling under another method stays allowed.
+    #[test]
+    fn different_spelling_of_one_template_collides_across_methods() {
+        let mut claims = RouteClaims::default();
+        claims.claim("get", "/a/{{x}}", "first").unwrap();
+        let result = claims.claim_template("post", "/a/%7Bx%7D", "child");
+        assert!(
+            matches!(result, Err(RouteConflict::OpenApiCollision { .. })),
+            "{result:?}"
+        );
+
+        let mut claims = RouteClaims::default();
+        claims.claim_template("get", "/a/%7Bx%7D", "child").unwrap();
+        let result = claims.claim("post", "/a/{{x}}", "first");
+        assert!(
+            matches!(result, Err(RouteConflict::OpenApiCollision { .. })),
+            "{result:?}"
+        );
+        claims
+            .claim_template("post", "/a/%7Bx%7D", "child")
+            .unwrap();
     }
 
     /// A merged child's template drops the `*`, so its path-final parameter is

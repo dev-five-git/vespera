@@ -31,6 +31,14 @@
 //! `use self::x::*;`, a local `use prelude::*;`) takes the state of the module it
 //! names, resolved through the walked tree (`module_index`) and falling back to
 //! this crate's own when the tree does not declare it.
+//!
+//! Known limit (R95-MR5-M1, documented, behaviour kept): a plain named import of
+//! a crate-local module's alias of vespera's `cron` (`mod macros { pub use
+//! vespera::cron as job; } use macros::job; #[job(..)]`) is not followed: the
+//! bare `#[job]` is not claimed, while the spelled `#[macros::job(..)]` is. The
+//! named import is dropped by `collect` (only path globs are resolved through
+//! the walked tree); following it needs a named-import resolution step beside
+//! `path_globs`, left to the owner.
 
 use std::collections::HashMap;
 
@@ -60,6 +68,11 @@ pub(super) struct CronImports {
     /// names is the parent's (`Some(false)`) or the crate root's (`Some(true)`),
     /// whatever its foreign state is there.
     inherited_cron: Option<bool>,
+    /// Set by [`CronImports::inheriting`] when `inherited_cron` names a parent
+    /// or root whose bare `cron` is not another crate's: then this module's
+    /// `cron` is vespera's by re-export (`mod macros { pub use super::cron; }`,
+    /// R95-MR5-L1), which [`CronImports::binds_vespera_cron`] reports.
+    inherits_vespera_cron: bool,
     /// Single names a `use super::X;` / `use crate::X as Y;` (or a grouped form)
     /// imports from the parent or the crate root (never `cron` itself, see
     /// [`CronImports::inherited_cron`]). They are resolved against that module's
@@ -295,6 +308,9 @@ impl CronImports {
         globs: &[Effective],
     ) -> Self {
         let mut effective = self.clone();
+        effective.inherits_vespera_cron = self
+            .inherited_cron
+            .is_some_and(|from_root| !(if from_root { root } else { parent }).foreign);
         for glob in globs {
             effective.foreign_glob |= glob.foreign;
             extend_unbound(
@@ -414,12 +430,19 @@ impl CronImports {
     }
 
     /// Whether this module binds its own bare `cron` to vespera's macro through
-    /// an explicit import (`use vespera::cron;`, `pub use vespera::cron;`),
+    /// an explicit import (`use vespera::cron;`, `pub use vespera::cron;`, or a
+    /// re-export of the parent's or root's vespera `cron`, `pub use super::cron;`),
     /// rather than only under another name (`use vespera::cron as job;`). A
     /// `#[module::cron]` through a crate-local module needs this (see
     /// `ModuleIndex::claims_module_cron`).
+    /// Whether `name` is a local name of vespera's `cron` in this module (see
+    /// `cron_aliases`), own or inherited.
+    pub(super) fn is_cron_alias(&self, name: &str) -> bool {
+        self.cron_aliases.iter().any(|alias| alias == name)
+    }
+
     pub(super) fn binds_vespera_cron(&self) -> bool {
-        self.explicit_vespera
+        self.explicit_vespera || self.inherits_vespera_cron
     }
 
     /// Whether a path spelled `segments` names vespera's `cron` here: `cron`
@@ -435,6 +458,17 @@ impl CronImports {
             }
             _ => false,
         }
+    }
+}
+
+/// The bare form `#[X]` that `#[self::X]` (or `#[crate::X]` in the crate root)
+/// names in the module the fn is in: the module's own `use` items decide it
+/// exactly as they decide a bare attribute (R95-MR5-L2). Any other spelling is
+/// returned as written.
+pub(super) fn in_module_form(segments: &[String], at_root: bool) -> &[String] {
+    match segments {
+        [first, _] if first == "self" || (at_root && first == "crate") => &segments[1..],
+        _ => segments,
     }
 }
 

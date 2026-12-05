@@ -524,18 +524,20 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
     let Some(last) = segments.last() else {
         return false;
     };
-    // A `serde_json` segment under a `crate` / `self` / `super` root names this
-    // crate's own module, not the external crate (R62-MR4-L1).
-    let serde_json = !segments
+    // A path under a `crate` / `self` / `super` root names this crate's own
+    // module, not the external crate: its `serde_json` segment does not count
+    // (R62-MR4-L1), nor does its `sea_orm` one (R95-MR5-L3).
+    let external = !segments
         .first()
-        .is_some_and(|root| is_crate_local_root(&root.ident.to_string()))
-        && segments.iter().any(|segment| segment.ident == "serde_json");
+        .is_some_and(|root| is_crate_local_root(&root.ident.to_string()));
+    let serde_json = external && segments.iter().any(|segment| segment.ident == "serde_json");
     // SeaORM's `JsonValue` alias of `serde_json::Value` under a qualified path
     // (`sea_orm::JsonValue`); its `Json` alias is already a builtin ident. A
     // `JsonValue` under another path is a user type, not the alias. The bare
     // spelling is decided by `is_bare_json_value_leaf`.
     if last.ident == "JsonValue" {
-        return serde_json || segments.iter().any(|segment| segment.ident == "sea_orm");
+        let sea_orm = external && segments.iter().any(|segment| segment.ident == "sea_orm");
+        return serde_json || sea_orm;
     }
     if last.ident != "Value" {
         return false;

@@ -105,21 +105,23 @@ impl ModuleIndex {
     /// `cron` through a crate-local module: `[macros, cron]` for `mod macros {
     /// pub use vespera::cron; }` names the macro when that module's effective
     /// `cron` is an explicit vespera import (`binds_vespera_cron`) and not
-    /// another crate's. A module the tree does not declare, or one declared
+    /// another crate's. `[macros, job]` names it too when that module binds
+    /// `job` as an alias of vespera's `cron` (`pub use vespera::cron as job;`,
+    /// R95-MR5-M1). A module the tree does not declare, or one declared
     /// more than once, claims nothing; so does the module itself (`self::cron`,
     /// whose state the caller holds), and a longer path never does.
     pub(super) fn claims_module_cron(&self, owner: &str, segments: &[String]) -> bool {
         let [module, name] = segments else {
             return false;
         };
-        name == "cron"
-            && self
-                .glob_target(owner, std::slice::from_ref(module))
-                .is_some_and(|target| {
-                    let view = ImportView::of_glob(owner, &target);
-                    let state = self.effective(&target, view, &mut vec![owner.to_owned()]);
-                    target != owner && !state.foreign && state.imports.binds_vespera_cron()
-                })
+        self.glob_target(owner, std::slice::from_ref(module))
+            .is_some_and(|target| {
+                let view = ImportView::of_glob(owner, &target);
+                let state = self.effective(&target, view, &mut Vec::new());
+                let binds_cron =
+                    name == "cron" && !state.foreign && state.imports.binds_vespera_cron();
+                target != owner && (binds_cron || state.imports.is_cron_alias(name))
+            })
     }
 
     /// The states the globs `path_globs` of `module` bring in, the ones the

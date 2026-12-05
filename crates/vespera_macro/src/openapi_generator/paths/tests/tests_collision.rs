@@ -52,3 +52,22 @@ fn escaped_brace_and_literal_percent_are_named_as_an_openapi_collision() {
         "unexpected message: {msg}"
     );
 }
+
+/// R95-MR3-L1: the collision holds under another method too. The merged entry
+/// would otherwise carry the GET of `{{x}}` and the POST of `%7Bx%7D` together,
+/// though the GET is served on the literal `/a/{x}`.
+#[test]
+fn escaped_brace_and_literal_percent_collide_across_methods() {
+    let msg = build_error(&[
+        ("GET", "/a/{{x}}", "first"),
+        ("POST", "/a/%7Bx%7D", "second"),
+    ]);
+
+    assert!(
+        msg.contains(
+            "OpenAPI path collision: `/a/%7Bx%7D` (`second`) and `/a/{{x}}` (`first`) \
+             are both documented as `/a/%7Bx%7D`"
+        ),
+        "unexpected message: {msg}"
+    );
+}
