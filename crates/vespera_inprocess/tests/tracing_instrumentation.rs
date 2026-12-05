@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::routing::get;
 use tracing::field::{Field, Visit};
@@ -100,7 +100,10 @@ impl Capture {
     /// Run `f` with this layer as the thread's subscriber.
     fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         let subscriber = tracing_subscriber::registry().with(self.clone());
-        tracing::subscriber::with_default(subscriber, f)
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        })
     }
 
     /// The single `vespera.dispatch` span recorded so far.
@@ -144,11 +147,22 @@ fn app() -> Router {
         .route("/users/{id}/tokens/{token}", get(|| async { "user" }))
 }
 
-fn setup() {
+/// Every test of this binary holds this lock for its whole body. The
+/// callsite interest cache is process-global, so a scoped subscriber that
+/// another test installs or drops mid-dispatch can leave the `vespera.dispatch`
+/// callsite cached as `never` for a capture-only test (see
+/// `Capture::run`). Serializing the tests keeps each capture's interest
+/// evaluation to its own subscriber.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn setup() -> MutexGuard<'static, ()> {
+    // Poison-tolerant: one failing test must not cascade into the others.
+    let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let _ = set_max_request_bytes(CAP);
     register_app(app);
     register_app_named("admin", app);
     register_app_named("empty", Router::new);
+    guard
 }
 
 fn wire(header: &str, body: &[u8]) -> Vec<u8> {
@@ -184,7 +198,7 @@ fn field<'a>(fields: &'a Fields, name: &str) -> &'a str {
 
 #[test]
 fn success_span_records_request_status_and_duration() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         dispatch_from_bytes(
@@ -213,7 +227,7 @@ fn success_span_records_request_status_and_duration() {
 
 #[test]
 fn path_query_suffix_is_never_recorded_and_named_app_is() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     capture.run(|| {
         dispatch_from_bytes(
@@ -235,7 +249,7 @@ fn path_query_suffix_is_never_recorded_and_named_app_is() {
 
 #[test]
 fn route_template_is_recorded_never_the_concrete_path() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         dispatch_from_bytes(
@@ -256,7 +270,7 @@ fn route_template_is_recorded_never_the_concrete_path() {
 
 #[test]
 fn unmatched_requests_and_route_less_apps_record_no_route() {
-    setup();
+    let _guard = setup();
     for (header, app) in [
         (
             r#"{"v":1,"method":"GET","path":"/missing/s3cr3t"}"#,
@@ -280,7 +294,7 @@ fn unmatched_requests_and_route_less_apps_record_no_route() {
 
 #[test]
 fn spawned_buffered_dispatch_is_async_mode() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         runtime()
@@ -293,7 +307,7 @@ fn spawned_buffered_dispatch_is_async_mode() {
 
 #[test]
 fn panic_marks_span_and_emits_error_event() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let caught = capture
         .run(|| std::panic::catch_unwind(|| dispatch_from_bytes(get_wire("/panic"), &runtime())));
@@ -318,11 +332,12 @@ fn panic_marks_span_and_emits_error_event() {
 /// module docs promise, without a parent span.
 #[test]
 fn panic_under_a_disabled_span_still_emits_error_event() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let subscriber =
         tracing_subscriber::registry().with(capture.clone().with_filter(LevelFilter::WARN));
     let caught = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         std::panic::catch_unwind(|| dispatch_from_bytes(get_wire("/panic"), &runtime()))
     });
     assert!(caught.is_err(), "the handler panic propagates to the host");
@@ -337,11 +352,12 @@ fn panic_under_a_disabled_span_still_emits_error_event() {
 /// have no parent, not attach to the host's span.
 #[test]
 fn panic_under_a_disabled_span_inside_a_host_span_has_no_parent() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let subscriber =
         tracing_subscriber::registry().with(capture.clone().with_filter(LevelFilter::WARN));
     let caught = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         let host = tracing::warn_span!("request");
         let _entered = host.enter();
         std::panic::catch_unwind(|| dispatch_from_bytes(get_wire("/panic"), &runtime()))
@@ -355,7 +371,7 @@ fn panic_under_a_disabled_span_inside_a_host_span_has_no_parent() {
 
 #[test]
 fn oversized_request_is_413_with_warn_event() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         dispatch_from_bytes(
@@ -377,7 +393,7 @@ fn oversized_request_is_413_with_warn_event() {
 
 #[test]
 fn malformed_wire_is_400_with_warn_event() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| dispatch_from_bytes(vec![0, 0], &runtime()));
     assert_eq!(status_of(&resp), 400);
@@ -396,7 +412,7 @@ fn malformed_wire_is_400_with_warn_event() {
 
 #[test]
 fn unknown_app_is_a_rejected_request() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         dispatch_from_bytes(
@@ -428,7 +444,7 @@ fn unknown_app_is_a_rejected_request() {
 /// length check runs first and rejects anything longer.
 #[test]
 fn app_field_is_the_resolved_name_never_the_raw_client_value() {
-    setup();
+    let _guard = setup();
     // Past the 64-byte name limit, under the suite's 4 KiB request cap.
     let long = "x".repeat(2 * 1024);
     // Long AND invalid: the length check runs first, so the too-long message
@@ -458,7 +474,7 @@ fn app_field_is_the_resolved_name_never_the_raw_client_value() {
 /// and the `405` event's `detail` echoes at most a 64-byte prefix.
 #[test]
 fn method_field_is_bucketed_never_the_raw_client_value() {
-    setup();
+    let _guard = setup();
     let long = "x".repeat(2 * 1024);
     let invalid = format!("BAD {long}");
     for (method, status, recorded) in [
@@ -493,7 +509,7 @@ fn method_field_is_bucketed_never_the_raw_client_value() {
 
 #[test]
 fn direct_streaming_and_bidirectional_modes() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     capture.run(|| {
         let rt = runtime();
@@ -531,7 +547,7 @@ fn direct_streaming_and_bidirectional_modes() {
 /// its `500` wire after the span closed.
 #[test]
 fn sink_stop_is_a_client_disconnect_not_an_error() {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         runtime().block_on(dispatch_bidirectional_streaming(
@@ -558,7 +574,7 @@ fn sink_stop_is_a_client_disconnect_not_an_error() {
 #[case::streaming("streaming")]
 #[case::bidirectional("bidirectional")]
 fn post_header_body_error_is_an_error_event_inside_the_span(#[case] mode: &str) {
-    setup();
+    let _guard = setup();
     let capture = Capture::default();
     let resp = capture.run(|| {
         let rt = runtime();
@@ -633,7 +649,7 @@ fn error_wire_events_by_status_outside_a_dispatch() {
 /// (a disabled span cannot be observed from here).
 #[test]
 fn no_subscriber_dispatch_smoke() {
-    setup();
+    let _guard = setup();
     assert_eq!(
         status_of(&dispatch_from_bytes(get_wire("/ok"), &runtime())),
         200
