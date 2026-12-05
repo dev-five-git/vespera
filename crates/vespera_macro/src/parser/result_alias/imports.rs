@@ -9,9 +9,9 @@ use syn::ext::IdentExt;
 use crate::collector::test_scope::{TestScope, attrs_test_only};
 
 use super::{
-    Import, MAX_ALIAS_DEPTH, Qualifier, Scope, alias_item, binary_roots, declares_nominal,
-    file_module, glob_parent_entries, glob_parents, import_kind, import_parent, import_qualifier,
-    parse_items, renames_to,
+    MAX_ALIAS_DEPTH, Qualifier, Scope, alias_item, binary_roots, declares_nominal, file_module,
+    glob_parent_entries, glob_parents, import_parent, import_qualifier, is_local_root, parse_items,
+    renames_to,
 };
 
 /// Whether `items` declare `mod name` (inline or file module). A `#[cfg(test)]`
@@ -368,4 +368,129 @@ fn use_binds(tree: &syn::UseTree, name: &str) -> bool {
         syn::UseTree::Group(group) => group.items.iter().any(|tree| use_binds(tree, name)),
         syn::UseTree::Glob(_) => false,
     }
+}
+
+/// Where a `use` brings a name from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Import {
+    /// `use crate::..` / `self::..` / `super::..`, or a module `items`
+    /// declare (`use error::Result;` next to `mod error;`).
+    Local,
+    /// Any other root (`use axum::response::Result;`, `use ::std::..`).
+    External,
+}
+
+/// The first `use` among the module's own `items` that brings `name` into
+/// scope (`use a::Result;`, `use a::{B as Result};`). A `use` inside another
+/// (inline) module does not reach this one. Without one, a glob of another
+/// crate (`use axum::response::*;`) is the only way the name can be in
+/// scope, unless a glob of this crate (`use crate::error::*;`) may bring it.
+pub(super) fn import_kind(items: &[syn::Item], name: &str) -> Option<Import> {
+    let mut imports = Vec::new();
+    for item in items {
+        if let syn::Item::Use(item_use) = item
+            && !attrs_test_only(&item_use.attrs)
+        {
+            let root = item_use.leading_colon.is_some().then_some(None);
+            let local_module = |ident: &syn::Ident| declares_mod(items, &ident.unraw().to_string());
+            use_tree_imports(&item_use.tree, root, None, &local_module, &mut imports);
+        }
+    }
+    let named = imports
+        .iter()
+        .find(|(used, _)| used.as_deref() == Some(name));
+    named.map(|(_, kind)| *kind).or_else(|| {
+        let globs = || imports.iter().filter(|(used, _)| used.is_none());
+        (globs().any(|(_, kind)| *kind == Import::External)
+            && !globs().any(|(_, kind)| *kind == Import::Local))
+        .then_some(Import::External)
+    })
+}
+
+/// Every name `tree` brings into scope (`None` for a glob) with where it
+/// comes from, in source order. `root` is `None` before the first path
+/// segment, `Some(None)` after a leading `::` (always another crate),
+/// `Some(Some(first))` otherwise. `local_module` tells whether a first
+/// segment names a module of this crate.
+#[allow(clippy::option_option)]
+fn use_tree_imports(
+    tree: &syn::UseTree,
+    root: Option<Option<&syn::Ident>>,
+    parent: Option<&syn::Ident>,
+    local_module: &dyn Fn(&syn::Ident) -> bool,
+    out: &mut Vec<(Option<String>, Import)>,
+) {
+    // A path-less `use anyhow;` is its own first segment: an extern crate
+    // (a local item is in scope without a `use`) unless it is a module of
+    // this crate.
+    let kind = |own: Option<&syn::Ident>| match root.unwrap_or(own) {
+        Some(first) if is_local_root(first) || local_module(first) => Import::Local,
+        _ => Import::External,
+    };
+    match tree {
+        // `parent` is the segment the next tree hangs under: the module a
+        // `self` leaf of a group names.
+        syn::UseTree::Path(path) => use_tree_imports(
+            &path.tree,
+            root.or(Some(Some(&path.ident))),
+            Some(&path.ident),
+            local_module,
+            out,
+        ),
+        syn::UseTree::Name(used) => {
+            if let Some(origin) = leaf_origin(&used.ident, parent) {
+                out.push((Some(origin.unraw().to_string()), kind(Some(origin))));
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            if let Some(origin) = leaf_origin(&rename.ident, parent) {
+                out.push((Some(rename.rename.unraw().to_string()), kind(Some(origin))));
+            }
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                use_tree_imports(tree, root, parent, local_module, out);
+            }
+        }
+        syn::UseTree::Glob(_) => out.push((None, kind(None))),
+    }
+}
+
+/// The item a leaf of a `use` tree names: its own ident, or for `self` (the
+/// `self` in `use crate::api::{self, Json};`) the segment the group sits
+/// under (`api`), the module itself. `None` for a `self` with no such segment.
+pub(super) fn leaf_origin<'a>(
+    ident: &'a syn::Ident,
+    parent: Option<&'a syn::Ident>,
+) -> Option<&'a syn::Ident> {
+    if ident == "self" { parent } else { Some(ident) }
+}
+
+/// The module a `use` among `items` renames to `name`: `use crate::api::v2 as
+/// v3;` names `v2`, `use crate::api::{self as v3};` names `api`. `None` without
+/// such a rename, or when the renamed name is not imported from this crate.
+pub(super) fn renamed_module(items: &[syn::Item], name: &str) -> Option<String> {
+    fn walk(tree: &syn::UseTree, parent: Option<&syn::Ident>, name: &str) -> Option<String> {
+        match tree {
+            syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), name),
+            syn::UseTree::Rename(rename)
+                if rename.rename.unraw() == name && rename.ident.unraw() != name =>
+            {
+                leaf_origin(&rename.ident, parent).map(|origin| origin.unraw().to_string())
+            }
+            syn::UseTree::Group(group) => {
+                group.items.iter().find_map(|tree| walk(tree, parent, name))
+            }
+            syn::UseTree::Rename(_) | syn::UseTree::Name(_) | syn::UseTree::Glob(_) => None,
+        }
+    }
+    items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Use(item_use) if !attrs_test_only(&item_use.attrs) => {
+                walk(&item_use.tree, None, name)
+            }
+            _ => None,
+        })
+        .filter(|_| import_kind(items, name) == Some(Import::Local))
 }
