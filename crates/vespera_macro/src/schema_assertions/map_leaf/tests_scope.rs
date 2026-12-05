@@ -5,7 +5,7 @@
 
 use syn::visit::Visit;
 
-use super::{UseCollector, derives_schema};
+use super::{DeriveSite, UseCollector, derives_schema};
 
 fn collect(src: &str) -> UseCollector {
     let file = syn::parse_str::<syn::File>(src).expect("the source parses");
@@ -14,20 +14,51 @@ fn collect(src: &str) -> UseCollector {
     collector
 }
 
-/// The crate alias names the derive `ident` of `src` sees.
-fn alias_names(src: &str, ident: &str) -> Vec<String> {
+/// The derive `ident` of `src` known by its name alone (no position).
+fn by_name(ident: &str) -> DeriveSite {
+    DeriveSite::named(ident)
+}
+
+/// The crate alias names the derive `site` of `src` sees.
+fn alias_names_for(src: &str, site: &DeriveSite) -> Vec<String> {
     let collector = collect(src);
     collector
-        .crate_aliases(&collector.scopes_of(ident))
+        .crate_aliases(collector.scopes_of(site).as_deref())
         .into_iter()
         .map(|(alias, _)| alias)
         .collect()
 }
 
-/// Whether the bare `Map` of the derive `ident` of `src` is serde_json's.
-fn bare_map_import(src: &str, ident: &str) -> bool {
+/// The crate alias names the derive `ident` of `src` sees, by name.
+fn alias_names(src: &str, ident: &str) -> Vec<String> {
+    alias_names_for(src, &by_name(ident))
+}
+
+/// Whether the bare `Map` of the derive `site` of `src` is serde_json's.
+fn bare_map_import_for(src: &str, site: &DeriveSite) -> bool {
     let collector = collect(src);
-    collector.imports_serde_json_map(&collector.scopes_of(ident))
+    collector.imports_serde_json_map(collector.scopes_of(site).as_deref())
+}
+
+/// Whether the bare `Map` of the derive `ident` of `src` is serde_json's, by name.
+fn bare_map_import(src: &str, ident: &str) -> bool {
+    bare_map_import_for(src, &by_name(ident))
+}
+
+/// The derive site of the `nth` item named `ident` of `src`, at its position.
+fn at_nth(src: &str, ident: &str, nth: usize) -> DeriveSite {
+    let collector = collect(src);
+    let at = collector
+        .declared
+        .iter()
+        .filter(|item| item.name == ident)
+        .nth(nth)
+        .expect("the item is declared")
+        .at;
+    DeriveSite {
+        name: ident.to_owned(),
+        at: Some(at),
+    }
 }
 
 #[rstest::rstest]
@@ -54,6 +85,26 @@ fn bare_map_import(src: &str, ident: &str) -> bool {
 #[case::grandchild_globs_the_crate_root(
     "use std::collections::HashMap as Map;\nmod a { mod b { use crate::*; #[derive(Schema)] pub struct Page; } }",
     true
+)]
+#[case::grandchild_globs_its_grandparent_by_super_chain(
+    "use std::collections::HashMap as Map;\nmod a { mod b { use super::super::*; #[derive(Schema)] pub struct Page; } }",
+    true
+)]
+#[case::grandchild_globs_an_ancestor_by_crate_path(
+    "mod a { use std::collections::HashMap as Map; mod b { use crate::a::*; #[derive(Schema)] pub struct Page; } }",
+    true
+)]
+#[case::ancestor_glob_reaches_the_ancestors_globs(
+    "mod a { use std::collections::HashMap as Map; mod b { use crate::a::*; mod c { use super::*; #[derive(Schema)] pub struct Page; } } }",
+    true
+)]
+#[case::self_super_glob_reaches_the_parent(
+    "mod a { use std::collections::HashMap as Map; mod b { use self::super::*; #[derive(Schema)] pub struct Page; } }",
+    true
+)]
+#[case::glob_of_a_non_ancestor_module_does_not_reach(
+    "mod a { mod b { use std::collections::HashMap as Map; } mod c { use crate::a::b::*; #[derive(Schema)] pub struct Page; } }",
+    false
 )]
 #[case::own_module(
     "mod a { use std::collections::HashMap as Map; #[derive(Schema)] pub struct Page; }",
@@ -82,9 +133,9 @@ fn an_alias_is_in_scope_only_where_the_module_can_see_it(#[case] src: &str, #[ca
     "mod v1 { use vespera::serde_json as sj; pub struct Page; }\nmod v2 { #[derive(Schema)] pub struct Page; }",
     false
 )]
-#[case::both_modules_derive_a_page_so_either_alias_applies(
+#[case::both_modules_derive_a_page_so_no_alias_applies_by_name(
     "mod v1 { use vespera::serde_json as sj; #[derive(Schema)] pub struct Page; }\nmod v2 { #[derive(Schema)] pub struct Page; }",
-    true
+    false
 )]
 #[case::no_derived_item_falls_back_to_the_declaring_module(
     "mod v1 { use vespera::serde_json as sj; pub struct Page; }",
@@ -150,4 +201,32 @@ fn with_declaring_item_restores_the_outer_item() {
         assert_eq!(read().as_deref(), Some("Outer"));
     });
     assert_eq!(read(), None);
+}
+
+/// R99-S-1: two modules derive a `Page`. Each derive sees its own module's alias
+/// through its position; the name alone is ambiguous and applies none.
+#[test]
+fn a_derive_at_its_own_position_sees_its_own_module() {
+    let src = "mod v1 { use vespera::serde_json as sj; #[derive(Schema)] pub struct Page; }\nmod v2 { use std::collections::HashMap as Map; #[derive(Schema)] pub struct Page; }";
+    assert_eq!(alias_names_for(src, &at_nth(src, "Page", 0)), ["sj"]);
+    assert_eq!(alias_names_for(src, &at_nth(src, "Page", 1)), ["Map"]);
+    assert!(alias_names(src, "Page").is_empty(), "ambiguous by name");
+}
+
+/// R99-S-2: the bare `Map` of `v2`'s `Page` is `v2`'s own struct, not the
+/// serde_json map `v1` imports, so `v2` gets no serde_json exemption.
+#[test]
+fn a_bare_map_import_stays_with_the_derive_module_by_position() {
+    let src = "mod v1 { use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } }\nmod v2 { pub struct Map { pub x: u8 } #[derive(Schema)] pub struct Page { pub m: Map } }";
+    assert!(bare_map_import_for(src, &at_nth(src, "Page", 0)));
+    assert!(!bare_map_import_for(src, &at_nth(src, "Page", 1)));
+    assert!(!bare_map_import(src, "Page"), "ambiguous by name");
+}
+
+/// A name the file does not declare has no scope (a derive from a macro body or
+/// another file): the caller decides what that means.
+#[test]
+fn a_name_the_file_does_not_declare_has_no_scope() {
+    let collector = collect("use vespera::serde_json as sj;");
+    assert!(collector.scopes_of(&by_name("Holder")).is_none());
 }

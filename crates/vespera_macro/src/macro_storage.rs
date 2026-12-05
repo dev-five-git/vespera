@@ -255,8 +255,15 @@ fn invoked_in_module(content: &str, name: &str, scope: &str) -> bool {
         for segment in scope.split("::").filter(|segment| !segment.is_empty()) {
             items = inline_module_items(items, segment);
         }
-        items.iter().any(|item| {
-            matches!(item, syn::Item::Macro(made) if !made.mac.path.is_ident("macro_rules") && contains_ident(&made.mac.tokens.to_string(), name))
+        items.iter().any(|item| match item {
+            // A `macro_rules!` body counts only when it invokes a macro naming
+            // `name` (`mk!` expanding to `job!(sweep)`); a body that merely
+            // defines is not an invocation (R99-S-3).
+            syn::Item::Macro(made) if made.mac.path.is_ident("macro_rules") => {
+                may_come_from_macro(&made.mac.tokens.to_string(), name)
+            }
+            syn::Item::Macro(made) => contains_ident(&made.mac.tokens.to_string(), name),
+            _ => false,
         })
     })
 }
