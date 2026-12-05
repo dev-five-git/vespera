@@ -409,3 +409,54 @@ fn glob_const_does_not_shadow_an_external_glob_type_in_a_std_rooted_generic_argu
         "std :: option :: Option < ext_crate :: Foo >"
     );
 }
+
+/// A crate whose `models/dto.rs` is `dto_src`, with `consts::Foo` a const and
+/// the `ext_crate` glob's `Foo` a type (R100-SCHEMA-1/-2).
+fn const_and_external_type_crate(dto_src: &str) -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("models")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod consts;\npub mod models;").unwrap();
+    std::fs::write(src.join("consts.rs"), "pub const Foo: u8 = 1;").unwrap();
+    std::fs::write(src.join("models.rs"), "pub mod dto;").unwrap();
+    std::fs::write(src.join("models").join("dto.rs"), dto_src).unwrap();
+    dir
+}
+
+/// R100-SCHEMA-1: `collections::HashMap` after `use std::collections;` is the
+/// std constructor (the first segment resolves to `std`), so its `Foo` is the
+/// external glob's type, not the const glob's `const Foo`.
+#[test]
+fn glob_const_does_not_shadow_an_external_glob_type_behind_a_std_module_alias() {
+    let dir = const_and_external_type_crate(
+        "use crate::consts::*;\nuse ext_crate::*;\nuse std::collections;\n\
+         pub struct Dto { pub f: collections::HashMap<String, Foo> }",
+    );
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "dto"].map(String::from);
+    let ty: syn::Type = syn::parse_str("collections::HashMap<String, Foo>").unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        "std :: collections :: HashMap < String , ext_crate :: Foo >"
+    );
+}
+
+/// R100-SCHEMA-2: an imported item named `Option` shadows the bare name, but
+/// the std-rooted `std::option::Option<Foo>` is still the std constructor, so
+/// its `Foo` is the external glob's type (rustc: the type namespace).
+#[test]
+fn glob_const_does_not_shadow_an_external_glob_type_behind_a_shadowed_option() {
+    let dir = const_and_external_type_crate(
+        "use crate::consts::*;\nuse ext_crate::*;\nuse other_crate::Option;\n\
+         pub struct Dto { pub f: std::option::Option<Foo> }",
+    );
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "dto"].map(String::from);
+    let ty: syn::Type = syn::parse_str("std::option::Option<Foo>").unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        "std :: option :: Option < ext_crate :: Foo >"
+    );
+}

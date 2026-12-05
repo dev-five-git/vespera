@@ -20,24 +20,36 @@ pub(super) enum PathOrigin {
     /// One bare name (`Option<Foo>`): a std constructor unless a local item,
     /// import or glob shadows it.
     Bare,
-    /// Rooted at `std` / `core` / `alloc`: always the std constructor.
+    /// Rooted at `std` / `core` / `alloc`, written directly or through an
+    /// import of one (`use std::collections; collections::HashMap<K, V>`):
+    /// always the std constructor.
     Std,
     /// Any other path (`crate::models::other::Cell<HASH_LEN>`): a user type,
     /// whatever its last segment is called.
     Other,
 }
 
-/// The [`PathOrigin`] of a path of several segments, or with a leading `::`
-/// (R99-SM4-1: the last segment's name alone does not make a qualified path a
-/// std constructor). A single bare name is [`PathOrigin::Bare`], given by `single`.
-pub(super) fn path_origin(path: &syn::Path) -> PathOrigin {
-    match path.segments.first() {
-        Some(first) if is_std_root(&strip_raw(&first.ident)) => PathOrigin::Std,
-        _ => PathOrigin::Other,
-    }
-}
-
 impl TypeResolver<'_> {
+    /// The [`PathOrigin`] of a path of several segments, or with a leading `::`
+    /// (R99-SM4-1: the last segment's name alone does not make a qualified path a
+    /// std constructor). The first segment decides, by what it resolves to in
+    /// this module (R100-SCHEMA-1), not by its spelling: after `use std::io;`,
+    /// `io::Result<T>` is the std constructor. A single bare name is
+    /// [`PathOrigin::Bare`], given by `single`.
+    pub(super) fn path_origin(&self, path: &syn::Path) -> PathOrigin {
+        let resolves_to_std = |name: &str| {
+            path.leading_colon.is_none()
+                && matches!(
+                    resolve_name(&[name.to_string()], self.module),
+                    Resolved::Path(resolved) if resolved.first().is_some_and(|root| is_std_root(root))
+                )
+        };
+        match path.segments.first().map(|first| strip_raw(&first.ident)) {
+            Some(name) if is_std_root(&name) || resolves_to_std(&name) => PathOrigin::Std,
+            _ => PathOrigin::Other,
+        }
+    }
+
     /// A generic argument. With `const_arg` a bare name is also judged in the
     /// value namespace (`value_name`, from `single`); every other type is
     /// resolved as a field type is.

@@ -12,7 +12,7 @@ use super::module_scope::{
     segment_ident,
 };
 use refusal::{refuse_unreadable, unreadable};
-use value_fallback::{PathOrigin, path_origin};
+use value_fallback::PathOrigin;
 
 mod nested;
 mod refusal;
@@ -451,7 +451,7 @@ impl TypeResolver<'_> {
         {
             return Some(converted);
         }
-        let origin = path_origin(path);
+        let origin = self.path_origin(path);
         let mut segments: Vec<(String, TokenStream)> = path
             .segments
             .iter()
