@@ -30,6 +30,9 @@ fn ui_diagnostics() {
     t.pass("tests/ui/schema_assertion_serde_json_value.rs");
     t.compile_fail("tests/ui/schema_default_unresolvable.rs");
     t.compile_fail("tests/ui/schema_attr_invalid.rs");
+    t.compile_fail("tests/ui/schema_glob_inherited_tuple.rs");
+    t.compile_fail("tests/ui/schema_glob_inherited_variant.rs");
+    t.pass("tests/ui/schema_glob_intermediate_shadow.rs");
     // `schema!` / `schema_type!`
     t.compile_fail("tests/ui/schema_macro_omit_and_pick.rs");
     t.compile_fail("tests/ui/schema_type_bare_missing.rs");

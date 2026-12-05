@@ -1,0 +1,11 @@
+error: `Map` here comes from the glob import of `use std::collections::BTreeMap as Map` in module `a`; vespera does not follow aliases through glob imports - write the full path (`std::collections::BTreeMap`) or import it in this module
+  --> tests/ui/schema_glob_inherited_variant.rs:18:18
+   |
+18 |             Grid(Map<String, u8>),
+   |                  ^^^
+
+error: `Map` here comes from the glob import of `use std::collections::BTreeMap as Map` in module `a`; vespera does not follow aliases through glob imports - write the full path (`std::collections::BTreeMap`) or import it in this module
+  --> tests/ui/schema_glob_inherited_variant.rs:19:28
+   |
+19 |             Cells { cells: Map<String, u8> },
+   |                            ^^^

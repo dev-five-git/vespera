@@ -49,11 +49,14 @@ use syn::{GenericArgument, PathArguments, Type};
 use crate::parser::schema::{
     SerdeSide, attribute_types, declared_projection_error, extract_field_codec, extract_skip,
     is_builtin_openapi_type, is_chrono_time_delta_path, parameter_bounds,
-    schema_attrs::SchemaConstraints, wire_override::container_override_type,
+    schema_attrs::{SchemaConstraints, extract_schema_constraints},
+    wire_override::container_override_type,
 };
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
+#[cfg(test)]
+pub use map_leaf::with_test_call_site_aliases;
 use map_leaf::{
     BareImports, CrateAliasImport, DeriveSite, InheritedNames, bare_imports, crate_alias_import,
     expand_std_aliases, inherited_errors, inherited_names, is_serde_json_map_leaf,
@@ -179,7 +182,7 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 ///   unit.
 /// - Leaf is `serde_json::Value` (bare `Value`, OR any path containing a
 ///   `serde_json` segment ending in `Value`; SeaORM's `JsonValue` under a
-///   `sea_orm` path, or bare only when the call-site file imports it from
+///   `sea_orm` path, or bare only when the derive's own module imports it from
 ///   serde_json / SeaORM, see [`is_bare_json_value_leaf`]).
 /// - Leaf is `serde_json::Map<String, V>` (see [`is_serde_json_map_leaf`]:
 ///   a bare `Map` only when the derive's own module imports it from serde_json,
@@ -281,7 +284,55 @@ fn emit_field_assertions(
         }
     }
 
+    // Tuple-struct fields and enum variant payloads are documented too. Their leaves
+    // are not asserted, but the inherited-name refusal still applies (R101-SCOPE-1).
+    if fields_documented {
+        for field in other_documented_fields(&input.data) {
+            push_undocumented_inherited_error(field, &generic_idents, &inherited, &mut blocks);
+        }
+    }
+
     quote! { #(#blocks)* }
+}
+
+/// The fields `emit_field_assertions` does not walk as named struct fields: a
+/// tuple struct's, and every field of every enum variant (named or not). A variant
+/// the serde `skip` attribute drops is left out.
+fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
+    match data {
+        syn::Data::Struct(data_struct) if !matches!(data_struct.fields, syn::Fields::Named(_)) => {
+            data_struct.fields.iter().collect()
+        }
+        syn::Data::Enum(data_enum) => data_enum
+            .variants
+            .iter()
+            .filter(|variant| !extract_skip(&variant.attrs))
+            .flat_map(|variant| variant.fields.iter())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The inherited-name refusal for one field of [`other_documented_fields`], with
+/// the same exemptions as a named struct field (`skip`, `#[schema(any)]`, a serde
+/// `with` pair, and the `value_type` that replaces the field type).
+fn push_undocumented_inherited_error(
+    field: &syn::Field,
+    generic_idents: &HashSet<String>,
+    inherited: &InheritedNames,
+    blocks: &mut Vec<TokenStream>,
+) {
+    let constraints = extract_schema_constraints(&field.attrs);
+    if extract_skip(&field.attrs) || constraints.any_decides() {
+        return;
+    }
+    let codec = extract_field_codec(&field.attrs);
+    let documented = match &constraints.value_type {
+        Some(value_type) => &value_type.0,
+        None if codec.serialize && codec.deserialize => return,
+        None => &field.ty,
+    };
+    push_inherited_errors(documented, generic_idents, inherited, blocks);
 }
 
 /// Push a compile error for each type path of `ty` that roots a name an ancestor
@@ -525,7 +576,7 @@ fn is_user_module_path(ty: &Type) -> bool {
 }
 
 /// The bare `JsonValue` (SeaORM's alias of `serde_json::Value`) is exempt only
-/// when the call-site file binds it to that alias (`use sea_orm::JsonValue;`,
+/// when the derive's own module binds it to that alias (`use sea_orm::JsonValue;`,
 /// or a glob, see `UseCollector::imports_json_value`). Without the import a
 /// user `JsonValue` type keeps its `Schema` assertion, like a bare `Map`.
 fn is_bare_json_value_leaf(ty: &Type, bare: &BareImports) -> bool {
@@ -583,3 +634,6 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_unnamed;

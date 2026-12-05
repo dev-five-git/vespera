@@ -312,6 +312,22 @@ fn inherited_for_page(src: &str) -> Vec<(String, String)> {
 mod child { use super::super::*; #[derive(Schema)] pub struct Page; }",
     &[]
 )]
+#[case::an_alias_reached_by_two_globs_is_listed_once(
+    "use std::collections::HashMap as Map;\nmod child { use super::*; use self::super::*; #[derive(Schema)] pub struct Page; }",
+    &[("Map", "std::collections::HashMap")]
+)]
+#[case::vespera_serde_json_map_import_keeps_the_written_path(
+    "use vespera::serde_json::Map;\nmod child { use super::*; #[derive(Schema)] pub struct Page; }",
+    &[("Map", "vespera::serde_json::Map")]
+)]
+#[case::an_intermediate_module_declaration_shadows_the_root_alias(
+    "use serde_json::Map;\nmod a { pub struct Map { pub x: u8 } use super::*; pub mod b { use super::*; #[derive(Schema)] pub struct Page; } }",
+    &[]
+)]
+#[case::an_intermediate_module_binding_shadows_the_root_alias(
+    "use serde_json::Map;\nmod a { use crate::game::Map; use super::*; mod b { use super::*; #[derive(Schema)] pub struct Page; } }",
+    &[]
+)]
 fn a_glob_brings_in_only_the_ancestor_names_a_field_could_name(
     #[case] src: &str,
     #[case] expected: &[(&str, &str)],
@@ -377,14 +393,26 @@ fn a_generic_parameter_or_a_leading_colon_path_is_not_the_inherited_name() {
     assert_eq!(loud_errors(src, "Other", &[]), Vec::<String>::new());
 }
 
-/// A derive's own module's alias is its own, not an inherited name: a
-/// declaring item keeps its text as stored (no call-site alias applies).
+/// A stored item keeps its text as stored: inside a declaring item the call-site
+/// file's alias (`sj` here) is not applied, while outside one it is resolved
+/// (R101-SCOPE-5: the aliases are injected, so the test fails if the
+/// declaring-item short-circuit is removed).
 #[test]
 fn a_stored_item_keeps_its_text_under_the_call_site_path() {
     let path: syn::Path = syn::parse_quote!(sj::Map);
-    let kept = super::with_declaring_item("Stored", || super::call_site_path(&path));
+    let segments = |path: &syn::Path| -> Vec<String> {
+        path.segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect()
+    };
+    let aliases = || vec![("sj".to_owned(), "vespera::serde_json".to_owned())];
+    let kept = super::with_declaring_item("Stored", || super::call_site_path_with(&path, aliases));
     assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
-    assert_eq!(kept.segments.len(), 2);
+    assert_eq!(segments(&kept), ["sj", "Map"]);
+    let resolved = super::call_site_path_with(&path, aliases);
+    assert!(matches!(resolved, std::borrow::Cow::Owned(_)));
+    assert_eq!(segments(&resolved), ["vespera", "serde_json", "Map"]);
 }
 
 /// Coverage of the three glob / own-binding shapes the inherited-name walk and the
@@ -419,4 +447,67 @@ fn a_glob_shape_brings_in_only_what_it_names(#[case] src: &str, #[case] expected
 fn a_self_rooted_ancestor_glob_does_not_import_serde_json_map() {
     let src = "use vespera::serde_json::Map;\nmod child { use self::super::*; #[derive(Schema)] pub struct Page; }";
     assert!(!bare_map_import(src, "Page"), "{src}");
+}
+
+/// What `resolve_file_aliases` pre-resolves for the derive `Page` of `src`: whether
+/// its bare `Map` is serde_json's (`binds_bare_map`) and the full path its bare
+/// `JsonValue` stands for (`bare_json_value_target`), as `(map, json_value)`.
+fn pre_resolved_for_page(src: &str) -> (bool, Option<String>) {
+    let collector = collect(src);
+    let scopes = collector.scopes_of(&by_name("Page")).unwrap_or_default();
+    let json_value = collector.bare_json_value_target(&scopes).map(|path| {
+        path.segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::")
+    });
+    (collector.binds_bare_map(&scopes), json_value)
+}
+
+/// R101-SCOPE-3: a bare `Map` / `JsonValue` the derive's own module binds to
+/// serde_json or SeaORM is pre-resolved (a serde_json glob too, unless the module
+/// declares its own `Map`); a crate's glob or a user item of the name is not.
+#[rstest::rstest]
+#[case::explicit_serde_json_map(
+    "mod child { use serde_json::Map; #[derive(Schema)] pub struct Page; }",
+    (true, None)
+)]
+#[case::serde_json_glob_map(
+    "mod child { use serde_json::*; #[derive(Schema)] pub struct Page; }",
+    (true, None)
+)]
+#[case::serde_json_glob_shadowed_by_an_own_map(
+    "mod child { use serde_json::*; pub struct Map { pub x: u8 } #[derive(Schema)] pub struct Page; }",
+    (false, None)
+)]
+#[case::crate_glob_map_is_not_pre_resolved(
+    "mod child { use crate::models::*; #[derive(Schema)] pub struct Page; }",
+    (false, None)
+)]
+#[case::sea_orm_json_value(
+    "mod child { use sea_orm::JsonValue; #[derive(Schema)] pub struct Page; }",
+    (false, Some("sea_orm::JsonValue".to_owned()))
+)]
+#[case::sea_orm_prelude_json_value(
+    "mod child { use sea_orm::prelude::JsonValue; #[derive(Schema)] pub struct Page; }",
+    (false, Some("sea_orm::prelude::JsonValue".to_owned()))
+)]
+#[case::serde_json_value_renamed_to_json_value(
+    "mod child { use serde_json::Value as JsonValue; #[derive(Schema)] pub struct Page; }",
+    (false, Some("serde_json::Value".to_owned()))
+)]
+#[case::sea_orm_glob_json_value(
+    "mod child { use sea_orm::*; #[derive(Schema)] pub struct Page; }",
+    (false, Some("sea_orm::JsonValue".to_owned()))
+)]
+#[case::crate_json_value_is_not_pre_resolved(
+    "mod child { use models::JsonValue; #[derive(Schema)] pub struct Page; }",
+    (false, None)
+)]
+fn a_bare_map_or_json_value_is_pre_resolved_as_the_module_binds_it(
+    #[case] src: &str,
+    #[case] expected: (bool, Option<String>),
+) {
+    assert_eq!(pre_resolved_for_page(src), expected, "{src}");
 }

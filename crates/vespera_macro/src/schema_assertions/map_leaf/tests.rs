@@ -593,3 +593,88 @@ fn a_derive_modules_serde_json_map_import_is_stored_as_the_full_path() {
     assert!(plain.contains("m:Map"), "{plain}");
     assert!(!plain.contains("serde_json"), "{plain}");
 }
+
+/// R101-SCOPE-3: a bare `Map` that a serde_json glob of the derive's module binds,
+/// and a bare `JsonValue` that its SeaORM import binds, are stored as their full
+/// paths (fields and attribute types alike). A `Map` the module declares itself, a
+/// type parameter named `Map`, and a crate glob's `Map` keep the bare name.
+#[test]
+fn a_glob_or_sea_orm_json_value_import_is_stored_as_the_full_path() {
+    let path = std::env::temp_dir().join(format!("vespera-bare-glob-{}.rs", std::process::id()));
+    std::fs::write(
+        &path,
+        "mod glob { use serde_json::*; pub struct Settings; }\n\
+         mod sea { use sea_orm::JsonValue; pub struct Row; }\n\
+         mod shadow { use serde_json::*; pub struct Map { pub x: u8 } pub struct Holder; }\n\
+         mod crate_glob { use crate::models::*; pub struct Plain; }\n",
+    )
+    .unwrap();
+    let mut settings: syn::DeriveInput = syn::parse_str(
+        "struct Settings { extra: Map<String, u8>, #[schema(value_type = Map<u8, u8>)] other: u8 }",
+    )
+    .unwrap();
+    let mut row: syn::DeriveInput =
+        syn::parse_str("struct Row { v: JsonValue, #[schema(value_type = JsonValue)] w: u8 }")
+            .unwrap();
+    let mut holder: syn::DeriveInput = syn::parse_str("struct Holder<Map> { m: Map }").unwrap();
+    let mut plain: syn::DeriveInput = syn::parse_str("struct Plain { m: Map }").unwrap();
+    resolve_file_aliases(&mut settings, Some(&path));
+    resolve_file_aliases(&mut row, Some(&path));
+    resolve_file_aliases(&mut holder, Some(&path));
+    resolve_file_aliases(&mut plain, Some(&path));
+    std::fs::remove_file(&path).unwrap();
+    let settings = quote::quote!(#settings).to_string().replace(' ', "");
+    let row = quote::quote!(#row).to_string().replace(' ', "");
+    let holder = quote::quote!(#holder).to_string().replace(' ', "");
+    let plain = quote::quote!(#plain).to_string().replace(' ', "");
+    assert!(
+        settings.contains("extra:vespera::serde_json::Map<String,u8>"),
+        "{settings}"
+    );
+    assert!(
+        settings.contains("value_type=vespera::serde_json::Map<u8,u8>"),
+        "{settings}"
+    );
+    assert!(row.contains("v:sea_orm::JsonValue"), "{row}");
+    assert!(row.contains("value_type=sea_orm::JsonValue"), "{row}");
+    assert!(holder.contains("m:Map"), "{holder}");
+    assert!(plain.contains("m:Map"), "{plain}");
+    assert!(!plain.contains("serde_json"), "{plain}");
+}
+
+/// The attribute types a `BareRewriter` reaches (`value_type`) are rewritten like
+/// the field types, and a type parameter of the same name keeps its bare path.
+#[test]
+fn bare_rewriter_rewrites_attribute_types_and_keeps_type_parameters() {
+    let target: syn::Path = syn::parse_quote!(vespera::serde_json::Map);
+    let mut input: syn::DeriveInput =
+        syn::parse_str("#[schema(value_type = Map<u8, u8>)] struct S { m: Map<u8, u8> }").unwrap();
+    bare_map::BareRewriter {
+        params: &[],
+        bare: "Map",
+        target: &target,
+    }
+    .visit_derive_input_mut(&mut input);
+    let rewritten = quote::quote!(#input).to_string().replace(' ', "");
+    assert!(
+        rewritten.contains("value_type=vespera::serde_json::Map<u8,u8>"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("m:vespera::serde_json::Map<u8,u8>"),
+        "{rewritten}"
+    );
+    let mut generic: syn::DeriveInput = syn::parse_str("struct G<Map> { m: Map }").unwrap();
+    bare_map::BareRewriter {
+        params: &["Map".to_owned()],
+        bare: "Map",
+        target: &target,
+    }
+    .visit_derive_input_mut(&mut generic);
+    assert!(
+        quote::quote!(#generic)
+            .to_string()
+            .replace(' ', "")
+            .contains("m:Map")
+    );
+}

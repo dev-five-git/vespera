@@ -55,25 +55,12 @@ impl UseCollector {
     /// bare `JsonValue` from SeaORM / serde_json. A name `scope` binds itself, or
     /// that the ancestor's own module declares, is not inherited.
     pub(super) fn inherited_aliases(&self, scope: &[String]) -> Vec<InheritedName> {
-        let own: HashSet<&str> = self
-            .bindings
-            .iter()
-            .filter(|(_, _, binding_scope)| binding_scope.as_slice() == scope)
-            .filter_map(|(_, binding, _)| match binding {
-                Binding::Name(name) => Some(name.as_str()),
-                Binding::Rename { alias, .. } => Some(alias.as_str()),
-                Binding::Glob => None,
-            })
-            .chain(
-                self.declared
-                    .iter()
-                    .filter(|item| item.scope.as_slice() == scope)
-                    .map(|item| item.name.as_str()),
-            )
-            .collect();
         let mut found: Vec<InheritedName> = Vec::new();
-        let mut pending: Vec<Vec<String>> = vec![scope.to_vec()];
-        while let Some(current) = pending.pop() {
+        // Each pending module with the names bound or declared by the modules from
+        // `scope` up to it (R101-SCOPE-2: a nearer module shadows the ancestors above it).
+        let mut pending: Vec<(Vec<String>, HashSet<&str>)> =
+            vec![(scope.to_vec(), self.module_names(scope))];
+        while let Some((current, shadow)) = pending.pop() {
             for (path, binding, glob_scope) in &self.bindings {
                 if glob_scope != &current || !matches!(binding, Binding::Glob) {
                     continue;
@@ -89,16 +76,37 @@ impl UseCollector {
                     if binding_scope != &target {
                         continue;
                     }
-                    if let Some(name) = self.inherited_name(path, binding, &target, &own)
+                    if let Some(name) = self.inherited_name(path, binding, &target, &shadow)
                         && !found.iter().any(|known| known.name == name.name)
                     {
                         found.push(name);
                     }
                 }
-                pending.push(target);
+                let mut beyond = shadow.clone();
+                beyond.extend(self.module_names(&target));
+                pending.push((target, beyond));
             }
         }
         found
+    }
+
+    /// The names `module` binds (a `use`, renamed or not) or declares.
+    fn module_names(&self, module: &[String]) -> HashSet<&str> {
+        self.bindings
+            .iter()
+            .filter(|(_, _, binding_scope)| binding_scope.as_slice() == module)
+            .filter_map(|(_, binding, _)| match binding {
+                Binding::Name(name) => Some(name.as_str()),
+                Binding::Rename { alias, .. } => Some(alias.as_str()),
+                Binding::Glob => None,
+            })
+            .chain(
+                self.declared
+                    .iter()
+                    .filter(|item| item.scope.as_slice() == module)
+                    .map(|item| item.name.as_str()),
+            )
+            .collect()
     }
 
     /// The inherited name `binding` (a `use` of the ancestor module `module`)
@@ -124,7 +132,7 @@ impl UseCollector {
         let through = |krate: &str| path.iter().any(|segment| segment == krate);
         let target = match (alias.and(alias_target(path, name)), bound) {
             (Some(target), _) => target,
-            (None, "Map") if through("serde_json") => "serde_json::Map".to_owned(),
+            (None, "Map") if through("serde_json") => format!("{}::{name}", path.join("::")),
             (None, "JsonValue") if through("sea_orm") || through("serde_json") => {
                 format!("{}::{name}", path.join("::"))
             }
@@ -142,6 +150,22 @@ impl UseCollector {
             target,
         })
     }
+}
+
+/// The lazy [`InheritedNames`] holding one `(name, target)` pair per entry: the
+/// unit-test seam, since a unit test's call site declares no file to read.
+#[cfg(test)]
+pub(in crate::schema_assertions) fn inherited_names_of(names: &[(&str, &str)]) -> InheritedNames {
+    let names: Vec<InheritedName> = names
+        .iter()
+        .map(|(name, target)| InheritedName {
+            name: (*name).to_owned(),
+            module: Vec::new(),
+            import: format!("{target} as {name}"),
+            target: (*target).to_owned(),
+        })
+        .collect();
+    LazyCell::new(Box::new(move || names))
 }
 
 /// The compile errors for the inherited names that a type `ty` roots, outside

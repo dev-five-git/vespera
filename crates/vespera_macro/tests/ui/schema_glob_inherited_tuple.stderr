@@ -1,0 +1,5 @@
+error: `Map` here comes from the glob import of `use std::collections::BTreeMap as Map` in module `a`; vespera does not follow aliases through glob imports - write the full path (`std::collections::BTreeMap`) or import it in this module
+  --> tests/ui/schema_glob_inherited_tuple.rs:18:29
+   |
+18 |         pub struct Wrap(pub Map<String, u8>);
+   |                             ^^^

@@ -45,16 +45,20 @@ pub fn parse_enum_to_schema(
 ) -> Schema {
     // `Self` in a variant names this enum (see `self_type`).
     let enum_item = &*super::self_type::enum_with_self_named(enum_item);
-    // `List<T>` inside the generic `List<T>` refers back to `List`.
-    super::generic_instances::with_definition(
-        &enum_item.ident,
-        &enum_item.generics,
-        &enum_item.attrs,
-        &|path: &syn::Path| {
-            super::type_schema::scoped_component(path, known_schemas, struct_definitions)
-        },
-        || parse_enum_body(enum_item, known_schemas, struct_definitions),
-    )
+    // The variant payload paths resolve their aliases in this enum's module, as a
+    // struct's do (R101-SCOPE-4).
+    crate::schema_assertions::with_declaring_item(&enum_item.ident.to_string(), || {
+        // `List<T>` inside the generic `List<T>` refers back to `List`.
+        super::generic_instances::with_definition(
+            &enum_item.ident,
+            &enum_item.generics,
+            &enum_item.attrs,
+            &|path: &syn::Path| {
+                super::type_schema::scoped_component(path, known_schemas, struct_definitions)
+            },
+            || parse_enum_body(enum_item, known_schemas, struct_definitions),
+        )
+    })
 }
 
 fn parse_enum_body(
@@ -961,5 +965,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod tests_declaring;
 #[cfg(test)]
 mod tests_validate;

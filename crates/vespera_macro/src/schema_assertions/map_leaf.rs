@@ -180,6 +180,48 @@ fn target_ident(part: &str, span: proc_macro2::Span) -> syn::Ident {
 /// `resolve_path_with` against the call-site file's aliases. The type-schema
 /// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
 pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
+    call_site_path_with(path, call_site_aliases)
+}
+
+/// The call-site file's aliases read by [`call_site_path`]: the file's own, or the
+/// unit test's injected ones ([`with_test_call_site_aliases`]).
+fn call_site_aliases() -> Vec<(String, String)> {
+    #[cfg(test)]
+    {
+        if let Some(aliases) = TEST_CALL_SITE_ALIASES.with(|set| set.borrow().clone()) {
+            return aliases;
+        }
+    }
+    let file = proc_macro2::Span::call_site().local_file();
+    memoized_collector(file.as_deref()).crate_aliases(None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The unit test's call-site aliases, read in place of the file's (see
+    /// [`with_test_call_site_aliases`]).
+    static TEST_CALL_SITE_ALIASES: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
+}
+
+/// Runs `convert` with `aliases` as the call-site file's aliases: a unit test's
+/// call site declares no file, so its alias rewrites are injected here.
+#[cfg(test)]
+pub fn with_test_call_site_aliases<T>(
+    aliases: Vec<(String, String)>,
+    convert: impl FnOnce() -> T,
+) -> T {
+    TEST_CALL_SITE_ALIASES.with(|set| *set.borrow_mut() = Some(aliases));
+    let result = convert();
+    TEST_CALL_SITE_ALIASES.with(|set| *set.borrow_mut() = None);
+    result
+}
+
+/// [`call_site_path`] with the call-site file's aliases given by `aliases`, which
+/// is read only outside a stored item.
+fn call_site_path_with(
+    path: &syn::Path,
+    aliases: impl FnOnce() -> Vec<(String, String)>,
+) -> Cow<'_, syn::Path> {
     // The text of a stored derive item was resolved in its own module when it
     // derived (`resolve_file_aliases`), wherever the `vespera!` call sits, so no
     // call-site alias applies to it. Matching the item by its name instead would
@@ -187,9 +229,7 @@ pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
     if DECLARING_ITEM.with(|current| current.borrow().is_some()) {
         return Cow::Borrowed(path);
     }
-    let file = proc_macro2::Span::call_site().local_file();
-    let aliases = memoized_collector(file.as_deref()).crate_aliases(None);
-    resolve_path_with(path, &aliases)
+    resolve_path_with(path, &aliases())
 }
 
 /// `input` with every type path whose root the file at `file` aliases rewritten
@@ -213,11 +253,26 @@ pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
     rewriter.visit_derive_input_mut(input);
     // A bare `Map` that the derive's own module imports from serde_json is stored
     // as the full `vespera::serde_json::Map`, so the conversion reads an object
-    // whatever crate-wide component is named `Map` (R100-SCOPE-1).
-    if let Some(scopes) = scopes.as_deref()
-        && collector.imports_serde_json_map_explicitly(scopes)
-    {
-        bare_map::BareMapRewriter(&params).visit_derive_input_mut(input);
+    // whatever crate-wide component is named `Map` (R100-SCOPE-1). A bare
+    // `JsonValue` is stored as the path its module imports it from (R101-SCOPE-3).
+    if let Some(scopes) = scopes.as_deref() {
+        if collector.binds_bare_map(scopes) {
+            let map: syn::Path = syn::parse_quote!(vespera::serde_json::Map);
+            let mut rewriter = bare_map::BareRewriter {
+                params: &params,
+                bare: "Map",
+                target: &map,
+            };
+            rewriter.visit_derive_input_mut(input);
+        }
+        if let Some(json_value) = collector.bare_json_value_target(scopes) {
+            let mut rewriter = bare_map::BareRewriter {
+                params: &params,
+                bare: "JsonValue",
+                target: &json_value,
+            };
+            rewriter.visit_derive_input_mut(input);
+        }
     }
 }
 
@@ -278,9 +333,12 @@ pub(super) fn resolve_path_with<'a>(
 /// documented as a JSON object by the type-schema conversion
 /// (`json_paths::is_serde_json_map_path`, the same rule), so it is exempt like
 /// the `Value` leaf. A bare `Map` is that type only when the call-site file
-/// imports it from serde_json under the same name (`use serde_json::Map;` or
-/// `use serde_json::Map as Map;`, possibly inside a `{..}` group or an inline
-/// module): otherwise it is a user type of that name
+/// module imports it from serde_json under the same name (`use serde_json::Map;`
+/// or `use serde_json::Map as Map;`, possibly inside a `{..}` group or an inline
+/// module, or through a serde_json glob it does not shadow; the stored text is
+/// then pre-resolved to `vespera::serde_json::Map`, see
+/// [`UseCollector::binds_bare_map`]):
+/// otherwise it is a user type of that name
 /// and keeps its `Schema` assertion (a forgotten derive is a build break, not a
 /// silent `{"type": "object"}`).
 pub(super) fn is_serde_json_map_leaf(ty: &Type, bare: &BareImports) -> bool {
@@ -617,6 +675,62 @@ impl UseCollector {
                 }
             })
     }
+
+    /// Whether the derive's module `scopes` binds the bare `Map` to serde_json's:
+    /// an explicit import (see [`Self::imports_serde_json_map_explicitly`]), or a
+    /// serde_json glob the module does not shadow with a `Map` of its own. Only
+    /// that spelling is pre-resolved: a glob of another crate may bring a user
+    /// `Map`, whose stored text stays bare.
+    fn binds_bare_map(&self, scopes: &[Vec<String>]) -> bool {
+        let serde_json_glob =
+            self.visible_bindings(Some(scopes))
+                .any(|(path, binding, glob_scope)| {
+                    matches!(binding, Binding::Glob)
+                        && !crate_rooted(path)
+                        && !is_ancestor_glob(glob_scope, path)
+                        && path.iter().any(|segment| segment == "serde_json")
+                });
+        self.imports_serde_json_map_explicitly(scopes)
+            || (serde_json_glob && !scopes.iter().any(|scope| self.declares(scope, "Map")))
+    }
+
+    /// The full path a bare `JsonValue` of the derive's module stands for, when the
+    /// module binds it to SeaORM's or serde_json's item: an explicit `use` (or a
+    /// rename to `JsonValue`) or a SeaORM / serde_json glob (the first such binding
+    /// wins). Read as [`Self::imports_json_value`] reads them, without its
+    /// lenient crate-rooted globs, whose target is not known.
+    fn bare_json_value_target(&self, scopes: &[Vec<String>]) -> Option<syn::Path> {
+        self.visible_bindings(Some(scopes))
+            .find_map(|(path, binding, glob_scope)| {
+                let external = !crate_rooted(path)
+                    && path
+                        .iter()
+                        .any(|segment| segment == "sea_orm" || segment == "serde_json");
+                let prefix = path.join("::");
+                let target = match binding {
+                    // serde_json exports no `JsonValue`: only a SeaORM glob can bind one.
+                    Binding::Glob
+                        if external
+                            && path.iter().any(|segment| segment == "sea_orm")
+                            && !is_ancestor_glob(glob_scope, path) =>
+                    {
+                        format!("{prefix}::JsonValue")
+                    }
+                    Binding::Name(name) if external && name == "JsonValue" => {
+                        format!("{prefix}::JsonValue")
+                    }
+                    Binding::Rename { name, alias }
+                        if external
+                            && alias == "JsonValue"
+                            && (name == "JsonValue" || name == "Value") =>
+                    {
+                        format!("{prefix}::{name}")
+                    }
+                    _ => return None,
+                };
+                syn::parse_str(&target).ok()
+            })
+    }
 }
 
 /// Whether the attributes derive `Schema` (`#[derive(Schema)]`, `vespera::Schema`).
@@ -790,6 +904,8 @@ fn flatten_use_tree(
 
 mod bare_map;
 mod inherited;
+#[cfg(test)]
+pub(super) use inherited::inherited_names_of;
 pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};
 
 #[cfg(test)]
