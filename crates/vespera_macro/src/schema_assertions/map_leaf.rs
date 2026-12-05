@@ -265,19 +265,23 @@ thread_local! {
     static DECLARING_ITEM: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// Restores the outer declaring item when dropped, so a panic inside
+/// [`with_declaring_item`] cannot leave a stale item for later conversions.
+struct DeclaringItemGuard(Option<String>);
+
+impl Drop for DeclaringItemGuard {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        DECLARING_ITEM.with(|current| *current.borrow_mut() = outer);
+    }
+}
+
 /// Runs `convert` with `ident` as the item the call-site type paths belong to, so
 /// [`call_site_path`] applies the aliases visible in that item's module
 /// (R98-P4-L1). Nested items restore the outer one on return.
 pub fn with_declaring_item<T>(ident: &str, convert: impl FnOnce() -> T) -> T {
-    struct Restore(Option<String>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let outer = self.0.take();
-            DECLARING_ITEM.with(|current| *current.borrow_mut() = outer);
-        }
-    }
-    let outer = DECLARING_ITEM.with(|current| current.replace(Some(ident.to_owned())));
-    let _restore = Restore(outer);
+    let _restore =
+        DeclaringItemGuard(DECLARING_ITEM.with(|current| current.replace(Some(ident.to_owned()))));
     convert()
 }
 
