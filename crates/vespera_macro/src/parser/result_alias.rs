@@ -437,11 +437,10 @@ fn find_alias<'a>(
         }
     }
     // `use crate::api::v2 as v3;` makes the qualifier `v3` name the module
-    // `v2`, so `v3::ApiResult` is that module's item.
+    // `v2`, so `v3::ApiResult` is that module's item; `use super::{self as p};`
+    // names the parent, `use crate::{self as x};` the crate root.
     let renamed = match (qualifier, scope) {
-        (Some(Qualifier::Module(name)), Some(scope)) => {
-            renamed_module(scope.items(), name).map(Qualifier::Module)
-        }
+        (Some(Qualifier::Module(name)), Some(scope)) => renamed_module(scope.items(), name),
         _ => None,
     };
     let qualifier = renamed.as_ref().or(qualifier.or(imported.as_ref()));
