@@ -21,7 +21,7 @@ export function Footer() {
       >
         <VStack gap="20px">
           <Text color="#FFF" typography="footerB" wordBreak="keep-all">
-            문의 및 의견 제출
+            <span lang="ko">문의 및 의견 제출</span>
             <br />
             contact@devfive.kr
           </Text>
