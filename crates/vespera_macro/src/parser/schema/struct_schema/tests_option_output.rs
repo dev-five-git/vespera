@@ -96,6 +96,14 @@ fn tuple_skip_none_position_documents_some_only() {
     .unwrap();
     let slot = &schema["prefixItems"][1];
     assert!(!slot.to_string().contains("null"), "{slot}");
+    // The slot holds the `Some` `u16` and the `u32` that moves into it.
+    let formats: Vec<&str> = slot["anyOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{slot}"))
+        .iter()
+        .filter_map(|branch| branch["format"].as_str())
+        .collect();
+    assert_eq!(formats, ["uint16", "uint32"], "{slot}");
 }
 
 /// The request view reads `null` for any `Option`, predicate or not.
