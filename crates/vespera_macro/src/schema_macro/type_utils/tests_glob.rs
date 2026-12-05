@@ -268,3 +268,35 @@ fn std_resolved_trait_in_a_bound_stays_bare_with_an_external_glob(
         format!("Box < {expected} >")
     );
 }
+
+/// R95-SM4-1: `use crate::consts::*;` supplies the const generic argument
+/// `HASH_LEN` of `Digest<HASH_LEN>`. A glob is searched in the type namespace
+/// only, so the name is found in the value namespace and emitted as its crate
+/// path (it used to fall back to `crate::models::card::HASH_LEN`, an unknown item).
+#[rstest]
+#[case::glob_supplied_const("HASH_LEN", "crate :: consts :: HASH_LEN")]
+#[case::braced_const_kept("{ HASH_LEN }", "{ crate :: consts :: HASH_LEN }")]
+fn glob_supplied_const_generic_argument_resolves_in_the_value_namespace(
+    #[case] arg: &str,
+    #[case] expected: &str,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("models")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod consts;\npub mod models;").unwrap();
+    std::fs::write(src.join("consts.rs"), "pub const HASH_LEN: usize = 32;").unwrap();
+    std::fs::write(src.join("models.rs"), "pub mod card;").unwrap();
+    std::fs::write(
+        src.join("models").join("card.rs"),
+        "use crate::consts::*;\npub struct Digest<const N: usize> { pub bytes: [u8; N] }",
+    )
+    .unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let module = ["crate", "models", "card"].map(String::from);
+    let ty: syn::Type = syn::parse_str(&format!("Digest<{arg}>")).unwrap();
+    assert_eq!(
+        resolve_type_with_params(&ty, &module, &[]).to_string(),
+        format!("crate :: models :: card :: Digest < {expected} >")
+    );
+}

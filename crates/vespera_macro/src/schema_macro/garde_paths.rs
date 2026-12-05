@@ -10,8 +10,49 @@ use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 
-use super::module_scope::Namespace;
+use super::cfg_eval::{cfg_attr_metas, statically_false};
+use super::module_scope::{Namespace, path_readable_from};
 use super::transformation::reroot_syn_path as shared_reroot;
+use crate::parser::strip_raw_prefix_owned;
+
+/// The re-rooting state of one `#[garde(..)]` attribute: `module` is the
+/// source module the paths resolve in. `call_site` (when known) is the module
+/// the DTO is emitted in: the first rerooted path that call site cannot read
+/// (a private item of `module`, E0603 there) is recorded as written in
+/// `unreadable`.
+struct Reroot {
+    module: Vec<String>,
+    call_site: Option<Vec<String>>,
+    unreadable: Option<String>,
+}
+
+impl Reroot {
+    fn new(module: &[String], call_site: Option<&[String]>) -> Self {
+        Self {
+            module: module.to_vec(),
+            call_site: call_site.map(<[String]>::to_vec),
+            unreadable: None,
+        }
+    }
+
+    /// Records `written` (as the source spelled it) when `rerooted`, the item
+    /// it resolved to in `ns`, is not readable from the call site.
+    fn check(&mut self, written: &syn::Path, rerooted: &syn::Path, ns: Namespace) {
+        let names: Vec<String> = rerooted
+            .segments
+            .iter()
+            .map(|segment| strip_raw_prefix_owned(segment.ident.to_string()))
+            .collect();
+        if self.unreadable.is_none() && !path_readable_from(&names, ns, self.call_site.as_deref()) {
+            let written: Vec<String> = written
+                .segments
+                .iter()
+                .map(|segment| strip_raw_prefix_owned(segment.ident.to_string()))
+                .collect();
+            self.unreadable = Some(written.join("::"));
+        }
+    }
+}
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
 /// so the list is not parsed as `syn::Meta`).
@@ -99,8 +140,12 @@ pub fn option_wrap_garde_meta(meta: &syn::Meta, wrapped: &dyn Fn(&str) -> bool) 
 /// A `garde(..)` meta (the attribute's, or one inside a `cfg_attr`) with the
 /// source module's paths re-rooted at `module_path`.
 pub fn reroot_garde_meta(meta: &syn::Meta, module_path: &[String]) -> syn::Meta {
+    reroot_garde_meta_in(meta, &mut Reroot::new(module_path, None))
+}
+
+fn reroot_garde_meta_in(meta: &syn::Meta, ctx: &mut Reroot) -> syn::Meta {
     match meta {
-        syn::Meta::List(list) => reroot_rules(list.tokens.clone(), module_path).map_or_else(
+        syn::Meta::List(list) => reroot_rules(list.tokens.clone(), ctx).map_or_else(
             || meta.clone(),
             |rules| {
                 let path = &list.path;
@@ -117,15 +162,54 @@ pub fn reroot_garde_attr(attr: &syn::Attribute, module_path: &[String]) -> syn::
     syn::parse_quote!(#[#meta])
 }
 
+/// The first garde rule path of `attrs` (the plain `#[garde(..)]`s, and with
+/// `conditional` the `cfg_attr` ones unless statically false) naming an item
+/// of `module_path` the call site cannot read: the DTO carrying the attribute
+/// is emitted there, where a private `check_name` is `E0603`. `None` for a
+/// closure or an unknown name, which stay as written (documented).
+pub fn unreadable_garde_path(
+    attrs: &[syn::Attribute],
+    module_path: &[String],
+    call_site: Option<&[String]>,
+    conditional: bool,
+) -> Option<syn::Error> {
+    let plain = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("garde"))
+        .map(|attr| attr.meta.clone());
+    let conditional_metas = cfg_attr_metas(attrs)
+        .into_iter()
+        .filter(|(predicate, meta)| {
+            conditional && !statically_false(predicate) && meta.path().is_ident("garde")
+        })
+        .map(|(_, meta)| meta);
+    plain.chain(conditional_metas).find_map(|meta| {
+        let mut ctx = Reroot::new(module_path, call_site);
+        reroot_garde_meta_in(&meta, &mut ctx);
+        ctx.unreadable.map(|name| {
+            syn::Error::new_spanned(
+                &meta,
+                format!(
+                    "garde path `{name}` names an item private to its module: make it `pub(crate)`, or declare the DTO in that module"
+                ),
+            )
+        })
+    })
+}
+
 /// `ty` with every path it names (its own and its generic arguments') re-rooted
 /// at `module_path`: a `value_type = Vec<Wire>` of the source module names
 /// `Wire` where the call site cannot see it (SM35-3-M1).
 pub fn reroot_type(ty: &mut syn::Type, module_path: &[String]) {
-    syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(module_path), ty);
+    reroot_type_in(ty, &mut Reroot::new(module_path, None));
+}
+
+fn reroot_type_in(ty: &mut syn::Type, ctx: &mut Reroot) {
+    syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(ctx), ty);
 }
 
 /// The [`reroot_type`] walker.
-struct RerootType<'a>(&'a [String]);
+struct RerootType<'a>(&'a mut Reroot);
 
 impl syn::visit_mut::VisitMut for RerootType<'_> {
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
@@ -137,9 +221,9 @@ impl syn::visit_mut::VisitMut for RerootType<'_> {
 }
 
 /// A rule list re-rooted (`None` when it is not one).
-fn reroot_rules(tokens: TokenStream, module_path: &[String]) -> Option<TokenStream> {
+fn reroot_rules(tokens: TokenStream, ctx: &mut Reroot) -> Option<TokenStream> {
     let rules = syn::parse::Parser::parse2(Rules::parse_terminated, tokens).ok()?;
-    let rules = rules.into_iter().map(|rule| reroot_rule(rule, module_path));
+    let rules = rules.into_iter().map(|rule| reroot_rule(rule, ctx));
     Some(quote!(#(#rules),*))
 }
 
@@ -149,24 +233,24 @@ fn reroot_rules(tokens: TokenStream, module_path: &[String]) -> Option<TokenStre
 /// MAX`, `cond = ..`) its expression, and any other list (`length(..)`,
 /// `range(..)`, `inner(..)`, `if(..)`) is walked; a list that is none of
 /// these stays as written.
-fn reroot_rule(rule: Rule, module_path: &[String]) -> Rule {
+fn reroot_rule(rule: Rule, ctx: &mut Reroot) -> Rule {
     match rule {
         Rule::Value(name, mut value) => {
-            reroot_expr(&mut value, module_path);
+            reroot_expr(&mut value, ctx);
             Rule::Value(name, value)
         }
         Rule::List(name, args) => {
             let rerooted = match name.to_string().as_str() {
                 "custom" | "pattern" | "contains" | "prefix" | "suffix" => {
                     syn::parse2::<syn::Expr>(args.clone()).ok().map(|mut expr| {
-                        reroot_expr(&mut expr, module_path);
+                        reroot_expr(&mut expr, ctx);
                         expr.into_token_stream()
                     })
                 }
                 // `adapt(path)` names a module (or item) of the source module,
                 // a path like `custom`'s function (R27-SM2-L2).
                 "adapt" => syn::parse2::<syn::Path>(args.clone()).ok().map(|mut path| {
-                    reroot_syn_path(&mut path, module_path, Namespace::Type);
+                    reroot_syn_path(&mut path, ctx, Namespace::Type);
                     path.into_token_stream()
                 }),
                 "context" => syn::parse::Parser::parse2(parse_context, args.clone())
@@ -175,12 +259,12 @@ fn reroot_rule(rule: Rule, module_path: &[String]) -> Rule {
                         if let syn::Type::Path(type_path) = &mut ty
                             && type_path.qself.is_none()
                         {
-                            reroot_syn_path(&mut type_path.path, module_path, Namespace::Type);
+                            reroot_syn_path(&mut type_path.path, ctx, Namespace::Type);
                         }
                         let binding = binding.map(|name| quote!(as #name));
                         quote!(#ty #binding)
                     }),
-                _ => reroot_rules(args.clone(), module_path),
+                _ => reroot_rules(args.clone(), ctx),
             };
             Rule::List(name, rerooted.unwrap_or(args))
         }
@@ -207,12 +291,12 @@ fn parse_context(
 /// blocks. `self` (the validated value) and closures stay as written; a
 /// `Self::..` was already spelled with the source's name
 /// ([`super::transformation::name_self_in_paths`]).
-fn reroot_expr(expr: &mut syn::Expr, module_path: &[String]) {
-    syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(module_path), expr);
+fn reroot_expr(expr: &mut syn::Expr, ctx: &mut Reroot) {
+    syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(ctx), expr);
 }
 
 /// The [`reroot_expr`] walker.
-struct RerootExpr<'a>(&'a [String]);
+struct RerootExpr<'a>(&'a mut Reroot);
 
 impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
@@ -254,7 +338,8 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
                 }
                 let ident = syn::Ident::new(&capture, Span::call_site());
                 let path = syn::Path::from(ident.clone());
-                if let Some(rerooted) = shared_reroot(&path, self.0, Namespace::Value) {
+                if let Some(rerooted) = shared_reroot(&path, &self.0.module, Namespace::Value) {
+                    self.0.check(&path, &rerooted, Namespace::Value);
                     args.push(syn::parse_quote!(#ident = #rerooted));
                     named.push(capture);
                 }
@@ -391,8 +476,8 @@ fn identifier(text: &str) -> Option<String> {
 /// A qualified path `<T as Trait>::f` (or `<T>::f`, `position` 0): `T` (a
 /// type) and `Trait` (a type path) re-rooted at `module_path`, the member
 /// `f` kept (R81-SM4-L1: the call site cannot see the source's `super::T`).
-fn reroot_qself(qself: &mut syn::QSelf, path: &mut syn::Path, module_path: &[String]) {
-    reroot_type(&mut qself.ty, module_path);
+fn reroot_qself(qself: &mut syn::QSelf, path: &mut syn::Path, ctx: &mut Reroot) {
+    reroot_type_in(&mut qself.ty, ctx);
     if qself.position == 0 {
         return;
     }
@@ -403,7 +488,7 @@ fn reroot_qself(qself: &mut syn::QSelf, path: &mut syn::Path, module_path: &[Str
         leading_colon: path.leading_colon,
         segments: segments.into_iter().collect(),
     };
-    reroot_syn_path(&mut trait_path, module_path, Namespace::Type);
+    reroot_syn_path(&mut trait_path, ctx, Namespace::Type);
     qself.position = trait_path.segments.len();
     trait_path.segments.extend(member);
     *path = trait_path;
@@ -411,8 +496,9 @@ fn reroot_qself(qself: &mut syn::QSelf, path: &mut syn::Path, module_path: &[Str
 
 /// `path` resolved in `module_path` (its last segment in `ns`), when the
 /// module knows it.
-fn reroot_syn_path(path: &mut syn::Path, module_path: &[String], ns: Namespace) {
-    if let Some(rerooted) = shared_reroot(path, module_path, ns) {
+fn reroot_syn_path(path: &mut syn::Path, ctx: &mut Reroot, ns: Namespace) {
+    if let Some(rerooted) = shared_reroot(path, &ctx.module, ns) {
+        ctx.check(path, &rerooted, ns);
         *path = rerooted;
     }
 }
@@ -440,6 +526,7 @@ mod tests {
         std::fs::write(
             src.join("models").join("user.rs"),
             "use crate::util::{make_check, Check}; fn check_name() {} pub struct Ctx; \
+             struct Hidden; pub(crate) fn crate_check() {} \
              pub const MAX_NAME: usize = 50; static EMAIL_RE: u8 = 0; \
              pub mod checks { pub fn apply() {} }",
         )
@@ -612,5 +699,82 @@ mod tests {
         let module = ["crate", "models", "user"].map(String::from);
         let rerooted = reroot_garde_attr(&attr, &module);
         assert_eq!(quote!(#rerooted).to_string(), expected);
+    }
+
+    /// SM2-2-M1: `custom(check_name)` names the private `check_name` of
+    /// `crate::models::user`: a DTO emitted in another module is refused (its
+    /// `impl Validate` would be E0603), one in the source module is not. A
+    /// `pub(crate)` item, an unknown name and a closure are never refused.
+    #[rstest]
+    #[case::private_fn_elsewhere(
+        "#[garde(custom(check_name))]",
+        Some("crate::routes"),
+        Some("check_name")
+    )]
+    #[case::private_fn_same_module(
+        "#[garde(custom(check_name))]",
+        Some("crate::models::user"),
+        None
+    )]
+    #[case::pub_crate_fn_elsewhere("#[garde(custom(crate_check))]", Some("crate::routes"), None)]
+    #[case::private_static_pattern(
+        "#[garde(pattern(EMAIL_RE))]",
+        Some("crate::routes"),
+        Some("EMAIL_RE")
+    )]
+    #[case::private_struct_context(
+        "#[garde(context(Hidden))]",
+        Some("crate::routes"),
+        Some("Hidden")
+    )]
+    #[case::private_path_in_macro(
+        r#"#[garde(custom(make_check(format!("{}", EMAIL_RE))))]"#,
+        Some("crate::routes"),
+        Some("EMAIL_RE")
+    )]
+    #[case::public_const_elsewhere("#[garde(length(max = MAX_NAME))]", Some("crate::routes"), None)]
+    #[case::unknown_kept("#[garde(custom(std_fn))]", Some("crate::routes"), None)]
+    #[case::closure_kept("#[garde(custom(|v: &str, _| Ok(())))]", Some("crate::routes"), None)]
+    #[case::unknown_call_site("#[garde(custom(check_name))]", None, None)]
+    fn refuses_private_garde_paths(
+        #[case] attr: &str,
+        #[case] call_site: Option<&str>,
+        #[case] refused: Option<&str>,
+    ) {
+        let (_dir, _guard) = garde_crate();
+        let attrs = syn::parse_str::<syn::DeriveInput>(&format!("{attr} struct S;"))
+            .unwrap()
+            .attrs;
+        let module = ["crate", "models", "user"].map(String::from);
+        let call_site: Option<Vec<String>> =
+            call_site.map(|site| site.split("::").map(String::from).collect());
+        let error = unreadable_garde_path(&attrs, &module, call_site.as_deref(), true);
+        assert_eq!(
+            error.map(|error| error.to_string()),
+            refused.map(|name| format!(
+                "garde path `{name}` names an item private to its module: make it `pub(crate)`, or declare the DTO in that module"
+            ))
+        );
+    }
+
+    /// A `cfg_attr` garde rule counts only when `conditional` (the container
+    /// emits no `cfg_attr` garde item) and its predicate is not statically false.
+    #[rstest]
+    #[case::plain_only(false, false)]
+    #[case::conditional_refused(true, true)]
+    fn cfg_attr_garde_path_follows_the_conditional_flag(
+        #[case] conditional: bool,
+        #[case] refused: bool,
+    ) {
+        let (_dir, _guard) = garde_crate();
+        let attrs = syn::parse_str::<syn::DeriveInput>(
+            "#[cfg_attr(unix, garde(custom(check_name)))] struct S;",
+        )
+        .unwrap()
+        .attrs;
+        let module = ["crate", "models", "user"].map(String::from);
+        let call_site = ["crate", "routes"].map(String::from);
+        let error = unreadable_garde_path(&attrs, &module, Some(&call_site), conditional);
+        assert_eq!(error.is_some(), refused);
     }
 }

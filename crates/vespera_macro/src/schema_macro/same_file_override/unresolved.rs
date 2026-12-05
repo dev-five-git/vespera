@@ -64,6 +64,28 @@ impl Types<'_> {
     }
 }
 
+impl Types<'_> {
+    /// Judges a single name in type position. It may also be a const generic
+    /// argument (`Digest<HASH_LEN>`), a value: it is refused only when neither
+    /// namespace leaves it resolved to the same item at the call site and in
+    /// the DTO's module (R95-SM4-2; `Judge` answers "differs or unknown").
+    fn judge_single(&mut self, path: &syn::Path) {
+        if self.found.is_none()
+            && let Some(root) = path.segments.first()
+        {
+            let shown = root.ident.to_string();
+            let name = crate::parser::strip_raw_prefix_owned(shown.clone());
+            let relative = matches!(name.as_str(), "self" | "super");
+            let unresolved = self.unresolved;
+            if relative
+                || (unresolved(&name, Namespace::Type) && unresolved(&name, Namespace::Value))
+            {
+                self.found = Some(shown);
+            }
+        }
+    }
+}
+
 impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
     /// A qualified-self path `<T as keys::Trait>::Out` names its trait path
     /// (the first `position` segments) the call site must resolve too; the
@@ -73,7 +95,11 @@ impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
             .qself
             .as_ref()
             .map_or(ty.path.segments.len(), |qself| qself.position);
-        self.judge(&ty.path, len, Namespace::Type);
+        if ty.qself.is_none() && len == 1 {
+            self.judge_single(&ty.path);
+        } else {
+            self.judge(&ty.path, len, Namespace::Type);
+        }
         syn::visit::visit_type_path(self, ty);
     }
 
@@ -641,7 +667,7 @@ mod tests {
         for (file, text) in [
             (
                 "lib.rs",
-                "pub mod defaults;\npub mod models;\npub mod routes;\n",
+                "pub mod defaults;\npub mod models;\npub mod other;\npub mod routes;\n",
             ),
             (
                 "defaults.rs",
@@ -650,8 +676,9 @@ mod tests {
             ("models.rs", "pub mod card;\n"),
             (
                 "models/card.rs",
-                "pub fn default_name() -> u8 { 0 }\npub const HASH_LEN: usize = 4;\n",
+                "pub fn default_name() -> u8 { 0 }\npub const HASH_LEN: usize = 4;\npub struct Digest<const N: usize>(pub [u8; N]);\n",
             ),
+            ("other.rs", "pub const HASH_LEN: usize = 8;\n"),
             ("routes.rs", routes_src),
         ] {
             let path = src.join(file);
@@ -702,6 +729,42 @@ mod tests {
         Some("HASH_LEN")
     )]
     fn copied_value_names_resolve_in_the_value_namespace(
+        #[case] routes_src: &str,
+        #[case] dto_src: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            judge_value_names(routes_src, dto_src),
+            expected.map(str::to_string)
+        );
+    }
+
+    /// R95-SM4-2: a single name in type position that is a const generic
+    /// argument (`Digest<HASH_LEN>`) is judged in the value namespace too: an
+    /// imported const (the call site's) passes, one the call site does not
+    /// import, or imports from another module, is still refused.
+    #[rstest::rstest]
+    #[case::imported_const_generic(
+        "use crate::models::card::{Digest, HASH_LEN};",
+        "struct OwnerCard { digest: Digest<HASH_LEN> }",
+        None
+    )]
+    #[case::const_generic_not_imported(
+        "use crate::models::card::Digest;",
+        "struct OwnerCard { digest: Digest<HASH_LEN> }",
+        Some("HASH_LEN")
+    )]
+    #[case::const_generic_other_module(
+        "use crate::models::card::Digest;\nuse crate::other::HASH_LEN;",
+        "struct OwnerCard { digest: Digest<HASH_LEN> }",
+        Some("HASH_LEN")
+    )]
+    #[case::braced_const_generic_imported(
+        "use crate::models::card::{Digest, HASH_LEN};",
+        "struct OwnerCard { digest: Digest<{ HASH_LEN }> }",
+        None
+    )]
+    fn const_generic_argument_passes_in_either_namespace(
         #[case] routes_src: &str,
         #[case] dto_src: &str,
         #[case] expected: Option<&str>,

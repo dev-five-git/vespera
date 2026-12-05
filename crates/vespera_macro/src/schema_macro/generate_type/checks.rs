@@ -10,6 +10,7 @@ use crate::parser::strip_raw_prefix_owned;
 
 use super::super::field_selection::resolve_name;
 use super::super::from_model::FieldMapping;
+use super::super::garde_paths::unreadable_garde_path;
 use super::super::garde_peers::PeerContext;
 use super::super::input::SchemaTypeInput;
 use super::super::transformation::{
@@ -177,11 +178,6 @@ pub(super) fn check_serde_paths(
             .ident
             .as_ref()
             .map(|ident| strip_raw_prefix_owned(ident.to_string()));
-        // A `#[cfg]`-removed twin is never read: its serde paths are not checked.
-        let emitted_field = !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-            && name
-                .as_ref()
-                .is_some_and(|name| peer.emitted.contains(name));
         let check = if name
             .as_ref()
             .is_some_and(|name| peer.wrapped.contains(name))
@@ -190,13 +186,53 @@ pub(super) fn check_serde_paths(
         } else {
             unreadable_serde_path
         };
-        if emitted_field
+        if emitted_field(field, name.as_ref(), peer)
             && let Some(error) = check(&field.attrs, source_module, call_site.as_deref())
         {
             return Err(error);
         }
     }
     Ok(())
+}
+
+/// Whether the source `field` (named `name`) is emitted in the DTO. A
+/// `#[cfg]`-removed twin is never read, so its paths are not checked.
+fn emitted_field(field: &syn::Field, name: Option<&String>, peer: &PeerContext<'_>) -> bool {
+    !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
+        && name.is_some_and(|name| peer.emitted.contains(name))
+}
+
+/// The garde rule paths of the emitted fields must name items the call site can
+/// read: a private `check_name` of the source module is E0603 in the DTO
+/// emitted elsewhere (SM2-2-M1).
+pub(super) fn check_field_garde_paths(
+    fields: &syn::Fields,
+    peer: &PeerContext<'_>,
+    source_module: &[String],
+) -> syn::Result<()> {
+    let call_site = super::super::file_lookup::call_site_module();
+    let refused = fields.iter().find_map(|field| {
+        let name = field
+            .ident
+            .as_ref()
+            .map(|ident| strip_raw_prefix_owned(ident.to_string()));
+        emitted_field(field, name.as_ref(), peer).then(|| {
+            unreadable_garde_path(&field.attrs, source_module, call_site.as_deref(), true)
+        })?
+    });
+    refused.map_or(Ok(()), Err)
+}
+
+/// The container's own `#[garde(..)]` is emitted only when the DTO derives
+/// `Validate` (`any_garde`), so only then must its paths be readable there.
+pub(super) fn check_container_garde_path(
+    attrs: &[syn::Attribute],
+    any_garde: bool,
+    source_module: &[String],
+) -> syn::Result<()> {
+    let call_site = super::super::file_lookup::call_site_module();
+    let container: &[syn::Attribute] = if any_garde { attrs } else { &[] };
+    unreadable_garde_path(container, source_module, call_site.as_deref(), false).map_or(Ok(()), Err)
 }
 
 /// `#[serde(transparent)]` (copied from the source) is serde's newtype form:
@@ -316,5 +352,29 @@ mod tests {
             message.contains("serde path `private` names an item private to its module"),
             "{message}"
         );
+    }
+
+    /// SM2-2-M1: a `custom(check_name)` garde rule names the private
+    /// `check_name` of the source module. The DTO's `impl Validate` is emitted at
+    /// the call site, where it would be `E0603`: a spanned refusal instead. A
+    /// `pub(crate)` fn is readable there and passes.
+    #[test]
+    fn private_garde_custom_fn_is_refused_at_the_call_site() {
+        let source = "pub struct Model {\n    pub id: i32,\n    #[garde(custom(check_name))]\n    pub role: String,\n}\nfn check_name(value: &String, _: &()) -> Result<(), garde::Error> {\n    Ok(())\n}\n";
+        let error = generate(source, "UserDto from crate::models::user::Model");
+        let message = error.err().map(|err| err.to_string()).unwrap_or_default();
+        assert!(
+            message.contains(
+                "garde path `check_name` names an item private to its module: make it `pub(crate)`"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn pub_crate_garde_custom_fn_passes_at_the_call_site() {
+        let source = "pub struct Model {\n    pub id: i32,\n    #[garde(custom(check_name))]\n    pub role: String,\n}\npub(crate) fn check_name(value: &String, _: &()) -> Result<(), garde::Error> {\n    Ok(())\n}\n";
+        let generated = generate(source, "UserDto from crate::models::user::Model");
+        assert!(generated.is_ok(), "{generated:?}");
     }
 }
