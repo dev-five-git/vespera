@@ -13,8 +13,10 @@
 //! default 2 MiB request-body cap rejects the upload (`413 Payload Too
 //! Large`), so the round-trip test fails.
 
-// `Validated` (the validated-multipart routes) needs `validation` too.
-#![cfg(all(feature = "multipart", feature = "validation"))]
+// Only the `Validated` parts (the import, the garde struct, its handler, its
+// route and its 422 test) need `validation`; they are gated individually so the
+// rest of the file runs under `multipart` alone.
+#![cfg(feature = "multipart")]
 
 use ::axum::{
     Router,
@@ -29,13 +31,15 @@ use ::std::collections::HashMap;
 use ::std::io::{Read, Seek, SeekFrom};
 use ::std::sync::Once;
 use ::tokio::runtime::Builder;
+#[cfg(feature = "validation")]
+use ::vespera::Validated;
 use ::vespera::axum::Json;
 use ::vespera::multipart::{
     DEFAULT_TEMP_FILE_FIELD_LIMIT_BYTES, FieldData, FieldMetadata, MeteredField,
     TryFromFieldWithState, TypedMultipart, TypedMultipartError, TypedMultipartWithLimits,
 };
 use ::vespera::tempfile::NamedTempFile;
-use ::vespera::{Multipart, Schema, Validated};
+use ::vespera::{Multipart, Schema};
 use ::vespera_inprocess::{dispatch_from_bytes, register_app};
 
 #[derive(Multipart, Schema)]
@@ -56,6 +60,7 @@ struct CappedUploadReq {
     file: FieldData<NamedTempFile>,
 }
 
+#[cfg(feature = "validation")]
 #[derive(Multipart, Schema, garde::Validate)]
 #[allow(dead_code)]
 struct ValidatedMultipartReq {
@@ -176,6 +181,7 @@ async fn capped_upload_handler(
     Json(upload_result(req.name, req.file.contents.as_file_mut()))
 }
 
+#[cfg(feature = "validation")]
 async fn validated_multipart_handler(
     Validated(TypedMultipart(req)): Validated<TypedMultipart<ValidatedMultipartReq>>,
 ) -> Json<TextResult> {
@@ -292,11 +298,10 @@ async fn generic_handler(
 }
 
 fn multipart_router() -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/generic", post(generic_handler))
         .route("/upload", post(upload_handler))
         .route("/capped-upload", post(capped_upload_handler))
-        .route("/validated-multipart", post(validated_multipart_handler))
         .route("/text", post(text_handler))
         .route("/text-aggregate-total", post(text_aggregate_total_handler))
         .route(
@@ -306,7 +311,10 @@ fn multipart_router() -> Router {
         .route("/text-unlimited", post(text_unlimited_handler))
         .route("/boolean", post(boolean_handler))
         .route("/observed", post(observed_handler))
-        .route("/limited", post(limited_handler))
+        .route("/limited", post(limited_handler));
+    #[cfg(feature = "validation")]
+    let router = router.route("/validated-multipart", post(validated_multipart_handler));
+    router
         // Disable axum's 2 MiB default so the 3 MiB upload test below is
         // not rejected with `413` — and so end-users can document a sensible policy
         // explicitly rather than inheriting an axum default that's
@@ -684,6 +692,7 @@ fn named_temp_file_over_default_cap_rejected_413() {
     );
 }
 
+#[cfg(feature = "validation")]
 #[test]
 fn validated_typed_multipart_rejects_garde_failure_422() {
     install_router_once();

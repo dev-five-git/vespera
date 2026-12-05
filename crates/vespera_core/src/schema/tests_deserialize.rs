@@ -424,6 +424,37 @@ fn null_typed_keyword_reads_as_absent(#[case] key: &str) {
     );
 }
 
+// Round 98 (CJ2-L1): `type` is a typed keyword too, so `null` is absent. It is
+// not in the list above because that template already sets `type`.
+#[test]
+fn null_type_reads_as_absent() {
+    let schema: Schema = serde_json::from_value(json!({"type": null, "description": "x"})).unwrap();
+    assert_eq!(
+        serde_json::to_value(&schema).unwrap(),
+        json!({"description": "x"})
+    );
+}
+
+// Round 98 (CJ2-L2): a `null` `$ref` is absent whichever key order the object
+// is written in, so the object is an ordinary inline schema.
+#[rstest]
+#[case::null_ref_first(r#"{"$ref":null,"title":"t"}"#)]
+#[case::null_ref_last(r#"{"title":"t","$ref":null}"#)]
+fn null_ref_with_sibling_keyword_is_inline_schema(#[case] text: &str) {
+    let reference: SchemaRef = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        serde_json::to_value(&reference).unwrap(),
+        json!({"title": "t"})
+    );
+}
+
+#[test]
+fn null_ref_alone_is_empty_inline_schema() {
+    let reference: SchemaRef = serde_json::from_str(r#"{"$ref":null}"#).unwrap();
+    assert!(matches!(reference, SchemaRef::Inline(_)));
+    assert_eq!(serde_json::to_value(&reference).unwrap(), json!({}));
+}
+
 #[test]
 fn null_default_and_example_are_values_not_absence() {
     let schema: Schema =

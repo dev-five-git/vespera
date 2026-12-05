@@ -335,14 +335,19 @@ vespera!(
 ## Route Handler Requirements
 
 ```rust
-// ❌ Private function - NOT discovered
+// ❌ Private fn with #[route] - compile error ("function must be public")
+#[route(path = "/users")]
 async fn get_users() -> Json<Vec<User>> { ... }
 
-// ❌ Non-async function - NOT supported
+// ❌ Non-async fn with #[route] - compile error ("function must be async")
+#[route(path = "/users")]
 pub fn get_users() -> Json<Vec<User>> { ... }
 
 // ✅ Must be pub async fn
+#[route(path = "/users")]
 pub async fn get_users() -> Json<Vec<User>> { ... }
+
+// A fn WITHOUT #[route] is not a route at all, whatever its visibility or asyncness.
 ```
 
 ---

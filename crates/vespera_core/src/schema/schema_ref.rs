@@ -105,8 +105,10 @@ impl<'de> serde::de::Visitor<'de> for SchemaRefVisitor {
                 // make this a pure reference.  A repeated `$ref` (or one that
                 // follows an inline field) falls through to the generic arm,
                 // which stores it on the inline schema like any other field.
+                // A JSON `null` is absent, as in the generic arm: it leaves no
+                // reference, whichever key order the object was written in.
                 SchemaField::RefPath if pure_ref && ref_path.is_none() && !has_inline_fields => {
-                    ref_path = Some(access.next_value::<String>()?);
+                    ref_path = access.next_value::<Option<String>>()?;
                 }
                 // `_` (not a binding): a binding pattern on its own line gets
                 // no coverage region on current rustc.
@@ -425,9 +427,12 @@ where
     match field {
         SchemaField::RefPath => schema.ref_path = access.next_value()?,
         SchemaField::Type => {
+            // `null` is absent (no type, not nullable), like every typed keyword.
             let (schema_type, next_nullable) = access
-                .next_value::<super::serde_impls::SchemaTypeWire>()?
-                .into_schema_type_and_nullable::<M::Error>()?;
+                .next_value::<Option<super::serde_impls::SchemaTypeWire>>()?
+                .map_or(Ok((None, false)), |wire| {
+                    wire.into_schema_type_and_nullable::<M::Error>()
+                })?;
             schema.schema_type = schema_type;
             pending.type_nullable = next_nullable;
         }
