@@ -1,3 +1,4 @@
+use super::map_leaf::BareNames;
 use super::*;
 use quote::quote;
 use syn::parse_quote;
@@ -107,12 +108,15 @@ fn builtin_wrapped_leaves_need_no_assertion(#[case] src: &str) {
     }
 }
 
-fn import_yes() -> bool {
-    true
+fn import_yes() -> BareNames {
+    BareNames {
+        map: true,
+        json_value: true,
+    }
 }
 
-fn import_no() -> bool {
-    false
+fn import_no() -> BareNames {
+    BareNames::default()
 }
 
 /// The `const _` assertion blocks `push_leaf_assertions` emits for `src`
@@ -124,8 +128,7 @@ fn pushed_assertions(src: &str, import: bool) -> String {
 /// [`pushed_assertions`] with the call-site file's crate aliases `aliases`
 /// (`(alias, crate)` pairs, as `use vespera::serde_json as sj;` reads).
 fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> String {
-    let bare_map: BareMapImport =
-        std::cell::LazyCell::new(if import { import_yes } else { import_no });
+    let bare: BareImports = std::cell::LazyCell::new(if import { import_yes } else { import_no });
     let owned: Vec<(String, String)> = aliases
         .iter()
         .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
@@ -138,7 +141,7 @@ fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> Str
         &parse_ty(src),
         proc_macro2::Span::call_site(),
         &HashSet::new(),
-        &bare_map,
+        &bare,
         &crate_aliases,
         &mut blocks,
     );
@@ -182,6 +185,34 @@ fn bare_map_without_a_serde_json_import_is_asserted() {
 fn bare_map_with_a_serde_json_import_is_exempt() {
     assert_eq!(pushed_assertions("Map", true), "");
     assert_eq!(pushed_assertions("Map<String, Value>", true), "");
+}
+
+/// A bare `JsonValue` is SeaORM's alias (exempt) only when the file imports it.
+#[test]
+fn bare_json_value_is_exempt_only_when_the_file_imports_it() {
+    assert_eq!(pushed_assertions("JsonValue", true), "");
+    let user = pushed_assertions("JsonValue", false);
+    assert!(
+        user.contains("__vespera_assert_schema :: < JsonValue >"),
+        "{user}"
+    );
+}
+
+/// MR4-M1 (R94): a bare `std` item alias is the item. `Map<String, Wire>` for
+/// `use std::collections::HashMap as Map;` walks the value type like a
+/// `HashMap`, and `D` for `use std::time::Duration as D;` is a builtin (no
+/// `Schema` impl is asserted for std types).
+#[test]
+fn std_item_alias_leaves_are_the_std_item() {
+    let aliases = [
+        ("Map", "std::collections::HashMap"),
+        ("D", "std::time::Duration"),
+    ];
+    assert_eq!(pushed_with_aliases("Map<String, u8>", false, &aliases), "");
+    let wire = pushed_with_aliases("Map<String, Wire>", false, &aliases);
+    assert!(wire.contains("< Wire >"), "{wire}");
+    assert!(!wire.contains("Map"), "{wire}");
+    assert_eq!(pushed_with_aliases("D", false, &aliases), "");
 }
 
 /// A serde_json `Map<String, V>` documents `V`, so `V` is asserted in its
@@ -281,8 +312,8 @@ fn generic_argument_helpers_ignore_lifetimes_and_missing_arguments() {
     };
     let vec_segment = vec_path.path.segments.last().expect("Vec segment");
 
-    let bare_map = parse_ty("HashMap");
-    let Type::Path(bare_map_path) = bare_map else {
+    let bare = parse_ty("HashMap");
+    let Type::Path(bare_map_path) = bare else {
         panic!("fixture must be a path type");
     };
     let bare_map_segment = bare_map_path.path.segments.last().expect("HashMap segment");
@@ -708,9 +739,12 @@ fn asserted_leaves(src: &str) -> Vec<String> {
 
 #[rstest::rstest]
 #[case::json_value_aliases(
-    "struct S { a: JsonValue, b: sea_orm::JsonValue, c: Option<Json>, d: sea_orm::prelude::Json }",
+    "struct S { b: sea_orm::JsonValue, c: Option<Json>, d: sea_orm::prelude::Json }",
     &[]
 )]
+// A bare `JsonValue` is the alias only when the file imports it (the emission
+// tests here read no file), so without one it keeps its assertion.
+#[case::bare_json_value_without_import("struct S { a: JsonValue }", &["JsonValue"])]
 #[case::field_value_type_replaces_field_type(
     "struct S { #[schema(value_type = Vec<Wire>)] a: Opaque, #[schema(value_type = i64)] b: Opaque }",
     &["Wire"]

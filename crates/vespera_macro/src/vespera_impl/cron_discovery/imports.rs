@@ -413,6 +413,15 @@ impl CronImports {
         effective
     }
 
+    /// Whether this module binds its own bare `cron` to vespera's macro through
+    /// an explicit import (`use vespera::cron;`, `pub use vespera::cron;`),
+    /// rather than only under another name (`use vespera::cron as job;`). A
+    /// `#[module::cron]` through a crate-local module needs this (see
+    /// `ModuleIndex::claims_module_cron`).
+    pub(super) fn binds_vespera_cron(&self) -> bool {
+        self.explicit_vespera
+    }
+
     /// Whether a path spelled `segments` names vespera's `cron` here: `cron`
     /// (or an alias of it), or `vespera::cron` (or `<alias of the vespera
     /// crate>::cron`). An alias is recognised only where this module's `use`

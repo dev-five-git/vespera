@@ -433,6 +433,16 @@ fn test_route_args_parse_deprecated(#[case] input: &str, #[case] should_parse: b
     }
 }
 
+/// Argument-shape errors name the problem instead of a generic trailing-token error.
+#[rstest]
+#[case("get path = \"/x\"", "expected `,` between #[route] arguments", 4)]
+#[case("get, deprecated = true", "`deprecated` takes no value", 16)]
+fn test_route_args_shape_errors(#[case] input: &str, #[case] message: &str, #[case] column: usize) {
+    let error = syn::parse_str::<RouteArgs>(input).err().expect("rejected");
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(error.span().start().column, column);
+}
+
 #[rstest]
 #[case("operation_id = \"getUser\"", true, Some("getUser"))]
 #[case("get, operation_id = \"listUsers\"", true, Some("listUsers"))]

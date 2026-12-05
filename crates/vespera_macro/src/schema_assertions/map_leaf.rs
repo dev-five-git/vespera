@@ -12,19 +12,28 @@ use syn::visit_mut::{self, VisitMut};
 use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::{file_cache, is_crate_local_root, is_extern_crate};
 
-/// Whether the call-site file imports `Map` from serde_json, read on first use
-/// (a derive without a bare `Map` leaf reads no file).
-pub(super) type BareMapImport = LazyCell<bool, fn() -> bool>;
+/// The bare names the call-site file imports from serde_json / SeaORM (see
+/// [`BareNames`]), read on first use (a derive without a bare leaf reads no file).
+pub(super) type BareImports = LazyCell<BareNames, fn() -> BareNames>;
 
-/// The lazy [`BareMapImport`] of one derive.
-pub(super) fn bare_map_import() -> BareMapImport {
-    LazyCell::new(call_site_imports_serde_json_map)
+/// Which bare leaf names the call-site file binds to serde_json / SeaORM items.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BareNames {
+    /// `Map` (serde_json's object map).
+    pub(super) map: bool,
+    /// `JsonValue` (SeaORM's alias of `serde_json::Value`).
+    pub(super) json_value: bool,
+}
+
+/// The lazy [`BareImports`] of one derive.
+pub(super) fn bare_imports() -> BareImports {
+    LazyCell::new(call_site_bare_names)
 }
 
 /// The call-site file's crate aliases: `(alias, crate)` for every
 /// `use x::crate_name as alias;` / `extern crate crate_name as alias;` that
 /// binds a serde_json or an `--extern` crate (read on first use, like
-/// [`BareMapImport`]).
+/// [`BareImports`]).
 pub(super) type CrateAliasImport = LazyCell<Vec<(String, String)>, AliasReader>;
 
 /// How a [`CrateAliasImport`] reads the call-site file (boxed: the tests hand it a captured list).
@@ -37,8 +46,9 @@ pub(super) fn crate_alias_import() -> CrateAliasImport {
 
 /// `leaf` with its root segment replaced by the crate it aliases in the
 /// call-site file (`sj::Map` with `use vespera::serde_json as sj;` becomes
-/// `vespera::serde_json::Map`), so the leaf classifiers see the crate. A single
-/// segment, an unaliased root and a non-path type come back unchanged.
+/// `vespera::serde_json::Map`), so the leaf classifiers see the crate. A bare
+/// crate alias, an unaliased root and a non-path type come back unchanged; a
+/// bare `std` / `core` item alias expands (see [`resolve_root`]).
 pub(super) fn through_crate_alias(leaf: &Type, aliases: &[(String, String)]) -> Type {
     let Type::Path(type_path) = leaf else {
         return leaf.clone();
@@ -55,25 +65,55 @@ pub(super) fn through_crate_alias(leaf: &Type, aliases: &[(String, String)]) -> 
 }
 
 /// `path` with its root segment replaced by the crate `aliases` names for it;
-/// `None` when the root is no alias or the path has a single segment.
+/// `None` when the root is no alias. A single-segment path expands only when
+/// the alias names a `std` / `core` item (`use std::collections::HashMap as
+/// Map;` makes a bare `Map` the item); a bare crate alias (`sj`) stays.
 pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Option<syn::Path> {
     let segments = &path.segments;
-    let (_, target) = segments
-        .first()
-        .filter(|_| segments.len() >= 2)
-        .and_then(|root| {
-            aliases
-                .iter()
-                .find(|(alias, _)| root.ident == alias.as_str())
-        })?;
-    let span = segments[0].ident.span();
-    let mut resolved = path.clone();
-    resolved.segments = target
+    let root = segments.first()?;
+    let (_, target) = aliases
+        .iter()
+        .find(|(alias, _)| root.ident == alias.as_str())?;
+    if segments.len() < 2 && !is_std_item_path(target) {
+        return None;
+    }
+    let span = root.ident.span();
+    // The root's own generic arguments (`Map<String, u8>`) belong to the item the
+    // root now names, so they move onto the target's last segment.
+    let mut head: Vec<syn::PathSegment> = target
         .split("::")
         .map(|part| syn::PathSegment::from(target_ident(part, span)))
+        .collect();
+    if let Some(last) = head.last_mut() {
+        last.arguments = root.arguments.clone();
+    }
+    let mut resolved = path.clone();
+    resolved.segments = head
+        .into_iter()
         .chain(segments.iter().skip(1).cloned())
         .collect();
     Some(resolved)
+}
+
+/// Whether an alias target is a `std` / `core` item path (`std::time::Duration`,
+/// not a bare crate name such as `std` or `serde_json`).
+fn is_std_item_path(target: &str) -> bool {
+    target.contains("::") && (target.starts_with("std::") || target.starts_with("core::"))
+}
+
+/// `ty` with every root that aliases a `std` / `core` item rewritten to that
+/// item's path, so the leaf walker and the builtin / phantom checks read the
+/// std type (`Map<String, u8>` with `use std::collections::HashMap as Map;`
+/// is walked as `HashMap<String, u8>`). Crate aliases stay as written.
+pub(super) fn expand_std_aliases(ty: &Type, aliases: &[(String, String)]) -> Type {
+    let std_items: Vec<(String, String)> = aliases
+        .iter()
+        .filter(|(_, target)| is_std_item_path(target))
+        .cloned()
+        .collect();
+    let mut expanded = ty.clone();
+    AliasRewriter(&std_items).visit_type_mut(&mut expanded);
+    expanded
 }
 
 /// The identifier of one `::`-separated part of an alias target. A raw use
@@ -165,7 +205,7 @@ pub(super) fn resolve_path_with<'a>(
 /// module): otherwise it is a user type of that name
 /// and keeps its `Schema` assertion (a forgotten derive is a build break, not a
 /// silent `{"type": "object"}`).
-pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> bool {
+pub(super) fn is_serde_json_map_leaf(ty: &Type, bare: &BareImports) -> bool {
     let Type::Path(type_path) = ty else {
         return false;
     };
@@ -174,7 +214,7 @@ pub(super) fn is_serde_json_map_leaf(ty: &Type, bare_map: &BareMapImport) -> boo
         return false;
     }
     if segments.len() == 1 {
-        **bare_map
+        bare.map
     } else {
         !segments
             .first()
@@ -242,33 +282,25 @@ pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Whether the file the derive is expanded in imports `Map` from serde_json.
-fn call_site_imports_serde_json_map() -> bool {
+/// The bare names the file the derive is expanded in imports from serde_json /
+/// SeaORM.
+fn call_site_bare_names() -> BareNames {
     let file = proc_macro2::Span::call_site().local_file();
-    imports_serde_json_map_at(file.as_deref())
+    bare_names_at(file.as_deref())
 }
 
-/// [`call_site_imports_serde_json_map`] for the file at `path` (`None`: no
-/// file is known, as in a unit test, so nothing is imported).
-pub(super) fn imports_serde_json_map_at(path: Option<&Path>) -> bool {
+/// [`call_site_bare_names`] for the file at `path` (`None`: no file is known,
+/// as in a unit test, so nothing is imported).
+pub(super) fn bare_names_at(path: Option<&Path>) -> BareNames {
     path.and_then(file_cache::get_parsed_file)
-        .is_some_and(|file| file_imports_serde_json_map(&file))
-}
-
-/// Whether the file may bind the name `Map` to serde_json's, in any `use` or
-/// `extern crate` item at any depth (inline modules, fn and block bodies
-/// included).
-///
-/// A glob (`use x::*;`) counts: a prelude re-exports `Map` through one that
-/// the scanner cannot follow, so globs stay lenient. A rename to another name
-/// (`use serde_json::Map as Json;`) does not count: that spelling is not the
-/// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
-/// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
-/// serde_json as sj;`) makes a `sj::Map` import a serde_json one.
-fn file_imports_serde_json_map(file: &syn::File) -> bool {
-    let mut collector = UseCollector::default();
-    collector.visit_file(file);
-    collector.imports_serde_json_map()
+        .map_or_else(BareNames::default, |file| {
+            let mut collector = UseCollector::default();
+            collector.visit_file(&file);
+            BareNames {
+                map: collector.imports_serde_json_map(),
+                json_value: collector.imports_json_value(),
+            }
+        })
 }
 
 /// What one `use` / `extern crate` binding brings into scope.
@@ -305,6 +337,14 @@ impl UseCollector {
             .collect()
     }
 
+    /// Whether the file may bind the name `Map` to serde_json's.
+    ///
+    /// A glob (`use x::*;`) counts: a prelude re-exports `Map` through one that
+    /// the scanner cannot follow, so globs stay lenient. A rename to another name
+    /// (`use serde_json::Map as Json;`) does not count: that spelling is not the
+    /// bare `Map` leaf, while a same-name rename (`use serde_json::Map as Map;`)
+    /// binds it and does. A crate alias (`use serde_json as sj;`, `extern crate
+    /// serde_json as sj;`) makes a `sj::Map` import a serde_json one.
     fn imports_serde_json_map(&self) -> bool {
         let mut serde_json_names = vec!["serde_json"];
         serde_json_names.extend(
@@ -332,6 +372,27 @@ impl UseCollector {
                 && path
                     .iter()
                     .any(|segment| serde_json_names.contains(&segment.as_str()))
+        })
+    }
+
+    /// Whether the file may bind the bare `JsonValue` to SeaORM's alias of
+    /// `serde_json::Value`: `use sea_orm::JsonValue;`, `use
+    /// sea_orm::prelude::JsonValue;`, `use serde_json::Value as JsonValue;`,
+    /// or a glob (lenient, as for `Map`). A user `JsonValue` imported from a
+    /// module of this crate, or never imported, is not the alias.
+    fn imports_json_value(&self) -> bool {
+        self.bindings.iter().any(|(path, binding)| {
+            let external = !crate_rooted(path)
+                && path
+                    .iter()
+                    .any(|segment| segment == "sea_orm" || segment == "serde_json");
+            match binding {
+                Binding::Glob => true,
+                Binding::Name(name) => name == "JsonValue" && external,
+                Binding::Rename { name, alias } => {
+                    alias == "JsonValue" && external && (name == "JsonValue" || name == "Value")
+                }
+            }
         })
     }
 }
@@ -437,16 +498,20 @@ mod tests {
     }
 
     /// A lazy import that must never be read: qualified spellings decide alone.
-    fn unread() -> BareMapImport {
+    fn unread() -> BareImports {
         LazyCell::new(|| panic!("a qualified path does not read the file"))
     }
 
-    fn imported() -> BareMapImport {
-        LazyCell::new(|| true)
+    /// A bare-name import that holds both names.
+    fn imported() -> BareImports {
+        LazyCell::new(|| BareNames {
+            map: true,
+            json_value: true,
+        })
     }
 
-    fn not_imported() -> BareMapImport {
-        LazyCell::new(|| false)
+    fn not_imported() -> BareImports {
+        LazyCell::new(BareNames::default)
     }
 
     /// A crate-alias import that already holds `aliases`.
@@ -624,9 +689,46 @@ mod tests {
     }
 
     #[test]
-    fn bare_map_import_reads_no_file_without_a_call_site() {
+    fn bare_imports_read_no_file_without_a_call_site() {
         // Unit tests have no call-site file, so no import is found.
-        assert!(!*bare_map_import());
+        let bare = bare_imports();
+        assert!(!bare.map && !bare.json_value);
+    }
+
+    /// A bare `std` / `core` item alias expands to the item (its generic
+    /// arguments move onto it); a bare crate alias and an unaliased name stay.
+    #[rstest::rstest]
+    #[case::std_item_with_arguments(
+        "Map<String, u8>",
+        "std :: collections :: HashMap < String , u8 >"
+    )]
+    #[case::std_item("D", "std :: time :: Duration")]
+    #[case::bare_crate_alias("sj", "sj")]
+    #[case::crate_alias_path("sj::Map", "serde_json :: Map")]
+    #[case::unaliased("Other", "Other")]
+    fn bare_alias_expands_only_to_a_std_item(#[case] src: &str, #[case] expected: &str) {
+        let aliases = [
+            ("Map".to_string(), "std::collections::HashMap".to_string()),
+            ("D".to_string(), "std::time::Duration".to_string()),
+            ("sj".to_string(), "serde_json".to_string()),
+        ];
+        let resolved = through_crate_alias(&parse_ty(src), &aliases);
+        assert_eq!(quote::quote!(#resolved).to_string(), expected);
+    }
+
+    /// `expand_std_aliases` rewrites a std alias anywhere in the type and leaves a
+    /// crate alias as written.
+    #[test]
+    fn expand_std_aliases_rewrites_nested_std_aliases_only() {
+        let aliases = [
+            ("Map".to_string(), "std::collections::HashMap".to_string()),
+            ("sj".to_string(), "serde_json".to_string()),
+        ];
+        let expanded = expand_std_aliases(&parse_ty("Vec<Map<sj::Key, u8>>"), &aliases);
+        assert_eq!(
+            quote::quote!(#expanded).to_string(),
+            "Vec < std :: collections :: HashMap < sj :: Key , u8 > >"
+        );
     }
 
     #[test]
@@ -768,7 +870,9 @@ mod tests {
     #[case::not_a_use("struct Map;", false)]
     fn import_of_map_from_serde_json(#[case] src: &str, #[case] imports: bool) {
         let file: syn::File = syn::parse_str(src).expect("valid file");
-        assert_eq!(file_imports_serde_json_map(&file), imports, "{src}");
+        let mut collector = UseCollector::default();
+        collector.visit_file(&file);
+        assert_eq!(collector.imports_serde_json_map(), imports, "{src}");
     }
 
     /// The call-site file's crate aliases are read from the same file (the
@@ -794,15 +898,33 @@ mod tests {
     #[test]
     fn call_site_file_is_read_for_its_import() {
         let dir = std::env::temp_dir();
-        let serde_file = dir.join(format!("vespera-map-leaf-{}-serde.rs", std::process::id()));
-        let user_file = dir.join(format!("vespera-map-leaf-{}-user.rs", std::process::id()));
+        let pid = std::process::id();
+        let serde_file = dir.join(format!("vespera-map-leaf-{pid}-serde.rs"));
+        let user_file = dir.join(format!("vespera-map-leaf-{pid}-user.rs"));
         std::fs::write(&serde_file, "use serde_json::Map;\n").unwrap();
         std::fs::write(&user_file, "use crate::game::Map;\n").unwrap();
-        assert!(imports_serde_json_map_at(Some(&serde_file)));
-        assert!(!imports_serde_json_map_at(Some(&user_file)));
-        assert!(!imports_serde_json_map_at(Some(&dir.join("missing.rs"))));
-        assert!(!imports_serde_json_map_at(None));
+        assert!(bare_names_at(Some(&serde_file)).map);
+        assert!(!bare_names_at(Some(&user_file)).map);
+        assert!(!bare_names_at(Some(&dir.join("missing.rs"))).map);
+        assert!(!bare_names_at(None).map);
         std::fs::remove_file(&serde_file).unwrap();
         std::fs::remove_file(&user_file).unwrap();
+    }
+
+    /// The bare `JsonValue` import rules (see `imports_json_value`).
+    #[rstest::rstest]
+    #[case::sea_orm_import("use sea_orm::JsonValue;\n", true)]
+    #[case::sea_orm_prelude_import("use sea_orm::prelude::JsonValue;\n", true)]
+    #[case::serde_json_value_rename("use serde_json::Value as JsonValue;\n", true)]
+    #[case::glob_is_lenient("use sea_orm::prelude::*;\n", true)]
+    #[case::user_module_import("use crate::models::JsonValue;\n", false)]
+    #[case::user_module_path_import("use models::JsonValue;\n", false)]
+    #[case::other_rename("use sea_orm::JsonValue as Json;\n", false)]
+    #[case::no_import("struct S;\n", false)]
+    fn bare_json_value_import_follows_the_use_items(#[case] src: &str, #[case] imported: bool) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("call_site.rs");
+        std::fs::write(&file, src).unwrap();
+        assert_eq!(bare_names_at(Some(&file)).json_value, imported, "{src}");
     }
 }

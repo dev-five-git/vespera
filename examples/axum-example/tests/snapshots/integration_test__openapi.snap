@@ -3700,7 +3700,7 @@ expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
       },
       "Audit": {
         "type": "object",
-        "description": "Optional audit block flattened into [`Telemetry`].",
+        "description": "Optional audit block flattened into `Telemetry`.",
         "properties": {
           "actor": {
             "type": "string"
@@ -6168,7 +6168,7 @@ expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
       },
       "MoneyWire": {
         "type": "object",
-        "description": "The serialized shape of [`Money`].",
+        "description": "The serialized shape of `Money`.",
         "properties": {
           "amount": {
             "type": "string",

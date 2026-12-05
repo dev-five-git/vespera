@@ -112,20 +112,21 @@ pub(super) fn package_description() -> Option<String> {
 
 /// Find the folder path for route scanning
 pub fn find_folder_path(folder_name: &str) -> MacroResult<std::path::PathBuf> {
-    let root = crate::env_access::var("CARGO_MANIFEST_DIR").map_err(|_| {
-        err_call_site(
-            "CARGO_MANIFEST_DIR is not set. vespera macros must be used within a cargo build.",
-        )
-    })?;
     // The macro parsers only admit `src/`-relative module folders
     // (`router_codegen::validate_route_dir`); an absolute path is accepted
-    // here for embedders and tests that point at a folder directly.  A
+    // here for embedders and tests that point at a folder directly, so it
+    // is returned before `CARGO_MANIFEST_DIR` is consulted.  A
     // relative folder is never looked up against the working directory: a
     // missing `src/<dir>` is reported as such instead of silently scanning
     // whatever `<cwd>/<dir>` happens to be.
     if Path::new(folder_name).is_absolute() {
         return Ok(PathBuf::from(folder_name));
     }
+    let root = crate::env_access::var("CARGO_MANIFEST_DIR").map_err(|_| {
+        err_call_site(
+            "CARGO_MANIFEST_DIR is not set. vespera macros must be used within a cargo build.",
+        )
+    })?;
     Ok(Path::new(&root).join("src").join(folder_name))
 }
 
@@ -704,6 +705,21 @@ mod tests {
         // An absolute folder is returned unchanged, not joined under `src/`.
         let result = find_folder_path(&absolute_path).unwrap();
         assert_eq!(result, PathBuf::from(&absolute_path));
+    }
+
+    #[test]
+    fn test_find_folder_path_absolute_path_without_manifest_dir() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let absolute_path = temp_dir.path().to_string_lossy().to_string();
+        // An absolute folder needs no `CARGO_MANIFEST_DIR`, so it resolves even
+        // when the variable is hidden; a relative one still reports it missing.
+        let _env_guard = crate::env_access::test_env::remove_var("CARGO_MANIFEST_DIR");
+
+        assert_eq!(
+            find_folder_path(&absolute_path).unwrap(),
+            PathBuf::from(&absolute_path)
+        );
+        assert!(find_folder_path("routes").is_err());
     }
 
     #[test]

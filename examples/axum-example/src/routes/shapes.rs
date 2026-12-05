@@ -127,7 +127,7 @@ pub enum ShapeEvent {
     JobFinished { job_id: u32, exit_code: i32 },
 }
 
-/// Optional audit block flattened into [`Telemetry`].
+/// Optional audit block flattened into `Telemetry`.
 #[derive(Serialize, Deserialize, Schema)]
 pub struct Audit {
     pub actor: String,

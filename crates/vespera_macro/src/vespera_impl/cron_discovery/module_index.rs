@@ -101,6 +101,27 @@ impl ModuleIndex {
         self.modules.contains_key(&target).then_some(target)
     }
 
+    /// Whether the attribute path `segments`, written in `owner`, is vespera's
+    /// `cron` through a crate-local module: `[macros, cron]` for `mod macros {
+    /// pub use vespera::cron; }` names the macro when that module's effective
+    /// `cron` is an explicit vespera import (`binds_vespera_cron`) and not
+    /// another crate's. A module the tree does not declare, or one declared
+    /// more than once, claims nothing; so does the module itself (`self::cron`,
+    /// whose state the caller holds), and a longer path never does.
+    pub(super) fn claims_module_cron(&self, owner: &str, segments: &[String]) -> bool {
+        let [module, name] = segments else {
+            return false;
+        };
+        name == "cron"
+            && self
+                .glob_target(owner, std::slice::from_ref(module))
+                .is_some_and(|target| {
+                    let view = ImportView::of_glob(owner, &target);
+                    let state = self.effective(&target, view, &mut vec![owner.to_owned()]);
+                    target != owner && !state.foreign && state.imports.binds_vespera_cron()
+                })
+    }
+
     /// The states the globs `path_globs` of `module` bring in, the ones the
     /// tree resolves (see [`ModuleIndex::glob_target`]).
     pub(super) fn resolve_globs(&self, module: &str, path_globs: &[Vec<String>]) -> Vec<Effective> {

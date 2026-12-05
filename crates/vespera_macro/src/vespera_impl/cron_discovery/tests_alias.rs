@@ -760,3 +760,60 @@ fn self_module_alias_named_cron_is_not_a_cron_import(
     let jobs = discover(&[], Some(&src), None);
     assert_eq!(placed(&jobs), expected(expected_rows));
 }
+
+/// R94-MR5-M1: `#[macros::cron(..)]` names vespera's `cron` when the crate-local
+/// module `macros` re-exports it (`pub use vespera::cron;`), at the root, in a
+/// child module and in a file module. A module that re-exports another crate's
+/// `cron` claims nothing, and so does a path whose module the crate does not
+/// declare.
+#[rstest]
+#[case::root_module(
+    "mod macros { pub use vespera::cron; }\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[("", "tick", "1 * * * * *")]
+)]
+#[case::root_module_renamed_reexport(
+    "mod macros { pub use vespera::cron as job; }\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+#[case::child_module(
+    "mod jobs { pub mod macros { pub use vespera::cron; } #[macros::cron(\"1 * * * * *\")] pub async fn tick() {} }\n",
+    &[("jobs", "tick", "1 * * * * *")]
+)]
+#[case::foreign_reexport_is_not_vespera(
+    "mod macros { pub use other::cron; }\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+#[case::undeclared_module_claims_nothing(
+    "#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+#[case::self_module_is_not_resolved_here(
+    "use other::cron;\n#[self::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+    &[]
+)]
+fn cron_through_a_crate_local_module_follows_its_reexport(
+    #[case] source: &str,
+    #[case] expected_rows: &[(&str, &str, &str)],
+) {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[("lib.rs", source)]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(expected_rows));
+}
+
+/// The file-module form of the root positive case (`mod macros;`).
+#[test]
+fn cron_through_a_file_module_macros_follows_its_reexport() {
+    let _externs = with_other_extern();
+    let krate = crate_with(&[
+        (
+            "lib.rs",
+            "mod macros;\n#[macros::cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+        ("macros.rs", "pub use vespera::cron;\n"),
+    ]);
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), None);
+    assert_eq!(placed(&jobs), expected(&[("", "tick", "1 * * * * *")]));
+}
