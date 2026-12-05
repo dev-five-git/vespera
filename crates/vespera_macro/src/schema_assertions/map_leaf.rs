@@ -180,10 +180,40 @@ fn target_ident(part: &str, span: proc_macro2::Span) -> syn::Ident {
 /// `resolve_path_with` against the call-site file's aliases. The type-schema
 /// conversion reads `sj::Map` (`use vespera::serde_json as sj;`) as serde_json's.
 pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
-    call_site_path_with(path, || {
-        let file = proc_macro2::Span::call_site().local_file();
-        memoized_collector(file.as_deref()).crate_aliases(None)
-    })
+    call_site_path_with(path, call_site_aliases)
+}
+
+/// The call-site file's aliases read by [`call_site_path`]: the file's own, or the
+/// unit test's injected ones ([`with_test_call_site_aliases`]).
+fn call_site_aliases() -> Vec<(String, String)> {
+    #[cfg(test)]
+    {
+        if let Some(aliases) = TEST_CALL_SITE_ALIASES.with(|set| set.borrow().clone()) {
+            return aliases;
+        }
+    }
+    let file = proc_macro2::Span::call_site().local_file();
+    memoized_collector(file.as_deref()).crate_aliases(None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The unit test's call-site aliases, read in place of the file's (see
+    /// [`with_test_call_site_aliases`]).
+    static TEST_CALL_SITE_ALIASES: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
+}
+
+/// Runs `convert` with `aliases` as the call-site file's aliases: a unit test's
+/// call site declares no file, so its alias rewrites are injected here.
+#[cfg(test)]
+pub fn with_test_call_site_aliases<T>(
+    aliases: Vec<(String, String)>,
+    convert: impl FnOnce() -> T,
+) -> T {
+    TEST_CALL_SITE_ALIASES.with(|set| *set.borrow_mut() = Some(aliases));
+    let result = convert();
+    TEST_CALL_SITE_ALIASES.with(|set| *set.borrow_mut() = None);
+    result
 }
 
 /// [`call_site_path`] with the call-site file's aliases given by `aliases`, which

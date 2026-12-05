@@ -55,6 +55,8 @@ use crate::parser::schema::{
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
+#[cfg(test)]
+pub use map_leaf::with_test_call_site_aliases;
 use map_leaf::{
     BareImports, CrateAliasImport, DeriveSite, InheritedNames, bare_imports, crate_alias_import,
     expand_std_aliases, inherited_errors, inherited_names, is_serde_json_map_leaf,

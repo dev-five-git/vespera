@@ -966,4 +966,6 @@ mod tests {
 }
 
 #[cfg(test)]
+mod tests_declaring;
+#[cfg(test)]
 mod tests_validate;

@@ -5,6 +5,7 @@
 
 use super::map_leaf::inherited_names_of;
 use super::*;
+use crate::schema_assertions::with_test_call_site_aliases;
 
 /// The number of refusals of the fields of `src` that name the inherited `Map`.
 fn refusals(src: &str) -> usize {
@@ -36,4 +37,32 @@ fn an_inherited_alias_of_an_unnamed_or_variant_field_is_refused(
     #[case] expected: usize,
 ) {
     assert_eq!(refusals(src), expected, "{src}");
+}
+
+/// Without injected aliases a unit test's call site declares no file, so
+/// `call_site_path` reads no alias and borrows the path unchanged.
+#[test]
+fn call_site_path_without_injected_aliases_borrows_the_path() {
+    let path: syn::Path = syn::parse_quote!(Map);
+    assert!(matches!(
+        crate::schema_assertions::call_site_path(&path),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+/// Outside a stored item `call_site_path` reads the injected call-site aliases
+/// and rewrites the root (`sj::Map` becomes the crate's `Map`).
+#[test]
+fn call_site_path_reads_the_injected_aliases_outside_a_stored_item() {
+    let path: syn::Path = syn::parse_quote!(sj::Map);
+    let resolved = with_test_call_site_aliases(
+        vec![("sj".to_owned(), "vespera::serde_json".to_owned())],
+        || crate::schema_assertions::call_site_path(&path).into_owned(),
+    );
+    let segments: Vec<String> = resolved
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    assert_eq!(segments, ["vespera", "serde_json", "Map"]);
 }
