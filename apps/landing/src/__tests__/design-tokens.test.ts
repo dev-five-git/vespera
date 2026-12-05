@@ -41,15 +41,34 @@ type Frame = { k: 'code'; depth: number } | { k: 'tag' } | { k: 'children' }
 // (a generic) is not mistaken for a tag.
 // A TSX generic arrow (`<T,>(x: T) => x`, `<T extends object>(x: T) => x`) is
 // a type parameter list, not a tag: its `>` would otherwise open JSX children
-// and hide the quoted strings after it. It needs a comma or `extends` before
-// the `>` (TSX requires one), and a `(` right after it.
-const GENERIC_ARROW_PARAMS =
-  /^(?=<[^>]*,|<[^>]*\bextends\b)<[A-Za-z_$][\w$]*(?:\s+extends\s+[^<>=]+?)?(?:\s*,\s*[A-Za-z_$][\w$]*(?:\s+extends\s+[^<>=]+?)?)*\s*,?\s*>\s*\(/
+// and hide the quoted strings after it. It needs a top-level comma or
+// `extends` before its closing `>` (TSX requires one), and a `(` right after
+// it. Bounds may nest generics (`<T extends Array<number>>`) and arrows
+// (`=>`); a quote, brace or `=` default at the top level means a tag.
+function isGenericArrowParams(source: string, i: number): boolean {
+  if (!/[A-Za-z_$]/.test(source[i + 1] ?? '')) return false
+  let depth = 0
+  let typeParams = false
+  for (let j = i; j < Math.min(source.length, i + 300); j++) {
+    const c = source[j]
+    if (c === '<') depth++
+    else if (c === '>' && source[j - 1] !== '=') {
+      depth--
+      if (depth === 0) return typeParams && /^\s*\(/.test(source.slice(j + 1))
+    } else if (depth === 1) {
+      if (/["'`{}\n]/.test(c) || (c === '=' && source[j + 1] !== '>')) {
+        return false
+      }
+      typeParams ||= c === ',' || /^\sextends\s/.test(source.slice(j - 1))
+    }
+  }
+  return false
+}
 
 function startsJsxTag(source: string, i: number): boolean {
   const next = source[i + 1] ?? ''
   if (!/[A-Za-z>]/.test(next)) return false
-  if (GENERIC_ARROW_PARAMS.test(source.slice(i, i + 300))) return false
+  if (isGenericArrowParams(source, i)) return false
   return i === 0 || !/[\w$)\]]/.test(source[i - 1])
 }
 
@@ -348,6 +367,12 @@ describe('design tokens', () => {
       "const v = '$boder'",
     ].join('\n')
     expect(undefinedTokens('page.tsx', bounded)).toEqual(['boder'])
+    const nested = [
+      'const f = <T extends Array<number>>(x: T) => x',
+      'const g = <F extends () => void,>(f: F) => f',
+      "const v = '$boder'",
+    ].join('\n')
+    expect(undefinedTokens('page.tsx', nested)).toEqual(['boder'])
   })
 
   it('still reads a JSX tag whose text starts with a parenthesis', () => {
