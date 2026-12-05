@@ -710,6 +710,7 @@ pub fn generate_schema_type_code(
         wrapped: &wrapped_fields,
     };
     checks::check_serde_paths(&parsed_struct.fields, &peer_context, &source_module_path)?;
+    checks::check_field_garde_paths(&parsed_struct.fields, &peer_context, &source_module_path)?;
     check_garde_peers(&garde_peer_refs, &peer_context, &at)?;
     // Add new fields from `add` parameter
     let add_garde_skip = any_garde.then(|| quote! { #[garde(skip)] });
@@ -791,6 +792,7 @@ pub fn generate_schema_type_code(
     // E0616; the `From` is left out instead).
     let buildable = input.add.is_none() && !has_relation_fields && all_readable;
     checks::check_container_default_path(&parsed_struct.attrs, buildable, &source_module_path)?;
+    checks::check_container_garde_path(&parsed_struct.attrs, any_garde, &source_module_path)?;
 
     // In multipart mode, skip From and from_model impls entirely
     let source_type: &syn::Type = &input.source_type;
