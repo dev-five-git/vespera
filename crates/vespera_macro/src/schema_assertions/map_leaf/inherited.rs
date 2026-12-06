@@ -14,6 +14,19 @@ use syn::visit::Visit;
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
 use super::{Binding, DeriveSite, UseCollector, memoized_collector};
 
+/// One binding or item of a name a `#[cfg]` pair is read from (see
+/// [`UseCollector::undecided_pair`]).
+struct Member {
+    /// Whether its path is serde_json's / SeaORM's (not rooted at this crate).
+    external: bool,
+    /// Whether it is `#[cfg]`-gated and undecided.
+    gated: bool,
+    /// The member as written, for the diagnostic.
+    written: String,
+    /// The full path it binds (empty for an item).
+    target: String,
+}
+
 /// One name an ancestor module binds that a glob would bring into the derive's module.
 pub(in crate::schema_assertions) struct InheritedName {
     /// The name the field type spells (the alias, or the bare `Map` / `JsonValue`).
@@ -149,51 +162,78 @@ impl UseCollector {
     /// Returns the non-external member as written and the external member's full path,
     /// whichever source order they come in. Members that are all ungated are not a
     /// pair (a duplicate name without a cfg does not compile).
+    ///
+    /// The members are read innermost scope first, as [`Self::decide`] reads them
+    /// (R107-MLF-1): the walk stops at the first scope holding an ungated binding or
+    /// item of the name, which decides it in every build, so only the members up to
+    /// and including that scope count. A scope with gated members alone is read on.
     fn undecided_pair(&self, scopes: &[Vec<String>], name: &str) -> Option<(String, String)> {
-        // (external, gated, written, full path) of each binding or item of the name.
-        let mut members: Vec<(bool, bool, String, String)> = Vec::new();
-        for (path, binding, scope) in self.visible_bindings(Some(scopes)) {
-            let (original, leaf) = match binding {
-                Binding::Name(bound) if bound == name => (bound.clone(), bound.clone()),
-                Binding::Rename {
-                    name: original,
-                    alias,
-                } if alias == name => (original.clone(), format!("{original} as {alias}")),
-                _ => continue,
-            };
-            let target = path
-                .iter()
-                .cloned()
-                .chain([original])
-                .collect::<Vec<_>>()
-                .join("::");
-            let external = !crate_rooted(path)
-                && path
-                    .iter()
-                    .any(|segment| segment == "serde_json" || segment == "sea_orm");
-            let written = format!(
-                "`use {}`",
-                path.iter()
-                    .cloned()
-                    .chain([leaf])
-                    .collect::<Vec<_>>()
-                    .join("::")
-            );
-            let gated = self.is_gated(scope, name, &target);
-            members.push((external, gated, written, target));
+        let mut members: Vec<Member> = Vec::new();
+        for scope in scopes.iter().rev() {
+            let here = self.name_members(scope, name);
+            let decides = here.iter().any(|member| !member.gated);
+            members.extend(here);
+            if decides {
+                break;
+            }
         }
-        for item in self
+        let gated = members.iter().any(|member| member.gated);
+        let external = members.iter().find(|member| member.external)?;
+        let import = members.iter().find(|member| !member.external)?;
+        gated.then(|| (import.written.clone(), external.target.clone()))
+    }
+
+    /// The members of `name` that the module `scope` itself binds (its explicit
+    /// bindings, in source order) and then declares (its items), see
+    /// [`Self::undecided_pair`].
+    fn name_members(&self, scope: &[String], name: &str) -> Vec<Member> {
+        let bindings = self
+            .bindings
+            .iter()
+            .filter(|(_, _, binding_scope)| binding_scope.as_slice() == scope)
+            .filter_map(|(path, binding, _)| {
+                let (original, leaf) = match binding {
+                    Binding::Name(bound) if bound == name => (bound.clone(), bound.clone()),
+                    Binding::Rename {
+                        name: original,
+                        alias,
+                    } if alias == name => (original.clone(), format!("{original} as {alias}")),
+                    _ => return None,
+                };
+                let target = path
+                    .iter()
+                    .cloned()
+                    .chain([original])
+                    .collect::<Vec<_>>()
+                    .join("::");
+                Some(Member {
+                    external: !crate_rooted(path)
+                        && path
+                            .iter()
+                            .any(|segment| segment == "serde_json" || segment == "sea_orm"),
+                    gated: self.is_gated(scope, name, &target),
+                    written: format!(
+                        "`use {}`",
+                        path.iter()
+                            .cloned()
+                            .chain([leaf])
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    ),
+                    target,
+                })
+            });
+        let items = self
             .declared
             .iter()
-            .filter(|item| item.name == name && scopes.contains(&item.scope))
-        {
-            let gated = self.is_gated(&item.scope, name, "");
-            members.push((false, gated, format!("item `{name}`"), String::new()));
-        }
-        let gated = members.iter().any(|member| member.1);
-        let external = members.iter().find(|member| member.0)?;
-        let import = members.iter().find(|member| !member.0)?;
-        gated.then(|| (import.2.clone(), external.3.clone()))
+            .filter(|item| item.name == name && item.scope.as_slice() == scope)
+            .map(|item| Member {
+                external: false,
+                gated: self.is_gated(&item.scope, name, ""),
+                written: format!("item `{name}`"),
+                target: String::new(),
+            });
+        bindings.chain(items).collect()
     }
 
     /// Whether the `#[cfg]`-gated binding or item `name` of the module `scope` (its

@@ -149,6 +149,14 @@ fn a_super_glob_of_a_module_in_a_block_inherits_the_parent_module() {
     "mod api { use serde_json::Map; pub fn build() { #[derive(Schema)] pub struct Page { pub m: Map } } }",
     true
 )]
+#[case::block_crate_import_past_a_module_cfg_pair(
+    "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; pub fn f() { use crate::other::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    false
+)]
+#[case::block_serde_import_past_a_module_gated_crate_import(
+    "mod api { #[cfg(not(test))] use crate::models::Map; pub fn f() { use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    true
+)]
 fn a_stored_derive_text_is_pre_resolved_as_its_scope_binds_it(
     #[case] src: &str,
     #[case] pre_resolved: bool,
@@ -197,4 +205,53 @@ fn a_nearer_crate_glob_leaves_the_bare_map_undecided(#[case] src: &str, #[case] 
 fn a_nearer_crate_glob_leaves_the_bare_json_value_undecided() {
     let src = "mod api { use sea_orm::JsonValue; pub fn f() { use crate::models::*; #[derive(Schema)] pub struct Page { pub v: JsonValue } } }";
     assert_eq!(json_value_target_of_page(src), None, "{src}");
+}
+
+/// R107-MLF-1: a nearer ungated explicit binding decides the bare name in every build,
+/// so a module's `#[cfg]` twin pair beyond it does not make the name undecided. The
+/// walk is innermost-first (as `decide` is): a gated member of the deciding scope or an
+/// inner one still refuses.
+#[rstest::rstest]
+#[case::block_crate_import_shadows_the_module_pair(
+    "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; pub fn f() { use crate::other::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    &[]
+)]
+#[case::block_serde_import_beside_a_module_gated_crate_import(
+    "mod api { #[cfg(not(test))] use crate::models::Map; pub fn f() { use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    &[]
+)]
+#[case::gated_serde_in_a_block_beside_a_module_crate_import(
+    "mod api { use crate::models::Map; pub fn f() { #[cfg(test)] use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    &["Map"]
+)]
+fn a_nearer_ungated_binding_decides_past_a_module_cfg_pair(
+    #[case] src: &str,
+    #[case] names: &[&str],
+) {
+    let collector = collect(src);
+    let found: Vec<String> = collector
+        .undecided_glob_names(&page_scopes(&collector))
+        .into_iter()
+        .map(|name| name.name)
+        .collect();
+    assert_eq!(found, names, "{src}");
+}
+
+/// R107-MLF-1: the block-local `Map` decides the bare name as the innermost binding
+/// does: a crate import stays asserted (not serde_json), a serde_json import is
+/// pre-resolved, whatever the module's cfg twin pair says.
+#[rstest::rstest]
+#[case::block_crate_import_is_not_serde(
+    "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; pub fn f() { use crate::other::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    false
+)]
+#[case::block_serde_import_is_serde(
+    "mod api { #[cfg(not(test))] use crate::models::Map; pub fn f() { use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
+    true
+)]
+fn a_block_binding_decides_the_bare_map_past_a_module_cfg_pair(
+    #[case] src: &str,
+    #[case] binds: bool,
+) {
+    assert_eq!(bare_map_of_page(src), binds, "{src}");
 }
