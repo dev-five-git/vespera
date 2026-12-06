@@ -15,7 +15,7 @@ use super::{Binding, UseCollector};
 
 /// The name an explicit binding binds and the leaf it brings (`use a::Map as J;`
 /// binds `J` to `Map`); `None` for a glob.
-fn explicit_names(binding: &Binding) -> Option<(&str, &str)> {
+pub(super) fn explicit_names(binding: &Binding) -> Option<(&str, &str)> {
     match binding {
         Binding::Name(name) => Some((name, name)),
         Binding::Rename { name, alias } => Some((alias, name)),
@@ -26,7 +26,7 @@ fn explicit_names(binding: &Binding) -> Option<(&str, &str)> {
 /// Whether an explicit `Map` binding at `path` is serde_json's `Map`: the leaf is
 /// `Map` under the bound name `Map`, and the path reaches serde_json (or one of its
 /// crate aliases in `serde`) without being rooted at this crate.
-fn is_serde_map(path: &[String], binding: &Binding, serde: &[&str]) -> bool {
+pub(super) fn is_serde_map(path: &[String], binding: &Binding, serde: &[&str]) -> bool {
     matches!(explicit_names(binding), Some(("Map", "Map")))
         && !crate_rooted(path)
         && path.iter().any(|segment| serde.contains(&segment.as_str()))
@@ -43,7 +43,7 @@ fn json_external(path: &[String]) -> bool {
 /// Whether an explicit binding at `path` is SeaORM's `JsonValue` (or serde_json's
 /// `Value` renamed to it): the bound name is `JsonValue`, the leaf `JsonValue` or
 /// `Value`, and the path is external.
-fn is_json_value_import(path: &[String], binding: &Binding) -> bool {
+pub(super) fn is_json_value_import(path: &[String], binding: &Binding) -> bool {
     matches!(
         explicit_names(binding),
         Some(("JsonValue", "JsonValue" | "Value"))
@@ -53,13 +53,13 @@ fn is_json_value_import(path: &[String], binding: &Binding) -> bool {
 /// Whether a glob at `path` may bring SeaORM's `JsonValue`: a SeaORM glob that is
 /// not rooted at this crate (the globs a `use sea_orm::*;` / `use sea_orm::prelude::*;`
 /// names).
-fn sea_orm_glob(path: &[String]) -> bool {
+pub(super) fn sea_orm_glob(path: &[String]) -> bool {
     !crate_rooted(path) && path.iter().any(|segment| segment == "sea_orm")
 }
 
 /// Whether a glob at `path` is a serde_json one (`use serde_json::*;`, not rooted at
 /// this crate).
-fn serde_json_glob(path: &[String]) -> bool {
+pub(super) fn serde_json_glob(path: &[String]) -> bool {
     !crate_rooted(path) && path.iter().any(|segment| segment == "serde_json")
 }
 
@@ -208,7 +208,10 @@ impl UseCollector {
     /// The serde_json crate's names in the chain: `serde_json` and the aliases a
     /// visible `use serde_json as sj;` / `extern crate serde_json as sj;` gives it.
     /// `None` reads the whole file.
-    fn serde_crate_names<'a>(&'a self, scopes: Option<&'a [Vec<String>]>) -> Vec<&'a str> {
+    pub(super) fn serde_crate_names<'a>(
+        &'a self,
+        scopes: Option<&'a [Vec<String>]>,
+    ) -> Vec<&'a str> {
         let mut names = vec!["serde_json"];
         names.extend(self.visible_bindings(scopes).filter_map(
             |(path, binding, _)| match binding {

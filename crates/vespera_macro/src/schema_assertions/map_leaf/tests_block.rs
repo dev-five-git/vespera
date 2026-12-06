@@ -136,6 +136,9 @@ fn a_super_glob_of_a_module_in_a_block_inherits_the_parent_module() {
 
 /// The stored text of a derive whose bare `Map` a nearer item of its own module
 /// shadows keeps the bare name (no `vespera::serde_json::Map` pre-resolution).
+/// The last two cases (`decide_guard_`) are `decide()` regression guards: a block-local
+/// binding decides the stored text whatever the module's cfg pair says. They pass without
+/// the R107-MLF-1 fix, which is not what they test.
 #[rstest::rstest]
 #[case::inner_module_item_shadows_the_enclosing_import(
     "mod api { use serde_json::Map; pub fn build() { mod inner { pub struct Map { pub x: u8 } #[derive(Schema)] pub struct Page { pub m: Map } } } }",
@@ -149,11 +152,11 @@ fn a_super_glob_of_a_module_in_a_block_inherits_the_parent_module() {
     "mod api { use serde_json::Map; pub fn build() { #[derive(Schema)] pub struct Page { pub m: Map } } }",
     true
 )]
-#[case::block_crate_import_past_a_module_cfg_pair(
+#[case::decide_guard_block_crate_import_past_a_module_cfg_pair(
     "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; pub fn f() { use crate::other::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
     false
 )]
-#[case::block_serde_import_past_a_module_gated_crate_import(
+#[case::decide_guard_block_serde_import_past_a_module_gated_crate_import(
     "mod api { #[cfg(not(test))] use crate::models::Map; pub fn f() { use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
     true
 )]
@@ -237,19 +240,20 @@ fn a_nearer_ungated_binding_decides_past_a_module_cfg_pair(
     assert_eq!(found, names, "{src}");
 }
 
-/// R107-MLF-1: the block-local `Map` decides the bare name as the innermost binding
-/// does: a crate import stays asserted (not serde_json), a serde_json import is
-/// pre-resolved, whatever the module's cfg twin pair says.
+/// `decide()` regression guard (not the R107-MLF-1 fix, which these pass without): the
+/// block-local `Map` decides the bare name as the innermost binding does: a crate import
+/// stays asserted (not serde_json), a serde_json import is pre-resolved, whatever the
+/// module's cfg twin pair says.
 #[rstest::rstest]
-#[case::block_crate_import_is_not_serde(
+#[case::decide_guard_block_crate_import_is_not_serde(
     "mod api { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use crate::models::Map; pub fn f() { use crate::other::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
     false
 )]
-#[case::block_serde_import_is_serde(
+#[case::decide_guard_block_serde_import_is_serde(
     "mod api { #[cfg(not(test))] use crate::models::Map; pub fn f() { use serde_json::Map; #[derive(Schema)] pub struct Page { pub m: Map } } }",
     true
 )]
-fn a_block_binding_decides_the_bare_map_past_a_module_cfg_pair(
+fn decide_guard_a_block_binding_decides_the_bare_map_past_a_module_cfg_pair(
     #[case] src: &str,
     #[case] binds: bool,
 ) {

@@ -1,4 +1,4 @@
-error: `Map` here may be the glob-imported `serde_json::Map`: a `#[cfg]`-gated `use crate::models::Map` in module `api` shadows that glob in some builds, and vespera does not evaluate cfg - write the full path (`serde_json::Map`) or drop the cfg
+error: `Map` here is bound differently across builds: `serde_json::Map` through a glob, and the `#[cfg]`-gated `use crate::models::Map` in module `api`, may both bind it; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg
   --> tests/ui/schema_glob_cfg_shadow.rs:24:16
    |
 24 |         pub m: Map<String, u8>,
