@@ -15,7 +15,9 @@ use super::scoped::{
     explicit_names, is_json_value_import, is_serde_map, sea_orm_glob, serde_json_glob,
 };
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
-use super::{Binding, Declared, DeriveSite, GLOB_NAME, UseCollector, memoized_collector};
+use super::{
+    Binding, Declared, DeriveSite, GLOB_NAME, GatedName, UseCollector, memoized_collector,
+};
 
 /// One binding or item of a name a `#[cfg]` pair is read from (see
 /// [`UseCollector::undecided_pair`]).
@@ -137,7 +139,78 @@ impl UseCollector {
         );
         let json_value =
             self.undecided_name(scopes, "JsonValue", is_json_value_import, sea_orm_glob);
-        map.into_iter().chain(json_value).collect()
+        let aliases = self.undecided_alias_pairs(scopes);
+        map.into_iter().chain(json_value).chain(aliases).collect()
+    }
+
+    /// The renamed names (`use std::collections::BTreeMap as M;`) that a `#[cfg]` pair
+    /// binds differently: one of the gated bindings is serde_json's / SeaORM's and another
+    /// is not, so a build reads the name as the exempt crate's and another reads it as a
+    /// plain item (R111-B). vespera expands the std alias in every build, so the name is
+    /// refused instead, as the bare `Map` / `JsonValue` pairs are (see
+    /// [`Self::undecided_pair`]). A pair whose readings agree is not refused.
+    fn undecided_alias_pairs(&self, scopes: &[Vec<String>]) -> Vec<InheritedName> {
+        // The scopes the derive reads, and the ancestor modules its globs reach (a gated
+        // `use super::*` brings the parent's gated renames in, R111-B).
+        let mut reach: Vec<Vec<String>> = scopes.to_vec();
+        reach.extend(self.reached_ancestors(scopes));
+        let gated_renames = |external: bool| -> Vec<&GatedName> {
+            self.gated
+                .iter()
+                .filter(|gated| {
+                    gated.external == external
+                        && !gated.target.is_empty()
+                        && gated.name != GLOB_NAME
+                        && gated.name != "Map"
+                        && gated.name != "JsonValue"
+                        && reach.contains(&gated.scope)
+                })
+                .collect()
+        };
+        // The exempt readings: the gated external renames, and the ungated ones of the
+        // scopes the derive reads (a block's gated std alias over a module's serde rename).
+        let mut externals: Vec<(String, String)> = gated_renames(true)
+            .into_iter()
+            .map(|gated| (gated.name.clone(), gated.target.clone()))
+            .collect();
+        externals.extend(
+            self.bindings
+                .iter()
+                .filter(|(path, _, scope)| {
+                    reach.contains(scope)
+                        && !crate_rooted(path)
+                        && path
+                            .iter()
+                            .any(|segment| segment == "serde_json" || segment == "sea_orm")
+                })
+                .filter_map(|(path, binding, _)| match binding {
+                    Binding::Rename { alias, .. } if alias != "Map" && alias != "JsonValue" => {
+                        Some((alias.clone(), binding_target(path, binding)))
+                    }
+                    _ => None,
+                }),
+        );
+        let module = scopes
+            .last()
+            .map_or_else(Vec::new, |innermost| module_of(innermost).to_vec());
+        let mut pairs: Vec<InheritedName> = Vec::new();
+        for local in gated_renames(false) {
+            if pairs.iter().any(|known| known.name == local.name) {
+                continue;
+            }
+            if let Some((_, target)) = externals.iter().find(|(name, _)| *name == local.name) {
+                pairs.push(InheritedName {
+                    name: local.name.clone(),
+                    module: module.clone(),
+                    import: local.written.clone(),
+                    target: target.clone(),
+                    gated: true,
+                    pair: true,
+                    decider: false,
+                });
+            }
+        }
+        pairs
     }
 
     /// The undecided [`InheritedName`] of the bare `name` the derive's `scopes` see, if

@@ -60,4 +60,6 @@ fn ui_diagnostics() {
     // An alias a derive's module inherits through `use super::*;` is refused
     // with a spanned error naming the import, not followed silently.
     t.compile_fail("tests/ui/schema_glob_inherited_alias.rs");
+    t.compile_fail("tests/ui/schema_glob_unfollowed_map.rs");
+    t.compile_fail("tests/ui/schema_cfg_serde_alias_pair.rs");
 }

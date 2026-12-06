@@ -22,13 +22,13 @@
 //!
 //! Runtime: `VESPERA_ORACLE_CASES` (default [`DEFAULT_CASES`]), `VESPERA_ORACLE_SEED`
 //! (decimal), `VESPERA_ORACLE_SKIP=1` (skip; without it a missing rustc
-//! fails the test). `RUSTC` names the compiler, else `rustc` on `PATH`. `VESPERA_ORACLE_NO_KNOWN=1`
-//! lists every silent disagreement (the [`KNOWN`] ones too); `VESPERA_ORACLE_KEEP=1` keeps the
+//! fails the test). `RUSTC` names the compiler, else `rustc` on `PATH`.
+//! `VESPERA_ORACLE_KEEP=1` keeps the
 //! scratch batches of a failed run for inspection.
 //!
-//! The first hunts (seeds 1-3, 5000 cases each) found four root causes, each a [`KNOWN`]
-//! entry with its reason: a crate-rooted or SeaORM glob read as bare `Map` / `JsonValue`,
-//! and two shapes of a cfg-gated or glob-shadowed serde_json alias beside a std alias.
+//! The first hunts found four root causes, all fixed (R111): a crate glob read as bare
+//! `Map` / `JsonValue`, a cfg-gated serde_json alias beside a std alias, and a serde_json
+//! glob that a fn body shadows a module alias with. Any silent disagreement now fails the run.
 
 mod generate;
 mod rustc;
@@ -63,61 +63,6 @@ const DEFAULT_SEED: u64 = 0x5EED_0A1E;
 const BATCH: usize = 150;
 /// Representatives minimised per finding key.
 const PER_KEY: usize = 40;
-
-/// A disagreement the test accepts (its owner fix is pending). It matches a finding
-/// `key` whose minimised source contains `needle`.
-struct Known {
-    key: &'static str,
-    needle: &'static str,
-    #[allow(dead_code, reason = "documents why the disagreement is accepted")]
-    reason: &'static str,
-}
-
-/// The accepted disagreements (the owner fixes them next and empties this list). Each
-/// entry names a finding key and a needle of the minimised source; the reason is the
-/// root cause found by the hunt (see `tests_oracle` docs).
-const KNOWN: &[Known] = &[
-    Known {
-        key: "exempt-but-other@test",
-        needle: "use crate::models::*;",
-        reason: "a crate-rooted glob is lenient (`lenient_glob_only`): a bare Map / JsonValue it may bind is read as serde_json's, though the glob's module declares its own",
-    },
-    Known {
-        key: "exempt-but-other@not test",
-        needle: "use crate::models::*;",
-        reason: "as above, in the build without `test`",
-    },
-    Known {
-        key: "exempt-but-other@test",
-        needle: "use sea_orm::*;",
-        reason: "a SeaORM glob in the derive's own module is lenient and hides the inherited `crate::models::Map as Map` that `use super::*` brings in (the inherited refusal is not reached)",
-    },
-    Known {
-        key: "exempt-but-other@not test",
-        needle: "use sea_orm::*;",
-        reason: "as above, in the build without `test`",
-    },
-    Known {
-        key: "plain-but-serde@test",
-        needle: "use serde_json::Map as M;",
-        reason: "a cfg-gated `use serde_json::Map as M;` beside a std alias of `M`: the std alias is expanded, so the serde_json map is documented as the std type (Plain)",
-    },
-    Known {
-        key: "plain-but-serde@not test",
-        needle: "use serde_json::Map as M;",
-        reason: "as above, in the build without `test`",
-    },
-    Known {
-        key: "plain-but-serde@test",
-        needle: "use serde_json::*;",
-        reason: "a serde_json glob in a fn body shadows the module's std alias `Map`, which is still expanded (Plain)",
-    },
-    Known {
-        key: "plain-but-serde@not test",
-        needle: "use serde_json::*;",
-        reason: "as above, in the build without `test`",
-    },
-];
 
 /// vespera's answer for one field of one derive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,9 +274,7 @@ impl Stats {
             Verdict::Refused => self.refused += 1,
         }
         let found = findings(report);
-        if found.iter().any(|f| f.silent) {
-            self.silent += 1;
-        }
+        self.silent += usize::from(found.iter().any(|f| f.silent));
         if found
             .iter()
             .any(|f| !f.silent && f.key.starts_with("over-refused"))
@@ -588,16 +531,15 @@ fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
                 source,
                 report,
             };
-            if is_silent {
-                if !silent.iter().any(|known| known.source == found.source) {
-                    silent.push(found);
-                }
-            } else if over_refusals.iter().filter(|o| o.key == *key).count() < 3
-                && !over_refusals
-                    .iter()
-                    .any(|known| known.source == found.source)
+            let (bucket, cap) = if is_silent {
+                (&mut silent, usize::MAX)
+            } else {
+                (&mut over_refusals, 3)
+            };
+            if bucket.iter().filter(|o| o.key == *key).count() < cap
+                && !bucket.iter().any(|known| known.source == found.source)
             {
-                over_refusals.push(found);
+                bucket.push(found);
             }
         }
     }
@@ -611,15 +553,6 @@ fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
 /// Whether a finding key is a silent disagreement (see [`Finding::silent`]).
 fn findings_silent(key: &str) -> bool {
     key.starts_with("exempt-but-other") || key.starts_with("plain-but-serde")
-}
-
-/// Whether `found` is one of the [`KNOWN`] disagreements (none with `VESPERA_ORACLE_NO_KNOWN=1`).
-fn is_known(found: &Disagreement) -> bool {
-    let disabled = std::env::var("VESPERA_ORACLE_NO_KNOWN").unwrap_or_default() == "1";
-    !disabled
-        && KNOWN
-            .iter()
-            .any(|known| known.key == found.key && found.source.contains(known.needle))
 }
 
 fn describe(found: &Disagreement) -> String {
@@ -656,7 +589,7 @@ fn map_leaf_agrees_with_rustc_on_generated_cases() {
     }
 }
 
-/// Prints the run's counts and disagreements, and fails on a silent one that is not KNOWN.
+/// Prints the run's counts and over-refusals, and fails on any silent disagreement.
 fn check_outcome(seed: u64, outcome: &Outcome) {
     let stats = &outcome.stats;
     println!(
@@ -674,26 +607,12 @@ fn check_outcome(seed: u64, outcome: &Outcome) {
     for found in &outcome.over_refusals {
         println!("over-refusal {}", describe(found));
     }
-    for found in &outcome.silent {
-        println!(
-            "silent disagreement (known: {}) {}",
-            is_known(found),
-            describe(found)
-        );
-    }
-    let new: Vec<&Disagreement> = outcome
-        .silent
-        .iter()
-        .filter(|found| !is_known(found))
-        .collect();
+    let silent: Vec<String> = outcome.silent.iter().map(describe).collect();
     assert!(
-        new.is_empty(),
-        "{} new silent disagreement(s) with rustc:\n{}",
-        new.len(),
-        new.iter()
-            .map(|found| describe(found))
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        outcome.silent.is_empty(),
+        "{} silent disagreement(s) with rustc:\n{}",
+        silent.len(),
+        silent.join("\n\n")
     );
 }
 

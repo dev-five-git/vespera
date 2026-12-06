@@ -171,6 +171,17 @@ pub use vespera_macro::MultipartFeatureDisabled as Multipart;
 /// name but live in different namespaces (trait vs. derive-macro), so
 /// the existing `#[derive(Schema)]` syntax continues to work
 /// unchanged.
+// `#[diagnostic::on_unimplemented]` on the trait names the fix for a map leaf that
+// the derive asserts (R111-A): a `serde_json::Map` / `serde_json::Value` / SeaORM
+// `JsonValue` is documented as a JSON object or value only when it is written by its
+// name (`serde_json::Map<String, T>`, `sea_orm::JsonValue`) or imported under that
+// name, so a renamed import or a glob vespera cannot read is asserted instead.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `vespera::Schema`",
+    label = "this type has no `Schema` impl",
+    note = "`#[derive(Schema)]` on a struct or enum gives it one",
+    note = "a `serde_json::Map` / `serde_json::Value` / SeaORM `JsonValue` is a JSON object or value only when written by its full path (`serde_json::Map<String, T>`, `serde_json::Value`, `sea_orm::JsonValue`) or imported under its own name; a renamed import (`use serde_json::Map as M;`) or a glob of a module vespera cannot read is asserted, so write the full path instead"
+)]
 pub trait Schema {}
 
 // Re-export serde_json for merge feature (runtime spec merging)

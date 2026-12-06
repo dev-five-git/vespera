@@ -95,8 +95,8 @@ fn a_sea_orm_glob_targets_the_json_value_in_either_glob_order(
     );
 }
 
-/// R105-2: a bare `Map` that a nearer crate glob leaves undecided keeps its `Schema`
-/// assertion, while the lone crate glob of a plain module stays lenient as before.
+/// R105-2 / R111-A: a bare `Map` that a crate glob leaves undecided keeps its `Schema`
+/// assertion, and so does the lone crate glob of a block (its module is not in this file).
 #[rstest::rstest]
 #[case::nearer_crate_glob_under_an_explicit_serde_map(
     "mod api { use serde_json::Map; pub fn f() { use crate::models::*; #[derive(Schema)] pub struct Page { pub m: Map } } }",
@@ -106,9 +106,9 @@ fn a_sea_orm_glob_targets_the_json_value_in_either_glob_order(
     "mod api { use serde_json::*; pub fn f() { use crate::models::*; #[derive(Schema)] pub struct Page { pub m: Map } } }",
     false
 )]
-#[case::lone_crate_glob_of_a_block_stays_lenient(
+#[case::lone_crate_glob_of_a_block_asserts(
     "mod api { pub fn f() { use crate::prelude::*; #[derive(Schema)] pub struct Page { pub m: Map } } }",
-    true
+    false
 )]
 fn an_undecided_bare_map_keeps_its_assertion(#[case] src: &str, #[case] exempt: bool) {
     let collector = collect(src);
@@ -193,14 +193,14 @@ fn a_cfg_twin_item_of_the_module_drops_the_alias() {
 /// The plain-module (no blocks) bare-name decisions of the pre-round-104 helpers, pinned
 /// for `Map`: an explicit serde_json `Map` or a serde_json glob binds it, and a
 /// shadowing item or explicit import of another `Map` leaves it bare. A glob of another
-/// crate keeps the lenient reading.
+/// crate that cannot be followed (another file) does not exempt it (R111-A).
 #[rstest::rstest]
-#[case::crate_glob_and_sea_orm_glob("use crate::prelude::*; use sea_orm::*;", false, true)]
+#[case::crate_glob_and_sea_orm_glob("use crate::prelude::*; use sea_orm::*;", false, false)]
 #[case::serde_json_glob_alone("use serde_json::*;", true, true)]
 #[case::renamed_serde_map_does_not_bind_map(
     "use serde_json::Map as Json; use crate::prelude::*;",
     false,
-    true
+    false
 )]
 #[case::std_alias_named_map_shadows_the_glob(
     "use std::collections::BTreeMap as Map; use crate::prelude::*;",
@@ -208,7 +208,7 @@ fn a_cfg_twin_item_of_the_module_drops_the_alias() {
     false
 )]
 #[case::item_map_shadows_the_serde_glob("use serde_json::*; pub struct Map;", false, false)]
-#[case::crate_glob_alone_is_lenient("use crate::prelude::*;", false, true)]
+#[case::crate_glob_alone_asserts("use crate::prelude::*;", false, false)]
 fn a_plain_module_map_decision_matches_the_pre_round_104_lookup(
     #[case] src: &str,
     #[case] binds: bool,
@@ -225,13 +225,13 @@ fn a_plain_module_map_decision_matches_the_pre_round_104_lookup(
 }
 
 /// The plain-module `JsonValue` decisions of the pre-round-104 helpers: a SeaORM glob
-/// targets it, a serde_json glob alone only imports it leniently, and a user import
+/// targets it, a serde_json glob does not bring it (serde_json has no `JsonValue`), and a user import
 /// or item of the name gives neither.
 #[rstest::rstest]
 #[case::sea_orm_glob_alone("use sea_orm::*;", true, Some("sea_orm::JsonValue"))]
-#[case::serde_json_glob_alone("use serde_json::*;", true, None)]
-#[case::crate_glob_alone("use crate::prelude::*;", true, None)]
-#[case::crate_glob_and_serde_json_glob("use crate::prelude::*; use serde_json::*;", true, None)]
+#[case::serde_json_glob_alone("use serde_json::*;", false, None)]
+#[case::crate_glob_alone("use crate::prelude::*;", false, None)]
+#[case::crate_glob_and_serde_json_glob("use crate::prelude::*; use serde_json::*;", false, None)]
 #[case::user_import_beside_sea_orm_glob(
     "use crate::models::JsonValue; use sea_orm::*;",
     false,
