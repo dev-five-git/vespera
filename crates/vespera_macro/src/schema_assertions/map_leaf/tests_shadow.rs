@@ -392,13 +392,20 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
 
 /// R108-SCOPE-1, R108-SCOPE-2: the derive's bare name is refused when the binding or item
 /// that decides it is `#[cfg]`-gated and a build without it reads the name differently.
-/// The derive's scopes are its module and the blocks in it (as `chain` builds them), and
-/// the enclosing modules' bindings are read through them. A gated exempt decider beside
-/// an exempt glob or a gated exempt twin means the same in every build, so it is not
-/// refused; a gated decider beside a crate binding of an enclosing module is.
+/// The derive's scopes are its module and the blocks in it (as `chain` builds them). An
+/// enclosing module's bindings and items count only when a glob of the derive's scopes
+/// reaches that module (`use super::*;`, R109-SCOPE-1): a child module does not see its
+/// parent's names otherwise. A gated exempt decider beside an exempt glob or a gated exempt
+/// twin means the same in every build, so it is not refused; a gated decider beside a crate
+/// binding or item the derive sees (its own, or one a glob reaches) is.
 #[rstest::rstest]
-#[case::gated_serde_map_beside_an_enclosing_crate_map(
+#[case::gated_serde_map_beside_an_unreached_crate_map(
     "mod api { use crate::models::Map; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_serde_map_beside_a_reached_crate_map(
+    "mod api { use crate::models::Map; pub mod page { use super::*; #[cfg(test)] use serde_json::Map; } }",
     &["api::page"],
     &["Map"]
 )]
@@ -407,8 +414,18 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
     &["api::page"],
     &[]
 )]
-#[case::gated_serde_map_beside_an_enclosing_crate_glob(
+#[case::gated_serde_map_beside_a_reached_serde_glob(
+    "mod api { use serde_json::*; pub mod page { use super::*; #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_serde_map_beside_an_unreached_crate_glob(
     "mod api { use crate::models::*; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_serde_map_beside_a_reached_crate_glob(
+    "mod api { use crate::models::*; pub mod page { use super::*; #[cfg(test)] use serde_json::Map; } }",
     &["api::page"],
     &["Map"]
 )]
@@ -422,18 +439,28 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
     &["api::page"],
     &[]
 )]
-#[case::gated_item_beside_an_enclosing_serde_glob(
-    "mod api { use serde_json::*; pub mod page { #[cfg(test)] pub struct Map; } }",
+#[case::gated_item_beside_a_reached_serde_glob(
+    "mod api { use serde_json::*; pub mod page { use super::*; #[cfg(test)] pub struct Map; } }",
     &["api::page"],
     &["Map"]
+)]
+#[case::gated_item_beside_an_unreached_serde_glob(
+    "mod api { use serde_json::*; pub mod page { #[cfg(test)] pub struct Map; } }",
+    &["api::page"],
+    &[]
 )]
 #[case::gated_item_with_no_other_binding(
     "mod api { pub mod page { #[cfg(test)] pub struct Map; } }",
     &["api::page"],
     &[]
 )]
-#[case::gated_sea_orm_json_value_beside_an_enclosing_crate_import(
+#[case::gated_sea_orm_json_value_beside_an_unreached_crate_import(
     "mod api { use crate::models::JsonValue; pub mod page { #[cfg(test)] use sea_orm::JsonValue; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_sea_orm_json_value_beside_a_reached_crate_import(
+    "mod api { use crate::models::JsonValue; pub mod page { use super::*; #[cfg(test)] use sea_orm::JsonValue; } }",
     &["api::page"],
     &["JsonValue"]
 )]
@@ -442,8 +469,8 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
     &["api::page"],
     &[]
 )]
-#[case::gated_serde_map_in_a_block_past_a_module_crate_import(
-    "mod api { use crate::models::Map; pub fn f() { #[cfg(test)] use serde_json::Map; } }",
+#[case::gated_serde_map_in_a_block_past_a_module_crate_glob(
+    "mod api { use crate::models::*; pub fn f() { #[cfg(test)] use serde_json::Map; } }",
     &["api", "api::{block 1}"],
     &["Map"]
 )]
@@ -485,7 +512,7 @@ fn a_gated_decider_is_refused_when_a_build_without_it_reads_the_name_differently
 #[test]
 fn a_gated_decider_is_refused_with_the_decider_message() {
     let collector = collected(
-        "mod api { use crate::models::Map; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+        "mod api { use crate::models::Map; pub mod page { use super::*; #[cfg(test)] use serde_json::Map; } }",
     );
     let found = collector.undecided_glob_names(&[vec!["api".to_owned(), "page".to_owned()]]);
     assert_eq!(found.len(), 1);

@@ -235,10 +235,10 @@ impl UseCollector {
     }
 
     /// Whether some binding, item or glob of `name` the derive's innermost scope sees
-    /// (its own scope, or an enclosing one) is exempt differently from `exempt`, the
-    /// decider's own exemption. An explicit binding or an item beats a glob of the same
-    /// name, so the globs count only when no ungated explicit binding or item of the
-    /// name is visible.
+    /// (its own scopes, or an ancestor module it reaches, see
+    /// [`Self::reached_ancestors`]) is exempt differently from `exempt`, the decider's own
+    /// exemption. An explicit binding or an item beats a glob of the same name, so the
+    /// globs count only when no ungated explicit binding or item of the name is visible.
     fn differs_in_some_build(
         &self,
         scopes: &[Vec<String>],
@@ -247,23 +247,23 @@ impl UseCollector {
         explicit: &impl Fn(&[String], &Binding) -> bool,
         glob: &impl Fn(&[String]) -> bool,
     ) -> bool {
-        let enclosing = |scope: &[String]| {
-            scopes.last().is_some_and(|innermost| {
-                (0..=innermost.len()).any(|len| innermost[..len] == *scope)
-            })
+        let reached = self.reached_ancestors(scopes);
+        let visible = |scope: &[String]| {
+            scopes.iter().any(|own| own.as_slice() == scope)
+                || reached.iter().any(|module| module.as_slice() == scope)
         };
         let bound: Vec<&(Vec<String>, Binding, Vec<String>)> = self
             .bindings
             .iter()
             .filter(|(_, binding, scope)| {
-                enclosing(scope.as_slice())
+                visible(scope.as_slice())
                     && explicit_names(binding).is_some_and(|(bound, _)| bound == name)
             })
             .collect();
         let items: Vec<&Declared> = self
             .declared
             .iter()
-            .filter(|item| enclosing(item.scope.as_slice()) && item.name == name)
+            .filter(|item| visible(item.scope.as_slice()) && item.name == name)
             .collect();
         let ungated_shadow = bound.iter().any(|(path, binding, scope)| {
             !self.is_gated(scope, name, &binding_target(path, binding))
@@ -279,8 +279,10 @@ impl UseCollector {
         } else {
             self.bindings
                 .iter()
-                .filter(|(_, binding, scope)| {
-                    enclosing(scope.as_slice()) && matches!(binding, Binding::Glob)
+                .filter(|(path, binding, scope)| {
+                    visible(scope.as_slice())
+                        && matches!(binding, Binding::Glob)
+                        && !is_ancestor_glob(scope, path)
                 })
                 .map(|(path, _, _)| glob(path))
                 .collect()
@@ -289,6 +291,35 @@ impl UseCollector {
             .chain(item_exempt)
             .chain(glob_exempt)
             .any(|other| other != exempt)
+    }
+
+    /// The strict ancestor modules the derive's scopes reach through a glob of an
+    /// ancestor (`use super::*;`, `use crate::a::*;`), transitively (R109-SCOPE-1). A
+    /// child module does not see its parent's bindings or items without such a glob, so
+    /// only these count as the derive's names. Empty for a derive with no scope.
+    fn reached_ancestors(&self, scopes: &[Vec<String>]) -> Vec<Vec<String>> {
+        let mut reached: Vec<Vec<String>> = Vec::new();
+        let mut pending: Vec<Vec<String>> = scopes
+            .last()
+            .map(|innermost| module_of(innermost).to_vec())
+            .into_iter()
+            .collect();
+        while let Some(current) = pending.pop() {
+            for (path, binding, glob_scope) in &self.bindings {
+                let in_reach = glob_scope == &current || scopes.iter().any(|own| own == glob_scope);
+                if !matches!(binding, Binding::Glob) || !in_reach {
+                    continue;
+                }
+                if is_ancestor_glob(glob_scope, path)
+                    && let Some(target) = glob_target(glob_scope, path)
+                    && !reached.contains(&target)
+                {
+                    reached.push(target.clone());
+                    pending.push(target);
+                }
+            }
+        }
+        reached
     }
 
     /// The pair route of [`Self::undecided_glob_names`] (R106-MLF-1): the explicit

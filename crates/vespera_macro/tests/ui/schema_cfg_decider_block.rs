@@ -1,8 +1,7 @@
-//! A `#[cfg]`-gated `use serde_json::Map` that comes first in a fn body decides the bare
-//! `Map` of a derive in that body, although the serde_json glob of the module and a
-//! later ungated `use` of the crate's `Map` are the other bindings. A build that drops
-//! the gated import reads the crate's `Map`, and vespera does not evaluate the cfg, so the
-//! field that names `Map` is refused (R108-SCOPE-2).
+//! A `#[cfg]`-gated `use serde_json::Map` in a fn body decides the bare `Map` of a derive in
+//! that body, and the module's `use crate::models::*;` glob is the other binding: a build that
+//! drops the gated import reads the crate's `Map` through the glob, and vespera does not
+//! evaluate the cfg, so the field that names `Map` is refused (R108-SCOPE-2, R109-SCOPE-2).
 #![allow(dead_code)]
 
 extern crate self as vespera;
@@ -16,11 +15,9 @@ pub mod models {
 }
 
 pub mod api {
-    #[allow(unused_imports)]
-    use serde_json::*;
+    use crate::models::*;
 
     pub fn build() {
-        use crate::models::Map;
         #[cfg(test)]
         use serde_json::Map;
         use vespera_macro::Schema;
