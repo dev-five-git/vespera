@@ -21,7 +21,7 @@
 //! greedy node deletion, one rustc batch per round.
 //!
 //! Runtime: `VESPERA_ORACLE_CASES` (default [`DEFAULT_CASES`]), `VESPERA_ORACLE_SEED`
-//! (decimal or `0x` hex), `VESPERA_ORACLE_SKIP=1` (skip; without it a missing rustc
+//! (decimal), `VESPERA_ORACLE_SKIP=1` (skip; without it a missing rustc
 //! fails the test). `RUSTC` names the compiler, else `rustc` on `PATH`. `VESPERA_ORACLE_NO_KNOWN=1`
 //! lists every silent disagreement (the [`KNOWN`] ones too); `VESPERA_ORACLE_KEEP=1` keeps the
 //! scratch batches of a failed run for inspection.
@@ -56,7 +56,7 @@ use generate::{Case, CaseLines, Rng};
 use rustc::{ErrorAt, Fakes};
 
 /// The cases of a default run (about 20 s on a laptop-class machine).
-const DEFAULT_CASES: usize = 2500;
+const DEFAULT_CASES: u64 = 2500;
 /// The seed of a default run.
 const DEFAULT_SEED: u64 = 0x5EED_0A1E;
 /// Cases per rustc batch.
@@ -163,8 +163,8 @@ struct Finding {
 /// vespera's verdict for the field `ty` of the derive `name` in `path`: the same
 /// steps as `emit_field_assertions` / `push_leaf_assertions`, with the file's
 /// bindings read from `path` (the macro reads them from its call-site file).
-fn vespera_verdict(path: &Path, name: &str, ty: &Type, is_map: bool) -> Verdict {
-    let site = DeriveSite::named(name);
+fn vespera_verdict(path: &Path, index: usize, ty: &Type, is_map: bool) -> Verdict {
+    let site = DeriveSite::named(&format!("Page_{index}"));
     let generics: HashSet<String> = HashSet::new();
     let bare: BareImports = {
         let (file, site) = (path.to_path_buf(), site.clone());
@@ -255,35 +255,45 @@ fn judge(errors: &[ErrorAt], lines: &CaseLines) -> Rv {
 
 /// The findings of one case (see [`Finding`]).
 fn findings(report: &CaseReport) -> Vec<Finding> {
-    let mut out = Vec::new();
-    for (slot, (label, _)) in BUILDS.iter().enumerate() {
-        let key = match (report.verdict, &report.builds[slot]) {
-            (Verdict::Exempt, Some(Rv::Other)) => Some((format!("exempt-but-other@{label}"), true)),
-            (Verdict::Plain, Some(Rv::Serde)) => Some((format!("plain-but-serde@{label}"), true)),
-            (Verdict::Asserted, Some(Rv::Serde)) => {
-                Some((format!("asserted-but-serde@{label}"), false))
-            }
-            _ => None,
-        };
-        if let Some((key, silent)) = key {
-            out.push(Finding { key, silent });
-        }
+    // (vespera's verdict, rustc's class, key prefix, silent): one row per disagreement shape.
+    const RULES: &[(Verdict, &str, &str, bool)] = &[
+        (Verdict::Exempt, "other", "exempt-but-other", true),
+        (Verdict::Plain, "serde", "plain-but-serde", true),
+        (Verdict::Asserted, "serde", "asserted-but-serde", false),
+    ];
+    let per_build = BUILDS.iter().enumerate().flat_map(|(slot, (label, _))| {
+        let answer = report.builds[slot].as_ref().map_or("none", class);
+        RULES
+            .iter()
+            .filter(move |(verdict, rv, _, _)| *verdict == report.verdict && *rv == answer)
+            .map(move |(_, _, prefix, silent)| Finding {
+                key: format!("{prefix}@{label}"),
+                silent: *silent,
+            })
+    });
+    // A refusal that rustc accepts with one meaning in every build is an over-refusal.
+    let answers: Vec<&str> = report.builds.iter().flatten().map(class).collect();
+    let consistent = answers
+        .first()
+        .copied()
+        .filter(|first| *first != "invalid" && answers.iter().all(|answer| answer == first));
+    let refused = (report.verdict == Verdict::Refused)
+        .then_some(consistent)
+        .flatten()
+        .map(|meaning| Finding {
+            key: format!("over-refused-{meaning}"),
+            silent: false,
+        });
+    per_build.chain(refused).collect()
+}
+
+/// The class of rustc's answer, as the [`findings`] rules name it.
+fn class(rv: &Rv) -> &'static str {
+    match rv {
+        Rv::Serde => "serde",
+        Rv::Other => "other",
+        Rv::Invalid(_) => "invalid",
     }
-    if report.verdict == Verdict::Refused {
-        let present: Vec<&Rv> = report.builds.iter().flatten().collect();
-        if !present.is_empty() && present.iter().all(|rv| **rv == Rv::Serde) {
-            out.push(Finding {
-                key: "over-refused-serde".to_owned(),
-                silent: false,
-            });
-        } else if !present.is_empty() && present.iter().all(|rv| **rv == Rv::Other) {
-            out.push(Finding {
-                key: "over-refused-other".to_owned(),
-                silent: false,
-            });
-        }
-    }
-    out
 }
 
 /// The run's counts.
@@ -386,23 +396,27 @@ fn is_trusted(error: &ErrorAt) -> bool {
         .is_some_and(|code| TRUSTED.contains(&code))
 }
 
-/// Fails unless the sentinel error is among `errors`: then rustc type-checked the batch.
-fn require_sentinel(errors: &[ErrorAt], dir: &Path) -> Result<(), String> {
-    if errors
+/// Fails unless the batch was type-checked as a whole: its sentinel error is there (rustc
+/// reached type checking) and no error lies outside the cases (a generator bug).
+fn require_sentinel(errors: &[ErrorAt], spans: &[CaseLines], dir: &Path) -> Result<(), String> {
+    let sentinel = errors
         .iter()
-        .any(|e| e.line == generate::SENTINEL_LINE && e.code.as_deref() == Some("E0308"))
-    {
-        return Ok(());
-    }
+        .any(|e| e.line == generate::SENTINEL_LINE && e.code.as_deref() == Some("E0308"));
+    let stray: Vec<&str> = errors
+        .iter()
+        .filter(|e| e.line != generate::SENTINEL_LINE && !spans.iter().any(|l| in_case(e, l)))
+        .map(|e| e.message.as_str())
+        .collect();
     let summary: Vec<String> = errors
         .iter()
         .map(|e| format!("{:?} line {}: {}", e.code, e.line, e.message))
         .collect();
-    Err(format!(
-        "rustc did not type-check a batch (its sentinel error is missing; kept in {}): {}",
+    let problem = format!(
+        "rustc did not check a batch cleanly (sentinel found: {sentinel}; stray errors: {stray:?}; kept in {}): {}",
         dir.display(),
         summary.join(" | ")
-    ))
+    );
+    (sentinel && stray.is_empty()).then_some(()).ok_or(problem)
 }
 
 /// rustc's answer for each of `indices` (cases of `cases`) in one build.
@@ -426,17 +440,7 @@ fn judge_build(
         let src = dir.join("batch.rs");
         fs::write(&src, text).map_err(|e| e.to_string())?;
         let errors = rustc::compile(&oracle.rustc, &dir, &src, &oracle.fakes, test_build)?;
-        require_sentinel(&errors, &dir)?;
-        if let Some(stray) = errors.iter().find(|error| {
-            error.line != generate::SENTINEL_LINE
-                && !spans.iter().any(|lines| in_case(error, lines))
-        }) {
-            return Err(format!(
-                "rustc reported an error outside the cases (kept in {}): {}",
-                dir.display(),
-                stray.message
-            ));
-        }
+        require_sentinel(&errors, &spans, &dir)?;
         let untrusted: Vec<usize> = pending
             .iter()
             .zip(&spans)
@@ -473,7 +477,7 @@ fn judge_alone(oracle: &Oracle, case: &Case, test_build: bool) -> Result<Rv, Str
     let src = dir.join("batch.rs");
     fs::write(&src, text).map_err(|e| e.to_string())?;
     let errors = rustc::compile(&oracle.rustc, &dir, &src, &oracle.fakes, test_build)?;
-    require_sentinel(&errors, &dir)?;
+    require_sentinel(&errors, &spans, &dir)?;
     Ok(judge(&errors, &spans[0]))
 }
 
@@ -481,8 +485,8 @@ fn judge_alone(oracle: &Oracle, case: &Case, test_build: bool) -> Result<Rv, Str
 fn check_batch(oracle: &Oracle, cases: &[Case]) -> Result<Vec<CaseReport>, String> {
     let dir = next_dir(oracle)?;
     let (vespera_text, _) = generate::render_batch(cases, true);
-    let vespera_src = dir.join("vespera.rs");
-    fs::write(&vespera_src, vespera_text).map_err(|e| e.to_string())?;
+    let vespera_src: &Path = &dir.join("vespera.rs");
+    fs::write(vespera_src, vespera_text).map_err(|e| e.to_string())?;
     let mut builds: Vec<[Option<Rv>; 2]> = vec![[None, None]; cases.len()];
     for (slot, (_, test_build)) in BUILDS.iter().enumerate() {
         let active: Vec<usize> = (0..cases.len())
@@ -494,16 +498,10 @@ fn check_batch(oracle: &Oracle, cases: &[Case]) -> Result<Vec<CaseReport>, Strin
     }
     let mut reports = Vec::with_capacity(cases.len());
     for (index, case) in cases.iter().enumerate() {
-        let ty: Type = syn::parse_str(case.field.ty())
-            .map_err(|e| format!("bad field type {}: {e}", case.field.ty()))?;
-        let verdict = vespera_verdict(
-            &vespera_src,
-            &format!("Page_{index}"),
-            &ty,
-            case.field.is_map(),
-        );
+        let ty: Type = syn::parse_str(case.field.ty()).expect("a generated field type parses");
+        let is_map = case.field.is_map();
         reports.push(CaseReport {
-            verdict,
+            verdict: vespera_verdict(vespera_src, index, &ty, is_map),
             builds: builds[index].clone(),
         });
     }
@@ -518,9 +516,6 @@ fn minimise(oracle: &Oracle, case: &Case, key: &str) -> Result<(Case, CaseReport
     loop {
         let mut paths = Vec::new();
         generate::removal_paths(&current.root, &mut Vec::new(), &mut paths);
-        if paths.is_empty() {
-            break;
-        }
         let candidates: Vec<Case> = paths
             .iter()
             .map(|path| {
@@ -551,8 +546,8 @@ struct Outcome {
     over_refusals: Vec<Disagreement>,
 }
 
-fn hunt(seed: u64, count: usize) -> Result<Outcome, String> {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or(OsString::from("rustc"));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -618,13 +613,13 @@ fn findings_silent(key: &str) -> bool {
     key.starts_with("exempt-but-other") || key.starts_with("plain-but-serde")
 }
 
+/// Whether `found` is one of the [`KNOWN`] disagreements (none with `VESPERA_ORACLE_NO_KNOWN=1`).
 fn is_known(found: &Disagreement) -> bool {
-    if std::env::var("VESPERA_ORACLE_NO_KNOWN").as_deref() == Ok("1") {
-        return false;
-    }
-    KNOWN
-        .iter()
-        .any(|known| known.key == found.key && found.source.contains(known.needle))
+    let disabled = std::env::var("VESPERA_ORACLE_NO_KNOWN").unwrap_or_default() == "1";
+    !disabled
+        && KNOWN
+            .iter()
+            .any(|known| known.key == found.key && found.source.contains(known.needle))
 }
 
 fn describe(found: &Disagreement) -> String {
@@ -638,32 +633,31 @@ fn describe(found: &Disagreement) -> String {
     )
 }
 
-/// Reads an env var as a number (`0x` hex allowed); `None` when unset or unparsable.
-fn env_number(name: &str) -> Option<u64> {
-    let text = std::env::var(name).ok()?;
-    let text = text.trim();
-    text.strip_prefix("0x").map_or_else(
-        || text.parse().ok(),
-        |hex| u64::from_str_radix(hex, 16).ok(),
-    )
+/// A decimal env var, `default` when unset or unparsable.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(default)
 }
 
 #[test]
 fn map_leaf_agrees_with_rustc_on_generated_cases() {
-    if std::env::var("VESPERA_ORACLE_SKIP").as_deref() == Ok("1") {
-        eprintln!("rustc oracle skipped (VESPERA_ORACLE_SKIP=1)");
-        return;
+    let count = env_u64("VESPERA_ORACLE_CASES", DEFAULT_CASES);
+    let seed = env_u64("VESPERA_ORACLE_SEED", DEFAULT_SEED);
+    let skip = std::env::var("VESPERA_ORACLE_SKIP").unwrap_or_default() == "1";
+    let outcome = (!skip).then(|| {
+        hunt(seed, count)
+            .expect("the rustc oracle could not run (set VESPERA_ORACLE_SKIP=1 to skip)")
+    });
+    if let Some(outcome) = outcome {
+        check_outcome(seed, &outcome);
     }
-    let count = env_number("VESPERA_ORACLE_CASES")
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(DEFAULT_CASES);
-    let seed = env_number("VESPERA_ORACLE_SEED").unwrap_or(DEFAULT_SEED);
-    let outcome = match hunt(seed, count) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            panic!("the rustc oracle could not run: {error} (set VESPERA_ORACLE_SKIP=1 to skip)")
-        }
-    };
+}
+
+/// Prints the run's counts and disagreements, and fails on a silent one that is not KNOWN.
+fn check_outcome(seed: u64, outcome: &Outcome) {
     let stats = &outcome.stats;
     println!(
         "rustc oracle: seed {seed:#x}, {} cases, {} invalid builds; vespera exempt {}, asserted {}, plain {}, refused {}; over-refused cases {} (asserted-but-serde cases {}); cases with a silent disagreement {}",
@@ -680,14 +674,18 @@ fn map_leaf_agrees_with_rustc_on_generated_cases() {
     for found in &outcome.over_refusals {
         println!("over-refusal {}", describe(found));
     }
+    for found in &outcome.silent {
+        println!(
+            "silent disagreement (known: {}) {}",
+            is_known(found),
+            describe(found)
+        );
+    }
     let new: Vec<&Disagreement> = outcome
         .silent
         .iter()
         .filter(|found| !is_known(found))
         .collect();
-    for found in &new {
-        println!("silent disagreement {}", describe(found));
-    }
     assert!(
         new.is_empty(),
         "{} new silent disagreement(s) with rustc:\n{}",
