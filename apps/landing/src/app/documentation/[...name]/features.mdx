@@ -10,7 +10,7 @@ Schedule background tasks with `#[vespera::cron]`. Jobs are auto-discovered like
 
 ```toml
 [dependencies]
-vespera = { version = "0.8", features = ["cron"] }
+vespera = { version = "0.9", features = ["cron"] }
 ```
 
 `cron` pulls in croner 5, which has no proc-macro dependencies (no `derive_builder`, no second `syn`), so it adds little to clean builds.
@@ -59,7 +59,7 @@ All times are **UTC** unless a job names an IANA time zone with `tz`. Time zones
 
 ```toml
 [dependencies]
-vespera = { version = "0.8", features = ["cron", "cron-tz"] }
+vespera = { version = "0.9", features = ["cron", "cron-tz"] }
 ```
 
 ```rust
