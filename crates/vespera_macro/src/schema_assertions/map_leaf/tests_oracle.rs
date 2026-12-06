@@ -1,0 +1,732 @@
+//! The rustc oracle: a differential test of `map_leaf` against rustc itself (test-only).
+//!
+//! The generator (`tests_oracle/gen.rs`) makes random module layouts around one
+//! `Map` / `JsonValue` field, each under a `#[derive(Schema)]`-shaped struct. Per case:
+//!
+//! - **vespera**: the same classifiers the derive runs for that field (the leaf
+//!   push of `schema_assertions`, the inherited-name refusal, the exemption rules),
+//!   fed the batch file's real bindings: `Exempt`, `Asserted`, `Plain` (neither
+//!   exempt nor asserted: the type conversion documents it) or `Refused`.
+//! - **rustc**: the batch is type-checked once per build (`--cfg test` on and off)
+//!   against fake `serde_json` / `sea_orm` crates, with a probe that requires the
+//!   field to be serde_json's map or value. The probe's `E0308` means `Other`, no
+//!   error means `Serde`, any other error in the case means `Invalid` (no constraint).
+//!   A build where the derive is `#[cfg]`-gated out is skipped.
+//!
+//! Rules (owner decision: never silently wrong): an `Exempt` case must be `Serde`
+//! and a `Plain` one `Other` in every build where the derive exists, or rustc
+//! rejects the case. A `Refused` case that rustc accepts with one meaning in every
+//! build is an over-refusal. An `Asserted` case that rustc accepts as `Serde` fails
+//! to compile (loud, counted as an over-refusal). Disagreements are minimised by
+//! greedy node deletion, one rustc batch per round.
+//!
+//! Runtime: `VESPERA_ORACLE_CASES` (default [`DEFAULT_CASES`]), `VESPERA_ORACLE_SEED`
+//! (decimal or `0x` hex), `VESPERA_ORACLE_SKIP=1` (skip; without it a missing rustc
+//! fails the test). `RUSTC` names the compiler, else `rustc` on `PATH`. `VESPERA_ORACLE_NO_KNOWN=1`
+//! lists every silent disagreement (the [`KNOWN`] ones too); `VESPERA_ORACLE_KEEP=1` keeps the
+//! scratch batches of a failed run for inspection.
+//!
+//! The first hunts (seeds 1-3, 5000 cases each) found four root causes, each a [`KNOWN`]
+//! entry with its reason: a crate-rooted or SeaORM glob read as bare `Map` / `JsonValue`,
+//! and two shapes of a cfg-gated or glob-shadowed serde_json alias beside a std alias.
+
+mod generate;
+mod rustc;
+
+use std::cell::{Cell, LazyCell};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use proc_macro2::Span;
+use syn::Type;
+
+use super::inherited::InheritedNames;
+use super::use_tree::module_of;
+use super::{
+    AliasReader, BareImports, CrateAliasImport, DeriveSite, bare_names_at, drop_generic_aliases,
+    expand_std_aliases, is_serde_json_map_leaf, memoized_collector, through_crate_alias,
+};
+use crate::schema_assertions::{
+    is_bare_json_value_leaf, is_serde_json_value_leaf, push_inherited_errors, push_leaf_assertions,
+};
+use generate::{Case, CaseLines, Rng};
+use rustc::{ErrorAt, Fakes};
+
+/// The cases of a default run (about 20 s on a laptop-class machine).
+const DEFAULT_CASES: usize = 2500;
+/// The seed of a default run.
+const DEFAULT_SEED: u64 = 0x5EED_0A1E;
+/// Cases per rustc batch.
+const BATCH: usize = 150;
+/// Representatives minimised per finding key.
+const PER_KEY: usize = 40;
+
+/// A disagreement the test accepts (its owner fix is pending). It matches a finding
+/// `key` whose minimised source contains `needle`.
+struct Known {
+    key: &'static str,
+    needle: &'static str,
+    #[allow(dead_code, reason = "documents why the disagreement is accepted")]
+    reason: &'static str,
+}
+
+/// The accepted disagreements (the owner fixes them next and empties this list). Each
+/// entry names a finding key and a needle of the minimised source; the reason is the
+/// root cause found by the hunt (see `tests_oracle` docs).
+const KNOWN: &[Known] = &[
+    Known {
+        key: "exempt-but-other@test",
+        needle: "use crate::models::*;",
+        reason: "a crate-rooted glob is lenient (`lenient_glob_only`): a bare Map / JsonValue it may bind is read as serde_json's, though the glob's module declares its own",
+    },
+    Known {
+        key: "exempt-but-other@not test",
+        needle: "use crate::models::*;",
+        reason: "as above, in the build without `test`",
+    },
+    Known {
+        key: "exempt-but-other@test",
+        needle: "use sea_orm::*;",
+        reason: "a SeaORM glob in the derive's own module is lenient and hides the inherited `crate::models::Map as Map` that `use super::*` brings in (the inherited refusal is not reached)",
+    },
+    Known {
+        key: "exempt-but-other@not test",
+        needle: "use sea_orm::*;",
+        reason: "as above, in the build without `test`",
+    },
+    Known {
+        key: "plain-but-serde@test",
+        needle: "use serde_json::Map as M;",
+        reason: "a cfg-gated `use serde_json::Map as M;` beside a std alias of `M`: the std alias is expanded, so the serde_json map is documented as the std type (Plain)",
+    },
+    Known {
+        key: "plain-but-serde@not test",
+        needle: "use serde_json::Map as M;",
+        reason: "as above, in the build without `test`",
+    },
+    Known {
+        key: "plain-but-serde@test",
+        needle: "use serde_json::*;",
+        reason: "a serde_json glob in a fn body shadows the module's std alias `Map`, which is still expanded (Plain)",
+    },
+    Known {
+        key: "plain-but-serde@not test",
+        needle: "use serde_json::*;",
+        reason: "as above, in the build without `test`",
+    },
+];
+
+/// vespera's answer for one field of one derive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Exempt as serde_json's map / value (documented as a bare JSON object or value).
+    Exempt,
+    /// Not exempt, and asserted as a custom type (`T: Schema`).
+    Asserted,
+    /// Not exempt and not asserted: the conversion documents the real type.
+    Plain,
+    /// Refused with a compile error (an inherited name).
+    Refused,
+}
+
+/// rustc's answer for one field in one build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Rv {
+    Serde,
+    Other,
+    /// Rejected: the first errors, for the report.
+    Invalid(String),
+}
+
+/// The two builds: the label and whether `test` is set.
+const BUILDS: [(&str, bool); 2] = [("test", true), ("not test", false)];
+
+/// vespera's verdict and rustc's per-build answers for one case.
+#[derive(Clone, Debug)]
+struct CaseReport {
+    verdict: Verdict,
+    /// Per build (see [`BUILDS`]); `None` where the derive is `#[cfg]`-gated out.
+    builds: [Option<Rv>; 2],
+}
+
+/// One finding of a case: a `key` such as `exempt-but-other@test`, and whether it is
+/// a silent disagreement (the others are loud or over-refusals).
+#[derive(Clone, Debug)]
+struct Finding {
+    key: String,
+    silent: bool,
+}
+
+/// vespera's verdict for the field `ty` of the derive `name` in `path`: the same
+/// steps as `emit_field_assertions` / `push_leaf_assertions`, with the file's
+/// bindings read from `path` (the macro reads them from its call-site file).
+fn vespera_verdict(path: &Path, name: &str, ty: &Type, is_map: bool) -> Verdict {
+    let site = DeriveSite::named(name);
+    let generics: HashSet<String> = HashSet::new();
+    let bare: BareImports = {
+        let (file, site) = (path.to_path_buf(), site.clone());
+        LazyCell::new(Box::new(move || bare_names_at(Some(&file), Some(&site))))
+    };
+    let aliases: CrateAliasImport = {
+        let (file, site, generics) = (path.to_path_buf(), site.clone(), generics.clone());
+        LazyCell::new(Box::new(move || {
+            let collector = memoized_collector(Some(&file));
+            let scopes = collector.scopes_of(&site);
+            drop_generic_aliases(collector.crate_aliases(scopes.as_deref()), &generics)
+        }) as AliasReader)
+    };
+    // The derive's inherited names, read as `call_site_inherited` reads them.
+    let inherited: InheritedNames = {
+        let (file, site) = (path.to_path_buf(), site.clone());
+        LazyCell::new(Box::new(move || {
+            let collector = memoized_collector(Some(&file));
+            let scopes = collector.scopes_of(&site).unwrap_or_default();
+            scopes.last().map_or_else(Vec::new, |deepest| {
+                collector
+                    .inherited_aliases(module_of(deepest))
+                    .into_iter()
+                    .chain(collector.undecided_glob_names(&scopes))
+                    .collect()
+            })
+        }))
+    };
+    let mut blocks = Vec::new();
+    if push_inherited_errors(ty, &generics, &inherited, &mut blocks) {
+        return Verdict::Refused;
+    }
+    push_leaf_assertions(
+        ty,
+        Span::call_site(),
+        &generics,
+        &bare,
+        &aliases,
+        &mut blocks,
+    );
+    let expanded = expand_std_aliases(ty, &aliases);
+    let resolved = through_crate_alias(&expanded, &aliases);
+    let exempt = if is_map {
+        is_serde_json_map_leaf(&resolved, &bare)
+    } else {
+        is_serde_json_value_leaf(&resolved) || is_bare_json_value_leaf(&resolved, &bare)
+    };
+    if exempt {
+        Verdict::Exempt
+    } else if blocks.is_empty() {
+        Verdict::Plain
+    } else {
+        Verdict::Asserted
+    }
+}
+
+/// rustc's answer for one case in one build: `Other` when the only error of the case
+/// is the probe's `E0308`, `Serde` when it has no error, `Invalid` otherwise.
+fn judge(errors: &[ErrorAt], lines: &CaseLines) -> Rv {
+    let inside: Vec<&ErrorAt> = errors
+        .iter()
+        .filter(|error| (lines.first..=lines.last).contains(&error.line))
+        .collect();
+    if inside.is_empty() {
+        return Rv::Serde;
+    }
+    if inside
+        .iter()
+        .all(|error| error.line == lines.probe && error.code.as_deref() == Some("E0308"))
+    {
+        return Rv::Other;
+    }
+    Rv::Invalid(
+        inside
+            .iter()
+            .map(|error| {
+                format!(
+                    "{} line {}: {}",
+                    error.code.as_deref().unwrap_or("-"),
+                    error.line,
+                    error.message
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// The findings of one case (see [`Finding`]).
+fn findings(report: &CaseReport) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (slot, (label, _)) in BUILDS.iter().enumerate() {
+        let key = match (report.verdict, &report.builds[slot]) {
+            (Verdict::Exempt, Some(Rv::Other)) => Some((format!("exempt-but-other@{label}"), true)),
+            (Verdict::Plain, Some(Rv::Serde)) => Some((format!("plain-but-serde@{label}"), true)),
+            (Verdict::Asserted, Some(Rv::Serde)) => {
+                Some((format!("asserted-but-serde@{label}"), false))
+            }
+            _ => None,
+        };
+        if let Some((key, silent)) = key {
+            out.push(Finding { key, silent });
+        }
+    }
+    if report.verdict == Verdict::Refused {
+        let present: Vec<&Rv> = report.builds.iter().flatten().collect();
+        if !present.is_empty() && present.iter().all(|rv| **rv == Rv::Serde) {
+            out.push(Finding {
+                key: "over-refused-serde".to_owned(),
+                silent: false,
+            });
+        } else if !present.is_empty() && present.iter().all(|rv| **rv == Rv::Other) {
+            out.push(Finding {
+                key: "over-refused-other".to_owned(),
+                silent: false,
+            });
+        }
+    }
+    out
+}
+
+/// The run's counts.
+#[derive(Default)]
+struct Stats {
+    cases: usize,
+    invalid_builds: usize,
+    exempt: usize,
+    asserted: usize,
+    plain: usize,
+    refused: usize,
+    /// Cases a refusal of which rustc accepts one meaning in every build.
+    over_refused: usize,
+    /// Cases asserted as a custom type that rustc accepts as serde_json's (a compile error).
+    loud: usize,
+    /// Cases with a silent disagreement in some build.
+    silent: usize,
+}
+
+impl Stats {
+    fn tally(&mut self, report: &CaseReport) {
+        self.cases += 1;
+        self.invalid_builds += report
+            .builds
+            .iter()
+            .flatten()
+            .filter(|rv| matches!(rv, Rv::Invalid(_)))
+            .count();
+        match report.verdict {
+            Verdict::Exempt => self.exempt += 1,
+            Verdict::Asserted => self.asserted += 1,
+            Verdict::Plain => self.plain += 1,
+            Verdict::Refused => self.refused += 1,
+        }
+        let found = findings(report);
+        if found.iter().any(|f| f.silent) {
+            self.silent += 1;
+        }
+        if found
+            .iter()
+            .any(|f| !f.silent && f.key.starts_with("over-refused"))
+        {
+            self.over_refused += 1;
+        }
+        if found
+            .iter()
+            .any(|f| !f.silent && !f.key.starts_with("over-refused"))
+        {
+            self.loud += 1;
+        }
+    }
+}
+
+/// One disagreement, minimised.
+struct Disagreement {
+    key: String,
+    /// The minimised case as vespera sees it (with the derive attribute).
+    source: String,
+    report: CaseReport,
+}
+
+/// The shared state of one run: the compiler, the fake crates, and the scratch root.
+struct Oracle {
+    rustc: OsString,
+    fakes: Fakes,
+    root: PathBuf,
+    batches: Cell<usize>,
+}
+
+impl Drop for Oracle {
+    fn drop(&mut self) {
+        if std::env::var_os("VESPERA_ORACLE_KEEP").is_none() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// A fresh scratch directory of `oracle`.
+fn next_dir(oracle: &Oracle) -> Result<PathBuf, String> {
+    let number = oracle.batches.get();
+    oracle.batches.set(number + 1);
+    let dir = oracle.root.join(format!("batch-{number}"));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// The error codes that cannot hide other name errors. rustc stops reporting name
+/// errors once an import fails (`E0432`, `E0364`, ...), so a batch with any other
+/// error is not judged as a whole (see [`judge_build`]).
+const TRUSTED: &[&str] = &["E0308", "E0425", "E0412"];
+
+fn in_case(error: &ErrorAt, lines: &CaseLines) -> bool {
+    (lines.first..=lines.last).contains(&error.line)
+}
+
+fn is_trusted(error: &ErrorAt) -> bool {
+    error
+        .code
+        .as_deref()
+        .is_some_and(|code| TRUSTED.contains(&code))
+}
+
+/// Fails unless the sentinel error is among `errors`: then rustc type-checked the batch.
+fn require_sentinel(errors: &[ErrorAt], dir: &Path) -> Result<(), String> {
+    if errors
+        .iter()
+        .any(|e| e.line == generate::SENTINEL_LINE && e.code.as_deref() == Some("E0308"))
+    {
+        return Ok(());
+    }
+    let summary: Vec<String> = errors
+        .iter()
+        .map(|e| format!("{:?} line {}: {}", e.code, e.line, e.message))
+        .collect();
+    Err(format!(
+        "rustc did not type-check a batch (its sentinel error is missing; kept in {}): {}",
+        dir.display(),
+        summary.join(" | ")
+    ))
+}
+
+/// rustc's answer for each of `indices` (cases of `cases`) in one build.
+///
+/// The cases are type-checked together. When every error of the batch is a trusted
+/// one, each case is judged from it. Otherwise the cases with an untrusted error are
+/// judged apart (recursively, one by one when all of them are), and the rest are
+/// checked again without them: rustc's suppression of name errors after a failed
+/// import is then no longer able to hide a result.
+fn judge_build(
+    oracle: &Oracle,
+    cases: &[Case],
+    mut pending: Vec<usize>,
+    test_build: bool,
+) -> Result<BTreeMap<usize, Rv>, String> {
+    let mut results = BTreeMap::new();
+    while !pending.is_empty() {
+        let subset: Vec<Case> = pending.iter().map(|&index| cases[index].clone()).collect();
+        let (text, spans) = generate::render_batch(&subset, false);
+        let dir = next_dir(oracle)?;
+        let src = dir.join("batch.rs");
+        fs::write(&src, text).map_err(|e| e.to_string())?;
+        let errors = rustc::compile(&oracle.rustc, &dir, &src, &oracle.fakes, test_build)?;
+        require_sentinel(&errors, &dir)?;
+        if let Some(stray) = errors.iter().find(|error| {
+            error.line != generate::SENTINEL_LINE
+                && !spans.iter().any(|lines| in_case(error, lines))
+        }) {
+            return Err(format!(
+                "rustc reported an error outside the cases (kept in {}): {}",
+                dir.display(),
+                stray.message
+            ));
+        }
+        let untrusted: Vec<usize> = pending
+            .iter()
+            .zip(&spans)
+            .filter(|(_, lines)| {
+                errors
+                    .iter()
+                    .any(|error| in_case(error, lines) && !is_trusted(error))
+            })
+            .map(|(&index, _)| index)
+            .collect();
+        if untrusted.is_empty() {
+            for (&index, lines) in pending.iter().zip(&spans) {
+                results.insert(index, judge(&errors, lines));
+            }
+            break;
+        }
+        if untrusted.len() == pending.len() {
+            for &index in &pending {
+                let alone = judge_alone(oracle, &cases[index], test_build)?;
+                results.insert(index, alone);
+            }
+            break;
+        }
+        results.extend(judge_build(oracle, cases, untrusted.clone(), test_build)?);
+        pending.retain(|index| !untrusted.contains(index));
+    }
+    Ok(results)
+}
+
+/// rustc's answer for one case compiled on its own (no other case can hide an error).
+fn judge_alone(oracle: &Oracle, case: &Case, test_build: bool) -> Result<Rv, String> {
+    let (text, spans) = generate::render_batch(std::slice::from_ref(case), false);
+    let dir = next_dir(oracle)?;
+    let src = dir.join("batch.rs");
+    fs::write(&src, text).map_err(|e| e.to_string())?;
+    let errors = rustc::compile(&oracle.rustc, &dir, &src, &oracle.fakes, test_build)?;
+    require_sentinel(&errors, &dir)?;
+    Ok(judge(&errors, &spans[0]))
+}
+
+/// Checks `cases` and reports vespera's and rustc's verdicts for each.
+fn check_batch(oracle: &Oracle, cases: &[Case]) -> Result<Vec<CaseReport>, String> {
+    let dir = next_dir(oracle)?;
+    let (vespera_text, _) = generate::render_batch(cases, true);
+    let vespera_src = dir.join("vespera.rs");
+    fs::write(&vespera_src, vespera_text).map_err(|e| e.to_string())?;
+    let mut builds: Vec<[Option<Rv>; 2]> = vec![[None, None]; cases.len()];
+    for (slot, (_, test_build)) in BUILDS.iter().enumerate() {
+        let active: Vec<usize> = (0..cases.len())
+            .filter(|&index| cases[index].derive_active(*test_build))
+            .collect();
+        for (index, rv) in judge_build(oracle, cases, active, *test_build)? {
+            builds[index][slot] = Some(rv);
+        }
+    }
+    let mut reports = Vec::with_capacity(cases.len());
+    for (index, case) in cases.iter().enumerate() {
+        let ty: Type = syn::parse_str(case.field.ty())
+            .map_err(|e| format!("bad field type {}: {e}", case.field.ty()))?;
+        let verdict = vespera_verdict(
+            &vespera_src,
+            &format!("Page_{index}"),
+            &ty,
+            case.field.is_map(),
+        );
+        reports.push(CaseReport {
+            verdict,
+            builds: builds[index].clone(),
+        });
+    }
+    Ok(reports)
+}
+
+/// Greedy minimisation: while some single node deletion keeps `key`, take the first
+/// one. Each round checks every deletion in one batch.
+fn minimise(oracle: &Oracle, case: &Case, key: &str) -> Result<(Case, CaseReport), String> {
+    let mut current = case.clone();
+    let mut report = check_batch(oracle, std::slice::from_ref(&current))?.remove(0);
+    loop {
+        let mut paths = Vec::new();
+        generate::removal_paths(&current.root, &mut Vec::new(), &mut paths);
+        if paths.is_empty() {
+            break;
+        }
+        let candidates: Vec<Case> = paths
+            .iter()
+            .map(|path| {
+                let mut candidate = current.clone();
+                generate::remove_at(&mut candidate.root, path);
+                candidate
+            })
+            .collect();
+        let reports = check_batch(oracle, &candidates)?;
+        let hit = reports
+            .iter()
+            .position(|candidate| findings(candidate).iter().any(|f| f.key == key));
+        let Some(hit) = hit else {
+            break;
+        };
+        current = candidates[hit].clone();
+        report = reports[hit].clone();
+    }
+    Ok((current, report))
+}
+
+/// The whole run: generate, check in batches, tally, and minimise the representatives.
+struct Outcome {
+    stats: Stats,
+    /// Silent disagreements, one per distinct minimised source.
+    silent: Vec<Disagreement>,
+    /// A few minimised over-refusals per key.
+    over_refusals: Vec<Disagreement>,
+}
+
+fn hunt(seed: u64, count: usize) -> Result<Outcome, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let root = std::env::temp_dir().join(format!("vespera-oracle-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let fakes = rustc::build_fakes(&rustc, &root.join("fakes"))?;
+    let oracle = Oracle {
+        rustc,
+        fakes,
+        root,
+        batches: Cell::new(0),
+    };
+    let mut rng = Rng::new(seed);
+    let cases: Vec<Case> = (0..count).map(|_| generate::gen_case(&mut rng)).collect();
+    let mut stats = Stats::default();
+    let mut representatives: BTreeMap<String, Vec<(Case, CaseReport)>> = BTreeMap::new();
+    for chunk in cases.chunks(BATCH) {
+        let reports = check_batch(&oracle, chunk)?;
+        for (case, report) in chunk.iter().zip(reports) {
+            stats.tally(&report);
+            for finding in findings(&report) {
+                let reps = representatives.entry(finding.key).or_default();
+                if reps.len() < PER_KEY {
+                    reps.push((case.clone(), report.clone()));
+                }
+            }
+        }
+    }
+    let mut silent: Vec<Disagreement> = Vec::new();
+    let mut over_refusals: Vec<Disagreement> = Vec::new();
+    for (key, seen) in &representatives {
+        let is_silent = findings_silent(key);
+        for (case, _) in seen.iter().take(if is_silent { PER_KEY } else { 3 }) {
+            let (minimal, report) = minimise(&oracle, case, key)?;
+            let source = generate::render_case(&minimal, 0, true).join("\n");
+            let found = Disagreement {
+                key: key.clone(),
+                source,
+                report,
+            };
+            if is_silent {
+                if !silent.iter().any(|known| known.source == found.source) {
+                    silent.push(found);
+                }
+            } else if over_refusals.iter().filter(|o| o.key == *key).count() < 3
+                && !over_refusals
+                    .iter()
+                    .any(|known| known.source == found.source)
+            {
+                over_refusals.push(found);
+            }
+        }
+    }
+    Ok(Outcome {
+        stats,
+        silent,
+        over_refusals,
+    })
+}
+
+/// Whether a finding key is a silent disagreement (see [`Finding::silent`]).
+fn findings_silent(key: &str) -> bool {
+    key.starts_with("exempt-but-other") || key.starts_with("plain-but-serde")
+}
+
+fn is_known(found: &Disagreement) -> bool {
+    if std::env::var("VESPERA_ORACLE_NO_KNOWN").as_deref() == Ok("1") {
+        return false;
+    }
+    KNOWN
+        .iter()
+        .any(|known| known.key == found.key && found.source.contains(known.needle))
+}
+
+fn describe(found: &Disagreement) -> String {
+    format!(
+        "{} (verdict {:?}; rustc test-build {:?}, plain-build {:?})\n{}",
+        found.key,
+        found.report.verdict,
+        found.report.builds[0],
+        found.report.builds[1],
+        found.source
+    )
+}
+
+/// Reads an env var as a number (`0x` hex allowed); `None` when unset or unparsable.
+fn env_number(name: &str) -> Option<u64> {
+    let text = std::env::var(name).ok()?;
+    let text = text.trim();
+    text.strip_prefix("0x").map_or_else(
+        || text.parse().ok(),
+        |hex| u64::from_str_radix(hex, 16).ok(),
+    )
+}
+
+#[test]
+fn map_leaf_agrees_with_rustc_on_generated_cases() {
+    if std::env::var("VESPERA_ORACLE_SKIP").as_deref() == Ok("1") {
+        eprintln!("rustc oracle skipped (VESPERA_ORACLE_SKIP=1)");
+        return;
+    }
+    let count = env_number("VESPERA_ORACLE_CASES")
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_CASES);
+    let seed = env_number("VESPERA_ORACLE_SEED").unwrap_or(DEFAULT_SEED);
+    let outcome = match hunt(seed, count) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            panic!("the rustc oracle could not run: {error} (set VESPERA_ORACLE_SKIP=1 to skip)")
+        }
+    };
+    let stats = &outcome.stats;
+    println!(
+        "rustc oracle: seed {seed:#x}, {} cases, {} invalid builds; vespera exempt {}, asserted {}, plain {}, refused {}; over-refused cases {} (asserted-but-serde cases {}); cases with a silent disagreement {}",
+        stats.cases,
+        stats.invalid_builds,
+        stats.exempt,
+        stats.asserted,
+        stats.plain,
+        stats.refused,
+        stats.over_refused,
+        stats.loud,
+        stats.silent,
+    );
+    for found in &outcome.over_refusals {
+        println!("over-refusal {}", describe(found));
+    }
+    let new: Vec<&Disagreement> = outcome
+        .silent
+        .iter()
+        .filter(|found| !is_known(found))
+        .collect();
+    for found in &new {
+        println!("silent disagreement {}", describe(found));
+    }
+    assert!(
+        new.is_empty(),
+        "{} new silent disagreement(s) with rustc:\n{}",
+        new.len(),
+        new.iter()
+            .map(|found| describe(found))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+}
+
+#[test]
+fn both_renderings_of_a_batch_share_their_lines() {
+    let mut rng = Rng::new(DEFAULT_SEED);
+    let cases: Vec<Case> = (0..200).map(|_| generate::gen_case(&mut rng)).collect();
+    let (vespera, spans) = generate::render_batch(&cases, true);
+    let (rustc, rustc_spans) = generate::render_batch(&cases, false);
+    assert_eq!(vespera.lines().count(), rustc.lines().count());
+    assert_eq!(spans.len(), rustc_spans.len());
+    for (index, (lines, rustc_lines)) in spans.iter().zip(&rustc_spans).enumerate() {
+        assert_eq!(
+            (lines.first, lines.last, lines.probe),
+            (rustc_lines.first, rustc_lines.last, rustc_lines.probe)
+        );
+        assert!(
+            lines.probe > lines.first && lines.probe <= lines.last,
+            "case {index}"
+        );
+        let probe = vespera.lines().nth(lines.probe - 1).unwrap_or_default();
+        assert!(
+            probe.contains(&format!("fn __probe_{index}(")),
+            "case {index}: {probe}"
+        );
+        assert!(
+            !rustc
+                .lines()
+                .nth(lines.probe - 1)
+                .unwrap_or_default()
+                .contains("derive(Schema)")
+        );
+    }
+}
