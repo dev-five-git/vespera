@@ -1,0 +1,5 @@
+error: `M` here is bound by `#[cfg]`-gated bindings in the crate root that disagree in some builds: `use std::collections::BTreeMap as M` and `use vespera::serde_json::Map`; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg
+  --> tests/ui/schema_cfg_serde_alias_pair.rs:13:12
+   |
+13 |     pub m: M<String, u8>,
+   |            ^

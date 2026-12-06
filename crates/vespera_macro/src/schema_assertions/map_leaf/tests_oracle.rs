@@ -26,9 +26,9 @@
 //! lists every silent disagreement (the [`KNOWN`] ones too); `VESPERA_ORACLE_KEEP=1` keeps the
 //! scratch batches of a failed run for inspection.
 //!
-//! The first hunts (seeds 1-3, 5000 cases each) found four root causes, each a [`KNOWN`]
-//! entry with its reason: a crate-rooted or SeaORM glob read as bare `Map` / `JsonValue`,
-//! and two shapes of a cfg-gated or glob-shadowed serde_json alias beside a std alias.
+//! The first hunts (seeds 1-3, 5000 cases each) found four root causes (R111 fixed them;
+//! [`KNOWN`] is empty): a crate glob read as bare `Map` / `JsonValue`,
+//! a cfg-gated serde_json alias beside a std alias, and a serde_json glob that a fn body shadows a module alias with.
 
 mod generate;
 mod rustc;
@@ -73,51 +73,12 @@ struct Known {
     reason: &'static str,
 }
 
-/// The accepted disagreements (the owner fixes them next and empties this list). Each
-/// entry names a finding key and a needle of the minimised source; the reason is the
-/// root cause found by the hunt (see `tests_oracle` docs).
-const KNOWN: &[Known] = &[
-    Known {
-        key: "exempt-but-other@test",
-        needle: "use crate::models::*;",
-        reason: "a crate-rooted glob is lenient (`lenient_glob_only`): a bare Map / JsonValue it may bind is read as serde_json's, though the glob's module declares its own",
-    },
-    Known {
-        key: "exempt-but-other@not test",
-        needle: "use crate::models::*;",
-        reason: "as above, in the build without `test`",
-    },
-    Known {
-        key: "exempt-but-other@test",
-        needle: "use sea_orm::*;",
-        reason: "a SeaORM glob in the derive's own module is lenient and hides the inherited `crate::models::Map as Map` that `use super::*` brings in (the inherited refusal is not reached)",
-    },
-    Known {
-        key: "exempt-but-other@not test",
-        needle: "use sea_orm::*;",
-        reason: "as above, in the build without `test`",
-    },
-    Known {
-        key: "plain-but-serde@test",
-        needle: "use serde_json::Map as M;",
-        reason: "a cfg-gated `use serde_json::Map as M;` beside a std alias of `M`: the std alias is expanded, so the serde_json map is documented as the std type (Plain)",
-    },
-    Known {
-        key: "plain-but-serde@not test",
-        needle: "use serde_json::Map as M;",
-        reason: "as above, in the build without `test`",
-    },
-    Known {
-        key: "plain-but-serde@test",
-        needle: "use serde_json::*;",
-        reason: "a serde_json glob in a fn body shadows the module's std alias `Map`, which is still expanded (Plain)",
-    },
-    Known {
-        key: "plain-but-serde@not test",
-        needle: "use serde_json::*;",
-        reason: "as above, in the build without `test`",
-    },
-];
+/// The accepted disagreements. Empty since R111: the four root causes of the first hunts
+/// (a crate glob read as serde_json's, a cfg-gated serde rename beside a std alias, a serde glob
+/// in a fn body over a module alias, a SeaORM glob over an inherited `Map`) are fixed, so the
+/// oracle accepts no disagreement. A new silent shape is added here only with its owner fix
+/// pending, and removed again when that fix lands.
+const KNOWN: &[Known] = &[];
 
 /// vespera's answer for one field of one derive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

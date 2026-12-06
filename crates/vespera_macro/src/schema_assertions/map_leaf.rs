@@ -544,6 +544,10 @@ struct UseCollector {
     declared: Vec<Declared>,
     /// The names bound under an undecided `#[cfg]` (see [`GatedName`]).
     gated: Vec<GatedName>,
+    /// The inline modules (`mod m { .. }`, at any depth) whose body this file holds: a
+    /// glob of one is followed (see `UseCollector::followed`); an out-of-line `mod m;` is
+    /// not, its body lives in another file.
+    inline_modules: Vec<Vec<String>>,
 }
 
 impl UseCollector {
@@ -678,6 +682,9 @@ impl<'ast> Visit<'ast> for UseCollector {
         let outer = self.scope.len();
         if let syn::Item::Mod(item) = item {
             self.scope.push(item.ident.to_string());
+            if item.content.is_some() {
+                self.inline_modules.push(self.scope.clone());
+            }
         }
         syn::visit::visit_item(self, item);
         self.scope.truncate(outer);
@@ -790,9 +797,13 @@ mod tests;
 #[cfg(test)]
 mod tests_block;
 #[cfg(test)]
+mod tests_followed;
+#[cfg(test)]
 mod tests_glob_order;
 #[cfg(test)]
 mod tests_oracle;
+#[cfg(test)]
+mod tests_refusal;
 #[cfg(test)]
 mod tests_scope;
 #[cfg(test)]

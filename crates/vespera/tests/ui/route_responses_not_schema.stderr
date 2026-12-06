@@ -1,14 +1,16 @@
-error[E0277]: the trait bound `NotFound: vespera::Schema` is not satisfied
+error[E0277]: `NotFound` does not implement `vespera::Schema`
  --> tests/ui/route_responses_not_schema.rs:9:42
   |
 9 | #[vespera::route(get, responses = [(404, NotFound)])]
-  |                                          ^^^^^^^^ unsatisfied trait bound
+  |                                          ^^^^^^^^ this type has no `Schema` impl
   |
 help: the trait `vespera::Schema` is not implemented for `NotFound`
  --> tests/ui/route_responses_not_schema.rs:5:1
   |
 5 | pub struct NotFound {
   | ^^^^^^^^^^^^^^^^^^^
+  = note: `#[derive(Schema)]` on a struct or enum gives it one
+  = note: a `serde_json::Map` / `serde_json::Value` / SeaORM `JsonValue` is a JSON object or value only when written by its full path (`serde_json::Map<String, T>`, `serde_json::Value`, `sea_orm::JsonValue`) or imported under its own name; a renamed import (`use serde_json::Map as M;`) or a glob of a module vespera cannot read is asserted, so write the full path instead
 note: required by a bound in `__vespera_assert_schema`
  --> tests/ui/route_responses_not_schema.rs:9:42
   |
