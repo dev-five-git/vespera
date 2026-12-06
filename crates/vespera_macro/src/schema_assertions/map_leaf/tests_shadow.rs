@@ -271,6 +271,7 @@ fn a_cfg_gated_inherited_name_is_refused_with_the_cfg_message() {
         target: "serde_json::Map".to_owned(),
         gated: true,
         pair: false,
+        decider: false,
     };
     let errors = inherited_errors(&ty, &HashSet::new(), &[gated]);
     assert_eq!(errors.len(), 1);
@@ -280,7 +281,7 @@ fn a_cfg_gated_inherited_name_is_refused_with_the_cfg_message() {
         "{message}"
     );
     assert!(
-        message.contains("(`serde_json::Map`) or drop the cfg"),
+        message.contains("write the full path of the type you mean, or remove the cfg"),
         "{message}"
     );
 }
@@ -369,6 +370,7 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
         target: "serde_json::Map".to_owned(),
         gated: true,
         pair: true,
+        decider: false,
     };
     let errors = inherited_errors(&ty, &HashSet::new(), &[pair]);
     assert_eq!(errors.len(), 1);
@@ -382,8 +384,124 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
         "{message}"
     );
     assert!(
-        message.contains("(`serde_json::Map`) or drop the cfg"),
+        message.contains("write the full path of the type you mean, or remove the cfg"),
         "{message}"
     );
     assert!(!message.contains("glob-imported"), "{message}");
+}
+
+/// R108-SCOPE-1, R108-SCOPE-2: the derive's bare name is refused when the binding or item
+/// that decides it is `#[cfg]`-gated and a build without it reads the name differently.
+/// The derive's scopes are its module and the blocks in it (as `chain` builds them), and
+/// the enclosing modules' bindings are read through them. A gated exempt decider beside
+/// an exempt glob or a gated exempt twin means the same in every build, so it is not
+/// refused; a gated decider beside a crate binding of an enclosing module is.
+#[rstest::rstest]
+#[case::gated_serde_map_beside_an_enclosing_crate_map(
+    "mod api { use crate::models::Map; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
+    &["Map"]
+)]
+#[case::gated_serde_map_beside_an_enclosing_serde_glob(
+    "mod api { use serde_json::*; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_serde_map_beside_an_enclosing_crate_glob(
+    "mod api { use crate::models::*; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
+    &["Map"]
+)]
+#[case::two_gated_serde_maps_in_the_decider_scope(
+    "mod api { pub mod page { #[cfg(test)] use serde_json::Map; #[cfg(not(test))] use serde_json::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_crate_map_with_no_other_binding(
+    "mod api { pub mod page { #[cfg(test)] use crate::models::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_item_beside_an_enclosing_serde_glob(
+    "mod api { use serde_json::*; pub mod page { #[cfg(test)] pub struct Map; } }",
+    &["api::page"],
+    &["Map"]
+)]
+#[case::gated_item_with_no_other_binding(
+    "mod api { pub mod page { #[cfg(test)] pub struct Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_sea_orm_json_value_beside_an_enclosing_crate_import(
+    "mod api { use crate::models::JsonValue; pub mod page { #[cfg(test)] use sea_orm::JsonValue; } }",
+    &["api::page"],
+    &["JsonValue"]
+)]
+#[case::ungated_decider_past_a_gated_serde_map(
+    "mod api { use crate::models::Map; pub mod page { use serde_json::Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::gated_serde_map_in_a_block_past_a_module_crate_import(
+    "mod api { use crate::models::Map; pub fn f() { #[cfg(test)] use serde_json::Map; } }",
+    &["api", "api::{block 1}"],
+    &["Map"]
+)]
+#[case::block_glob_blocks_an_enclosing_serde_map(
+    "mod api { #[cfg(test)] use serde_json::Map; pub fn f() { use serde_json::*; } }",
+    &["api", "api::{block 1}"],
+    &[]
+)]
+#[case::ungated_rename_beside_a_gated_crate_map(
+    "mod api { pub mod page { #[cfg(test)] use crate::models::Map; use crate::x::Map as Map; } }",
+    &["api::page"],
+    &[]
+)]
+#[case::block_pair_past_a_module_serde_glob(
+    "mod api { use serde_json::*; pub fn f() { #[cfg(test)] use serde_json::Map; use crate::models::Map; } }",
+    &["api", "api::{block 1}"],
+    &["Map"]
+)]
+fn a_gated_decider_is_refused_when_a_build_without_it_reads_the_name_differently(
+    #[case] src: &str,
+    #[case] scopes: &[&str],
+    #[case] names: &[&str],
+) {
+    let collector = collected(src);
+    let scopes: Vec<Vec<String>> = scopes
+        .iter()
+        .map(|scope| scope.split("::").map(str::to_owned).collect())
+        .collect();
+    let found: Vec<String> = collector
+        .undecided_glob_names(&scopes)
+        .into_iter()
+        .map(|name| name.name)
+        .collect();
+    assert_eq!(found, names, "{src}");
+}
+
+/// The decider refusal names the gated binding as written and says a build without it
+/// reads the name differently, with the neutral full-path-or-remove-cfg fix (R108-SCOPE-4).
+#[test]
+fn a_gated_decider_is_refused_with_the_decider_message() {
+    let collector = collected(
+        "mod api { use crate::models::Map; pub mod page { #[cfg(test)] use serde_json::Map; } }",
+    );
+    let found = collector.undecided_glob_names(&[vec!["api".to_owned(), "page".to_owned()]]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].decider && !found[0].pair, "decider flags");
+    assert_eq!(found[0].import, "`use serde_json::Map`");
+    let ty: syn::Type = syn::parse_str("Map<String, u8>").expect("type");
+    let errors = inherited_errors(&ty, &HashSet::new(), &found);
+    assert_eq!(errors.len(), 1);
+    let message = errors[0].to_string();
+    assert!(
+        message.contains("bound by the `#[cfg]`-gated `use serde_json::Map` in module `api::page`, and a build without it reads the name differently"),
+        "{message}"
+    );
+    assert!(
+        message.contains("write the full path of the type you mean, or remove the cfg"),
+        "{message}"
+    );
+    assert!(!message.contains("(`"), "{message}");
 }

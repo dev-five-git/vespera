@@ -11,8 +11,11 @@ use syn::Type;
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 
+use super::scoped::{
+    explicit_names, is_json_value_import, is_serde_map, sea_orm_glob, serde_json_glob,
+};
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
-use super::{Binding, DeriveSite, UseCollector, memoized_collector};
+use super::{Binding, Declared, DeriveSite, UseCollector, memoized_collector};
 
 /// One binding or item of a name a `#[cfg]` pair is read from (see
 /// [`UseCollector::undecided_pair`]).
@@ -44,6 +47,10 @@ pub(in crate::schema_assertions) struct InheritedName {
     /// that disagree (a serde_json / SeaORM one and a crate one) rather than by a glob
     /// (R106-MLF-1): `import` is the crate one and `target` the serde_json / SeaORM path.
     pub(super) pair: bool,
+    /// Whether the gated name is decided by a gated binding or item that a build without
+    /// it reads differently (R108-SCOPE-1): `import` is that binding (or the item
+    /// `name`) and `target` its full path, empty for an item.
+    pub(super) decider: bool,
 }
 
 /// The lazy [`InheritedName`]s of the derive of `site` (read on first use, like
@@ -117,42 +124,171 @@ impl UseCollector {
     /// `Map` a serde_json glob binds, or a bare `JsonValue` a SeaORM glob binds, when
     /// every binding of that name the derive sees is `#[cfg]`-gated and one of them is
     /// not serde_json's own. With no such glob, the same holds for the bindings of the
-    /// name that disagree (see [`Self::undecided_pair`]). vespera does not evaluate the
-    /// cfg, so the field is refused.
+    /// name that disagree (see [`Self::undecided_pair`]), and for the binding that
+    /// decides the name when a build without it reads the name differently
+    /// (see [`Self::undecided_decider`]).
     pub(super) fn undecided_glob_names(&self, scopes: &[Vec<String>]) -> Vec<InheritedName> {
-        [("Map", "serde_json"), ("JsonValue", "sea_orm")]
-            .into_iter()
-            .filter_map(|(name, krate)| {
-                let glob =
-                    self.visible_bindings(Some(scopes))
-                        .find_map(|(path, binding, glob_scope)| {
-                            (matches!(binding, Binding::Glob)
-                                && !crate_rooted(path)
-                                && !is_ancestor_glob(glob_scope, path)
-                                && path.iter().any(|segment| segment == krate))
-                            .then_some(path)
-                        });
-                let (import, target, pair) = if let Some(glob) = glob {
-                    let shadow = self.undecided_shadow(scopes, name)?;
-                    (
-                        shadow.written.clone(),
-                        format!("{}::{name}", glob.join("::")),
-                        false,
-                    )
-                } else {
-                    let (import, target) = self.undecided_pair(scopes, name)?;
-                    (import, target, true)
-                };
-                Some(InheritedName {
-                    name: name.to_owned(),
-                    module: module_of(scopes.last()?).to_vec(),
-                    import,
-                    target,
-                    gated: true,
-                    pair,
-                })
+        let serde = self.serde_crate_names(Some(scopes));
+        let map = self.undecided_name(
+            scopes,
+            "Map",
+            |path, binding| is_serde_map(path, binding, &serde),
+            serde_json_glob,
+        );
+        let json_value =
+            self.undecided_name(scopes, "JsonValue", is_json_value_import, sea_orm_glob);
+        map.into_iter().chain(json_value).collect()
+    }
+
+    /// The undecided [`InheritedName`] of the bare `name` the derive's `scopes` see, if
+    /// any. `explicit` tells whether an explicit binding is the exempt one (serde_json's
+    /// / SeaORM's) and `glob` whether a glob brings the exempt one. Tried in order: the
+    /// glob route (a gated shadow of an exempt glob), the pair route, then the decider
+    /// route. A glob route whose shadow is absent falls through to the others
+    /// (R108-SCOPE-2: it used to end the name there).
+    fn undecided_name(
+        &self,
+        scopes: &[Vec<String>],
+        name: &str,
+        explicit: impl Fn(&[String], &Binding) -> bool,
+        glob: impl Fn(&[String]) -> bool,
+    ) -> Option<InheritedName> {
+        let glob_path =
+            self.visible_bindings(Some(scopes))
+                .find_map(|(path, binding, glob_scope)| {
+                    (matches!(binding, Binding::Glob)
+                        && !is_ancestor_glob(glob_scope, path)
+                        && glob(path))
+                    .then_some(path)
+                });
+        let shadow = glob_path.and_then(|glob| {
+            self.undecided_shadow(scopes, name).map(|shadow| {
+                (
+                    shadow.written.clone(),
+                    format!("{}::{name}", glob.join("::")),
+                )
             })
-            .collect()
+        });
+        let (import, target, pair, decider) = if let Some((import, target)) = shadow {
+            (import, target, false, false)
+        } else if let Some((import, target)) = self.undecided_pair(scopes, name) {
+            (import, target, true, false)
+        } else {
+            let (import, target) = self.undecided_decider(scopes, name, &explicit, &glob)?;
+            (import, target, false, true)
+        };
+        Some(InheritedName {
+            name: name.to_owned(),
+            module: module_of(scopes.last()?).to_vec(),
+            import,
+            target,
+            gated: true,
+            pair,
+            decider,
+        })
+    }
+
+    /// The decider route (R108-SCOPE-1): the binding or item that decides the bare
+    /// `name` in the derive's innermost scope (read as [`Self::decide`] reads it: the
+    /// first explicit binding, else an item, and a scope's globs block the outer ones)
+    /// is `#[cfg]`-gated and undecided, and a build that drops it reads the name
+    /// differently: some other binding, item or glob of the name the derive sees (in its
+    /// scopes or an enclosing module) is exempt (serde_json's / SeaORM's) where the decider
+    /// is not, or the reverse (see [`Self::differs_in_some_build`]). Returns the decider as
+    /// written and its full path (empty for an item).
+    fn undecided_decider(
+        &self,
+        scopes: &[Vec<String>],
+        name: &str,
+        explicit: &impl Fn(&[String], &Binding) -> bool,
+        glob: &impl Fn(&[String]) -> bool,
+    ) -> Option<(String, String)> {
+        for scope in scopes.iter().rev() {
+            let Some(member) = self.name_members(scope, name).into_iter().next() else {
+                // A scope whose globs do not bind the name blocks the outer scopes.
+                let blocks = self.bindings.iter().any(|(path, binding, binding_scope)| {
+                    binding_scope == scope
+                        && matches!(binding, Binding::Glob)
+                        && !is_ancestor_glob(scope, path)
+                });
+                if blocks {
+                    return None;
+                }
+                continue;
+            };
+            if !member.gated {
+                return None;
+            }
+            let exempt = self
+                .bindings
+                .iter()
+                .find(|(_, binding, binding_scope)| {
+                    binding_scope == scope
+                        && explicit_names(binding).is_some_and(|(bound, _)| bound == name)
+                })
+                .is_some_and(|(path, binding, _)| explicit(path, binding));
+            return self
+                .differs_in_some_build(scopes, name, exempt, explicit, glob)
+                .then_some((member.written, member.target));
+        }
+        None
+    }
+
+    /// Whether some binding, item or glob of `name` the derive's innermost scope sees
+    /// (its own scope, or an enclosing one) is exempt differently from `exempt`, the
+    /// decider's own exemption. An explicit binding or an item beats a glob of the same
+    /// name, so the globs count only when no ungated explicit binding or item of the
+    /// name is visible.
+    fn differs_in_some_build(
+        &self,
+        scopes: &[Vec<String>],
+        name: &str,
+        exempt: bool,
+        explicit: &impl Fn(&[String], &Binding) -> bool,
+        glob: &impl Fn(&[String]) -> bool,
+    ) -> bool {
+        let enclosing = |scope: &[String]| {
+            scopes.last().is_some_and(|innermost| {
+                (0..=innermost.len()).any(|len| innermost[..len] == *scope)
+            })
+        };
+        let bound: Vec<&(Vec<String>, Binding, Vec<String>)> = self
+            .bindings
+            .iter()
+            .filter(|(_, binding, scope)| {
+                enclosing(scope.as_slice())
+                    && explicit_names(binding).is_some_and(|(bound, _)| bound == name)
+            })
+            .collect();
+        let items: Vec<&Declared> = self
+            .declared
+            .iter()
+            .filter(|item| enclosing(item.scope.as_slice()) && item.name == name)
+            .collect();
+        let ungated_shadow = bound.iter().any(|(path, binding, scope)| {
+            !self.is_gated(scope, name, &binding_target(path, binding))
+        }) || items
+            .iter()
+            .any(|item| !self.is_gated(&item.scope, name, ""));
+        let explicit_exempt = bound
+            .iter()
+            .map(|(path, binding, _)| explicit(path, binding));
+        let item_exempt = items.iter().map(|_| false);
+        let glob_exempt: Vec<bool> = if ungated_shadow {
+            Vec::new()
+        } else {
+            self.bindings
+                .iter()
+                .filter(|(_, binding, scope)| {
+                    enclosing(scope.as_slice()) && matches!(binding, Binding::Glob)
+                })
+                .map(|(path, _, _)| glob(path))
+                .collect()
+        };
+        explicit_exempt
+            .chain(item_exempt)
+            .chain(glob_exempt)
+            .any(|other| other != exempt)
     }
 
     /// The pair route of [`Self::undecided_glob_names`] (R106-MLF-1): the explicit
@@ -304,8 +440,20 @@ impl UseCollector {
             target,
             gated: false,
             pair: false,
+            decider: false,
         })
     }
+}
+
+/// The full path an explicit binding binds (`path` then the original name, empty for a
+/// glob), the target of a gated binding in [`UseCollector::is_gated`].
+fn binding_target(path: &[String], binding: &Binding) -> String {
+    let original = explicit_names(binding).map_or("", |(_, leaf)| leaf);
+    path.iter()
+        .map(String::as_str)
+        .chain(std::iter::once(original))
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 /// The lazy [`InheritedNames`] holding one `(name, target)` pair per entry: the
@@ -321,6 +469,7 @@ pub(in crate::schema_assertions) fn inherited_names_of(names: &[(&str, &str)]) -
             target: (*target).to_owned(),
             gated: false,
             pair: false,
+            decider: false,
         })
         .collect();
     LazyCell::new(Box::new(move || names))
@@ -366,13 +515,18 @@ impl<'ast> Visit<'ast> for InheritedRoots<'_> {
                 };
                 let message = if found.gated && found.pair {
                     format!(
-                        "`{name}` here is bound by `#[cfg]`-gated bindings in {module} that disagree in some builds: {} and `use {}`; vespera does not evaluate cfg - write the full path (`{}`) or drop the cfg",
-                        found.import, found.target, found.target
+                        "`{name}` here is bound by `#[cfg]`-gated bindings in {module} that disagree in some builds: {} and `use {}`; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg",
+                        found.import, found.target
+                    )
+                } else if found.gated && found.decider {
+                    format!(
+                        "`{name}` here is bound by the `#[cfg]`-gated {} in {module}, and a build without it reads the name differently; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg",
+                        found.import
                     )
                 } else if found.gated {
                     format!(
-                        "`{name}` here may be the glob-imported `{}`: a `#[cfg]`-gated {} in {module} shadows that glob in some builds, and vespera does not evaluate cfg - write the full path (`{}`) or drop the cfg",
-                        found.target, found.import, found.target
+                        "`{name}` here is bound differently across builds: `{}` through a glob, and the `#[cfg]`-gated {} in {module}, may both bind it; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg",
+                        found.target, found.import
                     )
                 } else {
                     format!(

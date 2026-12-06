@@ -1,0 +1,5 @@
+error: `Map` here is bound by `#[cfg]`-gated bindings in module `api` that disagree in some builds: `use crate::models::Map` and `use serde_json::Map`; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg
+  --> tests/ui/schema_cfg_decider_block.rs:30:20
+   |
+30 |             pub m: Map,
+   |                    ^^^
