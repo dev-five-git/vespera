@@ -520,7 +520,14 @@ struct GatedName {
     target: String,
     /// The item as written, for the diagnostic (`crate::models::Map`, `struct Map`).
     written: String,
+    /// The glob's path (`serde_json` for `use serde_json::*;`), empty unless the entry is
+    /// a glob (recorded under [`GLOB_NAME`]).
+    path: Vec<String>,
 }
+
+/// The name a gated glob is recorded under (R110-MLF-4). No identifier is `*`, so no
+/// lookup by a bare name finds it; the glob's exempt names are read from its `path`.
+const GLOB_NAME: &str = "*";
 
 /// Every binding of a file, with the path segments above it and the inline
 /// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top).
@@ -657,6 +664,7 @@ impl<'ast> Visit<'ast> for UseCollector {
                 external: false,
                 target: String::new(),
                 written: format!("item `{ident}`"),
+                path: Vec::new(),
             });
         }
         self.declared.extend(declared.map(|ident| Declared {
@@ -721,17 +729,29 @@ impl<'ast> Visit<'ast> for UseCollector {
 impl UseCollector {
     /// Records the name a `use` under an undecided `#[cfg]` binds (see [`GatedName`]).
     fn gate_use(&mut self, path: &[String], binding: &Binding) {
+        let external = !crate_rooted(path)
+            && path
+                .iter()
+                .any(|segment| segment == "serde_json" || segment == "sea_orm");
         let (name, original, leaf) = match binding {
             Binding::Name(name) => (name.clone(), name.clone(), name.clone()),
             Binding::Rename { name, alias } => {
                 (alias.clone(), name.clone(), format!("{name} as {alias}"))
             }
-            Binding::Glob => return,
+            // A gated glob binds whichever names its module has: it is kept with its
+            // path, so the bare names it may bind can be read (R110-MLF-4).
+            Binding::Glob => {
+                self.gated.push(GatedName {
+                    scope: self.scope.clone(),
+                    name: GLOB_NAME.to_owned(),
+                    external,
+                    target: String::new(),
+                    written: format!("`use {}::*`", path.join("::")),
+                    path: path.to_vec(),
+                });
+                return;
+            }
         };
-        let external = !crate_rooted(path)
-            && path
-                .iter()
-                .any(|segment| segment == "serde_json" || segment == "sea_orm");
         let target = path
             .iter()
             .cloned()
@@ -752,6 +772,7 @@ impl UseCollector {
             external,
             target,
             written,
+            path: Vec::new(),
         });
     }
 }

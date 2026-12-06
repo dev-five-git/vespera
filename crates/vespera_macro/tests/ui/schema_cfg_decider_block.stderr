@@ -1,5 +1,5 @@
 error: `Map` here is bound by the `#[cfg]`-gated `use serde_json::Map` in module `api`, and a build without it reads the name differently; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg
-  --> tests/ui/schema_cfg_decider_block.rs:27:20
+  --> tests/ui/schema_cfg_decider_block.rs:28:20
    |
-27 |             pub m: Map,
+28 |             pub m: Map,
    |                    ^^^

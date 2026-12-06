@@ -228,6 +228,32 @@ fn block_scoped_items_stay_in_their_block(
 #[case::gated_glob_shadows_nothing("mod api { use serde_json::*; #[cfg(test)] use crate::models::*; }", &[])]
 #[case::statically_false_item_is_gone("mod api { use serde_json::*; #[cfg(any())] pub struct Map; }", &[])]
 #[case::no_glob_no_undecided_name("mod api { #[cfg(test)] use crate::models::Map; }", &[])]
+// R110-MLF-4: a gated serde_json / SeaORM glob decides the bare name only in the builds
+// that keep it, so another source of the name the module sees makes it undecided. A
+// gated glob that is the only source keeps its reading, and so does an exempt explicit
+// import or an ungated serde glob beside it.
+#[case::gated_serde_glob_beside_a_crate_glob(
+    "mod api { use crate::models::*; #[cfg(test)] use serde_json::*; }",
+    &["Map"]
+)]
+#[case::gated_serde_glob_beside_an_own_item(
+    "mod api { pub struct Map; #[cfg(test)] use serde_json::*; }",
+    &["Map"]
+)]
+#[case::gated_serde_glob_alone("mod api { #[cfg(test)] use serde_json::*; }", &[])]
+#[case::gated_serde_glob_beside_an_ungated_serde_glob(
+    "mod api { use serde_json::*; #[cfg(test)] use serde_json::*; }",
+    &[]
+)]
+#[case::gated_serde_glob_beside_an_exempt_explicit_map(
+    "mod api { use serde_json::Map; #[cfg(test)] use serde_json::*; }",
+    &[]
+)]
+#[case::gated_sea_orm_glob_beside_a_crate_import(
+    "mod api { use crate::models::JsonValue; #[cfg(test)] use sea_orm::*; }",
+    &["JsonValue"]
+)]
+#[case::gated_sea_orm_glob_alone("mod api { #[cfg(test)] use sea_orm::*; }", &[])]
 fn cfg_gated_shadow_of_a_glob_is_undecided(#[case] src: &str, #[case] names: &[&str]) {
     let collector = collected(src);
     let scopes = vec![vec!["api".to_string()]];
@@ -487,6 +513,13 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
 #[case::block_pair_past_a_module_serde_glob(
     "mod api { use serde_json::*; pub fn f() { #[cfg(test)] use serde_json::Map; use crate::models::Map; } }",
     &["api", "api::{block 1}"],
+    &["Map"]
+)]
+// R110-MLF-2: the root's `Map` is reached from `api::page` only through two globs
+// (`page` -> `api` -> root), so the second hop is what makes it a crate binding here.
+#[case::crate_root_map_reached_through_two_globs(
+    "use crate::models::Map; mod api { use super::*; pub mod page { use super::*; #[cfg(test)] use serde_json::Map; } }",
+    &["api::page"],
     &["Map"]
 )]
 fn a_gated_decider_is_refused_when_a_build_without_it_reads_the_name_differently(

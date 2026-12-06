@@ -37,6 +37,7 @@ fn ui_diagnostics() {
     t.compile_fail("tests/ui/schema_cfg_twin_map.rs");
     t.compile_fail("tests/ui/schema_cfg_decider_nested.rs");
     t.compile_fail("tests/ui/schema_cfg_decider_block.rs");
+    t.compile_fail("tests/ui/schema_cfg_glob_decider.rs");
     // `schema!` / `schema_type!`
     t.compile_fail("tests/ui/schema_macro_omit_and_pick.rs");
     t.compile_fail("tests/ui/schema_type_bare_missing.rs");
