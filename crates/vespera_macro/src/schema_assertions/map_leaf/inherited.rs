@@ -196,8 +196,10 @@ impl UseCollector {
     /// (a `#[cfg]`-gated `use serde_json::*;` for `Map`, `use sea_orm::*;` for
     /// `JsonValue`) is gated, and another source of the name the derive sees binds it in
     /// some build: a glob that is not exempt, an explicit binding or an item that is not
-    /// exempt. A gated exempt glob that is the only source is no refusal. Returns the glob
-    /// as written and its full path (`serde_json::Map`).
+    /// exempt. A gated exempt glob that is the only source is no refusal. An ungated
+    /// explicit binding or item of the name in a scope at or inside the glob's scope
+    /// decides the name in every build, so the glob changes no reading (R111-MLF-1). Returns
+    /// the glob as written and its full path (`serde_json::Map`).
     fn undecided_gated_glob(
         &self,
         scopes: &[Vec<String>],
@@ -215,6 +217,16 @@ impl UseCollector {
                 && visible(gated.scope.as_slice())
                 && glob(gated.path.as_slice())
         })?;
+        // The innermost scope with an ungated binding or item of the name decides it, as
+        // `decide` and `undecided_pair` read the scopes; the glob cannot reach past it.
+        let explicit_decider = scopes.iter().rev().find(|scope| {
+            self.name_members(scope, name)
+                .iter()
+                .any(|member| !member.gated)
+        });
+        if explicit_decider.is_some_and(|scope| scope.starts_with(&gated.scope)) {
+            return None;
+        }
         let other_glob_or_binding = self.bindings.iter().any(|(path, binding, scope)| {
             visible(scope.as_slice())
                 && match binding {
@@ -601,7 +613,7 @@ impl<'ast> Visit<'ast> for InheritedRoots<'_> {
                     )
                 } else if found.gated && found.decider {
                     format!(
-                        "`{name}` here is bound by the `#[cfg]`-gated {} in {module}, and a build without it reads the name differently; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg",
+                        "`{name}` here is bound by the `#[cfg]`-gated {} in {module}, and another binding or glob of the name may bind it in a build without it; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg",
                         found.import
                     )
                 } else if found.gated {
