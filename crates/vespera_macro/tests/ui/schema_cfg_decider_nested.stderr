@@ -1,4 +1,4 @@
-error: `Map` here is bound by the `#[cfg]`-gated `use serde_json::Map` in module `api::page`, and a build without it reads the name differently; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg
+error: `Map` here is bound by the `#[cfg]`-gated `use serde_json::Map` in module `api::page`, and another binding or glob of the name may bind it in a build without it; vespera does not evaluate cfg, so write the full path of the type you mean, or remove the cfg
   --> tests/ui/schema_cfg_decider_nested.rs:28:20
    |
 28 |             pub m: Map,

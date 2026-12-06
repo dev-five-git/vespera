@@ -236,9 +236,16 @@ fn block_scoped_items_stay_in_their_block(
     "mod api { use crate::models::*; #[cfg(test)] use serde_json::*; }",
     &["Map"]
 )]
-#[case::gated_serde_glob_beside_an_own_item(
-    "mod api { pub struct Map; #[cfg(test)] use serde_json::*; }",
-    &["Map"]
+// R111-MLF-1: an ungated explicit binding or item of the name in the glob's scope decides
+// it in every build, so the gated glob changes no reading and is no refusal.
+#[case::gated_serde_glob_beside_an_own_item("mod api { pub struct Map; #[cfg(test)] use serde_json::*; }", &[])]
+#[case::gated_serde_glob_beside_an_ungated_crate_import(
+    "mod api { use crate::models::Map; #[cfg(test)] use serde_json::*; }",
+    &[]
+)]
+#[case::three_sources_with_an_ungated_serde_map(
+    "mod api { use serde_json::Map; use crate::models::*; #[cfg(test)] use serde_json::*; }",
+    &[]
 )]
 #[case::gated_serde_glob_alone("mod api { #[cfg(test)] use serde_json::*; }", &[])]
 #[case::gated_serde_glob_beside_an_ungated_serde_glob(
@@ -249,8 +256,12 @@ fn block_scoped_items_stay_in_their_block(
     "mod api { use serde_json::Map; #[cfg(test)] use serde_json::*; }",
     &[]
 )]
-#[case::gated_sea_orm_glob_beside_a_crate_import(
+#[case::gated_sea_orm_glob_beside_an_ungated_crate_import(
     "mod api { use crate::models::JsonValue; #[cfg(test)] use sea_orm::*; }",
+    &[]
+)]
+#[case::gated_sea_orm_glob_beside_a_gated_crate_import(
+    "mod api { #[cfg(test)] use crate::models::JsonValue; #[cfg(test)] use sea_orm::*; }",
     &["JsonValue"]
 )]
 #[case::gated_sea_orm_glob_alone("mod api { #[cfg(test)] use sea_orm::*; }", &[])]
@@ -495,6 +506,13 @@ fn a_cfg_twin_pair_is_refused_with_the_disagreement_message() {
     &["api::page"],
     &[]
 )]
+// R111-MLF-1: an explicit binding of the module does not reach a gated glob in a block
+// below it, so the glob still refuses the name (the block glob is nearer).
+#[case::gated_block_glob_past_an_outer_crate_import(
+    "mod api { use crate::models::Map; pub fn f() { #[cfg(test)] use serde_json::*; } }",
+    &["api", "api::{block 1}"],
+    &["Map"]
+)]
 #[case::gated_serde_map_in_a_block_past_a_module_crate_glob(
     "mod api { use crate::models::*; pub fn f() { #[cfg(test)] use serde_json::Map; } }",
     &["api", "api::{block 1}"],
@@ -540,8 +558,9 @@ fn a_gated_decider_is_refused_when_a_build_without_it_reads_the_name_differently
     assert_eq!(found, names, "{src}");
 }
 
-/// The decider refusal names the gated binding as written and says a build without it
-/// reads the name differently, with the neutral full-path-or-remove-cfg fix (R108-SCOPE-4).
+/// The decider refusal names the gated binding as written and says another source of the
+/// name may bind it in a build without the gated one, with the neutral full-path-or-remove-cfg
+/// fix (R108-SCOPE-4, R111-MLF-3).
 #[test]
 fn a_gated_decider_is_refused_with_the_decider_message() {
     let collector = collected(
@@ -556,7 +575,7 @@ fn a_gated_decider_is_refused_with_the_decider_message() {
     assert_eq!(errors.len(), 1);
     let message = errors[0].to_string();
     assert!(
-        message.contains("bound by the `#[cfg]`-gated `use serde_json::Map` in module `api::page`, and a build without it reads the name differently"),
+        message.contains("bound by the `#[cfg]`-gated `use serde_json::Map` in module `api::page`, and another binding or glob of the name may bind it in a build without it"),
         "{message}"
     );
     assert!(
