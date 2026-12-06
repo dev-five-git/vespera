@@ -640,14 +640,19 @@ jobs:
           GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
           GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PUBLISH_SECRET }}
       - name: Remove the persisted git credential header
-        # The checkout persisted the job token in .git/config
-        # (http.https://github.com/.extraheader). The collect step below runs
-        # released-commit build code (scripts/sbom.sh runs the Java libraries'
-        # gradlew), so the header must be gone before it. Nothing after this
-        # step needs it: the collect step's git reads (ls-remote, fetch of a
-        # released commit) are against a public repository, and the sync step
-        # below authenticates its push explicitly. Exit 5 = the key is absent
-        # (already removed): tolerated, as in the sync step.
+        # The checkout persisted the job token
+        # (http.https://github.com/.extraheader): actions/checkout v6 writes it
+        # to a git-credentials-*.config file in RUNNER_TEMP that .git/config
+        # pulls in through includeIf.gitdir entries, older releases wrote it
+        # to .git/config itself. The collect step below runs released-commit
+        # build code (scripts/sbom.sh runs the Java libraries' gradlew), so the
+        # header must be gone before it. Nothing after this step needs it: the
+        # collect step's git reads (ls-remote, fetch of a released commit) are
+        # against a public repository, and the sync step below authenticates
+        # its push explicitly (a header left here made that push fail with
+        # "Duplicate header: Authorization"). Exit 5 = the key is absent
+        # (already removed): tolerated, as in the sync step. The final check
+        # reads the effective configuration (includes followed, every scope).
         if: ${{ !cancelled() }}
         run: |
           unset_rc=0
@@ -656,7 +661,15 @@ jobs:
             echo "::error::could not remove the persisted git credential header (exit $unset_rc)" >&2
             exit 1
           fi
-          if git config --local --get-all 'http.https://github.com/.extraheader' >/dev/null 2>&1; then
+          # Read line by line: a key such as .git/worktrees/*.path must not
+          # be word-split or glob-expanded.
+          while IFS= read -r key; do
+            while IFS= read -r inc; do
+              case "$inc" in */git-credentials-*.config) rm -f -- "$inc" ;; esac
+            done < <(git config --local --get-all "$key")
+            git config --local --unset-all "$key"
+          done < <(git config --local --name-only --get-regexp '^includeif\.gitdir:' || true)
+          if git config --get-all 'http.https://github.com/.extraheader' >/dev/null 2>&1; then
             echo "::error::the persisted git credential header is still set" >&2
             exit 1
           fi
@@ -737,14 +750,24 @@ jobs:
           cp apps/landing/src/constants/index.ts "$trusted/apps/landing/src/constants/"
           git checkout -B changepacks/main FETCH_HEAD
           # Exit 5 = the key is absent (already removed): tolerated. Any other
-          # failure is fatal, and the key must be gone before tree code runs.
+          # failure is fatal, and the key must be gone before tree code runs
+          # (both the .git/config key and checkout v6's includeIf credentials
+          # file, as in the removal step above).
           unset_rc=0
           git config --local --unset-all 'http.https://github.com/.extraheader' || unset_rc=$?
           if [ "$unset_rc" -ne 0 ] && [ "$unset_rc" -ne 5 ]; then
             echo "::error::could not remove the persisted git credential header (exit $unset_rc)" >&2
             exit 1
           fi
-          if git config --local --get-all 'http.https://github.com/.extraheader' >/dev/null 2>&1; then
+          # Read line by line: a key such as .git/worktrees/*.path must not
+          # be word-split or glob-expanded.
+          while IFS= read -r key; do
+            while IFS= read -r inc; do
+              case "$inc" in */git-credentials-*.config) rm -f -- "$inc" ;; esac
+            done < <(git config --local --get-all "$key")
+            git config --local --unset-all "$key"
+          done < <(git config --local --name-only --get-regexp '^includeif\.gitdir:' || true)
+          if git config --get-all 'http.https://github.com/.extraheader' >/dev/null 2>&1; then
             echo "::error::the persisted git credential header is still set" >&2
             exit 1
           fi
