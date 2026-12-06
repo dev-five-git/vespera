@@ -15,7 +15,7 @@ use super::scoped::{
     explicit_names, is_json_value_import, is_serde_map, sea_orm_glob, serde_json_glob,
 };
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
-use super::{Binding, Declared, DeriveSite, UseCollector, memoized_collector};
+use super::{Binding, Declared, DeriveSite, GLOB_NAME, UseCollector, memoized_collector};
 
 /// One binding or item of a name a `#[cfg]` pair is read from (see
 /// [`UseCollector::undecided_pair`]).
@@ -173,6 +173,10 @@ impl UseCollector {
             (import, target, false, false)
         } else if let Some((import, target)) = self.undecided_pair(scopes, name) {
             (import, target, true, false)
+        } else if let Some((import, target)) =
+            self.undecided_gated_glob(scopes, name, &explicit, &glob)
+        {
+            (import, target, false, true)
         } else {
             let (import, target) = self.undecided_decider(scopes, name, &explicit, &glob)?;
             (import, target, false, true)
@@ -185,6 +189,52 @@ impl UseCollector {
             gated: true,
             pair,
             decider,
+        })
+    }
+
+    /// The gated glob route (R110-MLF-4): the exempt glob that decides the bare `name`
+    /// (a `#[cfg]`-gated `use serde_json::*;` for `Map`, `use sea_orm::*;` for
+    /// `JsonValue`) is gated, and another source of the name the derive sees binds it in
+    /// some build: a glob that is not exempt, an explicit binding or an item that is not
+    /// exempt. A gated exempt glob that is the only source is no refusal. Returns the glob
+    /// as written and its full path (`serde_json::Map`).
+    fn undecided_gated_glob(
+        &self,
+        scopes: &[Vec<String>],
+        name: &str,
+        explicit: &impl Fn(&[String], &Binding) -> bool,
+        glob: &impl Fn(&[String]) -> bool,
+    ) -> Option<(String, String)> {
+        let reached = self.reached_ancestors(scopes);
+        let visible = |scope: &[String]| {
+            scopes.iter().any(|own| own.as_slice() == scope)
+                || reached.iter().any(|module| module.as_slice() == scope)
+        };
+        let gated = self.gated.iter().find(|gated| {
+            gated.name == GLOB_NAME
+                && visible(gated.scope.as_slice())
+                && glob(gated.path.as_slice())
+        })?;
+        let other_glob_or_binding = self.bindings.iter().any(|(path, binding, scope)| {
+            visible(scope.as_slice())
+                && match binding {
+                    Binding::Glob => !glob(path),
+                    _ => {
+                        explicit_names(binding).is_some_and(|(bound, _)| bound == name)
+                            && !explicit(path, binding)
+                    }
+                }
+        });
+        let other = other_glob_or_binding
+            || self
+                .declared
+                .iter()
+                .any(|item| item.name == name && visible(item.scope.as_slice()));
+        other.then(|| {
+            (
+                gated.written.clone(),
+                format!("{}::{name}", gated.path.join("::")),
+            )
         })
     }
 
