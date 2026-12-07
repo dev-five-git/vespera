@@ -17,7 +17,8 @@ pub(super) struct Fakes {
 
 /// `serde_json`: a map and a value type, enough for the probes to tell them apart.
 const SERDE_JSON: &str = "pub struct Map<K, V> { pub key: Option<K>, pub value: Option<V> }\n\
-pub enum Value {}\n";
+pub enum Value {}\n\
+pub mod map { pub use crate::Map; }\n";
 
 /// `sea_orm`: its `JsonValue` alias of `serde_json::Value` and the prelude that re-exports it.
 const SEA_ORM: &str = "pub type JsonValue = serde_json::Value;\n\

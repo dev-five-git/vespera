@@ -15,7 +15,7 @@ use syn::visit_mut::{self, VisitMut};
 use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 use crate::schema_macro::{file_cache, is_crate_local_root};
-use use_tree::{chain, crate_rooted, derives_schema, flatten_use_tree};
+use use_tree::{chain, crate_rooted, derives_schema, flatten_use_tree, module_of};
 
 /// The derived item the call-site file is read for: its name and, when the
 /// compiler gives one, the position of its name in the file. The position tells
@@ -257,24 +257,95 @@ pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
     // whatever crate-wide component is named `Map` (R100-SCOPE-1). A bare
     // `JsonValue` is stored as the path its module imports it from (R101-SCOPE-3).
     if let Some(scopes) = scopes.as_deref() {
-        if collector.binds_bare_map(scopes) {
-            let map: syn::Path = syn::parse_quote!(vespera::serde_json::Map);
+        for (bare, target) in bare_targets(&collector, scopes) {
             let mut rewriter = bare_map::BareRewriter {
                 params: &params,
-                bare: "Map",
-                target: &map,
-            };
-            rewriter.visit_derive_input_mut(input);
-        }
-        if let Some(json_value) = collector.bare_json_value_target(scopes) {
-            let mut rewriter = bare_map::BareRewriter {
-                params: &params,
-                bare: "JsonValue",
-                target: &json_value,
+                bare: &bare,
+                target: &target,
             };
             rewriter.visit_derive_input_mut(input);
         }
     }
+}
+
+/// The bare names the derive's `scopes` read as an exempt serde_json / SeaORM item,
+/// each with the full path it stands for: the bare `Map` (`binds_bare_map`), the bare
+/// `JsonValue` (`bare_json_value_target`), and the renamed spellings of those items
+/// (`use serde_json::Map as M;`, see `UseCollector::renamed_exempt_leaves`). The derive's
+/// text is rewritten with them ([`resolve_file_aliases`]), so the leaf classifiers see
+/// the full path whatever the module's binding is called.
+fn bare_targets(collector: &UseCollector, scopes: &[Vec<String>]) -> Vec<(String, syn::Path)> {
+    // A refused name keeps its spelling: the rewritten path would no longer name the
+    // inherited or undecided item the refusal is about.
+    let refused = unrewritten_names(collector, scopes);
+    let mut targets = Vec::new();
+    if collector.binds_bare_map(scopes) {
+        targets.push((
+            "Map".to_owned(),
+            syn::parse_quote!(vespera::serde_json::Map),
+        ));
+    }
+    if let Some(json_value) = collector.bare_json_value_target(scopes) {
+        targets.push(("JsonValue".to_owned(), json_value));
+    }
+    targets.extend(collector.renamed_exempt_leaves(scopes));
+    targets.retain(|(name, _)| !refused.contains(name));
+    targets
+}
+
+/// The names [`bare_targets`] leaves as written: the names the derive's `scopes` refuse
+/// (an ancestor's glob inherits them, `inherited_aliases`, or a `#[cfg]` leaves them
+/// undecided, `undecided_glob_names`, as `inherited_names` reads them), and the renamed
+/// names a `#[cfg]` leaves undecided (`undecided_renamed_names`).
+fn unrewritten_names(collector: &UseCollector, scopes: &[Vec<String>]) -> HashSet<String> {
+    let mut names: HashSet<String> = collector
+        .undecided_glob_names(scopes)
+        .into_iter()
+        .map(|inherited| inherited.name)
+        .collect();
+    names.extend(collector.undecided_renamed_names(scopes));
+    let inherited = scopes.last().map_or_else(Vec::new, |deepest| {
+        collector.inherited_aliases(module_of(deepest))
+    });
+    names.extend(inherited.into_iter().map(|found| found.name));
+    names
+}
+
+/// `ty` with the bare names of the derive `site` in the file at `file` rewritten to the
+/// paths [`resolve_file_aliases`] gives them, the type parameters `params` shadowing a name
+/// of their own. The derive classifies a field by this type, as the stored derive text
+/// reads it.
+pub(super) fn resolve_bare_leaf(
+    ty: &Type,
+    file: Option<&Path>,
+    params: &[String],
+    site: &DeriveSite,
+) -> Type {
+    let collector = memoized_collector(file);
+    let mut resolved = ty.clone();
+    if let Some(scopes) = collector.scopes_of(site) {
+        for (bare, target) in bare_targets(&collector, &scopes) {
+            let mut rewriter = bare_map::BareRewriter {
+                params,
+                bare: &bare,
+                target: &target,
+            };
+            rewriter.visit_type_mut(&mut resolved);
+        }
+    }
+    resolved
+}
+
+/// [`resolve_bare_leaf`] for a field of the derive `site`, read from the call-site file and
+/// with the derive's type parameters `generics` (the derive's own assertions use it).
+pub(super) fn resolve_derive_field(
+    ty: &Type,
+    generics: &HashSet<String>,
+    site: &DeriveSite,
+) -> Type {
+    let file = proc_macro2::Span::call_site().local_file();
+    let params: Vec<String> = generics.iter().cloned().collect();
+    resolve_bare_leaf(ty, file.as_deref(), &params, site)
 }
 
 /// Replaces the aliased root of every type path (see [`resolve_file_aliases`]).
@@ -804,6 +875,8 @@ mod tests_glob_order;
 mod tests_oracle;
 #[cfg(test)]
 mod tests_refusal;
+#[cfg(test)]
+mod tests_renamed;
 #[cfg(test)]
 mod tests_scope;
 #[cfg(test)]

@@ -48,7 +48,7 @@ pub(super) fn is_serde_map(path: &[String], binding: &Binding, serde: &[&str]) -
 }
 
 /// Whether the path is an external serde_json / SeaORM one (not rooted at this crate).
-fn json_external(path: &[String]) -> bool {
+pub(super) fn json_external(path: &[String]) -> bool {
     !crate_rooted(path)
         && path
             .iter()
@@ -370,5 +370,72 @@ impl UseCollector {
             &|path| sea_orm_glob(path).then(|| format!("{}::JsonValue", path.join("::"))),
         )?;
         syn::parse_str(&target).ok()
+    }
+
+    /// The renamed spellings the derive's `scopes` decide to be an exempt item, as
+    /// `(bound name, full path)`: `use serde_json::Map as M;` (or `{Map as M}`, or
+    /// `serde_json::map::Map as M`) gives `M` the path `vespera::serde_json::Map`,
+    /// `use serde_json::Value as V;` gives `V` `vespera::serde_json::Value`, and
+    /// `use sea_orm::JsonValue as J;` gives `J` the path it is imported from. Each name is
+    /// decided by [`Self::decide_followed`], the same innermost-first rule the bare `Map` /
+    /// `JsonValue` use. A name whose binding is not exempt, or that a
+    /// nearer scope shadows, gives no target. The bare `Map` / `JsonValue` / `Value` names
+    /// are not listed: their own rules apply to them.
+    pub(super) fn renamed_exempt_leaves(&self, scopes: &[Vec<String>]) -> Vec<(String, syn::Path)> {
+        let serde = self.serde_crate_names(Some(scopes));
+        renamed_names(self)
+            .into_iter()
+            .filter_map(|name| {
+                let target = self.decide_followed(
+                    scopes,
+                    name,
+                    &|path, binding| exempt_target(path, binding, &serde),
+                    &|_| None,
+                )?;
+                syn::parse_str::<syn::Path>(&target)
+                    .ok()
+                    .map(|path| (name.to_owned(), path))
+            })
+            .collect()
+    }
+}
+
+/// The alias names of the file's renamed imports (`M` for `use serde_json::Map as M;`),
+/// without the bare `Map` / `JsonValue` / `Value` names, sorted and deduplicated (see
+/// [`UseCollector::renamed_exempt_leaves`]). Every rename of the file is a candidate, not
+/// only the derive's: a rename of an inline module that a glob of the derive's scopes
+/// brings in (`mod models { pub use serde_json::Map as M; }` with `use models::*;`) is
+/// decided through that glob, and one no scope reaches decides to nothing.
+pub(super) fn renamed_names(collector: &UseCollector) -> Vec<&str> {
+    let mut names: Vec<&str> = collector
+        .bindings
+        .iter()
+        .filter_map(|(_, binding, _)| match binding {
+            Binding::Rename { alias, .. }
+                if !matches!(alias.as_str(), "Map" | "JsonValue" | "Value") =>
+            {
+                Some(alias.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// The full path an explicit binding of a renamed exempt item stands for, given the
+/// serde_json crate names `serde` (see [`UseCollector::renamed_exempt_leaves`]): a
+/// `Map` / `Value` of serde_json (not rooted at this crate) becomes the vespera
+/// re-export, a `JsonValue` of an external serde_json / SeaORM path its own path.
+pub(super) fn exempt_target(path: &[String], binding: &Binding, serde: &[&str]) -> Option<String> {
+    let (_, leaf) = explicit_names(binding)?;
+    let from_serde =
+        !crate_rooted(path) && path.iter().any(|segment| serde.contains(&segment.as_str()));
+    match leaf {
+        "Map" if from_serde => Some("vespera::serde_json::Map".to_owned()),
+        "Value" if from_serde => Some("vespera::serde_json::Value".to_owned()),
+        "JsonValue" if json_external(path) => Some(format!("{}::JsonValue", path.join("::"))),
+        _ => None,
     }
 }

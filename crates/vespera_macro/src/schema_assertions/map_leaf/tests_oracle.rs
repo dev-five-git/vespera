@@ -47,7 +47,8 @@ use super::inherited::InheritedNames;
 use super::use_tree::module_of;
 use super::{
     AliasReader, BareImports, CrateAliasImport, DeriveSite, bare_names_at, drop_generic_aliases,
-    expand_std_aliases, is_serde_json_map_leaf, memoized_collector, through_crate_alias,
+    expand_std_aliases, is_serde_json_map_leaf, memoized_collector, resolve_bare_leaf,
+    through_crate_alias,
 };
 use crate::schema_assertions::{
     is_bare_json_value_leaf, is_serde_json_value_leaf, push_inherited_errors, push_leaf_assertions,
@@ -108,8 +109,10 @@ struct Finding {
 /// vespera's verdict for the field `ty` of the derive `name` in `path`: the same
 /// steps as `emit_field_assertions` / `push_leaf_assertions`, with the file's
 /// bindings read from `path` (the macro reads them from its call-site file).
-fn vespera_verdict(path: &Path, index: usize, ty: &Type, is_map: bool) -> Verdict {
+fn vespera_verdict(path: &Path, index: usize, field_ty: &Type, is_map: bool) -> Verdict {
     let site = DeriveSite::named(&format!("Page_{index}"));
+    // The field type as the derive stores it: its bare names rewritten (`resolve_file_aliases`).
+    let ty = &resolve_bare_leaf(field_ty, Some(path), &[], &site);
     let generics: HashSet<String> = HashSet::new();
     let bare: BareImports = {
         let (file, site) = (path.to_path_buf(), site.clone());

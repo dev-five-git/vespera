@@ -12,7 +12,8 @@ use syn::ext::IdentExt;
 use syn::visit::Visit;
 
 use super::scoped::{
-    explicit_names, is_json_value_import, is_serde_map, sea_orm_glob, serde_json_glob,
+    exempt_target, explicit_names, is_json_value_import, is_serde_map, json_external,
+    renamed_names, sea_orm_glob, serde_json_glob,
 };
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
 use super::{
@@ -141,6 +142,30 @@ impl UseCollector {
             self.undecided_name(scopes, "JsonValue", is_json_value_import, sea_orm_glob);
         let aliases = self.undecided_alias_pairs(scopes);
         map.into_iter().chain(json_value).chain(aliases).collect()
+    }
+
+    /// The renamed exempt spellings (`use serde_json::Map as M;`, see
+    /// [`Self::renamed_exempt_leaves`]) that a `#[cfg]` leaves undecided: the same rules
+    /// as the bare `Map` / `JsonValue` ([`Self::undecided_name`]), read for the alias. An
+    /// external glob may bind the name as the exempt crate's, a crate glob may bind it as
+    /// another item. Such a name is not rewritten, so it keeps its `Schema` assertion:
+    /// that fails to compile in a build where rustc reads it as serde_json's, and holds
+    /// in one where it is another item, so it is never silently exempt.
+    pub(super) fn undecided_renamed_names(&self, scopes: &[Vec<String>]) -> Vec<String> {
+        let serde = self.serde_crate_names(Some(scopes));
+        renamed_names(self)
+            .into_iter()
+            .filter(|name| {
+                self.undecided_name(
+                    scopes,
+                    name,
+                    |path, binding| exempt_target(path, binding, &serde).is_some(),
+                    json_external,
+                )
+                .is_some()
+            })
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The renamed names (`use std::collections::BTreeMap as M;`) that a `#[cfg]` pair
@@ -363,7 +388,7 @@ impl UseCollector {
                 })
                 .is_some_and(|(path, binding, _)| explicit(path, binding));
             return self
-                .differs_in_some_build(scopes, name, exempt, explicit, glob)
+                .differs_in_some_build(scopes, name, exempt, scope, explicit, glob)
                 .then_some((member.written, member.target));
         }
         None
@@ -373,12 +398,15 @@ impl UseCollector {
     /// (its own scopes, or an ancestor module it reaches, see
     /// [`Self::reached_ancestors`]) is exempt differently from `exempt`, the decider's own
     /// exemption. An explicit binding or an item beats a glob of the same name, so the
-    /// globs count only when no ungated explicit binding or item of the name is visible.
+    /// globs count only when no ungated explicit binding or item of the name is visible
+    /// in the decider's scope `nearest` or a scope inside it. A scope outside `nearest`
+    /// does not shadow a glob of `nearest`: rustc resolves the innermost scope first.
     fn differs_in_some_build(
         &self,
         scopes: &[Vec<String>],
         name: &str,
         exempt: bool,
+        nearest: &[String],
         explicit: &impl Fn(&[String], &Binding) -> bool,
         glob: &impl Fn(&[String]) -> bool,
     ) -> bool {
@@ -386,6 +414,12 @@ impl UseCollector {
         let visible = |scope: &[String]| {
             scopes.iter().any(|own| own.as_slice() == scope)
                 || reached.iter().any(|module| module.as_slice() == scope)
+        };
+        // Whether `scope` is `nearest` or a scope of the derive's chain inside it.
+        let inside = |scope: &[String]| {
+            let at = scopes.iter().position(|own| own.as_slice() == scope);
+            let near = scopes.iter().position(|own| own.as_slice() == nearest);
+            matches!((at, near), (Some(at), Some(near)) if at >= near)
         };
         let bound: Vec<&(Vec<String>, Binding, Vec<String>)> = self
             .bindings
@@ -401,10 +435,10 @@ impl UseCollector {
             .filter(|item| visible(item.scope.as_slice()) && item.name == name)
             .collect();
         let ungated_shadow = bound.iter().any(|(path, binding, scope)| {
-            !self.is_gated(scope, name, &binding_target(path, binding))
+            inside(scope) && !self.is_gated(scope, name, &binding_target(path, binding))
         }) || items
             .iter()
-            .any(|item| !self.is_gated(&item.scope, name, ""));
+            .any(|item| inside(&item.scope) && !self.is_gated(&item.scope, name, ""));
         let explicit_exempt = bound
             .iter()
             .map(|(path, binding, _)| explicit(path, binding));

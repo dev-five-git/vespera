@@ -14,6 +14,10 @@ pub(super) enum Field {
     Alias,
     /// `JsonValue`.
     Json,
+    /// `V`, serde_json's `Value` under a rename (`use serde_json::Value as V;`).
+    ValueAlias,
+    /// `J`, SeaORM's `JsonValue` under a rename (`use sea_orm::JsonValue as J;`).
+    JsonAlias,
 }
 
 impl Field {
@@ -23,12 +27,14 @@ impl Field {
             Self::Map => "Map<String, u8>",
             Self::Alias => "M<String, u8>",
             Self::Json => "JsonValue",
+            Self::ValueAlias => "V",
+            Self::JsonAlias => "J",
         }
     }
 
-    /// Whether the field is a map (`Map` / alias) rather than `JsonValue`.
+    /// Whether the field is a map (`Map` / alias) rather than a value.
     pub(super) fn is_map(self) -> bool {
-        !matches!(self, Self::Json)
+        matches!(self, Self::Map | Self::Alias)
     }
 
     /// The type the probe requires: serde_json's map or value.
@@ -118,6 +124,9 @@ impl Gate {
 const POOL: &[(&str, &[&str], bool)] = &[
     ("use serde_json::Map;", &["Map"], false),
     ("use serde_json::Map as M;", &["M"], false),
+    ("use serde_json::{Map as M};", &["M"], false),
+    ("use serde_json::map::Map as M;", &["M"], false),
+    ("pub use serde_json::Map as M;", &["M"], false),
     ("pub use serde_json::Map;", &["Map"], false),
     ("use crate::models::Map;", &["Map"], false),
     ("use crate::models::Map as Map;", &["Map"], false),
@@ -128,6 +137,11 @@ const POOL: &[(&str, &[&str], bool)] = &[
     ("use serde_json::Value as JsonValue;", &["JsonValue"], false),
     ("use crate::models::JsonValue;", &["JsonValue"], false),
     ("use sea_orm::JsonValue;", &["JsonValue"], false),
+    ("use serde_json::Value as V;", &["V"], false),
+    ("use serde_json::{Value as V};", &["V"], false),
+    ("use serde_json::Value as J;", &["J"], false),
+    ("use sea_orm::JsonValue as J;", &["J"], false),
+    ("pub use sea_orm::JsonValue as J;", &["J"], false),
     ("use serde_json::*;", &["Map"], true),
     ("use crate::models::*;", &["Map", "JsonValue"], true),
     ("use super::*;", &["Map", "M", "JsonValue"], true),
@@ -202,9 +216,11 @@ pub(super) const SENTINEL_LINE: usize = 6;
 
 /// Generates one case from the generator's state.
 pub(super) fn gen_case(rng: &mut Rng) -> Case {
-    let field = match rng.below(10) {
+    let field = match rng.below(12) {
         0..=3 => Field::Map,
         4..=6 => Field::Alias,
+        7 => Field::ValueAlias,
+        8 => Field::JsonAlias,
         _ => Field::Json,
     };
     let mut counter = 0;
@@ -217,6 +233,8 @@ pub(super) fn gen_case(rng: &mut Rng) -> Case {
         Field::Map => "Map",
         Field::Alias => "M",
         Field::Json => "JsonValue",
+        Field::ValueAlias => "V",
+        Field::JsonAlias => "J",
     };
     let binder = rng.percent(85).then_some(name);
     let placed = insert_derive(&mut root, &mut target, &derive, binder, rng);
