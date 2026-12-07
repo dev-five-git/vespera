@@ -102,7 +102,7 @@ axum-extra = { version = "0.12", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
 # Used by the `Serve` extension trait to bind a TcpListener and drive
@@ -149,7 +149,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # `derive` for the `#[derive(Validate)]` fixture; `email`/`url` for its
 # field validators (the workspace `garde` is `default-features = false`).
 garde = { version = "0.23", features = ["derive", "email", "url"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # Compile-fail (UI) tests that assert the `#[route(responses=[...])]` and
 # `#[cron("...")]` macros reject malformed input with a clean compile error
 # instead of silently dropping it / panicking at runtime. See tests/ui/.
