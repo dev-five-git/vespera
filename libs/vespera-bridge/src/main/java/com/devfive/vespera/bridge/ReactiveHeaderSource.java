@@ -9,7 +9,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 
 /**
  * The request headers + connection facts {@link VesperaReactiveProxyHandler}
@@ -59,40 +59,96 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
 
     @Override
     public void writeTo(VesperaBridge.HeaderSink sink) {
-        Set<String> connectionTokens = connectionTokens(headers);
-        Set<String> seen = new HashSet<>(32);
-        headers.forEach((name, values) -> {
-            String known = HeaderPolicy.knownLowerHeaderName(name);
-            String lower = known != null ? known : name.toLowerCase(Locale.ROOT);
-            // A multi-map adapter (e.g. Netty's) may list one name in several
-            // spellings, each mapping to ALL values: forward it once.
-            if (!seen.add(lower)
-                    || HeaderPolicy.isHopByHopResponseHeader(lower)
-                    || HeaderPolicy.isConnectionNominatedHeader(lower, connectionTokens)
-                    || lower.equals(excludedHeader)
-                    || lower.equals(requestIdHeader)) {
-                return;
-            }
-            sink.put(lower, contentLength != null && lower.equals("content-length")
-                    ? contentLength : join(lower, values));
-        });
+        headers.forEach(new Emitter(sink, connectionTokens(headers)));
         if (requestIdHeader != null) {
             sink.put(requestIdHeader, requestId);
         }
     }
 
-    private static Set<String> connectionTokens(HttpHeaders headers) {
-        AtomicReference<Set<String>> tokens = new AtomicReference<>();
-        headers.forEach((name, values) -> {
-            if (name.equalsIgnoreCase("connection") && values != null) {
-                for (String value : values) {
-                    if (value != null) {
-                        tokens.set(HeaderPolicy.addConnectionTokens(tokens.get(), value));
-                    }
+    /** Up to this many forwarded names, a repeated name is found by a linear scan (no set). */
+    static final int DUPLICATE_SCAN_LIMIT = HeaderPolicy.DUPLICATE_SCAN_LIMIT;
+
+    /**
+     * The per-request {@code forEach} visitor: filters, de-duplicates and
+     * forwards. A multi-map adapter (e.g. Netty's) may list one name in several
+     * spellings, each mapping to ALL values: the name is forwarded once. The
+     * forwarded lower-case names are remembered in a small array scanned
+     * linearly (an identity hit first: canonical names are shared constants),
+     * and in a set only past {@link #DUPLICATE_SCAN_LIMIT} names.
+     */
+    private final class Emitter implements BiConsumer<String, List<String>> {
+        private final VesperaBridge.HeaderSink sink;
+        private final Set<String> connectionTokens;
+        private String[] forwarded;
+        private int count;
+        private Set<String> overflow;
+
+        Emitter(VesperaBridge.HeaderSink sink, Set<String> connectionTokens) {
+            this.sink = sink;
+            this.connectionTokens = connectionTokens;
+        }
+
+        @Override
+        public void accept(String name, List<String> values) {
+            String known = HeaderPolicy.knownLowerHeaderName(name);
+            String lower = known != null ? known : name.toLowerCase(Locale.ROOT);
+            if (HeaderPolicy.isHopByHopResponseHeader(lower)
+                    || HeaderPolicy.isConnectionNominatedHeader(lower, connectionTokens)
+                    || lower.equals(excludedHeader)
+                    || lower.equals(requestIdHeader)
+                    || !firstSighting(lower)) {
+                return;
+            }
+            sink.put(lower, contentLength != null && lower.equals("content-length")
+                    ? contentLength : join(lower, values));
+        }
+
+        /** Records {@code lower}; {@code false} when it was already forwarded. */
+        private boolean firstSighting(String lower) {
+            if (overflow != null) {
+                return overflow.add(lower);
+            }
+            String[] seen = forwarded;
+            for (int i = 0; i < count; i++) {
+                String other = seen[i];
+                if (other == lower || other.equals(lower)) {
+                    return false;
                 }
             }
-        });
-        return tokens.get();
+            if (count == DUPLICATE_SCAN_LIMIT) {
+                overflow = new HashSet<>(4 * DUPLICATE_SCAN_LIMIT);
+                for (int i = 0; i < count; i++) {
+                    overflow.add(seen[i]);
+                }
+                forwarded = null;
+                return overflow.add(lower);
+            }
+            if (seen == null) {
+                seen = forwarded = new String[DUPLICATE_SCAN_LIMIT];
+            }
+            seen[count++] = lower;
+            return true;
+        }
+    }
+
+    /**
+     * The tokens of every {@code Connection} field line, read raw (as
+     * {@code HttpHeaders.get("connection")} returns them, every spelling of the
+     * name) and fed to the same {@link HeaderPolicy#addConnectionTokens}
+     * tokenizer as before — the token set a full {@code forEach} collected, by
+     * construction — without a second walk over every header. A request without
+     * {@code Connection} costs one allocation-free lookup.
+     */
+    static Set<String> connectionTokens(HttpHeaders headers) {
+        Set<String> tokens = null;
+        List<String> lines = ReactiveHeaderLines.get(headers, HttpHeaders.CONNECTION);
+        for (int i = 0, n = lines.size(); i < n; i++) {
+            String value = lines.get(i);
+            if (value != null) {
+                tokens = HeaderPolicy.addConnectionTokens(tokens, value);
+            }
+        }
+        return tokens;
     }
 
     /** Joins repeated values per RFC 9110 ({@code "; "} for {@code cookie}, RFC 6265). */
@@ -155,8 +211,10 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
             // IPv6 scope id (fe80::1%eth0) is not part of a socket address literal.
             host = host.substring(0, zone);
         }
-        String bracketed = host.indexOf(':') >= 0 && host.charAt(0) != '[' ? "[" + host + "]" : host;
-        return bracketed + ":" + address.getPort();
+        // One concatenation either way (no intermediate bracketed string).
+        return host.indexOf(':') >= 0 && host.charAt(0) != '['
+                ? "[" + host + "]:" + address.getPort()
+                : host + ":" + address.getPort();
     }
 
     /** {@code https} / {@code http} from the request URI (falls back to the TLS session). */

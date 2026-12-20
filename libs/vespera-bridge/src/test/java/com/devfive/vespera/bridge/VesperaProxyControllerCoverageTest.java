@@ -367,61 +367,20 @@ class VesperaProxyControllerCoverageTest {
     }
 
     @Test
-    void repeatedUnsafeDirectDowngradeTakesDebugLoggingBranch() throws Exception {
-        Field warnedField = VesperaProxyController.class
-                .getDeclaredField("UNSAFE_DIRECT_DOWNGRADE_WARNED");
-        warnedField.setAccessible(true);
-        AtomicBoolean warned = (AtomicBoolean) warnedField.get(null);
-        boolean previousWarned = warned.getAndSet(false);
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory
-                        .getLogger(VesperaProxyController.class);
-        ch.qos.logback.classic.Level previousLevel = logger.getLevel();
-        logger.setLevel(ch.qos.logback.classic.Level.DEBUG);
-        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> logged =
-                new ch.qos.logback.core.read.ListAppender<>();
-        logged.start();
-        logger.addAppender(logged);
-        try {
-            VesperaProxyController controller = new VesperaProxyController(
-                    request -> null, request -> DispatchMode.DIRECT, Runnable::run, false);
-            assertThrows(UnsatisfiedLinkError.class, () -> controller.dispatchDirectMode(
-                    new MockHttpServletResponse(), null, "POST", "/echo", "",
-                    sink -> {}, new byte[] {1}, Boolean.FALSE, null));
-            assertThrows(UnsatisfiedLinkError.class, () -> controller.dispatchDirectMode(
-                    new MockHttpServletResponse(), null, "POST", "/echo", "",
-                    sink -> {}, new byte[] {1}, Boolean.FALSE, null));
-            assertTrue(warned.get());
-            java.util.List<ch.qos.logback.classic.Level> levels = logged.list.stream()
-                    .filter(event -> event.getFormattedMessage().contains("routed unsafe method POST"))
-                    .map(ch.qos.logback.classic.spi.ILoggingEvent::getLevel)
-                    .toList();
-            assertEquals(java.util.List.of(ch.qos.logback.classic.Level.WARN, ch.qos.logback.classic.Level.DEBUG),
-                    levels, "one WARN, then DEBUG only");
-
-            logger.setLevel(ch.qos.logback.classic.Level.INFO);
-            logged.list.clear();
-            assertThrows(UnsatisfiedLinkError.class, () -> controller.dispatchDirectMode(
-                    new MockHttpServletResponse(), null, "POST", "/echo", "",
-                    sink -> {}, new byte[] {1}, Boolean.FALSE, null));
-            assertTrue(logged.list.stream().noneMatch(
-                    event -> event.getFormattedMessage().contains("routed unsafe method")),
-                    "nothing at INFO once warned");
-
-            // With an exchange the downgrade is what gets reported.
-            ProxyExchange exchange = new ProxyExchange(
-                    org.slf4j.LoggerFactory.getLogger(VesperaProxyControllerCoverageTest.class),
-                    java.util.List.of(), "POST", null);
-            exchange.mode = DispatchMode.DIRECT;
-            assertThrows(UnsatisfiedLinkError.class, () -> controller.dispatchDirectMode(
-                    new MockHttpServletResponse(), null, "POST", "/echo", "",
-                    sink -> {}, new byte[] {1}, Boolean.FALSE, exchange));
-            assertEquals(DispatchMode.SYNC, exchange.mode);
-        } finally {
-            logger.detachAppender(logged);
-            logger.setLevel(previousLevel);
-            warned.set(previousWarned);
-        }
+    void unsafeDirectStaysDirect() throws Exception {
+        // The pooled DIRECT path runs the handler once for any method, so an
+        // unsafe method routed to DIRECT is no longer downgraded to SYNC.
+        VesperaProxyController controller = new VesperaProxyController(
+                request -> null, request -> DispatchMode.DIRECT, Runnable::run, false);
+        ProxyExchange exchange = new ProxyExchange(
+                org.slf4j.LoggerFactory.getLogger(VesperaProxyControllerCoverageTest.class),
+                java.util.List.of(), "POST", null);
+        exchange.mode = DispatchMode.DIRECT;
+        // No native library: the pooled DIRECT native call itself fails.
+        assertThrows(UnsatisfiedLinkError.class, () -> controller.dispatchDirectMode(
+                new MockHttpServletResponse(), null, "POST", "/echo", "",
+                sink -> {}, new byte[] {1}, Boolean.FALSE, exchange));
+        assertEquals(DispatchMode.DIRECT, exchange.mode);
     }
 
     @Test
@@ -438,13 +397,13 @@ class VesperaProxyControllerCoverageTest {
             // with UnsatisfiedLinkError (answered 503) after the mode is final.
             loaded.setBoolean(null, true);
 
-            // An unsafe method is downgraded to SYNC.
+            // An unsafe method stays on DIRECT (the handler runs once there).
             MockHttpServletRequest post = new MockHttpServletRequest("POST", "/echo");
             post.setContent(new byte[] {1});
             MockHttpServletResponse posted = new MockHttpServletResponse();
             controller.proxy(post, posted);
             assertEquals(503, posted.getStatus());
-            assertEquals(DispatchMode.SYNC, events.get(0).mode());
+            assertEquals(DispatchMode.DIRECT, events.get(0).mode());
             assertEquals("/echo", events.get(0).path());
 
             // oversize-policy=throw: a request beyond the pool cap is re-routed
@@ -614,8 +573,8 @@ class VesperaProxyControllerCoverageTest {
                     ByteBuffer.wrap(new byte[] {(byte) i}), smallOut);
             assertArrayEquals(new byte[] {(byte) i}, smallOut.toByteArray());
         }
-        // ...and shrunk back to the 16 KiB initial size by the 8th.
-        assertEquals(16 * 1024, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        // ...and shrunk back to the 8 KiB floor by the 8th.
+        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH_FLOOR, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
     }
 
     @Test

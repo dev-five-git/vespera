@@ -775,16 +775,16 @@ class VesperaNativeLoaderTest {
             }
 
             System.setProperty("vespera.native.cleanupLegacy", "false");
-            assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(tmp, now));
+            assertEquals(0, NativeExtractionSweep.cleanupLegacyExtractions(tmp, now));
             System.clearProperty("vespera.native.cleanupLegacy");
 
-            assertEquals(2, VesperaNativeLoader.cleanupLegacyExtractions(tmp, now));
+            assertEquals(2, NativeExtractionSweep.cleanupLegacyExtractions(tmp, now));
             assertTrue(Files.notExists(oldDll));
             assertTrue(Files.notExists(oldSo));
             assertTrue(Files.exists(youngDll));
             assertTrue(Files.exists(foreign));
             assertTrue(Files.isDirectory(casDir));
-            assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(tmp.resolve("missing"), now));
+            assertEquals(0, NativeExtractionSweep.cleanupLegacyExtractions(tmp.resolve("missing"), now));
         } finally {
             restoreProperty("vespera.native.cleanupLegacy", oldFlag);
             deleteTree(tmp);
@@ -807,7 +807,7 @@ class VesperaNativeLoaderTest {
                 }
             };
 
-            assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(tmp, now,
+            assertEquals(0, NativeExtractionSweep.cleanupLegacyExtractions(tmp, now,
                     dir -> Files.newDirectoryStream(dir, "vespera-*"), someoneElse));
             assertTrue(Files.exists(foreign), "a file of another owner is not ours to delete");
         } finally {
@@ -830,7 +830,7 @@ class VesperaNativeLoaderTest {
             Path link = Files.createSymbolicLink(tmp.resolve("vespera-77.dll"), victim);
             Files.setLastModifiedTime(link, old);
 
-            assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(tmp, now,
+            assertEquals(0, NativeExtractionSweep.cleanupLegacyExtractions(tmp, now,
                     dir -> Files.newDirectoryStream(dir, "vespera-*"), VesperaNativeLoader.currentUser()));
             assertTrue(Files.isSymbolicLink(link), "the link is kept");
             assertEquals("keep me", Files.readString(victim));
@@ -846,7 +846,7 @@ class VesperaNativeLoaderTest {
     @Test
     void legacyCleanupAbandonsAListingThatFailsWhileReadWithoutThrowing() {
         Path tmp = Path.of(System.getProperty("java.io.tmpdir"));
-        assertEquals(0, VesperaNativeLoader.cleanupLegacyExtractions(
+        assertEquals(0, NativeExtractionSweep.cleanupLegacyExtractions(
                 tmp, System.currentTimeMillis(), dir -> NativeExtractionSweepTest.failingListing()));
     }
 
@@ -928,6 +928,7 @@ class VesperaNativeLoaderTest {
                     || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
                     || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")
                     || name.startsWith("com.devfive.vespera.bridge.BundledNativeIndex")
+                    || name.startsWith("com.devfive.vespera.bridge.NativeDigestSidecar")
                     || name.startsWith("com.devfive.vespera.bridge.UserDirectoryName")) {
                 synchronized (getClassLoadingLock(name)) {
                     Class<?> loaded = findLoadedClass(name);

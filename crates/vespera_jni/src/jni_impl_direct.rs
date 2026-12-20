@@ -76,6 +76,36 @@ fn ranges_overlap(a0: usize, a_len: usize, b0: usize, b_len: usize) -> bool {
     a_len != 0 && b_len != 0 && a0 < b1 && b0 < a1
 }
 
+/// Address and capacity of a direct `ByteBuffer`: `GetDirectBufferAddress` +
+/// `GetDirectBufferCapacity`, ONE raw JNI call each (the `jni` wrappers add a
+/// pending-exception pre-check to each: 4 calls).  Same errors as those
+/// wrappers: `NullPtr` for a null reference or a `NULL` address (a heap /
+/// non-direct buffer), `JniCall(Unknown)` for capacity `-1`.  Neither query
+/// throws, so the thread stays clean on every path.
+///
+/// Callers run it on a native-method thread before any other JNI call of
+/// that method (or after ones that left the thread clean), which is the
+/// `CLEAN` precondition of [`crate::raw_jni`].
+fn direct_region(
+    env: &jni::Env<'_>,
+    buf: &JByteBuffer<'_>,
+) -> jni::errors::Result<(*mut u8, usize)> {
+    if buf.is_null() {
+        return Err(jni::errors::Error::NullPtr("direct buffer argument"));
+    }
+    let env_ptr = env.get_raw();
+    let raw = buf.as_raw();
+    // SAFETY: `env_ptr` is the current thread's env, no exception is pending
+    // (see above), and `raw` is the non-null `ByteBuffer` local ref the JVM
+    // passed to the native method.
+    let addr = unsafe { crate::raw_jni::direct_buffer_address(env_ptr, raw) }
+        .ok_or(jni::errors::Error::NullPtr("GetDirectBufferAddress result"))?;
+    // SAFETY: as above.
+    let cap = unsafe { crate::raw_jni::direct_buffer_capacity(env_ptr, raw) }
+        .ok_or(jni::errors::Error::JniCall(jni::errors::JniError::Unknown))?;
+    Ok((addr, cap))
+}
+
 /// Copy `response` into the caller's direct out buffer, returning the
 /// `dispatchDirect0` code (`>= 0` bytes written, `-(required)` on overflow,
 /// [`DIRECT_UNREPRESENTABLE`] when the size exceeds `i32::MAX`).
@@ -258,8 +288,7 @@ fn run_direct_symbol<'local>(
                     // to write into, so it still propagates via `?` → the
                     // RuntimeException the resolve below maps it to (defense in
                     // depth behind the Java-side isDirect()/isReadOnly() guard).
-                    let out_addr = env.get_direct_buffer_address(out_buf)?;
-                    let out_cap = env.get_direct_buffer_capacity(out_buf)?;
+                    let (out_addr, out_cap) = direct_region(env, out_buf)?;
                     out_region = Some((out_addr, out_cap));
                     debug_assert!(
                         !out_addr.is_null(),
@@ -275,11 +304,7 @@ fn run_direct_symbol<'local>(
                     // `out_buf` still receives a decodable wire error.  A JNI-null
                     // `in_buf` never reaches this point (it throws above), and is
                     // unreachable via `VesperaBridge.dispatchDirect`.
-                    let in_resolved = match env.get_direct_buffer_address(in_buf) {
-                        Ok(addr) => env.get_direct_buffer_capacity(in_buf).map(|cap| (addr, cap)),
-                        Err(e) => Err(e),
-                    };
-                    let Ok((in_addr, in_cap)) = in_resolved else {
+                    let Ok((in_addr, in_cap)) = direct_region(env, in_buf) else {
                         // GetDirectBufferAddress returns NULL without raising a
                         // Java exception, but clear defensively so the wire
                         // response is delivered with no exception in flight.

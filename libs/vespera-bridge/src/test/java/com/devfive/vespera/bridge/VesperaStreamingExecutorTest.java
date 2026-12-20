@@ -419,13 +419,20 @@ class VesperaStreamingExecutorTest {
         try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(
                 1, 1, TimeUnit.SECONDS.toNanos(60), factory)) {
             AtomicInteger ran = new AtomicInteger();
+            AtomicInteger rejectedRuns = new AtomicInteger();
             VesperaStreamingExecutor.Reservation first = executor.tryReserve();
             // A thread-start failure never escapes execute(): it reaches each stranded
             // task as a rejection (asserted below), and the submitter returns normally.
             AtomicReference<Throwable> submitFailure = new AtomicReference<>();
             Thread submitter = new Thread(() -> {
                 try {
-                    first.executor().execute(ran::incrementAndGet);
+                    first.executor().execute(() -> {
+                        if (first.wasRejected()) {
+                            rejectedRuns.incrementAndGet();
+                        } else {
+                            ran.incrementAndGet();
+                        }
+                    });
                 } catch (Throwable failure) {
                     submitFailure.set(failure);
                 }
@@ -433,20 +440,27 @@ class VesperaStreamingExecutorTest {
             submitter.start();
             awaitCondition(() -> executor.queuedTaskCount() == 1, "the first task queued");
             VesperaStreamingExecutor.Reservation second = executor.tryReserve();
-            second.executor().execute(ran::incrementAndGet);
+            AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+            second.executor().execute(() -> {
+                try {
+                    second.throwIfRejected();
+                    ran.incrementAndGet();
+                } catch (RejectedExecutionException refused) {
+                    secondFailure.set(refused);
+                }
+            });
             assertEquals(2, executor.queuedTaskCount(), "queued behind the in-flight start");
             secondQueued.countDown();
             submitter.join(5000);
             assertFalse(submitter.isAlive());
             assertNull(submitFailure.get(), "execute() must not throw the thread-start failure");
 
-            RejectedExecutionException firstFailure =
-                    first.rejection().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            RejectedExecutionException secondFailure =
-                    second.rejection().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertNotNull(firstFailure);
-            assertNotNull(secondFailure, "the second task is rejected, not stranded");
-            assertTrue(secondFailure.getCause() instanceof OutOfMemoryError);
+            // Each dropped task runs once, on the rejecting thread, flagged rejected, so its
+            // owner can fail at once (the proxy's stream body throws throwIfRejected()).
+            awaitCondition(() -> rejectedRuns.get() == 1 && secondFailure.get() != null,
+                    "both dropped tasks ran once as rejections");
+            assertTrue(secondFailure.get().getCause() instanceof OutOfMemoryError,
+                    "the second task is rejected, not stranded");
             assertTrue(first.wasRejected() && second.wasRejected());
             assertEquals(0, executor.inUse(), "both slots are free");
             assertEquals(0, executor.queuedTaskCount());
@@ -458,9 +472,8 @@ class VesperaStreamingExecutorTest {
             VesperaStreamingExecutor.Reservation third = executor.tryReserve();
             third.executor().execute(ran::incrementAndGet);
             awaitCondition(() -> ran.get() == 1, "a later stream runs");
-            assertNull(third.rejection().toCompletableFuture().get(5, TimeUnit.SECONDS));
             assertFalse(third.wasRejected());
-            assertEquals(1, ran.get(), "the rejected tasks never ran");
+            assertEquals(1, ran.get(), "the rejected tasks never ran their work");
             awaitIdle(executor);
         }
     }
@@ -567,8 +580,6 @@ class VesperaStreamingExecutorTest {
         assertNull(executor.tryReserve());
         assertThrows(RejectedExecutionException.class, () -> reserved.executor().execute(() -> { }));
         assertTrue(reserved.wasRejected());
-        assertNull(reserved.rejection().toCompletableFuture().getNow(new RejectedExecutionException()),
-                "a synchronous refusal reports through the thrown exception only");
         awaitIdle(executor);
     }
 }

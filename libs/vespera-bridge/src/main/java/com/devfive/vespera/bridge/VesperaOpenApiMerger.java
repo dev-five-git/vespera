@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -144,9 +145,14 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             renameSecurityRequirements(spec, securitySchemeRenames(refRenames));
         }
         boolean hostSecured = openApi.getSecurity() != null && !openApi.getSecurity().isEmpty();
-        prepareOperations(spec, named ? app : null, hostSecured);
+        boolean prepared = prepareOperations(spec, named ? app : null, hostSecured);
 
-        OpenAPI vespera = SwaggerJson31.read(OpenApiJson.write(spec), OpenAPI.class);
+        // Nothing renamed and no operation changed: swagger reads the document as fetched (no
+        // write-back). The clash resolution may still have dropped components identical to
+        // springdoc's from the tree; read from the original bytes they come back, and the
+        // putIfAbsent below drops them again, so the merged result is the same.
+        byte[] merged = refRenames.isEmpty() && !prepared ? json : OpenApiJson.writeUtf8(spec);
+        OpenAPI vespera = SwaggerJson31.read(merged, OpenAPI.class);
         if (vespera.getComponents() != null) {
             if (openApi.getComponents() == null) {
                 openApi.setComponents(existing);
@@ -166,6 +172,10 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         final Map<String, Object> entries;
         final String name;
         final Object existing;
+        /** The component keys ({@link #ref} form) the Rust component's {@code $ref}s point at. */
+        final Set<String> refs = new HashSet<>();
+        /** How many renames had been made when this clash was last compared. */
+        int checkedAt = -1;
         String renamedTo;
 
         Clash(Section section, Map<String, Object> entries, String name, Object existing) {
@@ -173,6 +183,20 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             this.entries = entries;
             this.name = name;
             this.existing = existing;
+            collectRefs(entries.get(name), refs, false);
+        }
+
+        /** Whether a rename made since the last comparison can change its outcome. */
+        boolean needsCheck(List<String> renamed) {
+            if (checkedAt < 0) {
+                return true;
+            }
+            for (int i = checkedAt; i < renamed.size(); i++) {
+                if (refs.contains(renamed.get(i))) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -186,6 +210,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * {@code $ref} to {@code Item} now points at the renamed
      * {@code vespera_Item} is a different component, so it is renamed as
      * well instead of silently adopting springdoc's {@code Item}.
+     *
+     * <p>The comparison reads the Rust component through the renames
+     * ({@link #equalAfterRenames}) instead of rewriting a copy, and a component is
+     * compared again only when one of the components it refers to was renamed
+     * since its last comparison: any other comparison would give the same answer.
      */
     private static void resolveNames(Map<String, Object> components, Components existing,
                                      String label, Map<String, String> refRenames) {
@@ -205,22 +234,23 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 }
             }
         }
+        // The rename keys in the order they were made (Clash.checkedAt indexes it).
+        List<String> renamed = new ArrayList<>();
         boolean changed = true;
         while (changed) {
             changed = false;
             for (Clash clash : clashes) {
-                if (clash.renamedTo != null) {
+                if (clash.renamedTo != null || !clash.needsCheck(renamed)) {
                     continue;
                 }
-                Object candidate = OpenApiJson.deepCopy(clash.entries.get(clash.name));
-                if (!refRenames.isEmpty()) {
-                    rewriteRefs(candidate, refRenames);
-                }
-                if (Objects.equals(candidate, clash.existing)) {
+                clash.checkedAt = renamed.size();
+                if (equalAfterRenames(clash.entries.get(clash.name), clash.existing, refRenames, false)) {
                     continue; // identical (so far): reuse springdoc's component
                 }
                 clash.renamedTo = freeName(clash, clashes, section(existing, clash.section), label);
-                refRenames.put(ref(clash.section.key(), clash.name), ref(clash.section.key(), clash.renamedTo));
+                String from = ref(clash.section.key(), clash.name);
+                refRenames.put(from, ref(clash.section.key(), clash.renamedTo));
+                renamed.add(from);
                 changed = true;
             }
         }
@@ -266,7 +296,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * each {@code discriminator.mapping} value. Any other string that merely equals
      * a pointer (an example, a default, an enum member, a description) is left alone.
      */
-    private static void rewriteRefs(Object node, Map<String, String> renames) {
+    static void rewriteRefs(Object node, Map<String, String> renames) {
         rewriteRefs(node, renames, false);
     }
 
@@ -322,29 +352,217 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     }
 
     /**
+     * Whether {@code node}, with {@link #rewriteRefs} applied, would equal {@code other}
+     * ({@link Object#equals}), without copying or changing {@code node}: the same walk, the
+     * same pointer positions ({@code $ref} values, {@code discriminator.mapping} values).
+     */
+    static boolean equalAfterRenames(Object node, Object other, Map<String, String> renames,
+                                     boolean keysAreNames) {
+        Map<String, Object> object = asObject(node);
+        if (object != null) {
+            Map<String, Object> that = asObject(other);
+            if (that == null || that.size() != object.size()) {
+                return false;
+            }
+            for (Map.Entry<String, Object> entry : object.entrySet()) {
+                String key = entry.getKey();
+                Object theirs = that.get(key);
+                if (theirs == null && !that.containsKey(key)) {
+                    return false;
+                }
+                if (!entryEqualAfterRenames(key, entry.getValue(), theirs, renames, keysAreNames)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        List<Object> array = asArray(node);
+        if (array != null) {
+            List<Object> that = asArray(other);
+            if (that == null || that.size() != array.size()) {
+                return false;
+            }
+            for (int i = 0; i < array.size(); i++) {
+                if (!equalAfterRenames(array.get(i), that.get(i), renames, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return Objects.equals(node, other);
+    }
+
+    /** One object entry of {@link #equalAfterRenames}, branching exactly like {@link #rewriteRefs}. */
+    private static boolean entryEqualAfterRenames(String key, Object value, Object theirs,
+                                                  Map<String, String> renames, boolean keysAreNames) {
+        if (keysAreNames) {
+            return equalAfterRenames(value, theirs, renames, false);
+        }
+        if (value instanceof String pointer && "$ref".equals(key)) {
+            return renamedPointer(pointer, renames).equals(theirs);
+        }
+        Map<String, Object> discriminator = "discriminator".equals(key) ? asObject(value) : null;
+        Map<String, Object> mapping = discriminator != null ? asObject(discriminator.get("mapping")) : null;
+        if (mapping != null) {
+            // rewriteRefs rewrites the mapping's string values and nothing else in the discriminator.
+            Map<String, Object> that = asObject(theirs);
+            if (that == null || that.size() != discriminator.size()) {
+                return false;
+            }
+            for (Map.Entry<String, Object> entry : discriminator.entrySet()) {
+                Object other = that.get(entry.getKey());
+                if (other == null && !that.containsKey(entry.getKey())) {
+                    return false;
+                }
+                boolean equal = "mapping".equals(entry.getKey())
+                        ? mappingEqualAfterRenames(mapping, other, renames)
+                        : Objects.equals(entry.getValue(), other);
+                if (!equal) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (isDataKeyword(key, value)) {
+            return Objects.equals(value, theirs);
+        }
+        return equalAfterRenames(value, theirs, renames, NAME_MAPS.contains(key));
+    }
+
+    private static boolean mappingEqualAfterRenames(Map<String, Object> mapping, Object theirs,
+                                                    Map<String, String> renames) {
+        Map<String, Object> that = asObject(theirs);
+        if (that == null || that.size() != mapping.size()) {
+            return false;
+        }
+        for (Map.Entry<String, Object> entry : mapping.entrySet()) {
+            Object other = that.get(entry.getKey());
+            if (other == null && !that.containsKey(entry.getKey())) {
+                return false;
+            }
+            Object value = entry.getValue() instanceof String pointer
+                    ? renamedPointer(pointer, renames) : entry.getValue();
+            if (!Objects.equals(value, other)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The component keys of every pointer {@link #rewriteRefs} would rewrite in {@code node}. */
+    private static void collectRefs(Object node, Set<String> out, boolean keysAreNames) {
+        Map<String, Object> object = asObject(node);
+        List<Object> array = asArray(node);
+        if (object != null) {
+            for (Map.Entry<String, Object> entry : object.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                Map<String, Object> mapping = "discriminator".equals(key) && asObject(value) != null
+                        ? asObject(asObject(value).get("mapping")) : null;
+                if (keysAreNames) {
+                    collectRefs(value, out, false);
+                } else if (value instanceof String pointer && "$ref".equals(key)) {
+                    addComponentKey(pointer, out);
+                } else if (mapping != null) {
+                    for (Object target : mapping.values()) {
+                        if (target instanceof String pointer) {
+                            addComponentKey(pointer, out);
+                        }
+                    }
+                } else if (!isDataKeyword(key, value)) {
+                    collectRefs(value, out, NAME_MAPS.contains(key));
+                }
+            }
+        } else if (array != null) {
+            for (Object element : array) {
+                collectRefs(element, out, false);
+            }
+        }
+    }
+
+    private static void addComponentKey(String pointer, Set<String> out) {
+        int nameEnd = componentNameEnd(pointer);
+        if (nameEnd >= 0) {
+            out.add(componentKey(pointer, nameEnd));
+        }
+    }
+
+    /**
      * The renamed pointer for a textual {@code $ref} value, or the value itself when it was not
      * renamed. The lookup uses the {@link #canonicalPointer canonical} form (Rust percent-encodes
      * the component name, {@code My%20Dto}, while the renames are keyed by the plain name); the
      * rewritten value is encoded the way Rust writes its own {@code $ref}s.
      */
     private static String renamedPointer(String pointer, Map<String, String> renames) {
-        String target = renames.get(canonicalPointer(pointer));
-        return target == null ? pointer : encodedPointer(target);
+        int nameEnd = componentNameEnd(pointer);
+        if (nameEnd < 0) {
+            return pointer;
+        }
+        String target = renames.get(componentKey(pointer, nameEnd));
+        return target == null ? pointer : encodedPointer(target) + pointer.substring(nameEnd);
+    }
+
+    private static final String COMPONENTS = "#/components/";
+
+    /**
+     * The end of the component-name segment of a {@code #/components/<section>/<name>[/...]}
+     * pointer, or {@code -1} for any other pointer. A pointer <em>into</em> a component
+     * ({@code #/components/schemas/Page/properties/items}) names the component by that
+     * segment, so it follows the component's rename too.
+     */
+    private static int componentNameEnd(String pointer) {
+        if (!pointer.startsWith(COMPONENTS)) {
+            return -1;
+        }
+        int sectionEnd = pointer.indexOf('/', COMPONENTS.length());
+        if (sectionEnd < 0) {
+            return -1;
+        }
+        int nameEnd = pointer.indexOf('/', sectionEnd + 1);
+        return nameEnd < 0 ? pointer.length() : nameEnd;
     }
 
     /**
-     * The canonical form of a {@code $ref}: its last segment (the component name) percent-decoded,
-     * JSON-pointer-unescaped and escaped again, which is the form {@link #ref} builds. Rust's
-     * {@code escape_schema_name} output ({@code My%20Dto}, {@code Pet~1Dog}) therefore maps to the
-     * same key as the plain name ({@code My Dto}, {@code Pet/Dog}).
+     * The rename key ({@link #ref} form) of the component {@code pointer} names; {@code nameEnd}
+     * is its {@link #componentNameEnd}. The name segment is percent-decoded,
+     * JSON-pointer-unescaped and escaped again, so Rust's {@code escape_schema_name} output
+     * ({@code My%20Dto}, {@code Pet~1Dog}) maps to the same key as the plain name
+     * ({@code My Dto}, {@code Pet/Dog}).
+     */
+    private static String componentKey(String pointer, int nameEnd) {
+        int nameStart = pointer.lastIndexOf('/', nameEnd - 1) + 1;
+        if (isPlainSegment(pointer, nameStart, nameEnd)) {
+            // Nothing to decode or unescape: the segment already is its canonical form, and a
+            // pointer to the component itself is its own key (no allocation).
+            return nameEnd == pointer.length() ? pointer : pointer.substring(0, nameEnd);
+        }
+        String name = unescape(percentDecode(pointer.substring(nameStart, nameEnd)));
+        return pointer.substring(0, nameStart) + name.replace("~", "~0").replace("/", "~1");
+    }
+
+    /** Whether {@code pointer[start, end)} has no {@code %} (percent-encoding) and no {@code ~} (pointer escape). */
+    private static boolean isPlainSegment(String pointer, int start, int end) {
+        for (int i = start; i < end; i++) {
+            char c = pointer.charAt(i);
+            if (c == '%' || c == '~') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The canonical form of a {@code $ref}: for a pointer to (or into) a component, its
+     * {@link #componentKey component key} followed by the rest of the pointer as written; any
+     * other pointer unchanged.
      */
     static String canonicalPointer(String pointer) {
-        int slash = pointer.lastIndexOf('/');
-        if (slash < 0) {
+        int nameEnd = componentNameEnd(pointer);
+        if (nameEnd < 0) {
             return pointer;
         }
-        String name = unescape(percentDecode(pointer.substring(slash + 1)));
-        return pointer.substring(0, slash + 1) + name.replace("~", "~0").replace("/", "~1");
+        String key = componentKey(pointer, nameEnd);
+        return nameEnd == pointer.length() ? key : key + pointer.substring(nameEnd);
     }
 
     /** The inverse of {@link #canonicalPointer} for a pointer built by {@link #ref}: the name segment percent-encoded as Rust does. */
@@ -502,27 +720,28 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * (or, when the Rust document has none but {@code hostSecured} — springdoc's
      * document declares a top-level requirement that would otherwise apply
      * to them — set {@code security: []}) and, for a named app, add the
-     * app-selection header parameter.
+     * app-selection header parameter. Returns whether any operation changed.
      */
-    private void prepareOperations(Map<String, Object> spec, String namedApp, boolean hostSecured) {
+    private boolean prepareOperations(Map<String, Object> spec, String namedApp, boolean hostSecured) {
         Object security = spec.get("security");
         boolean copySecurity = asArray(security) != null && !asArray(security).isEmpty();
         boolean markPublic = !copySecurity && hostSecured;
         if (!copySecurity && !markPublic && namedApp == null) {
-            return;
+            return false;
         }
-        prepareItems(spec.get("paths"), security, copySecurity, markPublic, namedApp);
+        boolean changed = prepareItems(spec.get("paths"), security, copySecurity, markPublic, namedApp);
         // Webhooks are called by the server, never through the proxy: they get
         // the security defaults, not the app-selection header.
-        prepareItems(spec.get("webhooks"), security, copySecurity, markPublic, null);
+        return prepareItems(spec.get("webhooks"), security, copySecurity, markPublic, null) | changed;
     }
 
-    private void prepareItems(Object items, Object security, boolean copySecurity, boolean markPublic,
+    private boolean prepareItems(Object items, Object security, boolean copySecurity, boolean markPublic,
                               String namedApp) {
         Map<String, Object> objects = asObject(items);
         if (objects == null) {
-            return;
+            return false;
         }
+        boolean changed = false;
         for (Object item : objects.values()) {
             Map<String, Object> pathItem = asObject(item);
             if (pathItem == null) {
@@ -535,8 +754,10 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 }
                 if (copySecurity && !operation.containsKey("security")) {
                     operation.put("security", OpenApiJson.deepCopy(security));
+                    changed = true;
                 } else if (markPublic && !operation.containsKey("security")) {
                     operation.put("security", new ArrayList<>());
+                    changed = true;
                 }
                 // An operation that already declares the header (any case) keeps its own
                 // parameter: OpenAPI requires name + in to be unique.
@@ -556,9 +777,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                     parameter.put("description", "Selects the vespera app '" + namedApp + "'.");
                     parameter.put("schema", schema);
                     parameters.add(parameter);
+                    changed = true;
                 }
             }
         }
+        return changed;
     }
 
     /** Whether {@code operation} already declares a header parameter {@code name} (any case). */
@@ -628,13 +851,19 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     }
 
     private static void mergeTags(OpenAPI openApi, List<Tag> tags) {
-        if (tags == null) {
+        if (tags == null || tags.isEmpty()) {
             return;
         }
+        // The names already present (springdoc's, then each one added here): O(T) instead of a
+        // scan of the host's tags per Rust tag. A null name is a name too (HashSet holds it).
+        Set<String> present = new HashSet<>();
+        if (openApi.getTags() != null) {
+            for (Tag existing : openApi.getTags()) {
+                present.add(existing.getName());
+            }
+        }
         for (Tag tag : tags) {
-            boolean present = openApi.getTags() != null && openApi.getTags().stream()
-                    .anyMatch(existing -> Objects.equals(existing.getName(), tag.getName()));
-            if (!present) {
+            if (present.add(tag.getName())) {
                 openApi.addTagsItem(tag);
             }
         }

@@ -28,8 +28,11 @@
 //! the hard ceilings [`MAX_STASHED`] / [`MAX_STASHED_BYTES`] (after the
 //! expired entries are swept); a refused overflow answers a retryable `503`
 //! wire.  One response larger than the byte ceiling is kept alone when the
-//! stash is empty.  The byte count covers what an entry holds in memory (its
-//! header and the body bytes already read), not the unread rest of a body.
+//! stash is empty.  An entry is counted at its full size when its length is
+//! exact (an exact-length body may sit in memory unread), else at what it
+//! holds in memory (its header and the body bytes already read); see
+//! `stash_cost`.  Expiry pops the expired prefix of a time-ordered index, so
+//! a sweep costs O(expired), not a scan of every entry under the lock.
 //!
 //! # Shutdown
 //!
@@ -41,7 +44,7 @@
 //! it answers the retryable `503` wire instead of a handle nothing would
 //! release.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -73,9 +76,9 @@ pub const STASH_TTL: Duration = Duration::from_secs(30);
 /// it is a memory ceiling, not a working budget.
 pub const MAX_STASHED: usize = 4096;
 /// Hard ceiling on the bytes the stash holds across its entries (see
-/// [`PendingDirectResponse::held_bytes`]).  A fresh stash that would exceed
-/// it is refused, unless the stash is empty (then one response is kept alone:
-/// refusing it would force the handler to run again).
+/// `stash_cost`: the full size of an exact-length response).  A fresh stash
+/// that would exceed it is refused, unless the stash is empty (then one
+/// response is kept alone: refusing it would force the handler to run again).
 pub const MAX_STASHED_BYTES: usize = 1024 * 1024 * 1024;
 
 /// The ceilings a fresh stash must fit under ([`MAX_STASHED`] /
@@ -105,12 +108,38 @@ enum Refusal {
 /// it was counted at (what [`Stash::held`] added for it).
 type Entry = (Instant, PendingDirectResponse, usize);
 
+/// The bytes a response is counted at against [`MAX_STASHED_BYTES`].
+///
+/// [`PendingDirectResponse::held_bytes`] covers only the header and the body
+/// bytes already read.  An exact-length body (a `Full` body, an explicit
+/// `Content-Length`) that cannot fit `out` overflows **before a single frame
+/// is read** (`finish_resumable`'s fast overflow), so a fully materialised
+/// multi-MiB `Full` body counted as its ~200-byte header: the byte ceiling
+/// then admitted up to `MAX_STASHED × max_buffered_response_bytes`.  For an
+/// exact-length response the whole remaining size
+/// ([`PendingDirectResponse::required_bytes`]) is counted instead — exactly
+/// what it holds when the body is in memory, an over-count only for a lazily
+/// produced exact-length body (e.g. a file stream), which is the safe
+/// direction for a memory ceiling.  A body of unknown length keeps the
+/// in-memory count (its unread rest is produced on demand).
+fn stash_cost(pending: &PendingDirectResponse) -> usize {
+    if pending.is_exact() {
+        pending.required_bytes()
+    } else {
+        pending.held_bytes()
+    }
+}
+
 struct Stash {
     next: u64,
     /// Token → entry.  A partially fetched response is re-stashed under its
     /// old token with a fresh timestamp, so key order is NOT timestamp
-    /// order: expiry compares timestamps.
+    /// order: [`Stash::expiry`] is the time-ordered index.
     entries: BTreeMap<u64, Entry>,
+    /// `(stashed at, token)` of every entry in `entries`, oldest first, so a
+    /// sweep pops the expired prefix — O(expired · log n) — instead of
+    /// scanning every entry under the global lock on each stash access.
+    expiry: BTreeSet<(Instant, u64)>,
     /// Sum of the byte counts of `entries`.
     held: usize,
     /// Entries a fetch has taken out and not yet put back or released (see
@@ -124,20 +153,24 @@ struct Stash {
 }
 
 impl Stash {
-    /// Insert `pending` under `token`, counting its held bytes.  The entry
-    /// it displaces (a re-stash over a live token) is returned, not dropped:
-    /// the caller drops it after the lock is released.
+    /// Insert `pending` under `token`, counting its bytes ([`stash_cost`]).
+    /// The entry it displaces (a re-stash over a live token) is returned,
+    /// not dropped: the caller drops it after the lock is released.
     fn insert(
         &mut self,
         token: u64,
         at: Instant,
         pending: PendingDirectResponse,
     ) -> Option<(Instant, PendingDirectResponse)> {
-        let bytes = pending.held_bytes();
+        let bytes = stash_cost(&pending);
         self.held += bytes;
+        self.expiry.insert((at, token));
         let (displaced_at, displaced, replaced) =
             self.entries.insert(token, (at, pending, bytes))?;
         self.held -= replaced;
+        if displaced_at != at {
+            self.expiry.remove(&(displaced_at, token));
+        }
         Some((displaced_at, displaced))
     }
 
@@ -146,9 +179,11 @@ impl Stash {
     /// response comes back with the [`Refusal`]) when it would exceed
     /// `limits`, counting the checked-out entries too.  A re-put over a token
     /// always stores and is not re-checked: the fetch re-stashing it may hold
-    /// more bytes than it checked out (its prefix grows by up to one caller
-    /// buffer plus one body frame), so the byte ceiling is soft by that much
-    /// per concurrent re-put.  A closed stash refuses everything.
+    /// more bytes than it checked out (a body of unknown length: its prefix
+    /// grows by up to one caller buffer plus one body frame; an exact-length
+    /// one is counted at its full size from the start), so the byte ceiling
+    /// is soft by that much per concurrent re-put.  A closed stash refuses
+    /// everything.
     fn put(
         &mut self,
         token: Option<u64>,
@@ -161,7 +196,7 @@ impl Stash {
             return Err((Refusal::Closed, Box::new(pending)));
         }
         self.sweep(now, evicted);
-        let incoming = pending.held_bytes();
+        let incoming = stash_cost(&pending);
         let token = if let Some(token) = token {
             // Take the live entry out first: the re-put replaces it.
             evicted.extend(self.remove(token));
@@ -185,6 +220,7 @@ impl Stash {
     /// Remove `token`'s entry, releasing its counted bytes.
     fn remove(&mut self, token: u64) -> Option<(Instant, PendingDirectResponse)> {
         let (at, pending, bytes) = self.entries.remove(&token)?;
+        self.expiry.remove(&(at, token));
         self.held -= bytes;
         Some((at, pending))
     }
@@ -195,7 +231,8 @@ impl Stash {
     /// them with the re-put.  The fetch gives the count back through
     /// [`Stash::release_checkout`] (its re-put and its drop).
     fn check_out(&mut self, token: u64) -> Option<(PendingDirectResponse, usize)> {
-        let (_, pending, bytes) = self.entries.remove(&token)?;
+        let (at, pending, bytes) = self.entries.remove(&token)?;
+        self.expiry.remove(&(at, token));
         self.held -= bytes;
         self.checked_out += 1;
         self.checked_out_bytes += bytes;
@@ -208,24 +245,45 @@ impl Stash {
         self.checked_out_bytes -= bytes;
     }
 
-    /// Move every entry older than [`STASH_TTL`] into `evicted`.  The only
-    /// eviction: a live entry is never dropped before its TTL.
+    /// Move every entry older than [`STASH_TTL`] into `evicted`: pops the
+    /// expired prefix of the time-ordered [`Stash::expiry`] index and stops
+    /// at the first live entry.  The only eviction: a live entry is never
+    /// dropped before its TTL.
     fn sweep(&mut self, now: Instant, evicted: &mut Vec<(Instant, PendingDirectResponse)>) {
-        let expired: Vec<u64> = self
-            .entries
-            .iter()
-            .filter(|(_, (at, _, _))| now.duration_since(*at) > STASH_TTL)
-            .map(|(token, _)| *token)
-            .collect();
-        for token in expired {
-            evicted.extend(self.remove(token));
+        while let Some(&(at, token)) = self.expiry.first() {
+            if now.saturating_duration_since(at) <= STASH_TTL {
+                break;
+            }
+            self.expiry.pop_first();
+            if let Some((at, pending, bytes)) = self.entries.remove(&token) {
+                self.held -= bytes;
+                evicted.push((at, pending));
+            }
         }
+    }
+
+    /// Drop every entry from the maps (the caller drops them after the lock).
+    fn drain(&mut self) -> BTreeMap<u64, Entry> {
+        self.held = 0;
+        self.expiry.clear();
+        std::mem::take(&mut self.entries)
+    }
+
+    /// Move `token`'s timestamp to `at`, keeping the expiry index in step
+    /// (tests: simulate an old entry).
+    #[cfg(test)]
+    fn backdate(&mut self, token: u64, at: Instant) {
+        let entry = self.entries.get_mut(&token).expect("stashed");
+        self.expiry.remove(&(entry.0, token));
+        entry.0 = at;
+        self.expiry.insert((at, token));
     }
 }
 
 static STASH: Mutex<Stash> = Mutex::new(Stash {
     next: 1,
     entries: BTreeMap::new(),
+    expiry: BTreeSet::new(),
     held: 0,
     checked_out: 0,
     checked_out_bytes: 0,
@@ -313,8 +371,7 @@ pub fn clear_stash() {
     let drained = {
         let mut stash = lock_stash();
         stash.closed = true;
-        stash.held = 0;
-        std::mem::take(&mut stash.entries)
+        stash.drain()
     };
     drop(drained);
 }
@@ -325,9 +382,8 @@ pub fn clear_stash() {
 pub fn reset_stash() {
     let drained = {
         let mut stash = lock_stash();
-        stash.held = 0;
         stash.closed = false;
-        std::mem::take(&mut stash.entries)
+        stash.drain()
     };
     drop(drained);
 }
@@ -491,8 +547,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetch0<'local
         if out_buf.is_null() {
             return Ok(());
         }
-        let out_addr = env.get_direct_buffer_address(&out_buf)?;
-        let out_cap = env.get_direct_buffer_capacity(&out_buf)?;
+        // Two raw JNI calls on the clean native-method entry (see
+        // `direct_region`).
+        let (out_addr, out_cap) = super::direct_region(env, &out_buf)?;
         // SAFETY: `out_buf` is a live direct buffer (pinned by its local
         // ref for the whole call) covering `out_cap` writable bytes —
         // the Java caller only passes its own pooled direct buffers.

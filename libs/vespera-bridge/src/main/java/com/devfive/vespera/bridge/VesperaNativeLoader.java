@@ -3,8 +3,6 @@ package com.devfive.vespera.bridge;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.DirectoryIteratorException;
-import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Files;
@@ -33,7 +31,6 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
-import java.util.regex.Pattern;
 
 /**
  * Native library lookup/extraction helpers for {@link VesperaBridge}.
@@ -127,12 +124,6 @@ final class VesperaNativeLoader {
     /** Number of hex digits of the SHA-256 used in the directory name. */
     static final int DIGEST_PREFIX_HEX = 16;
     /**
-     * Legacy (pre content-addressing) extractions were
-     * {@code Files.createTempFile("vespera-", suffix)} in {@code java.io.tmpdir}.
-     */
-    private static final Pattern LEGACY_EXTRACTION =
-            Pattern.compile("vespera-\\d+\\.(dll|so|dylib)");
-    /**
      * Legacy files, and fresh per-JVM directories ({@link NativeExtractionSweep}), younger than
      * this may still be mid-load by an old JVM and are not swept.
      */
@@ -193,8 +184,12 @@ final class VesperaNativeLoader {
             // Inside the try: an invalid directory must still close the
             // bundled resource stream opened above.
             Path baseDir = resolveExtractionBaseDir(System::getProperty, System::getenv);
+            // A bundled digest sidecar spares a warm start the inflate + hash of the resource.
+            NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
+                    loader::getResourceAsStream, resourcePath,
+                    NativeDigestSidecar.resourceSize(loader, resourcePath));
             try {
-                extracted = extractCopy(resourcePath, filename, baseDir, opener);
+                extracted = extractCopy(resourcePath, filename, baseDir, opener, sidecar);
             } catch (IOException e) {
                 UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Extract failed: " + e.getMessage()
                         + " (extraction dir " + baseDir + "; override with -D" + NATIVE_DIR_PROPERTY
@@ -208,9 +203,7 @@ final class VesperaNativeLoader {
         loadExtracted(extracted, System::load, Files::deleteIfExists);
         try {
             Path tmp = Paths.get(System.getProperty("java.io.tmpdir"));
-            long now = System.currentTimeMillis();
-            cleanupLegacyExtractions(tmp, now);
-            NativeExtractionSweep.sweep(tmp, now);
+            NativeExtractionSweep.cleanupTempDir(tmp, System.currentTimeMillis());
         } catch (InvalidPathException ignored) {
             // Best-effort cleanup; the library is already loaded.
         }
@@ -749,12 +742,32 @@ final class VesperaNativeLoader {
     /** {@link #extract}, also telling whether the copy lives in the reusable directory. */
     static Extracted extractCopy(String resourcePath, String filename, Path baseDir, ResourceOpener opener)
             throws IOException {
+        return extractCopy(resourcePath, filename, baseDir, opener, null);
+    }
+
+    /**
+     * {@link #extractCopy(String, String, Path, ResourceOpener)} with the
+     * bundled resource's digest already known from its {@link NativeDigestSidecar}
+     * sidecar ({@code null}: hash the resource first, as without one). With
+     * it, a warm start never reads the resource: the cached copy is hashed
+     * against the sidecar digest (and its size checked against the jar
+     * entry's, when known), and a fresh extraction reads the resource once,
+     * hashing what it copies; a copy whose digest differs from the sidecar's
+     * fails like any other integrity mismatch.
+     */
+    static Extracted extractCopy(String resourcePath, String filename, Path baseDir, ResourceOpener opener,
+            NativeDigestSidecar.BundledDigest sidecar) throws IOException {
         MessageDigest digest = messageDigest("SHA-256");
         byte[] resourceDigest;
         long resourceSize;
-        try (InputStream in = opener.open()) {
-            resourceSize = digestStream(in, digest);
-            resourceDigest = digest.digest();
+        if (sidecar != null) {
+            resourceDigest = sidecar.sha256();
+            resourceSize = sidecar.size();
+        } else {
+            try (InputStream in = opener.open()) {
+                resourceSize = digestStream(in, digest);
+                resourceDigest = digest.digest();
+            }
         }
         String hex = HexFormat.of().formatHex(resourceDigest);
         ExtractionDir prepared =
@@ -764,7 +777,8 @@ final class VesperaNativeLoader {
 
         // Only a verified-private directory may serve a cached copy: nobody
         // but this user can replace the file between this check and load.
-        if (prepared.reusable() && isVerifiedCopy(target, resourceDigest, digest)) {
+        if (prepared.reusable() && isVerifiedCopy(target, resourceDigest, digest)
+                && hasExpectedSize(target, resourceSize)) {
             return new Extracted(target, true);
         }
         if (!prepared.reusable()) {
@@ -780,9 +794,18 @@ final class VesperaNativeLoader {
                 digest.reset();
                 copiedBytes = Files.copy(din, temp, StandardCopyOption.REPLACE_EXISTING);
             }
-            requireMatchingSize(resourcePath, resourceSize, copiedBytes);
+            if (resourceSize >= 0) {
+                // Unknown (-1) only for a sidecar digest without a jar entry size.
+                requireMatchingSize(resourcePath, resourceSize, copiedBytes);
+            }
             requireMatchingSize(resourcePath, copiedBytes, Files.size(temp));
-            requireMatchingDigest(resourcePath, resourceDigest, digest.digest());
+            byte[] copiedDigest = digest.digest();
+            if (sidecar != null && !MessageDigest.isEqual(resourceDigest, copiedDigest)) {
+                throw new UnsatisfiedLinkError("Native library integrity check failed for " + resourcePath
+                        + ": the bundled resource does not match its " + NativeDigestSidecar.SIDECAR_SUFFIX
+                        + " sidecar (a modified or inconsistently repackaged JAR).");
+            }
+            requireMatchingDigest(resourcePath, resourceDigest, copiedDigest);
             if (Boolean.getBoolean("vespera.native.verifyExtractedDigest")) {
                 requireMatchingDigest(resourcePath, resourceDigest, digestOfFile(temp, digest));
             }
@@ -829,6 +852,18 @@ final class VesperaNativeLoader {
         }
     }
 
+    /** Whether {@code file} is {@code size} bytes long ({@code size < 0}: unknown, always true). */
+    private static boolean hasExpectedSize(Path file, long size) {
+        if (size < 0) {
+            return true;
+        }
+        try {
+            return Files.size(file) == size;
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
     /** Whether {@code file} exists and its SHA-256 equals {@code expected}. */
     static boolean isVerifiedCopy(Path file, byte[] expected, MessageDigest digest) {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
@@ -839,70 +874,6 @@ final class VesperaNativeLoader {
         } catch (IOException unreadable) {
             return false;
         }
-    }
-
-    /**
-     * Best-effort removal of pre content-addressing extractions
-     * ({@code vespera-<digits>.(dll|so|dylib)} directly in {@code tmpDir})
-     * older than {@link #LEGACY_MIN_AGE_MILLIS}. A file another process
-     * still has loaded either cannot be deleted (Windows — the failure is
-     * ignored) or stays mapped by that process after unlinking (POSIX); the
-     * age guard keeps an old JVM that is extracting right now from losing its
-     * file before {@code System.load}. Disable with
-     * {@code -Dvespera.native.cleanupLegacy=false}. Returns the delete count.
-     */
-    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis) {
-        return cleanupLegacyExtractions(tmpDir, nowMillis, dir -> Files.newDirectoryStream(dir, "vespera-*"));
-    }
-
-    /**
-     * {@link #cleanupLegacyExtractions(Path, long)} over the listing {@code lister} opens. A
-     * listing that fails while it is read ({@link DirectoryIteratorException}) ends the
-     * cleanup, like an unreadable directory: the library is already loaded.
-     */
-    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis, NativeExtractionSweep.DirectoryLister lister) {
-        if ("false".equalsIgnoreCase(System.getProperty("vespera.native.cleanupLegacy"))) {
-            return 0;
-        }
-        try {
-            return cleanupLegacyExtractions(tmpDir, nowMillis, lister, currentUser());
-        } catch (IOException | SecurityException noCurrentUser) {
-            return 0;
-        }
-    }
-
-    /**
-     * {@link #cleanupLegacyExtractions(Path, long, NativeExtractionSweep.DirectoryLister)} for the
-     * owner {@code me}: only regular files {@code me} owns are candidates; a link is never followed
-     * and never deleted as a legacy file, and another user's file is left alone.
-     */
-    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis,
-            NativeExtractionSweep.DirectoryLister lister, UserPrincipal me) {
-        int deleted = 0;
-        try (DirectoryStream<Path> files = lister.list(tmpDir)) {
-            for (Path file : files) {
-                try {
-                    if (LEGACY_EXTRACTION.matcher(file.getFileName().toString()).matches()
-                            && ownedOldRegularFile(file, me, nowMillis)
-                            && Files.deleteIfExists(file)) {
-                        deleted++;
-                    }
-                } catch (IOException | SecurityException inUseOrDenied) {
-                    // In use by another process / not ours: leave it.
-                }
-            }
-        } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
-            // Cleanup is purely opportunistic.
-        }
-        return deleted;
-    }
-
-    /** A regular file, not a link, owned by {@code me} and older than {@link #LEGACY_MIN_AGE_MILLIS}. */
-    static boolean ownedOldRegularFile(Path file, UserPrincipal me, long nowMillis) throws IOException {
-        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        return attrs.isRegularFile()
-                && nowMillis - attrs.lastModifiedTime().toMillis() >= LEGACY_MIN_AGE_MILLIS
-                && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
     }
 
     static MessageDigest messageDigest(String algorithm) {
