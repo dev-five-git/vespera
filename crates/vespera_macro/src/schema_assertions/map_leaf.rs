@@ -554,9 +554,22 @@ fn collector_at(path: &Path) -> UseCollector {
         let text = content.as_str();
         file_cache::with_fallback_parse(text.strip_prefix('\u{feff}').unwrap_or(text), |file| {
             collector.visit_file(file);
+            // The same parse indexes the file's enum / struct declarations (`serde_repr`).
+            collector.declarations = Some(Rc::new(
+                crate::schema_impl::serde_repr::declarations_of(file),
+            ));
         });
     }
     collector
+}
+
+/// The enum / struct declarations of the file at `path` (see
+/// `serde_repr::declarations_of`), from the same memoized parse as its bindings
+/// (`None`: the file cannot be read or does not parse).
+pub fn file_declarations(
+    path: &Path,
+) -> Option<Rc<Vec<crate::schema_impl::serde_repr::Declaration>>> {
+    memoized_collector(Some(path)).declarations.clone()
 }
 
 /// The file-wide crate aliases of the file at `path` (`None`: no file is known).
@@ -657,6 +670,9 @@ struct UseCollector {
     inline_modules: Vec<Vec<String>>,
     /// The per-scopes answers already worked out for this file (see [`ScopeMemo`]).
     memo: ScopeMemo,
+    /// The file's enum / struct declarations, read off the same parse (`None` when
+    /// the file was not parsed, see [`file_declarations`]).
+    declarations: Option<Rc<Vec<crate::schema_impl::serde_repr::Declaration>>>,
 }
 
 impl UseCollector {
@@ -899,9 +915,9 @@ mod scoped;
 mod use_tree;
 use inherited::ScopeMemo;
 #[cfg(test)]
-use inherited::scopes_inherited;
-#[cfg(test)]
 pub(super) use inherited::inherited_names_of;
+#[cfg(test)]
+use inherited::scopes_inherited;
 pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};
 
 #[cfg(test)]

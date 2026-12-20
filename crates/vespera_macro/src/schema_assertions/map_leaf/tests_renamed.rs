@@ -198,15 +198,22 @@ fn scope_answers_are_worked_out_once_per_scopes() {
     let collector = collect(src);
     let scopes = page_scopes(&collector);
     let first = unrewritten_names(&collector, &scopes);
-    assert!(std::rc::Rc::ptr_eq(&first, &unrewritten_names(&collector, &scopes)));
+    assert!(std::rc::Rc::ptr_eq(
+        &first,
+        &unrewritten_names(&collector, &scopes)
+    ));
     assert!(first.contains("Map"));
     let compute = || super::scopes_inherited(&collector, &scopes);
     let inherited = collector.memo.inherited(&scopes, compute);
-    let again = collector.memo.inherited(&scopes, || unreachable!("served from the memo"));
+    let again = collector
+        .memo
+        .inherited(&scopes, || unreachable!("served from the memo"));
     assert!(std::rc::Rc::ptr_eq(&inherited, &again));
     let names: Vec<&str> = inherited.iter().map(|found| found.name.as_str()).collect();
     assert_eq!(names, ["Map"]);
     // Other scopes are not served the first answer.
-    let other = collector.memo.inherited(&[], || super::scopes_inherited(&collector, &[]));
+    let other = collector
+        .memo
+        .inherited(&[], || super::scopes_inherited(&collector, &[]));
     assert!(other.is_empty());
 }

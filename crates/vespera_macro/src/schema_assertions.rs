@@ -62,7 +62,7 @@ use map_leaf::{
     crate_alias_import, expand_std_aliases, inherited_errors, inherited_names,
     is_serde_json_map_leaf, through_crate_alias,
 };
-pub use map_leaf::{call_site_path, resolve_file_aliases, with_declaring_item};
+pub use map_leaf::{call_site_path, file_declarations, resolve_file_aliases, with_declaring_item};
 
 /// Emit BOTH the marker-trait impl AND the per-field leaf-type
 /// assertions for `input` — the single entry point called from

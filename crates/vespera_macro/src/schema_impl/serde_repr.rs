@@ -214,7 +214,7 @@ const KNOWN_DERIVES: [&str; 4] = [
 ];
 
 /// One enum / struct declaration of a file.
-struct Declaration {
+pub(crate) struct Declaration {
     is_struct: bool,
     ident: String,
     /// The ident's `(line, column)`.
@@ -223,10 +223,18 @@ struct Declaration {
     derives: Vec<&'static str>,
 }
 
-/// A file's declarations (`None`: it does not parse).
-struct Declarations(Option<std::rc::Rc<Vec<Declaration>>>);
-
+/// The declarations of the file at `file` (`None`: it cannot be read or does not
+/// parse). They are read off the call-site file's binding index
+/// (`schema_assertions::call_site_declarations`): that one fallback parse per
+/// file version serves both, where each kept a parse of its own.
 fn declarations(file: &Path) -> Option<std::rc::Rc<Vec<Declaration>>> {
+    crate::schema_assertions::file_declarations(file)
+}
+
+/// Every enum / struct declaration of `file` (a parse with proc-macro2's fallback
+/// forced, so its spans carry real positions: compiler spans of re-parsed text all
+/// point at the call site), with its [`KNOWN_DERIVES`].
+pub(crate) fn declarations_of(file: &syn::File) -> Vec<Declaration> {
     #[derive(Default)]
     struct Finder(Vec<Declaration>);
     impl Finder {
@@ -254,15 +262,9 @@ fn declarations(file: &Path) -> Option<std::rc::Rc<Vec<Declaration>>> {
             syn::visit::visit_item_struct(self, item);
         }
     }
-    use crate::schema_macro::file_cache;
-    let cached = file_cache::derived(file, |content| {
-        Declarations(file_cache::with_fallback_parse(content, |file| {
-            let mut finder = Finder::default();
-            syn::visit::Visit::visit_file(&mut finder, file);
-            std::rc::Rc::new(finder.0)
-        }))
-    })?;
-    cached.0.clone()
+    let mut finder = Finder::default();
+    syn::visit::Visit::visit_file(&mut finder, file);
+    finder.0
 }
 
 /// Whether a `#[derive(..)]` among `attrs` names `name` (by any path), also

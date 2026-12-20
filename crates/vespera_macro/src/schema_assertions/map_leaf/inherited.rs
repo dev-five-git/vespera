@@ -80,7 +80,10 @@ fn call_site_inherited(site: &DeriveSite) -> Vec<InheritedName> {
 }
 
 /// The [`InheritedName`]s of a derive declared in `scopes` of the file `collector` read.
-pub(super) fn scopes_inherited(collector: &UseCollector, scopes: &[Vec<String>]) -> Vec<InheritedName> {
+pub(super) fn scopes_inherited(
+    collector: &UseCollector,
+    scopes: &[Vec<String>],
+) -> Vec<InheritedName> {
     // The derive's module is its innermost scope's module (a block derive sits in one).
     scopes.last().map_or_else(Vec::new, |deepest| {
         collector
