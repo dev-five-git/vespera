@@ -41,7 +41,7 @@ use crate::schema_macro::file_cache;
 
 use imports::{CronImports, Inherited, in_module_form};
 use module_index::ModuleIndex;
-use summary::{CfgGate, CronAttr, CronJob, ItemSummary, ModuleSummary, file_summary};
+use summary::{CfgGate, CronAttr, CronJob, ItemSummary, ModuleSummary};
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
 /// Only a pre-filter: `#[cron ("..")]` is valid Rust too, so the marker is the
@@ -68,7 +68,12 @@ pub(super) fn discover_cron_jobs(
                 || has_scan_marker(src_dir)
                 || call_site.is_some_and(|call_site| outside_src_has_cron(src_dir, call_site))
         })
-        .and_then(|src_dir| crate_tree(src_dir, call_site));
+        .and_then(|src_dir| {
+            persist::begin(src_dir);
+            let tree = crate_tree(src_dir, call_site);
+            persist::finish();
+            tree
+        });
     let storage = same_target(
         storage,
         tree.as_ref(),
@@ -484,7 +489,7 @@ impl ModuleTree {
         }
         self.files.insert(display.clone());
         self.stack.push(display.clone());
-        if let Some(summary) = file_summary(file) {
+        if let Some(summary) = persist::summary(file, &display) {
             let scope = Scope {
                 mod_dir,
                 module_path,
@@ -704,7 +709,9 @@ fn cron_module_path(relative: &str) -> String {
 mod imports;
 mod index;
 mod module_index;
+mod persist;
 mod summary;
+mod summary_parse;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -719,3 +726,5 @@ mod tests_gate;
 mod tests_index;
 #[cfg(test)]
 mod tests_inline_path;
+#[cfg(test)]
+mod tests_persist;

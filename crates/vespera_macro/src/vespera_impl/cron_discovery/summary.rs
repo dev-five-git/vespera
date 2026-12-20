@@ -21,7 +21,7 @@ use super::imports::{ModuleImports, cron_imports, in_module_form};
 /// needs it: `dead` when a predicate is statically false (rustc never compiles
 /// the item), else the predicates still undecided (a statically true one holds
 /// and is dropped). Nested gates combine with [`CfgGate::inside`].
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct CfgGate {
     pub(super) dead: bool,
     /// Token text of each undecided predicate, outermost first.
@@ -66,11 +66,13 @@ pub(super) type CronJob = (String, crate::metadata::CronOptions, Vec<String>);
 /// Plain data derived from one parse, kept while the file is unchanged
 /// (`file_cache::derived`): every `vespera!` walks the whole crate,
 /// route-cache hits included.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct FileSummary {
     pub(super) module: ModuleSummary,
 }
 
 /// The items of one module (a file or an inline `mod`) and its `use` decisions.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ModuleSummary {
     pub(super) imports: ModuleImports,
     pub(super) items: Vec<ItemSummary>,
@@ -80,6 +82,7 @@ pub(super) struct ModuleSummary {
 }
 
 /// One item the walk reads: a `mod` or a function carrying a cron attribute.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum ItemSummary {
     Mod {
         /// Unraw name.
@@ -105,6 +108,7 @@ pub(super) enum ItemSummary {
 /// One attribute of a fn that may be a `#[cron]`, whichever path it is spelled
 /// with: which of them is one depends on the imports of the module the fn is
 /// in, so that is decided at walk time.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CronAttr {
     /// The path the attribute is spelled with (`cron`, `job`, `v::cron`).
     pub(super) segments: Vec<String>,
@@ -137,7 +141,7 @@ pub(super) fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
             (content.contains("mod") || collect_jobs)
                 .then(|| {
                     super::super::profile::bump(super::super::profile::Counter::CronParse);
-                    syn::parse_file(content).ok()
+                    super::summary_parse::parse_summary(content)
                 })
                 .flatten()
                 .map(|ast| {
