@@ -73,12 +73,21 @@ pub(super) fn take_summary() -> String {
     })
 }
 
-/// Print the counters (and reset them) when profiling is on.
+/// Print the counters (and reset them) when profiling is on. Otherwise they
+/// are kept until the next expansion starts ([`start`]), so a test can read
+/// what one expansion did.
 pub(super) fn report(enabled: bool, macro_label: &str) {
-    let summary = take_summary();
     if enabled {
-        eprintln!("[vespera-profile] {macro_label} counters: {summary}");
+        eprintln!(
+            "[vespera-profile] {macro_label} counters: {}",
+            take_summary()
+        );
     }
+}
+
+/// Reset the counters at the start of an expansion.
+pub(super) fn start() {
+    let _ = take_summary();
 }
 
 #[cfg(test)]
@@ -96,7 +105,17 @@ mod tests {
         assert!(summary.contains("cron_probe=1"), "{summary}");
         assert!(summary.starts_with("merge_resolve=0 "), "{summary}");
         assert!(take_summary().contains("file_read=0"));
-        report(true, "test");
+        bump(Counter::FileRead);
         report(false, "test");
+        assert!(take_summary().contains("file_read=1"), "kept while off");
+        bump(Counter::FileRead);
+        report(true, "test");
+        assert!(
+            take_summary().contains("file_read=0"),
+            "reset once reported"
+        );
+        bump(Counter::FileRead);
+        start();
+        assert!(take_summary().contains("file_read=0"));
     }
 }

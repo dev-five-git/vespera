@@ -731,15 +731,27 @@ pub(super) fn read_cache(cache_path: &Path) -> Option<VesperaCache> {
 /// The cache at `cache_path` when it is fresh for `key`; its metadata is
 /// deserialized only then. `None` on any failure (a miss).
 pub(super) fn read_fresh_cache(cache_path: &Path, key: &CacheKey<'_>) -> Option<FreshCache> {
+    read_cache_for(cache_path, key).ok()
+}
+
+/// [`read_fresh_cache`], but a miss keeps the header of a stale cache: its
+/// recorded output hashes and fingerprints let a regeneration that produced
+/// the same specs skip rewriting (and re-reading) the files that hold them.
+pub(super) fn read_cache_for(
+    cache_path: &Path,
+    key: &CacheKey<'_>,
+) -> Result<FreshCache, Option<Box<VesperaCache>>> {
     super::profile::bump(super::profile::Counter::FileRead);
-    let content = std::fs::read_to_string(cache_path).ok()?;
+    let content = std::fs::read_to_string(cache_path).map_err(|_| None)?;
     let (header, metadata) = split_cache(&content);
-    let header: VesperaCache = serde_json::from_str(header).ok()?;
+    let header: VesperaCache = serde_json::from_str(header).map_err(|_| None)?;
     if !header.is_fresh(key) {
-        return None;
+        return Err(Some(Box::new(header)));
     }
-    let metadata = serde_json::from_str(metadata).ok()?;
-    Some(FreshCache { header, metadata })
+    match serde_json::from_str(metadata) {
+        Ok(metadata) => Ok(FreshCache { header, metadata }),
+        Err(_) => Err(Some(Box::new(header))),
+    }
 }
 
 /// Write cache to disk: `cache`'s header line, then `metadata_json`.

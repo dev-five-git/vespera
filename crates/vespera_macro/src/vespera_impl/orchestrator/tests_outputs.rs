@@ -100,3 +100,79 @@ fn a_deleted_or_edited_output_is_rewritten_on_a_hit(#[case] replacement: Option<
     );
     assert_eq!(fs::read_to_string(&openapi).unwrap(), written);
 }
+
+/// A miss that regenerates the same specs (an edit that changes no route)
+/// trusts the stale cache's record: no output or sidecar is compared or
+/// rewritten, every mtime stays, and the expansion is unchanged. An output or
+/// sidecar that lost its recorded fingerprint is still written again.
+#[rstest::rstest]
+#[case::all_intact(false, false)]
+#[case::output_edited(true, false)]
+#[case::sidecars_deleted(false, true)]
+fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
+    #[case] edit_output: bool,
+    #[case] delete_sidecars: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let (mut processed, openapi) = app(&dir);
+    processed.docs_url = Some("/docs".to_string());
+    let tokens = || {
+        process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site())
+            .expect("vespera! expands")
+            .to_string()
+    };
+    let first = tokens();
+    let written = fs::read_to_string(&openapi).unwrap();
+    let vespera_dir = crate::vespera_impl::path_utils::find_target_dir(dir.path()).join("vespera");
+    let sidecars = || -> Vec<(PathBuf, std::time::SystemTime)> {
+        let mut files: Vec<_> = fs::read_dir(&vespera_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                (path, modified)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = sidecars();
+    assert_eq!(before.len(), 2, "pretty + embed sidecars");
+    if edit_output {
+        fs::write(&openapi, "{}").unwrap();
+    }
+    if delete_sidecars {
+        for (path, _) in &before {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let output_mtime = fs::metadata(&openapi).unwrap().modified().unwrap();
+    // A whitespace edit of the route file: a miss with the same specs.
+    let route = dir.path().join("users.rs");
+    let source = fs::read_to_string(&route).unwrap();
+    fs::write(&route, format!("{source}\n")).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(tokens(), first);
+    let counters = crate::vespera_impl::profile::take_summary();
+    assert_eq!(fs::read_to_string(&openapi).unwrap(), written);
+    if edit_output || delete_sidecars {
+        assert!(!counters.contains("file_write=0"), "{counters}");
+    } else {
+        assert!(
+            counters.contains("file_compare=0 file_write=0"),
+            "{counters}"
+        );
+        assert_eq!(
+            fs::metadata(&openapi).unwrap().modified().unwrap(),
+            output_mtime
+        );
+        assert_eq!(sidecars(), before);
+    }
+    // The cache recorded the files as they are now: the next run is a hit.
+    let cache = mark_cache(dir.path());
+    assert_eq!(tokens(), first);
+    assert!(fs::read_to_string(&cache).unwrap().contains("hit_probe"));
+}

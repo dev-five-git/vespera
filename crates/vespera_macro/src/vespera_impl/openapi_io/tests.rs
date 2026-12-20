@@ -802,7 +802,11 @@ fn embedding_reports_directory_creation_and_spec_write_errors() {
     let _env_guard = test_env::set_var("CARGO_MANIFEST_DIR", create_temp.path());
     fs::create_dir_all(vespera_dir_of(create_temp.path()).parent().unwrap()).unwrap();
     fs::write(vespera_dir_of(create_temp.path()), "blocking file").unwrap();
-    let Err(create_error) = write_spec_for_embedding("t", Some("{}".to_string())) else {
+    let Err(create_error) = write_spec_for_embedding(
+        "t",
+        Some(("{}".to_string(), hash_str("{}"))),
+        &PreviousOutputs::default(),
+    ) else {
         panic!("blocking parent must fail directory creation");
     };
     assert!(
@@ -816,7 +820,11 @@ fn embedding_reports_directory_creation_and_spec_write_errors() {
     let spec_path = embed_spec_path("t", hash_str("{}"));
     fs::create_dir_all(&spec_path).unwrap();
     fs::write(spec_path.join("occupied"), "").unwrap();
-    let Err(write_error) = write_spec_for_embedding("t", Some("{}".to_string())) else {
+    let Err(write_error) = write_spec_for_embedding(
+        "t",
+        Some(("{}".to_string(), hash_str("{}"))),
+        &PreviousOutputs::default(),
+    ) else {
         panic!("a directory cannot be overwritten as a spec file");
     };
     assert!(

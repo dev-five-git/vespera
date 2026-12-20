@@ -32,10 +32,65 @@ pub(super) fn display_merge_path(path: &syn::Path) -> String {
 /// The docs/redoc URLs are intentionally **not** carried here: the sole
 /// consumer (`vespera_impl::orchestrator`) reads them straight off
 /// `ProcessedVesperaInput`, so mirroring them would be dead weight.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct OpenApiWriteResult {
     pub spec_json: Option<String>,
     pub spec_pretty: Option<String>,
+}
+
+/// What a stale cache of this invocation recorded about the files a
+/// regeneration writes: when the new spec hashes the same and a file still has
+/// the fingerprint recorded for it, the file already holds that spec (the
+/// trust model of a cache hit) and is neither compared nor rewritten.
+#[derive(Default)]
+pub(super) struct PreviousOutputs<'a> {
+    pub(super) pretty_hash: Option<u64>,
+    pub(super) pretty_fingerprint: Option<u64>,
+    pub(super) json_hash: Option<u64>,
+    pub(super) json_fingerprint: Option<u64>,
+    pub(super) output_fingerprints: Option<&'a HashMap<String, u64>>,
+}
+
+impl<'a> PreviousOutputs<'a> {
+    pub(super) fn of(cache: &'a super::cache::VesperaCache) -> Self {
+        Self {
+            pretty_hash: cache.spec_pretty_hash,
+            pretty_fingerprint: cache.spec_pretty_fingerprint,
+            json_hash: cache.spec_json_hash,
+            json_fingerprint: cache.spec_json_fingerprint,
+            output_fingerprints: Some(&cache.openapi_file_fingerprints),
+        }
+    }
+
+    /// The fingerprint recorded for the sidecar at `path` of content `hash`,
+    /// when it is still that file's fingerprint.
+    fn intact(path: &Path, hash: u64, previous: (Option<u64>, Option<u64>)) -> Option<u64> {
+        let (previous_hash, fingerprint) = previous;
+        (previous_hash == Some(hash))
+            .then_some(fingerprint)
+            .flatten()
+            .filter(|fingerprint| path_fingerprint(path) == Some(*fingerprint))
+    }
+}
+
+/// A generated document: the pretty text (written to every `openapi.json`)
+/// with its content hash, and the document itself while the compact spec is
+/// still to be serialized (see [`compact_spec`]), so the two texts never
+/// coexist.
+pub(super) struct GeneratedOpenApi {
+    pub(super) pretty: Option<(String, u64)>,
+    /// The recorded output fingerprints, when every output already held the
+    /// pretty spec (nothing was compared or written).
+    pub(super) intact_outputs: Option<HashMap<String, u64>>,
+    pub(super) doc: Option<vespera_core::openapi::OpenApi>,
+}
+
+/// The compact spec for embedding (smaller binary, faster downstream
+/// compilation).
+pub(super) fn compact_spec(doc: &vespera_core::openapi::OpenApi) -> MacroResult<String> {
+    super::profile::bump(super::profile::Counter::SpecSerialize);
+    serde_json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
 }
 
 pub(super) struct EmbeddedSpecWrite {
@@ -72,7 +127,8 @@ fn serves_spec(input: &ProcessedVesperaInput) -> bool {
     input.docs_url.is_some() || input.redoc_url.is_some() || input.spec_url.is_some()
 }
 
-/// Generate `OpenAPI` JSON and write to files, returning docs info
+/// Generate `OpenAPI` JSON and write to files, returning both texts.
+#[cfg(test)]
 pub fn generate_and_write_openapi(
     input: &ProcessedVesperaInput,
     metadata: &CollectedMetadata,
@@ -80,6 +136,30 @@ pub fn generate_and_write_openapi(
     route_storage: &[StoredRouteInfo],
     merge_specs: &mut MergeSpecCache,
 ) -> MacroResult<OpenApiWriteResult> {
+    let generated = generate_openapi(
+        input,
+        metadata,
+        file_asts,
+        route_storage,
+        merge_specs,
+        &PreviousOutputs::default(),
+    )?;
+    Ok(OpenApiWriteResult {
+        spec_json: generated.doc.as_ref().map(compact_spec).transpose()?,
+        spec_pretty: generated.pretty.map(|(pretty, _)| pretty),
+    })
+}
+
+/// Generate the `OpenAPI` document and write the pretty spec to every
+/// `openapi.json` output (skipped when `previous` proves them intact).
+pub(super) fn generate_openapi(
+    input: &ProcessedVesperaInput,
+    metadata: &CollectedMetadata,
+    file_asts: HashMap<String, syn::File>,
+    route_storage: &[StoredRouteInfo],
+    merge_specs: &mut MergeSpecCache,
+    previous: &PreviousOutputs<'_>,
+) -> MacroResult<GeneratedOpenApi> {
     // The document never describes `cfg(test)`-only routes / schemas: every
     // build (library, test harness, rust-analyzer) writes the same files.
     let documented = crate::collector::test_scope::documented_view(metadata);
@@ -89,9 +169,10 @@ pub fn generate_and_write_openapi(
         // still a mistake: check it against the declared schemes plus those
         // the merged children publish, like the document path does.
         validate_security_without_doc(input, metadata, merge_specs)?;
-        return Ok(OpenApiWriteResult {
-            spec_json: None,
-            spec_pretty: None,
+        return Ok(GeneratedOpenApi {
+            pretty: None,
+            intact_outputs: None,
+            doc: None,
         });
     }
 
@@ -197,33 +278,39 @@ pub fn generate_and_write_openapi(
     // file users diff in CI.  Keep two direct serialisations.
     //
     // Pretty-print for user-visible files.
-    let spec_pretty = write_pretty_outputs(&input.openapi_file_names, &openapi_doc)?;
-
-    // Compact JSON for embedding (smaller binary, faster downstream compilation).
-    let spec_json = if serves_spec(input) {
-        super::profile::bump(super::profile::Counter::SpecSerialize);
-        Some(serde_json::to_string(&openapi_doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))?)
-    } else {
-        None
-    };
-
-    Ok(OpenApiWriteResult {
-        spec_json,
-        spec_pretty,
+    let (pretty, intact_outputs) =
+        write_pretty_outputs(&input.openapi_file_names, &openapi_doc, previous)?;
+    Ok(GeneratedOpenApi {
+        pretty,
+        intact_outputs,
+        doc: serves_spec(input).then_some(openapi_doc),
     })
 }
 
-/// Serialise the pretty document and write it to every `openapi.json` output;
-/// `None` when no output is configured.
+/// The pretty spec with its content hash, and the recorded fingerprints of the
+/// outputs when they were all intact.
+type PrettyOutputs = (Option<(String, u64)>, Option<HashMap<String, u64>>);
+
+/// Serialise the pretty document (with its content hash) and write it to every
+/// `openapi.json` output; `None` when no output is configured. Outputs that
+/// `previous` proves already hold it are not touched: their recorded
+/// fingerprints come back.
 fn write_pretty_outputs(
     openapi_file_names: &[String],
     openapi_doc: &vespera_core::openapi::OpenApi,
-) -> MacroResult<Option<String>> {
+    previous: &PreviousOutputs<'_>,
+) -> MacroResult<PrettyOutputs> {
     if openapi_file_names.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     super::profile::bump(super::profile::Counter::SpecSerialize);
     let json_pretty = serde_json::to_string_pretty(openapi_doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))?;
+    let hash = super::cache::hash_str(&json_pretty);
+    if let Some(stored) = previous.output_fingerprints.filter(|stored| {
+        previous.pretty_hash == Some(hash) && openapi_outputs_intact(openapi_file_names, stored)
+    }) {
+        return Ok((Some((json_pretty, hash)), Some(stored.clone())));
+    }
     for openapi_file_name in openapi_file_names {
         let file_path = &resolve_manifest_relative(openapi_file_name);
         if let Some(parent) = file_path.parent() {
@@ -234,7 +321,7 @@ fn write_pretty_outputs(
         // `include_str!` / a CI diff must never read a torn one.
         super::sidecar_write::write_atomic(file_path, &json_pretty).map_err(|e| err_call_site(format!("OpenAPI output: failed to write file '{openapi_file_name}'. Error: {e}. Ensure the file path is writable.")))?;
     }
-    Ok(Some(json_pretty))
+    Ok((Some((json_pretty, hash)), None))
 }
 
 /// [`validate_security_references`] for an expansion that generates no
@@ -481,11 +568,20 @@ pub(super) fn load_validated_sidecar_specs_for(
     })
 }
 
-/// Write the pretty-spec sidecar (write-if-differs).  Best-effort like
-/// the cache itself: failures only cost a future cache miss.
-pub(super) fn write_pretty_sidecar(tag: &str, spec_pretty: Option<&str>) -> Option<u64> {
-    let pretty = spec_pretty?;
-    let path = pretty_sidecar_path(tag, super::cache::hash_str(pretty));
+/// Write the pretty-spec sidecar (write-if-differs; untouched when `previous`
+/// proves it intact).  Best-effort like the cache itself: failures only cost a
+/// future cache miss.
+pub(super) fn write_pretty_sidecar(
+    tag: &str,
+    spec_pretty: Option<(&str, u64)>,
+    previous: &PreviousOutputs<'_>,
+) -> Option<u64> {
+    let (pretty, hash) = spec_pretty?;
+    let path = pretty_sidecar_path(tag, hash);
+    let recorded = (previous.pretty_hash, previous.pretty_fingerprint);
+    if let Some(fingerprint) = PreviousOutputs::intact(&path, hash, recorded) {
+        return Some(fingerprint);
+    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -497,12 +593,20 @@ pub(super) fn write_pretty_sidecar(tag: &str, spec_pretty: Option<&str>) -> Opti
 /// Write compact spec JSON to target dir for `include_str!` embedding.
 pub(super) fn write_spec_for_embedding(
     tag: &str,
-    spec_json: Option<String>,
+    spec_json: Option<(String, u64)>,
+    previous: &PreviousOutputs<'_>,
 ) -> syn::Result<Option<EmbeddedSpecWrite>> {
-    let Some(json) = spec_json else {
+    let Some((json, hash)) = spec_json else {
         return Ok(None);
     };
-    let spec_file = embed_spec_path(tag, super::cache::hash_str(&json));
+    let spec_file = embed_spec_path(tag, hash);
+    let recorded = (previous.json_hash, previous.json_fingerprint);
+    if let Some(fingerprint) = PreviousOutputs::intact(&spec_file, hash, recorded) {
+        return Ok(Some(EmbeddedSpecWrite {
+            tokens: embed_tokens(&spec_file),
+            fingerprint: Some(fingerprint),
+        }));
+    }
     if let Some(parent) = spec_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             syn::Error::new(

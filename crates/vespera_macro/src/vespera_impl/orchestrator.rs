@@ -19,15 +19,15 @@ use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
         compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, read_fresh_cache, sidecar_matches, storage_hash,
-        write_cache,
+        get_export_cache_path, hash_str, read_cache_for, read_fresh_cache, sidecar_matches,
+        storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
     invocation::invocation_tag,
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
-        ensure_openapi_files_from_cache, generate_and_write_openapi,
+        PreviousOutputs, compact_spec, ensure_openapi_files_from_cache, generate_openapi,
         load_validated_sidecar_specs_for, openapi_output_fingerprints, openapi_outputs_intact,
         write_pretty_sidecar, write_spec_for_embedding,
     },
@@ -73,6 +73,7 @@ pub fn process_vespera_macro(
 ) -> syn::Result<proc_macro2::TokenStream> {
     // Drop rust-analyzer leftovers of renamed / deleted handlers (see
     // `macro_storage::retain_declared`).
+    super::profile::start();
     let route_storage = crate::macro_storage::retain_declared(route_storage);
     let route_storage: &[StoredRouteInfo] = &route_storage;
     let profile_start = if crate::env_access::var("VESPERA_PROFILE").is_ok() {
@@ -146,7 +147,10 @@ pub fn process_vespera_macro(
         schema_hash,
         config_hash,
     };
-    let cached = read_fresh_cache(&cache_path, &cache_key);
+    let (cached, outdated) = match read_cache_for(&cache_path, &cache_key) {
+        Ok(fresh) => (Some(fresh), None),
+        Err(outdated) => (None, outdated),
+    };
     stage("read_cache");
     // Hash-validate the sidecar spec files (the cache only stores
     // hashes — content lives in `target/vespera/`).  Validation
@@ -213,23 +217,42 @@ pub fn process_vespera_macro(
         )?;
         stage("merge_conflicts");
 
-        let openapi = generate_and_write_openapi(
+        // A stale cache's record of the outputs: a regeneration that yields the
+        // same specs reads and rewrites none of the files that hold them.
+        let previous = outdated
+            .as_deref()
+            .map(PreviousOutputs::of)
+            .unwrap_or_default();
+        let openapi = generate_openapi(
             processed,
             &metadata,
             file_asts,
             route_storage,
             &mut merge_specs,
+            &previous,
         )?;
         stage("generate_and_write_openapi");
 
-        let spec_json_hash = openapi.spec_json.as_deref().map(hash_str);
-        let spec_pretty_hash = openapi.spec_pretty.as_deref().map(hash_str);
-        let spec_pretty_fingerprint = write_pretty_sidecar(&tag, openapi.spec_pretty.as_deref());
-        let openapi_file_fingerprints = openapi_output_fingerprints(
-            &processed.openapi_file_names,
-            openapi.spec_pretty.as_deref(),
-        );
-        let embed_spec = write_spec_for_embedding(&tag, openapi.spec_json)?;
+        // Everything that needs the pretty text runs before the compact one
+        // is serialized, so the two never coexist.
+        let pretty = openapi
+            .pretty
+            .as_ref()
+            .map(|(text, hash)| (text.as_str(), *hash));
+        let spec_pretty_hash = pretty.map(|(_, hash)| hash);
+        let spec_pretty_fingerprint = write_pretty_sidecar(&tag, pretty, &previous);
+        let openapi_file_fingerprints = openapi.intact_outputs.unwrap_or_else(|| {
+            openapi_output_fingerprints(&processed.openapi_file_names, pretty.map(|(text, _)| text))
+        });
+        drop(openapi.pretty);
+        let spec_json = openapi.doc.as_ref().map(compact_spec).transpose()?;
+        drop(openapi.doc);
+        let spec_json = spec_json.map(|json| {
+            let hash = hash_str(&json);
+            (json, hash)
+        });
+        let spec_json_hash = spec_json.as_ref().map(|(_, hash)| *hash);
+        let embed_spec = write_spec_for_embedding(&tag, spec_json, &previous)?;
         let (spec_tokens, spec_json_fingerprint) =
             embed_spec.map_or((None, None), |spec| (Some(spec.tokens), spec.fingerprint));
         stage("write_spec_for_embedding");
@@ -390,6 +413,7 @@ pub fn process_export_app(
 ) -> syn::Result<proc_macro2::TokenStream> {
     // Drop rust-analyzer leftovers of renamed / deleted handlers (see
     // `macro_storage::retain_declared`).
+    super::profile::start();
     let route_storage = crate::macro_storage::retain_declared(route_storage);
     let route_storage: &[StoredRouteInfo] = &route_storage;
     let profile_start = if crate::env_access::var("VESPERA_PROFILE").is_ok() {
