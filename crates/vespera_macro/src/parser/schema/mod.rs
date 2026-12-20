@@ -33,6 +33,7 @@ mod embedded;
 mod enum_schema;
 mod garde_rules;
 mod generics;
+pub mod ident_text;
 pub mod request_view;
 pub mod schema_attrs;
 mod scoped_ident;

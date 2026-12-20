@@ -9,6 +9,7 @@ use std::{
 use syn::ext::IdentExt;
 use vespera_core::schema::{Schema, SchemaRef};
 
+use super::ident_text::ident_text;
 use super::serde_attrs::{
     SerdeEnumRepr, SerdeSide, extract_deny_unknown_fields, extract_doc_comment, extract_enum_repr,
     extract_rename_all_fields_for, extract_rename_all_for, extract_untagged,
@@ -248,7 +249,9 @@ fn validate_enum_with_file(
     if overridden(SerdeSide::Serialize).is_some() && overridden(SerdeSide::Deserialize).is_some() {
         return Ok(());
     }
-    let shadowed = file_shadows();
+    // Read only when a bare std name has to be told from a user type.
+    let shadowed = std::cell::LazyCell::new(file_shadows);
+    let shadowed = |name: &str| shadowed.contains(name);
     for variant in &enum_item.variants {
         // An untagged variant carries no tag, so any payload is fine. A
         // variant only one direction skips still reaches the other view (and
@@ -313,10 +316,10 @@ pub fn internally_tagged_non_object_message(tag: &str, variant: &str, inner: &st
 /// user type is called: Rust primitives / `str` / `String`, arrays, slices,
 /// non-empty tuples, std sequences and sets, and `Option`, `Box`, `Rc`, `Arc`
 /// or `Cow` of such a type (`Option<Vec<i32>>` included: a `None` payload is
-/// rejected like the bare type), and those behind `&`. A bare name in
-/// `shadowed` (the file's `use` bindings and local items, see
+/// rejected like the bare type), and those behind `&`. A bare name
+/// `shadowed` reports (the file's `use` bindings and local items, see
 /// `file_shadows`) is a user type, not the std one.
-fn is_unambiguous_non_object(ty: &syn::Type, shadowed: &HashSet<String>) -> bool {
+fn is_unambiguous_non_object(ty: &syn::Type, shadowed: &dyn Fn(&str) -> bool) -> bool {
     match ty {
         syn::Type::Array(_) | syn::Type::Slice(_) => true,
         syn::Type::Tuple(tuple) => !tuple.elems.is_empty(),
@@ -328,8 +331,8 @@ fn is_unambiguous_non_object(ty: &syn::Type, shadowed: &HashSet<String>) -> bool
                 return false;
             };
             match ident.as_str() {
-                "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet" => true,
-                "Option" | "Box" | "Rc" | "Arc" | "Cow" => {
+                name if STD_SEQUENCES.contains(&name) => true,
+                name if STD_WRAPPERS.contains(&name) => {
                     arg.is_some_and(|arg| is_unambiguous_non_object(arg, shadowed))
                 }
                 _ => is_primitive_ident(&ident),
@@ -337,6 +340,23 @@ fn is_unambiguous_non_object(ty: &syn::Type, shadowed: &HashSet<String>) -> bool
         }
         _ => false,
     }
+}
+
+/// std sequences and sets (always arrays) and the wrappers serde sees through.
+const STD_SEQUENCES: &[&str] = &[
+    "Vec",
+    "VecDeque",
+    "LinkedList",
+    "BinaryHeap",
+    "HashSet",
+    "BTreeSet",
+];
+const STD_WRAPPERS: &[&str] = &["Option", "Box", "Rc", "Arc", "Cow"];
+
+/// Whether `is_unambiguous_non_object` can call the bare name `ident` a
+/// non-object at all: any other name is `false` whether shadowed or not.
+fn is_classified_ident(ident: &str) -> bool {
+    STD_SEQUENCES.contains(&ident) || STD_WRAPPERS.contains(&ident) || is_primitive_ident(ident)
 }
 
 /// Scalar idents that serialize as a JSON primitive (never an object).
@@ -355,20 +375,20 @@ fn is_primitive_ident(ident: &str) -> bool {
 /// `shadowed` by the file (`use graph::LinkedList;`) is a user type too.
 fn std_path_ident<'a>(
     path: &'a syn::Path,
-    shadowed: &HashSet<String>,
+    shadowed: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Option<&'a syn::Type>)> {
     let rooted_in_std = path.segments.len() == 1
         || path.segments.first().is_some_and(|first| {
-            matches!(
-                first.ident.unraw().to_string().as_str(),
-                "std" | "core" | "alloc"
-            )
+            matches!(ident_text(&first.ident).as_str(), "std" | "core" | "alloc")
         });
     if !rooted_in_std {
         return None;
     }
     let last = path.segments.last()?;
-    if path.segments.len() == 1 && shadowed.contains(&last.ident.unraw().to_string()) {
+    let ident = ident_text(&last.ident);
+    // A name the caller cannot classify is never asked about (the file is
+    // read only for the names that matter).
+    if path.segments.len() == 1 && is_classified_ident(&ident) && shadowed(&ident) {
         return None;
     }
     let arg = match &last.arguments {
@@ -378,7 +398,7 @@ fn std_path_ident<'a>(
         }),
         _ => None,
     };
-    Some((last.ident.unraw().to_string(), arg))
+    Some((ident, arg))
 }
 
 #[cfg(test)]
