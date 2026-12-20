@@ -41,6 +41,7 @@ use crate::{args, metadata::HeaderParam};
 mod generic_scope;
 mod item_error;
 mod path_check;
+mod signatures;
 
 use item_error::route_item_error;
 
@@ -313,20 +314,39 @@ pub fn stored_signature(
     sig: &syn::Signature,
     source_file: Option<&std::path::Path>,
 ) -> syn::Signature {
+    stored_signature_in(sig, source_file, None)
+}
+
+/// [`stored_signature`] with the parsed `source_file` already in hand
+/// (`same_file`; `None` parses it when it is needed). The alias lookup reads
+/// only the file's module items, `use` trees, inline modules and the
+/// attributes and signatures of its fns, never a top-level fn body, so a full
+/// parse and the shallow one it otherwise takes read the same.
+pub fn stored_signature_in(
+    sig: &syn::Signature,
+    source_file: Option<&std::path::Path>,
+    same_file: Option<&syn::File>,
+) -> syn::Signature {
     let mut sig = sig.clone();
     if let Some(file) = source_file.filter(|_| crate::parser::needs_alias_expansion(&sig)) {
         use crate::schema_macro::file_cache;
         // Only item names, `use` trees and inline modules are read: the
         // handler bodies are skipped.
-        let same_file = file_cache::get_shallow_parsed_file(file);
+        let parsed = match same_file {
+            Some(_) => None,
+            None => file_cache::get_shallow_parsed_file(file),
+        };
         let src_dir =
             file_cache::get_manifest_dir().map(|dir| std::path::PathBuf::from(dir).join("src"));
-        crate::parser::expand_return_type_alias(
-            &mut sig,
-            Some(file),
-            same_file.as_ref(),
-            src_dir.as_deref(),
-        );
+        // The resolution reads the same `src/` files repeatedly: one parse each.
+        crate::parser::with_parse_memo(|| {
+            crate::parser::expand_return_type_alias(
+                &mut sig,
+                Some(file),
+                same_file.or(parsed.as_ref()),
+                src_dir.as_deref(),
+            );
+        });
     }
     sig
 }
@@ -440,7 +460,8 @@ pub fn process_route_attribute(
         source_file.as_deref(),
         inline_module.as_deref(),
     )?;
-    let fn_sig = &stored_signature(&item_fn.sig, source_file.as_deref());
+    // The file's handlers share one parse (see `signatures`).
+    let fn_sig_str = signatures::stored_signature_string(&item_fn.sig, source_file.as_deref());
 
     // A generic handler's response types may not name its type parameters
     // (rejected in `typed_response_assertions`); its other types are asserted.
@@ -497,7 +518,7 @@ pub fn process_route_attribute(
             .map(parse_example_string),
         deprecated: route_args.deprecated || crate::route::has_deprecated_attr(&item_fn.attrs),
         description,
-        fn_sig_str: quote::quote!(#fn_sig).to_string(),
+        fn_sig_str,
         inline_module,
         own_test_only: crate::collector::test_scope::attrs_test_only(&item_fn.attrs),
         file_path: source_file.map(|p| p.display().to_string()),

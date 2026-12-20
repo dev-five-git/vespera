@@ -231,15 +231,51 @@ impl RangeBound for f64 {
 /// `bound` (`0.1` is `0.1f32`), `value` is the documented bound and is kept, so
 /// a client sending the documented `0.1` is not rejected by `maximum = 0.1`.
 fn inward_f32(value: f32, bound: f64, lower: bool) -> f32 {
-    if format!("{value}").parse::<f64>() == Ok(bound) {
-        value
-    } else if lower && f64::from(value) < bound {
-        value.next_up()
-    } else if !lower && f64::from(value) > bound {
-        value.next_down()
+    // Cheap test first: a `value` already on the inside is kept whatever its
+    // decimal says, so only a `value` on the wrong side is formatted.
+    let outside = if lower {
+        f64::from(value) < bound
     } else {
+        f64::from(value) > bound
+    };
+    if !outside || shortest_decimal_is(value, bound) {
         value
+    } else if lower {
+        value.next_up()
+    } else {
+        value.next_down()
     }
+}
+
+/// Whether the shortest decimal of `value` (its `Display`) parses back to
+/// `bound`.  Formatted into a stack buffer: an `f32`'s `Display` (never in
+/// exponent form) is at most 48 bytes (`-0.` + 45 digits for the smallest
+/// subnormal), so the 64-byte buffer always holds it.  Were it ever to
+/// overflow, the answer is `false`: the value is then nudged inward, the
+/// stricter side.
+fn shortest_decimal_is(value: f32, bound: f64) -> bool {
+    struct StackBuf {
+        buf: [u8; 64],
+        len: usize,
+    }
+    impl std::fmt::Write for StackBuf {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+            self.buf
+                .get_mut(self.len..end)
+                .ok_or(std::fmt::Error)?
+                .copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut out = StackBuf {
+        buf: [0; 64],
+        len: 0,
+    };
+    // Only whole `&str`s are copied in, so the prefix is valid UTF-8.
+    std::fmt::Write::write_fmt(&mut out, format_args!("{value}")).is_ok()
+        && std::str::from_utf8(&out.buf[..out.len]).map(str::parse::<f64>) == Ok(Ok(bound))
 }
 
 impl RangeBound for f32 {

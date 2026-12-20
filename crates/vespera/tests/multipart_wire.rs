@@ -469,6 +469,60 @@ fn typed_multipart_non_utf8_bytes_preserved() {
     assert_eq!(json["file_fnv1a"].as_u64(), Some(fnv1a(&payload)));
 }
 
+/// A `NamedTempFile` field streamed in many small request chunks reaches the
+/// temp file byte-exact through its write buffer (256 KiB): a payload larger
+/// than the buffer (flushed mid-field and at the end) and one smaller than it
+/// (its bytes reach the file only through the final flush).
+#[rstest::rstest]
+#[case::larger_than_write_buffer(1024 * 1024 + 13, 4093)]
+#[case::smaller_than_write_buffer(10 * 1024 + 7, 1000)]
+fn typed_multipart_chunked_upload_reaches_temp_file_byte_exact(
+    #[case] size: usize,
+    #[case] chunk_len: usize,
+) {
+    use ::std::collections::VecDeque;
+    use ::std::ops::ControlFlow;
+    use ::vespera_inprocess::{RequestChunk, dispatch_bidirectional_streaming};
+
+    install_router_once();
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let payload = pseudo_random_bytes(size);
+    let wire = encode_multipart_wire("----ChunkedBoundary", "chunked", "c.bin", &payload);
+    let header_end = 4 + u32::from_be_bytes(wire[..4].try_into().expect("4 bytes")) as usize;
+    let mut chunks: VecDeque<Vec<u8>> = wire[header_end..]
+        .chunks(chunk_len)
+        .map(<[u8]>::to_vec)
+        .collect();
+    assert!(chunks.len() > 2, "the body must arrive in many chunks");
+
+    let mut body = Vec::new();
+    let header = runtime.block_on(dispatch_bidirectional_streaming(
+        wire[..header_end].to_vec(),
+        move || {
+            chunks
+                .pop_front()
+                .map_or(RequestChunk::End, RequestChunk::Data)
+        },
+        |chunk| {
+            body.extend_from_slice(chunk);
+            ControlFlow::Continue(())
+        },
+    ));
+    let (header, _) = decode_wire(&header);
+    assert_eq!(
+        header["status"].as_u64(),
+        Some(200),
+        "expected 200, got header={header:#}"
+    );
+    let json: Value = ::serde_json::from_slice(&body).expect("response is JSON");
+    assert_eq!(json["file_size"].as_u64(), Some(size as u64));
+    assert_eq!(json["file_fnv1a"].as_u64(), Some(fnv1a(&payload)));
+}
+
 /// Encode a single named text field as a `multipart/form-data` wire request.
 fn encode_multipart_text(boundary: &str, path: &str, field: &str, value: &[u8]) -> Vec<u8> {
     encode_multipart_texts(boundary, path, &[(field, value)])

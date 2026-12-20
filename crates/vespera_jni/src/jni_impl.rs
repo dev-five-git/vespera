@@ -66,13 +66,16 @@ pub fn shutdown_runtime(timeout: std::time::Duration) -> bool {
 /// Check-and-clear the pending Java exception, reporting whether one
 /// was pending (and therefore cleared).
 ///
-/// This is the JNI symbol modules' SINGLE check-and-clear
-/// implementation: [`clear_pending_exception`] below, the streaming
-/// closures in `crate::streaming_closures` and the direct-buffer symbol
-/// in `jni_impl_direct.rs` all route through it, so a future policy
-/// change (e.g. logging the exception before clearing, or
-/// `exception_describe()` in debug builds) needs to touch ONE site
-/// instead of drifting across the copies.
+/// This is the shared check-and-clear helper of the JNI symbol modules:
+/// [`clear_pending_exception`] below (used by the direct-buffer, park,
+/// streaming-header and async symbols) and the streaming closures in
+/// `crate::streaming_closures` route through it, so a policy change
+/// (e.g. logging the exception before clearing, or `exception_describe()`
+/// in debug builds) made here reaches all of them.  It is NOT the only
+/// site: three low-level spots clear directly and must be updated by
+/// hand for such a change — the daemon-attach scrub in `daemon_env.rs`,
+/// the `GetByteArrayRegion` check in `jni_buf.rs`, and the typed-throw
+/// fallback in `jni_impl_support::throw_streaming_abort`.
 ///
 /// The `bool` exists because every cached-`JMethodID` call site
 /// (`call_input_stream_read`, `call_output_stream_write`,
