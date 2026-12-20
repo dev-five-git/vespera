@@ -213,21 +213,23 @@ fn header_value_from_owner(
     value: &str,
     owner: Option<&Bytes>,
 ) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
-    if !value.is_ascii() {
-        // Non-ASCII values follow the wire's Latin-1 contract (see
-        // `crate::header_latin1`): the servlet's ISO-8859-1 view of the raw
-        // request bytes maps back to those bytes, wider chars keep UTF-8.
-        return http::HeaderValue::from_bytes(&crate::header_latin1::header_value_wire_bytes(
-            value,
-        ));
-    }
+    // Shared only when ASCII: `from_maybe_shared` accepts `obs-text` bytes,
+    // but a non-ASCII value follows the Latin-1 contract below instead.
     if let Some(owner) = owner
+        && value.is_ascii()
         && let Some(slice) = crate::dispatch::slice_from_owner(owner, value)
     {
-        http::HeaderValue::from_maybe_shared(slice)
-    } else {
-        http::HeaderValue::from_str(value)
+        return http::HeaderValue::from_maybe_shared(slice);
     }
+    // One validating pass for the (common) visible-ASCII value: `from_str`
+    // rejects any byte `>= 0x80` before copying.  Only then does a value
+    // take the wire's Latin-1 contract (see `crate::header_latin1`): the
+    // servlet's ISO-8859-1 view of the raw request bytes maps back to those
+    // bytes, wider chars keep UTF-8.  An invalid ASCII value maps to itself
+    // and fails `from_bytes` with the same `InvalidHeaderValue`.
+    http::HeaderValue::from_str(value).or_else(|_| {
+        http::HeaderValue::from_bytes(&crate::header_latin1::header_value_wire_bytes(value))
+    })
 }
 
 /// Route `request` through `app` now; the returned future awaits the
