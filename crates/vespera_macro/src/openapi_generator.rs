@@ -299,13 +299,14 @@ pub fn validate_operation_security(
 ) -> syn::Result<()> {
     for (path, item) in paths {
         for (method, operation) in item.operations() {
-            let user = format!("operation `{method} {path}`");
             check_requirements(
                 operation.security.as_deref().unwrap_or_default(),
                 schemes,
                 true,
             )
             .map_err(|error| {
+                // Spelled only for the error.
+                let user = format!("operation `{method} {path}`");
                 syn::Error::new(
                     proc_macro2::Span::call_site(),
                     describe_requirement_error(&error, &user, schemes),
