@@ -215,6 +215,24 @@ fn test_missing_file_content_is_negative_cached_within_epoch() {
     );
 }
 
+/// Under rustc a missing file stays missing: it is not read again in later
+/// epochs (elsewhere every epoch re-reads it once, see above).
+#[test]
+fn stable_sources_keep_a_missing_file_missing() {
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp",
+    );
+    let temp_dir = TempDir::new().unwrap();
+    let missing_path = temp_dir.path().join("missing.rs");
+    bump_epoch();
+    let reads = read_attempt_count();
+    assert!(get_file_content(&missing_path).is_none());
+    bump_epoch();
+    assert!(get_file_content(&missing_path).is_none());
+    assert_eq!(read_attempt_count() - reads, 1);
+}
+
 /// Verify cross-entry invalidation semantics.
 ///
 /// In a long-lived rust-analyzer proc-macro server the same thread handles

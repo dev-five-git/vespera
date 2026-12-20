@@ -714,18 +714,22 @@ fn run_parallel<T: Sync, R: Send>(
     let input_names = request_view::snapshot();
     let test_env = crate::env_access::test_env::snapshot();
     let stored_defaults = super::snapshot_stored_defaults();
+    // The caller's current-epoch file reads (contents, fingerprints, listings).
+    let files = crate::schema_macro::file_cache::share::snapshot();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in jobs.chunks(chunk_size) {
             let input_names = std::sync::Arc::clone(&input_names);
             let test_env = std::sync::Arc::clone(&test_env);
             let stored_defaults = std::sync::Arc::clone(&stored_defaults);
+            let files = std::sync::Arc::clone(&files);
             let call_site = call_site.clone();
             handles.push(scope.spawn(move || {
                 request_view::install(input_names);
                 crate::env_access::test_env::install(test_env);
                 super::install_stored_defaults(stored_defaults);
                 crate::schema_macro::install_call_site_module(call_site);
+                crate::schema_macro::file_cache::share::install(&files);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let results: syn::Result<Vec<R>> =
                         chunk.iter().filter_map(|job| f(job).transpose()).collect();

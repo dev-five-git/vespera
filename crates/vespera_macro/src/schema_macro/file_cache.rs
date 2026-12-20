@@ -87,6 +87,8 @@ pub use derived::{ForceHold, canonicalize_cached, derived, force_fallback, with_
 pub mod profile;
 /// A file parse that skips the bodies of top-level functions.
 mod shallow;
+/// The file data a parallel worker inherits from its caller.
+pub mod share;
 /// Results read off several files, reused while none of them changed.
 mod tracked;
 pub use lookups::{
@@ -702,7 +704,7 @@ fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Option<Arc<Stri
         && cache
             .missing_file_content_epoch
             .get(path)
-            .is_some_and(|epoch| *epoch == current_epoch)
+            .is_some_and(|epoch| *epoch == current_epoch || cache.sources_stable)
     {
         return None;
     }
