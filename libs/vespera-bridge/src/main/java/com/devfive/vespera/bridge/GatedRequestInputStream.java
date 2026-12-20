@@ -3,7 +3,7 @@ package com.devfive.vespera.bridge;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 /**
  * Request-body gate handed to the bidirectional streaming dispatch in place
@@ -33,7 +33,10 @@ final class GatedRequestInputStream extends InputStream {
     private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
 
     private final InputStream delegate;
-    private final AtomicInteger inFlight = new AtomicInteger();
+    /** Reads in flight on the delegate (a field updater: no AtomicInteger per request). */
+    private volatile int inFlight;
+    private static final AtomicIntegerFieldUpdater<GatedRequestInputStream> IN_FLIGHT =
+            AtomicIntegerFieldUpdater.newUpdater(GatedRequestInputStream.class, "inFlight");
     private volatile boolean closed;
     /** Whether a read failure was logged (at most once per stream). */
     private volatile boolean readFailureLogged;
@@ -47,11 +50,11 @@ final class GatedRequestInputStream extends InputStream {
         if (closed) {
             return -1;
         }
-        inFlight.incrementAndGet();
+        IN_FLIGHT.incrementAndGet(this);
         try {
             return closed ? -1 : delegate.read();
         } finally {
-            inFlight.decrementAndGet();
+            IN_FLIGHT.decrementAndGet(this);
         }
     }
 
@@ -64,14 +67,14 @@ final class GatedRequestInputStream extends InputStream {
         if (len == 0) {
             return 0;
         }
-        inFlight.incrementAndGet();
+        IN_FLIGHT.incrementAndGet(this);
         try {
             return closed ? -1 : delegate.read(b, off, len);
         } catch (IOException failure) {
             logReadFailure(failure);
             throw failure;
         } finally {
-            inFlight.decrementAndGet();
+            IN_FLIGHT.decrementAndGet(this);
         }
     }
 
@@ -98,11 +101,11 @@ final class GatedRequestInputStream extends InputStream {
             return 0;
         }
         // Counted like a read: detach() must see a delegate call in flight.
-        inFlight.incrementAndGet();
+        IN_FLIGHT.incrementAndGet(this);
         try {
             return closed ? 0 : delegate.available();
         } finally {
-            inFlight.decrementAndGet();
+            IN_FLIGHT.decrementAndGet(this);
         }
     }
 
@@ -123,7 +126,7 @@ final class GatedRequestInputStream extends InputStream {
      */
     boolean detach() {
         closed = true;
-        return inFlight.get() > 0;
+        return inFlight > 0;
     }
 
     /** Whether the gate is closed (reads return {@code -1}). */
