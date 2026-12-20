@@ -1,0 +1,150 @@
+//! Parsed stored definitions, reused while one conversion runs.
+//!
+//! One schema conversion parses the same stored definition (a struct / enum
+//! source string) again and again: a generic instance (`Page<User>`) parses
+//! its definition, a flattened member's definition is parsed to classify it
+//! (`local_item`) and again to build it (`resolve_name`), and every `$ref`
+//! reads its definition's `#[schema(ref)]`. [`parse_item`] serves those parses
+//! from a memo installed by [`with_item_memo`] around a top-level conversion.
+//!
+//! A parse holds compiler-bridge tokens on a thread that runs the macro, so
+//! there the memo is dropped when the outermost conversion returns (nothing
+//! parsed may outlive the invocation, see `schema_def::parse_schema_def`). A
+//! thread without the compiler's proc-macro API (the document generator's
+//! parallel workers, unit tests) only ever holds `proc_macro2` fallback
+//! tokens, plain heap data, so there the memo is kept for the thread's life
+//! (bounded by [`MAX_ITEMS`]) and shared by its later conversions. A parse is
+//! a function of the definition text alone, so a kept entry is never stale.
+
+use std::{cell::RefCell, collections::HashMap};
+
+/// Entries a kept memo holds before it starts over.
+const MAX_ITEMS: usize = 1024;
+
+type Memo = HashMap<Box<str>, Option<syn::Item>>;
+
+thread_local! {
+    static ITEMS: RefCell<Option<Memo>> = const { RefCell::new(None) };
+}
+
+/// Drops the memo when its owner ends on a thread that runs the macro.
+struct Scope {
+    owner: bool,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if self.owner && on_compiler_thread() {
+            ITEMS.with(|items| *items.borrow_mut() = None);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test probe: act as a thread that runs the macro.
+    static COMPILER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread runs the macro (its parses hold compiler tokens).
+fn on_compiler_thread() -> bool {
+    #[cfg(test)]
+    if COMPILER_THREAD.with(std::cell::Cell::get) {
+        return true;
+    }
+    proc_macro::is_available()
+}
+
+/// Run `convert` with [`parse_item`] memoised (a nested call shares the memo).
+pub(super) fn with_item_memo<T>(convert: impl FnOnce() -> T) -> T {
+    let owner = ITEMS.with(|items| {
+        let mut items = items.borrow_mut();
+        items.is_none() && items.replace(HashMap::new()).is_none()
+    });
+    let _scope = Scope { owner };
+    convert()
+}
+
+/// `syn::parse_str::<syn::Item>(definition)`, through the memo when one is
+/// installed (see the module docs).
+pub(super) fn parse_item(definition: &str) -> Option<syn::Item> {
+    let hit = ITEMS.with(|items| {
+        items
+            .borrow()
+            .as_ref()
+            .map(|memo| memo.get(definition).cloned())
+    });
+    match hit {
+        // No memo installed, or a miss: parse.
+        None => syn::parse_str::<syn::Item>(definition).ok(),
+        Some(Some(parsed)) => parsed,
+        Some(None) => {
+            let parsed = syn::parse_str::<syn::Item>(definition).ok();
+            ITEMS.with(|items| {
+                if let Some(memo) = items.borrow_mut().as_mut() {
+                    if memo.len() >= MAX_ITEMS {
+                        memo.clear();
+                    }
+                    memo.insert(definition.into(), parsed.clone());
+                }
+            });
+            parsed
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memo_len() -> Option<usize> {
+        ITEMS.with(|items| items.borrow().as_ref().map(HashMap::len))
+    }
+
+    /// Without a memo every call parses; inside one a definition is parsed
+    /// once (an unparsable one too) and nested scopes share it. Off the
+    /// compiler's thread the memo outlives the scope, and it starts over once
+    /// full.
+    #[test]
+    fn parses_are_memoised_inside_a_scope() {
+        std::thread::spawn(|| {
+            assert!(parse_item("struct A;").is_some());
+            assert_eq!(memo_len(), None);
+            with_item_memo(|| {
+                assert!(parse_item("struct A;").is_some());
+                assert!(parse_item("not rust").is_none());
+                with_item_memo(|| assert!(parse_item("struct A;").is_some()));
+                assert!(parse_item("not rust").is_none());
+                assert_eq!(memo_len(), Some(2));
+            });
+            assert_eq!(memo_len(), Some(2));
+            with_item_memo(|| {
+                // Two entries are kept from the scope above.
+                for index in 2..MAX_ITEMS {
+                    parse_item(&format!("struct S{index};"));
+                }
+                assert_eq!(memo_len(), Some(MAX_ITEMS));
+                parse_item("struct Over;");
+                assert_eq!(memo_len(), Some(1));
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// On a thread that runs the macro the memo ends with its outermost scope.
+    #[test]
+    fn compiler_thread_memo_ends_with_its_scope() {
+        std::thread::spawn(|| {
+            COMPILER_THREAD.with(|flag| flag.set(true));
+            with_item_memo(|| {
+                parse_item("struct A;");
+                with_item_memo(|| parse_item("struct B;"));
+                assert_eq!(memo_len(), Some(2));
+            });
+            assert_eq!(memo_len(), None);
+        })
+        .join()
+        .unwrap();
+    }
+}

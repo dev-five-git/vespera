@@ -61,6 +61,17 @@ pub fn parse_struct_to_schema(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
+    super::item_memo::with_item_memo(|| {
+        struct_to_schema(struct_item, known_schemas, struct_definitions)
+    })
+}
+
+/// [`parse_struct_to_schema`] inside its definition memo.
+fn struct_to_schema(
+    struct_item: &syn::ItemStruct,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Schema {
     // `Self` in a field names this struct (see `self_type`).
     let struct_item = &*super::self_type::struct_with_self_named(struct_item);
     // The generic definition's own component: `Tree<T>` inside `Tree<T>`

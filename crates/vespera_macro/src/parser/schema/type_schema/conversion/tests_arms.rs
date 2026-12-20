@@ -46,8 +46,15 @@ fn is_builtin_openapi_type_matches_conversion_arms() {
             _ => None,
         })
     }
-    let file = syn::parse_file(include_str!("../conversion.rs")).unwrap();
+    let conversion = syn::parse_file(include_str!("../conversion.rs")).unwrap();
+    // The table lives in the `builtin_names` sidecar.
+    let names = syn::parse_file(include_str!("builtin_names.rs")).unwrap();
     let block = |name: &str| {
+        let file = if name == "is_builtin_openapi_type" {
+            &names
+        } else {
+            &conversion
+        };
         file.items
             .iter()
             .find_map(|item| match item {

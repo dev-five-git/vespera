@@ -19,7 +19,7 @@ use super::super::super::generics::substitute_checked;
 /// macro" -> STATUS_STACK_BUFFER_OVERRUN).  Every AST returned here is therefore
 /// dropped within the same invocation that parsed it.
 pub(super) fn parse_schema_def(def: &str) -> Option<SchemaDef> {
-    match syn::parse_str::<syn::Item>(def).ok()? {
+    match crate::parser::schema::item_memo::parse_item(def)? {
         syn::Item::Struct(item) => Some(SchemaDef::Struct(item)),
         syn::Item::Enum(item) => Some(SchemaDef::Enum(item)),
         _ => None,
@@ -79,10 +79,15 @@ pub(super) fn schema_name_of(def: &str) -> Option<String> {
     def_fact(
         def,
         |facts| &mut facts.name,
-        |def| {
-            syn::parse_str::<syn::DeriveInput>(def)
-                .ok()
-                .and_then(|input| crate::schema_impl::extract_schema_name_attr(&input.attrs))
+        // A struct / enum / union parses as an item with the attributes it
+        // has as a derive input; any other text is neither.
+        |def| match crate::parser::schema::item_memo::parse_item(def)? {
+            syn::Item::Struct(syn::ItemStruct { attrs, .. })
+            | syn::Item::Enum(syn::ItemEnum { attrs, .. })
+            | syn::Item::Union(syn::ItemUnion { attrs, .. }) => {
+                crate::schema_impl::extract_schema_name_attr(&attrs)
+            }
+            _ => None,
         },
     )
 }
@@ -494,6 +499,17 @@ mod tests {
         crate::schema_macro::file_cache::bump_epoch();
         assert_eq!(schema_name_of(named).as_deref(), Some("UserDto"));
         DEF_FACTS.with(|facts| assert_eq!(facts.borrow().1.len(), 1));
+    }
+
+    /// `#[schema(name)]` is read off a struct, an enum or a union (what parses
+    /// as a derive input); any other item, or text that is no item, has none.
+    #[rstest]
+    #[case::enumeration("#[schema(name = \"E2\")] enum E { A }", Some("E2"))]
+    #[case::union("#[schema(name = \"U2\")] union U { a: u8 }", Some("U2"))]
+    #[case::function("#[schema(name = \"F\")] fn f() {}", None)]
+    #[case::not_an_item("#[schema(name = \"X\")]", None)]
+    fn schema_names_of_items(#[case] def: &str, #[case] expected: Option<&str>) {
+        assert_eq!(schema_name_of(def).as_deref(), expected, "{def}");
     }
 
     /// Field types and the types attributes name are substituted; other

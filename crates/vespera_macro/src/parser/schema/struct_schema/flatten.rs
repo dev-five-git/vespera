@@ -304,7 +304,7 @@ fn local_item(
     };
     struct_definitions
         .get(key.as_str())
-        .and_then(|definition| syn::parse_str::<syn::Item>(definition.as_ref()).ok())
+        .and_then(|definition| crate::parser::schema::item_memo::parse_item(definition.as_ref()))
 }
 
 /// How serde takes the keys of a flattened enum (see [`flat_enum`]).
@@ -527,7 +527,7 @@ fn resolve_name(
     if RESOLVING.with(|stack| stack.borrow().iter().any(|open| open == name)) {
         return Some(Schema::object_empty());
     }
-    let item = syn::parse_str::<syn::Item>(definition.as_ref()).ok()?;
+    let item = crate::parser::schema::item_memo::parse_item(definition.as_ref())?;
     RESOLVING.with(|stack| stack.borrow_mut().push(name.to_string()));
     let schema = match &item {
         syn::Item::Struct(item) => Some(parse_struct_to_schema(
