@@ -176,6 +176,19 @@ impl WireRequestHeader<'_> {
         self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
 
+    /// Whether the request carries a `Content-Type` header (ASCII
+    /// case-insensitive, as `HeaderName` parsing lowercases it).  A caller
+    /// that knows it is present passes `default_json_when_absent = false`, so
+    /// the request `HeaderMap` reserves no slot for a default it never adds
+    /// (`http` sizes its table in steps: 12 headers + 1 spare slot doubled
+    /// the allocation).
+    #[must_use]
+    pub fn has_content_type(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    }
+
     /// The optional `remote_addr` / `scheme` fields, parsed into the
     /// request extensions dispatch inserts (see [`ConnectionInfo`]).
     #[must_use]

@@ -168,7 +168,9 @@ pub fn build_owned_request(
         header.iter_str_pairs(),
         Some(header_bytes),
         body,
-        default_json_when_absent,
+        // A present `Content-Type` needs no default slot: see
+        // `WireRequestHeader::has_content_type`.
+        default_json_when_absent && !header.has_content_type(),
         header.connection_info(),
     )
 }
@@ -885,7 +887,9 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(Router, Request<Body>), Vec
         header.iter_str_pairs(),
         None,
         body,
-        default_json_when_absent,
+        // A present `Content-Type` needs no default slot: see
+        // `WireRequestHeader::has_content_type`.
+        default_json_when_absent && !header.has_content_type(),
         header.connection_info(),
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
