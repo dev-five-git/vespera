@@ -10,42 +10,57 @@
 //! This helper instead hands the raw `GetByteArrayRegion` JNI entry a
 //! pointer into the `Vec`'s **uninitialised** spare capacity — exactly
 //! how jni's own `convert_byte_array` calls `GetByteArrayRegion`
-//! internally — and only `set_len`s after the copy succeeds.  No
-//! `&mut [i8]` reference over uninitialised memory is ever created, so
-//! there is no `slice::from_raw_parts_mut`-over-uninit UB (the precise
-//! reason the previous code zero-filled first).
+//! internally — and only `set_len`s after the copy.  No `&mut [i8]`
+//! reference over uninitialised memory is ever created, so there is no
+//! `slice::from_raw_parts_mut`-over-uninit UB (the precise reason the
+//! previous code zero-filled first).  The region is always proven in bounds
+//! by the caller, so the read is ONE raw JNI call with no exception check
+//! (see [`crate::raw_jni`]).
 //!
-//! The JNI-free halves — [`fill_spare`] (reserve, fill through a raw
-//! pointer, `set_len`) and [`as_jbytes`] (the `u8` → `i8` view) — are the
-//! only `unsafe` here that does not need a JVM, so they are unit-tested
-//! under Miri.
+//! The JNI-free half — [`fill_spare`] (reserve, fill through a raw pointer,
+//! `set_len`) — is the only `unsafe` here that does not need a JVM, so it is
+//! unit-tested under Miri.
 
-use jni::objects::JByteArray;
-use jni::sys::{jarray, jbyte, jsize};
+use jni::sys::{JNIEnv, jbyteArray, jsize};
 
-/// Read `arr[0..len]` into a fresh `Vec<u8>` of length `len`, skipping
-/// the zero-fill that `get_region` / `convert_byte_array` pay.
+/// Read `array[0..len]` into a fresh `Vec<u8>` of length `len` with ONE raw
+/// JNI call (`GetByteArrayRegion`, no exception check, no zero-fill).
 ///
-/// A pending JNI exception (reachable when `len` runs past the end of the
-/// array: `GetByteArrayRegion` then throws and copies nothing) is cleared
-/// and an `Err` is returned. No `Vec` comes back with the error (it is
-/// dropped before `set_len`), so uninitialised bytes are never observable.
-pub fn read_byte_array_region(
-    env: &mut jni::Env<'_>,
-    arr: &JByteArray<'_>,
+/// `Err(NoMemory)` when the Rust-side reservation fails (no JNI call is made
+/// then, nothing is pending): the request-ingress read (`jni_impl.rs`) maps
+/// it to a wire `413`, the streaming chunk pull (`streaming_closures.rs`) to
+/// a `RequestChunk::Error`.  `Err(InvalidArguments)` when `len` does not fit
+/// a `jsize` (impossible under the contract).
+///
+/// # Safety
+///
+/// The common contract of [`crate::raw_jni`] (`env` is the current thread's
+/// env, no exception pending), `array` is a non-null `byte[]`, and
+/// `len <= length(array)` — the caller proved it (the array's own length, or
+/// a read count it checked against that length), so the region read cannot
+/// throw and always initialises all `len` bytes.
+pub unsafe fn read_byte_array_in_bounds(
+    env: *mut JNIEnv,
+    array: jbyteArray,
     len: usize,
 ) -> jni::errors::Result<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
     }
-    // SAFETY: `fill_from_java` returns `Ok` only once `GetByteArrayRegion`
-    // returned with no pending exception, i.e. after it initialised all
-    // `len` bytes at `dst` — `fill_spare`'s contract.
+    let region_len = jsize::try_from(len)
+        .map_err(|_| jni::errors::Error::JniCall(jni::errors::JniError::InvalidArguments))?;
+    // SAFETY: `fill` initialises all `len` bytes at `dst` before returning
+    // `Ok` — `GetByteArrayRegion` of an in-bounds region (the function
+    // contract) copies the whole region and cannot throw.  Only a raw
+    // `*mut u8` into the reserved spare capacity is handed to JNI.
     unsafe {
         fill_spare(
             len,
             || jni::errors::Error::JniCall(jni::errors::JniError::NoMemory),
-            |dst| fill_from_java(env, arr, len, dst),
+            |dst| {
+                crate::raw_jni::get_byte_array_region(env, array, region_len, dst);
+                Ok(())
+            },
         )
     }
 }
@@ -60,11 +75,8 @@ pub fn read_byte_array_region(
 /// process — and an abort takes down the host JVM, uncatchable by the
 /// `catch_unwind` guards at the JNI entry points.  A failed reservation
 /// returns `on_oom()` before `fill` is called, and the caller decides what
-/// that means: the request-ingress read (`jni_impl.rs`) maps it to a wire
-/// `413`, while the streaming chunk pull (`streaming_closures.rs`) turns the
-/// error into a `RequestChunk::Error`, aborting the request body.  When `fill`
-/// fails, the `Vec` is dropped at length 0, so no uninitialised byte is ever
-/// observable.
+/// that means.  When `fill` fails, the `Vec` is dropped at length 0, so no
+/// uninitialised byte is ever observable.
 ///
 /// # Safety
 ///
@@ -86,66 +98,6 @@ unsafe fn fill_spare<E>(
         vec.set_len(len);
     }
     Ok(vec)
-}
-
-/// Copy `arr[0..len]` into `dst` with `GetByteArrayRegion`; `Ok` only when
-/// the copy completed without a pending exception.
-fn fill_from_java(
-    env: &mut jni::Env<'_>,
-    arr: &JByteArray<'_>,
-    len: usize,
-    dst: *mut u8,
-) -> jni::errors::Result<()> {
-    // `GetByteArrayRegion` takes a `jsize` (i32) length.  `len` never
-    // exceeds a Java array length (itself `jsize`-bounded), so this only
-    // fails on a caller bug; surface it as an error rather than truncate.
-    let region_len = jsize::try_from(len)
-        .map_err(|_| jni::errors::Error::JniCall(jni::errors::JniError::InvalidArguments))?;
-
-    let env_ptr = env.get_raw();
-    let array = arr.as_raw();
-    // SAFETY:
-    // * `env_ptr` is the current thread's valid `JNIEnv`, returned by
-    //   `Env::get_raw()`.  Dereferencing it to reach the JNI function
-    //   table and invoking `GetByteArrayRegion` mirrors jni's own
-    //   `convert_byte_array` (and `daemon_env`'s raw VM calls): the
-    //   function-table entries are non-null `extern "system"` pointers.
-    // * `array` is a live `byte[]` local/global reference. `[0, len)` is
-    //   not trusted to be in bounds: an out-of-range region makes the JVM
-    //   throw `ArrayIndexOutOfBoundsException` without writing to `dst`,
-    //   and the `exception_check` below turns that into `Err`.
-    // * `dst` is `fill_spare`'s reserved-but-uninitialised capacity of at
-    //   least `len` bytes.  Only a raw `*mut jbyte` is passed to JNI — no
-    //   `&mut [i8]` over uninitialised memory is created.  `u8` and `jbyte`
-    //   (`i8`) share size/alignment.
-    unsafe {
-        let interface = *env_ptr;
-        ((*interface).v1_1.GetByteArrayRegion)(
-            env_ptr,
-            array as jarray,
-            0,
-            region_len,
-            dst.cast::<jbyte>(),
-        );
-    }
-
-    // `GetByteArrayRegion` only throws `ArrayIndexOutOfBoundsException`
-    // for an out-of-range region; `[0, len)` is in range here, but check
-    // defensively.  The `Err` makes `fill_spare` drop the `Vec` before
-    // `set_len`, so no uninitialised byte is ever exposed.
-    if env.exception_check() {
-        env.exception_clear();
-        return Err(jni::errors::Error::JavaException);
-    }
-    Ok(())
-}
-
-/// View bytes as the signed `jbyte` slice JNI's `set_region` expects.
-pub fn as_jbytes(bytes: &[u8]) -> &[jbyte] {
-    // SAFETY: `u8` and `i8` (JNI's `jbyte`) have identical size and
-    // alignment and every bit pattern is valid for both; the view borrows
-    // `bytes` for its whole lifetime and covers exactly its length.
-    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<jbyte>(), bytes.len()) }
 }
 
 #[cfg(test)]
@@ -205,12 +157,5 @@ mod tests {
         };
         assert_eq!(result, Err("oom"));
         assert!(!called, "fill must not run without a reservation");
-    }
-
-    #[test]
-    fn as_jbytes_is_a_bitwise_view() {
-        let bytes = [0x00, 0x7F, 0x80, 0xFF];
-        assert_eq!(as_jbytes(&bytes), &[0, 127, -128, -1]);
-        assert_eq!(as_jbytes(&[]), &[] as &[jbyte]);
     }
 }

@@ -17,34 +17,52 @@ use crate::schema_macro::crate_layout::{CrateLayout, path_key};
 /// `src/generated/models.rs` `crate::models` (not `crate::generated::models`).
 /// `None` keeps `disk`: the tree loads the file there, or no module of the
 /// tree loads it (no crate root on disk, a file the crate does not use).
-/// Memoised per macro invocation.
+///
+/// Memoised across macro invocations while every file the walk opened (or
+/// probed and found missing) is unchanged (`file_cache::Tracked`, re-checked
+/// once per invocation): every `schema_type!`, `schema!` and `vespera!` asks
+/// for its call-site file's module, and the walk parses the crate root and
+/// each module file down to it.
 pub fn declared_module_of(
     layout: &CrateLayout,
     file: &Path,
     disk: &[String],
 ) -> Option<Vec<String>> {
-    type Key = (u64, CrateLayout, String);
+    type Key = (CrateLayout, String, Vec<String>);
+    type Memo = HashMap<Key, file_cache::Tracked<Option<Vec<String>>>>;
     thread_local! {
-        static MEMO: RefCell<HashMap<Key, Option<Vec<String>>>> = RefCell::new(HashMap::new());
+        static MEMO: RefCell<Memo> = RefCell::new(HashMap::new());
     }
-    if !file.is_file() {
-        return None;
-    }
-    let key: Key = (file_cache::current_epoch(), layout.clone(), path_key(file));
-    if let Some(hit) = MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
+    // A missing file is declared nowhere (the fingerprint lookup is the
+    // epoch-cached `fs::metadata`, recorded as an input of an enclosing
+    // tracked computation). A directory has a fingerprint too, but no module
+    // file of the tree is a directory, so the walk finds nothing for it.
+    file_cache::get_file_fingerprint(file)?;
+    let key: Key = (layout.clone(), path_key(file), disk.to_vec());
+    let hit = MEMO.with(|memo| {
+        memo.borrow_mut()
+            .get_mut(&key)
+            .and_then(file_cache::Tracked::get)
+    });
+    if let Some(hit) = hit {
         return hit;
     }
-    let found = find(layout, &key.2, disk);
-    MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        memo.retain(|old, _| old.0 == key.0);
-        memo.insert(key, found.clone());
-    });
+    let entry = file_cache::Tracked::compute(|| find(layout, &key.1, disk));
+    let found = entry.peek().clone();
+    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
     found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`find`] walked the tree (memo misses).
+    static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`declared_module_of`] for the file whose path key is `target`.
 fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<String>> {
+    #[cfg(test)]
+    FINDS.with(|finds| finds.set(finds.get() + 1));
     let roots = || layout.roots.iter().filter_map(|root| open_file(root, true));
     // The common case: the disk path is the declared one (no full walk).
     let loads = |cursor: Cursor| {
@@ -95,4 +113,57 @@ fn walk(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{FINDS, file_cache};
+    use crate::schema_macro::crate_layout::layout_for;
+
+    fn finds() -> usize {
+        FINDS.with(std::cell::Cell::get)
+    }
+
+    /// The memo outlives the invocation that walked the tree: a later
+    /// invocation reuses it while the module files are unchanged, and an edit
+    /// of the parent module's `#[path]` declaration invalidates it.
+    #[test]
+    fn memo_survives_invocations_until_a_parent_declaration_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |path: &str, content: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "src/lib.rs",
+            "#[path = \"generated/models.rs\"] pub mod models;",
+        );
+        write("src/generated/models.rs", "");
+        let file = dir.path().join("src/generated/models.rs");
+        let module_of = |file: &Path| {
+            file_cache::bump_epoch();
+            layout_for(dir.path(), None).module_path_of(file).join("::")
+        };
+
+        let before = finds();
+        assert_eq!(module_of(&file), "crate::models");
+        assert_eq!(module_of(&file), "crate::models");
+        assert_eq!(finds() - before, 1, "an unchanged tree is walked once");
+
+        // The parent renames the module (its length changes, so its
+        // fingerprint does).
+        write(
+            "src/lib.rs",
+            "#[path = \"generated/models.rs\"] pub mod entities;",
+        );
+        assert_eq!(module_of(&file), "crate::entities");
+        assert_eq!(finds() - before, 2, "the edited declaration is re-read");
+
+        // Dropping the `#[path]` leaves the file to its place on disk.
+        write("src/lib.rs", "pub mod generated;");
+        assert_eq!(module_of(&file), "crate::generated::models");
+    }
 }

@@ -96,7 +96,7 @@ final class AppHeaderSelection {
             return app;
         }
         if (exposedApps == null) {
-            if (unrestrictedWarned.compareAndSet(false, true)) {
+            if (!unrestrictedWarned.get() && unrestrictedWarned.compareAndSet(false, true)) {
                 // The value is client-controlled: log it only in the bounded,
                 // ASCII form Rust accepts, never verbatim.
                 log.warn("Request selected vespera app '{}' via the client-controlled {} header "
@@ -108,7 +108,7 @@ final class AppHeaderSelection {
             return app;
         }
         if (!exposedApps.contains(app)) {
-            throw new UnknownAppException(app);
+            throw new UnknownAppException(app, false);
         }
         return app;
     }

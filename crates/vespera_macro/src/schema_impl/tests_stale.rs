@@ -783,3 +783,32 @@ fn schema_type_removed_beside_a_same_named_derive_has_left_its_module() {
 
     assert!(super::stale::left_its_module(&dto));
 }
+
+/// A compiler run (stable sources) keeps no record: the file's fingerprint is
+/// then fetched once per process, so no record could ever differ from it, and
+/// `left_its_file` answers `false` exactly as it does with a record.
+#[test]
+fn compiler_run_keeps_no_record() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("compiled.rs");
+    std::fs::write(&file, "pub struct User {}\n").unwrap();
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp",
+    );
+    bump_epoch();
+    let identity = identity(&file, 1);
+    super::stale::record(Some(&identity));
+    let recorded = super::stale::FINGERPRINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&identity);
+    assert!(!recorded, "a compiler run records nothing");
+    let stored = StructMetadata {
+        source_identity: Some(identity),
+        ..StructMetadata::new("User".to_string(), String::new())
+    };
+    std::fs::write(&file, "pub struct Renamed {}\n").unwrap();
+    bump_epoch();
+    assert!(!super::stale::left_its_file(&stored));
+}

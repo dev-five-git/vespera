@@ -26,6 +26,16 @@ import org.springframework.context.event.ContextClosedEvent;
  *
  * <p>Normal request handling is unchanged: before shutdown, request destruction
  * only reads one volatile boolean and leaves pooling intact.
+ *
+ * <p>Autoconfigured for WAR deployments only: a registered request listener
+ * makes Tomcat build a listener event for every request and every request
+ * attribute change of the application, and an embedded server's worker
+ * threads stop with the context anyway, so an embedded application gets the
+ * listener-free {@link VesperaBridgeContextCloseCleanup} instead (the close
+ * then clears the closing thread and the threads that finish a proxied
+ * request). Declaring this bean yourself restores the listener everywhere.
+ * {@code vespera.bridge.clear-threadlocals-after-request} is unaffected: its
+ * filter clears after every request in either deployment.
  */
 public final class VesperaBridgeThreadLocalCleanup
         implements ServletRequestListener, ApplicationListener<ContextClosedEvent>,

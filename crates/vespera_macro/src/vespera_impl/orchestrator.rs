@@ -26,7 +26,8 @@ use super::{
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
-        ensure_openapi_files_from_cache, generate_and_write_openapi, load_validated_sidecar_specs,
+        ensure_openapi_files_from_cache, generate_and_write_openapi,
+        load_validated_sidecar_specs_for, openapi_output_fingerprints, openapi_outputs_intact,
         write_pretty_sidecar, write_spec_for_embedding,
     },
     path_utils::{find_folder_path, find_target_dir},
@@ -147,14 +148,16 @@ pub fn process_vespera_macro(
     // Hash-validate the sidecar spec files (the cache only stores
     // hashes — content lives in `target/vespera/`).  Validation
     // failure downgrades to a full regeneration, which rewrites the
-    // sidecars: corruption self-heals on the next build.
+    // sidecars: corruption self-heals on the next build. Outputs that still
+    // carry the fingerprints recorded when they were written are not read.
     let sidecars = cached.as_ref().and_then(|c| {
-        load_validated_sidecar_specs(
+        load_validated_sidecar_specs_for(
             &tag,
             c.spec_json_hash,
             c.spec_pretty_hash,
             c.spec_json_fingerprint,
             c.spec_pretty_fingerprint,
+            openapi_outputs_intact(&processed.openapi_file_names, &c.openapi_file_fingerprints),
         )
     });
     stage("validate_sidecar_specs");
@@ -216,6 +219,10 @@ pub fn process_vespera_macro(
         let spec_json_hash = openapi.spec_json.as_deref().map(hash_str);
         let spec_pretty_hash = openapi.spec_pretty.as_deref().map(hash_str);
         let spec_pretty_fingerprint = write_pretty_sidecar(&tag, openapi.spec_pretty.as_deref());
+        let openapi_file_fingerprints = openapi_output_fingerprints(
+            &processed.openapi_file_names,
+            openapi.spec_pretty.as_deref(),
+        );
         let embed_spec = write_spec_for_embedding(&tag, openapi.spec_json)?;
         let (spec_tokens, spec_json_fingerprint) =
             embed_spec.map_or((None, None), |spec| (Some(spec.tokens), spec.fingerprint));
@@ -237,6 +244,7 @@ pub fn process_vespera_macro(
                 spec_pretty_hash,
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: spec_pretty_hash.and(spec_pretty_fingerprint),
+                openapi_file_fingerprints,
             },
         );
         stage("write_cache");
@@ -509,6 +517,7 @@ pub fn process_export_app(
                 spec_pretty_hash: None,
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: None,
+                openapi_file_fingerprints: HashMap::new(),
             },
         );
         (metadata, hash)
@@ -565,3 +574,6 @@ mod tests_variants;
 
 #[cfg(test)]
 mod tests_export_sidecar;
+
+#[cfg(test)]
+mod tests_outputs;

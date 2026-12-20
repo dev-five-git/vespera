@@ -3,14 +3,13 @@ package com.devfive.vespera.bridge;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -147,74 +146,81 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
     }
 
     /**
-     * One admitted stream: {@link #executor()} runs its single task on the
-     * pool and frees the slot when the task ends; {@link #cancel()} frees a
+     * One admitted stream, which is also the {@link Executor} of its single
+     * task and that task's pooled form (one object per stream): the task runs
+     * on the pool and frees the slot when it ends; {@link #cancel()} frees a
      * slot whose task has not started running yet: never submitted, or
      * submitted but still waiting in the pool queue (the client went away
      * while queued). A cancelled queued task is removed from the queue and,
      * should a worker already have taken it, skipped: the native dispatch
      * never runs for a disconnected client.
      *
-     * <p>A queued task can also be dropped unrun by the pool: when a thread
-     * start fails (thread exhaustion) and no pool thread is left at all
-     * (busy ones still take the queue when their streams end). Its slot is then freed and {@link #rejection()} completes
-     * with the failure, so the caller answers {@code 503} instead of waiting
-     * for a thread that may never start.
+     * <p>A queued task can also be dropped by the pool: when a thread start
+     * fails (thread exhaustion) and no pool thread is left at all (busy ones
+     * still take the queue when their streams end). Its slot is then freed,
+     * {@link #wasRejected()} turns {@code true}, and the task is run once on
+     * the rejecting thread so its owner can fail at once:
+     * {@link #throwIfRejected()} (the first thing the proxy's stream body
+     * does) throws the {@link RejectedExecutionException}, which the
+     * proxy answers like a saturated pool instead of waiting for a thread that
+     * may never start.
      */
-    final class Reservation {
+    final class Reservation implements Executor, Workers.Task {
         private static final int RESERVED = 0;
         private static final int QUEUED = 1;
         private static final int RUNNING = 2;
         /** Terminal: the permit was released (task ended, cancelled or rejected). */
         private static final int RELEASED = 3;
 
-        private final AtomicInteger state = new AtomicInteger(RESERVED);
-        private volatile Pooled queued;
-        private final CompletableFuture<RejectedExecutionException> rejection = new CompletableFuture<>();
-        private volatile boolean rejected;
+        private static final AtomicIntegerFieldUpdater<Reservation> STATE =
+                AtomicIntegerFieldUpdater.newUpdater(Reservation.class, "state");
 
-        /**
-         * Completes with the failure when the pool dropped the task unrun
-         * after {@code execute} returned, else with {@code null} (it ran, was
-         * cancelled, or {@code execute} threw).
-         */
-        CompletionStage<RejectedExecutionException> rejection() {
-            return rejection;
-        }
+        private volatile int state = RESERVED;
+        /** The submitted task (set before it is published to the pool). */
+        private volatile Runnable task;
+        private volatile RejectedExecutionException rejection;
 
         /** Whether the pool refused the task (closed, or dropped it unrun): its slot is already free. */
         boolean wasRejected() {
-            return rejected;
+            return rejection != null;
         }
 
-        /** Runs the (single) task of this stream on the pool; later tasks are ignored. */
+        /** Throws the pool's refusal when this stream's task was dropped (run only to fail). */
+        void throwIfRejected() {
+            RejectedExecutionException refused = rejection;
+            if (refused != null) {
+                throw refused;
+            }
+        }
+
+        /** This stream's executor (itself): runs the (single) task on the pool; later tasks are ignored. */
         Executor executor() {
-            return task -> {
-                // Claim the reservation BEFORE publishing the pooled task: an
-                // ignored later task of the same reservation must not
-                // overwrite `queued`, or cancel() would remove the wrong
-                // task and leave the real one in the queue.
-                if (!state.compareAndSet(RESERVED, QUEUED)) {
-                    return;
-                }
-                Pooled pooled = new Pooled(task);
-                queued = pooled;
-                try {
-                    pool.execute(pooled);
-                } catch (RejectedExecutionException closed) {
-                    rejected = true;
-                    release();
-                    rejection.complete(null);
-                    throw closed;
-                }
-                // cancel() may have run between the claim and the submit (it
-                // found nothing to remove yet): drop the queued task now. A
-                // worker that already took it skips it (QUEUED -> RUNNING
-                // fails), so the native dispatch still never runs.
-                if (state.get() == RELEASED) {
-                    pool.remove(pooled);
-                }
-            };
+            return this;
+        }
+
+        @Override
+        public void execute(Runnable submitted) {
+            // Claim the reservation BEFORE publishing the task: an ignored later
+            // task of the same reservation must not overwrite `task`, or the
+            // pool would run the wrong one.
+            if (!STATE.compareAndSet(this, RESERVED, QUEUED)) {
+                return;
+            }
+            task = submitted;
+            try {
+                pool.execute(this);
+            } catch (RejectedExecutionException closed) {
+                rejection = closed;
+                release();
+                throw closed;
+            }
+            // cancel() may have run between the claim and the submit (it
+            // found nothing to remove yet): drop the queued task now. A
+            // worker that already took it skips it (QUEUED -> RUNNING
+            // fails), so the native dispatch still never runs.
+            if (state == RELEASED) {
+                pool.remove(this);
+            }
         }
 
         /**
@@ -223,16 +229,14 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
          */
         void cancel() {
             while (true) {
-                int current = state.get();
+                int current = state;
                 if (current != RESERVED && current != QUEUED) {
                     return;
                 }
-                if (state.compareAndSet(current, RELEASED)) {
+                if (STATE.compareAndSet(this, current, RELEASED)) {
                     permits.release();
-                    rejection.complete(null);
-                    Pooled pooled = queued;
-                    if (current == QUEUED && pooled != null) {
-                        pool.remove(pooled);
+                    if (current == QUEUED) {
+                        pool.remove(this);
                     }
                     return;
                 }
@@ -240,40 +244,34 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         }
 
         private void release() {
-            if (state.getAndSet(RELEASED) != RELEASED) {
+            if (STATE.getAndSet(this, RELEASED) != RELEASED) {
                 permits.release();
             }
         }
 
-        /** The pooled form of this reservation's task. */
-        private final class Pooled implements Workers.Task {
-            private final Runnable task;
-
-            Pooled(Runnable task) {
-                this.task = task;
+        /** Pool side: run the task unless it was cancelled (or rejected) while it waited in the queue. */
+        @Override
+        public void run() {
+            if (!STATE.compareAndSet(this, QUEUED, RUNNING)) {
+                return;
             }
+            try {
+                task.run();
+            } finally {
+                release();
+            }
+        }
 
-            @Override
-            public void run() {
-                // Cancelled (or rejected) while it waited in the queue: never
-                // run it (the permit was already released).
-                if (!state.compareAndSet(QUEUED, RUNNING)) {
-                    return;
-                }
-                rejection.complete(null);
+        /** Pool side: the queued task was dropped unrun — free the slot, then let the task fail its owner. */
+        @Override
+        public void reject(RejectedExecutionException failure) {
+            if (STATE.compareAndSet(this, QUEUED, RELEASED)) {
+                rejection = failure;
+                permits.release();
                 try {
                     task.run();
-                } finally {
-                    release();
-                }
-            }
-
-            @Override
-            public void reject(RejectedExecutionException failure) {
-                if (state.compareAndSet(QUEUED, RELEASED)) {
-                    rejected = true;
-                    permits.release();
-                    rejection.complete(failure);
+                } catch (RuntimeException | Error failed) {
+                    Workers.report(failed);
                 }
             }
         }
@@ -471,7 +469,7 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
          * {@code threads}, and after {@code maxThreads} such deaths no thread
          * would ever start again to drain the queue.
          */
-        private static void report(Throwable failed) {
+        static void report(Throwable failed) {
             Thread current = Thread.currentThread();
             try {
                 current.getUncaughtExceptionHandler().uncaughtException(current, failed);
