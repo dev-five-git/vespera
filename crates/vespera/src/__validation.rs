@@ -80,6 +80,51 @@ pub trait RangeBound: Sized + PartialOrd {
     fn admits_max(bound: f64) -> bool;
 }
 
+/// Record `error` at the path `path` builds: the failure branch of every
+/// rule a `#[derive(Schema)]` `Validate` impl checks.
+///
+/// Out of line and cold, so each emitted rule keeps only its check plus a
+/// call here instead of an inlined path build + `Report::append`; the
+/// generated `validate_into` stays small and its passing path straight.
+/// Non-generic (a `dyn` path builder), so one copy serves every field.
+#[cold]
+#[inline(never)]
+pub fn report_error(
+    report: &mut garde::Report,
+    path: &mut dyn FnMut() -> garde::Path,
+    error: garde::Error,
+) {
+    report.append(path(), error);
+}
+
+/// Cap on the lazy-DFA cache of a `#[schema(pattern = "...")]` regex.
+///
+/// vespera's own `regex` dependency leaves `perf-dfa` off, so no lazy DFA is
+/// built at all; a user crate that turns it on would otherwise get `regex`'s
+/// default (2 MiB, per regex, per thread that matches it). A pattern whose
+/// minimum cache does not fit simply runs on the other engines.
+pub const PATTERN_DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Compile the regex of a `#[schema(pattern = "...")]` rule (the emitted
+/// `LazyLock` calls this once per pattern).
+///
+/// The macro already parsed `pattern` with `regex-syntax` (full Unicode, like
+/// this crate's `regex`), so only a valid pattern over `regex`'s compiled-size
+/// limit reaches the panic, which names the pattern.
+///
+/// # Panics
+///
+/// When `regex` cannot compile `pattern`.
+#[must_use]
+pub fn compile_pattern(pattern: &str) -> ::regex::Regex {
+    ::regex::RegexBuilder::new(pattern)
+        .dfa_size_limit(PATTERN_DFA_SIZE_LIMIT)
+        .build()
+        .unwrap_or_else(|error| {
+            panic!("vespera: `#[schema(pattern = {pattern:?})]` is not a valid regex: {error}")
+        })
+}
+
 /// The error for a fractional `minimum` / `maximum` no value of the field's
 /// (aliased) type can satisfy, checked before `garde`'s `range` rule so the
 /// saturated bound never admits a value the document excludes; `None` when
@@ -318,6 +363,19 @@ impl RangeBound for f32 {
 #[cfg(test)]
 mod tests {
     use super::RangeBound;
+
+    /// A pattern `regex` cannot compile panics with the pattern named; a
+    /// valid one compiles with Unicode classes available.
+    #[test]
+    fn compile_pattern_names_the_pattern_it_cannot_compile() {
+        assert!(super::compile_pattern(r"^\w+$").is_match("héllo"));
+        let panic = std::panic::catch_unwind(|| super::compile_pattern("(")).unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.starts_with(r#"vespera: `#[schema(pattern = "(")]` is not a valid regex: "#),
+            "{message}"
+        );
+    }
 
     /// Integers round inward (saturating), floats keep the bound.
     #[test]

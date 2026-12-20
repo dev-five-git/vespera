@@ -112,8 +112,17 @@ impl Timer {
         queue.next_seq += 1;
         let key = (deadline, seq);
         queue.entries.insert(key, Arc::clone(&slot));
+        // The thread sleeps until the earliest deadline (or forever while the
+        // queue is empty), so only a new earliest entry needs to wake it: a
+        // later one is reached by that wait anyway.
+        let earliest = queue
+            .entries
+            .first_key_value()
+            .is_some_and(|(first, _)| *first == key);
         drop(queue);
-        self.changed.notify_one();
+        if earliest {
+            self.changed.notify_one();
+        }
         Registration {
             timer: self,
             key,
@@ -266,6 +275,26 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(60));
         // A past deadline resolves on the first poll after it fired.
         no_timers.block_on(sleep(Duration::ZERO));
+    }
+
+    /// Only a new earliest deadline wakes the timer thread; a later one
+    /// registered while it waits (no wakeup) still fires once the earlier one
+    /// did, at its own deadline.
+    #[test]
+    fn a_later_sleep_registered_without_a_wakeup_still_fires() {
+        let timer: &'static Timer = Box::leak(Box::default());
+        assert!(timer.ensure_running(spawn_timer_thread));
+        let started = Instant::now();
+        let early = timer.register(started + Duration::from_millis(20));
+        let late = timer.register(started + Duration::from_millis(50));
+        let deadline = started + Duration::from_secs(5);
+        for slot in [&early.slot, &late.slot] {
+            while !slot.fired.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "a sleep never fired");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
     /// A thread start that fails is retried by the next call, and the sleep

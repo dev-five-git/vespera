@@ -1,5 +1,6 @@
 ---
 source: crates/vespera_macro/src/router_codegen/generator/tests_docs.rs
+assertion_line: 57
 expression: "render(docs_url, redoc_url, spec_url, &merge_apps)"
 ---
 fn create_app() {
@@ -33,18 +34,16 @@ fn create_app() {
             vespera::axum::Router::new()
                 .route(
                     "/openapi.json",
-                    vespera::axum::routing::get(|| async {
-                        (
-                            [
-                                (
-                                    vespera::axum::http::header::CONTENT_TYPE,
-                                    vespera::axum::http::HeaderValue::from_static(
-                                        "application/json",
-                                    ),
-                                ),
-                            ],
-                            __vespera_merged_spec(),
-                        )
+                    vespera::axum::routing::get(|
+                        __vespera_request: vespera::axum::extract::Request|
+                    async move {
+                        static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                        DOCUMENT
+                            .respond(
+                                &__vespera_request,
+                                "application/json",
+                                || (__vespera_merged_spec()).into(),
+                            )
                     }),
                 ),
             vec![third::ThirdApp::router],
