@@ -72,7 +72,7 @@ class JsonEncodingSurrogateTest {
 
     @Test
     void reversedPairIsTwoReplacementChars() {
-        VesperaWireCodec.ExposedByteArrayOutputStream header = VesperaWireCodec.fillHeaderJson(
+        ExposedByteArrayOutputStream header = VesperaWireCodec.fillHeaderJson(
                 null, "GET", "/\uDE00\uD83Dx", null, Map.of());
         String json = strictUtf8(header.backingArray(), 0, header.size());
         assertTrue(json.contains("/" + REPLACEMENT + REPLACEMENT + "x"), json);
@@ -80,8 +80,8 @@ class JsonEncodingSurrogateTest {
 
     @Test
     void principalAttributesAndAuthoritiesReplaceUnpairedSurrogates() {
-        VesperaWireCodec.ExposedByteArrayOutputStream buf =
-                new VesperaWireCodec.ExposedByteArrayOutputStream(64);
+        ExposedByteArrayOutputStream buf =
+                new ExposedByteArrayOutputStream(64);
         VesperaWireCodec.writePrincipal(buf, new VesperaPrincipal(
                 "al\uDC00ice", List.of("ROLE_\uD83D"), Map.of("k\uD800", "v\uDFFF")),
                 VesperaWireCodec.principalLimit(null));

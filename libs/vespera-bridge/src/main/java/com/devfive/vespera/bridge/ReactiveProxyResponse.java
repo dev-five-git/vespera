@@ -116,10 +116,10 @@ final class ReactiveProxyResponse {
         }
         response.setStatusCode(HttpStatusCode.valueOf(acc.status));
         status = acc.status;
-        for (HeaderPolicy.HeaderPair header : acc.headers) {
-            String name = header.name();
+        for (int i = 0, n = acc.size(); i < n; i++) {
+            String name = acc.name(i);
             if (forwarded(name, acc)) {
-                addUpstreamHeader(name, header.value());
+                addUpstreamHeader(name, acc.value(i));
             }
         }
         if (acc.panicked) {
@@ -143,8 +143,8 @@ final class ReactiveProxyResponse {
      */
     private boolean landsOnExistingHeader(HeaderPolicy.ResponseHeaderAccumulator acc) {
         HttpHeaders headers = response.getHeaders();
-        for (HeaderPolicy.HeaderPair header : acc.headers) {
-            String name = header.name();
+        for (int i = 0, n = acc.size(); i < n; i++) {
+            String name = acc.name(i);
             if (forwarded(name, acc)
                     && (requestIdHeader == null || !requestIdHeader.equalsIgnoreCase(name))
                     && !ReactiveHeaderLines.get(headers, name).isEmpty()) {

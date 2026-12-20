@@ -573,8 +573,8 @@ class VesperaProxyControllerCoverageTest {
                     ByteBuffer.wrap(new byte[] {(byte) i}), smallOut);
             assertArrayEquals(new byte[] {(byte) i}, smallOut.toByteArray());
         }
-        // ...and shrunk back to the 16 KiB initial size by the 8th.
-        assertEquals(16 * 1024, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        // ...and shrunk back to the 8 KiB floor by the 8th.
+        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH_FLOOR, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
     }
 
     @Test
