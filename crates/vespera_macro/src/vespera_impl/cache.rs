@@ -82,6 +82,12 @@ pub(super) struct VesperaCache {
     /// same metadata trust as the sidecar fingerprints. Empty in an older cache.
     #[serde(default)]
     pub(super) openapi_file_fingerprints: HashMap<String, u64>,
+    /// Metadata fingerprint (mtime + len) of an `export_app!`'s
+    /// content-addressed include copy, recorded when it was written next to
+    /// the sidecar it was cut from: a hit whose sidecar and copy both still
+    /// carry their fingerprints reads neither. `None` for `vespera!`.
+    #[serde(default)]
+    pub(super) include_fingerprint: Option<u64>,
 }
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared

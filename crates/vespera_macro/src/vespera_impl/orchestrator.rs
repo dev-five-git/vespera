@@ -19,8 +19,8 @@ use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
         compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, read_cache_for, read_fresh_cache, sidecar_matches,
-        storage_hash, write_cache,
+        get_export_cache_path, hash_str, path_fingerprint, read_cache_for, read_fresh_cache,
+        sidecar_matches, storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
     invocation::invocation_tag,
@@ -273,6 +273,7 @@ pub fn process_vespera_macro(
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: spec_pretty_hash.and(spec_pretty_fingerprint),
                 openapi_file_fingerprints,
+                include_fingerprint: None,
             },
             &cache_metadata,
         );
@@ -386,7 +387,10 @@ fn export_include_matches(include: &Path, sidecar: &str) -> bool {
         return false;
     };
     super::profile::bump(super::profile::Counter::FileRead);
-    std::fs::read_to_string(include).is_ok_and(|content| content == format!("{}}}", &sidecar[..at]))
+    let spec = &sidecar[..at];
+    std::fs::read_to_string(include).is_ok_and(|content| {
+        content.len() == spec.len() + 1 && content.starts_with(spec) && content.ends_with('}')
+    })
 }
 
 fn finish_export_metadata(
@@ -491,9 +495,14 @@ pub fn process_export_app(
         sidecar_matches(&spec_file, c.spec_json_hash, c.spec_json_fingerprint)
             && c.spec_json_hash.is_some_and(|hash| {
                 let include = content_addressed(&export_dir, &include_stem, hash);
-                super::profile::bump(super::profile::Counter::FileRead);
-                std::fs::read_to_string(&spec_file)
-                    .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
+                // The copy written with this sidecar, untouched since: no read.
+                c.include_fingerprint
+                    .is_some_and(|fingerprint| path_fingerprint(&include) == Some(fingerprint))
+                    || {
+                        super::profile::bump(super::profile::Counter::FileRead);
+                        std::fs::read_to_string(&spec_file)
+                            .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
+                    }
             })
     });
     stage("read_cache + validate_sidecars");
@@ -543,7 +552,7 @@ pub fn process_export_app(
         let spec_json_fingerprint = super::openapi_io::write_if_changed(&spec_file, &sidecar_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", spec_file.display(), e)))?;
         let hash = hash_str(&sidecar_json);
         let include_file = content_addressed(&export_dir, &include_stem, hash);
-        super::openapi_io::write_sidecar_if_changed(&include_file, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
+        let include_fingerprint = super::openapi_io::write_sidecar_if_changed(&include_file, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
         prune_superseded(&include_file, &include_stem);
         let spec_json_hash = Some(hash);
         write_cache(
@@ -560,6 +569,7 @@ pub fn process_export_app(
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: None,
                 openapi_file_fingerprints: HashMap::new(),
+                include_fingerprint,
             },
             &cache_metadata,
         );

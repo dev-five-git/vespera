@@ -272,6 +272,7 @@ fn fresh_cache() -> VesperaCache {
         spec_json_fingerprint: None,
         spec_pretty_fingerprint: None,
         openapi_file_fingerprints: HashMap::new(),
+        include_fingerprint: None,
     }
 }
 
