@@ -96,6 +96,7 @@ class VesperaBridgePluginFunctionalTest {
         write("rust/target/$crossTriple/release/libdemo.so", "cross")
         write("prebuilt/native/$extraPlatform/libdemo.dylib", "extra")
         write("prebuilt/native/$crossPlatform/libdemo.so", "stale extra")
+        write("prebuilt/native/$extraPlatform/libdemo.dylib.sha256", "stale sidecar")
         write("prebuilt/README.txt", "not bundled")
         setUp(
             """
@@ -112,7 +113,18 @@ class VesperaBridgePluginFunctionalTest {
         assertEquals("cross", resource("$crossPlatform/libdemo.so").readText())
         assertEquals("extra", resource("$extraPlatform/libdemo.dylib").readText())
         assertFalse(File(dir, "build/resources/main/README.txt").exists())
+        // Every bundled library gets a `sha256sum`-format digest sidecar for the loader;
+        // a sidecar shipped in extraNativeLibs is recomputed, never copied.
+        assertEquals("${sha256Hex("host")}  $hostLib\n", resource("$host/$hostLib.sha256").readText())
+        assertEquals("${sha256Hex("cross")}  libdemo.so\n", resource("$crossPlatform/libdemo.so.sha256").readText())
+        assertEquals("${sha256Hex("extra")}  libdemo.dylib\n",
+            resource("$extraPlatform/libdemo.dylib.sha256").readText())
+        assertFalse(resource("$extraPlatform/libdemo.dylib.sha256.sha256").exists())
     }
+
+    private fun sha256Hex(text: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+            .joinToString("") { "%02x".format(it) }
 
     @Test
     fun droppedTargetLeavesNoStaleLibraryInTheJar() {
