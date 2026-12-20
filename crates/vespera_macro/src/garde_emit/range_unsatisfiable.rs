@@ -26,7 +26,7 @@ pub(super) fn inverted_guard(
     let (None, Some(min), Some(max)) = (kind, minimum, maximum) else {
         return TokenStream::new();
     };
-    quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_inverted(__garde_binding, #min, #max) { __garde_report.append(__garde_path(), __garde_error); } else }
+    quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_inverted(__garde_binding, #min, #max) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
 }
 
 /// The message for a float field (`f32` / `f64`) whose declared interval holds

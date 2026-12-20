@@ -155,7 +155,10 @@ fn pattern_emits_static_lazy_lock_regex() {
     let out = emit_to_string(s);
     assert!(out.contains("static __VESPERA_PATTERN_USERNAME"));
     assert!(out.contains("LazyLock"));
-    assert!(out.contains("regex :: Regex :: new"));
+    assert!(
+        out.contains("__validation :: compile_pattern (\"^[a-z]+$\")"),
+        "{out}"
+    );
     assert!(out.contains("pattern :: apply"));
 }
 

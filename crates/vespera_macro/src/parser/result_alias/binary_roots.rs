@@ -2,7 +2,14 @@
 //! in the crate-wide alias scan (sidecar of `result_alias`; `use super::*`
 //! semantics not needed).
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use crate::collector::test_scope::TestScope;
 
 use crate::cargo_bins::{is_built_bin_entry, manifest_bin_path, same_path};
 use crate::schema_macro::file_cache;
@@ -18,6 +25,51 @@ pub(super) fn own_source_files(src_dir: &Path) -> Vec<PathBuf> {
         .filter(|path| !is_other_binary_root(path, src_dir))
         .cloned()
         .collect()
+}
+
+/// One of [`own_source_files`] as the crate-wide lookups read it: the module it
+/// declares (`super::file_module`) and whether it joins the crate only in
+/// `cfg(test)` builds (`TestScope::file_test_only`, such a file never defines
+/// an alias or a struct a handler can name).
+pub(super) struct SourceFile {
+    pub(super) path: PathBuf,
+    pub(super) module: Option<String>,
+    pub(super) test_only: bool,
+}
+
+/// The [`SourceFile`]s of `src_dir`, memoised across invocations while every
+/// file and listing they were read from is unchanged (`file_cache::Tracked`,
+/// revalidated once per epoch and replayed into an enclosing tracked
+/// computation on every hit) and keyed by the [`BuildIdentity`]: each module /
+/// glob / nominal check walked every file and re-derived all three facts.
+pub(super) fn lookup_files(src_dir: &Path) -> Rc<[SourceFile]> {
+    type Memo = HashMap<(PathBuf, BuildIdentity), file_cache::Tracked<Rc<[SourceFile]>>>;
+    thread_local! {
+        static MEMO: RefCell<Memo> = RefCell::new(Memo::new());
+    }
+    let key = (src_dir.to_path_buf(), build_identity());
+    let hit = MEMO.with(|memo| {
+        memo.borrow_mut()
+            .get_mut(&key)
+            .and_then(file_cache::Tracked::get)
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let entry = file_cache::Tracked::compute(|| {
+        let mut test_scope = TestScope::new(Some(src_dir));
+        own_source_files(src_dir)
+            .into_iter()
+            .map(|path| SourceFile {
+                module: super::file_module(&path, src_dir),
+                test_only: test_scope.file_test_only(&path),
+                path,
+            })
+            .collect()
+    });
+    let found = Rc::clone(entry.peek());
+    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
+    found
 }
 
 /// A file that is a Cargo binary root is a crate of its own, not a module of

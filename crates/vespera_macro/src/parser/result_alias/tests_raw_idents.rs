@@ -62,7 +62,7 @@ fn fn_module_matches_raw_and_plain_handler_names(#[case] file_src: &str, #[case]
     let file: syn::File = syn::parse_str(file_src).unwrap();
     let name: syn::Ident = syn::parse_str(name).unwrap();
     assert_eq!(
-        fn_module(&file.items, &name),
+        fn_module(&file.items, &crate::parser::ident_text(&name)),
         Some(vec!["inner".to_string()])
     );
 }
