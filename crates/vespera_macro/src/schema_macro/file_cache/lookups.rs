@@ -27,7 +27,7 @@ use crate::schema_macro::file_lookup::{
 
 use super::{
     FILE_CACHE, FileCache, PathLookupEntry, ensure_file_list, get_fingerprint_cached,
-    get_manifest_dir, tracked,
+    get_manifest_dir, profile, tracked,
 };
 
 /// Outcome of probing a path-keyed lookup cache.
@@ -208,9 +208,11 @@ fn crate_fingerprint(cache: &mut FileCache, layout: &CrateLayout) -> u64 {
             .map(|(_, _, fingerprint, deps)| (*fingerprint, deps.clone()))
     });
     if let Some((fingerprint, deps)) = hit {
+        profile::bump(profile::Counter::CrateFingerprintHit);
         tracked::replay(&deps);
         return fingerprint;
     }
+    profile::bump(profile::Counter::CrateFingerprint);
     let (fingerprint, deps) = tracked::tracked(|| {
         let mut hasher = DefaultHasher::new();
         let src_dir = &layout.module_dir;
@@ -314,10 +316,14 @@ pub fn get_struct_from_schema_path(path_str: &str) -> Option<Arc<StructMetadata>
     });
     let miss = match probe {
         Probe::Hit(value) => {
+            profile::bump(profile::Counter::PathLookupHit);
             FILE_CACHE.with(|cache| cache.borrow_mut().struct_lookup_cache_hits += 1);
             return value;
         }
-        Probe::Miss(miss) => miss,
+        Probe::Miss(miss) => {
+            profile::bump(profile::Counter::PathLookupMiss);
+            miss
+        }
     };
 
     let (result, resolved_deps) =
@@ -395,10 +401,14 @@ pub fn get_fk_column(schema_path: &str, via_rel: &str) -> Option<(String, Option
     });
     let miss = match probe {
         Probe::Hit(value) => {
+            profile::bump(profile::Counter::PathLookupHit);
             FILE_CACHE.with(|cache| cache.borrow_mut().fk_column_cache_hits += 1);
             return value;
         }
-        Probe::Miss(miss) => miss,
+        Probe::Miss(miss) => {
+            profile::bump(profile::Counter::PathLookupMiss);
+            miss
+        }
     };
 
     let (result, resolved_deps) =

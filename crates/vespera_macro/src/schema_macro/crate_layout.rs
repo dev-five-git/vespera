@@ -122,6 +122,7 @@ pub fn crate_layout() -> Option<CrateLayout> {
         static MEMO: std::cell::RefCell<Option<(Key, CrateLayout)>> =
             const { std::cell::RefCell::new(None) };
     }
+    file_cache::profile::bump(file_cache::profile::Counter::CrateLayout);
     let manifest_dir = file_cache::get_manifest_dir()?;
     let call_site = call_site_file();
     let key: Key = (
@@ -155,7 +156,7 @@ pub fn call_site_file() -> Option<PathBuf> {
             return Some(file);
         }
     }
-    proc_macro2::Span::call_site().local_file()
+    file_cache::profile::local_file()
 }
 
 /// The layout for a crate in `manifest_dir` whose macro call site is
@@ -169,6 +170,7 @@ pub fn call_site_file() -> Option<PathBuf> {
 /// `src/bin/` file that its `[[bin]]` table names (R87-SMB1-L1), see
 /// [`is_built_bin_entry`].
 pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout {
+    file_cache::profile::bump(file_cache::profile::Counter::LayoutFor);
     let src = manifest_dir.join("src");
     let relative = call_site.and_then(|file| relative_to(file, manifest_dir));
     let parts: Vec<&str> = relative
@@ -265,7 +267,10 @@ fn lib_declares_mod(lib: &Path, name: &str) -> bool {
     // already borrowed while a module path is being computed.
     std::fs::read_to_string(lib)
         .ok()
-        .and_then(|content| syn::parse_file(&content).ok())
+        .and_then(|content| {
+            file_cache::profile::bump(file_cache::profile::Counter::LayoutParse);
+            syn::parse_file(&content).ok()
+        })
         .is_some_and(|file| {
             file.items.iter().any(|item| {
                 matches!(item, syn::Item::Mod(module)

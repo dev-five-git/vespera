@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::tracked;
+use super::{profile, tracked};
 
 /// One derived value: the content it was computed from, the other inputs
 /// its computation read, and the value itself.
@@ -79,11 +79,13 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
         && let Ok(value) = value.downcast::<T>()
     {
         // The enclosing computation depends on the inputs of a served value.
+        profile::bump(profile::Counter::DerivedHit);
         tracked::replay(&deps);
         return Some(value);
     }
     #[cfg(test)]
     COMPUTES.with(|count| count.set(count.get() + 1));
+    profile::bump(profile::Counter::DerivedCompute);
     let (value, deps) = tracked::tracked(|| compute(&content));
     let value = Rc::new(value);
     let erased: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
@@ -94,6 +96,18 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
     };
     DERIVED.with(|cache| cache.borrow_mut().insert(key, entry));
     Some(value)
+}
+
+/// This thread's derived entries and the dependencies stored with them (for
+/// the profile report).
+pub fn retained() -> (usize, usize) {
+    DERIVED.with(|cache| {
+        let cache = cache.borrow();
+        (
+            cache.len(),
+            cache.values().map(|entry| entry.deps.count()).sum(),
+        )
+    })
 }
 
 /// [`Path::canonicalize`], memoised for the current macro invocation (the
@@ -115,6 +129,7 @@ pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
     if let Some(canonical) = hit {
         return canonical;
     }
+    profile::bump(profile::Counter::Canonicalize);
     let canonical = path.canonicalize().ok();
     MEMO.with(|memo| {
         memo.borrow_mut()
@@ -199,6 +214,7 @@ pub fn force_fallback() -> ForceHold<'static> {
 /// does, so no fallback token is ever mixed with compiler tokens.
 pub fn with_fallback_parse<T>(content: &str, read: impl FnOnce(&syn::File) -> T) -> Option<T> {
     let _forced = force_fallback();
+    profile::bump(profile::Counter::FallbackParse);
     syn::parse_file(content).ok().map(|file| read(&file))
 }
 

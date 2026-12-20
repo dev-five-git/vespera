@@ -50,6 +50,11 @@ impl Deps {
         self.0.extend(other.0.iter().cloned());
     }
 
+    /// How many inputs are recorded.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
     /// Whether every recorded input still reads the same.
     pub fn still_valid(&self) -> bool {
         self.0.iter().all(|dep| match dep {
@@ -67,6 +72,7 @@ thread_local! {
 fn record(dep: Dep) {
     FRAMES.with(|frames| {
         if let Some(frame) = frames.borrow_mut().last_mut() {
+            super::profile::bump(super::profile::Counter::DepsReplayed);
             frame.push(dep);
         }
     });
@@ -89,6 +95,7 @@ pub(super) fn record_dir(path: &Path, fingerprint: u64) {
 pub(super) fn replay(deps: &Deps) {
     FRAMES.with(|frames| {
         if let Some(frame) = frames.borrow_mut().last_mut() {
+            super::profile::add(super::profile::Counter::DepsReplayed, deps.0.len());
             frame.extend(deps.0.iter().cloned());
         }
     });
@@ -161,6 +168,7 @@ impl<T: Clone> Tracked<T> {
             }
         } else {
             if !self.deps.still_valid() {
+                super::profile::bump(super::profile::Counter::TrackedMiss);
                 return None;
             }
             self.validated_epoch = epoch;

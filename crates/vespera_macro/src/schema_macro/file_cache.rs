@@ -83,6 +83,8 @@ mod lookups;
 #[cfg(test)]
 pub use derived::derived_computes;
 pub use derived::{ForceHold, canonicalize_cached, derived, force_fallback, with_fallback_parse};
+/// Process-global profiling counters (`VESPERA_PROFILE=1`).
+pub mod profile;
 /// A file parse that skips the bodies of top-level functions.
 mod shallow;
 /// Results read off several files, reused while none of them changed.
@@ -281,6 +283,22 @@ pub fn bump_epoch() {
         // models from disk): dropped here, not kept forever.
         cache.circular_analysis.clear();
     });
+    if profile_every_epoch() {
+        print_profile_summary();
+    }
+}
+
+/// Whether `VESPERA_PROFILE=epoch` asks for the profile at every epoch bump
+/// (the last report of a build then covers the whole crate's expansion).
+/// Read once per process outside unit tests.
+fn profile_every_epoch() -> bool {
+    static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compute = || crate::env_access::var("VESPERA_PROFILE").is_ok_and(|value| value == "epoch");
+    if cfg!(test) {
+        compute()
+    } else {
+        *EVERY.get_or_init(compute)
+    }
 }
 
 /// Whether the sources cannot change for the rest of this process: the
@@ -332,6 +350,7 @@ fn lookup_fingerprint(cache: &mut FileCache, path: &Path) -> Option<FileFingerpr
     }
     #[cfg(test)]
     METADATA_CALL_COUNT.with(|c| c.set(c.get() + 1));
+    profile::bump(profile::Counter::Stat);
     let fingerprint = std::fs::metadata(path).ok().and_then(|m| {
         // `len()` is already materialised in the same `Metadata`, so pairing
         // it with mtime is free — no second syscall.
@@ -414,14 +433,14 @@ pub fn get_parsed_file(path: &Path) -> Option<syn::File> {
 /// `shallow`): for callers that read only names, `use` trees and signatures.
 pub fn get_shallow_parsed_file(path: &Path) -> Option<syn::File> {
     let content = get_file_content(path)?;
-    FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
-    shallow::parse_shallow(&content)
+    parse_content_shallow(&content)
 }
 
 /// `syn::parse_file` of `content` already read through this cache (a
 /// [`derived`] computation's argument), counted with the other AST parses.
 pub fn parse_content(content: &str) -> Option<syn::File> {
     FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
+    profile::bump(profile::Counter::FullParse);
     syn::parse_file(content).ok()
 }
 
@@ -429,6 +448,7 @@ pub fn parse_content(content: &str) -> Option<syn::File> {
 /// counted with the other AST parses.
 pub fn parse_content_shallow(content: &str) -> Option<syn::File> {
     FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
+    profile::bump(profile::Counter::ShallowParse);
     shallow::parse_shallow(content)
 }
 
@@ -454,6 +474,7 @@ pub fn get_file_content(path: &Path) -> Option<Arc<String>> {
 fn parse_file_cached(cache: &mut FileCache, path: &Path) -> Option<syn::File> {
     let content = get_file_content_inner(cache, path)?;
     cache.ast_parses += 1;
+    profile::bump(profile::Counter::FullParse);
     syn::parse_file(&content).ok()
 }
 
@@ -655,6 +676,7 @@ fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Option<Arc<Stri
 
     #[cfg(test)]
     READ_ATTEMPT_COUNT.with(|c| c.set(c.get() + 1));
+    profile::bump(profile::Counter::Read);
     let Some(content) = std::fs::read_to_string(path).ok().map(Arc::new) else {
         if current_fp.is_none() {
             cache
@@ -688,6 +710,7 @@ pub fn parse_struct_cached(definition: &str) -> Result<syn::ItemStruct, syn::Err
     // a `Drop` running during the parse) panic with `BorrowMutError` inside a
     // proc macro.
     FILE_CACHE.with(|cache| cache.borrow_mut().struct_parses += 1);
+    profile::bump(profile::Counter::StructParse);
     syn::parse_str(definition)
 }
 
@@ -712,6 +735,7 @@ fn profile_summary_report() -> Option<String> {
         let cache = cache.borrow();
         [
             "[vespera-profile] File cache stats:".to_string(),
+            format!("  epoch: {}", cache.epoch),
             format!(
                 "  file I/O: {} disk reads, {} cache hits",
                 cache.file_disk_reads, cache.content_cache_hits
@@ -748,13 +772,46 @@ fn profile_summary_report() -> Option<String> {
                 cache.module_path_cache_hits,
                 cache.module_path_cache.len()
             ),
+            retained_line(&cache),
         ]
     });
-    Some(lines.iter().fold(String::new(), |mut report, line| {
-        report.push_str(line);
+    let (derived_entries, derived_deps) = derived::retained();
+    let lines = lines
+        .into_iter()
+        .chain(std::iter::once(format!(
+            "  retained derived: {derived_entries} entries, {derived_deps} deps"
+        )))
+        .chain(profile::report_lines());
+    Some(lines.fold(String::new(), |mut report, line| {
+        report.push_str(&line);
         report.push('\n');
         report
     }))
+}
+
+/// What this thread's caches keep alive: content bytes, entry counts and the
+/// tracked dependencies stored with the path lookups.
+fn retained_line(cache: &FileCache) -> String {
+    let content_bytes: usize = cache.file_contents.values().map(|(_, c)| c.len()).sum();
+    let definition_bytes: usize = cache
+        .struct_definitions
+        .values()
+        .flat_map(|(_, defs)| defs.values())
+        .map(String::len)
+        .sum();
+    let struct_deps: usize = cache.struct_lookup.values().map(|e| e.deps.count()).sum();
+    let fk_deps: usize = cache
+        .fk_column_lookup
+        .values()
+        .map(|e| e.deps.count())
+        .sum();
+    format!(
+        "  retained: {content_bytes} content bytes, {definition_bytes} definition bytes, \
+         {struct_deps} struct-lookup deps, {fk_deps} FK-lookup deps, {} fingerprints, \
+         {} missing-file entries",
+        cache.mtime_epoch_cache.len(),
+        cache.missing_file_content_epoch.len()
+    )
 }
 
 /// Inject a fake struct definition into the cache for testing.

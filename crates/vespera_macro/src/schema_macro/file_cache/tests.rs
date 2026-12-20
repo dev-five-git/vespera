@@ -99,6 +99,25 @@ fn test_print_profile_summary_without_profile_env() {
     print_profile_summary();
 }
 
+/// `VESPERA_PROFILE=epoch` prints the report at every epoch bump (any other
+/// value only where `vespera!` prints it); the report carries the retained
+/// sizes and the process-wide counters.
+#[test]
+fn epoch_profile_prints_at_every_bump() {
+    let _env_guard = crate::env_access::test_env::set_var("VESPERA_PROFILE", "epoch");
+    assert!(profile_every_epoch());
+    bump_epoch();
+    let report = profile_summary_report().expect("VESPERA_PROFILE is set");
+    assert!(report.contains("\n  retained: "), "{report}");
+    assert!(report.contains("\n  retained derived: "), "{report}");
+    assert!(
+        report.contains("\n[vespera-profile] Process-wide counters"),
+        "{report}"
+    );
+    let _env_guard = crate::env_access::test_env::set_var("VESPERA_PROFILE", "1");
+    assert!(!profile_every_epoch());
+}
+
 /// Verify that within one epoch a path's mtime is checked via `fs::metadata`
 /// exactly once, and that bumping the epoch causes a re-check.
 ///
