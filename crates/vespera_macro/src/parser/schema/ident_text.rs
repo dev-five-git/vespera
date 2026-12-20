@@ -43,7 +43,7 @@ mod tests {
         assert_eq!(ident_text(&ident), expected);
         assert_eq!(ident_text(&ident), ident.unraw().to_string());
         assert!(ident_is(&ident, expected));
-        assert!(ident.unraw() == expected);
+        assert_eq!(ident.unraw(), expected);
         assert!(!ident_is(&ident, "other"));
         // The written `r#` spelling never matches (as for `unraw()`).
         assert_eq!(ident_is(&ident, source), source == expected);

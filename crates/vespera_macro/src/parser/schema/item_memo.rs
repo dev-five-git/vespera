@@ -80,13 +80,14 @@ pub(super) fn parse_item(definition: &str) -> Option<syn::Item> {
         Some(Some(parsed)) => parsed,
         Some(None) => {
             let parsed = syn::parse_str::<syn::Item>(definition).ok();
+            // (The memo found above is still installed: parsing cannot drop it.)
             ITEMS.with(|items| {
-                if let Some(memo) = items.borrow_mut().as_mut() {
+                items.borrow_mut().as_mut().map(|memo| {
                     if memo.len() >= MAX_ITEMS {
                         memo.clear();
                     }
-                    memo.insert(definition.into(), parsed.clone());
-                }
+                    memo.insert(definition.into(), parsed.clone())
+                })
             });
             parsed
         }
