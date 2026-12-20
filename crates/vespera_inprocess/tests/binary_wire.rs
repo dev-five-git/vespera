@@ -643,7 +643,7 @@ async fn dispatch_bidirectional_streaming_large_request_body() {
     );
 
     // 512 KiB request body split into ~16 KiB chunks — the size where
-    // the bounded mpsc channel (16 slots) will exercise backpressure.
+    // the bounded mpsc channel (default 4 slots) will exercise backpressure.
     let total_size = 512 * 1024;
     let chunk_size = 16 * 1024;
     let n_chunks = total_size / chunk_size;

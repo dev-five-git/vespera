@@ -19,7 +19,7 @@ parser/
 │                                   #   tests_bare_path,tests_path_extractors,tests_request_shapes,tests_status,tests_validated}.rs
 ├── request_body.rs + request_body/ # Json<T> / Form<T> / TypedMultipart<T> / raw bodies → requestBody (request_body/tests_raw_idents.rs)
 ├── response.rs + response/         # Return type → responses (response/{tests,tests_names,tests_parts,tests_raw_idents}.rs)
-├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules}.rs + tests_*.rs; expansion/tests_arg_count.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan; inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins)
+├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules,item_index,names}.rs + tests_*.rs; expansion/tests_arg_count.rs; names/tests.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan + memoised per-file module / test facts (`lookup_files`); inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins; names = the `type` / `use .. as` / `mod` name gate (a name no file declares is never looked up; `return_type_may_name_alias` for the `#[route]` caller); item_index = per-parse-memo name index of memo-held item lists)
 ├── path.rs                         # Path parameter extraction
 ├── extractors.rs                   # Validated<T> / Result / WithRejection / Cached unwrapping
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check

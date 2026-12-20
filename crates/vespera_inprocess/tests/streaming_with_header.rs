@@ -686,7 +686,7 @@ async fn bidirectional_with_header_break_when_receiver_dropped_mid_stream() {
             return RequestChunk::End;
         }
         *g += 1;
-        // 4 KiB chunks — large enough that 16 slots ≈ 64 KiB worth
+        // 4 KiB chunks — enough that a full channel (default 4 slots ≈ 16 KiB)
         // pile up before the handler decides to return.
         RequestChunk::Data(vec![0u8; 4096])
     };

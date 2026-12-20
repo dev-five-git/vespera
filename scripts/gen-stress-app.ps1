@@ -9,23 +9,30 @@
   `schema_type!` pick derivation; every 25th a 40-field struct; every 30th a
   self-referential (circular) node; every route references a shared 8-deep
   nesting chain and the generic `Page<T>` wrapper. 50 handlers per route file.
+  -Extended varies the handler shapes by i % 5 (output under target/stress-app/xN):
+  `Validated<Json<Req>>`, a `Query<SharedPagination>` shared by many routes
+  returning the crate-local `type AppResult<T> = Result<Json<T>, AppError>`
+  alias, a struct-typed `Path<ItemPath>` returning `Result<Json<T>, AppError>`,
+  and a query + body returning the alias under a `use .. as ApiResult` rename
+  (the fifth keeps the default shape).
   -Rich adds, per route, a payload exercising the schema converter's slower
   paths: doc comments, serde rename / alias / default, `#[schema(...)]`
   constraints, a flattened member, generic instances (`Page<Req>`,
   `Envelope<Circle>`) as fields and an internally tagged enum with
-  newtype-over-struct variants (output dir `rxN` instead of `rN`).
+  newtype-over-struct variants (an `x` after the output prefix: `rxN`).
   Measure with scripts/measure-stress.ps1.
 #>
 param(
   [Parameter(Mandatory)] [int]$Routes,
   [string]$Out = "",
   [switch]$Control,
-  [switch]$Rich,
-  [string]$Keep = ""
+  [string]$Keep = "",
+  [switch]$Extended,
+  [switch]$Rich
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } else { "r" }) + $(if ($Rich) { "x" } else { "" }) + $Routes) }
+if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $(if ($Rich) { "x" } else { "" }) + $Routes) }
 # .NET file APIs (WriteAllText) resolve a relative path against the process
 # directory, which `Set-Location` does not change: resolve it once, against
 # the PowerShell location, so every later use names the same directory.
@@ -67,6 +74,13 @@ for ($d = 7; $d -ge 0; $d--) {
 }
 [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct Page<T> { pub items: Vec<T>, pub total: u64, pub next: Option<String> }`n")
 [void]$hub.AppendLine("/// Generic envelope.`n#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Envelope<T> { pub data: T, #[serde(default)] pub request_id: Option<String> }`n")
+if ($Extended) {
+  [void]$hub.AppendLine("use vespera::axum::{Json, http::StatusCode, response::{IntoResponse, Response}};`n")
+  [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct SharedPagination { pub page: Option<u32>, pub per_page: Option<u32>, pub sort: Option<String>, #[serde(rename = `"q`")] pub query: Option<String> }`n")
+  [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct ItemPath { pub org_id: u64, pub id: u64 }`n")
+  [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct AppError { pub message: String }`nimpl IntoResponse for AppError { fn into_response(self) -> Response { (StatusCode::BAD_REQUEST, Json(self)).into_response() } }`n")
+  [void]$hub.AppendLine("pub type AppResult<T> = Result<Json<T>, AppError>;`n")
+}
 [IO.File]::WriteAllText("$Out\src\models\mod.rs", $hub.ToString())
 
 $per = 50
@@ -76,9 +90,13 @@ for ($f = 0; $f -lt $files; $f++) {
   [void]$modLines.AppendLine("pub mod g$f;")
   $sb = New-Object Text.StringBuilder
   [void]$sb.AppendLine("use serde::{Deserialize, Serialize};`nuse vespera::Schema;`nuse vespera::axum::Json;`nuse crate::models::{Deep0, Envelope, Page};`n")
+  if ($Extended) {
+    [void]$sb.AppendLine("use vespera::Validated;`nuse vespera::axum::extract::{Path, Query};`nuse crate::models::{AppError, AppResult, ItemPath, SharedPagination};`nuse crate::models::AppResult as ApiResult;`n")
+  }
   $lo = $f * $per; $hi = [Math]::Min($Routes, $lo + $per) - 1
   for ($i = $lo; $i -le $hi; $i++) {
-    [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Req$i { pub id: u64, pub name: String, pub note: Option<String>, pub tags: Vec<String>, pub score: f64, pub active: bool }`n")
+    $rule = if ($Extended) { "#[schema(min_length = 1)] " } else { "" }
+    [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Req$i { pub id: u64, $($rule)pub name: String, pub note: Option<String>, pub tags: Vec<String>, pub score: f64, pub active: bool }`n")
     $extra = ""
     if ($i % 10 -eq 0) {
       $vars = (0..11 | ForEach-Object { "V$_" }) -join ", "
@@ -155,7 +173,16 @@ pub struct Rich$i {
       [void]$sb.AppendLine("vespera::schema_type!(Slim$i from crate::routes::g$f::Resp$i, pick = [`"id`", `"deep`"]);`n")
     }
     $m = @("post", "put", "get")[$i % 3]
-    if ($m -eq "get") {
+    $shape = if ($Extended) { $i % 5 } else { 4 }
+    if ($shape -eq 0) {
+      [void]$sb.AppendLine("#[vespera::route(post, path = `"/r$i`")]`npub async fn h$i(Validated(Json(body)): Validated<Json<Req$i>>) -> Json<Resp$i> { Json(Resp$i { req: body, ..Default::default() }) }`n")
+    } elseif ($shape -eq 1) {
+      [void]$sb.AppendLine("#[vespera::route(get, path = `"/r$i`")]`npub async fn h$i(Query(page): Query<SharedPagination>) -> AppResult<Page<Resp$i>> { Ok(Json(Page::default())) }`n")
+    } elseif ($shape -eq 2) {
+      [void]$sb.AppendLine("#[vespera::route(get, path = `"/r$i/{org_id}/{id}`")]`npub async fn h$i(Path(item): Path<ItemPath>) -> Result<Json<Resp$i>, AppError> { Ok(Json(Resp$i::default())) }`n")
+    } elseif ($shape -eq 3) {
+      [void]$sb.AppendLine("#[vespera::route(put, path = `"/r$i`")]`npub async fn h$i(Query(page): Query<SharedPagination>, Json(body): Json<Req$i>) -> ApiResult<Resp$i> { Ok(Json(Resp$i { req: body, ..Default::default() })) }`n")
+    } elseif ($m -eq "get") {
       [void]$sb.AppendLine("#[vespera::route(get, path = `"/r$i`")]`npub async fn h$i() -> Json<Page<Resp$i>> { Json(Page::default()) }`n")
     } else {
       [void]$sb.AppendLine("#[vespera::route($m, path = `"/r$i`")]`npub async fn h$i(Json(body): Json<Req$i>) -> Json<Resp$i> { Json(Resp$i { req: body, ..Default::default() }) }`n")

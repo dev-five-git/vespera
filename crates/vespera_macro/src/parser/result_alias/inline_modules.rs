@@ -1,9 +1,7 @@
 //! The inline `mod` path a return-type alias lookup descends through (sidecar
 //! of `result_alias`): `#[cfg(test)]` twins of a module are never that module.
 
-use syn::ext::IdentExt;
-
-use crate::collector::test_scope::attrs_test_only;
+use crate::{collector::test_scope::attrs_test_only, parser::ident_is};
 
 /// The items of the inline module at `path` below `items`.
 pub(super) fn module_items<'a>(items: &'a [syn::Item], path: &[String]) -> Option<&'a [syn::Item]> {
@@ -16,7 +14,7 @@ pub(super) fn module_items<'a>(items: &'a [syn::Item], path: &[String]) -> Optio
             ident,
             content: Some((_, inner)),
             ..
-        }) if ident.unraw() == first && !attrs_test_only(attrs) => module_items(inner, rest),
+        }) if ident_is(ident, first) && !attrs_test_only(attrs) => module_items(inner, rest),
         _ => None,
     })
 }
