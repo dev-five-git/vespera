@@ -88,6 +88,8 @@ public final class VesperaProxyMultipartResolver implements MultipartResolver {
         private final ObjectProvider<VesperaProxyPathMappings> pathMappings;
         private final ObjectProvider<HandlerMapping> handlerMappings;
         private volatile List<HandlerMapping> ordered;
+        /** The path mappings once resolved (a singleton: looked up once, not per request). */
+        private volatile VesperaProxyPathMappings resolvedPathMappings;
         private final MappingFailureLog mappingFailures =
                 new MappingFailureLog("VesperaProxyMultipartResolver");
 
@@ -99,7 +101,11 @@ public final class VesperaProxyMultipartResolver implements MultipartResolver {
 
         @Override
         public boolean test(HttpServletRequest request) {
-            VesperaProxyPathMappings mappings = pathMappings.getIfAvailable();
+            VesperaProxyPathMappings mappings = resolvedPathMappings;
+            if (mappings == null) {
+                mappings = pathMappings.getIfAvailable();
+                resolvedPathMappings = mappings;
+            }
             if (mappings == null || !mappings.patterns().matches(request)) {
                 return false;
             }

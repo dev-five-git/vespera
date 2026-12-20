@@ -123,17 +123,27 @@ class SmartDispatchModeResolverTest {
 
     @Test
     void resolveModeDoesNotMutateRequestAttributesOnSafeHotPath() {
-        // The only attribute either entry point stores is the cached RequestShape
-        // (computed once per request); no virtual-thread flag or other per-request
-        // attribute — the controller passes the virtual-thread flag in.
-        java.util.List<String> shapeOnly = java.util.List.of(RequestShape.class.getName());
+        // Neither entry point stores anything on the request: the shape is
+        // computed (or passed in by the controller), never written back as an
+        // attribute (on Tomcat a setAttribute also notifies attribute listeners),
+        // and the controller passes the virtual-thread flag in.
         MockHttpServletRequest controllerPath = new MockHttpServletRequest("GET", "/x");
-        assertEquals(DispatchMode.DIRECT, resolver.resolveMode(controllerPath, false));
-        assertEquals(shapeOnly, java.util.Collections.list(controllerPath.getAttributeNames()));
+        assertEquals(DispatchMode.DIRECT,
+                resolver.resolveMode(controllerPath, RequestShape.from(controllerPath), false));
+        assertEquals(java.util.List.of(), java.util.Collections.list(controllerPath.getAttributeNames()));
+
+        MockHttpServletRequest legacyPath = new MockHttpServletRequest("GET", "/x");
+        assertEquals(DispatchMode.DIRECT, resolver.resolveMode(legacyPath, false));
+        assertEquals(java.util.List.of(), java.util.Collections.list(legacyPath.getAttributeNames()));
 
         MockHttpServletRequest publicPath = new MockHttpServletRequest("GET", "/x");
         assertEquals(DispatchMode.DIRECT, resolver.resolveMode(publicPath));
-        assertEquals(shapeOnly, java.util.Collections.list(publicPath.getAttributeNames()));
+        assertEquals(java.util.List.of(), java.util.Collections.list(publicPath.getAttributeNames()));
+
+        // A shape the proxy captured for a custom resolver is reused, not recomputed.
+        MockHttpServletRequest captured = new MockHttpServletRequest("GET", "/x");
+        RequestShape shape = RequestShape.capture(captured);
+        assertSame(shape, RequestShape.from(captured));
     }
 
     @Test

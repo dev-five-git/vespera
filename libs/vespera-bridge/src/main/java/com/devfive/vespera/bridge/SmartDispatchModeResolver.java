@@ -150,15 +150,28 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
 
     @Override
     public DispatchMode resolveMode(HttpServletRequest request) {
-        return resolveMode(request, null);
+        return resolveMode(request, RequestShape.from(request), null);
     }
 
     DispatchMode resolveMode(HttpServletRequest request, boolean currentThreadIsVirtual) {
-        return resolveMode(request, Boolean.valueOf(currentThreadIsVirtual));
+        return resolveMode(request, RequestShape.from(request), Boolean.valueOf(currentThreadIsVirtual));
     }
 
-    private DispatchMode resolveMode(HttpServletRequest request, Boolean currentThreadIsVirtual) {
-        RequestShape shape = RequestShape.from(request);
+    /**
+     * The proxy's fast path: {@code shape} already captured by the caller
+     * (no request-attribute round trip) and the thread kind already known.
+     */
+    DispatchMode resolveMode(HttpServletRequest request, RequestShape shape, boolean currentThreadIsVirtual) {
+        return resolveMode(request, shape, Boolean.valueOf(currentThreadIsVirtual));
+    }
+
+    /** SYNC request-size gate (bytes). */
+    long maxSyncBytes() {
+        return maxSyncBytes;
+    }
+
+    private DispatchMode resolveMode(
+            HttpServletRequest request, RequestShape shape, Boolean currentThreadIsVirtual) {
         long contentLength = shape.contentLength;
         // Bodyless requests fit the direct buffer by definition even when
         // Content-Length is absent (the common shape of GET) — without this,
