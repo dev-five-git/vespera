@@ -732,6 +732,11 @@ class NativeImageMetadataTest {
         for (String mapper : SwaggerJson31.MAPPER_TYPES) {
             assertInvokable(both, mapper, "readValue");
             assertInvokable(both, mapper, "writeValueAsString");
+            // SwaggerJson31 reads UTF-8 bytes: readValue(byte[], Class), not the String overload.
+            assertEquals(List.of(List.of(TypeReference.of(byte[].class), TypeReference.of(Class.class))),
+                    both.reflection().getTypeHint(TypeReference.of(mapper)).methods()
+                            .filter(m -> m.getName().equals("readValue"))
+                            .map(ExecutableHint::getParameterTypes).toList());
         }
         RuntimeHints none = new RuntimeHints();
         VesperaSpringdocRuntimeHints.registerMergerHints(none, type -> false);

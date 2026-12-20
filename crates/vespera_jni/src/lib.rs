@@ -186,6 +186,9 @@ mod daemon_env;
 // SAFETY SCOPE: byte-array transfers write directly into uninitialized Vec capacity.
 #[allow(unsafe_code)]
 mod jni_buf;
+// SAFETY SCOPE: thin wrappers over the raw JNI function table (hot paths).
+#[allow(unsafe_code)]
+mod raw_jni;
 // SAFETY SCOPE: JNI exports and direct-buffer submodule contain FFI entry points.
 #[allow(unsafe_code)]
 pub(crate) mod jni_impl;
@@ -206,6 +209,6 @@ pub use jni_impl::{RuntimeHook, jni_loaded, on_shared_runtime};
 // SAFETY SCOPE: streaming-with-header JNI exports contain FFI entry points.
 #[allow(unsafe_code)]
 pub(crate) mod jni_impl_streaming_header;
-// SAFETY SCOPE: streaming callbacks use cached JMethodID calls and signed-byte views.
+// SAFETY SCOPE: streaming callbacks use cached JMethodID calls on raw `JNIEnv`s.
 #[allow(unsafe_code)]
 mod streaming_closures;

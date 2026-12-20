@@ -1,6 +1,9 @@
 package com.devfive.vespera.bridge;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -13,7 +16,9 @@ import java.util.Map;
  * <p>Values are plain Java objects: an object is a {@link LinkedHashMap}
  * ({@code String} keys, document order, a repeated key keeps its first position
  * and its last value), an array an {@link ArrayList}, a string a
- * {@link String}, a number a {@link BigDecimal} (written back exactly as read),
+ * {@link String}, a number a {@link JsonNumber} (its source text, written back
+ * exactly as read: {@code 1e10}, {@code 0.0000001} and {@code -0} stay as they
+ * are; compared numerically, so {@code 1} equals {@code 1.0}),
  * {@code true} / {@code false} a {@link Boolean} and {@code null} Java
  * {@code null}. Equality is {@link Object#equals} (deep for maps and lists).
  *
@@ -29,6 +34,47 @@ final class OpenApiJson {
     static final int MAX_DEPTH = 1000;
 
     private OpenApiJson() {
+    }
+
+    /**
+     * A JSON number: its source text (what {@link #write} emits, so the number
+     * reaches swagger's mapper exactly as Rust wrote it — {@link BigDecimal#toString}
+     * would turn {@code 1e10} into {@code 1E+10} and {@code 0.0000001} into
+     * {@code 1E-7}, and {@code -0} into {@code 0}) and its value. Two numbers are
+     * equal when their values are ({@link BigDecimal#compareTo}): {@code 1},
+     * {@code 1.0} and {@code 1e0} are one number, so a component that differs from
+     * springdoc's only in how a number is spelled is shared, not renamed.
+     */
+    static final class JsonNumber {
+        private final String text;
+        private final BigDecimal value;
+
+        /** {@code text} must be an RFC 8259 number (the parser checked it). */
+        JsonNumber(String text) {
+            this.text = text;
+            this.value = new BigDecimal(text);
+        }
+
+        BigDecimal value() {
+            return value;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other == this || other instanceof JsonNumber number && value.compareTo(number.value) == 0;
+        }
+
+        @Override
+        public int hashCode() {
+            // Consistent with compareTo: equal values strip to the same unscaled value and scale.
+            return value.signum() == 0 ? 0 : value.stripTrailingZeros().hashCode();
+        }
+
+        /** The source text. */
+        @Override
+        public String toString() {
+            return text;
+        }
     }
 
     /** The object {@code node} is, or {@code null} when it is not a JSON object. */
@@ -60,9 +106,26 @@ final class OpenApiJson {
         return node;
     }
 
-    /** Parse UTF-8 JSON text; malformed input throws {@link IllegalArgumentException}. */
+    /**
+     * Parse UTF-8 JSON text; malformed input throws {@link IllegalArgumentException},
+     * and so does malformed UTF-8 (RFC 8259 section 8.1), which {@code new String(bytes, UTF_8)}
+     * would silently turn into U+FFFD.
+     */
     static Object parse(byte[] utf8) {
-        return parse(new String(utf8, StandardCharsets.UTF_8));
+        return parse(decodeUtf8(utf8));
+    }
+
+    /** Strict UTF-8 decoding: a malformed or unmappable sequence throws {@link IllegalArgumentException}. */
+    static String decodeUtf8(byte[] utf8) {
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(utf8))
+                    .toString();
+        } catch (CharacterCodingException malformed) {
+            throw new IllegalArgumentException("invalid JSON: not UTF-8 (" + malformed + ")", malformed);
+        }
     }
 
     /** Parse JSON text; malformed input throws {@link IllegalArgumentException}. */
@@ -86,12 +149,130 @@ final class OpenApiJson {
         return out.toString();
     }
 
+    /**
+     * {@link #write(Object)} as UTF-8 bytes, encoded while writing (no intermediate
+     * {@code String}): what swagger's mapper reads fastest.
+     */
+    static byte[] writeUtf8(Object node) {
+        Utf8Sink out = new Utf8Sink();
+        writeUtf8(node, out);
+        return out.toByteArray();
+    }
+
+    private static void writeUtf8(Object node, Utf8Sink out) {
+        if (node == null) {
+            out.ascii("null");
+        } else if (node instanceof String text) {
+            out.string(text);
+        } else if (node instanceof Boolean || node instanceof JsonNumber) {
+            out.ascii(node.toString());
+        } else if (node instanceof Map<?, ?> object) {
+            out.put('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : object.entrySet()) {
+                if (!first) {
+                    out.put(',');
+                }
+                first = false;
+                out.string((String) entry.getKey());
+                out.put(':');
+                writeUtf8(entry.getValue(), out);
+            }
+            out.put('}');
+        } else if (node instanceof List<?> array) {
+            out.put('[');
+            for (int i = 0; i < array.size(); i++) {
+                if (i > 0) {
+                    out.put(',');
+                }
+                writeUtf8(array.get(i), out);
+            }
+            out.put(']');
+        } else {
+            throw new IllegalArgumentException("not a JSON value: " + node.getClass().getName());
+        }
+    }
+
+    /** A growable UTF-8 byte buffer with {@link #writeString}'s escaping. */
+    private static final class Utf8Sink {
+        private byte[] bytes = new byte[8192];
+        private int size;
+
+        private void ensure(int more) {
+            if (size + more > bytes.length) {
+                bytes = java.util.Arrays.copyOf(bytes, Math.max(bytes.length * 2, size + more));
+            }
+        }
+
+        void put(char ascii) {
+            ensure(1);
+            bytes[size++] = (byte) ascii;
+        }
+
+        void ascii(String text) {
+            int length = text.length();
+            ensure(length);
+            for (int i = 0; i < length; i++) {
+                bytes[size++] = (byte) text.charAt(i);
+            }
+        }
+
+        /** {@code text} as a JSON string, escaped exactly like {@link #writeString}. */
+        void string(String text) {
+            int length = text.length();
+            // Worst case per char: a 6-byte \\uXXXX escape.
+            ensure(Math.addExact(2, Math.multiplyExact(6, length)));
+            byte[] b = bytes;
+            int n = size;
+            b[n++] = '"';
+            for (int i = 0; i < length; i++) {
+                char c = text.charAt(i);
+                if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+                    b[n++] = (byte) c;
+                    continue;
+                }
+                switch (c) {
+                    case '"' -> { b[n++] = '\\'; b[n++] = '"'; }
+                    case '\\' -> { b[n++] = '\\'; b[n++] = '\\'; }
+                    case '\n' -> { b[n++] = '\\'; b[n++] = 'n'; }
+                    case '\r' -> { b[n++] = '\\'; b[n++] = 'r'; }
+                    case '\t' -> { b[n++] = '\\'; b[n++] = 't'; }
+                    case '\b' -> { b[n++] = '\\'; b[n++] = 'b'; }
+                    case '\f' -> { b[n++] = '\\'; b[n++] = 'f'; }
+                    default -> {
+                        if (c < 0x20 || Character.isSurrogate(c)) {
+                            b[n++] = '\\';
+                            b[n++] = 'u';
+                            b[n++] = (byte) HEX.charAt(c >> 12);
+                            b[n++] = (byte) HEX.charAt(c >> 8 & 0xF);
+                            b[n++] = (byte) HEX.charAt(c >> 4 & 0xF);
+                            b[n++] = (byte) HEX.charAt(c & 0xF);
+                        } else if (c < 0x800) {
+                            b[n++] = (byte) (0xC0 | c >> 6);
+                            b[n++] = (byte) (0x80 | c & 0x3F);
+                        } else {
+                            b[n++] = (byte) (0xE0 | c >> 12);
+                            b[n++] = (byte) (0x80 | c >> 6 & 0x3F);
+                            b[n++] = (byte) (0x80 | c & 0x3F);
+                        }
+                    }
+                }
+            }
+            b[n++] = '"';
+            size = n;
+        }
+
+        byte[] toByteArray() {
+            return java.util.Arrays.copyOf(bytes, size);
+        }
+    }
+
     private static void write(Object node, StringBuilder out) {
         if (node == null) {
             out.append("null");
         } else if (node instanceof String text) {
             writeString(text, out);
-        } else if (node instanceof Boolean || node instanceof BigDecimal) {
+        } else if (node instanceof Boolean || node instanceof JsonNumber) {
             out.append(node);
         } else if (node instanceof Map<?, ?> object) {
             out.append('{');
@@ -314,7 +495,9 @@ final class OpenApiJson {
             }
             int value = 0;
             for (int i = 0; i < 4; i++) {
-                int digit = Character.digit(text.charAt(pos++), 16);
+                // ASCII hex only (RFC 8259 HEXDIG): Character.digit would also take
+                // fullwidth, Arabic-Indic, Devanagari, ... digits.
+                int digit = hexDigit(text.charAt(pos++));
                 if (digit < 0) {
                     throw error("invalid \\u escape");
                 }
@@ -323,7 +506,18 @@ final class OpenApiJson {
             return (char) value;
         }
 
-        private BigDecimal number() {
+        /** The value of an ASCII hex digit, or {@code -1}. */
+        private static int hexDigit(char c) {
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+            if (c >= 'a' && c <= 'f') {
+                return c - 'a' + 10;
+            }
+            return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        }
+
+        private JsonNumber number() {
             int start = pos;
             consume('-');
             if (consume('0')) {
@@ -342,7 +536,11 @@ final class OpenApiJson {
                     throw error("invalid number");
                 }
             }
-            return new BigDecimal(text.substring(start, pos));
+            try {
+                return new JsonNumber(text.substring(start, pos));
+            } catch (NumberFormatException outOfRange) { // an exponent beyond BigDecimal's int scale
+                throw error("number out of range");
+            }
         }
 
         /** Consume {@code [0-9]+}; false when there was none. */

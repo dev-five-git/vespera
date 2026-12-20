@@ -289,7 +289,7 @@ pub fn bump_epoch() {
 /// reads each source file once; the macro itself only ever writes `.json`
 /// files, never anything this cache reads.  Then a fingerprint or directory
 /// listing is fetched once per process instead of once per invocation.
-fn sources_stable() -> bool {
+pub fn sources_stable() -> bool {
     static STABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let compute = || {
         !crate::macro_storage::in_long_lived_server()
@@ -416,6 +416,20 @@ pub fn get_shallow_parsed_file(path: &Path) -> Option<syn::File> {
     let content = get_file_content(path)?;
     FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
     shallow::parse_shallow(&content)
+}
+
+/// `syn::parse_file` of `content` already read through this cache (a
+/// [`derived`] computation's argument), counted with the other AST parses.
+pub fn parse_content(content: &str) -> Option<syn::File> {
+    FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
+    syn::parse_file(content).ok()
+}
+
+/// [`get_shallow_parsed_file`] of `content` already read through this cache,
+/// counted with the other AST parses.
+pub fn parse_content_shallow(content: &str) -> Option<syn::File> {
+    FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
+    shallow::parse_shallow(content)
 }
 
 /// Every `.rs` file under `dir` (sorted), served from the epoch-validated

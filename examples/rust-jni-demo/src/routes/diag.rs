@@ -130,6 +130,61 @@ pub async fn blob(Path((key, bytes)): Path<(String, usize)>) -> Response {
     vec![b'x'; bytes.min(MAX_BLOB_BYTES)].into_response()
 }
 
+/// POST counterpart of [`blob`] for the "unsafe methods run once" E2E tests:
+/// reads the request body to its end, counts a run of `key`, and answers
+/// `bytes` bytes (at most [`MAX_BLOB_BYTES`]) of the pattern `byte[i] = i % 251`
+/// plus the request body length as `x-request-bytes` — as
+/// `text/event-stream` when `kind` is `sse`, else
+/// `application/octet-stream`.
+#[vespera::route(post, path = "/count/{key}/{kind}/{bytes}", tags = ["diag"])]
+pub async fn count_post(
+    Path((key, kind, bytes)): Path<(String, String, usize)>,
+    body: Body,
+) -> Response {
+    if let Some(rejected) = reject_colon_key(&key) {
+        return rejected;
+    }
+    let received = drain(body).await;
+    record(key);
+    let content_type = if kind == "sse" {
+        "text/event-stream"
+    } else {
+        "application/octet-stream"
+    };
+    let payload: Vec<u8> = (0..bytes.min(MAX_BLOB_BYTES))
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    (
+        [
+            (header::CONTENT_TYPE, content_type.to_owned()),
+            (
+                header::HeaderName::from_static("x-request-bytes"),
+                received.to_string(),
+            ),
+        ],
+        payload,
+    )
+        .into_response()
+}
+
+/// [`count_post`] for `PUT`.
+#[vespera::route(put, path = "/count/{key}/{kind}/{bytes}", tags = ["diag"])]
+pub async fn count_put(path: Path<(String, String, usize)>, body: Body) -> Response {
+    count_post(path, body).await
+}
+
+/// [`count_post`] for `PATCH`.
+#[vespera::route(patch, path = "/count/{key}/{kind}/{bytes}", tags = ["diag"])]
+pub async fn count_patch(path: Path<(String, String, usize)>, body: Body) -> Response {
+    count_post(path, body).await
+}
+
+/// [`count_post`] for `DELETE`.
+#[vespera::route(delete, path = "/count/{key}/{kind}/{bytes}", tags = ["diag"])]
+pub async fn count_delete(path: Path<(String, String, usize)>, body: Body) -> Response {
+    count_post(path, body).await
+}
+
 /// Answers `slept` after `ms` milliseconds (at most [`MAX_SLEEP_MILLIS`]);
 /// records `"<key>:started"` as soon as the handler body runs, then counts a
 /// run of `key` once the delay is over, or `"<key>:dropped"` when the handler

@@ -27,10 +27,12 @@ use super::file_cache;
 
 mod declared;
 mod import_namespace;
+mod inline_chain;
 mod module_items;
 mod reroot;
 mod tokens;
 pub use declared::declared_module_of;
+pub use inline_chain::inline_chain_in;
 use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
 pub(in crate::schema_macro) use visibility::{

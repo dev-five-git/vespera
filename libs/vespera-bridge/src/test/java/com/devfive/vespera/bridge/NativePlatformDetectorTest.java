@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -24,8 +25,8 @@ class NativePlatformDetectorTest {
             List<String> maps, Map<String, List<String>> dirs) {
         return new NativePlatformDetector.LibcProbe() {
             @Override
-            public List<String> selfMaps() {
-                return maps;
+            public Stream<String> selfMaps() {
+                return maps == null ? null : maps.stream();
             }
 
             @Override
@@ -57,6 +58,46 @@ class NativePlatformDetectorTest {
         // system: the mapped libc of this process must win.
         var dirs = Map.of("/lib", List.of("ld-musl-x86_64.so.1"));
         assertFalse(NativePlatformDetector.isMusl(null, probe(GLIBC_MAPS, dirs)));
+    }
+
+    @Test
+    void mapsScanStopsAtTheFirstRecognisedLibcAndClosesTheStream() {
+        boolean[] closed = {false};
+        var lazy = new NativePlatformDetector.LibcProbe() {
+            @Override
+            public Stream<String> selfMaps() {
+                // Lines past the libc are never read (the generator would fail), and the
+                // stream (the open /proc file on a real host) is closed.
+                return Stream.concat(GLIBC_MAPS.stream(), Stream.<String>generate(() -> {
+                    throw new AssertionError("read past the recognised libc");
+                })).onClose(() -> closed[0] = true);
+            }
+
+            @Override
+            public List<String> listDir(String dir) {
+                throw new AssertionError("must not fall back");
+            }
+        };
+        assertFalse(NativePlatformDetector.isMusl(null, lazy));
+        assertTrue(closed[0]);
+    }
+
+    @Test
+    void mapsReadFailureFallsBackToTheLoaderFiles() {
+        var failing = new NativePlatformDetector.LibcProbe() {
+            @Override
+            public Stream<String> selfMaps() {
+                return Stream.generate(() -> {
+                    throw new java.io.UncheckedIOException(new java.io.IOException("read failed"));
+                });
+            }
+
+            @Override
+            public List<String> listDir(String dir) {
+                return "/lib".equals(dir) ? List.of("ld-musl-x86_64.so.1") : List.of();
+            }
+        };
+        assertTrue(NativePlatformDetector.isMusl(null, failing));
     }
 
     @Test
@@ -98,7 +139,7 @@ class NativePlatformDetectorTest {
     void explicitOverrideWinsWithoutProbing(String override, boolean expected) {
         var exploding = new NativePlatformDetector.LibcProbe() {
             @Override
-            public List<String> selfMaps() {
+            public Stream<String> selfMaps() {
                 throw new AssertionError("must not probe");
             }
 
@@ -190,7 +231,11 @@ class NativePlatformDetectorTest {
     @Test
     void hostProbeNeverThrows() {
         // Whatever the host: unreadable paths degrade to null / empty.
-        NativePlatformDetector.HOST.selfMaps();
+        try (Stream<String> maps = NativePlatformDetector.HOST.selfMaps()) {
+            if (maps != null) {
+                maps.forEach(line -> { });
+            }
+        }
         assertTrue(NativePlatformDetector.HOST.listDir("/definitely/not/a/dir/" + System.nanoTime()).isEmpty());
     }
 

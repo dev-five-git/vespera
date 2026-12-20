@@ -186,14 +186,15 @@ pub fn hide_positions() -> PositionsHidden {
 /// The disambiguating part of an item's source identity: its `line:column`
 /// when the span reports one, else a hash of the item's own tokens (R23-SM1).
 /// Two same-named items of one file with different bodies then keep distinct
-/// identities where no position is reported (a span without a line).
-fn source_suffix(ident: &syn::Ident, item_tokens: &str) -> String {
+/// identities where no position is reported (a span without a line). The tokens
+/// are only built (`item_tokens`) when no position is reported.
+fn source_suffix<S: AsRef<str>>(ident: &syn::Ident, item_tokens: impl FnOnce() -> S) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     if let Some((line, column)) = ident_position(ident) {
         return format!("{line}:{column}");
     }
     let mut hasher = DefaultHasher::new();
-    item_tokens.hash(&mut hasher);
+    item_tokens().as_ref().hash(&mut hasher);
     format!("tokens:{:016x}", hasher.finish())
 }
 
@@ -208,12 +209,13 @@ fn derive_source_identity(
     call_site_file: Option<&Path>,
 ) -> Option<String> {
     call_site_file.map(|path| {
-        let tokens = quote::ToTokens::to_token_stream(input).to_string();
         format!(
             "{}::{}@{}",
             path.display(),
             input.ident,
-            source_suffix(&input.ident, &tokens)
+            source_suffix(&input.ident, || {
+                quote::ToTokens::to_token_stream(input).to_string()
+            })
         )
     })
 }
@@ -460,7 +462,7 @@ pub fn named_type_metadata(name: &str, ident: &syn::Ident, definition: String) -
         format!(
             "{}::{ident}@{}",
             file.display(),
-            source_suffix(ident, &definition)
+            source_suffix(ident, || definition.as_str())
         )
     });
     let mut metadata = StructMetadata::new(name.to_string(), definition);
