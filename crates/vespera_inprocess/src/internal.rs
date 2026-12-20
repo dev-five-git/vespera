@@ -2,17 +2,21 @@
 //! request building, router oneshot driving, and response collection.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 #[cfg(feature = "connect-info")]
 use axum::extract::ConnectInfo;
+use axum::routing::future::RouteFuture;
 use bytes::Bytes;
 use http::{Method, Request, Uri, header::CONTENT_TYPE, uri::Scheme};
-use tower::ServiceExt;
 
 use crate::Router;
 use crate::envelope::{HeaderValue, ResponseEnvelope, ResponseMetadata};
+use crate::registry::AppRouter;
 
 // ── Internal Helpers ─────────────────────────────────────────────────
 
@@ -226,22 +230,42 @@ fn header_value_from_owner(
     }
 }
 
-/// Drive a [`Router`] with the request and return the resulting response.
+/// Route `request` through `app` now; the returned future awaits the
+/// response.
 ///
-/// Carries the axum `Service<_, Error = Infallible>` contract once: the `Err`
-/// variant is uninhabited, so the `match err {}` is exhaustive and emits
-/// **no panic/unwind site on this FFI-adjacent hot path**.  Used by every
-/// dispatcher in this module ([`dispatch_parts`],
-/// [`oneshot_and_split`]).  `#[inline]` so the state machine collapses into
-/// each caller exactly as the prior copy-pasted `match` shape did.
+/// `app.call` runs routing synchronously and returns axum's `'static` route
+/// future, so the dispatch future holds only that (no router + request pair
+/// waiting for a first poll, as `tower::ServiceExt::oneshot` held).  Used by
+/// every dispatcher in this module ([`dispatch_parts`], [`oneshot_and_split`]).
 #[inline]
-async fn router_oneshot(router: Router, request: Request<Body>) -> axum::response::Response {
-    match router.oneshot(request).await {
-        Ok(response) => response,
-        // axum routers are `Service<_, Error = Infallible>`; the `Err`
-        // variant is uninhabited, so this match is exhaustive and emits
-        // no panic/unwind site on this FFI-adjacent hot path.
-        Err(err) => match err {},
+fn route(app: AppRouter, request: Request<Body>) -> Routed {
+    Routed(app.call(request))
+}
+
+/// Response future of [`route`]: axum's route future, held once (an `async`
+/// block that awaited a captured future kept a second copy of it,
+/// rust-lang/rust#62958) and mapped to its response.  Carries the axum
+/// `Service<_, Error = Infallible>` contract once: the `Err` variant is
+/// uninhabited, so the `match err {}` is exhaustive and emits **no
+/// panic/unwind site on this FFI-adjacent hot path**.
+struct Routed(RouteFuture<Infallible>);
+
+// `Routed` polls the route future through `Pin::new`, which needs it `Unpin`
+// (its parts are a boxed service, a boxed-body request and plain fields).
+const _: fn() = || {
+    fn unpin<T: Unpin>() {}
+    unpin::<RouteFuture<Infallible>>();
+};
+
+impl Future for Routed {
+    type Output = axum::response::Response;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx).map(|result| match result {
+            Ok(response) => response,
+            Err(err) => match err {},
+        })
     }
 }
 
@@ -290,7 +314,7 @@ pub async fn dispatch_parts<'h>(
         request.extensions_mut().insert(principal);
     }
 
-    let response = router_oneshot(router, request).await;
+    let response = route(AppRouter::Owned(router), request).await;
 
     collect_response_parts(response).await
 }
@@ -803,20 +827,36 @@ pub fn build_split_request<'h>(
     )?))
 }
 
-/// Drive `router` with a request from [`build_split_request`] and split the
+/// Route a request from [`build_split_request`] through `app` and split the
 /// response into [`SplitResponse`] parts.
-pub async fn oneshot_and_split(router: Router, request: Request<Body>) -> SplitResponse {
-    let response = router_oneshot(router, request).await;
+///
+/// Routing runs when this is called (inside the caller's poll, as the first
+/// poll of a `oneshot` did); the returned future awaits the handler.
+pub fn oneshot_and_split(app: impl Into<AppRouter>, request: Request<Body>) -> Split {
+    Split(route(app.into(), request))
+}
 
-    let (parts, body) = response.into_parts();
-    #[cfg(feature = "tracing")]
-    crate::obs::record_status(parts.status.as_u16());
-    (
-        parts.status.as_u16(),
-        parts.headers,
-        ResponseMetadata::current(),
-        body,
-    )
+/// Future of [`oneshot_and_split`] (a plain struct for the reason
+/// [`Routed`] is one).
+pub struct Split(Routed);
+
+impl Future for Split {
+    type Output = SplitResponse;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<SplitResponse> {
+        Pin::new(&mut self.0).poll(cx).map(|response| {
+            let (parts, body) = response.into_parts();
+            #[cfg(feature = "tracing")]
+            crate::obs::record_status(parts.status.as_u16());
+            (
+                parts.status.as_u16(),
+                parts.headers,
+                ResponseMetadata::current(),
+                body,
+            )
+        })
+    }
 }
 
 #[cfg(test)]

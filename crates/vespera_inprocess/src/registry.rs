@@ -1,11 +1,14 @@
 //! App registry: named `Router` factories with a lock-free
 //! `OnceLock` fast path for the default app.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::ptr;
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 use arc_swap::ArcSwap;
+use axum::routing::future::RouteFuture;
 
 use crate::Router;
 use crate::wire::{WireRequestHeader, error_wire};
@@ -32,12 +35,12 @@ const MAX_APP_NAME_LEN: usize = 64;
 /// The map is append-only with first-wins semantics and is written only
 /// during `register_app*` calls (typically at process startup).  Writes
 /// go through copy-on-write [`ArcSwap::rcu`]: clone the (small) map,
-/// `entry().or_insert` the new router, and atomically publish the new
+/// `entry().or_insert` the new (leaked, `&'static`) router, and atomically publish the new
 /// snapshot.  Factory closures are invoked **outside** the update, so a
 /// factory panic cannot corrupt the registry.  The read path holds no
 /// lock; the write path's [`REGISTER_LOCK`] can be poisoned by a factory
 /// panic and is recovered by the next registration.
-static APP_ROUTERS: LazyLock<ArcSwap<HashMap<String, StoredApp>>> =
+static APP_ROUTERS: LazyLock<ArcSwap<HashMap<String, &'static StoredApp>>> =
     LazyLock::new(|| ArcSwap::from_pointee(HashMap::new()));
 
 /// Lock-free fast path for the **default** app.
@@ -47,20 +50,20 @@ static APP_ROUTERS: LazyLock<ArcSwap<HashMap<String, StoredApp>>> =
 /// through `APP_ROUTERS` still costs an `ArcSwap` load + hash lookup
 /// per request.  This `OnceLock` mirror is set (exactly once, by the
 /// first successful `_default` registration so it can never diverge
-/// from the map) and read with a single atomic load + `Router::clone`
-/// (`Arc` refcount bump) on every dispatch — skipping even the hash
-/// lookup.
+/// from the map) and read with a single atomic load on every dispatch —
+/// skipping even the hash lookup.  The entry is a leaked `&'static`, so
+/// resolving it touches no refcount (see [`AppRouter`]).
 ///
 /// Named apps resolve through the lock-free [`ArcSwap`] load — they are
 /// the rare multi-app case and can be registered at any time.
-static DEFAULT_ROUTER: OnceLock<StoredApp> = OnceLock::new();
+static DEFAULT_ROUTER: OnceLock<&'static StoredApp> = OnceLock::new();
 
 /// What the registry stores per app: the factory's [`Router`], plus (feature
 /// `tracing`) its route-recording twin — see [`crate::obs::TracedApp`].
 #[cfg(not(feature = "tracing"))]
-type StoredApp = Router;
+pub type StoredApp = Router;
 #[cfg(feature = "tracing")]
-type StoredApp = crate::obs::TracedApp;
+pub type StoredApp = crate::obs::TracedApp;
 
 /// The router to dispatch for a stored app (a cheap `Arc` clone).  A macro
 /// like `traced!`, so the variant compiled out of a build is not a function
@@ -277,29 +280,30 @@ where
     // Feature `tracing`: also keep a route-recording twin of the router.
     #[cfg(feature = "tracing")]
     let router = crate::obs::TracedApp::new(router);
-    let is_default = name == DEFAULT_APP_NAME;
+    // Registered apps live for the rest of the process (the registry is
+    // append-only), so each is leaked once into a `&'static` the dispatch
+    // path can hold — and key its per-thread router cache on — without
+    // touching the router's shared refcount (see [`AppRouter`]).  This runs
+    // once per registered name: the lock and the re-check above rule out a
+    // second, losing registration.
+    let stored: &'static StoredApp = Box::leak(Box::new(router));
     APP_ROUTERS.rcu(|current| {
-        let mut next: HashMap<String, StoredApp> = (**current).clone();
-        // First-wins: `or_insert_with` leaves an existing entry (from a
-        // racing registration) untouched, so the first inserter wins.
-        next.entry(name.clone()).or_insert_with(|| router.clone());
+        let mut next: HashMap<String, &'static StoredApp> = (**current).clone();
+        next.entry(name.clone()).or_insert(stored);
         next
     });
-    if is_default {
-        // Mirror the first-wins default winner into the lock-free
-        // OnceLock fast path.  The map is append-only, so the
-        // `_default` entry is stable once present.
-        if let Some(stored) = APP_ROUTERS.load().get(DEFAULT_APP_NAME) {
-            let _ = DEFAULT_ROUTER.set(stored.clone());
-        }
+    if name == DEFAULT_APP_NAME {
+        // Mirror the default app into the lock-free `OnceLock` fast path.
+        // Only the first `_default` registration gets here (see above).
+        let _ = DEFAULT_ROUTER.set(stored);
     }
     Ok(true)
 }
 
-/// Resolve a [`Router`] for a wire request, applying default-app
-/// fallback and name validation.  Returns the cloned router (cheap —
-/// axum's router is `Arc`-backed) on success, or a wire error response
-/// (`400` for invalid name, `404` for unregistered name) on failure.
+/// Resolve the registered app for a wire request, applying default-app
+/// fallback and name validation.  Returns the app's `'static` registry
+/// entry on success, or a wire error response (`400` for invalid name,
+/// `404` for unregistered name) on failure.
 ///
 /// Lookup-first: registered names are validated at registration time
 /// ([`register_app_named`] discards invalid names), so a map hit is
@@ -307,7 +311,7 @@ where
 /// pick the right error status (`400` invalid vs `404` unregistered)
 /// — keeping the per-request hot path to trim + hash lookup.
 #[inline]
-pub fn resolve_app_router(header: &WireRequestHeader) -> Result<Router, Vec<u8>> {
+pub fn resolve_app(header: &WireRequestHeader) -> Result<&'static StoredApp, Vec<u8>> {
     let name = header
         .app
         .as_deref()
@@ -317,14 +321,14 @@ pub fn resolve_app_router(header: &WireRequestHeader) -> Result<Router, Vec<u8>>
     // Lock-free fast path: default-app dispatch (the common case)
     // resolves with one atomic load — no lock acquisition.
     if name == DEFAULT_APP_NAME
-        && let Some(router) = DEFAULT_ROUTER.get()
+        && let Some(stored) = DEFAULT_ROUTER.get()
     {
-        return Ok(dispatch_router!(router));
+        return Ok(stored);
     }
     // Named-app resolution is also lock-free: a single `ArcSwap` load
     // (atomic) + hash lookup, no reader parking under concurrency.
-    if let Some(router) = APP_ROUTERS.load().get(name) {
-        return Ok(dispatch_router!(router));
+    if let Some(stored) = APP_ROUTERS.load().get(name) {
+        return Ok(stored);
     }
     // Miss: decide between 400 (invalid name) and 404 (unregistered).
     match validate_app_name(name) {
@@ -337,5 +341,177 @@ pub fn resolve_app_router(header: &WireRequestHeader) -> Result<Router, Vec<u8>>
                  register_app_named(name, factory) for additional apps"
             ),
         )),
+    }
+}
+
+/// [`resolve_app`], handing out an owned [`Router`] (an `Arc` clone) — for
+/// callers that keep the router, such as bidirectional streaming.
+#[inline]
+pub fn resolve_app_router(header: &WireRequestHeader) -> Result<Router, Vec<u8>> {
+    let stored = resolve_app(header)?;
+    Ok(dispatch_router!(stored))
+}
+
+/// Call `$router` (a `&mut StoredApp`) with `$request`: the router itself,
+/// or (feature `tracing`) the one [`crate::obs::TracedApp::router`] picks —
+/// an `Arc` clone, since that type exposes no `&mut` access to its routers.
+/// A macro like [`dispatch_router!`], so the variant compiled out of a build
+/// is not a body coverage could count.
+#[cfg(not(feature = "tracing"))]
+macro_rules! call_stored {
+    ($router:expr, $request:expr) => {
+        tower::Service::call($router, $request)
+    };
+}
+#[cfg(feature = "tracing")]
+macro_rules! call_stored {
+    ($router:expr, $request:expr) => {
+        tower::Service::call(&mut $router.router(), $request)
+    };
+}
+
+/// The app a dispatch calls: a registered app, or a router the caller owns.
+///
+/// Dispatching a registered app does not clone its [`Router`]: cloning (and
+/// later dropping the clone) is an atomic read-modify-write pair on the one
+/// refcount every caller thread shares, a cache line that then bounces
+/// between cores under concurrent dispatch.  [`Self::call`] instead calls a
+/// clone cached per thread (`ROUTER_CACHE`) by `&mut`, which is all axum's
+/// `Router: Service` needs: its `poll_ready` is always ready (so the
+/// readiness `Oneshot` would wait for is skipped soundly) and `call` only
+/// reads the router (`Router::call_with_state(&self)`), returning a
+/// `'static` future that borrows nothing — no `RefCell` borrow outlives the
+/// call, let alone an await.
+pub enum AppRouter {
+    /// A registered app (its leaked `'static` registry entry).
+    Registered(&'static StoredApp),
+    /// A router owned by the caller.
+    Owned(Router),
+}
+
+impl From<Router> for AppRouter {
+    fn from(router: Router) -> Self {
+        Self::Owned(router)
+    }
+}
+
+impl AppRouter {
+    /// Route `request` and return the response future (routing runs now;
+    /// the handler runs when the future is polled).
+    pub fn call(self, request: http::Request<axum::body::Body>) -> RouteFuture<Infallible> {
+        match self {
+            Self::Registered(stored) => call_registered(stored, request),
+            Self::Owned(mut router) => tower::Service::call(&mut router, request),
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread clones of the registered apps this thread dispatched,
+    /// keyed by registry entry.  Filled lazily (one entry per app, bounded by
+    /// the registered apps — first-wins and append-only, so an entry can
+    /// never go stale) and dropped with the thread: one small `Vec` plus a
+    /// router pointer per app per caller thread (Java virtual threads share
+    /// their carrier's).
+    static ROUTER_CACHE: RefCell<Vec<(&'static StoredApp, StoredApp)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// [`AppRouter::call`] for a registered app: through this thread's cached
+/// clone, or — when the cache is unavailable (borrowed by a re-entrant
+/// dispatch, or already destroyed during thread exit) — a fresh clone.
+fn call_registered(
+    stored: &'static StoredApp,
+    request: http::Request<axum::body::Body>,
+) -> RouteFuture<Infallible> {
+    let mut request = Some(request);
+    let cached = ROUTER_CACHE
+        .try_with(|cache| {
+            let mut cache = cache.try_borrow_mut().ok()?;
+            let index = cache
+                .iter()
+                .position(|(key, _)| ptr::eq(*key, stored))
+                .unwrap_or_else(|| {
+                    cache.push((stored, stored.clone()));
+                    cache.len() - 1
+                });
+            let (_, router) = cache.get_mut(index)?;
+            Some(call_stored!(router, request.take()?))
+        })
+        .ok()
+        .flatten();
+    if let Some(future) = cached {
+        return future;
+    }
+    // The cache was not used, so `request` was not taken.
+    call_stored!(&mut stored.clone(), request.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(path: &str) -> http::Request<axum::body::Body> {
+        http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request")
+    }
+
+    fn registered(name: &str) -> &'static StoredApp {
+        try_register_app_named(name, || {
+            Router::new().route("/", axum::routing::get(|| async { "hi" }))
+        })
+        .expect("valid name");
+        APP_ROUTERS.load().get(name).copied().expect("registered")
+    }
+
+    async fn status(future: RouteFuture<Infallible>) -> u16 {
+        match future.await {
+            Ok(response) => response.status().as_u16(),
+            Err(never) => match never {},
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_app_is_called_through_one_cached_clone_per_thread() {
+        let stored = registered("registry_cache_unit");
+        let cached = || {
+            ROUTER_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .iter()
+                    .filter(|(key, _)| ptr::eq(*key, stored))
+                    .count()
+            })
+        };
+        assert_eq!(cached(), 0);
+        for _ in 0..3 {
+            assert_eq!(
+                status(AppRouter::Registered(stored).call(get("/"))).await,
+                200
+            );
+        }
+        assert_eq!(cached(), 1, "one entry, reused");
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_cache_falls_back_to_a_fresh_clone() {
+        let stored = registered("registry_cache_reentrant");
+        let future = ROUTER_CACHE.with(|cache| {
+            let _held = cache.borrow_mut();
+            AppRouter::Registered(stored).call(get("/"))
+        });
+        assert_eq!(status(future).await, 200);
+    }
+
+    #[tokio::test]
+    async fn an_owned_router_is_called_directly() {
+        let router = Router::new().route("/", axum::routing::get(|| async { "hi" }));
+        assert_eq!(status(AppRouter::from(router).call(get("/"))).await, 200);
+        assert_eq!(
+            status(AppRouter::from(Router::new()).call(get("/"))).await,
+            404
+        );
     }
 }

@@ -22,10 +22,10 @@ use crate::direct::{
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes, build_split_request,
-    dispatch_parts, oneshot_and_split, to_response_envelope_text,
+    BODY_STREAM_ERROR_MSG, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes,
+    build_split_request, dispatch_parts, oneshot_and_split, to_response_envelope_text,
 };
-use crate::registry::resolve_app_router;
+use crate::registry::{AppRouter, resolve_app, resolve_app_router};
 use crate::wire::{
     MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
     header_capacity_with_floor, parse_wire_header, split_wire_borrowed, split_wire_request,
@@ -123,13 +123,13 @@ fn detach_header(header_bytes: Bytes, body_bytes: &Bytes) -> Bytes {
 /// `slice_from_owner`.  Synchronous, and the parsed header and its bytes are
 /// dropped when it returns, so the dispatch future that awaits the router
 /// afterwards never carries them (`tests/dispatch_future_size.rs`).
-pub fn prepare_owned_request(input: Vec<u8>) -> Result<(Router, Request<Body>), Vec<u8>> {
+pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
     // Ingress cap (defense-in-depth, 413) then wire split (400).  Malformed
     // input must report parse errors regardless of whether an app is
     // registered, so the split happens first and the shared
     // parse/version/resolve follows.  See [`cap_and_split`].
     let (header_bytes, body_bytes) = cap_and_split(input)?;
-    let (header, router) = parse_validate_resolve(&header_bytes)?;
+    let (header, router) = parse_validate_resolve_app(&header_bytes)?;
     // Content-Type defaulting (non-empty body with no explicit
     // content-type → application/json) is applied by build_split_request,
     // which detects the header during its build pass; we only signal that a
@@ -192,6 +192,28 @@ pub fn build_owned_request(
 pub fn parse_validate_resolve(
     header_bytes: &[u8],
 ) -> Result<(WireRequestHeader<'_>, Router), Vec<u8>> {
+    parse_validate_with(header_bytes, resolve_app_router)
+}
+
+/// [`parse_validate_resolve`] resolving to an [`AppRouter`], which calls a
+/// registered app without cloning its `Router` (used by every path that
+/// routes the request at once).
+#[inline]
+pub fn parse_validate_resolve_app(
+    header_bytes: &[u8],
+) -> Result<(WireRequestHeader<'_>, AppRouter), Vec<u8>> {
+    parse_validate_with(header_bytes, |header| {
+        resolve_app(header).map(AppRouter::Registered)
+    })
+}
+
+/// The shared body of [`parse_validate_resolve`] /
+/// [`parse_validate_resolve_app`], resolving the app with `resolve`.
+#[inline]
+fn parse_validate_with<'a, T>(
+    header_bytes: &'a [u8],
+    resolve: impl FnOnce(&WireRequestHeader<'a>) -> Result<T, Vec<u8>>,
+) -> Result<(WireRequestHeader<'a>, T), Vec<u8>> {
     let header = parse_wire_header(header_bytes)
         .map_err(|msg| error_wire(parse_error_status(&msg), &msg))?;
     // Resolved once for the prelude's two records (method, app): one span
@@ -209,10 +231,10 @@ pub fn parse_validate_resolve(
             ),
         ));
     }
-    let router = resolve_app_router(&header)?;
+    let app = resolve(&header)?;
     #[cfg(feature = "tracing")]
     crate::obs::record_app(span.as_ref(), header.app.as_deref());
-    Ok((header, router))
+    Ok((header, app))
 }
 
 /// `431` envelope for a [`dispatch_owned`] call with more than
@@ -855,14 +877,14 @@ async fn dispatch_borrowed_to_parts(input: &[u8]) -> Result<SplitResponse, Vec<u
 /// Ingress cap → borrowed split → parse/validate/resolve → request build,
 /// synchronously, so the parsed header is gone before the router is
 /// awaited.
-fn prepare_borrowed_request(input: &[u8]) -> Result<(Router, Request<Body>), Vec<u8>> {
+fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
     // Ingress cap (defense-in-depth) — same policy as `dispatch_into_async`.
     if let Some(err) = check_ingress_cap(input.len()) {
         return Err(err);
     }
     let (header_bytes, body_bytes) =
         split_wire_borrowed(input).map_err(|msg| error_wire(400, &msg))?;
-    let (header, router) = parse_validate_resolve(header_bytes)?;
+    let (header, router) = parse_validate_resolve_app(header_bytes)?;
 
     // build_split_request detects Content-Type during its build pass; we
     // only signal that a non-empty body should default to JSON.
