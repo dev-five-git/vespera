@@ -12,6 +12,9 @@
 use std::path::{Path, PathBuf};
 
 use super::file_cache;
+use lib_mod::lib_declares_mod;
+/// The memoised `mod` declarations of the library root.
+mod lib_mod;
 pub(super) use crate::cargo_bins::path_key;
 use crate::cargo_bins::{is_built_bin_entry, same_path};
 
@@ -256,43 +259,6 @@ fn is_default_src_root(roots: &[PathBuf], src: &Path) -> bool {
     roots
         .iter()
         .any(|root| same_path(root, &src.join("lib.rs")) || same_path(root, &src.join("main.rs")))
-}
-
-/// Whether the library root `lib` declares a top-level `mod <name>;` the build
-/// compiles (a `src/main.rs` declared that way is a module, not a root). An
-/// inline `mod <name> { .. }` or a `#[path]` naming another file loads no
-/// `src/<name>.rs` (R90-SMA1-L1).
-fn lib_declares_mod(lib: &Path, name: &str) -> bool {
-    // Read directly: only a `src/main.rs` lookup asks, and the file cache is
-    // already borrowed while a module path is being computed.
-    std::fs::read_to_string(lib)
-        .ok()
-        .and_then(|content| {
-            file_cache::profile::bump(file_cache::profile::Counter::LayoutParse);
-            syn::parse_file(&content).ok()
-        })
-        .is_some_and(|file| {
-            file.items.iter().any(|item| {
-                matches!(item, syn::Item::Mod(module)
-                    if module.ident == name
-                        && module.content.is_none()
-                        && loads_own_file(&module.attrs, name)
-                        && !super::cfg_eval::compiled_out(&module.attrs))
-            })
-        })
-}
-
-/// Whether a `mod <name>;` with these attributes loads `<name>.rs` beside the
-/// library root: no `#[path]`, or a `#[path]` naming that same file.
-fn loads_own_file(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("path"))
-        .all(|attr| {
-            matches!(&attr.meta, syn::Meta::NameValue(named)
-                if matches!(&named.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(path), .. })
-                    if path.value().trim_start_matches("./") == format!("{name}.rs")))
-        })
 }
 
 fn crate_var(name: &str) -> Option<String> {
