@@ -231,3 +231,55 @@ fn crate_wide_memo_is_keyed_by_the_build_identity() {
     let library_again = found_as(None);
     assert!(library_again[0].file.ends_with("lib.rs"));
 }
+
+/// Inside [`with_parse_memo`] a file is parsed once however often it is asked
+/// for (a nested scope shares the memo, a missing file is memoised as `None`),
+/// a served parse still reports its file to an enclosing tracked computation,
+/// and the memo ends with the outermost scope.
+#[test]
+fn parse_memo_parses_each_file_once_within_its_scope() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("a.rs");
+    let missing = dir.path().join("missing.rs");
+    std::fs::write(&file, "pub type Api = u8;\nfn f() -> u8 { 1 }\n").unwrap();
+    file_cache::bump_epoch();
+    let tokens = |parsed: Option<syn::File>| parsed.map(|file| quote::quote!(#file).to_string());
+    let expected = tokens(file_cache::get_shallow_parsed_file(&file));
+    assert!(expected.is_some());
+
+    let tracked = with_parse_memo(|| {
+        assert_eq!(tokens(parse_items(&file)), expected, "first parse");
+        assert_eq!(tokens(parse_items(&file)), expected, "served from the memo");
+        assert_eq!(
+            with_parse_memo(|| tokens(parse_items(&file))),
+            expected,
+            "a nested scope shares the memo"
+        );
+        assert!(parse_items(&missing).is_none());
+        assert!(
+            parse_items(&missing).is_none(),
+            "a missing file is memoised"
+        );
+        file_cache::Tracked::compute(|| parse_items(&file).is_some())
+    });
+    PARSE_MEMO.with(|memo| assert!(memo.borrow().is_none(), "the memo ends with the scope"));
+    assert_eq!(
+        tokens(parse_items(&file)),
+        expected,
+        "outside a scope: a plain parse"
+    );
+
+    // The served parse was recorded as an input: an edit invalidates it.
+    let mut tracked = tracked;
+    std::fs::write(&file, "pub type Api = u16;\n").unwrap();
+    file_cache::bump_epoch();
+    assert_eq!(tracked.get(), None);
+}
+
+/// A panic inside the outermost scope still ends the memo.
+#[test]
+fn parse_memo_ends_when_its_scope_unwinds() {
+    let caught = std::panic::catch_unwind(|| with_parse_memo(|| panic!("boom")));
+    assert!(caught.is_err());
+    PARSE_MEMO.with(|memo| assert!(memo.borrow().is_none()));
+}

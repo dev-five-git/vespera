@@ -330,7 +330,16 @@ fn macro_may_declare(items: &[syn::Item], chain: &[String], ident: &str, scope: 
 /// [`left_its_module`] needs the record to tell the variant left (a moved item
 /// with a same-named twin, a `schema_type!` removed while a sibling derives
 /// the name). Such records are not pruned, so each cross-module move adds one.
+///
+/// Nothing is recorded while the sources cannot change for the rest of the
+/// process (`file_cache::sources_stable`, a compiler run): [`left`] compares a
+/// record's fingerprint with the file's current one, which is then fetched
+/// once per process, so the two never differ and [`left`] answers `false`
+/// with or without a record.
 pub(super) fn record(identity: Option<&str>) {
+    if crate::schema_macro::file_cache::sources_stable() {
+        return;
+    }
     let Some(identity) = identity else {
         return;
     };

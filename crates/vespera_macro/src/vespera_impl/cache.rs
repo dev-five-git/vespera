@@ -71,6 +71,13 @@ pub(super) struct VesperaCache {
     /// Metadata fingerprint (mtime + len) of the pretty spec sidecar.
     #[serde(default)]
     pub(super) spec_pretty_fingerprint: Option<u64>,
+    /// Metadata fingerprint (mtime + len) of each `openapi.json` output (keyed by
+    /// its resolved path), recorded only while the file held exactly the pretty
+    /// spec. A warm hit whose outputs all still match reads neither the pretty
+    /// sidecar nor the outputs (see `openapi_io::openapi_outputs_intact`); the
+    /// same metadata trust as the sidecar fingerprints. Empty in an older cache.
+    #[serde(default)]
+    pub(super) openapi_file_fingerprints: HashMap<String, u64>,
 }
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared
