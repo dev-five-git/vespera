@@ -317,4 +317,23 @@ class VesperaProxyHandlerAdapterTest {
         runner.withPropertyValues("vespera.bridge.fast-handler-adapter=false").run(context -> assertEquals(0,
                 context.getBeanNamesForType(VesperaProxyHandlerAdapter.class).length));
     }
+
+    /**
+     * The audit's aside: a plain (non-CORS) {@code OPTIONS} never reaches the
+     * proxy. {@code @RequestMapping("/**")} declares no methods, which Spring
+     * does not match for OPTIONS ("handled transparently",
+     * RequestMethodsRequestCondition); Spring's own HttpOptionsHandler answers
+     * with an {@code Allow} header — with or without the shortcut.
+     */
+    @Test
+    void plainOptionsIsAnsweredBySpringNotTheProxy() throws Exception {
+        for (boolean fast : new boolean[] {false, true}) {
+            Outcome outcome = call(fast,
+                    () -> org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options("/health"));
+            assertEquals(200, outcome.status(), "fast=" + fast);
+            assertNotNull(outcome.headers().get("Allow"), outcome.headers().toString());
+            assertTrue(outcome.seen().stream().noneMatch(line -> line.startsWith("pre proxy")),
+                    outcome.seen().toString());
+        }
+    }
 }
