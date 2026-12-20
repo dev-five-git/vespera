@@ -55,6 +55,21 @@ class OpenApiJsonTest {
     }
 
     @Test
+    void malformedUtf8IsRejectedNotReplaced() {
+        assertEquals("caf\u00e9 \uD83D\uDE00", OpenApiJson.parse(
+                "\"caf\u00e9 \uD83D\uDE00\"".getBytes(StandardCharsets.UTF_8)));
+        List<byte[]> bad = List.of(
+                new byte[] {'"', (byte) 0xC3, '"'},                          // truncated sequence
+                new byte[] {'"', (byte) 0xFF, '"'},                          // never valid in UTF-8
+                new byte[] {'"', (byte) 0xC0, (byte) 0xAF, '"'},             // overlong '/'
+                new byte[] {'"', (byte) 0xED, (byte) 0xA0, (byte) 0x80, '"'}, // encoded surrogate
+                new byte[] {'"', (byte) 0x80, '"'});                         // lone continuation byte
+        for (byte[] json : bad) {
+            assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse(json));
+        }
+    }
+
+    @Test
     void numbersKeepTheirTextAndCompareByValue() {
         // BigDecimal#toString would write 1E+10, 1E-7 and 0.
         String json = "[1e10,0.0000001,-0,1E-2,-0.0,12345678901234567890123]";

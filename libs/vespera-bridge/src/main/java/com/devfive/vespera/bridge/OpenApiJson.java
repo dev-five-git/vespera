@@ -1,6 +1,9 @@
 package com.devfive.vespera.bridge;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -103,9 +106,26 @@ final class OpenApiJson {
         return node;
     }
 
-    /** Parse UTF-8 JSON text; malformed input throws {@link IllegalArgumentException}. */
+    /**
+     * Parse UTF-8 JSON text; malformed input throws {@link IllegalArgumentException},
+     * and so does malformed UTF-8 (RFC 8259 section 8.1), which {@code new String(bytes, UTF_8)}
+     * would silently turn into U+FFFD.
+     */
     static Object parse(byte[] utf8) {
-        return parse(new String(utf8, StandardCharsets.UTF_8));
+        return parse(decodeUtf8(utf8));
+    }
+
+    /** Strict UTF-8 decoding: a malformed or unmappable sequence throws {@link IllegalArgumentException}. */
+    static String decodeUtf8(byte[] utf8) {
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(utf8))
+                    .toString();
+        } catch (CharacterCodingException malformed) {
+            throw new IllegalArgumentException("invalid JSON: not UTF-8 (" + malformed + ")", malformed);
+        }
     }
 
     /** Parse JSON text; malformed input throws {@link IllegalArgumentException}. */

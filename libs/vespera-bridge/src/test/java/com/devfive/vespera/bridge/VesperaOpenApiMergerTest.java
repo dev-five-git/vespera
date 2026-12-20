@@ -392,6 +392,23 @@ class VesperaOpenApiMergerTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 
+    /** A document that is not valid UTF-8 is skipped, never merged with U+FFFD in place of its bytes. */
+    @Test
+    void malformedUtf8DocumentIsNotMerged() {
+        byte[] spec = bytes("""
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"description": "X", "responses": {"200": {"description": "ok"}}}}}}
+                """);
+        for (int i = 0; i < spec.length; i++) {
+            if (spec[i] == 'X') {
+                spec[i] = (byte) 0xFF;
+            }
+        }
+        OpenAPI doc = new OpenAPI();
+        merger(app -> spec, List.of("_default")).customise(doc);
+        assertNull(doc.getPaths());
+    }
+
     /** A component that differs from springdoc's only in how a number is spelled is shared, not renamed. */
     @Test
     void componentsEqualUpToNumberSpellingAreShared() {
