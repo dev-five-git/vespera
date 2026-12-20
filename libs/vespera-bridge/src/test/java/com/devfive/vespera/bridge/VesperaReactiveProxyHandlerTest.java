@@ -267,16 +267,16 @@ class VesperaReactiveProxyHandlerTest {
 
     @Test
     void unlimitedCapNamesTheBuiltInBoundNotAnUnsetProperty() {
-        String unlimited = VesperaReactiveProxyHandler.bodyTooLargeMessage(0, 64L * 1024 * 1024);
+        String unlimited = ReactiveRequestBody.bodyTooLargeMessage(0, 64L * 1024 * 1024);
         assertTrue(unlimited.contains("built-in 67108864-byte bound"), unlimited);
         assertTrue(unlimited.contains("max-buffered-request-bytes=0"), unlimited);
         assertFalse(unlimited.contains("max-buffered-request-bytes=67108864"), unlimited);
         assertEquals("buffered request body exceeds vespera.bridge.max-buffered-request-bytes=1024",
-                VesperaReactiveProxyHandler.bodyTooLargeMessage(1024, 1024));
+                ReactiveRequestBody.bodyTooLargeMessage(1024, 1024));
         // A cap above the single-array bound was clamped: the bound applied,
         // the reason names it and the cap as configured.
         long bound = VesperaWireCodec.MAX_FRAME_BODY;
-        String clamped = VesperaReactiveProxyHandler.bodyTooLargeMessage(4294967296L, bound);
+        String clamped = ReactiveRequestBody.bodyTooLargeMessage(4294967296L, bound);
         assertEquals("buffered request body exceeds the built-in " + bound
                 + "-byte bound (vespera.bridge.max-buffered-request-bytes=4294967296)", clamped);
     }

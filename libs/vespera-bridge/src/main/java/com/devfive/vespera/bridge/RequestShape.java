@@ -34,22 +34,28 @@ final class RequestShape {
         if (existing instanceof RequestShape shape) {
             return shape;
         }
-        String method = request.getMethod();
-        long contentLength = request.getContentLengthLong();
-        boolean transferEncodingPresent = request.getHeader("Transfer-Encoding") != null;
-        boolean definitelyBodyless = definitelyBodyless(request, method, contentLength, transferEncodingPresent);
-        RequestShape shape = new RequestShape(
-                method,
-                contentLength,
-                transferEncodingPresent,
-                definitelyBodyless);
+        RequestShape shape = compute(request);
         request.setAttribute(ATTRIBUTE, shape);
         return shape;
     }
 
+    /**
+     * The shape stored by {@link #capture}, else a fresh one that is NOT stored:
+     * the proxy's built-in-resolver path passes its shape along directly, so
+     * only a custom {@link DispatchModeResolver} pays the request-attribute
+     * write (and, on Tomcat, the attribute-listener notification it triggers).
+     */
     static RequestShape from(HttpServletRequest request) {
         Object existing = request.getAttribute(ATTRIBUTE);
-        return existing instanceof RequestShape shape ? shape : capture(request);
+        return existing instanceof RequestShape shape ? shape : compute(request);
+    }
+
+    private static RequestShape compute(HttpServletRequest request) {
+        String method = request.getMethod();
+        long contentLength = request.getContentLengthLong();
+        boolean transferEncodingPresent = request.getHeader("Transfer-Encoding") != null;
+        return new RequestShape(method, contentLength, transferEncodingPresent,
+                definitelyBodyless(request, method, contentLength, transferEncodingPresent));
     }
 
     static boolean definitelyBodyless(HttpServletRequest request) {

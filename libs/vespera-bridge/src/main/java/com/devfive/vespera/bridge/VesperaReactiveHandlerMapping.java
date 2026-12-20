@@ -49,6 +49,8 @@ public final class VesperaReactiveHandlerMapping extends AbstractHandlerMapping 
     public static final int DEFAULT_ORDER = Ordered.LOWEST_PRECEDENCE - 10;
 
     private final VesperaReactiveProxyHandler handler;
+    /** {@code Mono.just(handler)}, built once: a matched request allocates no {@code Mono}. */
+    private final Mono<Object> handlerMono;
     private final ProxyPathPatterns patterns;
     private boolean corsConfiguredExplicitly;
 
@@ -59,6 +61,7 @@ public final class VesperaReactiveHandlerMapping extends AbstractHandlerMapping 
     public VesperaReactiveHandlerMapping(
             VesperaReactiveProxyHandler handler, ProxyPathPatterns patterns, int order) {
         this.handler = Objects.requireNonNull(handler, "handler");
+        this.handlerMono = Mono.just(handler);
         this.patterns = Objects.requireNonNull(patterns, "patterns");
         setOrder(order);
     }
@@ -66,7 +69,7 @@ public final class VesperaReactiveHandlerMapping extends AbstractHandlerMapping 
     @Override
     protected Mono<?> getHandlerInternal(ServerWebExchange exchange) {
         return patterns.matches(exchange.getRequest().getPath().pathWithinApplication())
-                ? Mono.just(handler)
+                ? handlerMono
                 : Mono.empty();
     }
 

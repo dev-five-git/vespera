@@ -231,27 +231,186 @@ public final class VesperaClient {
         }
     }
 
-    /** RFC 3986 percent-encoding of UTF-8 bytes; unreserved characters stay literal. */
+    /**
+     * RFC 3986 percent-encoding of UTF-8 bytes; unreserved characters stay
+     * literal. An unpaired surrogate is encoded as U+FFFD ({@code %EF%BF%BD}),
+     * as {@link #utf8} does.
+     */
     static String percentEncode(String s) {
+        int n = s.length();
+        int i = unreservedPrefix(s);
+        if (i == n) {
+            return s;
+        }
+        StringBuilder sb = new StringBuilder(n + 16).append(s, 0, i);
+        encodeTail(sb, s, i);
+        return sb.toString();
+    }
+
+    /** {@link #percentEncode(String)} appended straight to {@code out} (no intermediate String or bytes). */
+    static void percentEncodeTo(StringBuilder out, String s) {
+        int i = unreservedPrefix(s);
+        out.append(s, 0, i);
+        if (i < s.length()) {
+            encodeTail(out, s, i);
+        }
+    }
+
+    private static int unreservedPrefix(String s) {
         int n = s.length();
         int i = 0;
         while (i < n && isUnreserved(s.charAt(i))) {
             i++;
         }
-        if (i == n) {
-            return s;
-        }
-        StringBuilder sb = new StringBuilder(n + 16).append(s, 0, i);
-        byte[] bytes = utf8(s.substring(i));
-        for (byte b : bytes) {
-            int c = b & 0xFF;
-            if (c < 0x80 && isUnreserved((char) c)) {
-                sb.append((char) c);
+        return i;
+    }
+
+    /** Percent-encode {@code s[i..]} as UTF-8 into {@code sb} (the U+FFFD rule of {@link #utf8}). */
+    private static void encodeTail(StringBuilder sb, String s, int i) {
+        int n = s.length();
+        while (i < n) {
+            char c = s.charAt(i++);
+            if (c < 0x80) {
+                if (isUnreserved(c)) {
+                    sb.append(c);
+                } else {
+                    appendPercent(sb, c);
+                }
+            } else if (c < 0x800) {
+                appendPercent(sb, 0xC0 | (c >> 6));
+                appendPercent(sb, 0x80 | (c & 0x3F));
+            } else if (Character.isHighSurrogate(c) && i < n && Character.isLowSurrogate(s.charAt(i))) {
+                int cp = Character.toCodePoint(c, s.charAt(i++));
+                appendPercent(sb, 0xF0 | (cp >> 18));
+                appendPercent(sb, 0x80 | ((cp >> 12) & 0x3F));
+                appendPercent(sb, 0x80 | ((cp >> 6) & 0x3F));
+                appendPercent(sb, 0x80 | (cp & 0x3F));
+            } else if (Character.isSurrogate(c)) {
+                // Unpaired surrogate: U+FFFD, like the wire codec's JSON encoder.
+                sb.append("%EF%BF%BD");
             } else {
-                sb.append('%').append(HEX[c >> 4]).append(HEX[c & 0xF]);
+                appendPercent(sb, 0xE0 | (c >> 12));
+                appendPercent(sb, 0x80 | ((c >> 6) & 0x3F));
+                appendPercent(sb, 0x80 | (c & 0x3F));
             }
         }
-        return sb.toString();
+    }
+
+    private static void appendPercent(StringBuilder sb, int b) {
+        sb.append('%').append(HEX[(b >> 4) & 0xF]).append(HEX[b & 0xF]);
+    }
+
+    /**
+     * Exact length of {@link #utf8}{@code (s)} without encoding it: an
+     * unpaired surrogate counts as the 3 bytes of U+FFFD.
+     */
+    static long utf8Length(String s) {
+        int n = s.length();
+        // A tight counted loop over the ASCII prefix (the whole of a typical JSON body):
+        // the general loop below steps its index for a surrogate pair, which keeps the
+        // JIT from unrolling it.
+        int i = 0;
+        while (i < n && s.charAt(i) < 0x80) {
+            i++;
+        }
+        if (i == n) {
+            return n;
+        }
+        long extra = 0;
+        for (; i < n; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                continue;
+            }
+            if (c < 0x800) {
+                extra += 1;
+            } else if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate(s.charAt(i + 1))) {
+                extra += 2; // 4 bytes for 2 chars
+                i++;
+            } else {
+                extra += 2; // 3 bytes (a BMP character, or U+FFFD for an unpaired surrogate)
+            }
+        }
+        return n + extra;
+    }
+
+    /**
+     * Write {@link #utf8}{@code (s)} into {@code dst} from {@code off}; the
+     * caller sized it with {@link #utf8Length} ({@code utf8Length}). An
+     * all-ASCII string is a bulk copy.
+     */
+    @SuppressWarnings("deprecation")
+    static void writeUtf8(String s, long utf8Length, byte[] dst, int off) {
+        int n = s.length();
+        if (utf8Length == n) {
+            // Every char is ASCII: one byte each (String.getBytes(int, int, byte[], int)
+            // copies the low byte of each char, exact for ASCII).
+            s.getBytes(0, n, dst, off);
+            return;
+        }
+        int p = off;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                dst[p++] = (byte) c;
+            } else if (c < 0x800) {
+                dst[p++] = (byte) (0xC0 | (c >> 6));
+                dst[p++] = (byte) (0x80 | (c & 0x3F));
+            } else if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate(s.charAt(i + 1))) {
+                int cp = Character.toCodePoint(c, s.charAt(++i));
+                dst[p++] = (byte) (0xF0 | (cp >> 18));
+                dst[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
+                dst[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
+                dst[p++] = (byte) (0x80 | (cp & 0x3F));
+            } else if (Character.isSurrogate(c)) {
+                dst[p++] = UTF8_REPLACEMENT[0];
+                dst[p++] = UTF8_REPLACEMENT[1];
+                dst[p++] = UTF8_REPLACEMENT[2];
+            } else {
+                dst[p++] = (byte) (0xE0 | (c >> 12));
+                dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                dst[p++] = (byte) (0x80 | (c & 0x3F));
+            }
+        }
+    }
+
+    /**
+     * Whether every char of {@code s} is {@code <= U+00FF}. For a compact
+     * (Latin-1) string the JIT folds this scan away entirely ({@code charAt}
+     * reads a byte), so it only costs on a string that holds wider chars.
+     */
+    static boolean allLatin1(String s) {
+        int n = s.length();
+        int i = 0;
+        while (i < n && s.charAt(i) <= 0xFF) {
+            i++;
+        }
+        return i == n;
+    }
+
+    private static final java.lang.invoke.VarHandle LONGS = java.lang.invoke.MethodHandles
+            .byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
+
+    /**
+     * Copy the low byte of every char of {@code s} (a string {@link #allLatin1}
+     * accepted) into {@code dst} from {@code off}, and report whether they are
+     * all ASCII — then the copy is exactly {@code utf8(s)}. A bulk copy and an
+     * 8-bytes-at-a-time sign-bit check: far cheaper than a per-char scan.
+     */
+    @SuppressWarnings("deprecation")
+    static boolean copyIfAscii(String s, byte[] dst, int off) {
+        int n = s.length();
+        s.getBytes(0, n, dst, off);
+        int end = off + n;
+        int i = off;
+        long bits = 0;
+        for (; i + 8 <= end; i += 8) {
+            bits |= (long) LONGS.get(dst, i);
+        }
+        for (; i < end; i++) {
+            bits |= dst[i];
+        }
+        return (bits & 0x8080808080808080L) == 0;
     }
 
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
