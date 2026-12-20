@@ -104,28 +104,71 @@ final class NativeExtractionSweep {
      */
     static int sweep(Path tmpDir, long nowMillis, UserPrincipal me, DirectoryLister lister) {
         try (DirectoryStream<Path> listing = lister.list(tmpDir)) {
-            List<Path> names = namesIn(listing);
-            int removed = 0;
-            for (Path name : names) {
-                if (!isFreshDirName(name.toString())) {
-                    continue;
-                }
-                try {
-                    boolean done = listing instanceof SecureDirectoryStream<Path> root
-                            ? removeSecure(root, name, me, nowMillis)
-                            : removeByPath(tmpDir.resolve(name), me, nowMillis);
-                    if (done) {
-                        removed++;
-                    }
-                } catch (IOException | SecurityException | DirectoryIteratorException inUseOrNotOurs) {
-                    // Still loaded (Windows), not ours, a link, not empty, or unreadable: leave it.
-                }
-            }
-            return removed;
+            return sweepNames(tmpDir, listing, namesIn(listing), me, nowMillis);
         } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
             // Cleanup is purely opportunistic.
             return 0;
         }
+    }
+
+    /** Prefix of every temp-directory entry either cleanup considers (legacy files, fresh directories). */
+    static final String TMP_ENTRY_PREFIX = "vespera-";
+
+    /**
+     * The two start-up cleanups of {@code tmpDir} — {@link VesperaNativeLoader#cleanupLegacyExtractions}
+     * and {@link #sweep} — over ONE listing of the (shared, often large) system temp directory,
+     * filtered to {@value #TMP_ENTRY_PREFIX}{@code *} names, instead of one full listing each.
+     * Honours {@code -Dvespera.native.cleanupLegacy=false}. Never throws.
+     */
+    static void cleanupTempDir(Path tmpDir, long nowMillis) {
+        if ("false".equalsIgnoreCase(System.getProperty("vespera.native.cleanupLegacy"))) {
+            return;
+        }
+        UserPrincipal me;
+        try {
+            me = VesperaNativeLoader.currentUser();
+        } catch (IOException | SecurityException noCurrentUser) {
+            return;
+        }
+        cleanupTempDir(tmpDir, nowMillis, me, dir -> Files.newDirectoryStream(dir,
+                entry -> entry.getFileName().toString().startsWith(TMP_ENTRY_PREFIX)));
+    }
+
+    /**
+     * {@link #cleanupTempDir(Path, long)} for the owner {@code me} over the listing {@code lister}
+     * opens; returns {@code {legacy files deleted, fresh directories removed}}.
+     */
+    static int[] cleanupTempDir(Path tmpDir, long nowMillis, UserPrincipal me, DirectoryLister lister) {
+        try (DirectoryStream<Path> listing = lister.list(tmpDir)) {
+            List<Path> names = namesIn(listing);
+            int legacy = cleanupLegacyNames(tmpDir, names, me, nowMillis);
+            return new int[] {legacy, sweepNames(tmpDir, listing, names, me, nowMillis)};
+        } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
+            // Cleanup is purely opportunistic.
+            return new int[] {0, 0};
+        }
+    }
+
+    /** The {@link #sweep} pass over {@code names} of the still-open {@code listing} of {@code tmpDir}. */
+    private static int sweepNames(Path tmpDir, DirectoryStream<Path> listing, List<Path> names,
+            UserPrincipal me, long nowMillis) {
+        int removed = 0;
+        for (Path name : names) {
+            if (!isFreshDirName(name.toString())) {
+                continue;
+            }
+            try {
+                boolean done = listing instanceof SecureDirectoryStream<Path> root
+                        ? removeSecure(root, name, me, nowMillis)
+                        : removeByPath(tmpDir.resolve(name), me, nowMillis);
+                if (done) {
+                    removed++;
+                }
+            } catch (IOException | SecurityException | DirectoryIteratorException inUseOrNotOurs) {
+                // Still loaded (Windows), not ours, a link, not empty, or unreadable: leave it.
+            }
+        }
+        return removed;
     }
 
     /**
@@ -234,7 +277,7 @@ final class NativeExtractionSweep {
             int removed = 0;
             for (Path copy : copies) {
                 try {
-                    if (VesperaNativeLoader.ownedOldRegularFile(copy, me, nowMillis)
+                    if (ownedOldRegularFile(copy, me, nowMillis)
                             && Files.deleteIfExists(copy)) {
                         removed++;
                     }
@@ -246,6 +289,97 @@ final class NativeExtractionSweep {
         } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
             return 0;
         }
+    }
+
+    /**
+     * Legacy (pre content-addressing) extractions were
+     * {@code Files.createTempFile("vespera-", suffix)} in {@code java.io.tmpdir}.
+     */
+    private static final Pattern LEGACY_EXTRACTION =
+            Pattern.compile("vespera-\\d+\\.(dll|so|dylib)");
+
+    /**
+     * Best-effort removal of pre content-addressing extractions
+     * ({@code vespera-<digits>.(dll|so|dylib)} directly in {@code tmpDir})
+     * older than {@link VesperaNativeLoader#LEGACY_MIN_AGE_MILLIS}. A file another process
+     * still has loaded either cannot be deleted (Windows — the failure is
+     * ignored) or stays mapped by that process after unlinking (POSIX); the
+     * age guard keeps an old JVM that is extracting right now from losing its
+     * file before {@code System.load}. Disable with
+     * {@code -Dvespera.native.cleanupLegacy=false}. Returns the delete count.
+     * (The loader runs it through {@link #cleanupTempDir}, sharing one listing with {@link #sweep}.)
+     */
+    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis) {
+        return cleanupLegacyExtractions(tmpDir, nowMillis, dir -> Files.newDirectoryStream(dir, "vespera-*"));
+    }
+
+    /**
+     * {@link #cleanupLegacyExtractions(Path, long)} over the listing {@code lister} opens. A
+     * listing that fails while it is read ({@link DirectoryIteratorException}) ends the
+     * cleanup, like an unreadable directory: the library is already loaded.
+     */
+    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis, DirectoryLister lister) {
+        if ("false".equalsIgnoreCase(System.getProperty("vespera.native.cleanupLegacy"))) {
+            return 0;
+        }
+        try {
+            return cleanupLegacyExtractions(tmpDir, nowMillis, lister, VesperaNativeLoader.currentUser());
+        } catch (IOException | SecurityException noCurrentUser) {
+            return 0;
+        }
+    }
+
+    /**
+     * {@link #cleanupLegacyExtractions(Path, long, DirectoryLister)} for the
+     * owner {@code me}: only regular files {@code me} owns are candidates; a link is never followed
+     * and never deleted as a legacy file, and another user's file is left alone.
+     */
+    static int cleanupLegacyExtractions(Path tmpDir, long nowMillis, DirectoryLister lister, UserPrincipal me) {
+        int deleted = 0;
+        try (DirectoryStream<Path> files = lister.list(tmpDir)) {
+            for (Path file : files) {
+                if (deleteLegacy(file, me, nowMillis)) {
+                    deleted++;
+                }
+            }
+        } catch (IOException | SecurityException | DirectoryIteratorException unreadableDir) {
+            // Cleanup is purely opportunistic.
+        }
+        return deleted;
+    }
+
+    /** The legacy pass over entry {@code names} of {@code tmpDir} already listed by {@link #cleanupTempDir}. */
+    private static int cleanupLegacyNames(Path tmpDir, List<Path> names, UserPrincipal me, long nowMillis) {
+        int deleted = 0;
+        for (Path name : names) {
+            if (deleteLegacy(tmpDir.resolve(name), me, nowMillis)) {
+                deleted++;
+            }
+        }
+        return deleted;
+    }
+
+    /** Delete {@code file} when it is a legacy extraction {@code me} owns, old enough; never throws. */
+    private static boolean deleteLegacy(Path file, UserPrincipal me, long nowMillis) {
+        try {
+            return LEGACY_EXTRACTION.matcher(file.getFileName().toString()).matches()
+                    && ownedOldRegularFile(file, me, nowMillis)
+                    && Files.deleteIfExists(file);
+        } catch (IOException | SecurityException inUseOrDenied) {
+            // In use by another process / not ours: leave it.
+            return false;
+        }
+    }
+
+    /**
+     * A regular file, not a link, owned by {@code me} and older than
+     * {@link VesperaNativeLoader#LEGACY_MIN_AGE_MILLIS}.
+     */
+    static boolean ownedOldRegularFile(Path file, UserPrincipal me, long nowMillis) throws IOException {
+        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        return attrs.isRegularFile()
+                && nowMillis - attrs.lastModifiedTime().toMillis() >= VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS
+                && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
     }
 
     private static List<Path> namesIn(DirectoryStream<Path> stream) throws IOException {
