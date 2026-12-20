@@ -367,6 +367,52 @@ class VesperaOpenApiMergerTest {
         assertNull(empty.getWebhooks());
     }
 
+    /**
+     * A linkage failure (an incompatible swagger-core / Jackson, as springdoc 3.2.1's
+     * swagger-core 3 was for the Jackson-2-linked merger) skips that app's merge
+     * instead of failing springdoc's whole document; a VM error still propagates.
+     */
+    @Test
+    void linkageErrorsSkipTheMergeButVirtualMachineErrorsPropagate() {
+        OpenAPI doc = springdocDocument();
+        merger(app -> switch (app) {
+            case "linkage" -> throw new NoSuchMethodError("Json31.mapper()");
+            case "assertion" -> throw new AssertionError("boom");
+            default -> bytes(DEFAULT_SPEC);
+        }, List.of("linkage", "assertion", "_default")).customise(doc);
+        // The apps after the failing ones are still merged.
+        assertTrue(doc.getPaths().containsKey("/users/{id}"));
+
+        OpenAPI other = springdocDocument();
+        VesperaOpenApiMerger oom = merger(app -> {
+            throw new OutOfMemoryError("test");
+        }, List.of("_default"));
+        org.junit.jupiter.api.Assertions.assertThrows(OutOfMemoryError.class, () -> oom.customise(other));
+        assertTrue(VesperaOpenApiMerger.isFatal(new StackOverflowError()));
+        assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
+    }
+
+    /** Numbers, escapes and non-ASCII text survive the merger's own JSON tree into swagger's model. */
+    @Test
+    void scalarsRoundTripIntoTheSwaggerModel() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"description": "caf\\u00e9 \\"q\\" \\\\ \\n ☕",
+                    "parameters": [{"name": "limit", "in": "query",
+                      "schema": {"type": "integer", "minimum": 1, "maximum": 1.5E2, "default": 10}}],
+                    "responses": {"200": {"description": "ok"}}}}}}
+                """;
+        OpenAPI doc = new OpenAPI();
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        Operation get = doc.getPaths().get("/n").getGet();
+        assertEquals("café \"q\" \\ \n ☕", get.getDescription());
+        Schema<?> limit = get.getParameters().get(0).getSchema();
+        assertEquals(0, new java.math.BigDecimal("1").compareTo(limit.getMinimum()));
+        assertEquals(0, new java.math.BigDecimal("150").compareTo(limit.getMaximum()));
+        assertEquals("10", String.valueOf(limit.getDefault()));
+    }
+
     private static final String WEBHOOK_SPEC = """
             {
               "openapi": "3.1.0",

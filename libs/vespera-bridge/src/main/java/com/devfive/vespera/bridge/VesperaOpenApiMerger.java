@@ -1,11 +1,8 @@
 package com.devfive.vespera.bridge;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.databind.node.TextNode;
-import io.swagger.v3.core.util.Json31;
+import static com.devfive.vespera.bridge.OpenApiJson.asArray;
+import static com.devfive.vespera.bridge.OpenApiJson.asObject;
+
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.PathItem;
@@ -56,9 +53,11 @@ import org.springdoc.core.customizers.OpenApiCustomizer;
  * </ul>
  *
  * <p>Springdoc-only: this class is loaded only when springdoc-openapi is on the
- * classpath. It is Jackson-backed through swagger's {@code Json31} and
- * {@code ObjectMapper}/{@code JsonNode} (Jackson comes with springdoc; the
- * bridge compiles against it with {@code compileOnly}).
+ * classpath. The tree work runs on {@link OpenApiJson} (no Jackson types) and
+ * only JSON text crosses into swagger's {@code Json31} mapper, through
+ * {@link SwaggerJson31}: the same class works with swagger-core 2.2.x
+ * (Jackson 2: springdoc 2.x, 3.0-3.2.0) and swagger-core 3 (Jackson 3:
+ * springdoc 3.2.1+).
  */
 final class VesperaOpenApiMerger implements OpenApiCustomizer {
 
@@ -104,18 +103,31 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                     continue;
                 }
                 merge(openApi, app, json);
-            } catch (Exception failure) {
-                log.warn("vespera OpenAPI document of app '{}' not merged: {}", app, failure.getMessage(),
+            } catch (Exception | Error failure) {
+                // Never let one app's document break springdoc's own: a LinkageError (an
+                // incompatible swagger-core / Jackson) or any other failure skips the merge.
+                if (isFatal(failure)) {
+                    throw (Error) failure;
+                }
+                log.warn("vespera OpenAPI document of app '{}' not merged: {}", app, failure.toString(),
                         failure);
             }
         }
     }
 
+    /**
+     * Errors that must propagate: a {@link VirtualMachineError} (out of memory, stack
+     * overflow, ...) and {@code ThreadDeath} (matched by name: deprecated for removal).
+     */
+    static boolean isFatal(Throwable failure) {
+        return failure instanceof VirtualMachineError
+                || "java.lang.ThreadDeath".equals(failure.getClass().getName());
+    }
+
     /** Merge one app's document ({@code json}) into {@code openApi}. */
     void merge(OpenAPI openApi, String app, byte[] json) throws Exception {
-        ObjectMapper mapper = Json31.mapper();
-        JsonNode parsed = mapper.readTree(json);
-        if (!(parsed instanceof ObjectNode spec)) {
+        Map<String, Object> spec = asObject(OpenApiJson.parse(json));
+        if (spec == null) {
             throw new IllegalArgumentException("not a JSON object");
         }
         boolean named = !AppNameResolver.DEFAULT_APP.equals(app);
@@ -123,8 +135,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
 
         Components existing = openApi.getComponents() == null ? new Components() : openApi.getComponents();
         Map<String, String> refRenames = new HashMap<>();
-        if (spec.get("components") instanceof ObjectNode components) {
-            resolveNames(mapper, components, existing, label, refRenames);
+        Map<String, Object> components = asObject(spec.get("components"));
+        if (components != null) {
+            resolveNames(components, existing, label, refRenames);
         }
         if (!refRenames.isEmpty()) {
             rewriteRefs(spec, refRenames);
@@ -133,7 +146,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         boolean hostSecured = openApi.getSecurity() != null && !openApi.getSecurity().isEmpty();
         prepareOperations(spec, named ? app : null, hostSecured);
 
-        OpenAPI vespera = mapper.treeToValue(spec, OpenAPI.class);
+        OpenAPI vespera = SwaggerJson31.read(OpenApiJson.write(spec), OpenAPI.class);
         if (vespera.getComponents() != null) {
             if (openApi.getComponents() == null) {
                 openApi.setComponents(existing);
@@ -150,12 +163,12 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     /** A Rust component whose name springdoc's document already uses. */
     private static final class Clash {
         final Section section;
-        final ObjectNode entries;
+        final Map<String, Object> entries;
         final String name;
-        final JsonNode existing;
+        final Object existing;
         String renamedTo;
 
-        Clash(Section section, ObjectNode entries, String name, JsonNode existing) {
+        Clash(Section section, Map<String, Object> entries, String name, Object existing) {
             this.section = section;
             this.entries = entries;
             this.name = name;
@@ -174,19 +187,21 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * {@code vespera_Item} is a different component, so it is renamed as
      * well instead of silently adopting springdoc's {@code Item}.
      */
-    private static void resolveNames(ObjectMapper mapper, ObjectNode components, Components existing,
+    private static void resolveNames(Map<String, Object> components, Components existing,
                                      String label, Map<String, String> refRenames) {
         List<Clash> clashes = new ArrayList<>();
         for (Section section : SECTIONS) {
             Map<String, ?> current = section.get().apply(existing);
-            if (current == null || current.isEmpty()
-                    || !(components.get(section.key()) instanceof ObjectNode entries)) {
+            Map<String, Object> entries = asObject(components.get(section.key()));
+            if (current == null || current.isEmpty() || entries == null) {
                 continue;
             }
-            for (Map.Entry<String, JsonNode> entry : entries.properties()) {
-                Object clash = current.get(entry.getKey());
+            for (String name : entries.keySet()) {
+                Object clash = current.get(name);
                 if (clash != null) {
-                    clashes.add(new Clash(section, entries, entry.getKey(), mapper.valueToTree(clash)));
+                    // springdoc's component as swagger's own mapper writes it.
+                    Object tree = OpenApiJson.parse(SwaggerJson31.write(clash));
+                    clashes.add(new Clash(section, entries, name, tree));
                 }
             }
         }
@@ -197,11 +212,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 if (clash.renamedTo != null) {
                     continue;
                 }
-                JsonNode candidate = clash.entries.get(clash.name).deepCopy();
+                Object candidate = OpenApiJson.deepCopy(clash.entries.get(clash.name));
                 if (!refRenames.isEmpty()) {
                     rewriteRefs(candidate, refRenames);
                 }
-                if (candidate.equals(clash.existing)) {
+                if (Objects.equals(candidate, clash.existing)) {
                     continue; // identical (so far): reuse springdoc's component
                 }
                 clash.renamedTo = freeName(clash, clashes, section(existing, clash.section), label);
@@ -210,9 +225,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             }
         }
         for (Clash clash : clashes) {
-            JsonNode value = clash.entries.remove(clash.name);
+            Object value = clash.entries.remove(clash.name);
             if (clash.renamedTo != null) {
-                clash.entries.set(clash.renamedTo, value);
+                clash.entries.put(clash.renamedTo, value);
             }
         }
     }
@@ -231,7 +246,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     }
 
     private static boolean isTaken(String candidate, Clash clash, List<Clash> clashes, Map<String, ?> existing) {
-        if (existing.containsKey(candidate) || clash.entries.has(candidate)) {
+        if (existing.containsKey(candidate) || clash.entries.containsKey(candidate)) {
             return true;
         }
         for (Clash other : clashes) {
@@ -251,7 +266,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * each {@code discriminator.mapping} value. Any other string that merely equals
      * a pointer (an example, a default, an enum member, a description) is left alone.
      */
-    private static void rewriteRefs(JsonNode node, Map<String, String> renames) {
+    private static void rewriteRefs(Object node, Map<String, String> renames) {
         rewriteRefs(node, renames, false);
     }
 
@@ -270,33 +285,37 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * extension): nothing inside them is a pointer. {@code examples} is data only as
      * an array (a JSON Schema list); as an object it is a {@link #NAME_MAPS name map}.
      */
-    private static boolean isDataKeyword(String key, JsonNode value) {
+    private static boolean isDataKeyword(String key, Object value) {
         return "example".equals(key) || "default".equals(key) || "enum".equals(key) || "const".equals(key)
                 || "value".equals(key) || key.startsWith("x-")
-                || ("examples".equals(key) && value.isArray());
+                || ("examples".equals(key) && value instanceof List);
     }
 
-    private static void rewriteRefs(JsonNode node, Map<String, String> renames, boolean keysAreNames) {
-        if (node instanceof ObjectNode object) {
-            for (Map.Entry<String, JsonNode> entry : object.properties()) {
+    private static void rewriteRefs(Object node, Map<String, String> renames, boolean keysAreNames) {
+        Map<String, Object> object = asObject(node);
+        List<Object> array = asArray(node);
+        if (object != null) {
+            for (Map.Entry<String, Object> entry : object.entrySet()) {
                 String key = entry.getKey();
-                JsonNode value = entry.getValue();
+                Object value = entry.getValue();
+                Map<String, Object> mapping = "discriminator".equals(key) && asObject(value) != null
+                        ? asObject(asObject(value).get("mapping")) : null;
                 if (keysAreNames) {
                     rewriteRefs(value, renames, false);
-                } else if (value.isTextual() && "$ref".equals(key)) {
-                    entry.setValue(renamedPointer(value, renames));
-                } else if ("discriminator".equals(key) && value.get("mapping") instanceof ObjectNode mapping) {
-                    for (Map.Entry<String, JsonNode> target : mapping.properties()) {
-                        if (target.getValue().isTextual()) {
-                            target.setValue(renamedPointer(target.getValue(), renames));
+                } else if (value instanceof String pointer && "$ref".equals(key)) {
+                    entry.setValue(renamedPointer(pointer, renames));
+                } else if (mapping != null) {
+                    for (Map.Entry<String, Object> target : mapping.entrySet()) {
+                        if (target.getValue() instanceof String pointer) {
+                            target.setValue(renamedPointer(pointer, renames));
                         }
                     }
                 } else if (!isDataKeyword(key, value)) {
                     rewriteRefs(value, renames, NAME_MAPS.contains(key));
                 }
             }
-        } else if (node instanceof ArrayNode array) {
-            for (JsonNode element : array) {
+        } else if (array != null) {
+            for (Object element : array) {
                 rewriteRefs(element, renames, false);
             }
         }
@@ -308,9 +327,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * the component name, {@code My%20Dto}, while the renames are keyed by the plain name); the
      * rewritten value is encoded the way Rust writes its own {@code $ref}s.
      */
-    private static JsonNode renamedPointer(JsonNode pointer, Map<String, String> renames) {
-        String target = renames.get(canonicalPointer(pointer.asText()));
-        return target == null ? pointer : TextNode.valueOf(encodedPointer(target));
+    private static String renamedPointer(String pointer, Map<String, String> renames) {
+        String target = renames.get(canonicalPointer(pointer));
+        return target == null ? pointer : encodedPointer(target);
     }
 
     /**
@@ -408,66 +427,73 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * {@code components.pathItems} and {@code components.callbacks} that the
      * merge copies into the host document.
      */
-    private static void renameSecurityRequirements(ObjectNode spec, Map<String, String> renames) {
+    private static void renameSecurityRequirements(Map<String, Object> spec, Map<String, String> renames) {
         if (renames.isEmpty()) {
             return;
         }
         renameRequirementKeys(spec.get("security"), renames);
         renameInPathItems(spec.get("paths"), renames);
         renameInPathItems(spec.get("webhooks"), renames);
-        if (spec.get("components") instanceof ObjectNode components) {
+        Map<String, Object> components = asObject(spec.get("components"));
+        if (components != null) {
             renameInPathItems(components.get("pathItems"), renames);
             renameInCallbacks(components.get("callbacks"), renames);
         }
     }
 
     /** {@link #renameSecurityRequirements} for the path items of a {@code paths} / {@code webhooks} / callback map. */
-    private static void renameInPathItems(JsonNode pathItems, Map<String, String> renames) {
-        if (!(pathItems instanceof ObjectNode items)) {
+    private static void renameInPathItems(Object pathItems, Map<String, String> renames) {
+        Map<String, Object> items = asObject(pathItems);
+        if (items == null) {
             return;
         }
-        for (JsonNode item : items) {
-            if (item instanceof ObjectNode pathItem) {
-                for (String method : OPERATIONS) {
-                    if (pathItem.get(method) instanceof ObjectNode operation) {
-                        renameRequirementKeys(operation.get("security"), renames);
-                        renameInCallbacks(operation.get("callbacks"), renames);
-                    }
+        for (Object item : items.values()) {
+            Map<String, Object> pathItem = asObject(item);
+            if (pathItem == null) {
+                continue;
+            }
+            for (String method : OPERATIONS) {
+                Map<String, Object> operation = asObject(pathItem.get(method));
+                if (operation != null) {
+                    renameRequirementKeys(operation.get("security"), renames);
+                    renameInCallbacks(operation.get("callbacks"), renames);
                 }
             }
         }
     }
 
     /** {@link #renameSecurityRequirements} for a map of named callbacks (each one an expression-to-path-item map). */
-    private static void renameInCallbacks(JsonNode callbacks, Map<String, String> renames) {
-        if (callbacks instanceof ObjectNode named) {
-            for (JsonNode callback : named) {
+    private static void renameInCallbacks(Object callbacks, Map<String, String> renames) {
+        Map<String, Object> named = asObject(callbacks);
+        if (named != null) {
+            for (Object callback : named.values()) {
                 renameInPathItems(callback, renames);
             }
         }
     }
 
-    private static void renameRequirementKeys(JsonNode security, Map<String, String> renames) {
-        if (!(security instanceof ArrayNode requirements)) {
+    private static void renameRequirementKeys(Object security, Map<String, String> renames) {
+        List<Object> requirements = asArray(security);
+        if (requirements == null) {
             return;
         }
-        for (JsonNode requirement : requirements) {
-            if (!(requirement instanceof ObjectNode object)) {
+        for (Object requirement : requirements) {
+            Map<String, Object> object = asObject(requirement);
+            if (object == null) {
                 continue;
             }
             boolean touched = false;
             for (String key : renames.keySet()) {
-                touched |= object.has(key);
+                touched |= object.containsKey(key);
             }
             if (!touched) {
                 continue;
             }
             // Rebuild in order so the requirement keeps its key order.
-            Map<String, JsonNode> entries = new LinkedHashMap<>();
-            object.properties().forEach(entry ->
-                    entries.put(renames.getOrDefault(entry.getKey(), entry.getKey()), entry.getValue()));
-            object.removeAll();
-            entries.forEach(object::set);
+            Map<String, Object> entries = new LinkedHashMap<>();
+            object.forEach((key, value) -> entries.put(renames.getOrDefault(key, key), value));
+            object.clear();
+            object.putAll(entries);
         }
     }
 
@@ -478,9 +504,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * to them — set {@code security: []}) and, for a named app, add the
      * app-selection header parameter.
      */
-    private void prepareOperations(ObjectNode spec, String namedApp, boolean hostSecured) {
-        JsonNode security = spec.get("security");
-        boolean copySecurity = security instanceof ArrayNode array && !array.isEmpty();
+    private void prepareOperations(Map<String, Object> spec, String namedApp, boolean hostSecured) {
+        Object security = spec.get("security");
+        boolean copySecurity = asArray(security) != null && !asArray(security).isEmpty();
         boolean markPublic = !copySecurity && hostSecured;
         if (!copySecurity && !markPublic && namedApp == null) {
             return;
@@ -491,50 +517,60 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         prepareItems(spec.get("webhooks"), security, copySecurity, markPublic, null);
     }
 
-    private void prepareItems(JsonNode items, JsonNode security, boolean copySecurity, boolean markPublic,
+    private void prepareItems(Object items, Object security, boolean copySecurity, boolean markPublic,
                               String namedApp) {
-        if (!(items instanceof ObjectNode objects)) {
+        Map<String, Object> objects = asObject(items);
+        if (objects == null) {
             return;
         }
-        for (JsonNode item : objects) {
-            if (!(item instanceof ObjectNode pathItem)) {
+        for (Object item : objects.values()) {
+            Map<String, Object> pathItem = asObject(item);
+            if (pathItem == null) {
                 continue;
             }
             for (String method : OPERATIONS) {
-                if (!(pathItem.get(method) instanceof ObjectNode operation)) {
+                Map<String, Object> operation = asObject(pathItem.get(method));
+                if (operation == null) {
                     continue;
                 }
-                if (copySecurity && !operation.has("security")) {
-                    operation.set("security", security.deepCopy());
-                } else if (markPublic && !operation.has("security")) {
-                    operation.putArray("security");
+                if (copySecurity && !operation.containsKey("security")) {
+                    operation.put("security", OpenApiJson.deepCopy(security));
+                } else if (markPublic && !operation.containsKey("security")) {
+                    operation.put("security", new ArrayList<>());
                 }
                 // An operation that already declares the header (any case) keeps its own
                 // parameter: OpenAPI requires name + in to be unique.
                 if (namedApp != null && !declaresHeader(operation, appHeader)) {
-                    ArrayNode parameters = operation.get("parameters") instanceof ArrayNode list
-                            ? list : operation.putArray("parameters");
-                    ObjectNode parameter = parameters.addObject();
+                    List<Object> parameters = asArray(operation.get("parameters"));
+                    if (parameters == null) {
+                        parameters = new ArrayList<>();
+                        operation.put("parameters", parameters);
+                    }
+                    Map<String, Object> schema = new LinkedHashMap<>();
+                    schema.put("type", "string");
+                    schema.put("enum", new ArrayList<>(List.of(namedApp)));
+                    Map<String, Object> parameter = new LinkedHashMap<>();
                     parameter.put("name", appHeader);
                     parameter.put("in", "header");
-                    parameter.put("required", true);
+                    parameter.put("required", Boolean.TRUE);
                     parameter.put("description", "Selects the vespera app '" + namedApp + "'.");
-                    ObjectNode schema = parameter.putObject("schema");
-                    schema.put("type", "string");
-                    schema.putArray("enum").add(namedApp);
+                    parameter.put("schema", schema);
+                    parameters.add(parameter);
                 }
             }
         }
     }
 
     /** Whether {@code operation} already declares a header parameter {@code name} (any case). */
-    private static boolean declaresHeader(ObjectNode operation, String name) {
-        if (!(operation.get("parameters") instanceof ArrayNode list)) {
+    private static boolean declaresHeader(Map<String, Object> operation, String name) {
+        List<Object> list = asArray(operation.get("parameters"));
+        if (list == null) {
             return false;
         }
-        for (JsonNode parameter : list) {
-            if ("header".equals(parameter.path("in").asText())
-                    && name.equalsIgnoreCase(parameter.path("name").asText())) {
+        for (Object element : list) {
+            Map<String, Object> parameter = asObject(element);
+            if (parameter != null && "header".equals(parameter.get("in"))
+                    && parameter.get("name") instanceof String declared && name.equalsIgnoreCase(declared)) {
                 return true;
             }
         }
