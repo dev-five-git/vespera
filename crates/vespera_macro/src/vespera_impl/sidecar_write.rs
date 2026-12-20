@@ -50,6 +50,18 @@ const SUPERSESSION_LOG_LIMIT: usize = 64;
 /// Replace `path` with `content` atomically, skipping the write when it
 /// already holds exactly that.
 pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    write_atomic_swept(path, content, true)
+}
+
+/// [`write_atomic`] of a `<stem>-<16 hex>.json` sidecar or a `<stem>.selected`
+/// marker that [`prune_superseded`] of its stem runs after: that scan sweeps
+/// its interrupted temp files ([`is_temp_leftover`]), so the write does not
+/// scan the directory for them too.
+pub(super) fn write_atomic_in_stem(path: &Path, content: &str) -> io::Result<()> {
+    write_atomic_swept(path, content, false)
+}
+
+fn write_atomic_swept(path: &Path, content: &str, sweep: bool) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     if super::openapi_io::content_unchanged(path, content) {
         return Ok(());
@@ -76,7 +88,9 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
             return Err(err);
         }
     }
-    prune_interrupted_temps(path, &file_name);
+    if sweep {
+        prune_interrupted_temps(path, &file_name);
+    }
     Ok(())
 }
 
@@ -92,20 +106,26 @@ fn prune_interrupted_temps(path: &Path, file_name: &str) {
     let prefix = format!(".{file_name}.");
     let now = SystemTime::now();
     for entry in entries.flatten() {
-        super::profile::bump(super::profile::Counter::EntryStat);
         let name = entry.file_name().to_string_lossy().into_owned();
         let leftover = name
             .strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(".tmp"))
             .is_some_and(is_pid_and_counter);
-        let aged = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|modified| now.duration_since(modified).unwrap_or_default() >= PRUNE_AFTER);
-        if leftover && aged {
+        // The name decides first: only a leftover's age is read.
+        if leftover && is_aged(&entry, now, PRUNE_AFTER) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether `entry` was last modified at least `age` before `now` (one
+/// `metadata()` call, counted for `VESPERA_PROFILE`).
+fn is_aged(entry: &std::fs::DirEntry, now: SystemTime, age: Duration) -> bool {
+    super::profile::bump(super::profile::Counter::EntryStat);
+    entry
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| now.duration_since(modified).unwrap_or_default() >= age)
 }
 
 /// `<dir>/<stem>-<hash>.json`, the content-addressed name for `content`.
@@ -133,7 +153,8 @@ pub(super) fn prune_superseded(keep: &Path, stem: &str) {
 ///
 /// `None` when the marker could not be brought up to date: the supersession
 /// times would then be unknown, so the caller prunes nothing this round.
-fn record_selection(dir: &Path, stem: &str, keep: &Path) -> Option<PathBuf> {
+/// Otherwise the marker's text as it now stands.
+fn record_selection(dir: &Path, stem: &str, keep: &Path) -> Option<String> {
     let marker = dir.join(format!("{stem}.selected"));
     let name = keep
         .file_name()
@@ -142,7 +163,7 @@ fn record_selection(dir: &Path, stem: &str, keep: &Path) -> Option<PathBuf> {
     let mut lines = previous.lines();
     let current = lines.next().unwrap_or_default();
     if current == name {
-        return Some(marker);
+        return Some(previous);
     }
     let now = unix_secs(SystemTime::now());
     let mut log: Vec<(String, u64)> = lines.filter_map(parse_record).collect();
@@ -157,7 +178,7 @@ fn record_selection(dir: &Path, stem: &str, keep: &Path) -> Option<PathBuf> {
         let _ = writeln!(text, "{file} {secs}");
     }
     // Atomic: a reader (or a crash) never sees a truncated record (R52-MR6-L1).
-    write_atomic(&marker, &text).ok().map(|()| marker)
+    write_atomic_in_stem(&marker, &text).ok().map(|()| text)
 }
 
 /// One `<file> <unix secs>` line of a marker's supersession log.
@@ -169,9 +190,8 @@ fn parse_record(line: &str) -> Option<(String, u64)> {
 /// When each file in the marker's supersession log was superseded. A record
 /// whose time the clock cannot represent (a hand-edited or corrupt marker) is
 /// left out, so its file is dated like one the log does not name (R50-MR6-L1).
-fn supersession_times(marker: &Path) -> HashMap<String, SystemTime> {
-    std::fs::read_to_string(marker)
-        .unwrap_or_default()
+fn supersession_times(marker: &str) -> HashMap<String, SystemTime> {
+    marker
         .lines()
         .skip(1)
         .filter_map(parse_record)
@@ -209,6 +229,11 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     let prefix = format!("{stem}-");
     let now = SystemTime::now();
     let times = supersession_times(&marker);
+    let sibling = |name: &str| {
+        name.strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
     // A file the log does not name (an old marker, or a record dropped past
     // the limit) was superseded no later than the latest move before this
     // call, `previous_move`: it is dated by that move, or by its own mtime when
@@ -217,20 +242,15 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        super::profile::bump(super::profile::Counter::EntryStat);
-        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        // The name decides first: an entry of another stem is never stat'ed.
         let stale = if is_temp_leftover(&name, stem) {
             // An interrupted write's temp file is superseded by nothing: only
             // its own age counts, so a live writer's temp file stays.
-            modified.is_some_and(|modified| now.duration_since(modified).unwrap_or_default() >= age)
+            is_aged(&entry, now, age)
         } else {
-            let is_sibling = name
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(".json"))
-                .is_some_and(|hash| {
-                    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                });
-            is_sibling && {
+            sibling(&name) && {
+                super::profile::bump(super::profile::Counter::EntryStat);
+                let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
                 let superseded_at = times
                     .get(&name)
                     .copied()
@@ -763,5 +783,38 @@ mod tests {
             "its record is in the log, superseded just now"
         );
         assert!(next.exists());
+    }
+
+    /// A prune stats only its own stem's entries (by name first), and a stem
+    /// write leaves the directory scan to that prune: one scan per write.
+    #[test]
+    fn prune_stats_only_its_stem_and_stem_writes_do_not_scan() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        for unrelated in [
+            "other-0000000000000000.json",
+            "routes-x.cache",
+            ".other.json.1-2.tmp",
+        ] {
+            fs::write(dir.join(unrelated), "").unwrap();
+        }
+        let stem = "vespera_spec-app";
+        let keep = content_addressed(dir, stem, 1);
+        let _ = crate::vespera_impl::profile::take_summary();
+        write_atomic_in_stem(&keep, "{}").unwrap();
+        assert!(crate::vespera_impl::profile::take_summary().contains("read_dir=0 entry_stat=0"));
+        fs::write(content_addressed(dir, stem, 2), "{}").unwrap();
+        fs::write(dir.join(format!(".{stem}-{:016x}.json.1-2.tmp", 3)), "").unwrap();
+        prune_superseded(&keep, stem);
+        let counters = crate::vespera_impl::profile::take_summary();
+        // One scan; the stem's other sibling and its temp file are stat'ed (the
+        // kept file too), the three unrelated entries and the marker are not.
+        assert!(counters.contains("read_dir=1 entry_stat=3"), "{counters}");
+        write_atomic(&dir.join("plain.json"), "{}").unwrap();
+        let counters = crate::vespera_impl::profile::take_summary();
+        assert!(
+            counters.contains("read_dir=1"),
+            "a plain write sweeps its temps: {counters}"
+        );
     }
 }

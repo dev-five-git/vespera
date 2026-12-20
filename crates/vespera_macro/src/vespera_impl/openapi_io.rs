@@ -121,6 +121,13 @@ pub(super) fn write_if_changed(path: &Path, content: &str) -> std::io::Result<Op
     Ok(path_fingerprint(path))
 }
 
+/// [`write_if_changed`] of a content-addressed sidecar whose stem is pruned
+/// right after (see `sidecar_write::write_atomic_in_stem`).
+pub(super) fn write_sidecar_if_changed(path: &Path, content: &str) -> std::io::Result<Option<u64>> {
+    super::sidecar_write::write_atomic_in_stem(path, content)?;
+    Ok(path_fingerprint(path))
+}
+
 /// Whether the router serves the spec at runtime (docs pages or `spec_url`),
 /// which requires embedding the compact JSON.
 fn serves_spec(input: &ProcessedVesperaInput) -> bool {
@@ -585,7 +592,7 @@ pub(super) fn write_pretty_sidecar(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let fingerprint = write_if_changed(&path, pretty).ok().flatten();
+    let fingerprint = write_sidecar_if_changed(&path, pretty).ok().flatten();
     super::sidecar_write::prune_superseded(&path, &pretty_stem(tag));
     fingerprint
 }
@@ -619,7 +626,7 @@ pub(super) fn write_spec_for_embedding(
             )
         })?;
     }
-    let fingerprint = write_if_changed(&spec_file, &json).map_err(|e| {
+    let fingerprint = write_sidecar_if_changed(&spec_file, &json).map_err(|e| {
         syn::Error::new(
             Span::call_site(),
             format!(
