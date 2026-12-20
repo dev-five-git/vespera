@@ -13,9 +13,10 @@ use jni::objects::{Global, JObject};
 use jni::strings::JNIStr;
 
 use super::streaming_buffer::{
-    PullPushBuffers, StreamingBufferRole, StreamingChunkBuffer, StreamingChunkBufferLease,
+    CheckedOutBuffer, MIN_STREAMING_BUFFER_BYTES, PullPushBuffers, StreamingBufferRole,
     checkout_pull_push_buffers, checkout_streaming_chunk_buffer,
 };
+use crate::streaming_closures::{MethodCache, method_cache};
 
 /// Exception class thrown when a streaming dispatch aborts the Java
 /// transport: `com.devfive.vespera.bridge.VesperaStreamAbortedException`
@@ -234,106 +235,72 @@ pub fn panic_post_header_action(header_sent: bool, header_failed: bool) -> Panic
     }
 }
 
-/// Promoted refs + a checked-out chunk buffer for a response
-/// streaming-with-header dispatch.  Aliased so the helper return type stays
-/// under clippy's `type_complexity` cap.
-pub type StreamHeaderSetup = (
-    Global<JObject<'static>>,
-    Global<JObject<'static>>,
-    jni::JavaVM,
-    StreamingChunkBuffer,
-    Option<StreamingChunkBufferLease>,
-);
+/// What a response-streaming dispatch needs from its setup: the checked-out
+/// push array and the method cache.  No global refs: the push sink runs on
+/// the caller thread with the caller's local `OutputStream` ref (see
+/// `crate::streaming_closures::LocalPush`).
+pub struct StreamSetup {
+    pub push: CheckedOutBuffer,
+    pub methods: Option<&'static MethodCache>,
+}
 
-/// Promote the header-consumer + output-stream refs and check out the chunk
-/// buffer for [`Java_..._dispatchStreamingWithHeader`].  Split out so the
-/// dispatcher handles a (rare, OOM-driven) setup failure with a `let ... else`
-/// that fires the header consumer exactly once, instead of a silently-ignored
-/// `?` that would leave the Java caller hanging.
+/// Check the header consumer and output stream and set up the push side for
+/// [`Java_..._dispatchStreamingWithHeader`] / `DirectStash.stream0`.  Split
+/// out so the dispatcher handles a (rare, OOM-driven) setup failure with a
+/// `let ... else` that fires the header consumer exactly once, instead of a
+/// silently-ignored `?` that would leave the Java caller hanging.
 ///
-/// This is exactly [`setup_stream`] plus one promoted global ref, so it only
-/// spells out what differs: BOTH null checks stay here and in this order, so
-/// the `NullPtr("header_consumer")` / `NullPtr("output_stream")` error identity
-/// and precedence are unchanged; the header ref is promoted next; everything
-/// after that — including the buffer checkout that must remain the last
-/// fallible step — is delegated so the lease-safety ordering invariant lives in
-/// one place.
+/// BOTH null checks stay here and in this order, so the
+/// `NullPtr("header_consumer")` / `NullPtr("output_stream")` error identity
+/// and precedence are unchanged.  The header consumer is NOT promoted to a
+/// global ref any more: the header callback runs on the caller thread and
+/// uses the caller's local ref.
 pub fn setup_stream_with_header(
     env: &mut jni::Env<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
-) -> jni::errors::Result<StreamHeaderSetup> {
+) -> jni::errors::Result<StreamSetup> {
     if header_consumer.is_null() {
         return Err(jni::errors::Error::NullPtr("header_consumer"));
     }
-    if output_stream.is_null() {
-        return Err(jni::errors::Error::NullPtr("output_stream"));
-    }
-    let header_global: Global<JObject<'static>> = env.new_global_ref(header_consumer)?;
-    let (stream_global, jvm, push_buf, push_buf_lease) = setup_stream(env, output_stream)?;
-    Ok((header_global, stream_global, jvm, push_buf, push_buf_lease))
+    setup_stream(env, output_stream)
 }
 
-/// Promoted refs + both chunk buffers for a bidirectional
-/// streaming-with-header dispatch.  Aliased to stay under `type_complexity`.
-pub type FullStreamHeaderSetup = (
-    Global<JObject<'static>>,
-    Arc<Global<JObject<'static>>>,
-    Global<JObject<'static>>,
-    jni::JavaVM,
-    PullPushBuffers,
-);
+/// What a bidirectional streaming dispatch needs from its setup.  Only the
+/// request pull runs off the caller thread (`spawn_blocking`), so only the
+/// `InputStream` is promoted to a global ref (plus the `JavaVM` for the
+/// pull's `GetEnv`); the push sink, header callback and post-response close
+/// use the caller's local refs.
+pub struct FullStreamSetup {
+    pub input_global: Global<JObject<'static>>,
+    pub jvm: jni::JavaVM,
+    pub buffers: PullPushBuffers,
+    pub methods: Option<&'static MethodCache>,
+}
 
-/// Promote the refs and check out both chunk buffers for
-/// [`Java_..._dispatchFullStreamingWithHeader`].  Split out both to keep that
-/// dispatcher under the line cap and so a setup failure is handled with a
-/// `let ... else` that fires the header consumer exactly once.
-///
-/// This is exactly [`setup_full_stream`] plus one promoted global ref, so it
-/// only spells out what differs: all three null checks stay here and in this
-/// order, so the `NullPtr("header_consumer")` / `NullPtr("input_stream")` /
-/// `NullPtr("output_stream")` error identity and precedence are unchanged; the
-/// header ref is promoted next; everything after that — including the buffer
-/// checkout that must remain the last fallible step — is delegated so the
-/// lease-safety ordering invariant lives in one place.
+/// [`setup_full_stream`] behind a header-consumer null check, for
+/// [`Java_..._dispatchFullStreamingWithHeader`].  All three null checks stay
+/// in this order, so the `NullPtr("header_consumer")` /
+/// `NullPtr("input_stream")` / `NullPtr("output_stream")` error identity and
+/// precedence are unchanged.
 pub fn setup_full_stream_with_header(
     env: &mut jni::Env<'_>,
     header_consumer: &JObject<'_>,
     input_stream: &JObject<'_>,
     output_stream: &JObject<'_>,
-) -> jni::errors::Result<FullStreamHeaderSetup> {
+    pull_wanted: usize,
+) -> jni::errors::Result<FullStreamSetup> {
     if header_consumer.is_null() {
         return Err(jni::errors::Error::NullPtr("header_consumer"));
     }
-    if input_stream.is_null() {
-        return Err(jni::errors::Error::NullPtr("input_stream"));
-    }
-    if output_stream.is_null() {
-        return Err(jni::errors::Error::NullPtr("output_stream"));
-    }
-    let header_global: Global<JObject<'static>> = env.new_global_ref(header_consumer)?;
-    let (input_global, output_global, jvm, buffers) =
-        setup_full_stream(env, input_stream, output_stream)?;
-    Ok((header_global, input_global, output_global, jvm, buffers))
+    setup_full_stream(env, input_stream, output_stream, pull_wanted)
 }
 
-/// Promoted output-stream ref + a checked-out push chunk buffer for a
-/// response-streaming dispatch (no header consumer).  Aliased to stay under
-/// clippy's `type_complexity` cap.
-pub type StreamSetup = (
-    Global<JObject<'static>>,
-    jni::JavaVM,
-    StreamingChunkBuffer,
-    Option<StreamingChunkBufferLease>,
-);
-
-/// Promote the output-stream ref and check out the push chunk buffer for
-/// [`Java_..._dispatchStreaming`].  Split out so the dispatcher can handle a
-/// (rare, OOM-driven) setup failure with a `let ... else` that returns a `500`
-/// wire response, instead of a silently-ignored `?` that surfaced to Java as a
-/// thrown exception + `null` return — breaking the "every failure is a valid
-/// wire response" contract the other dispatch symbols uphold.  The buffer
-/// checkout is last, so an earlier ref/VM failure never leaves a lease held.
+/// Check the output stream, resolve the method cache and check out the push
+/// array for [`Java_..._dispatchStreaming`].  Split out so the dispatcher can
+/// handle a (rare, OOM-driven) setup failure with a `let ... else` that
+/// returns a `500` wire response, keeping the "every failure is a valid wire
+/// response" contract.  The buffer checkout is the only fallible JNI step.
 pub fn setup_stream(
     env: &mut jni::Env<'_>,
     output_stream: &JObject<'_>,
@@ -341,32 +308,27 @@ pub fn setup_stream(
     if output_stream.is_null() {
         return Err(jni::errors::Error::NullPtr("output_stream"));
     }
-    let stream_global: Global<JObject<'static>> = env.new_global_ref(output_stream)?;
-    let jvm = env.get_java_vm()?;
-    let (push_buf, push_buf_lease) =
-        checkout_streaming_chunk_buffer(env, StreamingBufferRole::Push)?;
-    Ok((stream_global, jvm, push_buf, push_buf_lease))
+    let methods = method_cache(env);
+    let push = checkout_streaming_chunk_buffer(
+        env,
+        StreamingBufferRole::Push,
+        MIN_STREAMING_BUFFER_BYTES,
+    )?;
+    Ok(StreamSetup { push, methods })
 }
 
-/// Promoted input/output refs and both chunk buffers for a bidirectional
-/// streaming dispatch (no header consumer).  The input ref is `Arc`-wrapped so
-/// pull and post-response close share one JVM global ref.
-pub type FullStreamSetup = (
-    Arc<Global<JObject<'static>>>,
-    Global<JObject<'static>>,
-    jni::JavaVM,
-    PullPushBuffers,
-);
-
-/// Promote the refs and check out both chunk buffers for
-/// [`Java_..._dispatchFullStreaming`].  Split out so a setup failure returns a
-/// `500` wire response instead of a silently-ignored `?` (see [`setup_stream`]).
-/// `checkout_pull_push_buffers` releases the pull lease for us if the push
-/// checkout fails, and no lease is held if an earlier ref/VM promotion fails.
+/// Promote the input stream and check out both chunk buffers (the pull one
+/// sized `pull_wanted`, see `streaming_buffer::pull_buffer_len`) for
+/// [`Java_..._dispatchFullStreaming`].  Split out so a setup failure returns
+/// a `500` wire response instead of a silently-ignored `?` (see
+/// [`setup_stream`]).  `checkout_pull_push_buffers` releases the pull lease
+/// for us if the push checkout fails, and no lease is held if an earlier
+/// ref/VM promotion fails (the checkout is last).
 pub fn setup_full_stream(
     env: &mut jni::Env<'_>,
     input_stream: &JObject<'_>,
     output_stream: &JObject<'_>,
+    pull_wanted: usize,
 ) -> jni::errors::Result<FullStreamSetup> {
     if input_stream.is_null() {
         return Err(jni::errors::Error::NullPtr("input_stream"));
@@ -374,9 +336,14 @@ pub fn setup_full_stream(
     if output_stream.is_null() {
         return Err(jni::errors::Error::NullPtr("output_stream"));
     }
-    let input_global: Arc<Global<JObject<'static>>> = Arc::new(env.new_global_ref(input_stream)?);
-    let output_global: Global<JObject<'static>> = env.new_global_ref(output_stream)?;
+    let input_global: Global<JObject<'static>> = env.new_global_ref(input_stream)?;
     let jvm = env.get_java_vm()?;
-    let buffers = checkout_pull_push_buffers(env)?;
-    Ok((input_global, output_global, jvm, buffers))
+    let methods = method_cache(env);
+    let buffers = checkout_pull_push_buffers(env, pull_wanted)?;
+    Ok(FullStreamSetup {
+        input_global,
+        jvm,
+        buffers,
+        methods,
+    })
 }
