@@ -37,15 +37,20 @@ import jakarta.servlet.http.HttpServletRequest;
  *       with {@code parkSafeRequestsOnVirtualThreads = true} restores the
  *       parking SYNC route (never pins across a wait, but buffers the whole
  *       response) for safe requests within the SYNC gate.</li>
- *   <li>{@link DispatchMode#SYNC} — unsafe requests
+ *   <li>{@link DispatchMode#DIRECT} — unsafe requests
  *       (POST / PUT / PATCH / DELETE) up to the SYNC gate
- *       ({@link #DEFAULT_MAX_SYNC_BYTES}, 256 KiB).  SYNC never re-runs
- *       the handler, so it is safe for any method, but it fully buffers
- *       the response on the heap — so its gate is kept lower than the
- *       DIRECT gate, above which streaming wins.  The Spring proxy also
- *       enforces {@code vespera.bridge.max-buffered-response-bytes}
- *       (64 MiB default) before serving a SYNC response.  On a virtual
- *       thread SYNC parks instead of pinning ({@link ParkingDispatch}).</li>
+ *       ({@link #DEFAULT_MAX_SYNC_BYTES}, 256 KiB) on a platform thread
+ *       (since 0.9.2; SYNC before).  The proxy's pooled DIRECT path runs
+ *       the handler exactly once for any method: an overflowing response
+ *       is fetched or streamed from the native stash, never re-dispatched,
+ *       and a stash that cannot take it answers a complete {@code 503}.</li>
+ *   <li>{@link DispatchMode#SYNC} — the same unsafe requests on a
+ *       <em>virtual</em> thread, where SYNC parks instead of pinning
+ *       ({@link ParkingDispatch}).  SYNC never re-runs the handler, but it
+ *       fully buffers the response on the heap (the Spring proxy enforces
+ *       {@code vespera.bridge.max-buffered-response-bytes}, 64 MiB default)
+ *       — so the gate is kept lower than the DIRECT gate, above which
+ *       streaming wins.</li>
  *   <li>{@link DispatchMode#BIDIRECTIONAL_STREAMING} — everything
  *       else (larger or unknown-length bodies).</li>
  * </ul>
@@ -82,7 +87,8 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
 
     /**
      * Default SYNC request-size gate: 256 KiB.  Unsafe (POST/PUT/PATCH/DELETE)
-     * requests up to this size use SYNC; above it they stream, because
+     * requests up to this size use DIRECT (SYNC on a virtual thread); above
+     * it they stream, because
      * SYNC fully buffers the response on the JVM heap, which loses to
      * streaming for larger bodies (measured: SYNC 174 µs vs streaming
      * 83 µs at 1 MiB).  Kept lower than {@link #DEFAULT_MAX_DIRECT_BYTES}
@@ -218,12 +224,21 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
             return DispatchMode.DIRECT;
         }
 
-        // Unsafe (POST/PUT/PATCH/DELETE): SYNC never re-runs the handler, but
-        // fully buffers the response on the JVM heap — which loses to
-        // streaming above the (lower) SYNC gate.
-        return syncSized(contentLength, bodyless)
-                ? DispatchMode.SYNC
-                : DispatchMode.BIDIRECTIONAL_STREAMING;
+        // Unsafe (POST/PUT/PATCH/DELETE) within the (lower) SYNC gate: DIRECT
+        // on a platform thread. The proxy's pooled DIRECT path runs the
+        // handler exactly once for any method: a response that overflows the
+        // pooled buffer is kept in the native stash and fetched into a grown
+        // buffer or streamed from it, never re-dispatched (a stash that cannot
+        // take it answers a complete 503 instead). On a virtual thread DIRECT
+        // would fall back to the heap path anyway: SYNC, which parks.
+        // Above the gate, stream both ways.
+        if (!syncSized(contentLength, bodyless)) {
+            return DispatchMode.BIDIRECTIONAL_STREAMING;
+        }
+        boolean virtualThread = currentThreadIsVirtual != null
+                ? currentThreadIsVirtual.booleanValue()
+                : VesperaDirectBufferPool.currentThreadIsVirtual();
+        return virtualThread ? DispatchMode.SYNC : DispatchMode.DIRECT;
     }
 
     /**

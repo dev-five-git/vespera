@@ -109,17 +109,6 @@ public class VesperaProxyController {
      */
     static volatile BiConsumer<DispatchMode, byte[]> nativeRequestTap;
 
-    /**
-     * One-time guard for the "custom resolver routed an UNSAFE method to
-     * DIRECT, downgraded to SYNC" warning. A misconfigured custom
-     * {@link DispatchModeResolver} would otherwise log on every unsafe
-     * request; warn once at WARN, then DEBUG thereafter, so the
-     * misconfiguration is observable without per-request log spam.
-     */
-    private static final java.util.concurrent.atomic.AtomicBoolean
-            UNSAFE_DIRECT_DOWNGRADE_WARNED =
-                    new java.util.concurrent.atomic.AtomicBoolean(false);
-
     public VesperaProxyController(AppNameResolver appResolver,
                                   DispatchModeResolver modeResolver) {
         this(appResolver, modeResolver, ForkJoinPool.commonPool(), true,
@@ -314,6 +303,17 @@ public class VesperaProxyController {
             throw failure;
         }
         exchange.complete(status, response.panicked(), failure);
+    }
+
+    /**
+     * Whether {@link #proxy} provably never returns an async result: the
+     * resolver is exactly a built-in one, neither of which chooses
+     * {@link DispatchMode#ASYNC} (see {@link VesperaProxyHandlerAdapter}).
+     */
+    boolean neverAsync() {
+        Class<?> type = modeResolver.getClass();
+        return type == SmartDispatchModeResolver.class
+                || type == BidirectionalStreamingDispatchModeResolver.class;
     }
 
     /** Called once the context starts closing (embedded server; see {@link #contextClosing}). */
@@ -830,47 +830,20 @@ public class VesperaProxyController {
     }
 
     /**
-     * {@link DispatchMode#DIRECT} boundary: a <em>safe</em> method goes to
-     * {@link DirectModeDispatcher}; every other method is served via
-     * {@code SYNC} (recorded on {@code exchange}, which may be {@code null}),
-     * because a DIRECT overflow that cannot use the stash re-runs the handler
-     * (e.g. DELETE → 204 then 404).
+     * {@link DispatchMode#DIRECT} for any method: {@link DirectModeDispatcher}
+     * runs the handler exactly once. Its pooled path keeps a response that
+     * overflows the pooled buffer in the native stash and fetches it into a
+     * grown buffer or streams it from there (any method); a stash that cannot
+     * take it answers a complete {@code 503}; the legacy re-dispatch it falls
+     * back to without a stash handle is only allowed for safe methods
+     * ({@link DirectModeDispatcher#shouldRetry}), so an unsafe request is
+     * never re-run — it gets an explicit {@code 500} instead.
      */
     void dispatchDirectMode(
             HttpServletResponse response,
             String appName, String method, String path, String query,
             VesperaBridge.HeaderSource headers, byte[] body,
             Boolean currentThreadIsVirtual, ProxyExchange exchange) throws IOException {
-        if (!HttpMethods.isSafe(method)) {
-            // DIRECT runs the Rust handler on the FIRST dispatch before any
-            // overflow is known; for an UNSAFE method an overflow would 500
-            // *after* the side effect already happened (partial unsafe
-            // execution).  A custom DispatchModeResolver can route an unsafe
-            // method here, so gate it at the controller boundary: serve unsafe
-            // requests via SYNC, which never re-runs the handler.
-            //
-            // The autoconfigured SmartDispatchModeResolver never routes unsafe
-            // methods to DIRECT, so reaching here means a CUSTOM resolver is
-            // misconfigured. Make it observable: warn once (then DEBUG) so the
-            // operator sees the silent downgrade without per-request spam.
-            if (!UNSAFE_DIRECT_DOWNGRADE_WARNED.get()
-                    && UNSAFE_DIRECT_DOWNGRADE_WARNED.compareAndSet(false, true)) {
-                log.warn("DispatchModeResolver routed unsafe method {} to DIRECT; "
-                        + "downgrading to SYNC (DIRECT overflow retry re-runs the handler, "
-                        + "unsafe for non-safe methods). Fix the custom resolver to avoid "
-                        + "this downgrade. Further occurrences log at DEBUG.", method);
-            } else if (log.isDebugEnabled()) {
-                log.debug("DispatchModeResolver routed unsafe method {} to DIRECT; "
-                        + "downgrading to SYNC.", method);
-            }
-            ProxyExchange.servedAs(exchange, DispatchMode.SYNC);
-            dispatchSyncWire(response, method,
-                    VesperaBridge.encodeRequest(appName, method, path, query, headers, body),
-                    maxBufferedResponseBytes, currentThreadIsVirtual == null
-                            ? VesperaDirectBufferPool.currentThreadIsVirtual()
-                            : currentThreadIsVirtual.booleanValue());
-            return;
-        }
         direct.dispatch(response, appName, method, path, query, headers, body,
                 currentThreadIsVirtual, exchange);
     }

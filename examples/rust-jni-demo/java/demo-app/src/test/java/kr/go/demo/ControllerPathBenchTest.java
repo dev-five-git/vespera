@@ -128,9 +128,9 @@ class ControllerPathBenchTest {
 
         run("harness", 5_000, 20_000, 200, () -> post("/echo", b2k), false);
         run("DIRECT GET /health", 10_000, 50_000, 200, () -> get("/health", "text/plain"), true);
-        run("SYNC POST 2KiB", 5_000, 20_000, 200, () -> post("/echo", b2k), true);
-        run("SYNC POST 64KiB", 2_000, 5_000, 200, () -> post("/echo", b64k), true);
-        run("SYNC POST 256KiB", 500, 2_000, 200, () -> post("/echo", b256k), true);
+        run("POST 2KiB", 5_000, 20_000, 200, () -> post("/echo", b2k), true);
+        run("POST 64KiB", 2_000, 5_000, 200, () -> post("/echo", b64k), true);
+        run("POST 256KiB", 500, 2_000, 200, () -> post("/echo", b256k), true);
         run("STREAMING SSE", 5_000, 20_000, 200, () -> get("/health", "text/event-stream"), true);
         run("BIDI POST 1MiB", 200, 500, 200, () -> post("/echo/stream", b1m), true);
         run("REJECT bad app", 5_000, 20_000, 404, () -> {
