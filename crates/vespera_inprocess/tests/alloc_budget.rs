@@ -456,13 +456,16 @@ const fn budget(package: (usize, usize), workspace: (usize, usize)) -> Budget {
     };
     Budget { ops, bytes }
 }
-const BUDGET_A: Budget = budget((11, 932), (15, 3148)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
-const BUDGET_B: Budget = budget((19, 2625), (23, 4841)); // borrowed: +1 body copy over A
-const BUDGET_C: Budget = budget((34, 5341), (38, 7557)); // borrowed: 16 headers
-const BUDGET_D: Budget = budget((14, 1237), (16, 1341)); // dispatch_from_bytes: +input clone +response Vec
-const BUDGET_E: Budget = budget((13, 1037), (16, 3285)); // dispatch_into: +input clone, reused out
-const BUDGET_F: Budget = budget((19, 3003), (21, 3107)); // 422 materialise: realloc-free borrowed-string hoist
-const BUDGET_G: Budget = budget((30, 5299), (34, 7515)); // borrowed: 12 headers incl. content-type
-const BUDGET_H: Budget = budget((19, 7012), (21, 7116)); // owned 2 KiB echo, materialised
-const BUDGET_I: Budget = budget((26, 3299), (30, 5515)); // borrowed GET, 12 headers, 1 KiB JSON
-const BUDGET_J: Budget = budget((99, 99_999), (99, 99_999)); // borrowed GET with a principal
+// (ops, bytes) per op: (package, workspace).  Round 2 (2026-12) took every
+// case down; see the PR "perf(inprocess): round-2 dispatch core" for the
+// per-change table.
+const BUDGET_A: Budget = budget((10, 924), (13, 1052)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
+const BUDGET_B: Budget = budget((17, 1741), (20, 1869)); // borrowed: +1 body copy over A
+const BUDGET_C: Budget = budget((32, 4565), (35, 4693)); // borrowed: 16 headers (inline, no spill)
+const BUDGET_D: Budget = budget((12, 1197), (14, 1301)); // dispatch_from_bytes: +input clone +response Vec
+const BUDGET_E: Budget = budget((11, 997), (13, 1101)); // dispatch_into: +input clone, reused out
+const BUDGET_F: Budget = budget((17, 2119), (19, 2223)); // 422 materialise: realloc-free borrowed-string hoist
+const BUDGET_G: Budget = budget((28, 3211), (31, 3339)); // borrowed: 12 headers incl. content-type, exact HeaderMap
+const BUDGET_H: Budget = budget((17, 6128), (19, 6232)); // owned 2 KiB echo, materialised
+const BUDGET_I: Budget = budget((24, 2523), (27, 2651)); // borrowed GET, 12 headers, 1 KiB JSON
+const BUDGET_J: Budget = budget((21, 1685), (25, 2093)); // borrowed GET with a principal
