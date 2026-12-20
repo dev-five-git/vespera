@@ -713,7 +713,8 @@ fn parse_type_impl(
                             // Inline the substituted struct, unless it
                             // contains itself — then it becomes the named
                             // component `Base_Arg..` (see `generic_instances`).
-                            let base = component_name(&resolved_name, def_str);
+                            let base =
+                                component_name_of(&resolved_name, def_str, maybe_has_schema_attr);
                             // A module-scoped argument (`b::Foo`, renamed
                             // apart from `a::Foo`) is spelled by its component.
                             let scoped = |path: &syn::Path| {
@@ -781,7 +782,7 @@ fn parse_type_impl(
                     }
                 }
                 // Non-generic type or generic without parameters - use reference
-                let component = component_name(&resolved_name, def_str);
+                let component = component_name_of(&resolved_name, def_str, maybe_has_schema_attr);
                 let component = request_view::input_component(&component).unwrap_or(component);
                 SchemaRef::Ref(Reference::schema(&component))
             } else {
@@ -861,8 +862,17 @@ pub(in crate::parser::schema) fn scoped_component(
 /// The component name of the known type `ident` (a Rust ident or a module-path
 /// key, `b::Foo`): its definition's `#[schema(name)]`, else the last segment.
 fn component_name(ident: &str, definition: Option<&str>) -> String {
+    component_name_of(
+        ident,
+        definition,
+        definition.is_some_and(|def| def.contains("[schema")),
+    )
+}
+
+/// [`component_name`] with whether the definition holds `[schema` already scanned.
+fn component_name_of(ident: &str, definition: Option<&str>, has_schema_attr: bool) -> String {
     definition
-        .filter(|def| def.contains("[schema") && def.contains("name"))
+        .filter(|def| has_schema_attr && def.contains("name"))
         .and_then(schema_name_of)
         .unwrap_or_else(|| ident.rsplit("::").next().unwrap_or(ident).to_owned())
 }
