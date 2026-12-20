@@ -297,7 +297,14 @@ fn bare_targets(collector: &UseCollector, scopes: &[Vec<String>]) -> Vec<(String
 /// (an ancestor's glob inherits them, `inherited_aliases`, or a `#[cfg]` leaves them
 /// undecided, `undecided_glob_names`, as `inherited_names` reads them), and the renamed
 /// names a `#[cfg]` leaves undecided (`undecided_renamed_names`).
-fn unrewritten_names(collector: &UseCollector, scopes: &[Vec<String>]) -> HashSet<String> {
+fn unrewritten_names(collector: &UseCollector, scopes: &[Vec<String>]) -> Rc<HashSet<String>> {
+    collector
+        .memo
+        .unrewritten(scopes, || unrewritten_names_uncached(collector, scopes))
+}
+
+/// [`unrewritten_names`] without the memo.
+fn unrewritten_names_uncached(collector: &UseCollector, scopes: &[Vec<String>]) -> HashSet<String> {
     let mut names: HashSet<String> = collector
         .undecided_glob_names(scopes)
         .into_iter()
@@ -648,6 +655,8 @@ struct UseCollector {
     /// glob of one is followed (see `UseCollector::followed`); an out-of-line `mod m;` is
     /// not, its body lives in another file.
     inline_modules: Vec<Vec<String>>,
+    /// The per-scopes answers already worked out for this file (see [`ScopeMemo`]).
+    memo: ScopeMemo,
 }
 
 impl UseCollector {
@@ -888,6 +897,9 @@ mod bare_map;
 mod inherited;
 mod scoped;
 mod use_tree;
+use inherited::ScopeMemo;
+#[cfg(test)]
+use inherited::scopes_inherited;
 #[cfg(test)]
 pub(super) use inherited::inherited_names_of;
 pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};

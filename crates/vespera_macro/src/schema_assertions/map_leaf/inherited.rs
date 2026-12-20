@@ -4,8 +4,9 @@
 //! of them is a compile error rather than a schema that silently differs from the
 //! one the module means (sidecar of `map_leaf`; R100 owner decision, rule 2).
 
-use std::cell::LazyCell;
-use std::collections::HashSet;
+use std::cell::{LazyCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use syn::Type;
 use syn::ext::IdentExt;
@@ -34,6 +35,7 @@ struct Member {
 }
 
 /// One name an ancestor module binds that a glob would bring into the derive's module.
+#[derive(Clone)]
 pub(in crate::schema_assertions) struct InheritedName {
     /// The name the field type spells (the alias, or the bare `Map` / `JsonValue`).
     pub(super) name: String,
@@ -71,14 +73,66 @@ fn call_site_inherited(site: &DeriveSite) -> Vec<InheritedName> {
     let file = proc_macro2::Span::call_site().local_file();
     let collector = memoized_collector(file.as_deref());
     let scopes = collector.scopes_of(site).unwrap_or_default();
+    collector
+        .memo
+        .inherited(&scopes, || scopes_inherited(&collector, &scopes))
+        .to_vec()
+}
+
+/// The [`InheritedName`]s of a derive declared in `scopes` of the file `collector` read.
+pub(super) fn scopes_inherited(collector: &UseCollector, scopes: &[Vec<String>]) -> Vec<InheritedName> {
     // The derive's module is its innermost scope's module (a block derive sits in one).
     scopes.last().map_or_else(Vec::new, |deepest| {
         collector
             .inherited_aliases(module_of(deepest))
             .into_iter()
-            .chain(collector.undecided_glob_names(&scopes))
+            .chain(collector.undecided_glob_names(scopes))
             .collect()
     })
+}
+
+/// The answers a file's [`UseCollector`] gives for one set of derive scopes, kept with
+/// the collector (so for as long as the file is unchanged, see `memoized_collector`).
+/// Each derive of a file asked again, and each answer walks every binding and item of
+/// the file: a file of `n` derives was walked `n` times (three times per derive).
+#[derive(Default)]
+pub(super) struct ScopeMemo {
+    inherited: RefCell<HashMap<Vec<Vec<String>>, Rc<[InheritedName]>>>,
+    unrewritten: RefCell<HashMap<Vec<Vec<String>>, Rc<HashSet<String>>>>,
+}
+
+impl ScopeMemo {
+    /// The inherited names of `scopes` (`compute` on the first ask).
+    pub(super) fn inherited(
+        &self,
+        scopes: &[Vec<String>],
+        compute: impl FnOnce() -> Vec<InheritedName>,
+    ) -> Rc<[InheritedName]> {
+        if let Some(found) = self.inherited.borrow().get(scopes) {
+            return Rc::clone(found);
+        }
+        let found: Rc<[InheritedName]> = compute().into();
+        self.inherited
+            .borrow_mut()
+            .insert(scopes.to_vec(), Rc::clone(&found));
+        found
+    }
+
+    /// The names `scopes` leave unrewritten (`compute` on the first ask).
+    pub(super) fn unrewritten(
+        &self,
+        scopes: &[Vec<String>],
+        compute: impl FnOnce() -> HashSet<String>,
+    ) -> Rc<HashSet<String>> {
+        if let Some(found) = self.unrewritten.borrow().get(scopes) {
+            return Rc::clone(found);
+        }
+        let found = Rc::new(compute());
+        self.unrewritten
+            .borrow_mut()
+            .insert(scopes.to_vec(), Rc::clone(&found));
+        found
+    }
 }
 
 impl UseCollector {

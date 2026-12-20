@@ -35,7 +35,8 @@ fn renamed_of_page(src: &str) -> Vec<(String, String)> {
 fn unrewritten_of_page(src: &str) -> Vec<String> {
     let collector = collect(src);
     let mut names: Vec<String> = unrewritten_names(&collector, &page_scopes(&collector))
-        .into_iter()
+        .iter()
+        .cloned()
         .collect();
     names.sort();
     names
@@ -186,4 +187,26 @@ fn an_undecided_rename_is_not_rewritten_and_a_decided_one_is_rewritten() {
     let decided =
         "use serde_json::Map as M; #[derive(Schema)] pub struct Page { pub m: M<String, u8> }";
     assert_eq!(rewritten_names_of_page(decided), vec!["M".to_owned()]);
+}
+
+/// The per-scopes answers are worked out once per file version: asking again for the
+/// same scopes hands back the first answer (the same allocation), another set of scopes
+/// gets its own, and both equal what an uncached walk reads.
+#[test]
+fn scope_answers_are_worked_out_once_per_scopes() {
+    let src = "mod a { use std::collections::BTreeMap as Map; mod b { use super::*; #[derive(Schema)] pub struct Page { pub m: Map<String, u8> } } }";
+    let collector = collect(src);
+    let scopes = page_scopes(&collector);
+    let first = unrewritten_names(&collector, &scopes);
+    assert!(std::rc::Rc::ptr_eq(&first, &unrewritten_names(&collector, &scopes)));
+    assert!(first.contains("Map"));
+    let compute = || super::scopes_inherited(&collector, &scopes);
+    let inherited = collector.memo.inherited(&scopes, compute);
+    let again = collector.memo.inherited(&scopes, || unreachable!("served from the memo"));
+    assert!(std::rc::Rc::ptr_eq(&inherited, &again));
+    let names: Vec<&str> = inherited.iter().map(|found| found.name.as_str()).collect();
+    assert_eq!(names, ["Map"]);
+    // Other scopes are not served the first answer.
+    let other = collector.memo.inherited(&[], || super::scopes_inherited(&collector, &[]));
+    assert!(other.is_empty());
 }
