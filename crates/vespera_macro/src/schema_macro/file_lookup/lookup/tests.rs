@@ -467,7 +467,8 @@ fn call_site_module_at_is_memoised_per_invocation(#[case] line: usize, #[case] e
     // The inline module moves below the line: the next invocation sees it.
     std::fs::write(
         &models,
-        "pub struct Top;\npub struct Moved;\n\n\npub mod inner {}\n",
+        // A different length, so the edit is seen even within one mtime tick.
+        "pub struct Top;\npub struct Moved;\n\n\n\npub mod inner {}\n",
     )
     .unwrap();
     crate::schema_macro::file_cache::bump_epoch();
