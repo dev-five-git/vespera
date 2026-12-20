@@ -11,8 +11,8 @@ use axum::body::Body;
 use http_body_util::BodyExt;
 
 use crate::bounded::{Deadline, Prefetched422, prefetch_422_body, timeout_wire};
-use crate::dispatch::{cap_and_split, parse_validate_resolve, path_bytes_for_owned};
-use crate::internal::{BODY_STREAM_ERROR_MSG, dispatch_and_split};
+use crate::dispatch::{build_owned_request, parse_validate_resolve, prepare_owned_request};
+use crate::internal::{BODY_STREAM_ERROR_MSG, oneshot_and_split};
 use crate::wire::{
     WIRE_HEADER_RESERVE, build_wire_header_bytes, build_wire_header_bytes_hoisting, error_wire,
     split_wire_borrowed, split_wire_request,
@@ -167,36 +167,15 @@ where
     // (`input` is a complete `Vec`), so it gets the same ingress cap as
     // the buffered entry points.  Only *bidirectional* streaming, which
     // pulls the request body chunk-by-chunk, is exempt.
-    let (header_bytes, body_bytes) = match cap_and_split(input) {
+    // Owned wire path (zero-copy URI + header values); the request is built
+    // before the router is awaited, so the parsed header is not carried.
+    let (router, request) = match prepare_owned_request(input) {
         Ok(parts) => parts,
         Err(wire) => return (wire, StreamOutcome::Complete),
     };
-    let (header, router) = match parse_validate_resolve(&header_bytes) {
-        Ok(parts) => parts,
-        Err(wire) => return (wire, StreamOutcome::Complete),
-    };
-    let default_json_when_absent = !body_bytes.is_empty();
-    let dispatched = deadline
-        .run(pin!(dispatch_and_split(
-            router,
-            &header.method,
-            &header.path,
-            &header.query,
-            // Owned wire path: the URI shares the path bytes of
-            // `header_bytes` (no `Uri::try_from(&str)` copy), and plain-value
-            // `HeaderValue`s are constructed zero-copy from them too.
-            path_bytes_for_owned(&header_bytes, &header),
-            header.iter_str_pairs(),
-            Some(&header_bytes),
-            Body::from(body_bytes),
-            default_json_when_absent,
-            header.connection_info(),
-        )))
-        .await;
-    let (status, headers, metadata, body) = match dispatched {
-        None => return (timeout_wire(), StreamOutcome::Complete),
-        Some(Err((status, msg))) => return (error_wire(status, &msg), StreamOutcome::Complete),
-        Some(Ok(parts)) => parts,
+    let dispatched = deadline.run(pin!(oneshot_and_split(router, request))).await;
+    let Some((status, headers, metadata, body)) = dispatched else {
+        return (timeout_wire(), StreamOutcome::Complete);
     };
 
     // Reuse the header-first tail with a capturing header sink: the header
@@ -412,21 +391,6 @@ where
     StreamOutcome::Complete
 }
 
-/// [`pre_header_error`] for a failure given as a status and message.
-fn reject<H, F>(
-    delivery: Delivery,
-    on_header: &mut H,
-    on_chunk: &mut F,
-    status: u16,
-    msg: &str,
-) -> StreamOutcome
-where
-    H: FnMut(&[u8]),
-    F: FnMut(&[u8]) -> ControlFlow<()>,
-{
-    pre_header_error(delivery, on_header, on_chunk, &error_wire(status, msg))
-}
-
 /// Post-header body tail shared by every header-first streaming path and
 /// [`crate::PendingDirectResponse::stream`]: frame-by-frame delivery with
 /// ready-frame coalescing and (with `flush_hints`) an empty-chunk flush hint
@@ -561,51 +525,18 @@ where
     // `pre_header_error`: `Complete` when the (error) response was delivered
     // whole, `SinkStopped` when the header-first sink refused its body.
     let hf = Delivery::HeaderFirst;
-    let (header_bytes, body_bytes) = match cap_and_split(input) {
+    // Owned wire path (zero-copy URI + header values, Content-Type
+    // defaulting for a non-empty body); the request is built before the
+    // router is awaited, so the parsed header is not carried.
+    let (router, request) = match prepare_owned_request(input) {
         Ok(parts) => parts,
         Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, &wire),
     };
-    let (header, router) = match parse_validate_resolve(&header_bytes) {
-        Ok(parts) => parts,
-        Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, &wire),
-    };
-
-    // Content-Type defaulting (INP-03): a non-empty body with no explicit
-    // `Content-Type` defaults to `application/json`.  dispatch_and_split
-    // detects the header during its build pass, so this variant stays
-    // identical to its siblings while skipping the separate pre-scan; we
-    // signal only that a non-empty body should default.  Computed before
-    // `body_bytes` is moved.
-    let default_json_when_absent = !body_bytes.is_empty();
-    // Owned wire path: the URI shares the path bytes of `header_bytes` (the
-    // buffered paths' zero-copy URI), and each plain header value is
-    // constructed zero-copy via `HeaderValue::from_maybe_shared`.
-    let (status, headers, metadata, body) = match deadline
-        .run(pin!(dispatch_and_split(
-            router,
-            &header.method,
-            &header.path,
-            &header.query,
-            path_bytes_for_owned(&header_bytes, &header),
-            header.iter_str_pairs(),
-            Some(&header_bytes),
-            Body::from(body_bytes),
-            default_json_when_absent,
-            header.connection_info(),
-        )))
-        .await
-    {
-        Some(Ok(parts)) => parts,
-        Some(Err((status, msg))) => return reject(hf, &mut on_header, &mut on_chunk, status, &msg),
+    let Some((status, headers, metadata, body)) =
+        deadline.run(pin!(oneshot_and_split(router, request))).await
+    else {
         // Deadline expired before the header was committed: a clean 504.
-        None => {
-            return pre_header_error(
-                Delivery::HeaderFirst,
-                &mut on_header,
-                &mut on_chunk,
-                &timeout_wire(),
-            );
-        }
+        return pre_header_error(hf, &mut on_header, &mut on_chunk, &timeout_wire());
     };
 
     reported(
@@ -846,47 +777,44 @@ where
     })
 }
 
-async fn bidirectional_streaming_body<P, F, H, C>(
-    input_header: Vec<u8>,
-    pull_chunk: P,
-    mut on_chunk: F,
-    mut on_header: H,
-    request_close: C,
-    delivery: Delivery,
-) -> StreamOutcome
+/// What [`prepare_bidirectional`] hands the dispatch: the router, the built
+/// request (or its `405` / `400`) and the state the request body shares with
+/// the response tail.
+struct BidiPrepared {
+    router: axum::Router,
+    built: Result<axum::extract::Request<Body>, (u16, String)>,
+    deadline: Deadline,
+    max_request_body: usize,
+    limit_exceeded: Arc<AtomicBool>,
+    producer_handle: RequestProducerHandle,
+    inline: Arc<InlineState>,
+}
+
+/// Synchronous bidirectional prelude: split → header-only check →
+/// parse/validate/resolve → request build.  The parsed header and its bytes
+/// are dropped when it returns, so the dispatch future that awaits the router
+/// never carries them.  `Err` is the complete pre-commit error wire.
+fn prepare_bidirectional<P>(input_header: Vec<u8>, pull_chunk: P) -> Result<BidiPrepared, Vec<u8>>
 where
     P: FnMut() -> RequestChunk + Send + 'static,
-    F: FnMut(&[u8]) -> ControlFlow<()>,
-    H: FnMut(&[u8]),
-    C: FnOnce(),
 {
-    let (header_bytes, body_tail) = match split_wire_request(input_header) {
-        Ok(parts) => parts,
-        Err(msg) => return reject(delivery, &mut on_header, &mut on_chunk, 400, &msg),
-    };
+    let (header_bytes, body_tail) =
+        split_wire_request(input_header).map_err(|msg| error_wire(400, &msg))?;
     // `input_header` MUST be header-only on the bidirectional path — the
     // request body arrives via `pull_chunk`.  A non-empty tail means the
     // caller mis-built the frame; reject it (400) instead of silently
     // retaining (then discarding) a full body allocation, which would also
     // violate the advertised O(chunk) memory contract.
     if !body_tail.is_empty() {
-        return pre_header_error(
-            delivery,
-            &mut on_header,
-            &mut on_chunk,
-            &error_wire(
-                400,
-                "bidirectional streaming input_header must be header-only \
-                 (no trailing body bytes); send the request body via pull_chunk",
-            ),
-        );
+        return Err(error_wire(
+            400,
+            "bidirectional streaming input_header must be header-only \
+             (no trailing body bytes); send the request body via pull_chunk",
+        ));
     }
-    let (header, router) = match parse_validate_resolve(&header_bytes) {
-        Ok(parts) => parts,
-        Err(wire) => return pre_header_error(delivery, &mut on_header, &mut on_chunk, &wire),
-    };
+    let (header, router) = parse_validate_resolve(&header_bytes)?;
 
-    let mut deadline = Deadline::start();
+    let deadline = Deadline::start();
     let max_request_body = crate::config::max_streaming_request_bytes();
     let limit_exceeded = Arc::new(AtomicBool::new(false));
     let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
@@ -901,6 +829,54 @@ where
         Arc::clone(&limit_exceeded),
         Arc::clone(&inline),
     ));
+
+    // Content-Type parity with the buffered / direct / response-streaming
+    // paths: a request body with no explicit Content-Type defaults to
+    // `application/json` (see `build_axum_request_inner` for the CSRF
+    // implication).  The streamed body's emptiness is unknowable up front,
+    // so default unless the headers declare it empty (`Content-Length: 0`),
+    // like the buffered paths never default an empty body.
+    let default_json_when_absent = !crate::internal::declares_empty_body(header.iter_str_pairs());
+    // Owned wire path: zero-copy URI + header values, as in the
+    // response-streaming sibling.
+    let built = build_owned_request(&header_bytes, &header, body, default_json_when_absent);
+    Ok(BidiPrepared {
+        router,
+        built,
+        deadline,
+        max_request_body,
+        limit_exceeded,
+        producer_handle,
+        inline,
+    })
+}
+
+async fn bidirectional_streaming_body<P, F, H, C>(
+    input_header: Vec<u8>,
+    pull_chunk: P,
+    mut on_chunk: F,
+    mut on_header: H,
+    request_close: C,
+    delivery: Delivery,
+) -> StreamOutcome
+where
+    P: FnMut() -> RequestChunk + Send + 'static,
+    F: FnMut(&[u8]) -> ControlFlow<()>,
+    H: FnMut(&[u8]),
+    C: FnOnce(),
+{
+    let BidiPrepared {
+        router,
+        built,
+        mut deadline,
+        max_request_body,
+        limit_exceeded,
+        producer_handle,
+        inline,
+    } = match prepare_bidirectional(input_header, pull_chunk) {
+        Ok(prepared) => prepared,
+        Err(wire) => return pre_header_error(delivery, &mut on_header, &mut on_chunk, &wire),
+    };
     // RAII guard: closes the request source iff the producer was started, on
     // EVERY exit path — including a panic unwinding out of the handler or out
     // of the response-body poll below. Without it, a handler that read part of
@@ -915,29 +891,15 @@ where
         request_close,
     );
 
-    // Content-Type parity with the buffered / direct / response-streaming
-    // paths: a request body with no explicit Content-Type defaults to
-    // `application/json` (see `build_axum_request_inner` for the CSRF
-    // implication).  The streamed body's emptiness is unknowable up front,
-    // so default unless the headers declare it empty (`Content-Length: 0`),
-    // like the buffered paths never default an empty body.
-    let default_json_when_absent = !crate::internal::declares_empty_body(header.iter_str_pairs());
-    // Owned wire path: zero-copy URI + header values, as in the
-    // response-streaming sibling.
-    let dispatched = deadline
-        .run(pin!(dispatch_and_split(
-            router,
-            &header.method,
-            &header.path,
-            &header.query,
-            path_bytes_for_owned(&header_bytes, &header),
-            header.iter_str_pairs(),
-            Some(&header_bytes),
-            body,
-            default_json_when_absent,
-            header.connection_info(),
-        )))
-        .await;
+    // A request that could not be built (bad method/path/header → 405/400)
+    // takes the same pre-commit failure path as a dispatch error.
+    let dispatched = match built {
+        Ok(request) => deadline
+            .run(pin!(oneshot_and_split(router, request)))
+            .await
+            .map(Ok),
+        Err(err) => Some(Err(err)),
+    };
     // The handler returned: any further body poll comes from the streaming
     // response, which must never block on an inline read.
     inline.close();

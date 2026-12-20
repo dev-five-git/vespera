@@ -1414,6 +1414,19 @@ vespera.bridge:
 - `shutdown-on-close` only acts when the library was loaded by `library-name` (the autoconfiguration owns it); a library you initialised yourself is never shut down by Spring.
 - **Several contexts in one JVM** (cached test contexts, a parent and a child context, a context closed with `@DirtiesContext`) share the one native runtime. Every context that applied `vespera.bridge.native.*` holds a lease on it, released when the context closes (the `vesperaBridgeNativeSettings` bean's destroy). The owning context's `shutdown-on-close=true` stop is deferred while another context is still open and runs when the last one closes, so a context that closes first never answers `503` to the contexts still running. Only the last close stops the runtime, with the owner's `shutdown-timeout`. The bean is `vesperaBridgeNativeSettings` (the separate `vesperaBridgeShutdown` bean no longer exists).
 
+## Release profile
+
+The `[profile.release]` in vespera's own workspace `Cargo.toml` (`lto = "fat"`, `codegen-units = 1`, `strip = "debuginfo"`) builds vespera's demo and benchmarks; Cargo applies a profile only from the workspace that builds the artifact, so it does **not** apply to your own cdylib. The published dispatch numbers are measured with those settings; add the same block to your crate's (or your workspace's) `Cargo.toml` to match them:
+
+```toml
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+```
+
+**Do not set `panic = "abort"`** in the profile that builds the cdylib. A handler panic is normally caught at the JNI boundary (`catch_unwind`) and answered as a `500` with `"panicked":"true"` metadata; with `panic = "abort"` there is no unwinding, so `catch_unwind` cannot run and any panic in a handler, extractor or middleware aborts the whole host process, the JVM included. The same applies to the C ABI (`ffi_app!`).
+
 ## Native library loading
 
 `VesperaBridge.init("crateName")` tries two paths in order:

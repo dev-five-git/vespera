@@ -107,12 +107,13 @@ pub const BODY_SINK_STOPPED_MSG: &str = "response body sink stopped before compl
 /// Canonical 500-fallback message emitted when the serialized response-
 /// header JSON would exceed the wire's `u32 BE` length prefix
 /// (`u32::MAX` bytes — 4 GiB).  Unreachable for any real `HeaderMap`, but
-/// `write_wire_header_into` / `write_wire_header_into_slice` guard
-/// against the overflow so the response path never panics.  Declared
-/// once here so the four call sites (dispatch.rs `finish_buffered_wire`,
-/// wire.rs `to_wire_bytes` / `build_wire_header_bytes` /
-/// `build_wire_header_bytes_hoisting`) cannot drift in their error
-/// wording — same single-source-of-truth pattern as
+/// `write_wire_header_into` (wire.rs) reports the overflow instead of
+/// panicking, and `write_wire_header_into_slice` leaves the length prefix
+/// zeroed.  Declared once here so the two sites that turn the
+/// overflow into a `500` (dispatch.rs `finish_buffered_wire` and wire.rs
+/// `finish_header_vec`, which serves `to_wire_bytes` /
+/// `build_wire_header_bytes` / `build_wire_header_bytes_hoisting`) cannot
+/// drift in their error wording — same single-source-of-truth pattern as
 /// [`BODY_STREAM_ERROR_MSG`] / [`BODY_SINK_STOPPED_MSG`].  The string
 /// literal is unchanged, so wire output stays byte-for-byte the same.
 pub const HEADER_TOO_LARGE_MSG: &str = "response header exceeds u32::MAX bytes";
@@ -120,7 +121,7 @@ pub const HEADER_TOO_LARGE_MSG: &str = "response header exceeds u32::MAX bytes";
 /// Parse the wire `method` string into an [`http::Method`], surfacing the
 /// invalid-method failure as the canonical `405 Method Not Allowed` wire
 /// error.  The two owned-wire entry points
-/// ([`build_request_from_bytes`] and [`dispatch_and_split`]) used to inline
+/// ([`build_request_from_bytes`] and [`build_split_request`]) used to inline
 /// this exact 6-line block; a single-site edit to the error string would
 /// have silently drifted the other path — see the prior
 /// `tests/method_validation.rs` golden, which exercises BOTH paths.
@@ -147,7 +148,7 @@ fn method_not_allowed_msg(method_str: &str) -> String {
 ///
 /// The same closure shape used to be inlined at four production call
 /// sites (`build_uri`, `build_axum_request_inner` header name + value,
-/// `dispatch_and_split` shared-bytes URI); a single-site edit to the
+/// `build_split_request` shared-bytes URI); a single-site edit to the
 /// wording would have silently drifted the wire `400` body between
 /// paths.  Locks the wording in one place — same single-source-of-truth
 /// pattern as [`parse_method_or_405`] / [`BODY_STREAM_ERROR_MSG`] /
@@ -217,7 +218,7 @@ fn header_value_from_owner(
 /// variant is uninhabited, so the `match err {}` is exhaustive and emits
 /// **no panic/unwind site on this FFI-adjacent hot path**.  Used by every
 /// dispatcher in this module ([`dispatch_parts`],
-/// [`dispatch_and_split`]).  `#[inline]` so the state machine collapses into
+/// [`oneshot_and_split`]).  `#[inline]` so the state machine collapses into
 /// each caller exactly as the prior copy-pasted `match` shape did.
 #[inline]
 async fn router_oneshot(router: Router, request: Request<Body>) -> axum::response::Response {
@@ -251,7 +252,7 @@ async fn router_oneshot(router: Router, request: Request<Body>) -> axum::respons
 /// `Bytes` allocation — the helper falls back to the existing copy path.
 #[expect(
     clippy::too_many_arguments,
-    reason = "distinct per-request inputs, mirroring `dispatch_and_split`"
+    reason = "distinct per-request inputs, mirroring `build_split_request`"
 )]
 pub async fn dispatch_parts<'h>(
     router: Router,
@@ -337,7 +338,7 @@ fn build_uri(path: &str, query: &str) -> Result<Uri, (u16, String)> {
 }
 
 /// Shared inner request build for [`build_request_from_bytes`] (the buffered
-/// [`dispatch_parts`] path) and [`dispatch_and_split`] (the response-streaming
+/// [`dispatch_parts`] path) and [`build_split_request`] (the response-streaming
 /// / wire / direct-write paths).  Both call sites used to inline the same
 /// `Request::new(body)` → `method_mut()` / `uri_mut()` → `headers.reserve` →
 /// single-pass header insert with case-insensitive `Content-Type` detection →
@@ -583,8 +584,9 @@ pub fn bench_build_request_old(
 /// text-envelope path as on the wire path
 /// (`super::wire::header_write::write_header_value_string`): visible ASCII
 /// verbatim, each `obs-text` byte as the `char` with the same code point.
-/// Declared once here so the three [`collect_header_map`] call sites cannot
-/// silently drift from each other.
+/// Declared once here so the three conversions inside
+/// [`collect_header_map`] (single-valued fast path, first value and later
+/// values of a repeated name) cannot silently drift from each other.
 #[inline]
 fn header_value_to_owned(v: &http::HeaderValue) -> String {
     crate::header_latin1::header_value_latin1(v).into_owned()
@@ -707,12 +709,20 @@ pub fn to_response_envelope_text(parts: ResponseParts) -> ResponseEnvelope {
     }
 }
 
-/// Dispatch a request and split the response into
-/// `(status, headers, metadata, body)` — exposing `axum::body::Body`
-/// so callers can stream it themselves (vs. collecting it eagerly).
+/// Response parts of a dispatched request: `(status, headers, metadata,
+/// body)` with the body still unread.
+pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
+
+/// Build the axum request for a wire dispatch whose response is then
+/// driven by [`oneshot_and_split`] — exposing `axum::body::Body` so callers
+/// can stream it themselves (vs. collecting it eagerly).
 ///
-/// Used by the `*_with_header` streaming variants which need to emit
-/// the wire-format header **before** body bytes start flowing.
+/// Synchronous on purpose: the wire callers parse a `WireRequestHeader`
+/// (inline header slots, principal vectors, borrowed `Cow`s) and keep the
+/// header `Bytes` only to build the request, so building it before the
+/// router is awaited — in a scope that ends there — keeps all of them out
+/// of the dispatch future's state for the whole handler run (locked by
+/// `tests/dispatch_future_size.rs`).
 ///
 /// `default_json_when_absent` requests `content-type: application/json`
 /// defaulting (mirroring [`dispatch_parts`]'s defaulting).  This function
@@ -723,7 +733,7 @@ pub fn to_response_envelope_text(parts: ResponseParts) -> ResponseEnvelope {
 /// Callers that know the body is non-empty pass `!body.is_empty()`;
 /// the bidirectional caller, whose body emptiness is unknowable up front,
 /// passes `!declares_empty_body(headers)`.
-// 10 params: the request line (method / path / query / path_bytes /
+// 9 params: the request line (method / path / query / path_bytes /
 // header_bytes_owner), the borrowed header iterator, the body, the
 // content-type-default flag and the connection facts are each distinct
 // per-request inputs.  Bundling
@@ -731,11 +741,10 @@ pub fn to_response_envelope_text(parts: ResponseParts) -> ResponseEnvelope {
 // any genuinely-needed data.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the 10 params are distinct per-request inputs; bundling them into a \
+    reason = "the 9 params are distinct per-request inputs; bundling them into a \
               struct would add indirection on this hot path"
 )]
-pub async fn dispatch_and_split<'h>(
-    router: Router,
+pub fn build_split_request<'h>(
     method_str: &str,
     path: &str,
     query: &str,
@@ -745,7 +754,7 @@ pub async fn dispatch_and_split<'h>(
     body: Body,
     default_json_when_absent: bool,
     connection: ConnectionInfo,
-) -> Result<(u16, http::HeaderMap, ResponseMetadata, Body), (u16, String)> {
+) -> Result<Request<Body>, (u16, String)> {
     let http_method = parse_method_or_405(method_str)?;
     // Same contract as dispatch_parts: a malformed path/header must surface as
     // a 400 wire response, not a panic.
@@ -770,31 +779,30 @@ pub async fn dispatch_and_split<'h>(
     // emptiness), so content-type defaulting follows the caller's
     // `default_json_when_absent` flag rather than body-emptiness detection.
     //
-    // By value through `attach` on purpose: `extensions_mut()` borrows the
-    // request, and a borrowed local of an `async fn` keeps its storage in the
-    // future across the `.await` below even after it is moved out — a second
-    // ~250-byte `Request` copy every dispatch future then carries.  Never
-    // binding it mutably here keeps only the copy moved into `router_oneshot`.
-    let request = connection.attach(build_axum_request_inner(
+    Ok(connection.attach(build_axum_request_inner(
         http_method,
         uri,
         body,
         headers,
         header_bytes_owner,
         default_json_when_absent,
-    )?);
+    )?))
+}
 
+/// Drive `router` with a request from [`build_split_request`] and split the
+/// response into [`SplitResponse`] parts.
+pub async fn oneshot_and_split(router: Router, request: Request<Body>) -> SplitResponse {
     let response = router_oneshot(router, request).await;
 
     let (parts, body) = response.into_parts();
     #[cfg(feature = "tracing")]
     crate::obs::record_status(parts.status.as_u16());
-    Ok((
+    (
         parts.status.as_u16(),
         parts.headers,
         ResponseMetadata::current(),
         body,
-    ))
+    )
 }
 
 #[cfg(test)]
