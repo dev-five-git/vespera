@@ -1,7 +1,14 @@
 package com.devfive.vespera.bridge;
 
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
 
 /**
  * The aggregated request body of {@link VesperaReactiveProxyHandler}: either the
@@ -81,4 +88,128 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
             DataBufferUtils.release(owned);
         }
     }
+
+    // ── Reading and checking the body (VesperaReactiveProxyHandler) ──
+
+    /** Unknown-length body bound when no cap is configured (servlet parity). */
+    private static final long MAX_FIXED_BODY = 64L * 1024L * 1024L;
+    /** Largest body a single Java array holds. */
+    private static final long MAX_BUFFERED_BODY = Integer.MAX_VALUE - 8L;
+
+    /**
+     * The consumed-body checks (form recovery, multipart rejection, the short-body
+     * guard) on {@code read}. They only act on a short body (shorter than the
+     * declared length, or empty when the length is not declared as {@code 0}), so a
+     * complete body passes through untouched, still buffer-backed; a short one is
+     * materialised (its buffer released) and checked exactly as before.
+     */
+    static Mono<ReactiveRequestBody> checkConsumedBody(
+            ServerWebExchange exchange, ReactiveRequestBody read, long declared) {
+        if (!shortBody(read.length(), declared)) {
+            return Mono.just(read);
+        }
+        byte[] bytes = read.toBytes();
+        return ReactiveFormBodySupport.recoverConsumedBody(exchange, bytes, declared)
+                .map(recovered -> ReactiveFormBodySupport.rejectConsumedMultipart(exchange, recovered, declared))
+                .flatMap(checked -> shortBodyGuard(bytes, checked, declared))
+                .map(ReactiveRequestBody::of);
+    }
+
+    /** A body shorter than declared, or empty when the length is not declared as {@code 0}. */
+    static boolean shortBody(int length, long declared) {
+        return declared != 0 && (length == 0 || (declared > 0 && length < declared));
+    }
+
+    /**
+     * Servlet parity: a body of known length that ended early (the container
+     * completed the request body short) is refused with {@code 400}, because
+     * the wire would rewrite {@code Content-Length} to the short size and Rust
+     * would see a complete-looking request. A rebuilt form body (a different
+     * array, see {@link ReactiveFormBodySupport#recoverConsumedBody}) is the
+     * legitimate short case and passes through.
+     */
+    static Mono<byte[]> shortBodyGuard(byte[] read, byte[] checked, long declared) {
+        if (checked == read && declared > 0 && read.length < declared) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "request body ended after " + read.length + " of the declared " + declared + " bytes"));
+        }
+        return Mono.just(checked);
+    }
+
+
+    /**
+     * Aggregate the request body without blocking: capped by {@code cap}
+     * ({@code > 0}, and never above {@link VesperaWireCodec#MAX_FRAME_BODY}),
+     * else by the single-array bound — 64 MiB for an unknown length (servlet
+     * parity). Exceeding the limit answers {@code 413}.
+     */
+    static Mono<byte[]> readBody(ServerHttpRequest request, long declared, long cap) {
+        return readBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
+    }
+
+    /**
+     * {@link #readBody(ServerHttpRequest, long, long)} with the frame bound as a
+     * parameter (tests pass a small one; production passes
+     * {@link VesperaWireCodec#MAX_FRAME_BODY}).
+     */
+    static Mono<byte[]> readBody(
+            ServerHttpRequest request, long declared, long cap, long frameBound) {
+        return readRequestBody(request, declared, cap, frameBound).map(ReactiveRequestBody::toBytes);
+    }
+
+    /** {@link #readBody(ServerHttpRequest, long, long)}, keeping the joined buffer (owned by the result). */
+    static Mono<ReactiveRequestBody> readRequestBody(ServerHttpRequest request, long declared, long cap) {
+        return readRequestBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
+    }
+
+    static Mono<ReactiveRequestBody> readRequestBody(
+            ServerHttpRequest request, long declared, long cap, long frameBound) {
+        if (declared == 0) {
+            return Mono.just(ReactiveRequestBody.EMPTY);
+        }
+        long limit = cap > 0
+                ? Math.min(cap, frameBound)
+                : (declared > 0 ? MAX_BUFFERED_BODY : MAX_FIXED_BODY);
+        return DataBufferUtils.join(request.getBody(), (int) limit)
+                .map(ReactiveRequestBody::of)
+                .defaultIfEmpty(ReactiveRequestBody.EMPTY)
+                .onErrorMap(DataBufferLimitException.class, tooLarge -> new ResponseStatusException(
+                        HttpStatusCode.valueOf(413), bodyTooLargeMessage(cap, limit)));
+    }
+
+    /**
+     * The {@code 413} reason: the configured cap, or — with
+     * {@code max-buffered-request-bytes=0} (unlimited) or a cap above the
+     * single-array bound — the built-in bound that applied instead (servlet
+     * parity), never a value the user did not set.
+     */
+    static String bodyTooLargeMessage(long cap, long limit) {
+        return cap > 0 && cap <= limit
+                ? "buffered request body exceeds vespera.bridge.max-buffered-request-bytes=" + cap
+                : "buffered request body exceeds the built-in " + limit
+                        + "-byte bound (vespera.bridge.max-buffered-request-bytes=" + cap + ")";
+    }
+
+    /**
+     * The {@code 413} for a declared length above the built-in single-array
+     * bound: names that bound and the cap as configured ({@code 0} or above
+     * the bound), never the bound as if it were the property's value
+     * (servlet parity, {@code VesperaProxyController.declaredAboveSingleArrayBound}).
+     */
+    static ResponseStatusException declaredAboveSingleArrayBound(long actualBytes, long cap) {
+        return new ResponseStatusException(
+                HttpStatusCode.valueOf(413),
+                "buffered request body reaches the built-in " + VesperaWireCodec.MAX_FRAME_BODY
+                        + "-byte single-array bound (vespera.bridge.max-buffered-request-bytes="
+                        + cap + "; actual " + actualBytes + " bytes)");
+    }
+
+    static ResponseStatusException payloadTooLarge(long actualBytes, long capBytes) {
+        // 413 as a raw code: CONTENT_TOO_LARGE / PAYLOAD_TOO_LARGE differ between Spring 6 and 7.
+        return new ResponseStatusException(
+                HttpStatusCode.valueOf(413),
+                "buffered request body exceeds vespera.bridge.max-buffered-request-bytes="
+                        + capBytes + " (actual " + actualBytes + " bytes)");
+    }
+
 }
