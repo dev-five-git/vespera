@@ -734,9 +734,9 @@ public final class VesperaRequest {
         return VesperaWireCodec.encodeRequest(appName, method, path, queryOrNull(), view, (int) length, view);
     }
 
-    private @Nullable String queryOrNull() {
-        // The codec takes a String: one copy of the builder per encode.
-        return query.length() == 0 ? null : query.toString();
+    private @Nullable CharSequence queryOrNull() {
+        // The codec escapes the builder's chars directly: no copy per encode.
+        return query.length() == 0 ? null : query;
     }
 
     private WireView wireView() {

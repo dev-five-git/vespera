@@ -128,7 +128,7 @@ final class VesperaWireCodec {
             String appName,
             String method,
             String path,
-            String query,
+            CharSequence query,
             HeaderSource headers,
         byte[] body) {
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
@@ -309,12 +309,12 @@ final class VesperaWireCodec {
     }
 
     /**
-     * {@link #encodeRequest(String, String, String, String, HeaderSource, byte[])}
+     * {@link #encodeRequest(String, String, String, CharSequence, HeaderSource, byte[])}
      * for a body of {@code bodyLength} bytes that {@code body} copies straight
      * into the wire array (e.g. from a pooled buffer), so no body-sized
      * {@code byte[]} is materialised first.
      */
-    static byte[] encodeRequest(String appName, String method, String path, String query,
+    static byte[] encodeRequest(String appName, String method, String path, CharSequence query,
             HeaderSource headers, int bodyLength, BodyWriter body) {
         BridgeInputChecks.requireRequest(method, path);
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
@@ -380,7 +380,7 @@ final class VesperaWireCodec {
      * for everything up to the path value.
      */
     private static void beginHeaderJson(ExposedByteArrayOutputStream buf, String method,
-            String path, String query) {
+            String path, CharSequence query) {
         Objects.requireNonNull(method, "method");
         Objects.requireNonNull(path, "path");
         byte[] prefix = switch (method) {
@@ -471,17 +471,17 @@ final class VesperaWireCodec {
      * instead of iterating a {@link Map}.
      */
     static ExposedByteArrayOutputStream fillHeaderJson(String appName, String method,
-            String path, String query, HeaderSource headers) {
+            String path, CharSequence query, HeaderSource headers) {
         return fillHeaderJson(null, appName, method, path, query, headers);
     }
 
     /**
-     * {@link #fillHeaderJson(String, String, String, String, HeaderSource)}
+     * {@link #fillHeaderJson(String, String, String, CharSequence, HeaderSource)}
      * into {@code state}'s encode buffer ({@code null}: look it up), for a
      * caller that already holds this thread's {@link BridgeThreadState}.
      */
     static ExposedByteArrayOutputStream fillHeaderJson(BridgeThreadState state, String appName,
-            String method, String path, String query, HeaderSource headers) {
+            String method, String path, CharSequence query, HeaderSource headers) {
         String normalizedAppName = normalizedAppName(appName);
         ExposedByteArrayOutputStream buf = state != null ? headerBuffer(state) : reusableHeaderBuffer();
         buf.filling = true;
@@ -790,15 +790,28 @@ final class VesperaWireCodec {
      * (axum routes on the path component, the query is preserved verbatim).
      */
     private static void writeCombinedPath(
-            ExposedByteArrayOutputStream out, String path, String query) {
-        if (query == null || query.isEmpty()) {
+            ExposedByteArrayOutputStream out, String path, CharSequence query) {
+        if (query == null || query.length() == 0) {
             writeJsonString(out, path);
             return;
         }
         out.put('"');
         writeJsonStringBody(out, path);
         out.put('?');
-        writeJsonStringBody(out, query);
+        if (query instanceof String q) {
+            writeJsonStringBody(out, q);
+        } else {
+            // A builder (VesperaRequest's query): escaped straight from its
+            // chars, no toString() copy per request.
+            for (int i = 0, n = query.length(); i < n; i++) {
+                char c = query.charAt(i);
+                if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+                    out.put(c);
+                } else {
+                    i = writeEscaped(out, query, i, c);
+                }
+            }
+        }
         out.put('"');
     }
 
@@ -844,7 +857,7 @@ final class VesperaWireCodec {
      * bytes of {@code c = s.charAt(i)} and return the index of the last char
      * consumed ({@code i + 1} for a surrogate pair, else {@code i}).
      */
-    private static int writeEscaped(ExposedByteArrayOutputStream out, String s, int i, char c) {
+    private static int writeEscaped(ExposedByteArrayOutputStream out, CharSequence s, int i, char c) {
         if (c < 0x20) {
             out.put('\\');
             switch (c) {
