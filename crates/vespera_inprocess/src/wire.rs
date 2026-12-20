@@ -716,6 +716,7 @@ pub fn split_wire_borrowed(input: &[u8]) -> Result<(&[u8], &[u8]), String> {
 /// A/B): any key order, unknown keys ignored, plain strings borrowed /
 /// escaped strings owned. Inside the value of an unknown key it is stricter
 /// (it validates UTF-8 and `\u` surrogate pairs, which `IgnoredAny` skips).
+#[cfg(any(test, feature = "bench-support"))]
 #[inline]
 pub fn parse_wire_header(header_json: &[u8]) -> Result<WireRequestHeader<'_>, String> {
     let mut header = WireRequestHeader::default();
@@ -723,7 +724,7 @@ pub fn parse_wire_header(header_json: &[u8]) -> Result<WireRequestHeader<'_>, St
     Ok(header)
 }
 
-/// [`parse_wire_header`] into a caller-owned `out` (a fresh
+/// Parse the wire request header (as described above) into a caller-owned `out` (a fresh
 /// [`WireRequestHeader::default`]), so the ~1 KB header is never copied
 /// through a return; `out` is partly filled on `Err` and must be discarded.
 #[inline]
