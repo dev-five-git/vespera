@@ -4,7 +4,9 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnNotWarDeployment;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWarDeployment;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -243,10 +245,31 @@ public class VesperaBridgeAutoConfiguration {
                 new ThreadPoolExecutor.AbortPolicy()));
     }
 
+    /**
+     * WAR deployment: the container's worker threads outlive this context
+     * (redeploys), so every request destroyed after the close starts clears
+     * its thread's buffers ({@code ServletRequestListener}).
+     */
     @Bean
+    @ConditionalOnWarDeployment
     @ConditionalOnMissingBean
     public VesperaBridgeThreadLocalCleanup vesperaBridgeThreadLocalCleanup() {
         return new VesperaBridgeThreadLocalCleanup();
+    }
+
+    /**
+     * Embedded server: its worker threads stop with this context, so no
+     * request listener (which would make Tomcat build listener events for
+     * every request and request attribute of the application); the close
+     * clears the closing thread and, through the proxy, the threads that
+     * finish a proxied request while the server drains.
+     */
+    @Bean
+    @ConditionalOnNotWarDeployment
+    @ConditionalOnMissingBean(VesperaBridgeThreadLocalCleanup.class)
+    static VesperaBridgeContextCloseCleanup vesperaBridgeContextCloseCleanup(
+            ObjectProvider<VesperaProxyController> proxies) {
+        return new VesperaBridgeContextCloseCleanup(proxies);
     }
 
     @Bean
