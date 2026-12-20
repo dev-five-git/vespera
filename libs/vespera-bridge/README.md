@@ -1411,6 +1411,19 @@ vespera.bridge:
 - **Several contexts in one JVM** (cached test contexts, a parent and a child context, a context closed with `@DirtiesContext`) share the one native runtime. Every context that applied `vespera.bridge.native.*` holds a lease on it, released when the context closes (the `vesperaBridgeNativeSettings` bean's destroy). The owning context's `shutdown-on-close=true` stop is deferred while another context is still open and runs when the last one closes, so a context that closes first never answers `503` to the contexts still running. Only the last close stops the runtime, with the owner's `shutdown-timeout`. The bean is `vesperaBridgeNativeSettings` (the separate `vesperaBridgeShutdown` bean no longer exists).
 - **Per-thread direct buffers on context close.** In a **WAR** deployment (the container's worker threads outlive the context) the autoconfigured `VesperaBridgeThreadLocalCleanup` request listener clears a worker's buffers as each request ends once the context closes, as before. On an **embedded** server (since 0.9.2) no `ServletRequestListener` is registered — with one, Tomcat builds a `ServletRequestEvent` per request and a `ServletRequestAttributeEvent` per request-attribute change for every request of the application — and the server's worker threads stop with the context anyway: the close clears the closing thread, and each **proxied** request finishing after the close clears its thread (other threads keep their buffers until the server's pool stops them). Declare a `VesperaBridgeThreadLocalCleanup` bean to get the listener on an embedded server too. `clear-threadlocals-after-request=true` is unchanged: its filter clears after every request in both deployments.
 
+## Release profile
+
+The `[profile.release]` in vespera's own workspace `Cargo.toml` (`lto = "fat"`, `codegen-units = 1`, `strip = "debuginfo"`) builds vespera's demo and benchmarks; Cargo applies a profile only from the workspace that builds the artifact, so it does **not** apply to your own cdylib. The published dispatch numbers are measured with those settings; add the same block to your crate's (or your workspace's) `Cargo.toml` to match them:
+
+```toml
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+```
+
+**Do not set `panic = "abort"`** in the profile that builds the cdylib. A handler panic is normally caught at the JNI boundary (`catch_unwind`) and answered as a `500` with `"panicked":"true"` metadata; with `panic = "abort"` there is no unwinding, so `catch_unwind` cannot run and any panic in a handler, extractor or middleware aborts the whole host process, the JVM included. The same applies to the C ABI (`ffi_app!`).
+
 ## Native library loading
 
 `VesperaBridge.init("crateName")` tries two paths in order:

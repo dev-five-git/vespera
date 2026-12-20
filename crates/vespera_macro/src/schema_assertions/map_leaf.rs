@@ -315,37 +315,66 @@ fn unrewritten_names(collector: &UseCollector, scopes: &[Vec<String>]) -> HashSe
 /// paths [`resolve_file_aliases`] gives them, the type parameters `params` shadowing a name
 /// of their own. The derive classifies a field by this type, as the stored derive text
 /// reads it.
+#[cfg(test)]
 pub(super) fn resolve_bare_leaf(
     ty: &Type,
     file: Option<&Path>,
     params: &[String],
     site: &DeriveSite,
 ) -> Type {
-    let collector = memoized_collector(file);
-    let mut resolved = ty.clone();
-    if let Some(scopes) = collector.scopes_of(site) {
-        for (bare, target) in bare_targets(&collector, &scopes) {
+    FieldResolver::new(file.map(Path::to_path_buf), params.to_vec(), site.clone()).resolve(ty)
+}
+
+/// The bare-name rewrites of one derive ([`bare_targets`] of its scopes in its file),
+/// applied to each field type it classifies. They depend only on the file and the
+/// derive's site, so they are worked out once per derive (on the first field that
+/// asks), not once per field.
+pub(super) struct FieldResolver {
+    file: Option<PathBuf>,
+    params: Vec<String>,
+    site: DeriveSite,
+    targets: std::cell::OnceCell<Vec<(String, syn::Path)>>,
+}
+
+impl FieldResolver {
+    fn new(file: Option<PathBuf>, params: Vec<String>, site: DeriveSite) -> Self {
+        Self {
+            file,
+            params,
+            site,
+            targets: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The resolver of the derive `site`, read from the call-site file and with the
+    /// derive's type parameters `generics` (the derive's own assertions use it).
+    pub(super) fn for_derive(generics: &HashSet<String>, site: &DeriveSite) -> Self {
+        Self::new(
+            proc_macro2::Span::call_site().local_file(),
+            generics.iter().cloned().collect(),
+            site.clone(),
+        )
+    }
+
+    /// `ty` with the derive's bare names rewritten (see [`resolve_bare_leaf`]).
+    pub(super) fn resolve(&self, ty: &Type) -> Type {
+        let targets = self.targets.get_or_init(|| {
+            let collector = memoized_collector(self.file.as_deref());
+            collector
+                .scopes_of(&self.site)
+                .map_or_else(Vec::new, |scopes| bare_targets(&collector, &scopes))
+        });
+        let mut resolved = ty.clone();
+        for (bare, target) in targets {
             let mut rewriter = bare_map::BareRewriter {
-                params,
-                bare: &bare,
-                target: &target,
+                params: &self.params,
+                bare,
+                target,
             };
             rewriter.visit_type_mut(&mut resolved);
         }
+        resolved
     }
-    resolved
-}
-
-/// [`resolve_bare_leaf`] for a field of the derive `site`, read from the call-site file and
-/// with the derive's type parameters `generics` (the derive's own assertions use it).
-pub(super) fn resolve_derive_field(
-    ty: &Type,
-    generics: &HashSet<String>,
-    site: &DeriveSite,
-) -> Type {
-    let file = proc_macro2::Span::call_site().local_file();
-    let params: Vec<String> = generics.iter().cloned().collect();
-    resolve_bare_leaf(ty, file.as_deref(), &params, site)
 }
 
 /// Replaces the aliased root of every type path (see [`resolve_file_aliases`]).

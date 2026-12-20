@@ -31,6 +31,7 @@ fn local() -> Stash {
     Stash {
         next: 1,
         entries: BTreeMap::new(),
+        expiry: BTreeSet::new(),
         held: 0,
         checked_out: 0,
         checked_out_bytes: 0,
@@ -106,7 +107,7 @@ fn stash_handle_protocol_and_eviction() {
         .expect("monotonic clock far enough from its origin");
     let expired = put(None, pending());
     let live = put(None, pending());
-    lock_stash().entries.get_mut(&expired).expect("stashed").0 = stale;
+    lock_stash().backdate(expired, stale);
     assert!(stash_take(live).is_some());
     assert!(
         lock_stash().entries.is_empty(),
@@ -291,7 +292,7 @@ fn expired_entries_make_room_under_the_ceiling() {
     let old = stash
         .put(None, now, pending(), caps, &mut evicted)
         .expect("room");
-    stash.entries.get_mut(&old).expect("stashed").0 = stale;
+    stash.backdate(old, stale);
     let fresh = stash
         .put(None, now, pending(), caps, &mut evicted)
         .expect("the expired entry was swept, so there is room");
@@ -436,4 +437,154 @@ fn resumable_dispatch_never_reruns_a_handler() {
         direct_complete_code(wire.len())
     );
     assert_eq!(fits, wire);
+}
+
+/// A `Full` (exact-length) body overflows `out` before a single frame is
+/// read, so the response holds its whole body while `held_bytes` reports
+/// only the header.  The stash counts it at its full size: a second one is
+/// refused under a byte ceiling the header-only count would have admitted
+/// thousands of times over.
+#[test]
+fn an_unread_exact_length_body_counts_at_its_full_size() {
+    const APP: &str = "stash_accounting_test";
+    const BODY: usize = 1024 * 1024;
+    vespera_inprocess::register_app_named(APP, || {
+        vespera_inprocess::Router::new()
+            .route("/full", axum::routing::get(|| async { "x".repeat(BODY) }))
+    });
+    let full = || {
+        let header = format!(r#"{{"v":1,"method":"GET","path":"/full","app":"{APP}"}}"#);
+        let mut request = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+        request.extend_from_slice(header.as_bytes());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut out = vec![0u8; 1024];
+        match rt.block_on(vespera_inprocess::dispatch_into_async_borrowed_resumable(
+            &request, &mut out,
+        )) {
+            ResumableDirectWrite::Overflow(pending) => pending,
+            ResumableDirectWrite::Complete(_) => panic!("a 1 MiB body overflows 1 KiB"),
+        }
+    };
+
+    let pending = full();
+    assert!(pending.is_exact());
+    assert!(
+        pending.held_bytes() < 4096,
+        "the body is not read: only the header is held ({} bytes)",
+        pending.held_bytes()
+    );
+    assert!(pending.required_bytes() > BODY);
+    assert_eq!(stash_cost(&pending), pending.required_bytes());
+
+    // Under a 1.5 MiB ceiling one fits, the second is refused (`503`).
+    let mut stash = local();
+    let now = Instant::now();
+    let caps = limits(usize::MAX, BODY + BODY / 2);
+    let mut evicted = Vec::new();
+    stash
+        .put(None, now, pending, caps, &mut evicted)
+        .expect("room for one");
+    assert!(stash.held > BODY);
+    let (refusal, _refused) = stash
+        .put(None, now, full(), caps, &mut evicted)
+        .expect_err("the full-size count reaches the ceiling");
+    assert_eq!(refusal, Refusal::Full);
+
+    // A body of unknown length still counts what it holds in memory.
+    let unknown = pending_of_unknown_length();
+    assert!(!unknown.is_exact());
+    assert_eq!(stash_cost(&unknown), unknown.held_bytes());
+}
+
+/// A streamed (chunked, unknown-length) response that overflows a 1 KiB
+/// `out`.
+fn pending_of_unknown_length() -> PendingDirectResponse {
+    const APP: &str = "stash_accounting_stream_test";
+    vespera_inprocess::register_app_named(APP, || {
+        vespera_inprocess::Router::new().route(
+            "/stream",
+            axum::routing::get(|| async {
+                let chunks = (0..4).map(|_| Ok::<_, std::io::Error>(vec![b'y'; 1024]));
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        )
+    });
+    let header = format!(r#"{{"v":1,"method":"GET","path":"/stream","app":"{APP}"}}"#);
+    let mut request = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+    request.extend_from_slice(header.as_bytes());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut out = vec![0u8; 1024];
+    match rt.block_on(vespera_inprocess::dispatch_into_async_borrowed_resumable(
+        &request, &mut out,
+    )) {
+        ResumableDirectWrite::Overflow(pending) => pending,
+        ResumableDirectWrite::Complete(_) => panic!("4 KiB overflows 1 KiB"),
+    }
+}
+
+/// The sweep pops only the expired prefix of the time-ordered index, also
+/// when token order and timestamp order disagree (a re-stashed entry keeps
+/// its old token with a fresh timestamp), and the index stays in step with
+/// the entries through removals, check-outs and re-puts.
+#[test]
+fn sweep_pops_only_the_expired_prefix_in_timestamp_order() {
+    let mut stash = local();
+    let now = Instant::now();
+    let caps = limits(usize::MAX, usize::MAX);
+    let mut evicted = Vec::new();
+    let old = |secs: u64| {
+        now.checked_sub(STASH_TTL + Duration::from_secs(secs))
+            .expect("monotonic clock far enough from its origin")
+    };
+    let tokens: Vec<u64> = (0..5)
+        .map(|_| {
+            stash
+                .put(None, now, pending(), caps, &mut evicted)
+                .expect("room")
+        })
+        .collect();
+    // Token order: t0 < t1 < … ; timestamp order: t3, t1 expired (t3 the
+    // oldest), the rest live — a re-stash would produce exactly this shape.
+    stash.backdate(tokens[3], old(20));
+    stash.backdate(tokens[1], old(10));
+    assert_eq!(stash.expiry.len(), 5);
+
+    stash.sweep(now, &mut evicted);
+    assert_eq!(evicted.len(), 2, "exactly the two expired entries left");
+    assert!(!stash.entries.contains_key(&tokens[1]));
+    assert!(!stash.entries.contains_key(&tokens[3]));
+    for live in [tokens[0], tokens[2], tokens[4]] {
+        assert!(stash.entries.contains_key(&live), "a live entry was swept");
+    }
+    assert_eq!(stash.expiry.len(), 3, "the index follows the entries");
+
+    // Removal, check-out and re-put keep the index in step.
+    assert!(stash.remove(tokens[0]).is_some());
+    let (taken, bytes) = stash.check_out(tokens[2]).expect("stashed");
+    assert_eq!(stash.expiry.len(), 1);
+    drop(taken);
+    stash
+        .put(Some(tokens[2]), now, pending(), caps, &mut evicted)
+        .expect("re-put");
+    stash.release_checkout(bytes);
+    assert_eq!(stash.expiry.len(), 2);
+    assert_eq!(stash.entries.len(), 2);
+    let indexed: Vec<u64> = stash.expiry.iter().map(|&(_, token)| token).collect();
+    let mut keys: Vec<u64> = stash.entries.keys().copied().collect();
+    let mut sorted = indexed.clone();
+    sorted.sort_unstable();
+    keys.sort_unstable();
+    assert_eq!(sorted, keys);
+
+    // A sweep with nothing expired touches nothing.
+    let before = evicted.len();
+    stash.sweep(now, &mut evicted);
+    assert_eq!(evicted.len(), before);
+    assert_eq!(stash.drain().len(), 2);
+    assert!(stash.expiry.is_empty());
+    assert_eq!(stash.held, 0);
 }

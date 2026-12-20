@@ -208,15 +208,12 @@ fn stream_abort_messages_match_the_java_contract() {
 fn a_refused_segment_is_not_counted_as_delivered() {
     use crate::streaming_closures::write_segments;
 
-    let reached = AtomicBool::new(false);
-    let result = write_segments(b"chunk", 4, &reached, |_| {
+    let reached = std::cell::Cell::new(false);
+    let result = write_segments(b"chunk", 4, Some(&reached), |_| {
         Err(jni::errors::Error::JavaException)
     });
     assert!(result.is_err());
-    assert!(
-        !reached.load(Ordering::Acquire),
-        "a refused segment reached nothing"
-    );
+    assert!(!reached.get(), "a refused segment reached nothing");
 }
 
 /// Regression for the round-25 `record_delivery` bug: a chunk split into
@@ -229,9 +226,9 @@ fn a_second_segment_failure_after_an_accepted_segment_aborts() {
     use crate::streaming_closures::write_segments;
     use vespera_inprocess::StreamOutcome;
 
-    let reached = AtomicBool::new(false);
+    let reached = std::cell::Cell::new(false);
     let mut attempts = 0;
-    let result = write_segments(b"0123456789", 4, &reached, |_| {
+    let result = write_segments(b"0123456789", 4, Some(&reached), |_| {
         attempts += 1;
         if attempts == 2 {
             Err(jni::errors::Error::JavaException)
@@ -244,7 +241,7 @@ fn a_second_segment_failure_after_an_accepted_segment_aborts() {
         attempts, 2,
         "segments after the failed write are not attempted"
     );
-    let delivered = reached.load(Ordering::Acquire);
+    let delivered = reached.get();
     assert!(delivered, "the first segment reached Java");
     assert!(super::stream_aborts(StreamOutcome::SinkStopped, delivered));
 }
