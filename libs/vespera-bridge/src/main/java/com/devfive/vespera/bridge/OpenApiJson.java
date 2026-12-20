@@ -314,13 +314,26 @@ final class OpenApiJson {
             }
             int value = 0;
             for (int i = 0; i < 4; i++) {
-                int digit = Character.digit(text.charAt(pos++), 16);
+                // ASCII hex only (RFC 8259 HEXDIG): Character.digit would also take
+                // fullwidth, Arabic-Indic, Devanagari, ... digits.
+                int digit = hexDigit(text.charAt(pos++));
                 if (digit < 0) {
                     throw error("invalid \\u escape");
                 }
                 value = value << 4 | digit;
             }
             return (char) value;
+        }
+
+        /** The value of an ASCII hex digit, or {@code -1}. */
+        private static int hexDigit(char c) {
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+            if (c >= 'a' && c <= 'f') {
+                return c - 'a' + 10;
+            }
+            return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
         }
 
         private BigDecimal number() {

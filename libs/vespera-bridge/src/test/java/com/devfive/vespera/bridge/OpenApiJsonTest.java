@@ -87,6 +87,16 @@ class OpenApiJsonTest {
     }
 
     @Test
+    void unicodeEscapesTakeOnlyAsciiHexDigits() {
+        assertEquals("\u00ff\u00ab", OpenApiJson.parse("\"\\u00ff\\u00AB\""));
+        // Character.digit(c, 16) accepts all of these; RFC 8259 HEXDIG is ASCII only.
+        for (String digit : List.of("\uFF11", "\uFF21", "\uFF41", "\u0661", "\u06F1", "\u0967")) {
+            String bad = "\"\\u004" + digit + "\"";
+            assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse(bad), bad);
+        }
+    }
+
+    @Test
     void nestingIsBoundedInsteadOfOverflowingTheStack() {
         String ok = "[".repeat(OpenApiJson.MAX_DEPTH) + "]".repeat(OpenApiJson.MAX_DEPTH);
         assertEquals(ok, OpenApiJson.write(OpenApiJson.parse(ok)));
