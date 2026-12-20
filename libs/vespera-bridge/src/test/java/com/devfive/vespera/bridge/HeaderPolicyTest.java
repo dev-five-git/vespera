@@ -66,9 +66,9 @@ class HeaderPolicyTest {
         assertEquals("upstream.example", response.getHeader("Host"));
         assertEquals(List.of("a=1", "b=2"), response.getHeaders("Set-Cookie"));
 
-        HeaderPolicy.HeaderPair pair = accumulator.headers.get(0);
-        assertEquals("Connection", pair.name());
-        assertEquals(" X-Debug , x-secret", pair.value());
+        assertEquals(9, accumulator.size(), "content-length is parsed, not stored");
+        assertEquals("Connection", accumulator.name(0));
+        assertEquals(" X-Debug , x-secret", accumulator.value(0));
         assertTrue(HeaderPolicy.isConnectionNominatedHeader("X-DEBUG", accumulator.connectionTokens));
         assertFalse(HeaderPolicy.isConnectionNominatedHeader("X-Other", accumulator.connectionTokens));
         assertFalse(HeaderPolicy.isConnectionNominatedHeader("X-Debug", null));

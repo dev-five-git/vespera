@@ -1,0 +1,230 @@
+package com.devfive.vespera.bridge;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletResponse;
+
+/**
+ * Per-thread retention (grow / decay / floors) of the {@link BridgeThreadState}
+ * buffers, and the allocation-lean wire-path pieces: parsed
+ * {@code content-length}, shared common values, the response's adopted header
+ * record and the bridge's self-cancelling async future.
+ */
+class WirePathRetentionTest {
+
+    @Test
+    void decayKeepsFloorsShrinksAfterEightQuarterUsesAndRoundsToTwiceTheHighWater() {
+        BridgeThreadState.Decay decay = new BridgeThreadState.Decay();
+        // At or below the floor nothing ever changes.
+        for (int i = 0; i < 20; i++) {
+            assertEquals(1024, decay.observe(1024, 1, 1024, Integer.MAX_VALUE));
+        }
+        // Seven small uses keep a grown buffer, the eighth shrinks it.
+        for (int i = 0; i < 7; i++) {
+            assertEquals(64 * 1024, decay.observe(64 * 1024, 3000, 1024, Integer.MAX_VALUE));
+        }
+        assertEquals(8 * 1024, decay.observe(64 * 1024, 100, 1024, Integer.MAX_VALUE), "2 x 3000 -> 8 KiB");
+        // A use above a quarter restarts the streak.
+        for (int i = 0; i < 7; i++) {
+            decay.observe(64 * 1024, 1, 1024, Integer.MAX_VALUE);
+        }
+        assertEquals(64 * 1024, decay.observe(64 * 1024, 20_000, 1024, Integer.MAX_VALUE));
+        assertEquals(64 * 1024, decay.observe(64 * 1024, 1, 1024, Integer.MAX_VALUE));
+        // Above the retain cap, uses up to the cap count as small, and the
+        // shrink never ends above the cap.
+        BridgeThreadState.Decay retained = new BridgeThreadState.Decay();
+        int result = 0;
+        for (int i = 0; i < 8; i++) {
+            result = retained.observe(8 << 20, 3 << 20, 16 * 1024, 4 << 20);
+        }
+        assertEquals(4 << 20, result);
+        assertEquals(1 << 30, BridgeThreadState.Decay.powerOfTwoAtLeast(Long.MAX_VALUE));
+        assertEquals(1, BridgeThreadState.Decay.powerOfTwoAtLeast(0));
+    }
+
+    @Test
+    void encodeBufferGrowsThenDecaysBackOnThePlatformThread() {
+        BridgeThreadState.clear();
+        StringBuilder big = new StringBuilder();
+        while (big.length() < 6000) {
+            big.append("cookie-value-");
+        }
+        Map<String, String> large = Map.of("cookie", big.toString());
+        byte[] wire = VesperaWireCodec.encodeRequest(null, "GET", "/a", null, large, null);
+        assertTrue(wire.length > 6000);
+        assertEquals(8 * 1024, VesperaWireCodec.currentHeaderBufferCapacityForTest(), "grown to hold it");
+        for (int i = 0; i < BridgeThreadState.DECAY_DISPATCHES; i++) {
+            VesperaWireCodec.encodeRequest(null, "GET", "/a", null, Map.of("accept", "*/*"), null);
+        }
+        assertEquals(256, VesperaWireCodec.currentHeaderBufferCapacityForTest(), "back to the floor");
+    }
+
+    @Test
+    void responseHeaderScratchIsReusedAndReentrantParsesGetTheirOwn() {
+        BridgeThreadState.clear();
+        BridgeThreadState state = BridgeThreadState.current();
+        byte[] first = state.acquireScratch(100, WireHeaderStringSupport.SCRATCH_FLOOR);
+        assertEquals(WireHeaderStringSupport.SCRATCH_FLOOR, first.length);
+        byte[] nested = state.acquireScratch(100, WireHeaderStringSupport.SCRATCH_FLOOR);
+        assertNotSame(first, nested, "in use: a fresh one");
+        state.releaseScratch(nested, 100, WireHeaderStringSupport.SCRATCH_FLOOR);
+        assertTrue(state.scratchInUse, "a foreign release keeps the outer parse's claim");
+        state.releaseScratch(first, 100, WireHeaderStringSupport.SCRATCH_FLOOR);
+        assertSame(first, state.acquireScratch(10, WireHeaderStringSupport.SCRATCH_FLOOR));
+        state.releaseScratch(first, 10, WireHeaderStringSupport.SCRATCH_FLOOR);
+        BridgeThreadState.clear();
+    }
+
+    @Test
+    void directHeaderParseThroughTheScratchMatchesTheInPlaceParse() {
+        byte[] header = ("{\"v\":1,\"status\":201,\"headers\":{\"content-type\":\"application/json\","
+                + "\"content-length\":\" 42 \",\"x-a\":\"caf\\u00e9\",\"set-cookie\":[\"a=1\",\"b=2\"],"
+                + "\"connection\":\"X-Hop\",\"x-hop\":\"drop\"},\"metadata\":{\"panicked\":\"true\"}}")
+                .getBytes(StandardCharsets.UTF_8);
+        ByteBuffer wire = ByteBuffer.allocateDirect(4 + header.length + 3);
+        wire.putInt(header.length).put(header).put(new byte[] {1, 2, 3}).flip();
+
+        MockHttpServletResponse viaScratch = new MockHttpServletResponse();
+        BridgeThreadState.clear();
+        int body = WireResponseWriter.applyDirectHeaderAndPositionBody(
+                wire.duplicate(), viaScratch, "GET", BridgeThreadState.current());
+        MockHttpServletResponse inPlace = new MockHttpServletResponse();
+        int bodyInPlace = WireResponseWriter.applyDirectHeaderAndPositionBody(
+                wire.duplicate(), inPlace, "GET", null);
+
+        assertEquals(3, body);
+        assertEquals(bodyInPlace, body);
+        assertEquals(201, viaScratch.getStatus());
+        assertEquals(inPlace.getHeaderNames(), viaScratch.getHeaderNames());
+        for (String name : inPlace.getHeaderNames()) {
+            assertEquals(inPlace.getHeaders(name), viaScratch.getHeaders(name), name);
+        }
+        assertFalse(viaScratch.containsHeader("x-hop"));
+        assertEquals("café", viaScratch.getHeader("x-a"));
+        assertEquals(List.of("a=1", "b=2"), viaScratch.getHeaders("set-cookie"));
+        assertEquals(3L, viaScratch.getContentLengthLong(), "proxy-owned length");
+        assertFalse(BridgeThreadState.current().scratchInUse);
+    }
+
+    @Test
+    void contentLengthIsParsedFromTheBytesWithStringSemantics() {
+        String[] values = {"0", "42", " 7\t", "", " ", "-1", "1 2", "999999999999999999", "9999999999999999999",
+            "4\\u0032"};
+        long[] expected = {0, 42, 7, -1, -1, -1, -1, 999999999999999999L, -1, 42};
+        for (int i = 0; i < values.length; i++) {
+            String json = "{\"status\":200,\"headers\":{\"content-length\":\"" + values[i] + "\"}}";
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
+            WireHeaderReader.apply(bytes, 0, bytes.length, acc);
+            assertEquals(Math.max(-1, expected[i]), acc.declaredContentLength(), values[i]);
+            assertEquals(0, acc.size(), "never stored: " + values[i]);
+            HeaderPolicy.ResponseHeaderAccumulator viaString = new HeaderPolicy.ResponseHeaderAccumulator();
+            viaString.accept("content-length", values[i].replace("\\u0032", "2"));
+            assertEquals(viaString.declaredContentLength(), acc.declaredContentLength(), values[i]);
+        }
+        // Repeated values: equal ones agree, conflicting ones are dropped.
+        byte[] repeated = "{\"headers\":{\"content-length\":[\"5\",\"5\"]}}".getBytes(StandardCharsets.UTF_8);
+        HeaderPolicy.ResponseHeaderAccumulator same = new HeaderPolicy.ResponseHeaderAccumulator();
+        WireHeaderReader.apply(repeated, 0, repeated.length, same);
+        assertEquals(5, same.declaredContentLength());
+        byte[] conflict = "{\"headers\":{\"content-length\":[\"5\",\"6\"]}}".getBytes(StandardCharsets.UTF_8);
+        HeaderPolicy.ResponseHeaderAccumulator differ = new HeaderPolicy.ResponseHeaderAccumulator();
+        WireHeaderReader.apply(conflict, 0, conflict.length, differ);
+        assertEquals(-1, differ.declaredContentLength());
+        // A plain BiConsumer still receives the String.
+        List<String> seen = new ArrayList<>();
+        WireHeaderReader.apply(repeated, 0, repeated.length, (k, v) -> seen.add(k + "=" + v));
+        assertEquals(List.of("content-length=5", "content-length=5"), seen);
+    }
+
+    @Test
+    void commonValueRowsHoldOnlyTheirLength() {
+        String[][] rows = WireHeaderStringSupport.commonValuesByLength();
+        for (int len = 0; len < rows.length; len++) {
+            if (rows[len] != null) {
+                for (String value : rows[len]) {
+                    assertEquals(len, value.length(), value);
+                    byte[] bytes = value.getBytes(StandardCharsets.US_ASCII);
+                    assertSame(value, WireHeaderStringSupport.commonValue(bytes, 0, bytes.length));
+                    assertSame(value, WireHeaderStringSupport.commonValue(ByteBuffer.wrap(bytes), 0, bytes.length));
+                }
+            }
+        }
+        byte[] miss = "application/jsoN".getBytes(StandardCharsets.US_ASCII);
+        assertEquals(null, WireHeaderStringSupport.commonValue(miss, 0, miss.length));
+        assertEquals(null, WireHeaderStringSupport.commonValue(new byte[40], 0, 40));
+    }
+
+    @Test
+    void proxyResponseAdoptsTheAccumulatorAndStillResetsOnlyWhatItWrote() {
+        MockHttpServletResponse servlet = new MockHttpServletResponse();
+        servlet.addHeader("X-Filter", "kept");
+        servlet.addHeader("X-Shared", "filter");
+        ProxyServletResponse response = new ProxyServletResponse(servlet, null, null);
+        HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
+        acc.accept("transfer-encoding", "chunked");
+        for (int i = 0; i < 10; i++) {
+            acc.accept("x-rust-" + i, "v" + i);
+        }
+        acc.accept("x-shared", "rust");
+        HeaderPolicy.addServletResponseHeaders(response, acc);
+        response.addHeader("X-Late", "after");
+
+        assertEquals("v9", servlet.getHeader("x-rust-9"));
+        assertEquals(List.of("filter", "rust"), servlet.getHeaders("X-Shared"));
+        response.resetProxyOutput();
+        assertEquals("kept", servlet.getHeader("X-Filter"));
+        assertEquals(List.of("filter"), servlet.getHeaders("X-Shared"));
+        assertFalse(servlet.containsHeader("x-rust-0"));
+        assertFalse(servlet.containsHeader("X-Late"));
+    }
+
+    @Test
+    void bridgeFutureCancelsItsTaskWithoutADependentStage() throws Exception {
+        List<Long> cancelled = new CopyOnWriteArrayList<>();
+        AsyncDispatch.CancellingFuture future = new AsyncDispatch.CancellingFuture(cancelled::add);
+        future.cancel(true); // before link: nothing to cancel yet
+        assertTrue(cancelled.isEmpty());
+        future.link(7);
+        assertEquals(List.of(7L), cancelled, "failed before link: cancelled on link");
+
+        AsyncDispatch.CancellingFuture linked = new AsyncDispatch.CancellingFuture(cancelled::add);
+        linked.link(8);
+        assertEquals(0, linked.getNumberOfDependents());
+        linked.orTimeout(1, TimeUnit.MILLISECONDS);
+        assertThrows(Exception.class, linked::join);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!cancelled.contains(8L) && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertEquals(List.of(7L, 8L), cancelled);
+
+        AsyncDispatch.CancellingFuture ok = new AsyncDispatch.CancellingFuture(cancelled::add);
+        ok.link(9);
+        ok.complete(new byte[0]);
+        assertFalse(ok.cancel(true));
+        assertFalse(ok.completeExceptionally(new CancellationException()));
+        AsyncDispatch.CancellingFuture unspawned = new AsyncDispatch.CancellingFuture(cancelled::add);
+        unspawned.link(0);
+        unspawned.cancel(true);
+        assertEquals(List.of(7L, 8L), cancelled);
+        CompletableFuture<byte[]> dependent = ok.thenApply(b -> b);
+        assertFalse(dependent instanceof AsyncDispatch.CancellingFuture);
+    }
+}
