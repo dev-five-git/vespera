@@ -51,6 +51,7 @@ use std::{
     any::Any,
     collections::BTreeMap,
     future::{Future, poll_fn},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, Once, PoisonError,
@@ -495,9 +496,10 @@ impl Controller {
         done
     }
 
-    /// Spawn one supervised run of `job`: the job runs in its own task, and
-    /// a supervisor awaits it so a panic is logged instead of vanishing with
-    /// a dropped `JoinHandle`.  The returned handle finishes with the run.
+    /// Spawn one supervised run of `job`: the job runs in its own task under
+    /// [`run_catching_panics`], so a panic is logged (from that same task, no
+    /// supervisor task) instead of vanishing with a dropped `JoinHandle`.
+    /// The returned handle finishes with the run.
     ///
     /// Returns `None` without running anything once shutdown was requested.
     /// The run is counted in flight *before* the stop flag is checked: a
@@ -514,20 +516,19 @@ impl Controller {
             return None;
         }
         // `run` is called inside the spawned task: a hand-built `CronJob`'s
-        // fn may panic before it returns its future, and that panic must
-        // reach the supervisor too instead of ending this job's scheduler.
+        // fn may panic before it returns its future, and that panic must be
+        // caught and logged too instead of ending this job's scheduler.
         let run_fn = job.run;
         let running = Running::enter(active);
-        let run = tokio::spawn(async move {
-            let _running = running;
-            run_fn().await;
-        });
-        let supervisor = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
+            // Released after the run (and its `Running`) is gone, like the
+            // supervisor task that used to hold it.
             let _in_flight = in_flight;
-            if let Err(error) = run.await
-                && error.is_panic()
-            {
-                let payload = error.into_panic();
+            let run = async move {
+                let _running = running;
+                run_fn().await;
+            };
+            if let Err(payload) = run_catching_panics(run).await {
                 cron_diag!(
                     error,
                     "cron job `{}` panicked: {}",
@@ -536,8 +537,33 @@ impl Controller {
                 );
             }
         });
-        Some(supervisor)
+        Some(task)
     }
+}
+
+/// Poll `run` to completion with its panics caught in the calling task:
+/// `Err(payload)` when a poll of it (or its drop) panicked.  `run` is dropped
+/// as soon as it finishes or unwinds, so what it holds (the run's
+/// [`Running`]) is released before the caller reports — the order a spawned
+/// task gave when Tokio dropped it after the panic.  One task per run instead
+/// of a run task plus a supervisor task.
+async fn run_catching_panics<F: Future<Output = ()>>(run: F) -> Result<(), Box<dyn Any + Send>> {
+    let mut run = pin!(Some(run));
+    poll_fn(|cx| {
+        let polled = catch_unwind(AssertUnwindSafe(|| {
+            run.as_mut()
+                .as_pin_mut()
+                .expect("polled after completion")
+                .poll(cx)
+        }));
+        if matches!(polled, Ok(Poll::Pending)) {
+            return Poll::Pending;
+        }
+        // Dropping the finished (or unwound) run may panic too.
+        let dropped = catch_unwind(AssertUnwindSafe(|| run.set(None)));
+        Poll::Ready(polled.map(drop).and(dropped))
+    })
+    .await
 }
 
 /// Counts one in-flight run; dropping it (run finished, or its task was

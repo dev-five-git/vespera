@@ -29,7 +29,7 @@
 
 use std::borrow::Cow;
 
-use super::{CowPairs, WirePrincipal, WireRequestHeader};
+use super::{HeaderPairs, WireRequestHeader};
 
 /// Parser for the optional `principal` object (split out to keep this file
 /// under the size cap; it extends [`Parser`] with `impl` blocks).
@@ -56,18 +56,6 @@ const _: () = assert!(
     INLINE_SKIP_DEPTH.is_multiple_of(64),
     "INLINE_SKIP_DEPTH must be a multiple of 64 to size the u64 inline bitset without silent truncation"
 );
-
-/// Initial capacity for the request-header `(name, value)` pair `Vec`.
-///
-/// Sized for a realistic browser / reverse-proxy / API request header set
-/// (host, user-agent, accept*, content-type, authorization, cookie,
-/// forwarded / trace headers, cache-control, ...) so the common case fills
-/// without a single reallocation.  The previous capacity of `8` reallocated
-/// once at the 9th header — the exact realloc the 16-header
-/// `tests/alloc_budget.rs` Case C documented.  A small request transiently
-/// over-reserves a few hundred bytes (same alloc *count*); removing the
-/// realloc on the larger, common request shape is the priority (speed first).
-const TYPICAL_HEADER_CAP: usize = 16;
 
 /// Hard cap on the number of request headers accepted in one wire header.
 ///
@@ -103,18 +91,25 @@ const _: () = assert!(
 /// inlined literals, so the wire 400 error body remains the same.
 const V_OUT_OF_RANGE_MSG: &str = "`v` out of range for u8";
 
-/// Parse the request wire header, borrowing every plain string straight
-/// from `input`.  Returns a bare error message; the caller
-/// ([`super::parse_wire_header`]) adds the `wire header JSON parse
-/// error:` prefix to match the previous `serde_json` shape.
-pub(super) fn parse(input: &[u8]) -> Result<WireRequestHeader<'_>, String> {
+/// Parse the request wire header into `out` (a fresh
+/// [`WireRequestHeader::default`]), borrowing every plain string straight
+/// from `input`.  Filling the caller's slot in place keeps the header — about
+/// 1 KB with its inline header slots — from being copied through every
+/// return.  Returns a bare error message (`out` is then partly filled and
+/// must be discarded); the caller ([`super::parse_wire_header_into`]) adds
+/// the `wire header JSON parse error:` prefix to match the previous
+/// `serde_json` shape.
+pub(super) fn parse_into<'a>(
+    input: &'a [u8],
+    out: &mut WireRequestHeader<'a>,
+) -> Result<(), String> {
     let mut parser = Parser { input, pos: 0 };
-    let header = parser.parse_header()?;
+    parser.parse_header(out)?;
     parser.skip_ws();
     if parser.pos != parser.input.len() {
         return Err("trailing characters after wire header object".to_owned());
     }
-    Ok(header)
+    Ok(())
 }
 
 /// An optional string-or-null header field plus whether it was seen
@@ -131,7 +126,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn parse_header(&mut self) -> Result<WireRequestHeader<'a>, String> {
+    fn parse_header(&mut self, out: &mut WireRequestHeader<'a>) -> Result<(), String> {
         self.expect(b'{')?;
 
         let mut v_val: u8 = 0;
@@ -140,12 +135,11 @@ impl<'a> Parser<'a> {
         let mut path: Option<Cow<'a, str>> = None;
         let mut query: Cow<'a, str> = Cow::Borrowed("");
         let mut query_seen = false;
-        let mut headers: CowPairs<'a> = Vec::new();
         let mut headers_seen = false;
         let mut app = OptField::default();
         let mut remote_addr = OptField::default();
         let mut scheme = OptField::default();
-        let mut principal: Option<WirePrincipal<'a>> = None;
+        let mut principal: Option<crate::Principal> = None;
         let mut principal_seen = false;
 
         self.skip_ws();
@@ -190,7 +184,7 @@ impl<'a> Parser<'a> {
                         if headers_seen {
                             return Err("duplicate field `headers`".to_owned());
                         }
-                        headers = self.read_headers()?;
+                        self.read_headers(&mut out.headers)?;
                         headers_seen = true;
                     }
                     "app" => self.read_opt_string_once(&mut app, "app")?,
@@ -223,37 +217,33 @@ impl<'a> Parser<'a> {
 
         let method = method.ok_or_else(|| "missing field `method`".to_owned())?;
         let path = path.ok_or_else(|| "missing field `path`".to_owned())?;
-        Ok(WireRequestHeader {
-            v: v_val,
-            method,
-            path,
-            query,
-            headers,
-            app: app.value,
-            remote_addr: remote_addr.value,
-            scheme: scheme.value,
-            principal,
-        })
+        // Every field is written in place: the header (its inline header
+        // slots included) is never moved out of the caller's slot.
+        out.v = v_val;
+        out.method = method;
+        out.path = path;
+        out.query = query;
+        out.app = app.value;
+        out.remote_addr = remote_addr.value;
+        out.scheme = scheme.value;
+        out.principal = principal;
+        Ok(())
     }
 
-    /// Parse a JSON object of `string -> string` into a flat `Vec` of
+    /// Parse a JSON object of `string -> string` into a flat list of
     /// `(name, value)` pairs, each borrowing from the input where
     /// possible.  Repeated names are preserved (matching the previous
     /// `de_cow_pairs` `Vec` behaviour — no dedup).
-    fn read_headers(&mut self) -> Result<CowPairs<'a>, String> {
+    fn read_headers(&mut self, out: &mut HeaderPairs<'a>) -> Result<(), String> {
         self.expect(b'{')?;
         self.skip_ws();
         if self.cur() == Some(b'}') {
-            // Zero-allocation fast path for the common bodyless /
-            // headerless request — no capacity is reserved for `{}`.
+            // Empty object (the common headerless request).
             self.pos += 1;
-            return Ok(Vec::new());
+            return Ok(());
         }
-        // Pre-reserve for a typical request's header count so the pushes
-        // don't trigger the Vec's early doubling reallocations (the previous
-        // `Vec::new()` reallocated at 1, 2, 4, 8, ...).  See
-        // [`TYPICAL_HEADER_CAP`] for the chosen size and rationale.
-        let mut out: CowPairs<'a> = Vec::with_capacity(TYPICAL_HEADER_CAP);
+        // The first `INLINE_HEADERS` pairs fill `out`'s inline slots: no
+        // allocation for a typical request (see `HeaderPairs`).
         loop {
             let name = self.read_string()?;
             self.expect(b':')?;
@@ -274,7 +264,7 @@ impl<'a> Parser<'a> {
                 _ => return Err("expected ',' or '}' in headers object".to_owned()),
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Read an optional string field into `slot`, rejecting a duplicate

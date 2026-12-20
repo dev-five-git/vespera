@@ -336,7 +336,7 @@ fn emit_rule_blocks(
                     (#min, #max),
                 )
             {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
             }
         });
     }
@@ -352,7 +352,7 @@ fn emit_rule_blocks(
                     (#min, #max),
                 )
             {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
             }
         });
     }
@@ -391,7 +391,7 @@ fn emit_rule_blocks(
                     (#min_expr, #max_expr),
                 )
             {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
             }
         };
         // An aliased field's fractional bound saturates into its type's range
@@ -413,7 +413,7 @@ fn emit_rule_blocks(
         let has_fractional = numeric_kind.is_none()
             && (!min_literal && runtime_min.is_some() || !max_literal && runtime_max.is_some());
         let guard = if has_fractional {
-            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_unsatisfiable(__garde_binding, #unreachable_min, #unreachable_max) { __garde_report.append(__garde_path(), __garde_error); } else }
+            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_unsatisfiable(__garde_binding, #unreachable_min, #unreachable_max) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
         } else {
             TokenStream::new()
         };
@@ -421,7 +421,7 @@ fn emit_rule_blocks(
         // false); a float field, or one whose type the macro cannot see
         // through, rejects a non-finite value first.
         let finite = if matches!(numeric_kind, None | Some("f32" | "f64")) {
-            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::non_finite(__garde_binding) { __garde_report.append(__garde_path(), __garde_error); } else }
+            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::non_finite(__garde_binding) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
         } else {
             TokenStream::new()
         };
@@ -435,10 +435,12 @@ fn emit_rule_blocks(
         // Validate the user-supplied regex at MACRO-EXPANSION time with
         // `regex-syntax` (the exact parser `regex` uses), so an invalid
         // pattern becomes a COMPILE error naming the field instead of a
-        // first-validation runtime panic. Only a syntactically valid pattern
-        // reaches codegen; the runtime `Regex::new` fallback below is retained
-        // solely for the rare case a valid pattern exceeds `regex`'s compiled
-        // size limit (which `regex-syntax` parsing does not enforce).
+        // first-validation runtime panic. This parser has its default (full
+        // Unicode) features, and so does the runtime `regex` (vespera's own
+        // dependency turns `unicode` on: garde alone asks only for `std`), so
+        // every pattern accepted here compiles at runtime. The runtime panic in
+        // `compile_pattern` is left only for a valid pattern over `regex`'s
+        // compiled-size limit (which `regex-syntax` parsing does not enforce).
         if let Err(__err) = regex_syntax::Parser::new().parse(pattern) {
             let msg = format!(
                 "vespera: `#[schema(pattern = {pattern:?})]` on field `{field_name}` is not a valid regex: {__err}"
@@ -469,25 +471,14 @@ fn emit_rule_blocks(
                 {
                     static #static_ident: ::std::sync::LazyLock<
                         ::vespera::__validation::garde::rules::pattern::regex::Regex,
-                    > = ::std::sync::LazyLock::new(|| {
-                        // Pattern syntax was validated at macro expansion; this
-                        // fallback only trips on the rare compiled-size-limit
-                        // case, with an actionable message naming the pattern.
-                        ::vespera::__validation::garde::rules::pattern::regex::Regex::new(#pattern)
-                            .unwrap_or_else(|__e| {
-                                ::std::panic!(
-                                    "vespera: `#[schema(pattern = {:?})]` is not a valid regex: {__e}",
-                                    #pattern
-                                )
-                            })
-                    });
+                    > = ::std::sync::LazyLock::new(|| ::vespera::__validation::compile_pattern(#pattern));
                     if let ::std::result::Result::Err(__garde_error) =
                         (::vespera::__validation::garde::rules::pattern::apply)(
                             &*__garde_binding,
                             (&*#static_ident,),
                         )
                     {
-                        __garde_report.append(__garde_path(), __garde_error);
+                        ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                     }
                 }
             });
@@ -504,7 +495,7 @@ fn emit_rule_blocks(
                         (),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "uri" | "url" => blocks.push(quote! {
@@ -514,7 +505,7 @@ fn emit_rule_blocks(
                         (),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "ipv4" => blocks.push(quote! {
@@ -524,7 +515,7 @@ fn emit_rule_blocks(
                         (::vespera::__validation::garde::rules::ip::IpKind::V4,),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "ipv6" => blocks.push(quote! {
@@ -534,7 +525,7 @@ fn emit_rule_blocks(
                         (::vespera::__validation::garde::rules::ip::IpKind::V6,),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "ip" => blocks.push(quote! {
@@ -544,7 +535,7 @@ fn emit_rule_blocks(
                         (::vespera::__validation::garde::rules::ip::IpKind::Any,),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             // "uuid" / "date" / "date-time" / "byte" / "binary" /

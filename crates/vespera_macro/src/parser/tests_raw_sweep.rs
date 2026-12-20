@@ -34,3 +34,15 @@ fn raw_keyword_names_match_their_plain_spelling(#[case] src: &str, #[case] expec
         expected
     );
 }
+
+/// The one-`to_string` ident helpers read a raw ident without its `r#`.
+#[test]
+fn ident_helpers_unraw() {
+    let raw: proc_macro2::Ident = syn::parse_quote!(r#match);
+    let plain: proc_macro2::Ident = syn::parse_quote!(Json);
+    assert_eq!(super::ident_text(&raw), "match");
+    assert_eq!(super::ident_text(&plain), "Json");
+    assert!(super::ident_is(&raw, "match"));
+    assert!(super::ident_is(&plain, "Json"));
+    assert!(!super::ident_is(&plain, "Form"));
+}

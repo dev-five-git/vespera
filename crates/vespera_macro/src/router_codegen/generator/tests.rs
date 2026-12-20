@@ -464,7 +464,7 @@ fn test_generate_router_code_with_docs() {
     assert!(code.contains("/docs"));
     assert!(code.contains("swagger_ui_html"));
     assert!(code.contains("__VESPERA_SPEC"));
-    assert!(code.contains("OnceLock"));
+    assert!(code.contains("__docs :: CachedDocument"));
 }
 
 #[test]
@@ -487,7 +487,7 @@ fn test_generate_router_code_with_redoc() {
     // The ReDoc page renderer, not just the `/redoc` URL.
     assert!(code.contains("docs :: redoc_html"), "{code}");
     assert!(code.contains("__VESPERA_SPEC"));
-    assert!(code.contains("OnceLock"));
+    assert!(code.contains("__docs :: CachedDocument"));
 }
 
 #[test]
