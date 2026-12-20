@@ -133,11 +133,13 @@ struct DirEntry {
 #[derive(Clone)]
 struct PathLookupEntry<T> {
     value: T,
-    fingerprint: u64,
+    /// The crate layout the value was resolved for (`None`: no manifest dir).
+    layout: Option<crate::schema_macro::crate_layout::CrateLayout>,
     last_epoch_validated: u64,
-    /// Every input the value was computed from (the fingerprinted files and
-    /// the files the resolution read). Replayed into an enclosing `tracked`
-    /// computation whenever the entry is served without a re-read (R23-M1).
+    /// Every input the value was computed from (the shared crate group, the
+    /// files the probe and the resolution read); it is served again while they
+    /// all read the same. Replayed into an enclosing `tracked` computation
+    /// whenever the entry is served without a re-read (R23-M1).
     deps: tracked::Deps,
 }
 
@@ -195,7 +197,7 @@ struct FileCache {
     /// source text — cloning it per hit copied kilobytes.
     struct_lookup: HashMap<String, PathLookupEntry<Option<Arc<StructMetadata>>>>,
     /// Cached FK column lookups plus dependency fingerprint.
-    fk_column_lookup: HashMap<(String, String), PathLookupEntry<Option<FkColumns>>>,
+    fk_column_lookup: HashMap<String, HashMap<String, PathLookupEntry<Option<FkColumns>>>>,
     /// Cached module path extraction from schema paths: path_str → Vec<module segments>.
     module_path_cache: HashMap<String, Vec<String>>,
     /// Cached struct definitions from files: file_path → (fingerprint, struct_name → definition_string).
@@ -325,6 +327,14 @@ pub fn sources_stable() -> bool {
 /// this module that must not outlive one macro invocation.
 pub fn current_epoch() -> u64 {
     FILE_CACHE.with(|cache| cache.borrow().epoch)
+}
+
+/// The current epoch and whether [`sources_stable`] held when it began.
+pub fn epoch_and_stability() -> (u64, bool) {
+    FILE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        (cache.epoch, cache.sources_stable)
+    })
 }
 
 /// The process's current directory (empty when unreadable), read once per
@@ -783,7 +793,11 @@ fn profile_summary_report() -> Option<String> {
             format!(
                 "  FK column lookup: {} cache hits, {} entries",
                 cache.fk_column_cache_hits,
-                cache.fk_column_lookup.len()
+                cache
+                    .fk_column_lookup
+                    .values()
+                    .map(HashMap::len)
+                    .sum::<usize>()
             ),
             format!(
                 "  struct definitions: {} cache hits, {} entries",
@@ -826,6 +840,7 @@ fn retained_line(cache: &FileCache) -> String {
     let fk_deps: usize = cache
         .fk_column_lookup
         .values()
+        .flat_map(HashMap::values)
         .map(|e| e.deps.count())
         .sum();
     format!(
@@ -876,7 +891,8 @@ pub fn fk_lookup_contains(schema_path: &str, via_rel: &str) -> bool {
         cache
             .borrow()
             .fk_column_lookup
-            .contains_key(&(schema_path.to_string(), via_rel.to_string()))
+            .get(schema_path)
+            .is_some_and(|by_rel| by_rel.contains_key(via_rel))
     })
 }
 

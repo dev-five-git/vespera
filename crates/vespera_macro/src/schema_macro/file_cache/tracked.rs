@@ -16,7 +16,14 @@
 //! reads its dependencies through the cache again, which records them in the
 //! enclosing computation too.
 
-use std::cell::RefCell;
+//!
+//! A computation whose inputs are many and shared by many results (the crate
+//! fingerprint every struct / FK lookup is validated against) records them as
+//! ONE [`group`](tracked_group): each result stores, replays and revalidates a
+//! single shared entry instead of a copy of every input, and the group's own
+//! check runs once per epoch however many results hold it.
+
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -25,25 +32,56 @@ use super::profile::{self, Counter};
 
 /// One input a tracked computation read. The path is shared (`Rc`): replaying
 /// a cached value's inputs into an enclosing computation copies no path.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum Dep {
     /// A file's fingerprint (`None`: the file did not exist / was unreadable).
     File(Rc<Path>, Option<FileFingerprint>),
     /// A directory's `.rs` listing fingerprint (see `ensure_file_list`).
     Dir(Rc<Path>, u64),
+    /// The inputs of a [`tracked_group`] computation, as one shared input.
+    Group(Rc<Group>),
 }
 
-impl Dep {
-    fn path(&self) -> (u8, &Path) {
-        match self {
-            Self::File(path, _) => (0, path),
-            Self::Dir(path, _) => (1, path),
+/// The shared inputs of a [`tracked_group`] computation and the result of
+/// their last check (`(epoch, valid)`): every input is read through the
+/// per-epoch fingerprint cache, so a second check in the same epoch could
+/// only agree.
+struct Group {
+    deps: Deps,
+    checked: Cell<(u64, bool)>,
+}
+
+impl Group {
+    fn still_valid(&self) -> bool {
+        let (epoch, stable) = super::epoch_and_stability();
+        match self.checked.get() {
+            // Under rustc a valid group stays valid: its inputs cannot change.
+            (at, valid) if at == epoch || (valid && stable) => valid,
+            _ => {
+                // In a frame of its own: the members are inside the group, the
+                // holder records the group itself.
+                let (valid, _) = in_frame(|| self.deps.still_valid());
+                self.checked.set((epoch, valid));
+                valid
+            }
         }
     }
 }
 
-/// The inputs of one [`tracked`] computation, sorted by path without
-/// duplicates; shared, so cloning a cached value's inputs is one count bump.
+impl Dep {
+    /// The sort / dedup key: files and directories by path, a group by
+    /// identity.
+    fn key(&self) -> (u8, &Path, usize) {
+        match self {
+            Self::File(path, _) => (0, path, 0),
+            Self::Dir(path, _) => (1, path, 0),
+            Self::Group(group) => (2, Path::new(""), Rc::as_ptr(group) as usize),
+        }
+    }
+}
+
+/// The inputs of one [`tracked`] computation, sorted without duplicates;
+/// shared, so cloning a cached value's inputs is one count bump.
 #[derive(Clone, Default)]
 pub struct Deps(Rc<[Dep]>);
 
@@ -57,24 +95,31 @@ impl Deps {
         self.0 = all.into();
     }
 
-    /// How many inputs are recorded.
+    /// How many inputs are stored (a group counts as one).
     pub fn count(&self) -> usize {
         self.0.len()
     }
 
-    /// Whether every recorded input still reads the same.
+    /// Whether every recorded input still reads the same. A file or listing
+    /// is re-read through the cache (recording it in an enclosing
+    /// computation); a group is recorded as itself.
     pub fn still_valid(&self) -> bool {
         self.0.iter().all(|dep| match dep {
             Dep::File(path, fingerprint) => super::get_file_fingerprint(path) == *fingerprint,
             Dep::Dir(path, fingerprint) => super::dir_fingerprint(path) == *fingerprint,
+            Dep::Group(group) => {
+                let valid = group.still_valid();
+                record_with(|| dep.clone());
+                valid
+            }
         })
     }
 }
 
-/// Sort by path and keep the first input of each path.
+/// Sort and keep the first input of each key.
 fn normalize(deps: &mut Vec<Dep>) {
-    deps.sort_by(|a, b| a.path().cmp(&b.path()));
-    deps.dedup_by(|a, b| a.path() == b.path());
+    deps.sort_by(|a, b| a.key().cmp(&b.key()));
+    deps.dedup_by(|a, b| a.key() == b.key());
 }
 
 thread_local! {
@@ -126,8 +171,8 @@ impl Drop for Frame {
     }
 }
 
-/// Run `compute`, returning its result with every file-cache input it read.
-pub fn tracked<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
+/// Run `compute` in a fresh frame and return its sorted, deduplicated inputs.
+fn in_frame<T>(compute: impl FnOnce() -> T) -> (T, Vec<Dep>) {
     FRAMES.with(|frames| frames.borrow_mut().push(Vec::new()));
     let frame = Frame;
     let value = compute();
@@ -137,13 +182,37 @@ pub fn tracked<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
         .with(|frames| frames.borrow_mut().pop())
         .unwrap_or_default();
     normalize(&mut deps);
-    let deps = Deps(deps.into());
-    // The enclosing computation depends on these inputs too.
+    (value, deps)
+}
+
+/// Add `deps` to the enclosing computation (it depends on them too).
+fn extend_parent(deps: &Deps) {
     FRAMES.with(|frames| {
         if let Some(parent) = frames.borrow_mut().last_mut() {
             parent.extend(deps.0.iter().cloned());
         }
     });
+}
+
+/// Run `compute`, returning its result with every file-cache input it read.
+pub fn tracked<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
+    let (value, deps) = in_frame(compute);
+    let deps = Deps(deps.into());
+    extend_parent(&deps);
+    (value, deps)
+}
+
+/// [`tracked`], with the inputs kept as ONE shared group (validated once per
+/// epoch): the returned [`Deps`] and the enclosing computation hold the group,
+/// not a copy of each input.
+pub fn tracked_group<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
+    let (value, deps) = in_frame(compute);
+    let group = Group {
+        deps: Deps(deps.into()),
+        checked: Cell::new((super::current_epoch(), true)),
+    };
+    let deps = Deps(Rc::from([Dep::Group(Rc::new(group))]));
+    extend_parent(&deps);
     (value, deps)
 }
 
@@ -236,6 +305,52 @@ mod tests {
         std::fs::write(temp.path().join("c.rs"), "z").unwrap();
         super::super::bump_epoch();
         assert_eq!(memo.get(), None);
+    }
+
+    /// A group is one shared input: recorded as itself in the enclosing
+    /// computation, deduplicated by identity, invalidated by any member, and
+    /// recorded again when a holder is revalidated.
+    #[test]
+    fn groups_are_shared_inputs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("a.rs");
+        std::fs::write(&path, "x").unwrap();
+        super::super::bump_epoch();
+        let ((group, inner), outer) = tracked(|| {
+            let (_, group) = tracked_group(|| super::super::get_file_content(&path));
+            let ((), inner) = tracked(|| replay(&group));
+            (group, inner)
+        });
+        assert_eq!((group.count(), inner.count(), outer.count()), (1, 1, 1));
+        let mut both = outer.clone();
+        both.extend(&inner);
+        assert_eq!(both.count(), 1, "one group, deduplicated by identity");
+        super::super::bump_epoch();
+        let ((), revalidated) = tracked(|| assert!(outer.still_valid()));
+        assert_eq!(revalidated.count(), 1, "the group is recorded as itself");
+
+        std::fs::write(&path, "xy").unwrap();
+        super::super::bump_epoch();
+        assert!(!group.still_valid());
+        assert!(!outer.still_valid(), "checked once per epoch, same answer");
+    }
+
+    /// Under rustc a group found valid stays valid in later epochs without a
+    /// re-check (its inputs cannot change).
+    #[test]
+    fn stable_sources_keep_a_valid_group_valid() {
+        let _args = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            "rustc\n--crate-name\napp",
+        );
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("a.rs");
+        std::fs::write(&path, "x").unwrap();
+        super::super::bump_epoch();
+        let (_, group) = tracked_group(|| super::super::get_file_content(&path));
+        std::fs::remove_file(&path).unwrap();
+        super::super::bump_epoch();
+        assert!(group.still_valid());
     }
 
     #[test]

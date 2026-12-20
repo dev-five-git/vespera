@@ -7,15 +7,11 @@
 //! resolution: struct / FK / module-path / circular lookups) from the raw
 //! file/dir/content caching that remains in `file_cache.rs`, and operate on a
 //! disjoint set of [`super::FileCache`] fields (`circular_analysis`,
-//! `struct_lookup`, `fk_column_lookup`, `module_path_cache`;
-//! `mtime_epoch_cache` is written only through `get_fingerprint_cached`, which
-//! these lookups call to fingerprint the files they read). They share the
-//! parent's `FILE_CACHE` thread-local plus the `ensure_file_list` /
-//! `get_fingerprint_cached` helpers via `super::`.
+//! `struct_lookup`, `fk_column_lookup`, `module_path_cache`). They share the
+//! parent's `FILE_CACHE` thread-local and read files only through its public
+//! readers, so every input they read is recorded ([`tracked`]).
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::metadata::StructMetadata;
@@ -25,51 +21,21 @@ use crate::schema_macro::file_lookup::{
     find_fk_column_from_target_entity, find_struct_from_schema_path,
 };
 
-use super::{
-    FILE_CACHE, FileCache, PathLookupEntry, ensure_file_list, get_fingerprint_cached,
-    get_manifest_dir, profile, tracked,
-};
+use super::{FILE_CACHE, FileCache, PathLookupEntry, get_manifest_dir, profile, tracked};
 
-/// Outcome of probing a path-keyed lookup cache.
-///
-/// `Hit` short-circuits with the cached value. `Miss` carries what the probe
-/// measured (see [`Miss`]) so the insert path can reuse it.
+/// Outcome of probing a path-keyed lookup cache: the cached value, or the
+/// crate layout a miss resolves (and stores the entry) for.
 enum Probe<T> {
     Hit(T),
-    Miss(Miss),
+    Miss(Option<CrateLayout>),
 }
 
-/// What a cross-epoch probe of a path-keyed cache measured.
-///
-/// `fingerprint` is the `path_lookup_fingerprint` the probe already computed,
-/// so the insert path does not recompute the (potentially `src`-tree-walking)
-/// fingerprint a second time. `files_read` is the number of files read so far:
-/// a resolution that reads a NEW file (a `#[path]` module outside the module
-/// directory) recomputes the fingerprint, so that file is covered. `layout` is
-/// the crate layout the fingerprint was computed for.
-struct Miss {
-    fingerprint: u64,
-    files_read: usize,
-    layout: Option<CrateLayout>,
-}
-
-/// The fingerprint a miss stores: the probe's, unless the resolution read a
-/// file not read before (then that file may be one outside the module
-/// directory the probe's fingerprint did not cover).
-fn insert_fingerprint(cache: &mut FileCache, path_str: &str, miss: &Miss) -> u64 {
-    if cache.mtime_epoch_cache.len() == miss.files_read {
-        miss.fingerprint
-    } else {
-        path_lookup_fingerprint(cache, miss.layout.as_ref(), path_str)
-    }
-}
-
-/// The crate layout a cross-epoch probe fingerprints, computed BEFORE the
-/// caller borrows `FILE_CACHE` (R94-SMF-H1). `layout_for` reads `Cargo.toml`
-/// through the file cache when the call site is a `src/bin/` entry of the
-/// binary being built (`cargo_bins::manifest_bin_path`), so computing it under
-/// a borrow re-entered the cache and panicked. Called inside the caller's
-/// tracked computation, that read is still a dependency of the cached entry.
+/// The crate layout a cross-epoch probe compares, computed BEFORE the caller
+/// borrows `FILE_CACHE` (R94-SMF-H1). `layout_for` reads `Cargo.toml` through
+/// the file cache when the call site is a `src/bin/` entry of the binary being
+/// built (`cargo_bins::manifest_bin_path`), so computing it under a borrow
+/// re-entered the cache and panicked. Called inside the probe's tracked
+/// computation, that read is a dependency of the entry the miss stores.
 fn probe_layout() -> Option<CrateLayout> {
     let manifest_dir = get_manifest_dir()?;
     Some(layout_for(
@@ -78,28 +44,199 @@ fn probe_layout() -> Option<CrateLayout> {
     ))
 }
 
-/// Every file this thread has probed that the `src_dir` `.rs` listing does
-/// not cover: outside `src_dir` (`#[path = "../generated/models.rs"]`
-/// modules the resolution opened, or looked for: a missing one is probed
-/// too, and creating it later must invalidate the cached miss — only the
-/// files READ used to be covered), or inside it without the `.rs` extension
-/// (`#[path = "models.in"]`, L10 round 16), sorted.
-fn out_of_tree_files(cache: &FileCache, src_dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = cache
-        .mtime_epoch_cache
-        .keys()
-        // `src/../generated/x.rs` (how a `#[path]` is joined) is outside too.
-        .filter(|path| {
-            !path.starts_with(src_dir)
-                || path.extension().is_none_or(|ext| ext != "rs")
-                || path
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir)
-        })
-        .cloned()
-        .collect();
-    files.sort();
-    files
+/// The crate-wide inputs every struct / FK lookup of `layout` depends on, as
+/// ONE shared tracked group: the module directory's `.rs` listing and every
+/// file in it, plus the crate roots. A qualified path is resolved through its
+/// module's own file AND, failing that, the module tree from the crate root
+/// (`mod` declarations, `#[path]`, inline modules), so an edit to any of those
+/// files can change the answer (the module's two candidate files alone left a
+/// long-lived rust-analyzer stale).
+///
+/// The group is reused while it stays valid (checked once per epoch however
+/// many entries hold it), so N cached lookups store, replay and revalidate one
+/// shared dependency instead of N copies of the crate's file list (F1). Files
+/// the resolution reads outside the module directory (`#[path]` modules, a
+/// missing probe among them) are recorded in that entry's own dependencies,
+/// never in the group: another crate's files probed by the same long-lived
+/// server no longer reach this crate's lookups (F3).
+fn crate_group(layout: &CrateLayout) -> tracked::Deps {
+    thread_local! {
+        static MEMO: std::cell::RefCell<Option<(CrateLayout, tracked::Deps)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let memo = MEMO.with(|memo| {
+        memo.borrow()
+            .as_ref()
+            .filter(|(memo_layout, _)| memo_layout == layout)
+            .map(|(_, deps)| deps.clone())
+    });
+    // Validating records the group in the enclosing computation.
+    if let Some(deps) = memo
+        && deps.still_valid()
+    {
+        profile::bump(profile::Counter::CrateFingerprintHit);
+        return deps;
+    }
+    profile::bump(profile::Counter::CrateFingerprint);
+    let ((), deps) = tracked::tracked_group(|| {
+        let files = super::list_rs_files(&layout.module_dir);
+        for path in files.iter().chain(&layout.roots) {
+            super::get_file_fingerprint(path);
+        }
+    });
+    MEMO.with(|memo| *memo.borrow_mut() = Some((layout.clone(), deps.clone())));
+    deps
+}
+
+/// A path-keyed lookup table of [`FileCache`].
+trait LookupTable {
+    /// The cached value.
+    type Value: Clone;
+    /// The entry of `key`, if cached.
+    fn entry<'a>(
+        cache: &'a mut FileCache,
+        key: (&str, &str),
+    ) -> Option<&'a mut PathLookupEntry<Self::Value>>;
+    /// Store `entry` for `key`.
+    fn insert(cache: &mut FileCache, key: (&str, &str), entry: PathLookupEntry<Self::Value>);
+    /// Count a hit in the table's own profile counter.
+    fn count_hit(cache: &mut FileCache);
+}
+
+/// `struct_lookup`, keyed by the schema path alone (`key.1` is unused).
+struct StructTable;
+
+impl LookupTable for StructTable {
+    type Value = Option<Arc<StructMetadata>>;
+
+    fn entry<'a>(
+        cache: &'a mut FileCache,
+        key: (&str, &str),
+    ) -> Option<&'a mut PathLookupEntry<Self::Value>> {
+        cache.struct_lookup.get_mut(key.0)
+    }
+
+    fn insert(cache: &mut FileCache, key: (&str, &str), entry: PathLookupEntry<Self::Value>) {
+        cache.struct_lookup.insert(key.0.to_string(), entry);
+    }
+
+    fn count_hit(cache: &mut FileCache) {
+        cache.struct_lookup_cache_hits += 1;
+    }
+}
+
+/// `fk_column_lookup`, keyed by schema path then relation (a hit borrows
+/// both: no key allocation).
+struct FkTable;
+
+impl LookupTable for FkTable {
+    type Value = Option<super::FkColumns>;
+
+    fn entry<'a>(
+        cache: &'a mut FileCache,
+        key: (&str, &str),
+    ) -> Option<&'a mut PathLookupEntry<Self::Value>> {
+        cache.fk_column_lookup.get_mut(key.0)?.get_mut(key.1)
+    }
+
+    fn insert(cache: &mut FileCache, key: (&str, &str), entry: PathLookupEntry<Self::Value>) {
+        cache
+            .fk_column_lookup
+            .entry(key.0.to_string())
+            .or_default()
+            .insert(key.1.to_string(), entry);
+    }
+
+    fn count_hit(cache: &mut FileCache) {
+        cache.fk_column_cache_hits += 1;
+    }
+}
+
+/// The entry of `key` that may be served: its dependencies and value, when it
+/// was computed for `layout` (`Some` layout: any layout; `None`: an entry
+/// already validated this epoch).
+fn candidate<L: LookupTable>(
+    key: (&str, &str),
+    layout: Option<&Option<CrateLayout>>,
+) -> Option<(tracked::Deps, L::Value, bool)> {
+    FILE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let (epoch, stable) = (cache.epoch, cache.sources_stable);
+        let entry = L::entry(&mut cache, key)?;
+        let usable = layout.map_or(entry.last_epoch_validated == epoch, |layout| {
+            entry.layout == *layout
+        });
+        usable.then(|| (entry.deps.clone(), entry.value.clone(), stable))
+    })
+}
+
+/// Probe `key` (inside the caller's tracked frame, so a served entry's inputs
+/// and the probe's own reads reach the enclosing computation).
+///
+/// * Validated this epoch → served as is.
+/// * Otherwise, computed for the current layout and its inputs still read the
+///   same → re-stamped and served. Under rustc ([`super::sources_stable`])
+///   inputs cannot change: the layout match alone serves it (F5).
+fn probe<L: LookupTable>(key: (&str, &str)) -> Probe<L::Value> {
+    if let Some((deps, value, _)) = candidate::<L>(key, None) {
+        tracked::replay(&deps);
+        return Probe::Hit(value);
+    }
+    // The layout first (no borrow held, R94-SMF-H1).
+    let layout = probe_layout();
+    if let Some((deps, value, stable)) = candidate::<L>(key, Some(&layout))
+        && (stable || deps.still_valid())
+    {
+        FILE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let epoch = cache.epoch;
+            if let Some(entry) = L::entry(&mut cache, key) {
+                entry.last_epoch_validated = epoch;
+            }
+        });
+        tracked::replay(&deps);
+        return Probe::Hit(value);
+    }
+    // A miss depends on the crate's files as a whole.
+    if let Some(layout) = &layout {
+        crate_group(layout);
+    }
+    Probe::Miss(layout)
+}
+
+/// Serve `key` from table `L`, or `resolve` it and cache the result with every
+/// input the probe and the resolution read.
+fn cached_lookup<L: LookupTable>(
+    key: (&str, &str),
+    resolve: impl FnOnce() -> L::Value,
+) -> L::Value {
+    let (probe, mut deps) = tracked::tracked(|| probe::<L>(key));
+    let layout = match probe {
+        Probe::Hit(value) => {
+            profile::bump(profile::Counter::PathLookupHit);
+            FILE_CACHE.with(|cache| L::count_hit(&mut cache.borrow_mut()));
+            return value;
+        }
+        Probe::Miss(layout) => layout,
+    };
+    profile::bump(profile::Counter::PathLookupMiss);
+    let (value, resolved_deps) = tracked::tracked(resolve);
+    deps.extend(&resolved_deps);
+    FILE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let epoch = cache.epoch;
+        L::insert(
+            &mut cache,
+            key,
+            PathLookupEntry {
+                value: value.clone(),
+                layout,
+                last_epoch_validated: epoch,
+                deps,
+            },
+        );
+    });
+    value
 }
 
 /// Get or compute circular reference analysis, with caching.
@@ -146,291 +283,30 @@ pub fn get_circular_analysis(
     result
 }
 
-/// Dependency fingerprint for a schema PATH string, used to validate the
-/// path-keyed lookup caches (`struct_lookup`, `fk_column_lookup`) across
-/// epochs.
-///
-/// The digest folds in the path string, the crate's module directory, and
-/// the mtime+len [`super::FileFingerprint`] of every file the resolution could
-/// read: every `.rs` file of the crate (the module's own file and the
-/// module tree from the crate root), the crate root files, and every file
-/// read outside the module directory (`#[path]` modules). Comparing
-/// it against the stored `PathLookupEntry::fingerprint` is what makes a
-/// surviving entry safe — an entry whose inputs changed on disk fails the
-/// comparison and is re-resolved.
-///
-/// Together with `PathLookupEntry::last_epoch_validated` (which only skips
-/// recomputing this fingerprint for an entry already validated in the
-/// current epoch) this is the sole freshness mechanism for those caches: they
-/// stay warm across epoch bumps so repeated `schema_type!` /
-/// `#[derive(Schema)]` expansions in one crate build share path-resolution
-/// work, and stay correct because a disk change perturbs the fingerprint.
-///
-/// `layout` comes from [`probe_layout`], computed before the caller borrowed
-/// `FILE_CACHE`: this function must not call `layout_for` itself (it would
-/// re-enter the cache; R94-SMF-H1). `None` (no manifest dir) hashes the path
-/// string alone.
-fn path_lookup_fingerprint(
-    cache: &mut FileCache,
-    layout: Option<&CrateLayout>,
-    path_str: &str,
-) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path_str.hash(&mut hasher);
-    if let Some(layout) = layout {
-        crate_fingerprint(cache, layout).hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// The crate-wide part of [`path_lookup_fingerprint`], memoised per epoch,
-/// layout and number of files read so far (`out_of_tree_files` grows as the
-/// invocation reads `#[path]` files): hashing every source file once per
-/// distinct lookup key made each `schema_type!` O(keys x files).
-fn crate_fingerprint(cache: &mut FileCache, layout: &CrateLayout) -> u64 {
-    // The memo keeps the inputs of its computation (R24-SM1-L3): a hit must
-    // report the listing and files the fingerprint covers to the enclosing
-    // tracked computation, as the miss did.
-    type Memo = Option<(
-        (u64, usize),
-        crate::schema_macro::crate_layout::CrateLayout,
-        u64,
-        tracked::Deps,
-    )>;
-    thread_local! {
-        static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
-    }
-    let at = (cache.epoch, cache.mtime_epoch_cache.len());
-    let hit = MEMO.with(|memo| {
-        memo.borrow()
-            .as_ref()
-            .filter(|(memo_at, memo_layout, _, _)| *memo_at == at && memo_layout == layout)
-            .map(|(_, _, fingerprint, deps)| (*fingerprint, deps.clone()))
-    });
-    if let Some((fingerprint, deps)) = hit {
-        profile::bump(profile::Counter::CrateFingerprintHit);
-        tracked::replay(&deps);
-        return fingerprint;
-    }
-    profile::bump(profile::Counter::CrateFingerprint);
-    let (fingerprint, deps) = tracked::tracked(|| {
-        let mut hasher = DefaultHasher::new();
-        let src_dir = &layout.module_dir;
-        src_dir.hash(&mut hasher);
-
-        // Every source file of the crate: a qualified path is resolved through
-        // its module's own file AND, failing that, the module tree from the
-        // crate root (`mod` declarations, `#[path]`, inline modules), so an
-        // edit to any of those files can change the answer (the module's two
-        // candidate files alone left a long-lived rust-analyzer stale).
-        let files = ensure_file_list(cache, src_dir);
-        let outside = out_of_tree_files(cache, src_dir);
-        for path in files.iter().chain(&layout.roots).chain(&outside) {
-            fingerprint_path(cache, path, &mut hasher);
-        }
-        hasher.finish()
-    });
-    // Keyed by the probe count AFTER hashing: the first hash of an epoch
-    // probes the source files itself.
-    let at = (cache.epoch, cache.mtime_epoch_cache.len());
-    MEMO.with(|memo| *memo.borrow_mut() = Some((at, layout.clone(), fingerprint, deps)));
-    fingerprint
-}
-
-fn fingerprint_path(cache: &mut FileCache, path: &Path, hasher: &mut DefaultHasher) {
-    path.hash(hasher);
-    match get_fingerprint_cached(cache, path) {
-        Some(fp) => {
-            "fp:some".hash(hasher);
-            if let Ok(duration) = fp.mtime.duration_since(std::time::UNIX_EPOCH) {
-                duration.as_secs().hash(hasher);
-                duration.subsec_nanos().hash(hasher);
-            }
-            // Length folds in alongside mtime so a size-changing,
-            // timestamp-preserving edit re-resolves the path lookup.
-            fp.len.hash(hasher);
-        }
-        None => "fp:none".hash(hasher),
-    }
-}
-
 /// Get or compute struct lookup by schema path, with caching.
 ///
-/// Wraps `find_struct_from_schema_path` with a
-/// `HashMap<String, Option<Arc<StructMetadata>>>` cache. `None` values
-/// are cached too (negative cache) to avoid repeated failed lookups.
-/// The `Arc` makes cache hits O(1) instead of cloning the full struct
-/// definition text per lookup.
+/// Wraps `find_struct_from_schema_path`. `None` values are cached too
+/// (negative cache) to avoid repeated failed lookups. The `Arc` makes cache
+/// hits O(1) instead of cloning the full struct definition text per lookup.
 ///
-/// The cache **survives epoch bumps**; freshness comes from
-/// `PathLookupEntry::last_epoch_validated` plus the recomputed
-/// [`path_lookup_fingerprint`]. An entry already validated in the current
-/// epoch is trusted as-is; otherwise the fingerprint is recomputed and the
-/// entry is only reused when it still matches, so a source edit that changes
-/// any file the resolution reads forces a re-resolution — including in a
-/// long-lived rust-analyzer proc-macro server.
+/// The cache **survives epoch bumps**: an entry is served again while it was
+/// computed for the current crate layout and every input it read (the shared
+/// crate group, the files the resolution opened or probed) still reads the
+/// same — revalidated once per epoch, so a source edit forces a re-resolution,
+/// including in a long-lived rust-analyzer proc-macro server.
 pub fn get_struct_from_schema_path(path_str: &str) -> Option<Arc<StructMetadata>> {
-    // Probe the cache; the borrows end before the lookup below, which
-    // re-enters FILE_CACHE. The probe is tracked: its own reads (the layout's
-    // `Cargo.toml`, the fingerprint) and a served entry's inputs both reach the
-    // caller's frame.
-    let (probe, mut deps) = tracked::tracked(|| {
-        // Epoch-hit fast path: an entry already validated THIS epoch is fresh
-        // WITHOUT recomputing the fingerprint — which, for a single-segment
-        // path, walks the entire `src` tree.
-        let fresh = FILE_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            cache
-                .struct_lookup
-                .get(path_str)
-                .filter(|entry| entry.last_epoch_validated == cache.epoch)
-                .map(|entry| {
-                    tracked::replay(&entry.deps);
-                    entry.value.clone()
-                })
-        });
-        if let Some(value) = fresh {
-            return Probe::Hit(value);
-        }
-        // Cross-epoch / absent: the layout first (no borrow held), then the
-        // fingerprint ONCE, reused for the insert below on a miss.
-        let layout = probe_layout();
-        FILE_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let epoch = cache.epoch;
-            let fingerprint = path_lookup_fingerprint(&mut cache, layout.as_ref(), path_str);
-            if let Some(entry) = cache.struct_lookup.get_mut(path_str)
-                && entry.fingerprint == fingerprint
-            {
-                // Re-stamp so further lookups this epoch take the fast path.
-                entry.last_epoch_validated = epoch;
-                tracked::replay(&entry.deps);
-                return Probe::Hit(entry.value.clone());
-            }
-            Probe::Miss(Miss {
-                fingerprint,
-                files_read: cache.mtime_epoch_cache.len(),
-                layout,
-            })
-        })
-    });
-    let miss = match probe {
-        Probe::Hit(value) => {
-            profile::bump(profile::Counter::PathLookupHit);
-            FILE_CACHE.with(|cache| cache.borrow_mut().struct_lookup_cache_hits += 1);
-            return value;
-        }
-        Probe::Miss(miss) => {
-            profile::bump(profile::Counter::PathLookupMiss);
-            miss
-        }
-    };
-
-    let (result, resolved_deps) =
-        tracked::tracked(|| find_struct_from_schema_path(path_str).map(Arc::new));
-    deps.extend(&resolved_deps);
-
-    FILE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let epoch = cache.epoch;
-        let fingerprint = insert_fingerprint(&mut cache, path_str, &miss);
-        cache.struct_lookup.insert(
-            path_str.to_string(),
-            PathLookupEntry {
-                value: result.clone(),
-                fingerprint,
-                last_epoch_validated: epoch,
-                deps,
-            },
-        );
-    });
-
-    result
+    cached_lookup::<StructTable>((path_str, ""), || {
+        find_struct_from_schema_path(path_str).map(Arc::new)
+    })
 }
 
-/// Get or compute FK column lookup, with caching.
-///
-/// Wraps `find_fk_column_from_target_entity` with a
-/// `HashMap<(String, String), PathLookupEntry<Option<FkColumns>>>` cache
-/// (`FkColumns` = `(from, Option<to>)`). Negative results (`None`) are
-/// cached to avoid repeated file lookups.
+/// Get or compute FK column lookup, with caching (see
+/// [`get_struct_from_schema_path`]). Negative results (`None`) are cached to
+/// avoid repeated file lookups.
 pub fn get_fk_column(schema_path: &str, via_rel: &str) -> Option<(String, Option<String>)> {
-    let key = (schema_path.to_string(), via_rel.to_string());
-
-    // Probe the cache (entries deliberately SURVIVE epoch bumps — freshness
-    // comes from `last_epoch_validated` + `path_lookup_fingerprint`). The
-    // borrows end before the lookup below, which re-enters FILE_CACHE. The
-    // probe is tracked, as in `get_struct_from_schema_path` (R23-M1).
-    let (probe, mut deps) = tracked::tracked(|| {
-        // Epoch-hit fast path: skip the (possibly `src`-tree-walking)
-        // fingerprint when the entry was already validated this epoch.
-        let fresh = FILE_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            cache
-                .fk_column_lookup
-                .get(&key)
-                .filter(|entry| entry.last_epoch_validated == cache.epoch)
-                .map(|entry| {
-                    tracked::replay(&entry.deps);
-                    entry.value.clone()
-                })
-        });
-        if let Some(value) = fresh {
-            return Probe::Hit(value);
-        }
-        // Cross-epoch / absent: the layout first (no borrow held), then the
-        // fingerprint ONCE, reused on miss.
-        let layout = probe_layout();
-        FILE_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let epoch = cache.epoch;
-            let fingerprint = path_lookup_fingerprint(&mut cache, layout.as_ref(), schema_path);
-            if let Some(entry) = cache.fk_column_lookup.get_mut(&key)
-                && entry.fingerprint == fingerprint
-            {
-                entry.last_epoch_validated = epoch;
-                tracked::replay(&entry.deps);
-                return Probe::Hit(entry.value.clone());
-            }
-            Probe::Miss(Miss {
-                fingerprint,
-                files_read: cache.mtime_epoch_cache.len(),
-                layout,
-            })
-        })
-    });
-    let miss = match probe {
-        Probe::Hit(value) => {
-            profile::bump(profile::Counter::PathLookupHit);
-            FILE_CACHE.with(|cache| cache.borrow_mut().fk_column_cache_hits += 1);
-            return value;
-        }
-        Probe::Miss(miss) => {
-            profile::bump(profile::Counter::PathLookupMiss);
-            miss
-        }
-    };
-
-    let (result, resolved_deps) =
-        tracked::tracked(|| find_fk_column_from_target_entity(schema_path, via_rel));
-    deps.extend(&resolved_deps);
-
-    FILE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let epoch = cache.epoch;
-        let fingerprint = insert_fingerprint(&mut cache, schema_path, &miss);
-        cache.fk_column_lookup.insert(
-            key,
-            PathLookupEntry {
-                value: result.clone(),
-                fingerprint,
-                last_epoch_validated: epoch,
-                deps,
-            },
-        );
-    });
-
-    result
+    cached_lookup::<FkTable>((schema_path, via_rel), || {
+        find_fk_column_from_target_entity(schema_path, via_rel)
+    })
 }
 
 /// Get or compute module path from schema path, with caching.
@@ -479,28 +355,25 @@ mod tests {
     use crate::schema_macro::crate_layout::test_call_site;
     use crate::schema_macro::file_cache::bump_epoch;
 
-    /// Without a manifest dir the fingerprint is the path string's hash alone.
+    /// Without a manifest dir there is no layout and no crate group: a miss
+    /// is cached for the epoch's later lookups and a next epoch serves it
+    /// again from its own (empty) inputs.
     #[test]
-    fn fingerprint_without_manifest_uses_path_only() {
+    fn lookup_without_manifest_has_no_layout() {
         let _env_guard = crate::env_access::test_env::remove_var("CARGO_MANIFEST_DIR");
         bump_epoch();
-
-        let path_only = |path: &str| {
-            let mut hasher = DefaultHasher::new();
-            path.hash(&mut hasher);
-            hasher.finish()
-        };
-        let layout = probe_layout();
-        assert!(layout.is_none());
+        assert!(probe_layout().is_none());
+        assert!(get_struct_from_schema_path("crate::NoManifest").is_none());
+        bump_epoch();
+        let hits = || FILE_CACHE.with(|cache| cache.borrow().struct_lookup_cache_hits);
+        let before = hits();
+        assert!(get_struct_from_schema_path("crate::NoManifest").is_none());
+        assert_eq!(hits(), before + 1);
         FILE_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            assert_eq!(
-                path_lookup_fingerprint(&mut cache, layout.as_ref(), "crate::Model"),
-                path_only("crate::Model")
-            );
-            assert_ne!(
-                path_lookup_fingerprint(&mut cache, layout.as_ref(), "crate::Other"),
-                path_only("crate::Model")
+            assert!(
+                cache.borrow().struct_lookup["crate::NoManifest"]
+                    .layout
+                    .is_none()
             );
         });
     }
@@ -683,12 +556,11 @@ mod tests {
         bump_epoch();
         assert!(get_struct_from_schema_path("crate::models::Model").is_none());
         FILE_CACHE.with(|cache| {
-            let probes = out_of_tree_files(&cache.borrow(), &src);
             assert!(
-                probes
-                    .iter()
-                    .any(|probe| probe.ends_with("generated/models.rs")),
-                "{probes:?}"
+                cache
+                    .borrow()
+                    .struct_lookup
+                    .contains_key("crate::models::Model")
             );
         });
         std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
@@ -718,8 +590,8 @@ mod tests {
         FILE_CACHE.with(|cache| assert!(cache.borrow().circular_analysis.is_empty()));
     }
 
-    /// R24-SM1-L3: a crate fingerprint served from the memo still reports the
-    /// crate listing to the enclosing tracked computation. The memo hit used to
+    /// R24-SM1-L3: a crate group served from the memo still reports the crate
+    /// listing to the enclosing tracked computation. The memo hit used to
     /// return before the listing was recorded, so a file created in `src/` after
     /// the computation left its dependencies looking valid.
     #[test]
@@ -735,14 +607,13 @@ mod tests {
 
         bump_epoch();
         let layout = crate::schema_macro::crate_layout::layout_for(temp.path(), None);
-        let fingerprint = |layout: &crate::schema_macro::crate_layout::CrateLayout| {
-            FILE_CACHE.with(|cache| crate_fingerprint(&mut cache.borrow_mut(), layout))
-        };
-        // Outside any tracked computation: computes and memoizes the fingerprint.
-        let first = fingerprint(&layout);
-        // Same epoch, same probes: the memo answers, and its inputs are reported.
-        let (second, deps) = tracked::tracked(|| fingerprint(&layout));
-        assert_eq!(first, second);
+        // Outside any tracked computation: computes and memoizes the group.
+        let first = crate_group(&layout);
+        let hits = profile::get(profile::Counter::CrateFingerprintHit);
+        // Same epoch: the memo answers, and its inputs are reported.
+        let (second, deps) = tracked::tracked(|| crate_group(&layout));
+        assert!(profile::get(profile::Counter::CrateFingerprintHit) > hits);
+        assert_eq!((first.count(), second.count(), deps.count()), (1, 1, 1));
         assert!(deps.still_valid());
 
         std::fs::write(temp.path().join("src/extra.rs"), "").unwrap();
@@ -752,6 +623,50 @@ mod tests {
             !deps.still_valid(),
             "a file created in src/ must invalidate the memo-hit computation"
         );
+    }
+
+    /// F3: crate B's files probed by the same long-lived server never reach
+    /// crate A's lookups: editing B's out-of-tree `#[path]` module leaves A's
+    /// cached entry valid (every probe outside `src` used to be folded into
+    /// every crate's fingerprint).
+    #[test]
+    fn another_crates_edit_does_not_invalidate_this_crates_lookups() {
+        let crate_a = TempDir::new().unwrap();
+        let crate_b = TempDir::new().unwrap();
+        std::fs::create_dir_all(crate_a.path().join("src")).unwrap();
+        std::fs::write(
+            crate_a.path().join("src/lib.rs"),
+            "pub struct Model { pub a: i32 }",
+        )
+        .unwrap();
+        std::fs::create_dir_all(crate_b.path().join("src")).unwrap();
+        std::fs::create_dir_all(crate_b.path().join("generated")).unwrap();
+        std::fs::write(
+            crate_b.path().join("src/lib.rs"),
+            "#[path = \"../generated/models.rs\"]\npub mod models;",
+        )
+        .unwrap();
+        let generated = crate_b.path().join("generated/models.rs");
+        std::fs::write(&generated, "pub struct Model { pub b: i32 }").unwrap();
+        let in_crate = |dir: &Path, path: &str| {
+            let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir);
+            get_struct_from_schema_path(path)
+        };
+        let hits = || FILE_CACHE.with(|cache| cache.borrow().struct_lookup_cache_hits);
+
+        // One crate per epoch (the manifest dir is read once per epoch).
+        bump_epoch();
+        assert!(in_crate(crate_a.path(), "crate::Model").is_some());
+        bump_epoch();
+        assert!(in_crate(crate_b.path(), "crate::models::Model").is_some());
+        std::fs::write(&generated, "pub struct Model { pub renamed: i64 }").unwrap();
+        bump_epoch();
+        let before = hits();
+        assert!(in_crate(crate_a.path(), "crate::Model").is_some());
+        assert_eq!(hits(), before + 1, "crate A's entry is still served");
+        bump_epoch();
+        let b = in_crate(crate_b.path(), "crate::models::Model").expect("resolves");
+        assert!(b.definition.contains("renamed"), "{}", b.definition);
     }
 
     const BIN_MANIFEST: &str =
