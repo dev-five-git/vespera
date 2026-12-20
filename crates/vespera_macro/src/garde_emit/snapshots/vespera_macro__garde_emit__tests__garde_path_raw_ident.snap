@@ -1,6 +1,6 @@
 ---
 source: crates/vespera_macro/src/garde_emit/tests.rs
-assertion_line: 622
+assertion_line: 680
 expression: emit_pretty(&input)
 ---
 #[allow(
@@ -37,17 +37,9 @@ impl ::vespera::__validation::garde::Validate for U {
             {
                 static __VESPERA_PATTERN_TYPE: ::std::sync::LazyLock<
                     ::vespera::__validation::garde::rules::pattern::regex::Regex,
-                > = ::std::sync::LazyLock::new(|| {
-                    ::vespera::__validation::garde::rules::pattern::regex::Regex::new(
-                            "^a",
-                        )
-                        .unwrap_or_else(|__e| {
-                            ::std::panic!(
-                                "vespera: `#[schema(pattern = {:?})]` is not a valid regex: {__e}",
-                                "^a"
-                            )
-                        })
-                });
+                > = ::std::sync::LazyLock::new(|| ::vespera::__validation::compile_pattern(
+                    "^a",
+                ));
                 if let ::std::result::Result::Err(__garde_error) = (::vespera::__validation::garde::rules::pattern::apply)(
                     &*__garde_binding,
                     (&*__VESPERA_PATTERN_TYPE,),

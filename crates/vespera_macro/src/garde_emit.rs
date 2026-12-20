@@ -435,10 +435,12 @@ fn emit_rule_blocks(
         // Validate the user-supplied regex at MACRO-EXPANSION time with
         // `regex-syntax` (the exact parser `regex` uses), so an invalid
         // pattern becomes a COMPILE error naming the field instead of a
-        // first-validation runtime panic. Only a syntactically valid pattern
-        // reaches codegen; the runtime `Regex::new` fallback below is retained
-        // solely for the rare case a valid pattern exceeds `regex`'s compiled
-        // size limit (which `regex-syntax` parsing does not enforce).
+        // first-validation runtime panic. This parser has its default (full
+        // Unicode) features, and so does the runtime `regex` (vespera's own
+        // dependency turns `unicode` on: garde alone asks only for `std`), so
+        // every pattern accepted here compiles at runtime. The runtime panic in
+        // `compile_pattern` is left only for a valid pattern over `regex`'s
+        // compiled-size limit (which `regex-syntax` parsing does not enforce).
         if let Err(__err) = regex_syntax::Parser::new().parse(pattern) {
             let msg = format!(
                 "vespera: `#[schema(pattern = {pattern:?})]` on field `{field_name}` is not a valid regex: {__err}"
@@ -469,18 +471,7 @@ fn emit_rule_blocks(
                 {
                     static #static_ident: ::std::sync::LazyLock<
                         ::vespera::__validation::garde::rules::pattern::regex::Regex,
-                    > = ::std::sync::LazyLock::new(|| {
-                        // Pattern syntax was validated at macro expansion; this
-                        // fallback only trips on the rare compiled-size-limit
-                        // case, with an actionable message naming the pattern.
-                        ::vespera::__validation::garde::rules::pattern::regex::Regex::new(#pattern)
-                            .unwrap_or_else(|__e| {
-                                ::std::panic!(
-                                    "vespera: `#[schema(pattern = {:?})]` is not a valid regex: {__e}",
-                                    #pattern
-                                )
-                            })
-                    });
+                    > = ::std::sync::LazyLock::new(|| ::vespera::__validation::compile_pattern(#pattern));
                     if let ::std::result::Result::Err(__garde_error) =
                         (::vespera::__validation::garde::rules::pattern::apply)(
                             &*__garde_binding,

@@ -3516,6 +3516,7 @@ dependencies = [
  "criterion",
  "garde",
  "insta",
+ "regex",
  "rstest",
  "serde",
  "serde_json",

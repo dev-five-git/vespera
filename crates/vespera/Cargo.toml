@@ -92,7 +92,7 @@ mimalloc = ["vespera_jni?/mimalloc"]
 # Runtime validation: `#[derive(Schema)]` additionally emits
 # `impl garde::Validate` and the `Validated<T>` extractor is enabled.
 # The `garde` crate is bundled internally and never named by user code.
-validation = ["dep:garde", "dep:serde_path_to_error", "vespera_macro/validation"]
+validation = ["dep:garde", "dep:regex", "dep:serde_path_to_error", "vespera_macro/validation"]
 
 [dependencies]
 vespera_core = { workspace = true }
@@ -117,6 +117,17 @@ vespera_jni = { workspace = true, optional = true }
 # `vespera::__validation` module so the proc-macro can name it
 # without forcing the user to add `garde` to their own Cargo.toml.
 garde = { workspace = true, optional = true }
+# The engine behind `#[schema(pattern = "...")]` (the same crate garde's
+# `pattern` rule matches with). garde itself asks for `regex` with only `std`,
+# so without this a user app whose one dependency is `vespera` would get no
+# Unicode tables: `\w`, `\d`, `\s`, `\b`, `(?i)` or `\p{..}` pass the macro's
+# compile-time `regex-syntax` check (default features = full Unicode) and then
+# panic in `Regex::new` on the first request. `unicode` makes the runtime accept
+# exactly what the macro accepts. The cheap `perf-*` engines are on; `perf-dfa`
+# (the lazy DFA, a per-regex-per-thread cache) is deliberately not, and the
+# emitted regex caps that cache anyway in case a user enables it
+# (`__validation::compile_pattern`).
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode", "perf-literal", "perf-onepass", "perf-backtrack", "perf-cache", "perf-inline"], optional = true }
 # Recovers the field path from axum's Json/Form/Query deserialization
 # rejections so `Validated<T>` can report them in the 422 envelope (already in
 # the graph via axum's json/form/query features).
