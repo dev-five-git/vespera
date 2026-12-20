@@ -13,6 +13,8 @@
   markdown table plus a log-log slope (1.0 = linear, >1 superlinear) of
   macro_expand_crate vs N.
 
+  -Rich forwards to gen-stress-app.ps1 (serde / generics / flatten / tagged-enum heavy schemas).
+
   Example: ./scripts/measure-stress.ps1 -Sizes 10,100,500 -Runs 3
 #>
 param(
@@ -110,7 +112,7 @@ function Median($xs) {
 
 $rows = @()
 foreach ($n in $Sizes) {
-  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep
+  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Rich:$Rich -Keep $Keep
   $manifest = Join-Path $dir "Cargo.toml"
   Remove-Item "$dir\openapi.json" -ErrorAction SilentlyContinue
   # warm: build deps + one pass so only the stress crate is measured
