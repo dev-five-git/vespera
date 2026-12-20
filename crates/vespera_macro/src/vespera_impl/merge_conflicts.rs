@@ -74,6 +74,7 @@ pub(super) fn check_merge_route_conflicts(
         })?;
     }
     let own = claims.clone();
+    let mut merged_any = false;
     for merge_path in merge {
         let Some((_, spec_file)) = merge_specs.spec_file_for(merge_path) else {
             continue;
@@ -107,8 +108,14 @@ pub(super) fn check_merge_route_conflicts(
                         ),
                     )
                 })?;
+                merged_any = true;
             }
         }
+    }
+    // Without a merged route `claims` is `own`: no gated route can conflict,
+    // so the per-route claim checks below are skipped.
+    if !merged_any {
+        return Ok(Vec::new());
     }
     Ok(gated_child_conflicts(metadata, &own, &claims))
 }
