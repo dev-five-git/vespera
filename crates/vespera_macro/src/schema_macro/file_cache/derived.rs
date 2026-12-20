@@ -137,6 +137,18 @@ fn stamp(path: &Path, type_id: TypeId, epoch: u64) {
     });
 }
 
+/// Drop the values not confirmed since epoch `oldest` (see `sweep`), and
+/// the files left without any.
+pub fn sweep(oldest: u64) {
+    DERIVED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for entries in cache.values_mut() {
+            entries.retain(|(_, entry)| entry.validated_epoch >= oldest);
+        }
+        cache.retain(|_, entries| !entries.is_empty());
+    });
+}
+
 /// This thread's derived entries and the dependencies stored with them (for
 /// the profile report).
 pub fn retained() -> (usize, usize) {

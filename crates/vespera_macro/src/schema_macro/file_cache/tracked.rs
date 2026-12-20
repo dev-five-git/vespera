@@ -216,6 +216,38 @@ pub fn tracked_group<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
     (value, deps)
 }
 
+/// A map of [`Tracked`] entries that stays bounded in a long-lived server:
+/// an insert in a sweep epoch drops the entries not confirmed for
+/// `sweep::STALE_AFTER` epochs (see `sweep`). Under rustc nothing is dropped.
+pub struct TrackedMemo<K, T> {
+    entries: std::collections::HashMap<K, Tracked<T>>,
+    swept: u64,
+}
+
+impl<K: std::hash::Hash + Eq, T: Clone> TrackedMemo<K, T> {
+    /// An empty memo.
+    pub fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            swept: 0,
+        }
+    }
+
+    /// The value of `key` while its inputs are unchanged ([`Tracked::get`]).
+    pub fn get(&mut self, key: &K) -> Option<T> {
+        self.entries.get_mut(key).and_then(Tracked::get)
+    }
+
+    /// Store `entry` for `key`, sweeping stale entries first when due.
+    pub fn insert(&mut self, key: K, entry: Tracked<T>) {
+        if let Some(oldest) = super::sweep::due(&mut self.swept) {
+            self.entries
+                .retain(|_, entry| entry.validated_epoch >= oldest);
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
 /// A cross-invocation memo entry: the value, its inputs and the epoch they
 /// were last confirmed in (checked once per epoch).
 pub struct Tracked<T> {

@@ -5,7 +5,7 @@
 //! file outside the module directory).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use super::{Cursor, descend, descend_all, file_cache, ident_name, open_file};
@@ -29,9 +29,9 @@ pub fn declared_module_of(
     disk: &[String],
 ) -> Option<Vec<String>> {
     type Key = (CrateLayout, String, Vec<String>);
-    type Memo = HashMap<Key, file_cache::Tracked<Option<Vec<String>>>>;
+    type Memo = file_cache::TrackedMemo<Key, Option<Vec<String>>>;
     thread_local! {
-        static MEMO: RefCell<Memo> = RefCell::new(HashMap::new());
+        static MEMO: RefCell<Memo> = RefCell::new(file_cache::TrackedMemo::new());
     }
     // A missing file is declared nowhere (the fingerprint lookup is the
     // epoch-cached `fs::metadata`, recorded as an input of an enclosing
@@ -39,11 +39,7 @@ pub fn declared_module_of(
     // file of the tree is a directory, so the walk finds nothing for it.
     file_cache::get_file_fingerprint(file)?;
     let key: Key = (layout.clone(), path_key(file), disk.to_vec());
-    let hit = MEMO.with(|memo| {
-        memo.borrow_mut()
-            .get_mut(&key)
-            .and_then(file_cache::Tracked::get)
-    });
+    let hit = MEMO.with(|memo| memo.borrow_mut().get(&key));
     if let Some(hit) = hit {
         return hit;
     }

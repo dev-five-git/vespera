@@ -89,13 +89,15 @@ pub mod profile;
 mod shallow;
 /// The file data a parallel worker inherits from its caller.
 pub mod share;
+/// Bounded memory: stale path-keyed entries are dropped periodically.
+mod sweep;
 /// Results read off several files, reused while none of them changed.
 mod tracked;
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,
 };
-pub use tracked::Tracked;
+pub use tracked::{Tracked, TrackedMemo};
 
 /// Combined per-file fingerprint: modification time **and** byte length,
 /// both read from a single `fs::metadata` call.
@@ -279,14 +281,16 @@ thread_local! {
 /// invalidation semantics for long-lived processes (e.g. rust-analyzer).
 pub fn bump_epoch() {
     let stable = sources_stable();
-    FILE_CACHE.with(|cache| {
+    let epoch = FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.epoch = cache.epoch.wrapping_add(1);
         cache.sources_stable = stable;
         // Readable only within their epoch (a cycle check reads other
         // models from disk): dropped here, not kept forever.
         cache.circular_analysis.clear();
+        cache.epoch
     });
+    sweep::sweep_if_due(epoch, stable);
     if profile_every_epoch() {
         print_profile_summary();
     }
