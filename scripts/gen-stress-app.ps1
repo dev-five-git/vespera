@@ -15,6 +15,10 @@
   alias, a struct-typed `Path<ItemPath>` returning `Result<Json<T>, AppError>`,
   and a query + body returning the alias under a `use .. as ApiResult` rename
   (the fifth keeps the default shape).
+  -Orm adds a sea-orm dependency and src/orm/: Routes/10 (min 6) SeaORM entity
+  models in a belongs_to / has_many chain, each with 6 `schema_type!` derivations
+  (name / pick / omit / partial / omit_default + add / rename_all), plus a
+  `#[serde(default)]`-heavy `Settings` struct with 3 more (output suffix `o`).
   Measure with scripts/measure-stress.ps1.
 #>
 param(
@@ -22,17 +26,18 @@ param(
   [string]$Out = "",
   [switch]$Control,
   [string]$Keep = "",
-  [switch]$Extended
+  [switch]$Extended,
+  [switch]$Orm
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $Routes) }
+if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $(if ($Orm) { "o" } else { "" }) + $Routes) }
 # .NET file APIs (WriteAllText) resolve a relative path against the process
 # directory, which `Set-Location` does not change: resolve it once, against
 # the PowerShell location, so every later use names the same directory.
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $repoFwd = $repo -replace '\\', '/'
-New-Item -ItemType Directory -Force -Path "$Out\src\routes", "$Out\src\models" | Out-Null
+New-Item -ItemType Directory -Force -Path "$Out\src\routes", "$Out\src\models", "$Out\src\orm" | Out-Null
 
 $toml = @"
 [package]
@@ -47,12 +52,14 @@ publish = false
 vespera = { path = "$repoFwd/crates/vespera" }
 serde = { version = "1", features = ["derive"] }
 "@
+if ($Orm) { $toml += "`nsea-orm = { version = `"^2.0.4`", default-features = false, features = [`"macros`", `"with-chrono`"] }`n" }
 [IO.File]::WriteAllText("$Out\Cargo.toml", $toml)
 if (Test-Path "$repo\Cargo.lock") { Copy-Item "$repo\Cargo.lock" "$Out\Cargo.lock" -Force }
 
 [IO.File]::WriteAllText("$Out\src\lib.rs", @"
 #![allow(clippy::all, clippy::pedantic, unused)]
 pub mod models;
+$(if ($Orm) { "pub mod orm;" } else { "" })
 mod routes;
 use vespera::{axum, vespera};
 pub fn create_app() -> axum::Router {
@@ -128,6 +135,70 @@ for ($f = 0; $f -lt $files; $f++) {
   [IO.File]::WriteAllText("$Out\src\routes\g$f.rs", $sb.ToString())
 }
 [IO.File]::WriteAllText("$Out\src\routes\mod.rs", $modLines.ToString())
+
+if ($Orm) {
+  $models = [Math]::Max(6, [Math]::Floor($Routes / 10))
+  $ormMod = New-Object Text.StringBuilder
+  for ($k = 0; $k -lt $models; $k++) {
+    [void]$ormMod.AppendLine("pub mod e$k;")
+    $parent = if ($k -gt 0) { "    pub parent_id: i32,`n    #[sea_orm(belongs_to, from = `"parent_id`", to = `"id`")]`n    pub parent: HasOne<super::e$($k - 1)::Entity>,`n" } else { "" }
+    $child = if ($k -lt $models - 1) { "    #[sea_orm(has_many)]`n    pub children: HasMany<super::e$($k + 1)::Entity>,`n" } else { "" }
+    $src = @"
+use sea_orm::entity::prelude::*;
+use serde::{Deserialize, Serialize};
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = "e$k")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub title: String,
+    pub note: String,
+    pub count: i64,
+    pub label: Option<String>,
+    pub flag: bool,
+    #[sea_orm(default_value = "0")]
+    pub rank: i32,
+    pub ratio: f64,
+    pub created_at: DateTimeWithTimeZone,
+$parent$child}
+
+impl ActiveModelBehavior for ActiveModel {}
+
+/// Settings $k (serde defaults).
+#[derive(Clone, Debug, Serialize, Deserialize, vespera::Schema)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings$k {
+    pub name: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub count: i64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub flag: bool,
+    #[serde(default)]
+    pub ratio: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+vespera::schema_type!(Settings${k}Patch from Settings$k, partial);
+vespera::schema_type!(Settings${k}Pick from Settings$k, pick = ["name", "note", "count"]);
+vespera::schema_type!(Settings${k}Omit from Settings$k, omit = ["ratio"]);
+
+vespera::schema_type!(Schema from Model, name = "E${k}Schema");
+vespera::schema_type!(E${k}Pick from Model, pick = ["id", "title", "note", "count"]);
+vespera::schema_type!(E${k}Omit from Model, omit = ["created_at"]);
+vespera::schema_type!(E${k}Patch from Model, pick = ["title", "note", "label", "flag"], partial);
+vespera::schema_type!(E${k}Create from Model, omit_default, pick = ["title", "note", "count"], add = [("request_id": String)]);
+vespera::schema_type!(E${k}Snake from Model, pick = ["id", "count", "ratio"], rename_all = "snake_case");
+"@
+    [IO.File]::WriteAllText("$Out\src\orm\e$k.rs", $src)
+  }
+  [IO.File]::WriteAllText("$Out\src\orm\mod.rs", $ormMod.ToString())
+}
 
 if ($Control) {
   foreach ($f in Get-ChildItem "$Out\src" -Recurse -Filter *.rs) {
