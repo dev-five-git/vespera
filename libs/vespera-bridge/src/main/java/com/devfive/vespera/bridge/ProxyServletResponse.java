@@ -258,13 +258,16 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      * when nothing is recorded yet. The caller then replays their entries
      * in order through {@link #addHeader}: each replayed entry is recorded at
      * an index no greater than its own, so it only ever overwrites entries the
-     * caller already read. The arrays then belong to this response.
+     * caller already read. The arrays then belong to this response (returns
+     * whether it took them).
      */
-    void adoptWrittenStorage(String[] names, String[] values) {
-        if (writtenCount == 0 && names.length > 0) {
-            writtenNames = names;
-            writtenValues = values;
+    boolean adoptWrittenStorage(String[] names, String[] values) {
+        if (writtenCount != 0 || names.length == 0) {
+            return false;
         }
+        writtenNames = names;
+        writtenValues = values;
+        return true;
     }
 
     private void remember(String name, String value) {

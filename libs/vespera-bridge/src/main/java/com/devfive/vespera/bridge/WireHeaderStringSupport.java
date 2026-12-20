@@ -27,10 +27,10 @@ import java.nio.charset.StandardCharsets;
  */
 final class WireHeaderStringSupport {
 
-    private static final int DIRECT_STRING_SCRATCH_INITIAL = 256;
+    /** Smallest per-thread scratch kept (header JSON copies, direct strings). */
+    static final int SCRATCH_FLOOR = 512;
+    /** Largest header JSON / string copied through the per-thread scratch. */
     static final int DIRECT_STRING_SCRATCH_MAX = 8 * 1024;
-    private static final ThreadLocal<byte[]> DIRECT_STRING_SCRATCH =
-            ThreadLocal.withInitial(() -> new byte[DIRECT_STRING_SCRATCH_INITIAL]);
 
     /**
      * Canonical wire-header names indexed by their byte length; row {@code n} holds only
@@ -224,7 +224,11 @@ final class WireHeaderStringSupport {
     }
 
     static void clearCurrentThreadBuffers() {
-        DIRECT_STRING_SCRATCH.remove();
+        BridgeThreadState state = BridgeThreadState.peek();
+        if (state != null) {
+            state.scratch = null;
+            state.scratchInUse = false;
+        }
     }
 
     static String readAsciiString(ByteBuffer buf, int start, int len) {
@@ -293,14 +297,26 @@ final class WireHeaderStringSupport {
         return true;
     }
 
-    /** This thread's string scratch, grown to at least {@code required} (at most {@link #DIRECT_STRING_SCRATCH_MAX}) bytes. */
+    /**
+     * A scratch of at least {@code required} (at most
+     * {@link #DIRECT_STRING_SCRATCH_MAX}) bytes for copying one direct-buffer
+     * string: this thread's {@link BridgeThreadState} scratch, unless it holds
+     * a header being parsed (or this is a virtual thread), then a fresh one.
+     * The copy and the {@code String} construction happen back to back, so a
+     * nested parse between two strings cannot disturb it.
+     */
     static byte[] directStringScratch(int required) {
-        byte[] scratch = DIRECT_STRING_SCRATCH.get();
-        if (scratch.length < required) {
-            scratch = new byte[Math.min(
-                    DIRECT_STRING_SCRATCH_MAX,
-                    Math.max(required, scratch.length * 2))];
-            DIRECT_STRING_SCRATCH.set(scratch);
+        if (VesperaDirectBufferPool.currentThreadIsVirtual()) {
+            return new byte[required];
+        }
+        BridgeThreadState state = BridgeThreadState.current();
+        if (state.scratchInUse) {
+            return new byte[required];
+        }
+        byte[] scratch = state.scratch;
+        if (scratch == null || scratch.length < required) {
+            scratch = state.scratch = new byte[Math.min(DIRECT_STRING_SCRATCH_MAX,
+                    Math.max(SCRATCH_FLOOR, BridgeThreadState.Decay.powerOfTwoAtLeast(required)))];
         }
         return scratch;
     }

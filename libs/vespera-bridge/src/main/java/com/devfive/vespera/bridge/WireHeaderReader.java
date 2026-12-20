@@ -39,12 +39,15 @@ final class WireHeaderReader {
         WireHeaderStringSupport.clearCurrentThreadBuffers();
     }
 
-    private final ByteBuffer buf;
-    private final byte[] array;
+    // Not final: a pooled reader ({@link #applyPooled}) is re-bound per parse.
+    private ByteBuffer buf;
+    private byte[] array;
     private int pos;
-    private final int end;
+    private int end;
     /** This thread's direct-buffer string scratch, fetched on the first direct string. */
     private byte[] directScratch;
+    /** Set while a pooled reader parses (a re-entrant parse gets a fresh reader). */
+    private boolean inUse;
 
     private WireHeaderReader(ByteBuffer buf, int off, int len) {
         this.buf = buf;
@@ -61,45 +64,46 @@ final class WireHeaderReader {
     }
 
     /**
+     * {@link #apply(byte[], int, int, BiConsumer)} with {@code state}'s pooled
+     * reader (one per thread, re-bound per parse) instead of a new one.
+     */
+    static int applyPooled(BridgeThreadState state, byte[] buf, int off, int len,
+            BiConsumer<String, String> headerSink) {
+        WireHeaderReader r = state.reader;
+        if (r == null) {
+            r = state.reader = new WireHeaderReader(buf, off, len);
+        } else if (r.inUse) {
+            return apply(buf, off, len, headerSink);
+        } else {
+            r.array = buf;
+            r.pos = off;
+            r.end = off + len;
+        }
+        r.inUse = true;
+        try {
+            return applyInner(r, headerSink);
+        } finally {
+            r.inUse = false;
+            r.array = null;
+        }
+    }
+
+    /**
      * Parse the header JSON in {@code buf[off .. off+len]} and apply
      * the headers via {@code headerSink} (invoked once per header value;
      * multiple times for multi-valued headers such as {@code set-cookie}).
      * Returns the parsed status — defaults to {@code 500} when the
      * {@code status} field is absent, matching {@code decodeResponse}.
-     *
-     * <p>The status was previously delivered through an {@code IntConsumer
-     * statusSink} parameter that callers had to thread through an
-     * {@code int[1]} holder + capturing lambda; returning the status
-     * directly drops both per-response allocations at every call site
-     * (sync, direct, streaming header callback, async build).
      */
-    static int apply(
-            ByteBuffer buf,
-            int off,
-            int len,
-            BiConsumer<String, String> headerSink) {
+    static int apply(ByteBuffer buf, int off, int len, BiConsumer<String, String> headerSink) {
         return applyInner(new WireHeaderReader(buf, off, len), headerSink);
     }
 
-    static int apply(
-            byte[] buf,
-            int off,
-            int len,
-            BiConsumer<String, String> headerSink) {
+    static int apply(byte[] buf, int off, int len, BiConsumer<String, String> headerSink) {
         return applyInner(new WireHeaderReader(buf, off, len), headerSink);
     }
 
-    /**
-     * Shared tokenizer body for both {@link #apply(ByteBuffer, int, int,
-     * BiConsumer)} and {@link #apply(byte[], int, int, BiConsumer)} —
-     * they differ only in which constructor built the reader, and the
-     * reader's {@link #byteAt} already branches on whichever backing
-     * storage is non-null, so the parse loop is byte-identical between
-     * the two overloads. Returns the parsed status (default {@code 500}
-     * when absent) — the {@code IntConsumer} sink the previous shape
-     * called exactly once at the very end was a per-response holder +
-     * lambda the caller could now skip.
-     */
+    /** Shared tokenizer body of both {@code apply} overloads (default status {@code 500}). */
     private static int applyInner(
             WireHeaderReader r,
             BiConsumer<String, String> headerSink) {
@@ -255,10 +259,7 @@ final class WireHeaderReader {
     static final class Decoded {
         int status = 500;
         Map<String, Object> headers;
-        // Defaults to the shared empty immutable map; overwritten by decode()
-        // when a metadata object is present — a single-entry Map.of for the
-        // common {"version":...} shape (no hash table), a LinkedHashMap only
-        // for the rare 2+ key case.
+        /** {@code Map.of()}, a one-entry {@code Map.of}, or a LinkedHashMap for 2+ keys (see decode()). */
         Map<String, String> metadata = Map.of();
         List<Map<String, Object>> validationErrors;
     }
@@ -267,9 +268,7 @@ final class WireHeaderReader {
      * Full decode of the response wire header for
      * {@link VesperaBridge#decodeResponse(byte[])} — {@code status},
      * {@code headers} ({@link String} or {@link List}&lt;String&gt; for
-     * multi-valued names), {@code metadata}, and {@code validation_errors}
-     * — reusing this reader's tested tokenizer (hand-rolled, no per-response
-     * parser or {@code IOContext} allocation).
+     * multi-valued names), {@code metadata}, and {@code validation_errors}.
      *
      * <p>Produces the well-formed, fixed-schema header the Rust {@code serde_json} side
      * emits: status defaults to {@code 500} when absent; {@code headers}
@@ -704,7 +703,7 @@ final class WireHeaderReader {
             pos = start;
             throw err("expected number");
         }
-        String token = asciiToken(start, pos - start);
+        String token = readAsciiString(start, pos - start);
         try {
             if (floating) {
                 return Double.valueOf(token);
@@ -726,10 +725,6 @@ final class WireHeaderReader {
             any = true;
         }
         return any;
-    }
-
-    private String asciiToken(int start, int len) {
-        return readAsciiString(start, len);
     }
 
     private String readAsciiString(int start, int len) {

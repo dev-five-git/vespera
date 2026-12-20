@@ -84,7 +84,7 @@ final class HeaderPolicy {
         String[] names = headers.names;
         String[] values = headers.values;
         if (response instanceof ProxyServletResponse proxied) {
-            proxied.adoptWrittenStorage(names, values);
+            headers.arraysAdopted = proxied.adoptWrittenStorage(names, values);
         }
         Set<String> tokens = headers.connectionTokens;
         for (int i = 0; i < n; i++) {
@@ -129,6 +129,40 @@ final class HeaderPolicy {
         boolean panicked;
         /** -1 = absent, -2 = present but invalid/conflicting, else the value. */
         private long declaredContentLength = -1;
+
+        /** Whether a {@link ProxyServletResponse} adopted {@link #names} / {@link #values}. */
+        private boolean arraysAdopted;
+
+        /** {@code state}'s pooled accumulator (lent until {@link #giveBack}), or a new one. */
+        static ResponseHeaderAccumulator borrow(BridgeThreadState state) {
+            if (state.accumulator instanceof ResponseHeaderAccumulator pooled) {
+                state.accumulator = null;
+                return pooled;
+            }
+            return new ResponseHeaderAccumulator();
+        }
+
+        /**
+         * Reset and return this accumulator to {@code state}'s pool: arrays a
+         * response adopted are let go, others are cleared (no response data
+         * is retained) and kept unless they grew large.
+         */
+        void giveBack(BridgeThreadState state) {
+            if (arraysAdopted || names.length > 64) {
+                names = NONE;
+                values = NONE;
+            } else {
+                java.util.Arrays.fill(names, 0, count, null);
+                java.util.Arrays.fill(values, 0, count, null);
+            }
+            arraysAdopted = false;
+            count = 0;
+            connectionTokens = null;
+            status = 500;
+            panicked = false;
+            declaredContentLength = -1;
+            state.accumulator = this;
+        }
 
         @Override
         public void markPanicked() {

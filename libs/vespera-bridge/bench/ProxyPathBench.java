@@ -217,13 +217,6 @@ public final class ProxyPathBench {
             // Header names in the fixture: exact or lower-case spellings only
             // (what the proxy asks for), so no per-call lower-casing.
             String[] v = values.get(name);
-            if (v == null) {
-                for (Map.Entry<String, String[]> e : values.entrySet()) {
-                    if (e.getKey().equalsIgnoreCase(name)) {
-                        return e.getValue();
-                    }
-                }
-            }
             return v;
         }
 

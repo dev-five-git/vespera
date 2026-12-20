@@ -71,18 +71,17 @@ final class VesperaWireCodec {
     static final int MAX_WIRE_HEADER_BYTES = 1024 * 1024;
 
     /**
-     * Per-thread reusable byte buffer for {@link #fillHeaderJson}.
-     * Reset (size cleared, capacity preserved) per call and filled
-     * byte-direct — no per-call encoder object.  If one request grows
-     * the backing array past {@link #HEADER_RETAIN_CAPACITY}, the next
-     * use on that thread drops it back to {@link #HEADER_INITIAL_CAPACITY}
-     * so oversized cookies/headers do not pin a large array for the
-     * servlet-thread lifetime.  Virtual-thread caveat as the direct pool:
-     * each vthread gets its own ~256 B buffer in Java 21+ and loses pooling
-     * until GC.
+     * The reusable encode buffer for {@link #fillHeaderJson} lives in this
+     * thread's {@link BridgeThreadState} ({@code header}). Reset (size cleared,
+     * capacity preserved) per call and filled byte-direct — no per-call
+     * encoder object. A buffer one request grew past
+     * {@link #HEADER_RETAIN_CAPACITY} is dropped right after use; a grown one
+     * decays back once requests stop needing it. A virtual thread never pools
+     * (a {@code ThreadLocal} would bind to the virtual thread): it gets one
+     * buffer sized from {@link #virtualHeaderHint}, so a typical header never
+     * regrows it.
      */
-    private static final ThreadLocal<ExposedByteArrayOutputStream> HEADER_BUF =
-            ThreadLocal.withInitial(() -> new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY));
+    private static volatile int virtualHeaderHint = HEADER_INITIAL_CAPACITY;
 
     /**
      * Drop this thread's reusable wire-header encoder buffer. Intended for
@@ -90,11 +89,22 @@ final class VesperaWireCodec {
      * the pool hot and must not call this per request.
      */
     static void clearCurrentThreadBuffers() {
-        HEADER_BUF.remove();
+        BridgeThreadState state = BridgeThreadState.peek();
+        if (state != null) {
+            state.header = null;
+        }
     }
 
     static int currentHeaderBufferCapacityForTest() {
-        return HEADER_BUF.get().capacity();
+        BridgeThreadState state = BridgeThreadState.current();
+        if (state.header == null) {
+            headerBuffer(state);
+        }
+        return state.header.capacity();
+    }
+
+    static int virtualHeaderHintForTest() {
+        return virtualHeaderHint;
     }
 
     // ── Encode ───────────────────────────────────────────────────────
@@ -410,7 +420,7 @@ final class VesperaWireCodec {
 
     /**
      * Internal: serialise the wire request header JSON
-     * <strong>byte-direct</strong> into the per-thread {@link #HEADER_BUF}
+     * <strong>byte-direct</strong> into this thread's reusable encode buffer
      * — no intermediate object tree or generator buffer is allocated.
      * Emits {@code v}, {@code method}, {@code path} (with the
      * query string appended as {@code ?query} — no separate {@code query}
@@ -462,8 +472,18 @@ final class VesperaWireCodec {
      */
     static ExposedByteArrayOutputStream fillHeaderJson(String appName, String method,
             String path, String query, HeaderSource headers) {
+        return fillHeaderJson(null, appName, method, path, query, headers);
+    }
+
+    /**
+     * {@link #fillHeaderJson(String, String, String, String, HeaderSource)}
+     * into {@code state}'s encode buffer ({@code null}: look it up), for a
+     * caller that already holds this thread's {@link BridgeThreadState}.
+     */
+    static ExposedByteArrayOutputStream fillHeaderJson(BridgeThreadState state, String appName,
+            String method, String path, String query, HeaderSource headers) {
         String normalizedAppName = normalizedAppName(appName);
-        ExposedByteArrayOutputStream buf = reusableHeaderBuffer();
+        ExposedByteArrayOutputStream buf = state != null ? headerBuffer(state) : reusableHeaderBuffer();
         buf.filling = true;
         try {
             beginHeaderJson(buf, method, path, query);
@@ -668,16 +688,28 @@ final class VesperaWireCodec {
         return trimmed == null || trimmed.isEmpty() ? null : trimmed;
     }
 
+    /** This thread's encode buffer (a hint-sized fresh one on a virtual thread). */
     static ExposedByteArrayOutputStream reusableHeaderBuffer() {
-        ExposedByteArrayOutputStream buf = HEADER_BUF.get();
-        if (buf.filling) {
+        if (VesperaDirectBufferPool.currentThreadIsVirtual()) {
+            ExposedByteArrayOutputStream buf = new ExposedByteArrayOutputStream(virtualHeaderHint);
+            buf.virtualThread = true;
+            return buf;
+        }
+        return headerBuffer(BridgeThreadState.current());
+    }
+
+    /** {@code state}'s encode buffer, cleared; a fresh, unpooled one while it is filling (re-entry). */
+    static ExposedByteArrayOutputStream headerBuffer(BridgeThreadState state) {
+        ExposedByteArrayOutputStream buf = state.header;
+        if (buf != null && buf.filling) {
             // Re-entered from a callback of the encode in progress on this
             // thread: leave that buffer alone (this one is not pooled).
             return new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
         }
-        if (buf.capacity() > HEADER_RETAIN_CAPACITY) {
+        if (buf == null || buf.capacity() > HEADER_RETAIN_CAPACITY) {
             buf = new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
-            HEADER_BUF.set(buf);
+            buf.owner = state;
+            state.header = buf;
         } else {
             buf.clear();
         }
@@ -685,21 +717,48 @@ final class VesperaWireCodec {
     }
 
     /**
-     * Proactively release a per-thread header buffer that one pathologically
-     * large header grew past {@link #HEADER_RETAIN_CAPACITY}. Called right
-     * after the header is built and consumed, so the oversized backing array
-     * is dropped immediately instead of staying pinned for the servlet
-     * thread's lifetime until that thread happens to encode another request.
-     *
-     * <p>The bytes have already been consumed by the caller
-     * ({@code assembleWire} / {@code assembleInto} / {@code dispatchBytes})
-     * before this runs, so replacing the buffer here is safe.
-     * {@link #reusableHeaderBuffer()} still keeps its lazy shrink as a
-     * defense-in-depth fallback for any path that does not call this.
+     * Retention bookkeeping once the header in {@code buf} has been consumed
+     * (the caller's {@code assembleWire} / {@code assembleInto} /
+     * {@code dispatchBytes} ran, so replacing the buffer is safe): a pooled
+     * buffer one pathologically large header grew past
+     * {@link #HEADER_RETAIN_CAPACITY} is dropped immediately, and a grown one
+     * shrinks after {@link BridgeThreadState#DECAY_DISPATCHES} requests that
+     * used at most a quarter of it. A virtual thread's buffer feeds the size
+     * hint the next one starts from.
      */
     static void shrinkHeaderBufferIfOversized(ExposedByteArrayOutputStream buf) {
-        if (buf.capacity() > HEADER_RETAIN_CAPACITY) {
-            HEADER_BUF.set(new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY));
+        BridgeThreadState owner = buf.owner;
+        if (owner == null) {
+            if (buf.virtualThread) {
+                adjustVirtualHeaderHint(buf.length());
+            }
+            return;
+        }
+        if (owner.header != buf) {
+            return;
+        }
+        int capacity = buf.capacity();
+        int target = capacity > HEADER_RETAIN_CAPACITY
+                ? HEADER_INITIAL_CAPACITY
+                : owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE);
+        if (target != capacity) {
+            ExposedByteArrayOutputStream smaller = new ExposedByteArrayOutputStream(target);
+            smaller.owner = owner;
+            owner.header = smaller;
+        }
+    }
+
+    /**
+     * Track the header sizes virtual threads encode: grow the hint to hold the
+     * last one (at most {@link #HEADER_RETAIN_CAPACITY}), halve it when a header
+     * used no more than a quarter of it. Racy by design (a plain hint).
+     */
+    private static void adjustVirtualHeaderHint(int used) {
+        int hint = virtualHeaderHint;
+        if (used > hint) {
+            virtualHeaderHint = Math.min(HEADER_RETAIN_CAPACITY, BridgeThreadState.Decay.powerOfTwoAtLeast(used));
+        } else if (used <= hint / 4 && hint > HEADER_INITIAL_CAPACITY) {
+            virtualHeaderHint = hint / 2;
         }
     }
 

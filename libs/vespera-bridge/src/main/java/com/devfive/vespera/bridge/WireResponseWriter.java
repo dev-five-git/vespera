@@ -114,10 +114,36 @@ final class WireResponseWriter {
         return commitHeader(acc, response);
     }
 
+    /**
+     * {@code state} non-null (the DIRECT proxy path): the accumulator and the
+     * reader come from this thread's pool, so the caller must
+     * {@link HeaderPolicy.ResponseHeaderAccumulator#giveBack} the result.
+     */
     private static HeaderPolicy.ResponseHeaderAccumulator applyWireHeaderToResponse(
-            ByteBuffer wire, int off, int len, HttpServletResponse response) {
-        HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
-        acc.status = WireHeaderReader.apply(wire, off, len, acc);
+            ByteBuffer wire, int off, int len, HttpServletResponse response, BridgeThreadState state) {
+        if (state == null) {
+            HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
+            acc.status = WireHeaderReader.apply(wire, off, len, acc);
+            return commitHeader(acc, response);
+        }
+        HeaderPolicy.ResponseHeaderAccumulator acc = HeaderPolicy.ResponseHeaderAccumulator.borrow(state);
+        int end = off + len;
+        if (!wire.hasArray() && end <= WireHeaderStringSupport.DIRECT_STRING_SCRATCH_MAX) {
+            // One absolute bulk copy of the header JSON into this thread's
+            // scratch, then the array reader: no per-byte bounds-checked
+            // get(i), and each String is built straight from the scratch (one
+            // copy instead of direct -> scratch -> String per value). Copied
+            // to the same offsets, so parse errors report the same positions.
+            byte[] scratch = state.acquireScratch(end, WireHeaderStringSupport.SCRATCH_FLOOR);
+            try {
+                wire.get(off, scratch, off, len);
+                acc.status = WireHeaderReader.applyPooled(state, scratch, off, len, acc);
+            } finally {
+                state.releaseScratch(scratch, end, WireHeaderStringSupport.SCRATCH_FLOOR);
+            }
+        } else {
+            acc.status = WireHeaderReader.apply(wire, off, len, acc);
+        }
         return commitHeader(acc, response);
     }
 
@@ -203,23 +229,35 @@ final class WireResponseWriter {
         return applyDirectHeaderAndPositionBody(wireResp, response, null);
     }
 
+    static int applyDirectHeaderAndPositionBody(
+            ByteBuffer wireResp, HttpServletResponse response, String method) {
+        return applyDirectHeaderAndPositionBody(wireResp, response, method,
+                wireResp.isDirect() && !VesperaDirectBufferPool.currentThreadIsVirtual()
+                        ? BridgeThreadState.current() : null);
+    }
+
     /**
      * Commit status + headers from the direct buffer, set the proxy-owned
      * {@code Content-Length}, position the buffer at the body region, and
      * return how many body bytes must be written (0 when the status or
-     * method forbids a body).
+     * method forbids a body). {@code state}: this thread's, already looked
+     * up by the caller ({@code null} parses the buffer in place).
      */
     static int applyDirectHeaderAndPositionBody(
-            ByteBuffer wireResp, HttpServletResponse response, String method) {
+            ByteBuffer wireResp, HttpServletResponse response, String method, BridgeThreadState state) {
         int headerLen = readValidatedHeaderLen(wireResp);
         HeaderPolicy.ResponseHeaderAccumulator acc =
-                applyWireHeaderToResponse(wireResp, 4, headerLen, response);
+                applyWireHeaderToResponse(wireResp, 4, headerLen, response, state);
         int bodyOff = 4 + headerLen;
         int bodyLen = wireResp.limit() - bodyOff;
+        int status = acc.status;
         setServletContentLength(response, bufferedContentLength(
-                acc.status, method, bodyLen, acc.declaredContentLength()));
+                status, method, bodyLen, acc.declaredContentLength()));
+        if (state != null) {
+            acc.giveBack(state);
+        }
         wireResp.position(bodyOff);
-        return responsePermitsBody(acc.status, method) ? bodyLen : 0;
+        return responsePermitsBody(status, method) ? bodyLen : 0;
     }
 
     // ── Streaming header callback ─────────────────────────────────────────

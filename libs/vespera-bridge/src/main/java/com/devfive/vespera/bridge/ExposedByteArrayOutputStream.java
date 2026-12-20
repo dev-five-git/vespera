@@ -39,6 +39,10 @@ final class ExposedByteArrayOutputStream extends ByteArrayOutputStream implement
     boolean filling;
     /** Whether {@link #put(String, String)} already opened the {@code "headers"} object. */
     boolean headersStarted;
+    /** The thread state this buffer is pooled in; {@code null} for an unpooled one. */
+    BridgeThreadState owner;
+    /** An unpooled buffer of a virtual thread (its size feeds the codec's hint). */
+    boolean virtualThread;
     /** Name scratch lent to {@link HeaderPolicy#forEachRequestHeader}; {@code null} while lent. */
     private String[] namePairs;
 
