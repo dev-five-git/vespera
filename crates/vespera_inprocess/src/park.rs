@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn a_wake_before_the_park_is_not_lost() {
-        let parker = Parker::new();
+        let parker = Parker::default();
         parker.unpark();
         parker.unpark(); // coalesced: one pending wake-up
         parker.park(); // returns at once

@@ -458,6 +458,20 @@ mod tests {
         captured.0.lock().unwrap().clone()
     }
 
+    /// `in_span` passes a pending tail through (a resumable overflow whose
+    /// body waits) and reports the outcome once it completes.
+    #[test]
+    fn in_span_passes_a_waiting_tail_through() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(in_span(Span::none(), async {
+            tokio::task::yield_now().await;
+            crate::StreamOutcome::Complete
+        }));
+        assert_eq!(outcome, crate::StreamOutcome::Complete);
+    }
+
     #[test]
     fn router_without_a_dispatch_span_is_the_uninstrumented_one() {
         let app =
