@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -22,9 +21,9 @@ class OpenApiJsonTest {
         Map<String, Object> object = OpenApiJson.asObject(tree);
         assertEquals(List.of("b", "a"), List.copyOf(object.keySet()));
         List<Object> array = OpenApiJson.asArray(object.get("b"));
-        assertEquals(new BigDecimal("1"), array.get(0));
-        assertEquals(new BigDecimal("-2.50"), array.get(1));
-        assertEquals(new BigDecimal("3e2"), array.get(2));
+        assertEquals(new OpenApiJson.JsonNumber("1"), array.get(0));
+        assertEquals(new OpenApiJson.JsonNumber("-2.50"), array.get(1));
+        assertEquals(new OpenApiJson.JsonNumber("3e2"), array.get(2));
         assertEquals(Boolean.TRUE, array.get(3));
         assertEquals(Boolean.FALSE, array.get(4));
         assertNull(array.get(5));
@@ -56,10 +55,76 @@ class OpenApiJsonTest {
     }
 
     @Test
+    void writeUtf8IsTheUtf8OfWrite() {
+        java.util.Random random = new java.util.Random(7);
+        char[] alphabet = {'a', '"', '\\', '/', '\n', '\r', '\t', '\b', '\f', '\u0000', '\u001f', ' ', '\u007f',
+            '\u0080', '\u00e9', '\u07ff', '\u0800', '\u20ac', '\uffff', '\uD83D', '\uDE00', '\uD800'};
+        for (int i = 0; i < 2_000; i++) {
+            StringBuilder text = new StringBuilder();
+            int length = random.nextInt(12);
+            for (int c = 0; c < length; c++) {
+                text.append(alphabet[random.nextInt(alphabet.length)]);
+            }
+            Map<String, Object> tree = new LinkedHashMap<>();
+            tree.put(text.toString(), new ArrayList<>(List.of(text.toString(), new OpenApiJson.JsonNumber("-1.5e3"))));
+            tree.put("n", null);
+            tree.put("b", Boolean.FALSE);
+            String expected = OpenApiJson.write(tree);
+            assertEquals(expected, new String(OpenApiJson.writeUtf8(tree), StandardCharsets.UTF_8));
+            // Lone surrogates are escaped, so the bytes are always valid UTF-8 and parse back.
+            assertEquals(tree, OpenApiJson.parse(OpenApiJson.writeUtf8(tree)));
+        }
+        // Past the initial buffer.
+        String big = "\u00e9x".repeat(50_000);
+        assertEquals(OpenApiJson.write(big), new String(OpenApiJson.writeUtf8(big), StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> OpenApiJson.writeUtf8(new Object()));
+    }
+
+    @Test
+    void malformedUtf8IsRejectedNotReplaced() {
+        assertEquals("caf\u00e9 \uD83D\uDE00", OpenApiJson.parse(
+                "\"caf\u00e9 \uD83D\uDE00\"".getBytes(StandardCharsets.UTF_8)));
+        List<byte[]> bad = List.of(
+                new byte[] {'"', (byte) 0xC3, '"'},                          // truncated sequence
+                new byte[] {'"', (byte) 0xFF, '"'},                          // never valid in UTF-8
+                new byte[] {'"', (byte) 0xC0, (byte) 0xAF, '"'},             // overlong '/'
+                new byte[] {'"', (byte) 0xED, (byte) 0xA0, (byte) 0x80, '"'}, // encoded surrogate
+                new byte[] {'"', (byte) 0x80, '"'});                         // lone continuation byte
+        for (byte[] json : bad) {
+            assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse(json));
+        }
+    }
+
+    @Test
+    void numbersKeepTheirTextAndCompareByValue() {
+        // BigDecimal#toString would write 1E+10, 1E-7 and 0.
+        String json = "[1e10,0.0000001,-0,1E-2,-0.0,12345678901234567890123]";
+        assertEquals(json, OpenApiJson.write(OpenApiJson.parse(json)));
+        // Equal by value whatever the spelling (and hash-consistent).
+        List<String> one = List.of("1", "1.0", "1e0", "10E-1", "0.1e1", "1.000");
+        for (String a : one) {
+            for (String b : one) {
+                OpenApiJson.JsonNumber x = new OpenApiJson.JsonNumber(a);
+                OpenApiJson.JsonNumber y = new OpenApiJson.JsonNumber(b);
+                assertEquals(x, y, a + " vs " + b);
+                assertEquals(x.hashCode(), y.hashCode(), a + " vs " + b);
+            }
+        }
+        assertEquals(new OpenApiJson.JsonNumber("0"), new OpenApiJson.JsonNumber("-0.00"));
+        assertEquals(new OpenApiJson.JsonNumber("0").hashCode(), new OpenApiJson.JsonNumber("-0e5").hashCode());
+        assertEquals(OpenApiJson.parse("{\"a\":[1,2.50]}"), OpenApiJson.parse("{\"a\":[1.0,2.5]}"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"),
+                new OpenApiJson.JsonNumber("1.0000000001"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"), "1");
+        // An exponent beyond BigDecimal's range is rejected like any malformed input.
+        assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse("1e99999999999"));
+    }
+
+    @Test
     void aRepeatedKeyKeepsItsFirstPositionAndLastValue() {
         Map<String, Object> object = OpenApiJson.asObject(OpenApiJson.parse("{\"a\":1,\"b\":2,\"a\":3}"));
         assertEquals(List.of("a", "b"), List.copyOf(object.keySet()));
-        assertEquals(new BigDecimal("3"), object.get("a"));
+        assertEquals(new OpenApiJson.JsonNumber("3"), object.get("a"));
     }
 
     @Test
@@ -84,6 +149,16 @@ class OpenApiJsonTest {
             assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse(bad), bad);
         }
         assertThrows(IllegalArgumentException.class, () -> OpenApiJson.write(new Object()));
+    }
+
+    @Test
+    void unicodeEscapesTakeOnlyAsciiHexDigits() {
+        assertEquals("\u00ff\u00ab", OpenApiJson.parse("\"\\u00ff\\u00AB\""));
+        // Character.digit(c, 16) accepts all of these; RFC 8259 HEXDIG is ASCII only.
+        for (String digit : List.of("\uFF11", "\uFF21", "\uFF41", "\u0661", "\u06F1", "\u0967")) {
+            String bad = "\"\\u004" + digit + "\"";
+            assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse(bad), bad);
+        }
     }
 
     @Test

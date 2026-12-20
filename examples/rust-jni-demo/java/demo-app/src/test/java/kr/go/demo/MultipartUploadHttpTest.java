@@ -71,7 +71,7 @@ class MultipartUploadHttpTest extends AbstractVesperaHttpIntegrationTest {
 
     @Test
     void smallUploadReachesRust() throws Exception {
-        assertRustSawUpload(patternedBytes(10_000), false, DispatchMode.SYNC);
+        assertRustSawUpload(patternedBytes(10_000), false, DispatchMode.DIRECT);
     }
 
     @Test

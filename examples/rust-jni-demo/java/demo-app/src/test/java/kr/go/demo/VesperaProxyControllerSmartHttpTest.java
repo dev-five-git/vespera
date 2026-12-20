@@ -54,7 +54,7 @@ class VesperaProxyControllerSmartHttpTest extends AbstractVesperaHttpIntegration
     }
 
     @Test
-    void smallPostUsesSyncAndPropagatesJsonResponse() throws Exception {
+    void smallPostUsesDirectAndPropagatesJsonResponse() throws Exception {
         ResponseEntity<byte[]> response = exchange(
                 HttpMethod.POST,
                 "/documents/validate",
@@ -67,7 +67,7 @@ class VesperaProxyControllerSmartHttpTest extends AbstractVesperaHttpIntegration
         assertTrue(json.path("valid").asBoolean());
         assertTrue(json.path("documentId").asText().startsWith("DOC-"));
         assertEquals(0, json.path("errors").size());
-        assertEquals(DispatchMode.SYNC, recorder.modeOf(response));
+        assertEquals(DispatchMode.DIRECT, recorder.modeOf(response));
     }
 
     @Test
