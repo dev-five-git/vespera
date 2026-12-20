@@ -3,7 +3,9 @@ package com.devfive.vespera.bridge;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.security.Principal;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Default {@link ReactivePrincipalResolver}: forwards
@@ -19,6 +21,8 @@ import java.util.Map;
 public final class ExchangePrincipalResolver implements ReactivePrincipalResolver {
 
     private final SecurityAuthorities authorities;
+    /** The principal mapping, built once per resolver (no capturing lambda per request). */
+    private final Function<Principal, VesperaPrincipal> toVespera = this::toVespera;
 
     /** Resolver that detects Spring Security on its own class loader. */
     public ExchangePrincipalResolver() {
@@ -32,11 +36,15 @@ public final class ExchangePrincipalResolver implements ReactivePrincipalResolve
 
     @Override
     public Mono<VesperaPrincipal> resolvePrincipal(ServerWebExchange exchange) {
-        return exchange.getPrincipal().flatMap(principal -> {
-            String name = principal.getName();
-            return name == null || SecurityAuthorities.isAnonymous(principal)
-                    ? Mono.empty()
-                    : Mono.just(new VesperaPrincipal(name, authorities.of(principal), Map.of()));
-        });
+        // mapNotNull: an anonymous principal maps to null = empty, without a Mono per request.
+        return exchange.getPrincipal().mapNotNull(toVespera);
+    }
+
+    /** The forwarded principal, or {@code null} for an anonymous one. */
+    private VesperaPrincipal toVespera(Principal principal) {
+        String name = principal.getName();
+        return name == null || SecurityAuthorities.isAnonymous(principal)
+                ? null
+                : new VesperaPrincipal(name, authorities.of(principal), Map.of());
     }
 }

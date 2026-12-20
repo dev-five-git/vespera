@@ -4,7 +4,9 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnNotWarDeployment;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWarDeployment;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -243,10 +245,31 @@ public class VesperaBridgeAutoConfiguration {
                 new ThreadPoolExecutor.AbortPolicy()));
     }
 
+    /**
+     * WAR deployment: the container's worker threads outlive this context
+     * (redeploys), so every request destroyed after the close starts clears
+     * its thread's buffers ({@code ServletRequestListener}).
+     */
     @Bean
+    @ConditionalOnWarDeployment
     @ConditionalOnMissingBean
     public VesperaBridgeThreadLocalCleanup vesperaBridgeThreadLocalCleanup() {
         return new VesperaBridgeThreadLocalCleanup();
+    }
+
+    /**
+     * Embedded server: its worker threads stop with this context, so no
+     * request listener (which would make Tomcat build listener events for
+     * every request and request attribute of the application); the close
+     * clears the closing thread and, through the proxy, the threads that
+     * finish a proxied request while the server drains.
+     */
+    @Bean
+    @ConditionalOnNotWarDeployment
+    @ConditionalOnMissingBean(VesperaBridgeThreadLocalCleanup.class)
+    static VesperaBridgeContextCloseCleanup vesperaBridgeContextCloseCleanup(
+            ObjectProvider<VesperaProxyController> proxies) {
+        return new VesperaBridgeContextCloseCleanup(proxies);
     }
 
     @Bean
@@ -304,6 +327,25 @@ public class VesperaBridgeAutoConfiguration {
      * so Spring's content negotiation does not invent one (SYNC / DIRECT
      * parity).
      */
+    /**
+     * Calls the proxy method without {@code RequestMappingHandlerAdapter}'s
+     * per-request machinery where that is provably equivalent (see
+     * {@link VesperaProxyHandlerAdapter}); {@code
+     * vespera.bridge.fast-handler-adapter=false} turns it off.
+     */
+    @Bean
+    @ConditionalOnBean(VesperaProxyController.class)
+    @ConditionalOnProperty(prefix = "vespera.bridge", name = "fast-handler-adapter", havingValue = "true",
+            matchIfMissing = true)
+    @ConditionalOnMissingBean
+    public VesperaProxyHandlerAdapter vesperaProxyHandlerAdapter(
+            org.springframework.context.ApplicationContext context,
+            ObjectProvider<VesperaProxyController> controllers,
+            ObjectProvider<org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter>
+                    adapters) {
+        return new VesperaProxyHandlerAdapter(context, controllers, adapters);
+    }
+
     @Bean
     @ConditionalOnBean(VesperaProxyController.class)
     @ConditionalOnMissingBean
