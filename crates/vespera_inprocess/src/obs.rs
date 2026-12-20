@@ -41,20 +41,21 @@
 //! Cost with the feature on but no interested subscriber: the span macro's
 //! cached callsite-interest check, after which the future is awaited
 //! unwrapped.  With a subscriber: one span (no field allocations — every
-//! value is a `&str` / integer / `f64`), one `Instant::now()` pair, and a
-//! `Span::current()` lookup at the record points (and when picking the
-//! router), plus the route-recording layer's service hop.  Without an
+//! value is a `&str` / integer / `f64`), one `Instant::now()` pair, and the
+//! route-recording layer's service hop.  The record points find the span
+//! through a thread-local pointer [`instrument`] sets for the duration of
+//! each poll ([`with_dispatch_span`]) — no `Span::current()` lookup, no
+//! span clone / close round trip through the subscriber.  Without an
 //! interested subscriber the registry hands out the uninstrumented router,
-//! so the only extra work is that `Span::current()` check.
+//! so the only extra work is that thread-local read.
 
+use std::cell::Cell;
 use std::future::Future;
+use std::task::Poll;
 use std::time::Instant;
 
 use tracing::Span;
 use tracing::field::Empty;
-
-/// Span name of the per-dispatch span.
-pub const SPAN_NAME: &str = "vespera.dispatch";
 
 /// `mode` of the buffered wire entry point: `async` when it is polled as a
 /// spawned Tokio task (the JNI `dispatchAsync` path), `bytes` when it is
@@ -96,10 +97,53 @@ pub async fn instrument<F: Future>(mode: &'static str, fut: F) -> F::Output {
     };
     std::future::poll_fn(|cx| {
         let _entered = span.enter();
+        let _current = DispatchSpanScope::enter(&span);
         let _panic = PanicGuard(Some(&span));
         fut.as_mut().poll(cx)
     })
     .await
+}
+
+thread_local! {
+    /// The recording `vespera.dispatch` span of the poll running on this
+    /// thread (null outside one): set by [`DispatchSpanScope`] around every
+    /// poll of an instrumented dispatch, read by [`with_dispatch_span`].
+    static DISPATCH_SPAN: Cell<*const Span> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Publishes `span` as this thread's dispatch span for one poll, restoring
+/// the previous value (a nested dispatch's poll, or null) when dropped —
+/// on return AND on unwind.
+struct DispatchSpanScope(*const Span);
+
+impl DispatchSpanScope {
+    fn enter(span: &Span) -> Self {
+        Self(DISPATCH_SPAN.with(|current| current.replace(std::ptr::from_ref(span))))
+    }
+}
+
+impl Drop for DispatchSpanScope {
+    fn drop(&mut self) {
+        DISPATCH_SPAN.with(|current| current.set(self.0));
+    }
+}
+
+/// Run `f` with the recording `vespera.dispatch` span of the dispatch being
+/// polled on this thread (`None` outside one, or when no subscriber records
+/// it) — the cheap form of [`current_dispatch_span`]: no `Span::current()`
+/// lookup and no span clone / close through the subscriber.  Unlike
+/// `Span::current()` it also finds the dispatch span while a span of the
+/// handler's own is entered inside the poll.
+pub fn with_dispatch_span<R>(f: impl FnOnce(Option<&Span>) -> R) -> R {
+    let span = DISPATCH_SPAN.with(Cell::get);
+    // SAFETY: the pointer is non-null only between a `DispatchSpanScope`'s
+    // `enter` and its drop, which bracket one `poll` call on this thread's
+    // stack.  The span it points to is owned by the `instrument` (or
+    // `in_span`) future being polled, which is pinned for that whole poll,
+    // so the span neither moves nor drops while the pointer is published;
+    // the scope restores the previous value before the poll returns, even
+    // when it unwinds.  `f` runs synchronously inside that poll.
+    f(unsafe { span.as_ref() })
 }
 
 /// Records `duration_ms` when the dispatch future completes, is dropped
@@ -140,25 +184,17 @@ impl Drop for PanicGuard<'_> {
     }
 }
 
-/// The current span, if it is a `vespera.dispatch` span (a host span that
-/// happens to have a `status` field is never written to).
+/// The recording `vespera.dispatch` span of the dispatch being polled on
+/// this thread, as an owned handle (a host span is never written to).
+/// Prefer [`with_dispatch_span`], which lends it without the clone.
 pub fn current_dispatch_span() -> Option<Span> {
-    let span = Span::current();
-    span.metadata()
-        .is_some_and(|meta| meta.name() == SPAN_NAME)
-        .then_some(span)
+    with_dispatch_span(|span: Option<&Span>| span.cloned())
 }
 
-/// Whether the current span is a `vespera.dispatch` span — the metadata
-/// check of [`current_dispatch_span`] without a `Span` handle (no
-/// `clone_span` / `try_close` round trip through the subscriber).
+/// Whether a recording `vespera.dispatch` span is being polled on this
+/// thread (one thread-local read).
 fn in_dispatch_span() -> bool {
-    tracing::dispatcher::get_default(|dispatch| {
-        dispatch
-            .current_span()
-            .metadata()
-            .is_some_and(|meta| meta.name() == SPAN_NAME)
-    })
+    with_dispatch_span(|span| span.is_some())
 }
 
 /// Record the request method (never the concrete path) onto `span` (the
@@ -350,13 +386,19 @@ pub async fn in_span(
     span: Span,
     tail: impl Future<Output = crate::StreamOutcome>,
 ) -> crate::StreamOutcome {
-    use tracing::Instrument;
-    async move {
-        let outcome = tail.await;
+    let mut tail = std::pin::pin!(tail);
+    // `Span::none()` (a materialised response) or a span no subscriber
+    // records: nothing to enter or publish.
+    let recording = !span.is_disabled();
+    std::future::poll_fn(|cx| {
+        let _entered = span.enter();
+        let _current = recording.then(|| DispatchSpanScope::enter(&span));
+        let Poll::Ready(outcome) = tail.as_mut().poll(cx) else {
+            return Poll::Pending;
+        };
         stream_outcome(outcome);
-        outcome
-    }
-    .instrument(span)
+        Poll::Ready(outcome)
+    })
     .await
 }
 
@@ -403,6 +445,8 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("vespera.dispatch", route = Empty);
             let _entered = span.enter();
+            // Published like `instrument` publishes the span for a poll.
+            let _current = DispatchSpanScope::enter(&span);
             let request = axum::extract::Request::get("/x")
                 .body(axum::body::Body::empty())
                 .expect("request");
