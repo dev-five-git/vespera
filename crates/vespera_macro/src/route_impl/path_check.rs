@@ -38,7 +38,10 @@ use crate::parser::schema::{
 };
 use crate::parser::{extract_path_parameters, request_extractor};
 use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
+#[cfg(test)]
 use crate::schema_macro::field_attrs::field_cfgs;
+
+mod struct_index;
 
 /// Check every `Path<T>` / `Validated<Path<T>>` argument of `sig` against
 /// the `{params}` of the `#[route(path)]` (none without a `path`). Structs
@@ -52,15 +55,16 @@ pub fn check_path_extractors(
     source_file: Option<&FsPath>,
     inline_module: Option<&str>,
 ) -> syn::Result<()> {
-    let lookup = |name: &str| {
-        let file = crate::schema_macro::file_cache::get_shallow_parsed_file(source_file?)?;
-        struct_in_module(file.items, inline_module?, name)
-    };
+    // One parse of the file per content version serves every handler of it
+    // (`struct_index`).
+    let lookup = |name: &str| struct_index::struct_in_file(source_file?, inline_module?, name);
     check_with_lookup(sig, route_path, lookup)
 }
 
 /// The only struct named `name` among the items of the inline module
-/// `scope` (`a::b`, `""` = `items` themselves).
+/// `scope` (`a::b`, `""` = `items` themselves): the rule `struct_index` keeps
+/// the answers of, and its test oracle.
+#[cfg(test)]
 fn struct_in_module(items: Vec<syn::Item>, scope: &str, name: &str) -> Option<syn::ItemStruct> {
     let mut items = items;
     for segment in scope.split("::").filter(|segment| !segment.is_empty()) {
@@ -306,6 +310,16 @@ mod tests {
         let source = format!("{attr} pub struct Params {{ id: u32 }}");
         let gated = syn::parse_file(&source).unwrap().items;
         assert!(struct_in_module(gated, "", "Params").is_none());
+        assert_eq!(indexed(&source, "", "Params"), None);
+    }
+
+    /// [`struct_index::struct_in_file`] of `source` written to a file, as tokens.
+    fn indexed(source: &str, scope: &str, name: &str) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("route.rs");
+        std::fs::write(&file, source).unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        struct_index::struct_in_file(&file, scope, name).map(|item| quote::quote!(#item).to_string())
     }
 
     #[test]
@@ -321,7 +335,9 @@ mod tests {
     #[case::raw_lookup("pub struct Params { id: u32 }", "r#Params")]
     fn raw_and_plain_idents_name_the_same_struct(#[case] source: &str, #[case] name: &str) {
         let items = syn::parse_file(source).unwrap().items;
-        assert!(struct_in_module(items, "", name).is_some());
+        let found = struct_in_module(items, "", name).map(|item| quote::quote!(#item).to_string());
+        assert!(found.is_some());
+        assert_eq!(indexed(source, "", name), found);
     }
 
     /// A raw handler type parameter (`<r#Strict>`) shadows the struct named
@@ -577,6 +593,7 @@ mod tests {
         let file: syn::File = syn::parse_str(SCOPED).unwrap();
         let found =
             struct_in_module(file.items, scope, name).map(|item| quote::quote!(#item).to_string());
+        assert_eq!(indexed(SCOPED, scope, name), found, "the cached index agrees");
         match expected {
             Some(fields) => assert!(
                 found.as_deref().is_some_and(|s| s.contains(fields)),

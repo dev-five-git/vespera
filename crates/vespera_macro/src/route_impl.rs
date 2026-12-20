@@ -41,6 +41,7 @@ use crate::{args, metadata::HeaderParam};
 mod generic_scope;
 mod item_error;
 mod path_check;
+mod signatures;
 
 use item_error::route_item_error;
 
@@ -456,7 +457,8 @@ pub fn process_route_attribute(
         source_file.as_deref(),
         inline_module.as_deref(),
     )?;
-    let fn_sig = &stored_signature(&item_fn.sig, source_file.as_deref());
+    // The file's handlers share one parse (see `signatures`).
+    let fn_sig_str = signatures::stored_signature_string(&item_fn.sig, source_file.as_deref());
 
     // A generic handler's response types may not name its type parameters
     // (rejected in `typed_response_assertions`); its other types are asserted.
@@ -513,7 +515,7 @@ pub fn process_route_attribute(
             .map(parse_example_string),
         deprecated: route_args.deprecated || crate::route::has_deprecated_attr(&item_fn.attrs),
         description,
-        fn_sig_str: quote::quote!(#fn_sig).to_string(),
+        fn_sig_str,
         inline_module,
         own_test_only: crate::collector::test_scope::attrs_test_only(&item_fn.attrs),
         file_path: source_file.map(|p| p.display().to_string()),
