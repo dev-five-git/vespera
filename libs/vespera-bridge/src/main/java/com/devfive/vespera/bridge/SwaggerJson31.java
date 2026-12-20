@@ -15,7 +15,7 @@ import java.util.List;
  * {@code tools.jackson.databind.ObjectMapper} (Jackson 3) in swagger-core 3
  * (springdoc 3.2.1+). A direct call compiled against one fails with
  * {@code NoSuchMethodError} on the other, so the three method handles
- * ({@code Json31.mapper()}, {@code ObjectMapper#readValue(String, Class)},
+ * ({@code Json31.mapper()}, {@code ObjectMapper#readValue(byte[], Class)},
  * {@code ObjectMapper#writeValueAsString(Object)}, present with these signatures
  * in both lines) are resolved once, from the type {@code mapper()} actually
  * returns. {@code Json31.mapper()} itself is called per use, so a mapper an
@@ -33,12 +33,12 @@ final class SwaggerJson31 {
     private SwaggerJson31() {
     }
 
-    /** {@code Json31.mapper().readValue(json, type)}. */
-    static <T> T read(String json, Class<T> type) {
+    /** {@code Json31.mapper().readValue(utf8Json, type)}: UTF-8 bytes, Jackson's fastest input (no String). */
+    static <T> T read(byte[] utf8Json, Class<T> type) {
         Handles handles = Handles.get();
         try {
             Object mapper = (Object) handles.mapper.invokeExact();
-            return type.cast((Object) handles.read.invokeExact(mapper, json, (Class<?>) type));
+            return type.cast((Object) handles.read.invokeExact(mapper, utf8Json, (Class<?>) type));
         } catch (RuntimeException | Error failure) {
             throw failure;
         } catch (Throwable failure) { // Jackson 2's checked JsonProcessingException
@@ -79,8 +79,8 @@ final class SwaggerJson31 {
                 MethodHandles.Lookup lookup = MethodHandles.publicLookup();
                 MethodHandle mapper = lookup.unreflect(mapperMethod).asType(MethodType.methodType(Object.class));
                 MethodHandle read = lookup.findVirtual(mapperType, "readValue",
-                                MethodType.methodType(Object.class, String.class, Class.class))
-                        .asType(MethodType.methodType(Object.class, Object.class, String.class, Class.class));
+                                MethodType.methodType(Object.class, byte[].class, Class.class))
+                        .asType(MethodType.methodType(Object.class, Object.class, byte[].class, Class.class));
                 MethodHandle write = lookup.findVirtual(mapperType, "writeValueAsString",
                                 MethodType.methodType(String.class, Object.class))
                         .asType(MethodType.methodType(String.class, Object.class, Object.class));

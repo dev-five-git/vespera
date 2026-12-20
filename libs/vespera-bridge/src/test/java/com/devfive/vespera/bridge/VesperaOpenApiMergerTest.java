@@ -392,6 +392,36 @@ class VesperaOpenApiMergerTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 
+    /**
+     * A document the merge leaves untouched (no rename, no operation change) reaches swagger as
+     * fetched, a UTF-8 byte order mark included; a component identical to springdoc's is still
+     * shared (springdoc's instance kept).
+     */
+    @Test
+    void anUntouchedDocumentIsReadAsFetched() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"description": "caf\\u00e9 1e10", "responses": {"200":
+                    {"description": "ok", "content": {"application/json":
+                      {"schema": {"$ref": "#/components/schemas/Shared"}}}}}}}},
+                  "components": {"schemas": {"Shared": {"type": "string"}, "Rust": {"type": "integer"}}}}
+                """;
+        byte[] withBom = new byte[bytes(spec).length + 3];
+        withBom[0] = (byte) 0xEF;
+        withBom[1] = (byte) 0xBB;
+        withBom[2] = (byte) 0xBF;
+        System.arraycopy(bytes(spec), 0, withBom, 3, withBom.length - 3);
+        OpenAPI doc = springdocDocument();
+        Schema<?> shared = doc.getComponents().getSchemas().get("Shared");
+        doc.getTags().clear();
+        merger(app -> withBom, List.of("_default")).customise(doc);
+
+        assertEquals("café 1e10", doc.getPaths().get("/n").getGet().getDescription());
+        org.junit.jupiter.api.Assertions.assertSame(shared, doc.getComponents().getSchemas().get("Shared"));
+        assertNotNull(doc.getComponents().getSchemas().get("Rust"));
+        assertNull(doc.getComponents().getSchemas().get("vespera_Shared"));
+    }
+
     /** Tags are added once per name, after springdoc's, the first Rust spelling winning. */
     @Test
     void tagsAreAddedOncePerName() {

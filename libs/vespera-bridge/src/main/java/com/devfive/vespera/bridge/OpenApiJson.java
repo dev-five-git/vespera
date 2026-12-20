@@ -149,6 +149,124 @@ final class OpenApiJson {
         return out.toString();
     }
 
+    /**
+     * {@link #write(Object)} as UTF-8 bytes, encoded while writing (no intermediate
+     * {@code String}): what swagger's mapper reads fastest.
+     */
+    static byte[] writeUtf8(Object node) {
+        Utf8Sink out = new Utf8Sink();
+        writeUtf8(node, out);
+        return out.toByteArray();
+    }
+
+    private static void writeUtf8(Object node, Utf8Sink out) {
+        if (node == null) {
+            out.ascii("null");
+        } else if (node instanceof String text) {
+            out.string(text);
+        } else if (node instanceof Boolean || node instanceof JsonNumber) {
+            out.ascii(node.toString());
+        } else if (node instanceof Map<?, ?> object) {
+            out.put('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : object.entrySet()) {
+                if (!first) {
+                    out.put(',');
+                }
+                first = false;
+                out.string((String) entry.getKey());
+                out.put(':');
+                writeUtf8(entry.getValue(), out);
+            }
+            out.put('}');
+        } else if (node instanceof List<?> array) {
+            out.put('[');
+            for (int i = 0; i < array.size(); i++) {
+                if (i > 0) {
+                    out.put(',');
+                }
+                writeUtf8(array.get(i), out);
+            }
+            out.put(']');
+        } else {
+            throw new IllegalArgumentException("not a JSON value: " + node.getClass().getName());
+        }
+    }
+
+    /** A growable UTF-8 byte buffer with {@link #writeString}'s escaping. */
+    private static final class Utf8Sink {
+        private byte[] bytes = new byte[8192];
+        private int size;
+
+        private void ensure(int more) {
+            if (size + more > bytes.length) {
+                bytes = java.util.Arrays.copyOf(bytes, Math.max(bytes.length * 2, size + more));
+            }
+        }
+
+        void put(char ascii) {
+            ensure(1);
+            bytes[size++] = (byte) ascii;
+        }
+
+        void ascii(String text) {
+            int length = text.length();
+            ensure(length);
+            for (int i = 0; i < length; i++) {
+                bytes[size++] = (byte) text.charAt(i);
+            }
+        }
+
+        /** {@code text} as a JSON string, escaped exactly like {@link #writeString}. */
+        void string(String text) {
+            int length = text.length();
+            // Worst case per char: a 6-byte \\uXXXX escape.
+            ensure(Math.addExact(2, Math.multiplyExact(6, length)));
+            byte[] b = bytes;
+            int n = size;
+            b[n++] = '"';
+            for (int i = 0; i < length; i++) {
+                char c = text.charAt(i);
+                if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+                    b[n++] = (byte) c;
+                    continue;
+                }
+                switch (c) {
+                    case '"' -> { b[n++] = '\\'; b[n++] = '"'; }
+                    case '\\' -> { b[n++] = '\\'; b[n++] = '\\'; }
+                    case '\n' -> { b[n++] = '\\'; b[n++] = 'n'; }
+                    case '\r' -> { b[n++] = '\\'; b[n++] = 'r'; }
+                    case '\t' -> { b[n++] = '\\'; b[n++] = 't'; }
+                    case '\b' -> { b[n++] = '\\'; b[n++] = 'b'; }
+                    case '\f' -> { b[n++] = '\\'; b[n++] = 'f'; }
+                    default -> {
+                        if (c < 0x20 || Character.isSurrogate(c)) {
+                            b[n++] = '\\';
+                            b[n++] = 'u';
+                            b[n++] = (byte) HEX.charAt(c >> 12);
+                            b[n++] = (byte) HEX.charAt(c >> 8 & 0xF);
+                            b[n++] = (byte) HEX.charAt(c >> 4 & 0xF);
+                            b[n++] = (byte) HEX.charAt(c & 0xF);
+                        } else if (c < 0x800) {
+                            b[n++] = (byte) (0xC0 | c >> 6);
+                            b[n++] = (byte) (0x80 | c & 0x3F);
+                        } else {
+                            b[n++] = (byte) (0xE0 | c >> 12);
+                            b[n++] = (byte) (0x80 | c >> 6 & 0x3F);
+                            b[n++] = (byte) (0x80 | c & 0x3F);
+                        }
+                    }
+                }
+            }
+            b[n++] = '"';
+            size = n;
+        }
+
+        byte[] toByteArray() {
+            return java.util.Arrays.copyOf(bytes, size);
+        }
+    }
+
     private static void write(Object node, StringBuilder out) {
         if (node == null) {
             out.append("null");

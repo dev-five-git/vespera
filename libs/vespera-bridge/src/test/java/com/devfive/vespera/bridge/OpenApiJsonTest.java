@@ -55,6 +55,32 @@ class OpenApiJsonTest {
     }
 
     @Test
+    void writeUtf8IsTheUtf8OfWrite() {
+        java.util.Random random = new java.util.Random(7);
+        char[] alphabet = {'a', '"', '\\', '/', '\n', '\r', '\t', '\b', '\f', '\u0000', '\u001f', ' ', '\u007f',
+            '\u0080', '\u00e9', '\u07ff', '\u0800', '\u20ac', '\uffff', '\uD83D', '\uDE00', '\uD800'};
+        for (int i = 0; i < 2_000; i++) {
+            StringBuilder text = new StringBuilder();
+            int length = random.nextInt(12);
+            for (int c = 0; c < length; c++) {
+                text.append(alphabet[random.nextInt(alphabet.length)]);
+            }
+            Map<String, Object> tree = new LinkedHashMap<>();
+            tree.put(text.toString(), new ArrayList<>(List.of(text.toString(), new OpenApiJson.JsonNumber("-1.5e3"))));
+            tree.put("n", null);
+            tree.put("b", Boolean.FALSE);
+            String expected = OpenApiJson.write(tree);
+            assertEquals(expected, new String(OpenApiJson.writeUtf8(tree), StandardCharsets.UTF_8));
+            // Lone surrogates are escaped, so the bytes are always valid UTF-8 and parse back.
+            assertEquals(tree, OpenApiJson.parse(OpenApiJson.writeUtf8(tree)));
+        }
+        // Past the initial buffer.
+        String big = "\u00e9x".repeat(50_000);
+        assertEquals(OpenApiJson.write(big), new String(OpenApiJson.writeUtf8(big), StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> OpenApiJson.writeUtf8(new Object()));
+    }
+
+    @Test
     void malformedUtf8IsRejectedNotReplaced() {
         assertEquals("caf\u00e9 \uD83D\uDE00", OpenApiJson.parse(
                 "\"caf\u00e9 \uD83D\uDE00\"".getBytes(StandardCharsets.UTF_8)));

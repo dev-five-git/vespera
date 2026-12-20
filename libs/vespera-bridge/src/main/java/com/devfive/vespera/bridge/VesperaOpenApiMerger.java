@@ -145,9 +145,14 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             renameSecurityRequirements(spec, securitySchemeRenames(refRenames));
         }
         boolean hostSecured = openApi.getSecurity() != null && !openApi.getSecurity().isEmpty();
-        prepareOperations(spec, named ? app : null, hostSecured);
+        boolean prepared = prepareOperations(spec, named ? app : null, hostSecured);
 
-        OpenAPI vespera = SwaggerJson31.read(OpenApiJson.write(spec), OpenAPI.class);
+        // Nothing renamed and no operation changed: swagger reads the document as fetched (no
+        // write-back). The clash resolution may still have dropped components identical to
+        // springdoc's from the tree; read from the original bytes they come back, and the
+        // putIfAbsent below drops them again, so the merged result is the same.
+        byte[] merged = refRenames.isEmpty() && !prepared ? json : OpenApiJson.writeUtf8(spec);
+        OpenAPI vespera = SwaggerJson31.read(merged, OpenAPI.class);
         if (vespera.getComponents() != null) {
             if (openApi.getComponents() == null) {
                 openApi.setComponents(existing);
@@ -715,27 +720,28 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * (or, when the Rust document has none but {@code hostSecured} — springdoc's
      * document declares a top-level requirement that would otherwise apply
      * to them — set {@code security: []}) and, for a named app, add the
-     * app-selection header parameter.
+     * app-selection header parameter. Returns whether any operation changed.
      */
-    private void prepareOperations(Map<String, Object> spec, String namedApp, boolean hostSecured) {
+    private boolean prepareOperations(Map<String, Object> spec, String namedApp, boolean hostSecured) {
         Object security = spec.get("security");
         boolean copySecurity = asArray(security) != null && !asArray(security).isEmpty();
         boolean markPublic = !copySecurity && hostSecured;
         if (!copySecurity && !markPublic && namedApp == null) {
-            return;
+            return false;
         }
-        prepareItems(spec.get("paths"), security, copySecurity, markPublic, namedApp);
+        boolean changed = prepareItems(spec.get("paths"), security, copySecurity, markPublic, namedApp);
         // Webhooks are called by the server, never through the proxy: they get
         // the security defaults, not the app-selection header.
-        prepareItems(spec.get("webhooks"), security, copySecurity, markPublic, null);
+        return prepareItems(spec.get("webhooks"), security, copySecurity, markPublic, null) | changed;
     }
 
-    private void prepareItems(Object items, Object security, boolean copySecurity, boolean markPublic,
+    private boolean prepareItems(Object items, Object security, boolean copySecurity, boolean markPublic,
                               String namedApp) {
         Map<String, Object> objects = asObject(items);
         if (objects == null) {
-            return;
+            return false;
         }
+        boolean changed = false;
         for (Object item : objects.values()) {
             Map<String, Object> pathItem = asObject(item);
             if (pathItem == null) {
@@ -748,8 +754,10 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 }
                 if (copySecurity && !operation.containsKey("security")) {
                     operation.put("security", OpenApiJson.deepCopy(security));
+                    changed = true;
                 } else if (markPublic && !operation.containsKey("security")) {
                     operation.put("security", new ArrayList<>());
+                    changed = true;
                 }
                 // An operation that already declares the header (any case) keeps its own
                 // parameter: OpenAPI requires name + in to be unique.
@@ -769,9 +777,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                     parameter.put("description", "Selects the vespera app '" + namedApp + "'.");
                     parameter.put("schema", schema);
                     parameters.add(parameter);
+                    changed = true;
                 }
             }
         }
+        return changed;
     }
 
     /** Whether {@code operation} already declares a header parameter {@code name} (any case). */
