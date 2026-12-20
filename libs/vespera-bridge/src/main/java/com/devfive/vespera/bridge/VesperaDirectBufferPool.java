@@ -594,6 +594,47 @@ final class VesperaDirectBufferPool {
     }
 
     /**
+     * Bench seam ({@code bench/ProxyPathBench.java}): the proxy's pooled
+     * {@link HeaderSource} dispatch with {@code dispatcher} standing in for the
+     * native call (no overflow stash).
+     */
+    static ByteBuffer dispatchDirectPooledForBench(
+            String appName, String method, String path, String query,
+            HeaderSource headers, byte[] body, boolean retryOnOverflow, DirectDispatcher dispatcher) {
+        byte[] bodyBytes = body != null ? body : VesperaWireCodec.EMPTY_BODY;
+        ExposedByteArrayOutputStream hdr =
+                VesperaWireCodec.fillHeaderJson(appName, method, path, query, headers);
+        try {
+            int headerLen = hdr.size();
+            int total = VesperaWireCodec.wireTotalLength(headerLen, bodyBytes.length);
+            ThreadBuffers buffers = directBuffers();
+            ByteBuffer[] pool = buffers.pool;
+            if (pool[0].capacity() < total) {
+                pool[0] = ByteBuffer.allocateDirect(grownCapacity(total));
+            }
+            int written = VesperaWireCodec.assembleInto(hdr.backingArray(), headerLen, bodyBytes, pool[0]);
+            requireExpectedWrite(written, total);
+            return dispatchViaPool(buffers, pool, total, retryOnOverflow, dispatcher, null, false);
+        } finally {
+            VesperaWireCodec.shrinkHeaderBufferIfOversized(hdr);
+        }
+    }
+
+    /** Bench seam: bytes this thread's pooled buffers and scratches keep. */
+    static long retainedBytesForBench() {
+        ThreadBuffers buffers = THREAD_BUFFERS.get();
+        long total = VesperaWireCodec.currentHeaderBufferCapacityForTest()
+                + WireHeaderStringSupport.directStringScratch(0).length;
+        if (buffers.pool != null) {
+            total += buffers.pool[0].capacity() + buffers.pool[1].capacity();
+        }
+        if (buffers.bodyScratch != null) {
+            total += buffers.bodyScratch.length;
+        }
+        return total;
+    }
+
+    /**
      * Dispatch the request already prepared in the pooled in-buffer
      * ({@code pool[0][0..reqLen]}) through the resumable native and apply
      * the response-overflow policy (see
