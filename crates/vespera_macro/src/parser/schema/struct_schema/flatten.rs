@@ -803,7 +803,12 @@ pub(super) fn assemble(
         });
     let later = later_members(&flattened);
     let earlier = earlier_keys(&flattened);
-    let pinned: BTreeSet<String> = own.properties.keys().cloned().collect();
+    // Read only by the member loop: nothing to pin without a flattened member.
+    let pinned: BTreeSet<String> = if flattened.is_empty() {
+        BTreeSet::new()
+    } else {
+        own.properties.keys().cloned().collect()
+    };
     let mut open = false;
     let mut earlier_maps: Option<SchemaRef> = None;
     for ((part, (later_maps, mut later_keys)), earlier_before) in

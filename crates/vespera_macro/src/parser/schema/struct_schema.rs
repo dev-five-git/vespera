@@ -218,29 +218,26 @@ pub(super) fn tuple_fields_schema(
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
     let side = super::request_view::current_side();
-    let emitted: Vec<&syn::Field> = fields
+    // serde_derive leaves out a position whose `skip_serializing_if`
+    // predicate holds (and counts it out of the tuple length), so every
+    // later element moves one slot to the left. (One skip-flag read per field.)
+    let (emitted, omittable): (Vec<&syn::Field>, Vec<bool>) = fields
         .unnamed
         .iter()
-        .filter(|field| {
+        .filter_map(|field| {
             let flags = extract_serde_skip_flags(&field.attrs);
-            !(flags.skip
+            let skipped = flags.skip
                 || match side {
                     SerdeSide::Serialize => flags.skip_serializing,
                     SerdeSide::Deserialize => flags.skip_deserializing,
-                })
+                };
+            (!skipped).then_some((
+                field,
+                side == SerdeSide::Serialize && flags.skip_serializing_if,
+            ))
         })
-        .collect();
+        .unzip();
     let len = emitted.len();
-    // serde_derive leaves out a position whose `skip_serializing_if`
-    // predicate holds (and counts it out of the tuple length), so every
-    // later element moves one slot to the left.
-    let omittable: Vec<bool> = emitted
-        .iter()
-        .map(|field| {
-            side == SerdeSide::Serialize
-                && extract_serde_skip_flags(&field.attrs).skip_serializing_if
-        })
-        .collect();
     let min_items = match side {
         SerdeSide::Serialize => omittable.iter().filter(|omittable| !**omittable).count(),
         SerdeSide::Deserialize if container_default => 0,
@@ -272,7 +269,25 @@ pub(super) fn tuple_fields_schema(
         .collect();
     // Slot `k` holds field `j >= k` when `j - k` omittable positions precede
     // `j`: one schema per possible field (`anyOf` when several can land there).
-    let prefix_items = (0..len)
+    // With nothing omittable slot `k` holds field `k` alone.
+    let prefix_items = if omittable.contains(&true) {
+        omittable_prefix_items(&schemas, &omittable)
+    } else {
+        schemas
+    };
+    Schema {
+        prefix_items: Some(prefix_items),
+        min_items: Some(min_items),
+        max_items: Some(len),
+        ..Schema::new(SchemaType::Array)
+    }
+}
+
+/// The `prefixItems` of a tuple whose `omittable` positions may be left out
+/// (see [`tuple_fields_schema`]).
+fn omittable_prefix_items(schemas: &[SchemaRef], omittable: &[bool]) -> Vec<SchemaRef> {
+    let len = schemas.len();
+    (0..len)
         .map(|slot| {
             let mut candidates = (slot..len)
                 .filter(|&field| {
@@ -293,13 +308,7 @@ pub(super) fn tuple_fields_schema(
                 }))
             }
         })
-        .collect();
-    Schema {
-        prefix_items: Some(prefix_items),
-        min_items: Some(min_items),
-        max_items: Some(len),
-        ..Schema::new(SchemaType::Array)
-    }
+        .collect()
 }
 
 /// serde's transparent field on `side` (serde_derive `check_transparent` /
@@ -591,7 +600,7 @@ pub(super) fn collect_named_fields(
         let (field, constraints) = some_only
             .as_ref()
             .map_or((field, &constraints), |(field, constraints)| {
-                (field, constraints)
+                (&**field, constraints)
             });
         let mut schema_ref =
             field_schema_ref(field, constraints, side, known_schemas, struct_definitions);
@@ -643,8 +652,10 @@ pub(super) fn collect_named_fields(
         } else {
             Vec::new()
         };
-        let mut seen = HashSet::from([field_name.clone()]);
-        aliases.retain(|alias| seen.insert(alias.clone()));
+        if !aliases.is_empty() {
+            let mut seen = HashSet::from([field_name.clone()]);
+            aliases.retain(|alias| seen.insert(alias.clone()));
+        }
         for alias in &aliases {
             out.properties
                 .entry(alias.clone())
@@ -668,13 +679,14 @@ pub(super) fn collect_named_fields(
 
 /// `field` documented as the `T` of its `Option<T>` (or of a
 /// `#[schema(value_type = Option<T>)]`), or `None` when it is no `Option`.
-fn some_value(
-    field: &syn::Field,
+fn some_value<'a>(
+    field: &'a syn::Field,
     constraints: &SchemaConstraints,
-) -> Option<(syn::Field, SchemaConstraints)> {
+) -> Option<(std::borrow::Cow<'a, syn::Field>, SchemaConstraints)> {
     match &constraints.value_type {
+        // The field itself is unchanged: only its documented type is.
         Some(value_type) => Some((
-            field.clone(),
+            std::borrow::Cow::Borrowed(field),
             SchemaConstraints {
                 value_type: Some(SchemaValueType(
                     option_inner(strip_type_groups(&value_type.0))?.clone(),
@@ -683,10 +695,10 @@ fn some_value(
             },
         )),
         None => Some((
-            syn::Field {
+            std::borrow::Cow::Owned(syn::Field {
                 ty: option_inner(strip_type_groups(&field.ty))?.clone(),
                 ..field.clone()
-            },
+            }),
             constraints.clone(),
         )),
     }
@@ -754,14 +766,24 @@ fn positional_schema_with(
     }
     // Only keywords land on the schema (`value_type` / `any` / `dive` are
     // already reflected): a bare payload `$ref` stays a `$ref`.
-    let keywords = SchemaConstraints {
-        dive: None,
-        any: None,
-        value_type: None,
-        ..constraints.clone()
+    // `apply_constraints` writes keywords only, so the constraints apply as
+    // they are; they are copied (without the three) only to tell whether a
+    // keyword is left when one of the three is set.
+    let overrides =
+        constraints.dive.is_some() || constraints.any.is_some() || constraints.value_type.is_some();
+    let has_keywords = if overrides {
+        !SchemaConstraints {
+            dive: None,
+            any: None,
+            value_type: None,
+            ..constraints.clone()
+        }
+        .is_empty()
+    } else {
+        !constraints.is_empty()
     };
-    if !keywords.is_empty() {
-        apply_constraints_to_schema_ref(&mut schema_ref, &keywords);
+    if has_keywords {
+        apply_constraints_to_schema_ref(&mut schema_ref, constraints);
     }
     schema_ref
 }

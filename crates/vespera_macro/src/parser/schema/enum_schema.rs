@@ -85,7 +85,13 @@ fn parse_enum_body(
     // No variant takes part on this side (`enum Never {}`, every variant
     // `skip`ped): serde accepts / writes no value at all — `{not: {}}`, never
     // a permissive `{type: string}` or a `discriminator` without `oneOf`.
-    if enum_item.variants.iter().all(variant::is_variant_omitted) {
+    // (Each variant's omission is read once, here.)
+    let emitted: Vec<&syn::Variant> = enum_item
+        .variants
+        .iter()
+        .filter(|variant| !variant::is_variant_omitted(variant))
+        .collect();
+    if emitted.is_empty() {
         return Schema {
             description: enum_description,
             not: Some(SchemaRef::Inline(Box::default())),
@@ -119,11 +125,7 @@ fn parse_enum_body(
             struct_definitions,
         );
     }
-    let all_unit = enum_item
-        .variants
-        .iter()
-        .filter(|v| !variant::is_variant_omitted(v))
-        .all(variant::is_wire_unit);
+    let all_unit = emitted.into_iter().all(variant::is_wire_unit);
 
     if all_unit && matches!(repr, SerdeEnumRepr::ExternallyTagged) {
         return unit::parse_unit_enum_to_schema(enum_item, enum_description, rename_all.as_deref());
