@@ -368,10 +368,14 @@ fn allocation_budgets() {
         ("H 2KiB-echo materialise", &echo_2k, BUDGET_H),
         ("I 12-header-GET 1KiB-JSON borrowed", &json_1k, BUDGET_I),
     ];
+    check(&cases);
+}
 
+/// Print every case, then assert each against its budget.
+fn check(cases: &[(&str, &Sample, Budget)]) {
     // Print every case first so a regression failure still shows the full
     // picture (the asserts below would otherwise stop at the first miss).
-    for &(name, sample, budget) in &cases {
+    for &(name, sample, budget) in cases {
         eprintln!(
             "VESPERA_ALLOC {name}: allocs/op={} reallocs/op={} bytes/op={} ops/op={} \
              (budget {} ops, {} bytes)",
@@ -385,7 +389,7 @@ fn allocation_budgets() {
     }
     // The budget is per op; compare the raw totals against `budget * iters`
     // so a fractional per-op excess still fails.
-    for &(name, sample, budget) in &cases {
+    for &(name, sample, budget) in cases {
         assert!(
             sample.ops() <= budget.ops * sample.iters,
             "{name} allocation regressed: {} alloc-ops/op \
