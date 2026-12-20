@@ -20,8 +20,8 @@ use jni::sys::{jboolean, jlong};
 use super::{
     RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, guard_env_void_symbol, panic_wire,
     read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
-    with_cached_daemon_env,
 };
+use crate::daemon_env::with_cached_daemon_raw_env;
 use crate::streaming_closures::{CompleteAttempt, complete_future, complete_future_local};
 
 thread_local! {
@@ -399,23 +399,30 @@ fn complete_async_future(
     future: &jni::refs::Global<JObject<'static>>,
     response: &[u8],
 ) {
+    let future_raw = future.as_ref().as_raw();
     // Recorded right after `complete_future` returns, so a panic raised
     // later in the attach wrapper (after `complete()` ran) is not retried.
     let invoked = std::cell::Cell::new(false);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_cached_daemon_env(jvm, |env| -> jni::errors::Result<()> {
-            invoked.set(complete_future(env, future, response) == CompleteAttempt::Invoked);
-            Ok(())
+        with_cached_daemon_raw_env(jvm, |env| {
+            // SAFETY: `env` is this worker's env from the daemon wrapper,
+            // clean on entry (`CLEAN`); `future_raw` is the non-null global
+            // ref `future` owns for the whole call.
+            invoked.set(
+                unsafe { complete_future(env, future_raw, response) } == CompleteAttempt::Invoked,
+            );
         })
     }));
     if !invoked.get() {
-        let _ = with_cached_daemon_env(jvm, |env| -> jni::errors::Result<()> {
-            let _ = complete_future(
-                env,
-                future,
-                &vespera_inprocess::error_wire(500, ASYNC_COMPLETION_FAILED_MSG),
-            );
-            Ok(())
+        let _ = with_cached_daemon_raw_env(jvm, |env| {
+            // SAFETY: as above.
+            let _ = unsafe {
+                complete_future(
+                    env,
+                    future_raw,
+                    &vespera_inprocess::error_wire(500, ASYNC_COMPLETION_FAILED_MSG),
+                )
+            };
         });
     }
 }

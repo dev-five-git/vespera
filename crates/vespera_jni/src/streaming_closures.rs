@@ -13,26 +13,58 @@
 //!   (`Consumer.accept` / `CompletableFuture.complete`) stays beside
 //!   the only call sites that rely on it.
 //!
+//! # Two kinds of callback (and why)
+//!
+//! * **Caller-thread callbacks** — the response push sink ([`LocalPush`]),
+//!   the header callback ([`deliver_header_local`]) and the post-response
+//!   `InputStream.close()` ([`close_input_stream_local`]).  `vespera_inprocess`
+//!   takes them as plain `FnMut` / `FnOnce` with no `Send` / `'static` bound
+//!   (`dispatch_streaming_with_outcome_async`,
+//!   `dispatch_streaming_with_header_async`,
+//!   `dispatch_bidirectional_streaming_with_header_closing`,
+//!   `PendingDirectResponse::stream`), so they can only ever be called from
+//!   the root future that `block_on` polls on the Java caller thread, inside
+//!   the native method.  They therefore use that native method's own
+//!   `JNIEnv` ([`LocalEnv`]) and its **local** references (the
+//!   `OutputStream` / `Consumer` / `InputStream` arguments) directly: no
+//!   `NewGlobalRef` per dispatch, no `GetEnv` + TLS access per chunk.
+//!   [`LocalEnv`] holds a raw pointer, so it (and every closure capturing it)
+//!   is `!Send`: a refactor that moved one of these callbacks to another
+//!   thread fails to compile (`local_env_is_not_send` below).
+//! * **Off-thread callbacks** — the request pull (a `spawn_blocking` thread,
+//!   `P: Send + 'static`) and the `dispatchAsync` completion (a Tokio worker).
+//!   They keep `Global` references and resolve their env per call through
+//!   [`crate::daemon_env::with_cached_daemon_raw_env`] (one `GetEnv`).
+//!
+//! Both kinds call the JVM through [`crate::raw_jni`]: one raw call per JNI
+//! function, plus exactly one `ExceptionCheck` after a Java upcall.
+//!
 //! The module is private (`mod streaming_closures` in `lib.rs`), so the
-//! `pub` items here are visible only inside the crate: none is re-exported
-//! from the crate root.  The JNI ABI surface (the `Java_...` symbols) is
-//! spread over [`crate::jni_impl`] and its `jni_impl_*` sibling modules.
+//! `pub` items here are visible only inside the crate.
 
-use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use jni::ids::JMethodID;
-use jni::objects::{JClass, JObject};
+use jni::objects::{JByteArray, JClass, JObject};
 use jni::refs::Global;
-use jni::signature::{MethodSignature, Primitive, ReturnType};
+use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
-use jni::sys::{jint, jvalue};
-use jni::{JValue, JValueOwned, jni_sig, jni_str};
+use jni::sys::{JNIEnv, jbyteArray, jint, jobject};
+use jni::{JValue, jni_sig, jni_str};
 
-use crate::daemon_env::with_cached_daemon_env_no_frame;
-use crate::jni_impl::{clear_pending_exception, streaming_chunk_size, take_pending_exception};
+use crate::daemon_env::with_cached_daemon_raw_env;
+use crate::jni_impl::clear_pending_exception;
+use crate::raw_jni::{self, Thrown, obj_arg};
+
+// The caller-thread response sink, split out to keep this file under the
+// 1000-line cap.
+#[path = "streaming_push.rs"]
+mod push;
+#[cfg(test)]
+pub use push::write_segments;
+pub use push::{LocalPush, PushReport};
 
 struct CachedMethod {
     _class: Global<JClass<'static>>,
@@ -60,14 +92,15 @@ impl CachedMethod {
         })
     }
 
-    fn method_id(&self) -> JMethodID {
+    fn raw(&self) -> jni::sys::jmethodID {
         // `_class` pins the Java class for as long as this method ID is cached:
         // JNI method IDs can be invalidated if their class unloads.
-        self.method_id
+        self.method_id.into_raw()
     }
 }
 
-struct MethodCache {
+/// The six cached `java.*` callback method IDs (see [`METHOD_CACHE`]).
+pub struct MethodCache {
     input_stream_read: CachedMethod,
     input_stream_close: CachedMethod,
     output_stream_write: CachedMethod,
@@ -135,16 +168,9 @@ impl MethodCache {
 /// * Every cached class (`InputStream`, `OutputStream`, `Consumer`,
 ///   `CompletableFuture`) is a bootstrap `java.*` class that never unloads,
 ///   so the cached IDs stay valid for the process lifetime.
-/// * [`crate::daemon_env`] never reuses a cached `Env`: every call resolves
-///   the current thread's env through `GetEnv` on the requested `JavaVM`, and
-///   compares the raw `JavaVM` pointer of its own recorded attachment only on
-///   the attach path (a record for a different VM is detached first).
 ///
-/// A per-call `JavaVM` check is intentionally NOT added: it would require a
-/// `GetJavaVM` JNI call on every streaming chunk — the exact per-chunk JNI
-/// cost this cache exists to eliminate — to guard against a multi-JVM
-/// configuration the platform already forbids. Trading hot-path throughput
-/// for that guard would be a net regression.
+/// When the one-time resolution fails (OOM while resolving), every call
+/// takes the checked by-name fallback (`env.call_method`) instead.
 enum MethodCacheState {
     Ready(MethodCache),
     Failed,
@@ -175,24 +201,21 @@ fn zero_read_backoff(consecutive_empty_reads: u32) -> Option<Duration> {
     // `u32::MAX - ZERO_READ_YIELD_THRESHOLD` because the caller's counter
     // saturates at `u32::MAX` instead of wrapping. `saturating_add` is a
     // defensive guard that keeps this arithmetic panic-free if that bound
-    // ever changes (cf. `make_push_closure`'s `i32::try_from(...).unwrap_or(...)`
-    // and `make_pull_closure`'s `usize::try_from` fallback).
+    // ever changes.
     let step_count = over_threshold.saturating_add(1);
     Some((ZERO_READ_BACKOFF_STEP * step_count).min(ZERO_READ_BACKOFF_CAP))
 }
 
-fn method_cache(env: &mut jni::Env<'_>) -> Option<&'static MethodCache> {
-    // `OnceLock::get_or_init` serialises concurrent first callers so exactly one
-    // initializer runs (matching `RUNTIME_WORKER_THREADS`, `MAX_REQUEST_BYTES`,
-    // `STREAMING_CHUNK_BYTES`, and `DEFAULT_ROUTER` elsewhere in the workspace).
-    // The fast path after initialisation is a single relaxed load, identical to
-    // the previous `get()` early-return.
+/// The method cache, resolving it on first use through `env` (the streaming
+/// setup and the `dispatchAsync` entry run this on the caller thread, so the
+/// hot callbacks find it resolved).  `None` = resolution failed for good.
+pub fn method_cache(env: &mut jni::Env<'_>) -> Option<&'static MethodCache> {
     let state = METHOD_CACHE.get_or_init(|| {
         MethodCache::resolve(env).map_or_else(
             |_| {
                 // Cache init is best-effort.  If class lookup, method lookup,
                 // or global-ref promotion fails, clear only that init-time
-                // exception and run the exact old string-based call path below.
+                // exception; callers take the by-name fallback.
                 clear_pending_exception(env);
                 MethodCacheState::Failed
             },
@@ -205,502 +228,331 @@ fn method_cache(env: &mut jni::Env<'_>) -> Option<&'static MethodCache> {
     }
 }
 
-/// One-line receiver-null predicate on the streaming hot path, called
-/// once per cached-`JMethodID` wrapper (six methods: `InputStream.read`,
-/// `InputStream.close`, `OutputStream.write`, `OutputStream.flush`,
-/// `Consumer.accept`, `CompletableFuture.complete`).
-/// `#[inline]` matches the file's discipline for one-line predicates
-/// ([`take_pending_exception`], `header_value_from_owner` /
-/// `parse_method_or_405` / `invalid_request_err` / `header_value_to_owned`
-/// across the crate) and locks the guarantee that codegen stays
-/// byte-identical to the prior inline `!raw.is_null()` expression the
-/// compiler was already folding at every call site.
-#[inline]
-fn can_call_unchecked(obj: &Global<JObject<'static>>) -> bool {
-    !obj.as_ref().as_raw().is_null()
-}
-
-fn call_cached_method<'local>(
-    env: &mut jni::Env<'local>,
-    obj: &Global<JObject<'static>>,
-    method: &CachedMethod,
-    ret_ty: ReturnType,
-    args: &[jvalue],
-) -> jni::errors::Result<JValueOwned<'local>> {
-    // SAFETY: every `CachedMethod` is resolved by the JVM from a
-    // bootstrap `java.*` class using the exact name/signature strings
-    // previously passed to `Env::call_method`, and its `Global<JClass>`
-    // pins that class for the process lifetime.  Each caller builds raw
-    // `jvalue` arguments from the same `JValue` list as the former
-    // checked call and passes the matching `ReturnType`; null receivers
-    // are routed to the checked fallback before reaching this helper.
-    unsafe { env.call_method_unchecked(obj, method.method_id(), ret_ty, args) }
-}
-
-fn call_input_stream_read(
-    env: &mut jni::Env<'_>,
-    stream: &Global<JObject<'static>>,
-    buf: &Global<jni::objects::JByteArray<'static>>,
-) -> jni::errors::Result<jint> {
-    if can_call_unchecked(stream)
-        && let Some(cache) = method_cache(env)
-    {
-        let args: [jvalue; 1] = [JValue::Object(buf.as_ref()).as_jni()];
-        return call_cached_method(
-            env,
-            stream,
-            &cache.input_stream_read,
-            ReturnType::Primitive(Primitive::Int),
-            &args,
-        )?
-        .i();
-    }
-
-    env.call_method(
-        stream,
-        jni_str!("read"),
-        jni_sig!("([B)I"),
-        &[JValue::Object(buf.as_ref())],
-    )?
-    .i()
-}
-
-fn call_output_stream_write(
-    env: &mut jni::Env<'_>,
-    stream: &Global<JObject<'static>>,
-    buf: &Global<jni::objects::JByteArray<'static>>,
-    len: jint,
-) -> jni::errors::Result<()> {
-    if can_call_unchecked(stream)
-        && let Some(cache) = method_cache(env)
-    {
-        let args: [jvalue; 3] = [
-            JValue::Object(buf.as_ref()).as_jni(),
-            JValue::Int(0).as_jni(),
-            JValue::Int(len).as_jni(),
-        ];
-        call_cached_method(
-            env,
-            stream,
-            &cache.output_stream_write,
-            ReturnType::Primitive(Primitive::Void),
-            &args,
-        )?;
-        return Ok(());
-    }
-
-    env.call_method(
-        stream,
-        jni_str!("write"),
-        jni_sig!("([BII)V"),
-        &[
-            JValue::Object(buf.as_ref()),
-            JValue::Int(0),
-            JValue::Int(len),
-        ],
-    )?;
-    Ok(())
-}
-
-/// `OutputStream.flush()` — the response-streaming flush hint (an empty
-/// chunk from the header-first dispatchers, fired before the body waits),
-/// so a servlet container does not hold incremental output (SSE events, the
-/// committed status line) in its buffer.
-fn call_output_stream_flush(
-    env: &mut jni::Env<'_>,
-    stream: &Global<JObject<'static>>,
-) -> jni::errors::Result<()> {
-    if can_call_unchecked(stream)
-        && let Some(cache) = method_cache(env)
-    {
-        call_cached_method(
-            env,
-            stream,
-            &cache.output_stream_flush,
-            ReturnType::Primitive(Primitive::Void),
-            &[],
-        )?;
-        return Ok(());
-    }
-
-    env.call_method(stream, jni_str!("flush"), jni_sig!("()V"), &[])?;
-    Ok(())
-}
-
-/// Shared body of the two single-`JObject`-argument callback helpers
-/// ([`call_consumer_accept`] and [`call_future_complete`]).
+/// [`method_cache`] from a raw env: one `OnceLock` load once resolved; the
+/// first resolution (only when no caller-thread setup resolved it first)
+/// goes through a temporary [`with_env_view`].
 ///
-/// Both had a byte-for-byte identical shape and differed only in the
-/// `CachedMethod` they select, their [`ReturnType`], and the name /
-/// signature literals their checked fallback passes — so the logic lives
-/// here once and each wrapper supplies just those three things.
+/// # Safety
 ///
-/// Path selection order is preserved exactly: the cached fast path is
-/// taken only when the receiver is non-null (`can_call_unchecked`) **and**
-/// [`method_cache`] resolved; anything else falls through to `fallback`.
-///
-/// **Pending-exception contract:** BOTH paths report a throw as
-/// `Err(jni::errors::Error::JavaException)` and NEITHER clears it —
-/// jni's `call_method_unchecked` post-checks the exception, so the `Err`
-/// arrives only AFTER the Java method has already run. Callers must
-/// therefore (a) scrub the still-pending exception before the thread
-/// issues its next JNI call, via [`take_pending_exception`] (see
-/// [`call_header_consumer`]) or `clear_pending_exception` (see
-/// [`complete_future`]), and (b) never read an `Err` as "the Java method
-/// was skipped".
-///
-/// The invoked method's return value is discarded on both paths — the
-/// `void` of `Consumer.accept` and the `boolean` of
-/// `CompletableFuture.complete` (whose "was already completed" answer no
-/// caller inspects) alike.
-fn call_object_arg_method<S, F>(
-    env: &mut jni::Env<'_>,
-    obj: &Global<JObject<'static>>,
-    arg: &JObject<'_>,
-    select: S,
-    ret_ty: ReturnType,
-    fallback: F,
-) -> jni::errors::Result<()>
-where
-    S: FnOnce(&MethodCache) -> &CachedMethod,
-    F: FnOnce(
-        &mut jni::Env<'_>,
-        &Global<JObject<'static>>,
-        &JObject<'_>,
-    ) -> jni::errors::Result<()>,
-{
-    if can_call_unchecked(obj)
-        && let Some(cache) = method_cache(env)
-    {
-        let args: [jvalue; 1] = [JValue::Object(arg).as_jni()];
-        call_cached_method(env, obj, select(cache), ret_ty, &args)?;
-        return Ok(());
+/// `env` is the current thread's attached env with no exception pending.
+unsafe fn method_cache_raw(env: *mut JNIEnv) -> Option<&'static MethodCache> {
+    match METHOD_CACHE.get() {
+        Some(MethodCacheState::Ready(cache)) => Some(cache),
+        Some(MethodCacheState::Failed) => None,
+        // SAFETY: forwarded.
+        None => unsafe { with_env_view(env, method_cache) },
     }
-
-    fallback(env, obj, arg)
 }
 
-fn call_consumer_accept(
-    env: &mut jni::Env<'_>,
-    consumer: &Global<JObject<'static>>,
-    arg: &JObject<'_>,
-) -> jni::errors::Result<()> {
-    call_object_arg_method(
-        env,
-        consumer,
-        arg,
-        |cache| &cache.consumer_accept,
-        ReturnType::Primitive(Primitive::Void),
-        |env, consumer, arg| {
-            env.call_method(
-                consumer,
-                jni_str!("accept"),
-                jni_sig!("(Ljava/lang/Object;)V"),
-                &[JValue::Object(arg)],
-            )?;
-            Ok(())
-        },
-    )
+/// Cold paths only: run `f` with a `jni::Env` view of the raw `env`.
+///
+/// # Safety
+///
+/// `env` is the current thread's attached env.  The guard is built with
+/// `AttachGuard::from_unowned` (it never detaches), lives on this stack frame
+/// only and is dropped before returning — the same borrowed-env shape the
+/// previous per-chunk `daemon_env` wrapper used on every call.
+unsafe fn with_env_view<T>(env: *mut JNIEnv, f: impl FnOnce(&mut jni::Env<'_>) -> T) -> T {
+    // SAFETY: see the function contract.
+    let mut guard = unsafe { jni::AttachGuard::from_unowned(env) };
+    f(guard.borrow_env_mut())
 }
 
-fn call_future_complete(
-    env: &mut jni::Env<'_>,
-    future: &Global<JObject<'static>>,
-    arg: &JObject<'_>,
-) -> jni::errors::Result<()> {
-    call_object_arg_method(
-        env,
-        future,
-        arg,
-        |cache| &cache.future_complete,
-        ReturnType::Primitive(Primitive::Boolean),
-        |env, future, arg| {
-            env.call_method(
-                future,
-                jni_str!("complete"),
-                jni_sig!("(Ljava/lang/Object;)Z"),
-                &[JValue::Object(arg)],
-            )?;
-            Ok(())
-        },
-    )
+/// The `JNIEnv` of the native method currently running on this thread, for
+/// the caller-thread callbacks (see the module docs).
+///
+/// # Safety argument
+///
+/// * **Thread:** the raw pointer makes `LocalEnv` (and every closure that
+///   captures it) `!Send` and `!Sync` (`local_env_is_not_send`), so it is
+///   only ever used on the thread whose native method created it; the
+///   `vespera_inprocess` callbacks it is captured by carry no `Send` bound
+///   and run on the `block_on` caller thread.
+/// * **Lifetime:** `'a` is the native method's local-frame lifetime (taken
+///   from `jni::Env<'a>`), so a callback holding it — and the local refs of
+///   the same frame it uses — cannot outlive the native call.
+/// * **Exceptions:** every helper that drives it leaves the thread with no
+///   pending exception (the `raw_jni` `CLEAN` invariant), which is what the
+///   next callback (or the native method's own tail) relies on.
+#[derive(Clone, Copy)]
+pub struct LocalEnv<'a> {
+    ptr: *mut JNIEnv,
+    _frame: PhantomData<&'a ()>,
+}
+
+impl<'a> LocalEnv<'a> {
+    /// The env of the native method that owns `env`.
+    pub fn of(env: &jni::Env<'a>) -> Self {
+        Self {
+            ptr: env.get_raw(),
+            _frame: PhantomData,
+        }
+    }
 }
 
 /// Build the request-body pull closure shared by the two
 /// full-streaming JNI entry points.
 ///
-/// The Java-side chunk buffer (`buf`) is allocated **once** by the
-/// caller and promoted to a global ref — reused across every
-/// chunk instead of `new_byte_array` per chunk; it holds
-/// [`streaming_chunk_size`] bytes (256 KiB by default).  Bytes are
-/// copied out via [`crate::jni_buf::read_byte_array_region`] straight
-/// into a `Vec`'s uninitialised spare capacity (no zero fill), and
-/// **only the `n` bytes actually read** are copied, never the whole
-/// buffer.
+/// Runs on a Tokio `spawn_blocking` thread (or, for the first two pulls of
+/// a small body, inline on the caller thread), so it keeps `Global`
+/// references and resolves the env per chunk with one `GetEnv`.  Per data
+/// chunk: `GetEnv` + `CallIntMethodA` + one `ExceptionCheck` +
+/// `GetByteArrayRegion` (4 raw JNI calls; the EOF read 3).
+///
+/// The Java-side chunk buffer (`buf`, `buf_len` bytes, sized by the caller
+/// from the request's `Content-Length`, see
+/// `streaming_buffer::pull_buffer_len`) is allocated **once** and reused for
+/// every chunk.  Bytes are copied out with
+/// [`crate::jni_buf::read_byte_array_in_bounds`] straight into a `Vec`'s
+/// uninitialised spare capacity (no zero fill), and **only the `n` bytes
+/// actually read** are copied.
 pub fn make_pull_closure(
     jvm: jni::JavaVM,
     stream: Arc<Global<JObject<'static>>>,
-    buf: Arc<Global<jni::objects::JByteArray<'static>>>,
+    buf: Arc<Global<JByteArray<'static>>>,
+    buf_len: usize,
+    methods: Option<&'static MethodCache>,
 ) -> impl FnMut() -> vespera_inprocess::RequestChunk + Send + 'static {
     use vespera_inprocess::RequestChunk;
-    let chunk_size = streaming_chunk_size();
     let mut consecutive_empty_reads = 0_u32;
     // When the current run of empty reads began (`None` = no run).
     let mut empty_run_started: Option<std::time::Instant> = None;
     move || -> RequestChunk {
-        // Daemon-attach this (Tokio `spawn_blocking`) thread once,
-        // cached in TLS, instead of attach+detach per chunk.  No local
-        // frame: the body below creates no JNI local refs (cached
-        // unchecked `read` call + raw `get_region` into a Rust Vec), so
-        // the per-chunk frame would be pure overhead.
-        let result: jni::errors::Result<RequestChunk> =
-            with_cached_daemon_env_no_frame(&jvm, |env| {
-                // The Java `read()` threw: clear it and abort the request body.
-                // No `ExceptionDescribe`: a client-aborted upload is routine, and
-                // a raw stack trace on stderr bypasses the host's logging; the
-                // Java side (`GatedRequestInputStream`) logs the failure at DEBUG.
-                let Ok(n) = call_input_stream_read(env, &stream, &buf) else {
-                    clear_pending_exception(env);
-                    return Ok(RequestChunk::Error);
-                };
-                // A thrown `read()` must ABORT the request body so a truncated
-                // upload is rejected, and must never be misread as EOF
-                // (`n < 0`) or a chunk. Both paths of `call_input_stream_read`
-                // already report it as `Err(JavaException)` — jni 0.22's
-                // `call_method_unchecked` post-checks the exception like the
-                // checked `call_method` (see `call_object_arg_method`) — so the
-                // `Err` arm above aborts (`RequestChunk::Error`) after
-                // clearing the exception. This
-                // check is defence in depth: should an `Ok(n)` ever arrive
-                // with an exception pending (a jni version whose unchecked
-                // call stops post-checking), `n` is garbage and is not
-                // interpreted.
-                if take_pending_exception(env) {
-                    return Ok(RequestChunk::Error);
-                }
-                // InputStream.read(byte[]) contract (mirrored in the
-                // VesperaBridge javadoc): -1 = EOF, 0 = empty read that
-                // MUST be retried.  The inprocess producer skips empty
-                // chunks and keeps pulling, so report `0` as an empty
-                // chunk rather than end-of-stream.  Only -1 is EOF: any other
-                // negative value is a contract violation, and treating it as
-                // EOF would accept a truncated upload as complete.
-                if n == -1 {
-                    consecutive_empty_reads = 0;
-                    empty_run_started = None;
-                    return Ok(RequestChunk::End);
-                }
-                if n < 0 {
-                    return Ok(RequestChunk::Error);
-                }
-                if n == 0 {
-                    consecutive_empty_reads = consecutive_empty_reads.saturating_add(1);
-                    let now = std::time::Instant::now();
-                    let started = *empty_run_started.get_or_insert(now);
-                    // Only a long unbroken silence aborts; short runs back
-                    // off (bounded) and keep the stream open.
-                    if zero_read_silence_exhausted(started, now) {
-                        return Ok(RequestChunk::Error);
-                    }
-                    if let Some(delay) = zero_read_backoff(consecutive_empty_reads) {
-                        std::thread::sleep(delay);
-                    }
-                    return Ok(RequestChunk::Data(Vec::new()));
-                }
+        let stream_raw = stream.as_ref().as_raw();
+        let buf_raw: jbyteArray = buf.as_ref().as_raw();
+        let result = with_cached_daemon_raw_env(&jvm, |env| {
+            // A thrown `read()` (cleared by the helper) aborts the request
+            // body: a truncated upload must be rejected, never read as EOF or
+            // a chunk.  No `ExceptionDescribe`: a client-aborted upload is
+            // routine; the Java side logs it at DEBUG.
+            // SAFETY: `env` is this thread's env (from the daemon wrapper),
+            // clean on entry (`CLEAN`: every callback on this thread leaves
+            // it so); `stream_raw` / `buf_raw` are live global refs (the
+            // closure owns both `Global`s) of an `InputStream` and a `byte[]`.
+            let Ok(n) = (unsafe { input_stream_read(env, methods, stream_raw, buf_raw) }) else {
+                return RequestChunk::Error;
+            };
+            // InputStream.read(byte[]) contract: -1 = EOF, 0 = empty read
+            // that MUST be retried.  Only -1 is EOF: any other negative value
+            // is a contract violation, and treating it as EOF would accept a
+            // truncated upload as complete.
+            if n == -1 {
                 consecutive_empty_reads = 0;
                 empty_run_started = None;
-                // `n > 0` here (the `< 0` and `== 0` cases returned above), so a
-                // positive `jint` always fits `usize`.  Avoid a panic site on
-                // this FFI hot path: an impossible conversion failure aborts the
-                // request body (`RequestChunk::Error`) instead of unwinding
-                // across the JNI boundary.
-                let Ok(n) = usize::try_from(n) else {
-                    return Ok(RequestChunk::Error);
-                };
-                // `InputStream.read(byte[])` MUST return at most the buffer
-                // length; a larger value is a contract violation (a buggy or
-                // hostile stream).  Treat it as stream corruption and ABORT
-                // the request body instead of silently clamping it to a
-                // "valid" read — clamping would feed a truncated / mis-sized
-                // chunk downstream and accept a corrupted upload as complete.
-                if n > chunk_size {
-                    return Ok(RequestChunk::Error);
+                return RequestChunk::End;
+            }
+            if n < 0 {
+                return RequestChunk::Error;
+            }
+            if n == 0 {
+                consecutive_empty_reads = consecutive_empty_reads.saturating_add(1);
+                let now = std::time::Instant::now();
+                let started = *empty_run_started.get_or_insert(now);
+                // Only a long unbroken silence aborts; short runs back off
+                // (bounded) and keep the stream open.
+                if zero_read_silence_exhausted(started, now) {
+                    return RequestChunk::Error;
                 }
-                // Copy the n bytes just read into the Java buffer straight into
-                // uninitialised capacity — no zero-fill to immediately overwrite.
-                let arr: &jni::objects::JByteArray<'_> = buf.as_ref().as_ref();
-                let data = crate::jni_buf::read_byte_array_region(env, arr, n)?;
-                Ok(RequestChunk::Data(data))
-            });
-        // A JNI failure here — most importantly a `InputStream.read`
-        // that threw (jni-rs surfaces a pending Java exception as
-        // `Err`) — aborts the request body via `RequestChunk::Error`
-        // instead of being silently mistaken for a clean EOF, so a
-        // truncated upload is rejected rather than accepted as complete.
+                if let Some(delay) = zero_read_backoff(consecutive_empty_reads) {
+                    std::thread::sleep(delay);
+                }
+                return RequestChunk::Data(Vec::new());
+            }
+            consecutive_empty_reads = 0;
+            empty_run_started = None;
+            // `n > 0` here, so a positive `jint` always fits `usize`; no
+            // panic site on this FFI hot path.
+            let Ok(n) = usize::try_from(n) else {
+                return RequestChunk::Error;
+            };
+            // `InputStream.read(byte[])` MUST return at most the buffer
+            // length; a larger value is a contract violation (a buggy or
+            // hostile stream): ABORT instead of clamping to a "valid" read.
+            // It is also what makes the region read below in bounds.
+            if n > buf_len {
+                return RequestChunk::Error;
+            }
+            // SAFETY: as above; `n <= buf_len == length(buf)`, so the region
+            // is in bounds and the read cannot throw.
+            unsafe { crate::jni_buf::read_byte_array_in_bounds(env, buf_raw, n) }
+                .map_or(RequestChunk::Error, RequestChunk::Data)
+        });
+        // A failed attach (VM shutting down) aborts the request body instead
+        // of being mistaken for a clean EOF.
         result.unwrap_or(RequestChunk::Error)
     }
 }
 
-/// Build the response-body push closure shared by every streaming JNI entry
-/// point that writes a response body (`dispatchStreaming`,
-/// `dispatchFullStreaming`, the two `*WithHeader` symbols and
-/// `DirectStash.stream0`).
+/// `InputStream.read(byte[])` (cached: `CallIntMethodA` + one
+/// `ExceptionCheck`).  `Err` = it threw (cleared).
 ///
-/// The Java-side buffer (`buf`, [`streaming_chunk_size`] bytes) is
-/// allocated **once** by the caller and reused for every chunk via
-/// `JByteArray::set_region` + `OutputStream.write(byte[], int, int)`
-/// — the previous implementation allocated a fresh exact-size Java
-/// array per chunk (`byte_array_from_slice`).  Axum body frames are
-/// unbounded in size, so frames larger than the buffer are written
-/// in buffer-sized segments.
+/// # Safety
 ///
-/// An **empty** chunk is the dispatcher's flush hint (see
-/// `vespera_inprocess::dispatch_streaming_with_header_async`): it calls
-/// `OutputStream.flush()` instead of writing.
-///
-/// `reached` is set (Release) as soon as the sink accepts ANY segment of a
-/// chunk, so a caller can tell "bytes reached Java" from the returned
-/// `ControlFlow`: a chunk split into several segments can fail after its
-/// first segment was already written.
-///
-/// NOTE: when request pull and response push run concurrently
-/// (bidirectional streaming), each side MUST own a **separate**
-/// buffer — they execute on different threads.
-pub fn make_push_closure(
-    jvm: jni::JavaVM,
-    stream: Global<JObject<'static>>,
-    buf: Arc<Global<jni::objects::JByteArray<'static>>>,
-    reached: Arc<AtomicBool>,
-) -> impl FnMut(&[u8]) -> ControlFlow<()> + Send + 'static {
-    let chunk_size = streaming_chunk_size();
-    // `chunk_size` is config-clamped to <= 8 MiB (see `MAX_STREAMING_CHUNK_BYTES` in
-    // `vespera_inprocess`'s `config` module),
-    // so every segment length (<= chunk_size) fits an `i32`.  Precompute the
-    // saturating bound once so the per-segment length conversion below needs no
-    // panic site. The `unwrap_or` fallback (`i32::MAX`) is unreachable under
-    // the clamp. Were the clamp ever broken, the first bounds check hit is
-    // `set_region` below, which rejects a segment longer than the Java buffer
-    // before `write` runs; that error ends the stream as a write failure.
-    let chunk_size_i32 = i32::try_from(chunk_size).unwrap_or(i32::MAX);
-    // Latches once the Java OutputStream errors (e.g. the client
-    // disconnected mid-download): subsequent frames become a cheap
-    // no-op instead of repeatedly crossing JNI to write into a broken
-    // sink and clearing the resulting exception every time.
-    let mut failed = false;
-    move |chunk: &[u8]| {
-        if failed {
-            return ControlFlow::Break(());
-        }
-        // Daemon-attach this thread once, cached in TLS, instead of
-        // attach+detach per frame.  No local frame: the body below
-        // creates no JNI local refs (cached unchecked `write` call +
-        // `set_region`), so the per-chunk frame would be pure overhead.
-        let outcome = with_cached_daemon_env_no_frame(&jvm, |env| -> jni::errors::Result<()> {
-            if chunk.is_empty() {
-                call_output_stream_flush(env, &stream)?;
-                // Same pending-exception latch as `write()` below.
-                if take_pending_exception(env) {
-                    return Err(jni::errors::Error::JavaException);
-                }
-                return Ok(());
-            }
-            let arr: &jni::objects::JByteArray<'_> = buf.as_ref().as_ref();
-            write_segments(chunk, chunk_size, &reached, |seg| {
-                // `seg.len() <= chunk_size` (max 8 MiB) so it always fits
-                // both the buffer and `i32`.
-                arr.set_region(env, 0, crate::jni_buf::as_jbytes(seg))?;
-                // seg.len() <= chunk_size <= 8 MiB always fits i32. If the clamp
-                // invariant ever broke, `set_region` above already rejected an
-                // over-long segment (a write failure ending the stream); the
-                // `unwrap_or(chunk_size_i32)` fallback only keeps this FFI hot
-                // path panic-free, it is not a bounds check of its own.
-                let len = i32::try_from(seg.len()).unwrap_or(chunk_size_i32);
-                call_output_stream_write(env, &stream, &buf, len)?;
-                // A thrown `write()` (e.g. the client disconnected mid-download)
-                // already latched through the `?` above, which leaves the
-                // exception PENDING (see `call_object_arg_method`) for the
-                // wrapper to scrub. This is the belt-and-braces guard for an
-                // exception left pending WITHOUT an `Err`: it keeps the `failed`
-                // latch authoritative — we STOP writing the remaining
-                // segments/frames instead of futilely streaming the rest of the
-                // body into a dead stream.
-                if take_pending_exception(env) {
-                    return Err(jni::errors::Error::JavaException);
-                }
-                Ok(())
-            })
-        });
-        if outcome.is_err() {
-            failed = true;
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+/// `raw_jni` common contract; `stream` is a non-null `InputStream`, `buf` a
+/// non-null `byte[]`.
+unsafe fn input_stream_read(
+    env: *mut JNIEnv,
+    methods: Option<&'static MethodCache>,
+    stream: jobject,
+    buf: jbyteArray,
+) -> Result<jint, Thrown> {
+    if let Some(cache) = methods {
+        // SAFETY: the method ID was resolved on `java.io.InputStream` with
+        // signature `([B)I` and its class is pinned; one `jobject` argument.
+        return unsafe {
+            raw_jni::call_int_method(env, stream, cache.input_stream_read.raw(), &[obj_arg(buf)])
+        };
+    }
+    // SAFETY: forwarded (cold by-name fallback).
+    unsafe {
+        with_env_view(env, |env| {
+            let stream = JObject::from_raw(env, stream);
+            let buf = JObject::from_raw(env, buf);
+            let read = env.call_method(
+                &stream,
+                jni_str!("read"),
+                jni_sig!("([B)I"),
+                &[JValue::Object(&buf)],
+            );
+            fallback_result(env, read.and_then(jni::JValueOwned::i))
+        })
     }
 }
 
-/// Writes `chunk` through `write_segment` in `chunk_size` pieces, latching
-/// `reached` after each piece the sink accepted.  The first failing piece
-/// stops the loop (the remaining segments are never attempted), and an
-/// earlier accepted piece keeps `reached` set.
-pub fn write_segments(
-    chunk: &[u8],
-    chunk_size: usize,
-    reached: &AtomicBool,
-    mut write_segment: impl FnMut(&[u8]) -> jni::errors::Result<()>,
-) -> jni::errors::Result<()> {
-    for seg in chunk.chunks(chunk_size) {
-        write_segment(seg)?;
-        reached.store(true, Ordering::Release);
+/// Map a checked `env.call_method` result to the raw helpers' shape,
+/// clearing whatever it left pending (`CLEAN`).
+fn fallback_result<T>(env: &mut jni::Env<'_>, result: jni::errors::Result<T>) -> Result<T, Thrown> {
+    let thrown = env.exception_check();
+    if thrown {
+        env.exception_clear();
     }
-    Ok(())
+    match result {
+        Ok(value) if !thrown => Ok(value),
+        _ => Err(Thrown),
+    }
 }
 
-pub fn call_header_consumer(
-    env: &mut jni::Env<'_>,
-    consumer: &Global<JObject<'static>>,
-    header_bytes: &[u8],
-) -> jni::errors::Result<()> {
-    env.with_local_frame::<_, _, jni::errors::Error>(8, |env| {
-        let arr = env.byte_array_from_slice(header_bytes)?;
-        let arr_obj: JObject = arr.into();
-        let result = call_consumer_accept(env, consumer, &arr_obj);
-        // A throwing `Consumer.accept` surfaces as `Err` and leaves the
-        // exception PENDING (see `call_object_arg_method`). Scrub it FIRST so
-        // the thread is left clean on both paths, then fail: a throwing header
-        // consumer is a FAILURE, and reporting `Ok` would record
-        // `header_sent = true` for a header the Java side never accepted,
-        // streaming the body over a failed header instead of aborting.
-        if take_pending_exception(env) {
-            return Err(jni::errors::Error::JavaException);
-        }
-        result?;
-        Ok(())
-    })
+/// Deliver the response header through the caller's **local** `Consumer`
+/// ref on the native method's env: `NewByteArray` + `SetByteArrayRegion` +
+/// `CallVoidMethodA` + one `ExceptionCheck` + `DeleteLocalRef` (5 raw JNI
+/// calls).  `true` when `accept` returned normally; a failed allocation or a
+/// throwing consumer (both cleared) is `false` — a throwing header consumer
+/// is a FAILURE, so the body is never streamed over a header Java did not
+/// accept.
+pub fn deliver_header_local(
+    env: LocalEnv<'_>,
+    consumer: jobject,
+    methods: Option<&'static MethodCache>,
+    header: &[u8],
+) -> bool {
+    let env = env.ptr;
+    // SAFETY: caller thread inside the native method (`LocalEnv`), clean on
+    // entry; `consumer` is the caller's non-null local `Consumer` ref.
+    unsafe {
+        let Ok(array) = raw_jni::byte_array_from_slice(env, header) else {
+            let _ = raw_jni::take_exception(env);
+            return false;
+        };
+        let accepted = consumer_accept(env, methods, consumer, array);
+        // The header array is the only local ref created; free it now rather
+        // than at native return.
+        raw_jni::delete_local_ref(env, array);
+        accepted.is_ok()
+    }
+}
+
+/// `Consumer.accept(arg)` (cached: `CallVoidMethodA` + one `ExceptionCheck`).
+///
+/// # Safety
+///
+/// `raw_jni` common contract; `consumer` is a non-null `Consumer`, `arg` a
+/// live reference.
+unsafe fn consumer_accept(
+    env: *mut JNIEnv,
+    methods: Option<&'static MethodCache>,
+    consumer: jobject,
+    arg: jobject,
+) -> Result<(), Thrown> {
+    if let Some(cache) = methods {
+        // SAFETY: resolved on `java.util.function.Consumer` as
+        // `(Ljava/lang/Object;)V` (class pinned); one object argument.
+        return unsafe {
+            raw_jni::call_void_method(env, consumer, cache.consumer_accept.raw(), &[obj_arg(arg)])
+        };
+    }
+    // SAFETY: forwarded (cold by-name fallback).
+    unsafe {
+        with_env_view(env, |env| {
+            let consumer = JObject::from_raw(env, consumer);
+            let arg = JObject::from_raw(env, arg);
+            let accepted = env.call_method(
+                &consumer,
+                jni_str!("accept"),
+                jni_sig!("(Ljava/lang/Object;)V"),
+                &[JValue::Object(&arg)],
+            );
+            fallback_result(env, accepted.map(|_| ()))
+        })
+    }
+}
+
+/// Best-effort `InputStream.close()` through the caller's **local** ref —
+/// invoked after a bidirectional dispatch finishes to unblock a request
+/// producer parked in a blocking `read`, so the dispatch cannot hang on a
+/// stuck upload.  `CallVoidMethodA` + one `ExceptionCheck` (2 raw JNI calls);
+/// an `IOException` from closing an already-broken stream is cleared.
+pub fn close_input_stream_local(
+    env: LocalEnv<'_>,
+    stream: jobject,
+    methods: Option<&'static MethodCache>,
+) {
+    // SAFETY: caller thread inside the native method (`LocalEnv`; the
+    // `request_close` callback is a non-`Send` `FnOnce` called by the root
+    // future), clean on entry; `stream` is the caller's non-null local
+    // `InputStream` ref.
+    let _ = unsafe { input_stream_close(env.ptr, methods, stream) };
+}
+
+/// `InputStream.close()` (cached: `CallVoidMethodA` + one `ExceptionCheck`).
+///
+/// # Safety
+///
+/// `raw_jni` common contract; `stream` is a non-null `InputStream`.
+unsafe fn input_stream_close(
+    env: *mut JNIEnv,
+    methods: Option<&'static MethodCache>,
+    stream: jobject,
+) -> Result<(), Thrown> {
+    if let Some(cache) = methods {
+        // SAFETY: resolved on `java.io.InputStream` as `()V` (class pinned).
+        return unsafe {
+            raw_jni::call_void_method(env, stream, cache.input_stream_close.raw(), &[])
+        };
+    }
+    // SAFETY: forwarded (cold by-name fallback).
+    unsafe {
+        with_env_view(env, |env| {
+            let stream = JObject::from_raw(env, stream);
+            let closed = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
+            fallback_result(env, closed.map(|_| ()))
+        })
+    }
 }
 
 /// Run the cold-path scrub → `byte_array_from_slice` → `invoke` → scrub
-/// recipe shared by [`call_header_consumer_local`] and [`complete_future_local`].
+/// recipe shared by [`call_header_consumer_local`], [`write_output_local`]
+/// and [`complete_future_local`]-style fallbacks.
 ///
-/// The five-step contract used by the cold setup-failure / fallback paths is:
 /// 1. Scrub any pending exception from the failed JNI call that routed
 ///    us here — `byte_array_from_slice` must NOT be invoked with an
 ///    exception in flight.
 /// 2. Allocate the Java `byte[]` for `bytes`.  If allocation ITSELF
 ///    leaves a pending exception (e.g. OOM), scrub it before surfacing
 ///    the error so it does not leak into the caller's next JNI call.
-/// 3. Invoke `invoke(env, &arr_obj)` to deliver the array to its
-///    Java-side consumer (`Consumer.accept` / `CompletableFuture.complete`
-///    today; the FnOnce makes this open to future cold-path consumers
-///    without re-duplicating the scrub framing).
+/// 3. Invoke `invoke(env, &arr_obj)` to deliver the array.
 /// 4. Scrub on BOTH success and failure so a throwing consumer cannot
 ///    poison the thread's next JNI call.
 /// 5. Propagate `invoke`'s result verbatim.
-///
-/// Keeping the scrub contract in one place is the whole point — both
-/// existing call sites previously inlined the recipe with comments
-/// re-explaining the invariant per copy, exactly the shape that drifts
-/// when someone updates only one site.
 fn cold_path_byte_array_call<F>(
     env: &mut jni::Env<'_>,
     bytes: &[u8],
@@ -725,16 +577,13 @@ where
 
 /// Fire `Consumer.accept(byte[])` through a **local** consumer reference,
 /// for the cold setup-failure / fallback paths of the streaming-with-header
-/// dispatchers that run on the JNI entry thread (where the original
-/// `header_consumer` local ref is still valid).
+/// dispatchers that run on the JNI entry thread.
 ///
 /// Uses the checked `call_method` (no cached `JMethodID`) — these paths are
-/// rare (oversized / failed ingress read, or a global-ref / VM-promotion /
-/// buffer-checkout failure during setup). Crucially it does NOT promote the
-/// consumer to a `Global` first, so it still delivers the mandatory single
-/// header callback even when the very allocation that would promote it is what
-/// failed — upholding the "header consumer invoked exactly once on every code
-/// path" contract so the Java caller never hangs.
+/// rare (oversized / failed ingress read, or a buffer-checkout failure during
+/// setup), and it delivers the mandatory single header callback even when
+/// the allocation that failed was the setup's — upholding the "header
+/// consumer invoked exactly once on every code path" contract.
 pub fn call_header_consumer_local(
     env: &mut jni::Env<'_>,
     consumer: &JObject<'_>,
@@ -753,11 +602,10 @@ pub fn call_header_consumer_local(
 
 /// Write a locally built response body to an `OutputStream` through a
 /// **local** reference: the body half of the header-first fallbacks (see
-/// `notify_local_wire` in `jni_impl_streaming_header.rs`), which run on the
-/// JNI entry thread where the original stream local ref is still valid.
-/// Like [`call_header_consumer_local`] it uses the checked `call_method`
-/// and clears any exception the write raised, so the caller decides what
-/// to surface.
+/// `notify_local_wire` in `jni_impl_streaming_header.rs`).  Like
+/// [`call_header_consumer_local`] it uses the checked `call_method` and
+/// clears any exception the write raised, so the caller decides what to
+/// surface.
 pub fn write_output_local(
     env: &mut jni::Env<'_>,
     stream: &JObject<'_>,
@@ -782,16 +630,13 @@ pub fn write_output_local(
 /// request, JNI conversion failure, VM-promotion / scheduling failure),
 /// so they do not need the cached-`JMethodID` fast path that
 /// [`complete_future`] uses for the per-dispatch hot completion on the
-/// worker thread.  This lets `dispatchAsync` hold a **single** `Global`
-/// ref (for the spawned task) instead of a second one kept solely for
-/// these on-thread completions.
+/// worker thread.
 ///
 /// The outcome mirrors [`complete_future`]: `ArrayAllocFailed` means the
 /// payload `byte[]` could not be allocated, so `complete()` never ran and the
 /// caller may retry with a smaller payload; `Invoked` means `complete()` ran
 /// (it resolved the future, found it resolved, or threw) and must not be
-/// repeated. The original exception of a throwing `complete()` is discarded:
-/// the caller converts a JNI failure into a best-effort completion.
+/// repeated.
 pub fn complete_future_local(
     env: &mut jni::Env<'_>,
     future: &JObject<'_>,
@@ -812,49 +657,6 @@ pub fn complete_future_local(
             });
     clear_pending_exception(env);
     attempt
-}
-
-/// Best-effort `InputStream.close()` — invoked after a bidirectional
-/// dispatch finishes to unblock a request producer parked in a blocking
-/// `read`, so the dispatch cannot hang on a stuck upload.  Any pending
-/// exception (e.g. an `IOException` from closing an already-broken
-/// stream) is cleared so the thread is left clean.
-///
-/// Runs once per bidirectional dispatch, so it takes the cached-`JMethodID`
-/// path like the per-chunk callbacks (no by-name method lookup) and creates
-/// no local reference there: callers run it under
-/// [`with_cached_daemon_env_no_frame`].  The checked fallback (null
-/// receiver / unresolvable cache) looks the method up by name, so it keeps
-/// its own local frame.
-pub fn close_input_stream(
-    env: &mut jni::Env<'_>,
-    stream: &Global<JObject<'static>>,
-) -> jni::errors::Result<()> {
-    let result = if can_call_unchecked(stream)
-        && let Some(cache) = method_cache(env)
-    {
-        call_cached_method(
-            env,
-            stream,
-            &cache.input_stream_close,
-            ReturnType::Primitive(Primitive::Void),
-            &[],
-        )
-        .map(|_| ())
-    } else {
-        env.with_local_frame::<_, _, jni::errors::Error>(4, |env| {
-            env.call_method(stream, jni_str!("close"), jni_sig!("()V"), &[])
-                .map(|_| ())
-        })
-    };
-    // Scrub a pending exception (e.g. an `IOException` from closing an
-    // already-broken stream) on BOTH success and failure — capturing the
-    // result and clearing BEFORE `?` so a throwing `close()` still leaves the
-    // thread clean, matching `complete_future{,_local}`'s self-contained
-    // contract (the prior `?`-before-clear returned early on a throw).
-    clear_pending_exception(env);
-    result?;
-    Ok(())
 }
 
 /// Whether a [`complete_future`] attempt actually reached
@@ -881,41 +683,59 @@ pub enum CompleteAttempt {
     ArrayAllocFailed,
 }
 
-/// Call `CompletableFuture.complete(byte[])` and clear any pending
-/// JNI exception so the worker thread is left clean for subsequent
-/// dispatches.
+/// Call `CompletableFuture.complete(byte[])` from a worker thread (the
+/// `dispatchAsync` completion) and leave the thread clean.
 ///
-/// A throwing `complete()` is reported as [`CompleteAttempt::Invoked`],
-/// not as a failure: `call_method_unchecked` post-checks the pending
-/// exception, so the throw surfaces only AFTER the Java method has run
-/// (see [`call_object_arg_method`]). Treating it as a failure is what
-/// made the caller complete the same future twice.
-pub fn complete_future(
-    env: &mut jni::Env<'_>,
-    future: &Global<JObject<'static>>,
-    bytes: &[u8],
-) -> CompleteAttempt {
-    // Capture the outcome instead of `?`-propagating so the exception clear
-    // below runs on EVERY path. The prior early `?` on byte_array_from_slice
-    // / complete() returned before the clear, leaking a pending exception
-    // onto the (pooled, daemon-attached) worker thread for the next dispatch
-    // — contradicting this function's own "left clean" contract.
-    let attempt =
-        env.byte_array_from_slice(bytes)
-            .map_or(CompleteAttempt::ArrayAllocFailed, |arr| {
-                let arr_obj: JObject = arr.into();
-                // Both the cached and the checked path reach the Java method
-                // before they can report a throw, so any error here means
-                // `complete()` ran — discard it and report `Invoked`.
-                let _ = call_future_complete(env, future, &arr_obj);
-                CompleteAttempt::Invoked
-            });
-    // Always clear any leftover exception (e.g. if Java's complete() threw
-    // via a buggy whenComplete handler): we MUST NOT leave the attached
-    // thread in a faulted state because subsequent JNI calls will misbehave
-    // silently.
-    clear_pending_exception(env);
-    attempt
+/// `NewByteArray` + `SetByteArrayRegion` + `CallBooleanMethodA` + one
+/// `ExceptionCheck` + `DeleteLocalRef` (5 raw JNI calls; plus the
+/// daemon wrapper's `GetEnv`).  The explicit `DeleteLocalRef` of the single
+/// `byte[]` replaces the previous per-completion `PushLocalFrame` /
+/// `PopLocalFrame`: on a daemon-attached worker there is no native frame to
+/// free locals, so the one local this creates must be deleted, and it is the
+/// only one.
+///
+/// A throwing `complete()` is reported as [`CompleteAttempt::Invoked`]
+/// (cleared): the throw surfaces only AFTER the Java method has run.
+///
+/// # Safety
+///
+/// `raw_jni` common contract (`env` is this thread's env, clean); `future`
+/// is a live non-null `CompletableFuture` reference.
+pub unsafe fn complete_future(env: *mut JNIEnv, future: jobject, bytes: &[u8]) -> CompleteAttempt {
+    // SAFETY: see the function contract.
+    unsafe {
+        let Ok(array) = raw_jni::byte_array_from_slice(env, bytes) else {
+            // OOM (pending, cleared here) or a payload too long for Java.
+            let _ = raw_jni::take_exception(env);
+            return CompleteAttempt::ArrayAllocFailed;
+        };
+        match method_cache_raw(env) {
+            Some(cache) => {
+                // Resolved on `java.util.concurrent.CompletableFuture` as
+                // `(Ljava/lang/Object;)Z` (class pinned); one object argument.
+                // A throw is cleared by the helper and still means "invoked".
+                let _ = raw_jni::call_boolean_method(
+                    env,
+                    future,
+                    cache.future_complete.raw(),
+                    &[obj_arg(array)],
+                );
+            }
+            None => with_env_view(env, |env| {
+                let future = JObject::from_raw(env, future);
+                let array = JObject::from_raw(env, array);
+                let completed = env.call_method(
+                    &future,
+                    jni_str!("complete"),
+                    jni_sig!("(Ljava/lang/Object;)Z"),
+                    &[JValue::Object(&array)],
+                );
+                let _ = fallback_result(env, completed.map(|_| ()));
+            }),
+        }
+        raw_jni::delete_local_ref(env, array);
+        CompleteAttempt::Invoked
+    }
 }
 
 #[cfg(test)]
@@ -924,7 +744,31 @@ mod tests {
 
     use std::time::Instant;
 
-    use super::{ZERO_READ_SILENCE_BUDGET, zero_read_backoff, zero_read_silence_exhausted};
+    use super::{
+        LocalEnv, ZERO_READ_SILENCE_BUDGET, zero_read_backoff, zero_read_silence_exhausted,
+    };
+
+    /// `LocalEnv` — and so every caller-thread callback capturing it — must
+    /// stay `!Send` and `!Sync`: those callbacks use the native method's own
+    /// env and local refs, which are valid on that thread only.  This fails
+    /// to compile (ambiguous impl) the day it becomes `Send` or `Sync`, e.g.
+    /// if the raw pointer were replaced by a `Send` wrapper.
+    #[test]
+    fn local_env_is_not_send() {
+        trait AmbiguousIfSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+        <LocalEnv<'static> as AmbiguousIfSend<_>>::check();
+        <LocalEnv<'static> as AmbiguousIfSync<_>>::check();
+    }
 
     #[test]
     fn zero_read_backoff_starts_after_repeated_empty_reads() {
