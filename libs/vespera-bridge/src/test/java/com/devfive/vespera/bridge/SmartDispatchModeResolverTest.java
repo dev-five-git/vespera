@@ -37,20 +37,20 @@ class SmartDispatchModeResolverTest {
     }
 
     @Test
-    void smallUnsafeIdempotentRequestsUseSyncNeverDirect() {
-        assertEquals(DispatchMode.SYNC,
+    void smallUnsafeIdempotentRequestsUseDirectOnPlatformThreads() {
+        assertEquals(DispatchMode.DIRECT,
                 resolver.resolveMode(request("PUT", 128)));
-        assertEquals(DispatchMode.SYNC,
+        assertEquals(DispatchMode.DIRECT,
                 resolver.resolveMode(request("DELETE", 128)));
     }
 
     @Test
-    void smallNonIdempotentRequestsUseSyncNeverDirect() {
-        // SYNC never re-runs the handler — safe for POST/PATCH, and
-        // 7.5x cheaper than bidirectional streaming for small bodies.
-        assertEquals(DispatchMode.SYNC,
+    void smallNonIdempotentRequestsUseDirectOnPlatformThreads() {
+        // The pooled DIRECT path never re-runs the handler (an overflow is
+        // fetched or streamed from the native stash): safe for POST/PATCH.
+        assertEquals(DispatchMode.DIRECT,
                 resolver.resolveMode(request("POST", 128)));
-        assertEquals(DispatchMode.SYNC,
+        assertEquals(DispatchMode.DIRECT,
                 resolver.resolveMode(request("PATCH", 128)));
     }
 
@@ -123,25 +123,35 @@ class SmartDispatchModeResolverTest {
 
     @Test
     void resolveModeDoesNotMutateRequestAttributesOnSafeHotPath() {
-        // The only attribute either entry point stores is the cached RequestShape
-        // (computed once per request); no virtual-thread flag or other per-request
-        // attribute — the controller passes the virtual-thread flag in.
-        java.util.List<String> shapeOnly = java.util.List.of(RequestShape.class.getName());
+        // Neither entry point stores anything on the request: the shape is
+        // computed (or passed in by the controller), never written back as an
+        // attribute (on Tomcat a setAttribute also notifies attribute listeners),
+        // and the controller passes the virtual-thread flag in.
         MockHttpServletRequest controllerPath = new MockHttpServletRequest("GET", "/x");
-        assertEquals(DispatchMode.DIRECT, resolver.resolveMode(controllerPath, false));
-        assertEquals(shapeOnly, java.util.Collections.list(controllerPath.getAttributeNames()));
+        assertEquals(DispatchMode.DIRECT,
+                resolver.resolveMode(controllerPath, RequestShape.from(controllerPath), false));
+        assertEquals(java.util.List.of(), java.util.Collections.list(controllerPath.getAttributeNames()));
+
+        MockHttpServletRequest legacyPath = new MockHttpServletRequest("GET", "/x");
+        assertEquals(DispatchMode.DIRECT, resolver.resolveMode(legacyPath, false));
+        assertEquals(java.util.List.of(), java.util.Collections.list(legacyPath.getAttributeNames()));
 
         MockHttpServletRequest publicPath = new MockHttpServletRequest("GET", "/x");
         assertEquals(DispatchMode.DIRECT, resolver.resolveMode(publicPath));
-        assertEquals(shapeOnly, java.util.Collections.list(publicPath.getAttributeNames()));
+        assertEquals(java.util.List.of(), java.util.Collections.list(publicPath.getAttributeNames()));
+
+        // A shape the proxy captured for a custom resolver is reused, not recomputed.
+        MockHttpServletRequest captured = new MockHttpServletRequest("GET", "/x");
+        RequestShape shape = RequestShape.capture(captured);
+        assertSame(shape, RequestShape.from(captured));
     }
 
     @Test
     void mediumNonIdempotentStaysOnSyncGateThenStreams() {
         // SYNC gate stays at 256 KiB (independent of the DIRECT gate): at the
-        // gate POST/PATCH use SYNC, above it they stream — SYNC's full on-heap
-        // response buffering loses to streaming for larger bodies.
-        assertEquals(DispatchMode.SYNC,
+        // gate POST/PATCH use DIRECT (SYNC on a virtual thread), above it they stream —
+        // buffered modes lose to streaming for larger bodies.
+        assertEquals(DispatchMode.DIRECT,
                 resolver.resolveMode(
                         request("POST", SmartDispatchModeResolver.DEFAULT_MAX_SYNC_BYTES)));
         assertEquals(DispatchMode.BIDIRECTIONAL_STREAMING,
@@ -158,10 +168,10 @@ class SmartDispatchModeResolverTest {
         assertEquals(DispatchMode.DIRECT, split.resolveMode(request("GET", 600 * 1024)));
         assertEquals(DispatchMode.BIDIRECTIONAL_STREAMING,
                 split.resolveMode(request("GET", 600 * 1024 + 1)));
-        assertEquals(DispatchMode.SYNC, split.resolveMode(request("PUT", 100 * 1024)));
+        assertEquals(DispatchMode.DIRECT, split.resolveMode(request("PUT", 100 * 1024)));
         assertEquals(DispatchMode.BIDIRECTIONAL_STREAMING,
                 split.resolveMode(request("PUT", 100 * 1024 + 1)));
-        assertEquals(DispatchMode.SYNC, split.resolveMode(request("POST", 100 * 1024)));
+        assertEquals(DispatchMode.DIRECT, split.resolveMode(request("POST", 100 * 1024)));
         assertEquals(DispatchMode.BIDIRECTIONAL_STREAMING,
                 split.resolveMode(request("POST", 100 * 1024 + 1)));
     }
@@ -193,7 +203,7 @@ class SmartDispatchModeResolverTest {
                 split.resolveMode(new MockHttpServletRequest("GET", "/x"), true));
         assertEquals(DispatchMode.STREAMING,
                 split.resolveMode(new MockHttpServletRequest("HEAD", "/x"), true));
-        // Unsafe requests keep SYNC (as on platform threads).
+        // Unsafe requests take SYNC on a virtual thread (DIRECT on platform threads).
         assertEquals(DispatchMode.SYNC, split.resolveMode(request("POST", 128), true));
         // Platform threads are unchanged.
         assertEquals(DispatchMode.DIRECT, split.resolveMode(request("GET", 128), false));
@@ -216,7 +226,7 @@ class SmartDispatchModeResolverTest {
         SmartDispatchModeResolver zero = new SmartDispatchModeResolver(0, 0);
 
         assertEquals(DispatchMode.DIRECT, zero.resolveMode(request("GET", 0), false));
-        assertEquals(DispatchMode.SYNC, zero.resolveMode(request("POST", 0), false));
+        assertEquals(DispatchMode.DIRECT, zero.resolveMode(request("POST", 0), false));
         assertEquals(DispatchMode.BIDIRECTIONAL_STREAMING,
                 zero.resolveMode(request("POST", 1), false));
     }

@@ -214,8 +214,8 @@ class PrincipalForwardingTest {
     }
 
     private static String writePrincipal(VesperaPrincipal principal, int limit) {
-        VesperaWireCodec.ExposedByteArrayOutputStream buf =
-                new VesperaWireCodec.ExposedByteArrayOutputStream(64);
+        ExposedByteArrayOutputStream buf =
+                new ExposedByteArrayOutputStream(64);
         VesperaWireCodec.writePrincipal(buf, principal, limit);
         return new String(buf.backingArray(), 0, buf.size(), StandardCharsets.UTF_8);
     }
@@ -249,7 +249,7 @@ class PrincipalForwardingTest {
         assertEquals("*/*", header.path("headers").path("accept").asText());
         assertEquals("alice", header.path("principal").path("name").asText());
         // The per-thread buffer is pooled again afterwards.
-        VesperaWireCodec.ExposedByteArrayOutputStream pooled = VesperaWireCodec.reusableHeaderBuffer();
+        ExposedByteArrayOutputStream pooled = VesperaWireCodec.reusableHeaderBuffer();
         assertSame(pooled, VesperaWireCodec.reusableHeaderBuffer());
     }
 
@@ -314,7 +314,9 @@ class PrincipalForwardingTest {
         };
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> SECURITY_AWARE.resolvePrincipal(requestAs(broken)));
-        assertInstanceOf(IllegalArgumentException.class, failure.getCause().getCause());
+        // The getter's own exception is the cause (a method handle does not wrap it
+        // in an InvocationTargetException as Method.invoke did).
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
     }
 
     @Test

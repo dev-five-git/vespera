@@ -25,11 +25,8 @@ import java.io.OutputStream;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -107,13 +104,18 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     /** Size of the body chunks a streamed response is split into. */
     static final int STREAM_CHUNK_BYTES = 64 * 1024;
 
+    /**
+     * Buffer size handed to {@code DataBufferUtils.outputStreamPublisher}: its
+     * {@code BufferedOutputStream} passes every write of at least this size
+     * straight through, so the gates' writes (already held and coalesced) are
+     * copied once, into their {@code DataBuffer}, and no chunk-sized array is
+     * allocated per stream. Each write becomes one buffer when it is made, as a
+     * flush made it before: no buffer is ever held back longer.
+     */
+    static final int PUBLISHER_BUFFER_BYTES = 1;
+
     /** Body bytes an implicitly streamed GET holds back for a {@code Content-Length} before streaming. */
     static final int IMPLICIT_BUFFER_BYTES = 1024 * 1024;
-
-    /** Unknown-length body bound when no cap is configured (servlet parity). */
-    private static final long MAX_FIXED_BODY = 64L * 1024L * 1024L;
-    /** Largest body a single Java array holds. */
-    private static final long MAX_BUFFERED_BODY = Integer.MAX_VALUE - 8L;
 
     /** Native seam: the real {@link VesperaBridge} natives, or a test fake. */
     interface Transport {
@@ -153,20 +155,22 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     };
 
     private final ReactiveAppNameResolver appResolver;
-    private final ReactivePrincipalResolver principalResolver;
-    private final long maxBufferedRequestBytes;
-    private final long maxBufferedResponseBytes;
+    final ReactivePrincipalResolver principalResolver;
+    /** Whether no principal is forwarded ({@link ReactivePrincipalResolver#none()}): no principal stage. */
+    private final boolean noPrincipal;
+    final long maxBufferedRequestBytes;
+    final long maxBufferedResponseBytes;
     /** Request-id header as configured, or {@code null} when disabled. */
     private final String requestIdHeader;
     /** {@link #requestIdHeader} lower-cased, as forwarded to Rust. */
-    private final String requestIdHeaderLower;
+    final String requestIdHeaderLower;
     private final List<DispatchObserver> observers;
     private final CorsHandling cors;
-    private final String appSelectionHeader;
+    final String appSelectionHeader;
     private final AppTags appTags;
-    private final Transport transport;
+    final Transport transport;
     /** Where the buffered response is written once the native future completed (off the Tokio worker). */
-    private final Scheduler completionScheduler;
+    final Scheduler completionScheduler;
     /** Where the blocking native streaming dispatch runs. */
     private final VesperaStreamingExecutor streamingExecutor;
 
@@ -233,6 +237,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                                 VesperaStreamingExecutor streamingExecutor) {
         this.appResolver = Objects.requireNonNull(appResolver, "appResolver");
         this.principalResolver = principalResolver == null ? ReactivePrincipalResolver.none() : principalResolver;
+        // none() is a non-capturing lambda: one shared instance.
+        this.noPrincipal = this.principalResolver == ReactivePrincipalResolver.none();
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
         this.requestIdHeader = requestIdHeader == null || requestIdHeader.isBlank()
@@ -260,13 +266,14 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 exchange.getResponse(), requestIdHeader, requestId, cors);
         px.path = pathWithinApplication(request);
         out.applyDefaultRequestId();
+        ReactiveProxyCall call = new ReactiveProxyCall(this, exchange, out, px, method);
         Mono<Void> flow;
         String previousMdcId = requestId == null ? null : MDC.get(VesperaProxyController.MDC_REQUEST_ID);
         if (requestId != null) {
             MDC.put(VesperaProxyController.MDC_REQUEST_ID, requestId);
         }
         try {
-            flow = dispatch(exchange, out, px, method);
+            flow = dispatch(call);
         } catch (RuntimeException failure) {
             flow = Mono.error(failure);
         } finally {
@@ -274,139 +281,68 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 ProxyExchange.restoreMdc(previousMdcId);
             }
         }
-        return flow
-                .onErrorResume(failure -> fail(out, px, failure))
-                // The client went away. Only a Rust answer that already arrived can
-                // teach its app tag (an answered stream does); a request still queued,
-                // unread or pending in a buffered dispatch cannot, so a name that is
-                // not allowlisted is tagged UNKNOWN.
-                .doOnCancel(() -> px.completeCancelled(CLIENT_CLOSED_REQUEST, out.panicked()));
+        // onErrorResume: fail(); doOnCancel: the client went away (499), and a
+        // buffered dispatch still pending in Rust is cancelled (ReactiveProxyCall#run).
+        return flow.onErrorResume(call.fn()).doOnCancel(call);
     }
 
     /** Resolve, read the body, dispatch; throws synchronously for early rejections. */
-    private Mono<Void> dispatch(ServerWebExchange exchange, ReactiveProxyResponse out,
-            ProxyExchange px, String method) {
-        ServerHttpRequest request = exchange.getRequest();
-        final String appName = resolveAppName(exchange, px);
+    private Mono<Void> dispatch(ReactiveProxyCall call) {
+        ServerHttpRequest request = call.request;
+        ProxyExchange px = call.px;
+        String method = call.method;
+        call.appName = resolveAppName(call.exchange, px);
         HttpHeaders requestHeaders = request.getHeaders();
         // Every Accept field line counts (RFC 9110 section 5.3), not just the first.
-        // getValuesAsList(String) exists in both Spring 6.2 (testBoot3) and 7, unlike
-        // getOrEmpty(String) and get(String), which are not in 6.2.
-        List<String> acceptLines = requestHeaders.getValuesAsList(HttpHeaders.ACCEPT);
-        String accept = acceptLines.isEmpty() ? null : String.join(", ", acceptLines);
-        final boolean streaming = !"HEAD".equals(method)
-                && SmartDispatchModeResolver.acceptsStreaming(accept);
+        int accept = ReactiveAccept.classify(requestHeaders);
+        long declared = requestHeaders.getContentLength();
+        call.streaming = !"HEAD".equals(method) && (accept & ReactiveAccept.STREAMING) != 0;
         // A bodyless GET that did not ask for a stream may still get one (an
         // SSE / NDJSON endpoint fetched with `Accept: */*`): buffered, it would
         // never be sent. It takes the header-first path too, buffering the body
         // in Java until it would wait (servlet DIRECT parity).
-        final boolean implicitStreaming = !streaming
+        call.implicitStreaming = !call.streaming
                 && "GET".equals(method)
-                && bodyless(requestHeaders)
-                && SmartDispatchModeResolver.mayAcceptStreaming(accept);
-        px.mode = streaming || implicitStreaming ? DispatchMode.STREAMING : DispatchMode.ASYNC;
+                && bodyless(requestHeaders, declared)
+                && (accept & ReactiveAccept.MAY_STREAM) != 0;
+        px.mode = call.streaming || call.implicitStreaming ? DispatchMode.STREAMING : DispatchMode.ASYNC;
         if (!transport.isInitialized()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, ProxyErrors.NOT_INITIALIZED);
         }
         if (log.isDebugEnabled()) {
-            log.debug("-> Rust  {} {} app={} mode={}", method, px.path, appName, px.mode);
+            log.debug("-> Rust  {} {} app={} mode={}", method, px.path, call.appName, px.mode);
         }
-        long declared = requestHeaders.getContentLength();
         long cap = maxBufferedRequestBytes;
         if (cap > 0 && declared > cap) {
-            throw payloadTooLarge(declared, cap);
+            throw ReactiveRequestBody.payloadTooLarge(declared, cap);
         }
         // Servlet parity: the declared body must leave room for the wire header
         // (VesperaWireCodec.MAX_FRAME_BODY), so its frame still fits a byte[].
         if (declared > VesperaWireCodec.MAX_FRAME_BODY) {
-            throw declaredAboveSingleArrayBound(declared, cap);
+            throw ReactiveRequestBody.declaredAboveSingleArrayBound(declared, cap);
         }
         String rawQuery = request.getURI().getRawQuery();
-        final String query = rawQuery == null ? "" : rawQuery;
-        Mono<Optional<VesperaPrincipal>> principal = Mono.defer(() -> {
-            Mono<VesperaPrincipal> resolved = principalResolver.resolvePrincipal(exchange);
-            return resolved == null ? Mono.empty() : resolved;
-        }).map(Optional::of).defaultIfEmpty(Optional.empty());
-        // A WebFilter (Spring Security's CsrfWebFilter) may have consumed a
-        // form body through exchange.getFormData(): rebuild it from that. A
-        // consumed multipart body cannot be rebuilt: 500, never forwarded empty.
-        // The joined body buffer is copied once, straight into the wire; it is released
-        // right after the encode, or by the doFinally below on every other exit (an error,
-        // a principal failure, a cancel).
-        AtomicReference<ReactiveRequestBody> joined = new AtomicReference<>();
-        Mono<ReactiveRequestBody> body = readRequestBody(request, declared, cap)
-                .doOnNext(joined::set)
-                .onErrorResume(IllegalStateException.class,
-                        failure -> ReactiveFormBodySupport.secondMultipartRead(exchange, failure)
-                                .map(ReactiveRequestBody::of))
-                .flatMap(read -> checkConsumedBody(exchange, read, declared));
-        return Mono.zip(body, principal).flatMap(parts -> {
-            ReactiveRequestBody bodyParts = parts.getT1();
-            int bodyLength = bodyParts.length();
-            // A rebuilt form body can differ in length from the declared one.
-            String contentLength = declared >= 0 && bodyLength != declared
-                    ? Integer.toString(bodyLength) : null;
-            VesperaBridge.HeaderSource headers = new ReactiveHeaderSource(request, appSelectionHeader,
-                    requestIdHeaderLower, px.requestId, parts.getT2().orElse(null), contentLength);
-            byte[] wire;
-            try {
-                wire = VesperaWireCodec.encodeRequest(
-                        appName, method, px.path, query, headers, bodyLength, bodyParts);
-            } finally {
-                bodyParts.release();
-            }
-            if (streaming) {
-                return stream(wire, out, px, method, false);
-            }
-            return implicitStreaming ? stream(wire, out, px, method, true) : buffered(wire, out, px, method);
-        }).doFinally(signal -> {
-            ReactiveRequestBody read = joined.get();
-            if (read != null) {
-                read.release();
-            }
-        });
-    }
-
-    /**
-     * The consumed-body checks (form recovery, multipart rejection, the short-body
-     * guard) on {@code read}. They only act on a short body (shorter than the
-     * declared length, or empty when the length is not declared as {@code 0}), so a
-     * complete body passes through untouched, still buffer-backed; a short one is
-     * materialised (its buffer released) and checked exactly as before.
-     */
-    static Mono<ReactiveRequestBody> checkConsumedBody(
-            ServerWebExchange exchange, ReactiveRequestBody read, long declared) {
-        int length = read.length();
-        boolean shortBody = declared != 0 && (length == 0 || (declared > 0 && length < declared));
-        if (!shortBody) {
-            return Mono.just(read);
-        }
-        byte[] bytes = read.toBytes();
-        return ReactiveFormBodySupport.recoverConsumedBody(exchange, bytes, declared)
-                .map(recovered -> ReactiveFormBodySupport.rejectConsumedMultipart(exchange, recovered, declared))
-                .flatMap(checked -> shortBodyGuard(bytes, checked, declared))
-                .map(ReactiveRequestBody::of);
-    }
-
-    /**
-     * Servlet parity: a body of known length that ended early (the container
-     * completed the request body short) is refused with {@code 400}, because
-     * the wire would rewrite {@code Content-Length} to the short size and Rust
-     * would see a complete-looking request. A rebuilt form body (a different
-     * array, see {@link ReactiveFormBodySupport#recoverConsumedBody}) is the
-     * legitimate short case and passes through.
-     */
-    static Mono<byte[]> shortBodyGuard(byte[] read, byte[] checked, long declared) {
-        if (checked == read && declared > 0 && read.length < declared) {
-            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                    "request body ended after " + read.length + " of the declared " + declared + " bytes"));
-        }
-        return Mono.just(checked);
+        call.query = rawQuery == null ? "" : rawQuery;
+        call.declared = declared;
+        // A provably bodyless request (Content-Length: 0, or a safe HTTP/1.x request with
+        // neither Content-Length nor Transfer-Encoding — the servlet RequestShape rule) never
+        // subscribes to the body: there is none to read, nothing to recover or guard.
+        // Otherwise a WebFilter (Spring Security's CsrfWebFilter) may have consumed a form
+        // body through exchange.getFormData(): it is rebuilt from that; a consumed multipart
+        // body cannot be rebuilt (500, never forwarded empty). The joined body buffer is
+        // copied once, straight into the wire, and released right after the encode, or on
+        // every other exit (an error, a principal failure, a cancel).
+        return call.start(ReactiveFormBodySupport.definitelyBodyless(request, method, declared), !noPrincipal);
     }
 
     /** No request body: {@code Content-Length} absent or {@code 0}, no {@code Transfer-Encoding}. */
     static boolean bodyless(HttpHeaders headers) {
-        return headers.getContentLength() <= 0 && headers.getFirst(HttpHeaders.TRANSFER_ENCODING) == null;
+        return bodyless(headers, headers.getContentLength());
+    }
+
+    /** {@link #bodyless(HttpHeaders)} with the {@code Content-Length} already read. */
+    static boolean bodyless(HttpHeaders headers, long declared) {
+        return declared <= 0 && headers.getFirst(HttpHeaders.TRANSFER_ENCODING) == null;
     }
 
     /** Who owns CORS ({@code vespera.bridge.cors}), or {@code null} when unset. */
@@ -438,106 +374,14 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         return path.isEmpty() ? "/" : path;
     }
 
-    /**
-     * Aggregate the request body without blocking: capped by {@code cap}
-     * ({@code > 0}, and never above {@link VesperaWireCodec#MAX_FRAME_BODY}),
-     * else by the single-array bound — 64 MiB for an unknown length (servlet
-     * parity). Exceeding the limit answers {@code 413}.
-     */
-    static Mono<byte[]> readBody(ServerHttpRequest request, long declared, long cap) {
-        return readBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
-    }
-
-    /**
-     * {@link #readBody(ServerHttpRequest, long, long)} with the frame bound as a
-     * parameter (tests pass a small one; production passes
-     * {@link VesperaWireCodec#MAX_FRAME_BODY}).
-     */
-    static Mono<byte[]> readBody(
-            ServerHttpRequest request, long declared, long cap, long frameBound) {
-        return readRequestBody(request, declared, cap, frameBound).map(ReactiveRequestBody::toBytes);
-    }
-
-    /** {@link #readBody(ServerHttpRequest, long, long)}, keeping the joined buffer (owned by the result). */
-    static Mono<ReactiveRequestBody> readRequestBody(ServerHttpRequest request, long declared, long cap) {
-        return readRequestBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
-    }
-
-    static Mono<ReactiveRequestBody> readRequestBody(
-            ServerHttpRequest request, long declared, long cap, long frameBound) {
-        if (declared == 0) {
-            return Mono.just(ReactiveRequestBody.EMPTY);
-        }
-        long limit = cap > 0
-                ? Math.min(cap, frameBound)
-                : (declared > 0 ? MAX_BUFFERED_BODY : MAX_FIXED_BODY);
-        return DataBufferUtils.join(request.getBody(), (int) limit)
-                .map(ReactiveRequestBody::of)
-                .defaultIfEmpty(ReactiveRequestBody.EMPTY)
-                .onErrorMap(DataBufferLimitException.class, tooLarge -> new ResponseStatusException(
-                        HttpStatusCode.valueOf(413), bodyTooLargeMessage(cap, limit)));
-    }
-
-    /**
-     * The {@code 413} reason: the configured cap, or — with
-     * {@code max-buffered-request-bytes=0} (unlimited) or a cap above the
-     * single-array bound — the built-in bound that applied instead (servlet
-     * parity), never a value the user did not set.
-     */
-    static String bodyTooLargeMessage(long cap, long limit) {
-        return cap > 0 && cap <= limit
-                ? "buffered request body exceeds vespera.bridge.max-buffered-request-bytes=" + cap
-                : "buffered request body exceeds the built-in " + limit
-                        + "-byte bound (vespera.bridge.max-buffered-request-bytes=" + cap + ")";
-    }
-
-    /**
-     * The {@code 413} for a declared length above the built-in single-array
-     * bound: names that bound and the cap as configured ({@code 0} or above
-     * the bound), never the bound as if it were the property's value
-     * (servlet parity, {@code VesperaProxyController.declaredAboveSingleArrayBound}).
-     */
-    static ResponseStatusException declaredAboveSingleArrayBound(long actualBytes, long cap) {
-        return new ResponseStatusException(
-                HttpStatusCode.valueOf(413),
-                "buffered request body reaches the built-in " + VesperaWireCodec.MAX_FRAME_BODY
-                        + "-byte single-array bound (vespera.bridge.max-buffered-request-bytes="
-                        + cap + "; actual " + actualBytes + " bytes)");
-    }
-
-    private static ResponseStatusException payloadTooLarge(long actualBytes, long capBytes) {
-        // 413 as a raw code: CONTENT_TOO_LARGE / PAYLOAD_TOO_LARGE differ between Spring 6 and 7.
-        return new ResponseStatusException(
-                HttpStatusCode.valueOf(413),
-                "buffered request body exceeds vespera.bridge.max-buffered-request-bytes="
-                        + capBytes + " (actual " + actualBytes + " bytes)");
-    }
-
-    /**
-     * Buffered dispatch over the non-blocking async symbol. Cancelling the
-     * returned {@code Mono} (client disconnect) cancels the native future,
-     * which aborts the Rust handler.
-     */
-    private Mono<Void> buffered(byte[] wire, ReactiveProxyResponse out, ProxyExchange px, String method) {
-        px.reachedRust = true;
-        CompletableFuture<byte[]> nativeResult = transport.dispatchAsync(wire);
-        long cap = javaResponseCap(maxBufferedResponseBytes);
-        return Mono.fromFuture(nativeResult)
-                .doOnCancel(() -> nativeResult.cancel(false))
-                // The future completes on a Rust Tokio worker: never run the
-                // response build there.
-                .publishOn(completionScheduler)
-                .flatMap(wireResp -> ProxyExchange.withMdc(px.requestId,
-                        () -> writeBuffered(wireResp, out, px, method, cap)));
-    }
-
     /** The Java-side response cap still needed (0 when the native cap is at least as strict). */
     static long javaResponseCap(long cap) {
         return VesperaNativeConfig.MAX_BUFFERED_RESPONSE_BYTES.enforcesAtMost(cap) ? 0 : cap;
     }
 
+    /** Write a complete buffered wire response; {@code onSuccess} reports the outcome. */
     static Mono<Void> writeBuffered(byte[] wire, ReactiveProxyResponse out, ProxyExchange px,
-            String method, long cap) {
+            String method, long cap, Consumer<Object> onSuccess) {
         int headerLen = VesperaWireCodec.readHeaderLength(wire);
         int bodyOff = 4 + headerLen;
         int bodyLen = wire.length - bodyOff;
@@ -551,8 +395,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         out.setContentLength(WireResponseWriter.bufferedContentLength(
                 acc.status, method, bodyLen, acc.declaredContentLength()));
         int toWrite = WireResponseWriter.responsePermitsBody(acc.status, method) ? bodyLen : 0;
-        return out.writeBody(wire, bodyOff, toWrite)
-                .doOnSuccess(ignored -> px.complete(acc.status, out.panicked()));
+        // out.status() is acc.status (applyWireHeader set it).
+        return out.writeBody(wire, bodyOff, toWrite).doOnSuccess(onSuccess);
     }
 
     /**
@@ -565,27 +409,40 @@ public class VesperaReactiveProxyHandler implements WebHandler {
      * because no streaming thread could start.
      *
      * <p>{@code implicit} (a bodyless GET that did not ask for a stream): a
-     * saturated executor falls back to the buffered {@link #buffered} path
-     * instead of {@code 503}, and the body is held in Java
-     * ({@link SpillingGate}) so an ordinary response keeps its
-     * {@code Content-Length}; it starts streaming as soon as the Rust body
-     * would wait (the native flush hint), grows past
+     * saturated executor falls back to the buffered path instead of
+     * {@code 503}, and the body is held in Java ({@link SpillingGate}) so an
+     * ordinary response keeps its {@code Content-Length}; it starts streaming
+     * as soon as the Rust body would wait (the native flush hint), grows past
      * {@code min(maxBufferedResponseBytes, }{@value #IMPLICIT_BUFFER_BYTES}{@code )} bytes; a Rust
      * event / NDJSON {@code Content-Type} gets the explicit stream's hold
      * (no {@code Content-Length}).
+     *
+     * <p>Memory: {@code outputStreamPublisher} gets a {@value #PUBLISHER_BUFFER_BYTES}-byte
+     * buffer, so it neither allocates a chunk-sized array per stream nor copies
+     * a write twice; the gates already hold and coalesce, and Rust coalesces
+     * ready frames, so each gate write becomes one buffer of at most
+     * {@value #STREAM_CHUNK_BYTES} bytes (larger writes are split). With
+     * reactor-netty's {@code sendGroups} prefetch of 32 groups, a stream whose
+     * client stops reading holds at most about 33 such buffers (~2.1 MiB) before
+     * the Rust write blocks.
      */
-    private Mono<Void> stream(byte[] wire, ReactiveProxyResponse out, ProxyExchange px, String method,
-            boolean implicit) {
+    Mono<Void> stream(ReactiveProxyCall call, byte[] wire, boolean implicit) {
+        ReactiveProxyResponse out = call.out;
+        ProxyExchange px = call.px;
+        String method = call.method;
         VesperaStreamingExecutor.Reservation slot = streamingExecutor.tryReserve();
         if (slot == null) {
-            return saturated(wire, out, px, method, implicit);
+            return saturated(call, wire, implicit);
         }
         ServerHttpResponse response = out.response;
-        Executor executor = slot.executor();
         long cap = maxBufferedResponseBytes > 0
                 ? Math.min(maxBufferedResponseBytes, IMPLICIT_BUFFER_BYTES) : IMPLICIT_BUFFER_BYTES;
         Publisher<DataBuffer> body = DataBufferUtils.outputStreamPublisher(sink -> {
-            BodyGate gate = implicit ? new SpillingGate(sink, out, method, (int) cap) : new BodyGate(sink);
+            // The pool dropped the queued task unrun (no thread could start) and ran
+            // it only to fail this body: saturation handling (onErrorResume below).
+            slot.throwIfRejected();
+            OutputStream chunks = new ChunkedSink(sink);
+            BodyGate gate = implicit ? new SpillingGate(chunks, out, method, (int) cap) : new BodyGate(chunks);
             try {
                 // Only a task that runs reaches Rust: one cancelled while queued never sets this.
                 px.reachedRust = true;
@@ -600,14 +457,13 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             } catch (IOException failure) {
                 throw new StreamAbort(failure);
             }
-        }, response.bufferFactory(), executor, STREAM_CHUNK_BYTES);
-        // The pool dropped the queued task unrun (no thread could start):
-        // fail the body instead of waiting for a thread that may never come.
-        Mono<DataBuffer> dropped = Mono.fromCompletionStage(slot.rejection()).flatMap(Mono::error);
+        }, response.bufferFactory(), slot, PUBLISHER_BUFFER_BYTES);
         // Marks the body as delivered before any later failure reaches fail(): a buffer that
         // was emitted (flushed) is committed even while the response has not reported it yet.
         Flux<DataBuffer> emitted = Flux.from(body).doOnNext(buffer -> out.markBodyEmitted());
-        return response.writeAndFlushWith(emitted.mergeWith(dropped).map(Mono::just))
+        // Only an implicit stream needs the wire again (its saturation fallback buffers it).
+        byte[] fallbackWire = implicit ? wire : null;
+        return response.writeAndFlushWith(emitted.map(Mono::just))
                 .doOnSuccess(ignored -> px.complete(out.status(), out.panicked()))
                 // Cancelled / failed before the pool ran the task (never
                 // submitted, or still queued): free the slot and drop the
@@ -616,17 +472,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 // Refused by the pool before Rust ran (closed, or no thread
                 // could start; the slot is already free): saturation handling.
                 .onErrorResume(failure -> failure instanceof RejectedExecutionException && slot.wasRejected(),
-                        failure -> saturated(wire, out, px, method, implicit));
+                        failure -> saturated(call, fallbackWire, implicit));
     }
 
     /** No streaming thread for this request: implicit streams buffer, explicit ones answer {@code 503}. */
-    private Mono<Void> saturated(byte[] wire, ReactiveProxyResponse out, ProxyExchange px, String method,
-            boolean implicit) {
+    private Mono<Void> saturated(ReactiveProxyCall call, byte[] wire, boolean implicit) {
         if (implicit) {
-            px.mode = DispatchMode.ASYNC;
-            return buffered(wire, out, px, method);
+            call.px.mode = DispatchMode.ASYNC;
+            return call.buffered(wire);
         }
-        px.reachedRust = false;
+        call.px.reachedRust = false;
         return Mono.error(new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                 ProxyErrors.STREAMING_SATURATED));
     }
@@ -662,7 +517,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
      * caught Rust panic is flagged for observers either way (servlet parity,
      * see {@link ProxyErrors#writeStreamAbort}).
      */
-    private Mono<Void> fail(ReactiveProxyResponse out, ProxyExchange px, Throwable failure) {
+    Mono<Void> fail(ReactiveProxyResponse out, ProxyExchange px, Throwable failure) {
         IOException aborted = failure instanceof StreamAbort streamAbort ? streamAbort.getCause() : null;
         boolean panic = aborted != null && VesperaStreamAbortedException.isPanic(aborted);
         if (panic) {
@@ -697,6 +552,49 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     private static ResponseStatusException notInitialized(UnsatisfiedLinkError unlinked) {
         return new ResponseStatusException(
                 HttpStatus.SERVICE_UNAVAILABLE, ProxyErrors.NOT_INITIALIZED, unlinked);
+    }
+
+    /**
+     * The publisher-side end of a streamed body: splits a write larger than
+     * {@value #STREAM_CHUNK_BYTES} bytes into pieces of at most that size, so
+     * every buffer the publisher emits (one per write, see
+     * {@link #PUBLISHER_BUFFER_BYTES}) and every buffer queued ahead of a slow
+     * client is bounded by it. No copy: each piece is written from the
+     * caller's array. Used by one streaming thread at a time.
+     */
+    static final class ChunkedSink extends OutputStream {
+        private final OutputStream sink;
+
+        ChunkedSink(OutputStream sink) {
+            this.sink = sink;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            sink.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            while (len > STREAM_CHUNK_BYTES) {
+                sink.write(b, off, STREAM_CHUNK_BYTES);
+                off += STREAM_CHUNK_BYTES;
+                len -= STREAM_CHUNK_BYTES;
+            }
+            if (len > 0) {
+                sink.write(b, off, len);
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            sink.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            sink.close();
+        }
     }
 
     /**
@@ -849,9 +747,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         void onHeader(HeaderPolicy.ResponseHeaderAccumulator acc, String method) {
             super.onHeader(acc, method);
             this.acc = acc;
-            for (HeaderPolicy.HeaderPair header : acc.headers) {
-                if (header.name().equalsIgnoreCase(HttpHeaders.CONTENT_TYPE)
-                        && SmartDispatchModeResolver.isStreamingMediaType(header.value())) {
+            for (int i = 0, n = acc.size(); i < n; i++) {
+                if (acc.name(i).equalsIgnoreCase(HttpHeaders.CONTENT_TYPE)
+                        && SmartDispatchModeResolver.isStreamingMediaType(acc.value(i))) {
                     // A stream: hold like the explicit BodyGate (nothing is held yet).
                     streamType = true;
                     limit = STREAM_CHUNK_BYTES;

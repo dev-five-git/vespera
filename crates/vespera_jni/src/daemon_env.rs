@@ -1,6 +1,6 @@
 //! Thread-local cached daemon attachment to the JVM.
 //!
-//! Every JNI callback into the JVM needs a [`jni::Env`] valid for the
+//! Every JNI callback into the JVM needs a `JNIEnv` valid for the
 //! calling OS thread.  Non-JVM threads (Tokio workers, `spawn_blocking`
 //! pool threads) are not attached, so each callback would otherwise
 //! `AttachCurrentThread` + detach — paying that cost **per call**.  On
@@ -8,7 +8,7 @@
 //! a 1 GiB / 256 KiB stream), and for async completion once per
 //! dispatch.
 //!
-//! [`with_cached_daemon_env`] asks the JVM for the current thread's
+//! [`with_cached_daemon_raw_env`] asks the JVM for the current thread's
 //! `JNIEnv` with `GetEnv` on **every** call (a cheap, non-attaching
 //! lookup) and only attaches when the thread is not attached:
 //!
@@ -33,9 +33,9 @@
 //!
 //! No `*mut jni::sys::JNIEnv` outlives the call that obtained it: the
 //! pointer is produced by `GetEnv` / `AttachCurrentThreadAsDaemon` *for
-//! the current thread* inside [`with_cached_daemon_env`] and dereferenced
+//! the current thread* inside [`with_cached_daemon_raw_env`] and dereferenced
 //! only within that same call, while the thread is provably attached.
-//! `jni::Env` is `!Send`/`!Sync`, and the borrow handed to the callback
+//! The raw pointer is `!Send`/`!Sync`, and the copy handed to the callback
 //! never escapes the closure.  The TLS record only remembers that THIS
 //! module owns the thread's attachment (and for which `JavaVM`), so the
 //! detach on thread exit targets the right VM; a record for a different VM
@@ -160,94 +160,63 @@ fn resolve_current_env(
     Ok(env_ptr)
 }
 
-/// Run `callback` with a [`jni::Env`] for the current thread, attaching it
+/// Run `callback` with the raw `JNIEnv` of the current thread, attaching it
 /// as a daemon on first use (once per thread) and reusing that attachment
-/// thereafter; the `JNIEnv` itself is re-resolved with `GetEnv` per call.
+/// thereafter; the `JNIEnv` itself is re-resolved with `GetEnv` per call
+/// (ONE raw JNI call on the hot path).
 ///
-/// The callback runs inside a fresh local-reference frame (so JNI local
-/// refs created per call do not accumulate on the long-lived thread),
-/// and any pending JVM exception is cleared afterwards — replacing the
-/// scoped-detach cleanup that jni-rs runs for transient attachments but
-/// cached attachments intentionally skip.
+/// Used by the two callbacks that run off the Java caller thread — the
+/// request-body pull (a `spawn_blocking` thread) and the `dispatchAsync`
+/// completion (a Tokio worker) — through the raw helpers of
+/// [`crate::raw_jni`].  No `jni::Env` / `AttachGuard` is built, so none of
+/// `jni`'s TLS guard-level bookkeeping runs per call, and no local frame is
+/// pushed: a callback deletes the (at most one) local reference it creates
+/// itself.
 ///
-/// Panics from `callback` are caught, the exception state is scrubbed,
-/// and the panic is resumed so unwinding still cannot cross the FFI
-/// boundary uncaught at the JNI entry point.
-pub fn with_cached_daemon_env<F, T, E>(jvm: &jni::JavaVM, callback: F) -> std::result::Result<T, E>
+/// # Callback contract (`CLEAN`)
+///
+/// The callback must return with no Java exception pending (every
+/// `raw_jni` call that can throw is followed by one `ExceptionCheck` that
+/// clears it), so no trailing `ExceptionCheck` is spent here on the hot path
+/// (debug builds assert it).  A panic out of the callback cannot uphold
+/// that, so on unwind the exception state is scrubbed before the panic is
+/// resumed (unwinding still cannot cross the FFI boundary uncaught at the JNI
+/// entry point).  Local references a panicking callback leaked stay in the
+/// thread's base frame until the next one is deleted or the thread detaches;
+/// a panic here is already a bug path.
+///
+/// # Safety argument
+///
+/// The pointer handed to `callback` was produced by `GetEnv` /
+/// `AttachCurrentThreadAsDaemon` for THIS thread inside this call and is
+/// valid until the thread detaches, which nothing on this thread does while
+/// the callback runs; `callback` only borrows it for the call (it is a plain
+/// `*mut`, so a callback that stashed it would itself need `unsafe` to use
+/// it).  See the module-level safety invariant.
+pub fn with_cached_daemon_raw_env<F, T>(jvm: &jni::JavaVM, callback: F) -> jni::errors::Result<T>
 where
-    F: FnOnce(&mut jni::Env<'_>) -> std::result::Result<T, E>,
-    E: From<jni::errors::Error>,
-{
-    with_cached_daemon_env_impl(jvm, true, callback)
-}
-
-/// Like [`with_cached_daemon_env`] but **without** wrapping `callback` in
-/// a JNI local-reference frame.
-///
-/// For the streaming chunk callbacks (`make_pull_closure` /
-/// `make_push_closure`) whose hot path uses cached-`JMethodID`
-/// `call_method_unchecked` + `get_region`/`set_region` and therefore
-/// creates **no** JNI local references per chunk — so the per-chunk
-/// `PushLocalFrame`/`PopLocalFrame` of [`with_cached_daemon_env`] is pure
-/// overhead (≈ 4096 frame pairs for a 1 GiB / 256 KiB stream).  The
-/// pending-exception scrub and panic handling are preserved identically;
-/// only the local frame is dropped.
-///
-/// Callbacks that DO create local refs must either open their own local frame
-/// (as `call_header_consumer` does, run through this function) or run under
-/// [`with_cached_daemon_env`] (as `complete_future` does), so those refs are
-/// reclaimed per call.
-pub fn with_cached_daemon_env_no_frame<F, T, E>(
-    jvm: &jni::JavaVM,
-    callback: F,
-) -> std::result::Result<T, E>
-where
-    F: FnOnce(&mut jni::Env<'_>) -> std::result::Result<T, E>,
-    E: From<jni::errors::Error>,
-{
-    with_cached_daemon_env_impl(jvm, false, callback)
-}
-
-/// Shared implementation of [`with_cached_daemon_env`] (frame) and
-/// [`with_cached_daemon_env_no_frame`] (no frame).
-fn with_cached_daemon_env_impl<F, T, E>(
-    jvm: &jni::JavaVM,
-    use_local_frame: bool,
-    callback: F,
-) -> std::result::Result<T, E>
-where
-    F: FnOnce(&mut jni::Env<'_>) -> std::result::Result<T, E>,
-    E: From<jni::errors::Error>,
+    F: FnOnce(*mut jni::sys::JNIEnv) -> T,
 {
     DAEMON_ENV.with(|cell| {
         // Resolve under a short-lived borrow, then release it before
         // running the callback so a nested call on the same thread cannot
         // double-borrow the cell.
         let env_ptr = resolve_current_env(jvm, &mut cell.borrow_mut())?;
-
-        // SAFETY: `env_ptr` was just resolved by `GetEnv` /
-        // `AttachCurrentThreadAsDaemon` for this exact OS thread (see the
-        // module-level safety invariant) and is used only within this call,
-        // during which nothing on this thread detaches it.  When `use_local_frame` is true a per-call local
-        // frame prevents local-ref accumulation on the long-lived thread;
-        // the no-frame path is reserved for callbacks that create none.
-        let mut guard = unsafe { jni::AttachGuard::from_unowned(env_ptr) };
-        let env = guard.borrow_env_mut();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            if use_local_frame {
-                env.with_local_frame(jni::DEFAULT_LOCAL_FRAME_CAPACITY, callback)
-            } else {
-                callback(env)
+        match catch_unwind(AssertUnwindSafe(|| callback(env_ptr))) {
+            Ok(value) => {
+                // SAFETY: `env_ptr` is this thread's attached env (above);
+                // `ExceptionCheck` is exception-safe.
+                debug_assert!(
+                    !unsafe { crate::raw_jni::exception_check(env_ptr) },
+                    "a raw daemon-env callback left a Java exception pending"
+                );
+                Ok(value)
             }
-        }));
-
-        if env.exception_check() {
-            env.exception_clear();
-        }
-
-        match result {
-            Ok(callback_result) => callback_result,
-            Err(payload) => resume_unwind(payload),
+            Err(payload) => {
+                // SAFETY: as above; `take_exception` only checks and clears.
+                let _ = unsafe { crate::raw_jni::take_exception(env_ptr) };
+                resume_unwind(payload)
+            }
         }
     })
 }

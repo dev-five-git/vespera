@@ -10,7 +10,6 @@ import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CoderResult;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -51,9 +50,21 @@ public final class VesperaRequest {
     private final String method;
     private final String path;
     private final StringBuilder query = new StringBuilder();
-    private final Map<String, String> headers = new LinkedHashMap<>();
+    /**
+     * Headers in insertion order (lower-case names, one joined value each):
+     * two parallel arrays, allocated on the first header, instead of a
+     * {@code LinkedHashMap} with an entry object per header. A request
+     * carries a handful of headers, so lookups scan them (hash first).
+     */
+    private String[] headerNames;
+    private String[] headerValues;
+    private int headerCount;
     private String appName;
     private byte[] body = VesperaWireCodec.EMPTY_BODY;
+    /** A text body kept as its {@code String} and UTF-8-encoded straight into the wire, or {@code null}. */
+    private String bodyText;
+    /** The encode-time view of this request (headers, connection facts, text body), made once. */
+    private WireView wireView;
     private InputStream bodyStream;
     private boolean streamConsumed;
     private String remoteAddr;
@@ -99,9 +110,9 @@ public final class VesperaRequest {
     public VesperaRequest query(String name, @Nullable Object value) {
         Objects.requireNonNull(name, "name");
         appendQuerySeparator();
-        query.append(VesperaClient.percentEncode(name));
+        VesperaClient.percentEncodeTo(query, name);
         if (value != null) {
-            query.append('=').append(VesperaClient.percentEncode(String.valueOf(value)));
+            VesperaClient.percentEncodeTo(query.append('='), String.valueOf(value));
         }
         return this;
     }
@@ -143,8 +154,38 @@ public final class VesperaRequest {
      * previous value. Non-ASCII values follow the Latin-1 mapping (class docs).
      */
     public VesperaRequest header(String name, String value) {
-        headers.put(headerName(name), checkHeaderValue(value));
+        putHeader(headerName(name), checkHeaderValue(value));
         return this;
+    }
+
+    private int headerIndex(String lowerName) {
+        int hash = lowerName.hashCode();
+        for (int i = 0; i < headerCount; i++) {
+            String n = headerNames[i];
+            if (n.hashCode() == hash && n.equals(lowerName)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Replace the value of {@code lowerName} in place, or append it (LinkedHashMap.put order). */
+    private void putHeader(String lowerName, String value) {
+        int i = headerIndex(lowerName);
+        if (i >= 0) {
+            headerValues[i] = value;
+            return;
+        }
+        if (headerNames == null) {
+            headerNames = new String[8];
+            headerValues = new String[8];
+        } else if (headerCount == headerNames.length) {
+            headerNames = java.util.Arrays.copyOf(headerNames, headerCount * 2);
+            headerValues = java.util.Arrays.copyOf(headerValues, headerCount * 2);
+        }
+        headerNames[headerCount] = lowerName;
+        headerValues[headerCount] = value;
+        headerCount++;
     }
 
     /**
@@ -154,7 +195,12 @@ public final class VesperaRequest {
     public VesperaRequest addHeader(String name, String value) {
         String key = headerName(name);
         String v = checkHeaderValue(value);
-        headers.merge(key, v, (a, b) -> a + (key.equals("cookie") ? "; " : ", ") + b);
+        int i = headerIndex(key);
+        if (i >= 0) {
+            headerValues[i] = headerValues[i] + (key.equals("cookie") ? "; " : ", ") + v;
+        } else {
+            putHeader(key, v);
+        }
         return this;
     }
 
@@ -166,7 +212,15 @@ public final class VesperaRequest {
 
     /** Remove header {@code name}. */
     public VesperaRequest removeHeader(String name) {
-        headers.remove(headerName(name));
+        int i = headerIndex(headerName(name));
+        if (i >= 0) {
+            int tail = headerCount - i - 1;
+            System.arraycopy(headerNames, i + 1, headerNames, i, tail);
+            System.arraycopy(headerValues, i + 1, headerValues, i, tail);
+            headerCount--;
+            headerNames[headerCount] = null;
+            headerValues[headerCount] = null;
+        }
         return this;
     }
 
@@ -199,8 +253,23 @@ public final class VesperaRequest {
 
     /** Raw JSON text (sent as UTF-8, not parsed) with {@code content-type: application/json}. */
     public VesperaRequest json(String json) {
-        return body(VesperaClient.utf8(Objects.requireNonNull(json, "json")),
-                "application/json");
+        return bodyText(Objects.requireNonNull(json, "json"), "application/json");
+    }
+
+    /**
+     * A UTF-8 text body ({@link VesperaClient#utf8} rules: an unpaired surrogate
+     * becomes U+FFFD), kept as the {@code String} and encoded straight into
+     * the wire request at send time: no body-sized {@code byte[]} first.
+     */
+    private VesperaRequest bodyText(String text, @Nullable String contentType) {
+        // Header first, as in body(byte[], ...): a rejected content type keeps the old body.
+        if (contentType != null) {
+            header("content-type", contentType);
+        }
+        this.body = VesperaWireCodec.EMPTY_BODY;
+        this.bodyText = text;
+        this.bodyStream = null;
+        return this;
     }
 
     /** Raw JSON bytes (not parsed) with {@code content-type: application/json}. */
@@ -223,13 +292,13 @@ public final class VesperaRequest {
             if (sb.length() > 0) {
                 sb.append('&');
             }
-            sb.append(VesperaClient.percentEncode(Objects.requireNonNull(name, "field name")));
+            VesperaClient.percentEncodeTo(sb, Objects.requireNonNull(name, "field name"));
             if (value != null) {
-                sb.append('=').append(VesperaClient.percentEncode(String.valueOf(value)));
+                VesperaClient.percentEncodeTo(sb.append('='), String.valueOf(value));
             }
         });
-        return body(sb.toString().getBytes(StandardCharsets.US_ASCII),
-                "application/x-www-form-urlencoded");
+        // Percent-encoded, so ASCII: its UTF-8 encoding is the US-ASCII bytes sent before.
+        return bodyText(sb.toString(), "application/x-www-form-urlencoded");
     }
 
     /**
@@ -264,8 +333,10 @@ public final class VesperaRequest {
         }
         // UTF-8 keeps the client's documented rule (an unpaired surrogate becomes
         // U+FFFD, see VesperaClient#utf8); every other charset fails on what it cannot encode.
-        byte[] bytes = charset.equals(StandardCharsets.UTF_8) ? VesperaClient.utf8(text) : encodeStrict(charset, text);
-        return body(bytes, contentType);
+        if (charset.equals(StandardCharsets.UTF_8)) {
+            return bodyText(text, contentType);
+        }
+        return body(encodeStrict(charset, text), contentType);
     }
 
     /**
@@ -309,6 +380,7 @@ public final class VesperaRequest {
             header("content-type", contentType);
         }
         this.body = bytes;
+        this.bodyText = null;
         this.bodyStream = null;
         return this;
     }
@@ -337,6 +409,7 @@ public final class VesperaRequest {
         this.bodyStream = stream;
         this.streamConsumed = false;
         this.body = VesperaWireCodec.EMPTY_BODY;
+        this.bodyText = null;
         return this;
     }
 
@@ -356,7 +429,7 @@ public final class VesperaRequest {
         if (bodyStream != null) {
             return sendStreaming();
         }
-        byte[] wire = encode(body);
+        byte[] wire = encodeBuffered();
         byte[] response;
         try {
             response = transport.dispatch(wire);
@@ -387,8 +460,7 @@ public final class VesperaRequest {
             throw new IllegalStateException(
                     "a streamed (InputStream) body blocks while it is read; use sendAsync(Executor)");
         }
-        CompletableFuture<byte[]> raw = dispatchAsync();
-        return propagateCancellation(raw, raw.thenApply(VesperaRequest::decode));
+        return new AsyncSend(dispatchAsync(), null).start();
     }
 
     /**
@@ -404,8 +476,124 @@ public final class VesperaRequest {
             CompletableFuture<VesperaResponse> task = CompletableFuture.supplyAsync(this::send, executor);
             return propagateCancellation(task, task);
         }
-        CompletableFuture<byte[]> raw = dispatchAsync();
-        return propagateCancellation(raw, raw.thenApplyAsync(VesperaRequest::decode, executor));
+        return new AsyncSend(dispatchAsync(), executor).start();
+    }
+
+    /**
+     * The caller's future of {@link #sendAsync()} / {@link #sendAsync(Executor)}
+     * as ONE object (instead of a decode stage, a relay stage and two
+     * completion nodes): it is the completion callback of the native future
+     * {@code raw}, decodes the wire response (inline, or on {@code executor}),
+     * and completes with it or with the bare failure. The same contract as
+     * {@link #propagateCancellation}: once it completes exceptionally
+     * (cancelled, {@code orTimeout}, {@code completeExceptionally},
+     * {@code obtrudeException}) it cancels {@code raw}, which aborts the native
+     * dispatch ({@code cancel0}); a no-op once {@code raw} is done. Dependent
+     * stages are plain {@link CompletableFuture}s.
+     */
+    static final class AsyncSend extends CompletableFuture<VesperaResponse>
+            implements java.util.function.BiConsumer<byte[], Throwable>, Runnable {
+        private final CompletableFuture<byte[]> raw;
+        private final @Nullable Executor executor;
+        /** The wire response handed to {@link #executor} for decoding. */
+        private volatile byte @Nullable [] wire;
+
+        AsyncSend(CompletableFuture<byte[]> raw, @Nullable Executor executor) {
+            this.raw = raw;
+            this.executor = executor;
+        }
+
+        AsyncSend start() {
+            if (!raw.isDone()) {
+                raw.whenComplete(this);
+                return this;
+            }
+            // Already answered (inline rejection, failed encode, fast handler): no stage to
+            // register; join() reports what whenComplete would pass (accept() unwraps it).
+            byte[] value;
+            try {
+                value = raw.join();
+            } catch (CompletionException | java.util.concurrent.CancellationException failure) {
+                accept(null, failure);
+                return this;
+            }
+            accept(value, null);
+            return this;
+        }
+
+        /** {@code raw} completed (on a Tokio worker, or inline when it already was). */
+        @Override
+        public void accept(byte @Nullable [] value, @Nullable Throwable failure) {
+            if (failure != null) {
+                super.completeExceptionally(failure instanceof CompletionException
+                        && failure.getCause() != null ? failure.getCause() : failure);
+                return;
+            }
+            if (executor == null || value == null) {
+                decodeInto(value);
+                return;
+            }
+            wire = value;
+            try {
+                executor.execute(this);
+            } catch (Throwable rejected) {
+                // e.g. RejectedExecutionException: the decode never runs.
+                wire = null;
+                super.completeExceptionally(rejected);
+            }
+        }
+
+        /** The decode on {@link #executor}. */
+        @Override
+        public void run() {
+            byte[] w = wire;
+            if (w == null) { // not handed over (only accept() schedules this)
+                return;
+            }
+            wire = null;
+            decodeInto(w);
+        }
+
+        private void decodeInto(byte @Nullable [] w) {
+            VesperaResponse response;
+            try {
+                response = decode(w);
+            } catch (Throwable decodeFailure) {
+                super.completeExceptionally(decodeFailure);
+                return;
+            }
+            super.complete(response);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable ex) {
+            boolean transitioned = super.completeExceptionally(ex);
+            if (transitioned) {
+                raw.cancel(false);
+            }
+            return transitioned;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            boolean cancelled = super.cancel(mayInterruptIfRunning);
+            if (cancelled) {
+                raw.cancel(false);
+            }
+            return cancelled;
+        }
+
+        @Override
+        public void obtrudeException(Throwable ex) {
+            super.obtrudeException(ex);
+            raw.cancel(false);
+        }
+
+        /** Dependent stages are plain futures, not further {@code AsyncSend}s. */
+        @Override
+        public <U> CompletableFuture<U> newIncompleteFuture() {
+            return new CompletableFuture<>();
+        }
     }
 
     /**
@@ -440,7 +628,7 @@ public final class VesperaRequest {
     private CompletableFuture<byte[]> dispatchAsync() {
         byte[] wire;
         try {
-            wire = encode(body);
+            wire = encodeBuffered();
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(e);
         }
@@ -503,6 +691,9 @@ public final class VesperaRequest {
             return head;
         }
         DecodedResponse d = head.decoded();
+        // The growth buffer can be up to twice the body: the response would
+        // retain that for its lifetime.
+        out.trimIfWasteful();
         // `out` is local and complete (the native call returned), so its array
         // backs this response alone.
         return new VesperaResponse(new DecodedResponse(
@@ -512,33 +703,97 @@ public final class VesperaRequest {
 
     /** Encode this request (with {@code payload} as body) via the shared wire codec. */
     byte[] encode(byte[] payload) {
-        Map<String, String> snapshot = headers;
-        String addr = remoteAddr;
-        String sch = scheme;
-        VesperaPrincipal who = principal;
-        VesperaBridge.HeaderSource source = new VesperaBridge.HeaderSource() {
-            @Override
-            public void writeTo(VesperaBridge.HeaderSink sink) {
-                snapshot.forEach(sink::put);
-            }
+        return VesperaWireCodec.encodeRequest(appName, method, path, queryOrNull(), wireView(), payload);
+    }
 
-            @Override
-            public String remoteAddr() {
-                return addr;
+    /** Encode the buffered request: its byte body, or its text body UTF-8-encoded straight into the wire. */
+    byte[] encodeBuffered() {
+        String text = bodyText;
+        if (text == null) {
+            return encode(body);
+        }
+        WireView view = wireView();
+        if (VesperaClient.allLatin1(text)) {
+            // Optimistic ASCII (a typical JSON body): its UTF-8 length is its length, and
+            // the body is a bulk copy verified afterwards, with no per-char length scan.
+            view.textLength = -1;
+            byte[] wire = VesperaWireCodec.encodeRequest(
+                    appName, method, path, queryOrNull(), view, text.length(), view);
+            if (view.asciiVerified) {
+                return wire;
             }
+            // Latin-1 but not ASCII: that wire is discarded and the exact encoding follows.
+        }
+        long length = VesperaClient.utf8Length(text);
+        if (length > VesperaWireCodec.MAX_WIRE_LENGTH) {
+            // The wire length check would reject it anyway; never truncate the int.
+            throw new IllegalArgumentException("request body of " + length
+                    + " UTF-8 bytes exceeds 2 GiB; use a streamed (InputStream) body for payloads this large");
+        }
+        view.textLength = length;
+        return VesperaWireCodec.encodeRequest(appName, method, path, queryOrNull(), view, (int) length, view);
+    }
 
-            @Override
-            public String scheme() {
-                return sch;
-            }
+    private @Nullable CharSequence queryOrNull() {
+        // The codec escapes the builder's chars directly: no copy per encode.
+        return query.length() == 0 ? null : query;
+    }
 
-            @Override
-            public VesperaPrincipal principal() {
-                return who;
+    private WireView wireView() {
+        WireView view = wireView;
+        if (view == null) {
+            view = new WireView();
+            wireView = view;
+        }
+        return view;
+    }
+
+    /**
+     * This request as the codec reads it at encode time — headers, connection
+     * facts, and the text body writer — made once per request (an encode is
+     * synchronous and a builder is not thread-safe, so reading the live fields
+     * is the snapshot the old per-encode copy took).
+     */
+    private final class WireView implements VesperaBridge.HeaderSource, VesperaWireCodec.BodyWriter {
+        /**
+         * {@link VesperaClient#utf8Length} of {@link #bodyText}, set by {@link #encodeBuffered};
+         * {@code -1} = an optimistic all-ASCII write, verified into {@link #asciiVerified}.
+         */
+        long textLength;
+        /** Whether the optimistic write found only ASCII (the wire is then exact). */
+        boolean asciiVerified;
+
+        @Override
+        public void writeTo(VesperaBridge.HeaderSink sink) {
+            for (int i = 0; i < headerCount; i++) {
+                sink.put(headerNames[i], headerValues[i]);
             }
-        };
-        return VesperaWireCodec.encodeRequest(
-                appName, method, path, query.length() == 0 ? null : query.toString(), source, payload);
+        }
+
+        @Override
+        public void writeTo(byte[] wire, int offset) {
+            String text = bodyText;
+            if (textLength < 0) {
+                asciiVerified = VesperaClient.copyIfAscii(text, wire, offset);
+                return;
+            }
+            VesperaClient.writeUtf8(text, textLength, wire, offset);
+        }
+
+        @Override
+        public String remoteAddr() {
+            return remoteAddr;
+        }
+
+        @Override
+        public String scheme() {
+            return scheme;
+        }
+
+        @Override
+        public VesperaPrincipal principal() {
+            return principal;
+        }
     }
 
     static VesperaResponse decode(byte[] wire) {
@@ -709,13 +964,28 @@ public final class VesperaRequest {
 
     /** Current header value for {@code name}, or {@code null}. */
     public @Nullable String headerValue(String name) {
-        return headers.get(Objects.requireNonNull(name, "name").toLowerCase(Locale.ROOT));
+        int i = headerIndex(Objects.requireNonNull(name, "name").toLowerCase(Locale.ROOT));
+        return i < 0 ? null : headerValues[i];
     }
 
     /** A {@link ByteArrayOutputStream} whose bytes become the body view without a copy. */
     private static final class ExposedOutput extends ByteArrayOutputStream {
+        /** Unused capacity a finished response may keep; beyond it the body is copied to its exact size. */
+        static final int MAX_RETAINED_WASTE = 64 * 1024;
+
         ExposedOutput() {
             super(8192);
+        }
+
+        /**
+         * Shrink the array to the body when more than {@link #MAX_RETAINED_WASTE}
+         * bytes of it are unused (one body-sized copy, so a long-lived response
+         * never pins up to twice its body).
+         */
+        void trimIfWasteful() {
+            if (buf.length - count > MAX_RETAINED_WASTE) {
+                buf = java.util.Arrays.copyOf(buf, count);
+            }
         }
 
         ByteBuffer view() {

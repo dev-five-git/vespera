@@ -9,17 +9,29 @@ import jakarta.servlet.http.HttpServletRequest;
  * rebuilt, the request-id header replaced by the resolved id, and the
  * client's {@code remote_addr} / {@code scheme}, plus the trusted principal.
  *
+ * <p>It is also the {@link VesperaBridge.HeaderSink} the {@link HeaderPolicy}
+ * filter emits into (it filters and forwards to the encoder's sink), so a
+ * request builds no per-request lambda; and it hands the client address over
+ * as host + port ({@link VesperaWireCodec.SplitRemoteAddr}), so no joined
+ * {@code host:port} string is built.
+ *
  * <p>Package-private: an internal collaborator of the proxy controller.
+ * One instance serves one request on one thread.
  */
-final class ProxyHeaderSource implements VesperaBridge.HeaderSource {
+final class ProxyHeaderSource
+        implements VesperaBridge.HeaderSource, VesperaBridge.HeaderSink, VesperaWireCodec.SplitRemoteAddr {
     private final HttpServletRequest request;
     private final String excludedHeader;
     private final String contentLength;
     private final String requestIdHeader;
     private final String requestId;
-    private final String remoteAddr;
+    /** Bracketed when IPv6; {@code null} when the container reports no usable address or port. */
+    private final String remoteHost;
+    private final int remotePort;
     private final String scheme;
     private final VesperaPrincipal principal;
+    /** The encoder's sink while {@link #writeTo} runs. */
+    private VesperaBridge.HeaderSink downstream;
 
     /**
      * @param excludedHeader  lower-case header to drop (the app selector), or {@code null}
@@ -36,26 +48,54 @@ final class ProxyHeaderSource implements VesperaBridge.HeaderSource {
         this.contentLength = contentLength;
         this.requestIdHeader = requestId == null ? null : requestIdHeader;
         this.requestId = requestId;
-        this.remoteAddr = remoteAddr(request);
+        int port = request.getRemotePort();
+        this.remoteHost = port > 0 ? remoteHost(request.getRemoteAddr()) : null;
+        this.remotePort = port;
         this.scheme = scheme(request);
     }
 
     @Override
     public void writeTo(VesperaBridge.HeaderSink sink) {
-        HeaderPolicy.forEachRequestHeader(request, (name, value) -> {
-            if (name.equals(excludedHeader) || name.equals(requestIdHeader)) {
-                return;
+        VesperaBridge.HeaderSink previous = downstream;
+        downstream = sink;
+        try {
+            if (sink instanceof ExposedByteArrayOutputStream buffer) {
+                // The encoder's per-thread buffer lends its name scratch.
+                buffer.giveBackNamePairs(
+                        HeaderPolicy.forEachRequestHeader(request, this, buffer.takeNamePairs()));
+            } else {
+                HeaderPolicy.forEachRequestHeader(request, this);
             }
-            sink.put(name, contentLength != null && name.equals("content-length") ? contentLength : value);
-        });
+        } finally {
+            downstream = previous;
+        }
         if (requestIdHeader != null) {
             sink.put(requestIdHeader, requestId);
         }
     }
 
+    /** The {@link HeaderPolicy} filter's output: drop the selector / request id, swap the length. */
+    @Override
+    public void put(String name, String value) {
+        if (name.equals(excludedHeader) || name.equals(requestIdHeader)) {
+            return;
+        }
+        downstream.put(name, contentLength != null && name.equals("content-length") ? contentLength : value);
+    }
+
     @Override
     public String remoteAddr() {
-        return remoteAddr;
+        return remoteHost == null ? null : remoteHost + ":" + remotePort;
+    }
+
+    @Override
+    public String remoteHost() {
+        return remoteHost;
+    }
+
+    @Override
+    public int remotePort() {
+        return remotePort;
     }
 
     @Override
@@ -77,12 +117,18 @@ final class ProxyHeaderSource implements VesperaBridge.HeaderSource {
      * {@code remote_addr} is omitted instead.
      */
     static String remoteAddr(HttpServletRequest request) {
-        String addr = request.getRemoteAddr();
-        if (addr == null || addr.isEmpty()) {
-            return null;
-        }
         int port = request.getRemotePort();
-        if (port <= 0) {
+        String host = port > 0 ? remoteHost(request.getRemoteAddr()) : null;
+        return host == null ? null : host + ":" + port;
+    }
+
+    /**
+     * The host part of {@code remote_addr}: IPv6 bracketed, without a scope
+     * id; {@code null} when there is no usable address. Plain IPv4 / host
+     * values are returned as they are (no copy).
+     */
+    static String remoteHost(String addr) {
+        if (addr == null || addr.isEmpty()) {
             return null;
         }
         if (addr.charAt(0) == '[' && addr.endsWith("]")) {
@@ -98,8 +144,7 @@ final class ProxyHeaderSource implements VesperaBridge.HeaderSource {
         if (addr.isEmpty()) {
             return null;
         }
-        String host = addr.indexOf(':') >= 0 ? "[" + addr + "]" : addr;
-        return host + ":" + port;
+        return addr.indexOf(':') >= 0 ? "[" + addr + "]" : addr;
     }
 
     /** {@code https} / {@code http} (falls back to {@link HttpServletRequest#isSecure()}). */

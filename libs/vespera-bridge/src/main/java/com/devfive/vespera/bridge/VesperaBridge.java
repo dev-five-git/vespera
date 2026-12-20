@@ -470,9 +470,9 @@ public class VesperaBridge {
      * @return future that resolves to the wire-format response bytes
      */
     public static CompletableFuture<byte[]> dispatch(byte[] wireRequest) {
-        CompletableFuture<byte[]> future = new CompletableFuture<>();
-        dispatchAsync(future, wireRequest);
-        return future;
+        // The bridge's own future cancels the native task itself (no
+        // whenComplete stage); see AsyncDispatch.CancellingFuture.
+        return AsyncDispatch.dispatch(wireRequest);
     }
 
     /**
