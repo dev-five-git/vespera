@@ -328,23 +328,55 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * rewritten value is encoded the way Rust writes its own {@code $ref}s.
      */
     private static String renamedPointer(String pointer, Map<String, String> renames) {
-        String target = renames.get(canonicalPointer(pointer));
-        return target == null ? pointer : encodedPointer(target);
+        int nameEnd = componentNameEnd(pointer);
+        if (nameEnd < 0) {
+            return pointer;
+        }
+        String target = renames.get(componentKey(pointer, nameEnd));
+        return target == null ? pointer : encodedPointer(target) + pointer.substring(nameEnd);
+    }
+
+    private static final String COMPONENTS = "#/components/";
+
+    /**
+     * The end of the component-name segment of a {@code #/components/<section>/<name>[/...]}
+     * pointer, or {@code -1} for any other pointer. A pointer <em>into</em> a component
+     * ({@code #/components/schemas/Page/properties/items}) names the component by that
+     * segment, so it follows the component's rename too.
+     */
+    private static int componentNameEnd(String pointer) {
+        if (!pointer.startsWith(COMPONENTS)) {
+            return -1;
+        }
+        int sectionEnd = pointer.indexOf('/', COMPONENTS.length());
+        if (sectionEnd < 0) {
+            return -1;
+        }
+        int nameEnd = pointer.indexOf('/', sectionEnd + 1);
+        return nameEnd < 0 ? pointer.length() : nameEnd;
     }
 
     /**
-     * The canonical form of a {@code $ref}: its last segment (the component name) percent-decoded,
-     * JSON-pointer-unescaped and escaped again, which is the form {@link #ref} builds. Rust's
-     * {@code escape_schema_name} output ({@code My%20Dto}, {@code Pet~1Dog}) therefore maps to the
-     * same key as the plain name ({@code My Dto}, {@code Pet/Dog}).
+     * The rename key ({@link #ref} form) of the component {@code pointer} names; {@code nameEnd}
+     * is its {@link #componentNameEnd}. The name segment is percent-decoded,
+     * JSON-pointer-unescaped and escaped again, so Rust's {@code escape_schema_name} output
+     * ({@code My%20Dto}, {@code Pet~1Dog}) maps to the same key as the plain name
+     * ({@code My Dto}, {@code Pet/Dog}).
+     */
+    private static String componentKey(String pointer, int nameEnd) {
+        int nameStart = pointer.lastIndexOf('/', nameEnd - 1) + 1;
+        String name = unescape(percentDecode(pointer.substring(nameStart, nameEnd)));
+        return pointer.substring(0, nameStart) + name.replace("~", "~0").replace("/", "~1");
+    }
+
+    /**
+     * The canonical form of a {@code $ref}: for a pointer to (or into) a component, its
+     * {@link #componentKey component key} followed by the rest of the pointer as written; any
+     * other pointer unchanged.
      */
     static String canonicalPointer(String pointer) {
-        int slash = pointer.lastIndexOf('/');
-        if (slash < 0) {
-            return pointer;
-        }
-        String name = unescape(percentDecode(pointer.substring(slash + 1)));
-        return pointer.substring(0, slash + 1) + name.replace("~", "~0").replace("/", "~1");
+        int nameEnd = componentNameEnd(pointer);
+        return nameEnd < 0 ? pointer : componentKey(pointer, nameEnd) + pointer.substring(nameEnd);
     }
 
     /** The inverse of {@link #canonicalPointer} for a pointer built by {@link #ref}: the name segment percent-encoded as Rust does. */

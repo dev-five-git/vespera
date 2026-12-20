@@ -392,6 +392,35 @@ class VesperaOpenApiMergerTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 
+    /** A {@code $ref} into a renamed component (not only to it) follows the rename. */
+    @Test
+    void refsIntoARenamedComponentFollowTheRename() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/p": {"get": {"responses": {"200": {"description": "ok", "content":
+                    {"application/json": {"schema": {"$ref": "#/components/schemas/Page/properties/items"}}}}}}}},
+                  "components": {"schemas": {
+                    "Page": {"type": "object", "properties": {"items": {"type": "array"}}},
+                    "Other": {"$ref": "#/components/schemas/Page/properties/items"},
+                    "My Dto": {"$ref": "#/components/schemas/My%20Dto/properties/self"}}}}
+                """;
+        Schema<Object> javaPage = new Schema<>();
+        javaPage.setDescription("the Java page");
+        Schema<Object> javaDto = new Schema<>();
+        javaDto.setDescription("the Java dto");
+        OpenAPI doc = new OpenAPI().components(new Components().addSchemas("Page", javaPage)
+                .addSchemas("My Dto", javaDto));
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        Map<String, Schema> schemas = doc.getComponents().getSchemas();
+        assertEquals("the Java page", schemas.get("Page").getDescription());
+        assertEquals("#/components/schemas/vespera_Page/properties/items", doc.getPaths().get("/p").getGet()
+                .getResponses().get("200").getContent().get("application/json").getSchema().get$ref());
+        assertEquals("#/components/schemas/vespera_Page/properties/items", schemas.get("Other").get$ref());
+        assertEquals("#/components/schemas/vespera_My%20Dto/properties/self",
+                schemas.get("vespera_My Dto").get$ref());
+    }
+
     /** A document that is not valid UTF-8 is skipped, never merged with U+FFFD in place of its bytes. */
     @Test
     void malformedUtf8DocumentIsNotMerged() {
@@ -607,6 +636,11 @@ class VesperaOpenApiMergerTest {
         assertEquals(base + "~01", VesperaOpenApiMerger.canonicalPointer(base + "~01"));
         // Not a pointer with a name segment: unchanged.
         assertEquals("no-slash", VesperaOpenApiMerger.canonicalPointer("no-slash"));
+        // A pointer into a component: the component segment is canonical, the rest kept as written.
+        assertEquals(base + "My Dto/properties/a%20b",
+                VesperaOpenApiMerger.canonicalPointer(base + "My%20Dto/properties/a%20b"));
+        assertEquals("#/components/schemas", VesperaOpenApiMerger.canonicalPointer("#/components/schemas"));
+        assertEquals("#/paths/a%20b", VesperaOpenApiMerger.canonicalPointer("#/paths/a%20b"));
         assertEquals(base + "%G1", VesperaOpenApiMerger.canonicalPointer(base + "%G1"));
         assertEquals(base + "My%20Dto", VesperaOpenApiMerger.encodedPointer(base + "My Dto"));
         assertEquals(base + "Pet~1Dog%C3%A9~0", VesperaOpenApiMerger.encodedPointer(base + "Pet~1Dogé~0"));
