@@ -53,11 +53,11 @@ class VesperaProxyControllerDirectHttpTest extends AbstractVesperaHttpIntegratio
     }
 
     @Test
-    void unsafeDirectRequestsAreDowngradedToSyncEveryTime() {
+    void unsafeDirectRequestsStayDirect() {
         byte[] payload = "unsafe-direct".getBytes(StandardCharsets.UTF_8);
 
-        // The downgrade is logged on every request (WARN once per JVM, then
-        // DEBUG, which this class enables): count the lines.
+        // The pooled DIRECT path runs the handler once for any method: no
+        // downgrade to SYNC, and nothing about it is logged.
         ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
                 org.slf4j.LoggerFactory.getLogger(VesperaProxyController.class);
         ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> lines =
@@ -74,14 +74,15 @@ class VesperaProxyControllerDirectHttpTest extends AbstractVesperaHttpIntegratio
         } finally {
             logger.detachAppender(lines);
         }
-        assertEquals(2, lines.list.stream()
-                .filter(line -> line.getFormattedMessage().contains("routed unsafe method POST to DIRECT")
-                        && line.getFormattedMessage().contains("downgrading to SYNC"))
-                .count(), "each unsafe request is downgraded");
+        assertEquals(0, lines.list.stream()
+                .filter(line -> line.getFormattedMessage().contains("downgrading to SYNC"))
+                .count());
 
         assertEquals(HttpStatus.OK, first.getStatusCode());
         assertArrayEquals(payload, first.getBody());
+        assertEquals(DispatchMode.DIRECT, recorder.modeOf(first));
         assertEquals(HttpStatus.OK, second.getStatusCode());
         assertArrayEquals(payload, second.getBody());
+        assertEquals(DispatchMode.DIRECT, recorder.modeOf(second));
     }
 }

@@ -5,7 +5,7 @@ import org.slf4j.MDC;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.function.Supplier;
 
 /**
@@ -43,7 +43,10 @@ final class ProxyExchange {
      * cancel, and where the 499 outcome must not stand in for Rust's status.
      */
     volatile int rustStatus;
-    private final AtomicBoolean completed = new AtomicBoolean();
+    /** 0 until {@link #complete} ran (field updater: no AtomicBoolean per request). */
+    private volatile int completed;
+    private static final AtomicIntegerFieldUpdater<ProxyExchange> COMPLETED =
+            AtomicIntegerFieldUpdater.newUpdater(ProxyExchange.class, "completed");
 
     ProxyExchange(Logger log, List<DispatchObserver> observers, String method, String requestId) {
         this(log, observers, new AppTags(null), method, requestId);
@@ -72,7 +75,7 @@ final class ProxyExchange {
 
     /** Whether {@link #complete} already ran. */
     boolean isCompleted() {
-        return completed.get();
+        return completed != 0;
     }
 
     /** Record that Rust answered with {@code status} (its response header is applied). */
@@ -114,7 +117,7 @@ final class ProxyExchange {
      * client cancel).
      */
     private void finish(int status, int tagStatus, boolean panicked, Throwable cause) {
-        if (!completed.compareAndSet(false, true)) {
+        if (!COMPLETED.compareAndSet(this, 0, 1)) {
             return;
         }
         long durationNanos = System.nanoTime() - startNanos;
@@ -122,31 +125,49 @@ final class ProxyExchange {
         String appName = appTags.tag(app, tagStatus, panicked, reachedRust);
         boolean warn = panicked || status >= 500;
         if (!warn && observers.isEmpty()) {
-            // Nothing to log or notify: skip the MDC swap and the lambda.
+            // Nothing to log or notify: skip the MDC swap.
             return;
         }
-        withMdc(requestId, () -> {
-            if (warn) {
-                // A null trailing argument is ignored by SLF4J: same line, no cause.
-                log.warn("vespera {} {} {} app={} mode={} status={} latency={}ms requestId={}",
-                        panicked ? "Rust panic on" : "server error on",
-                        method, path, appName, mode, status,
-                        TimeUnit.NANOSECONDS.toMillis(durationNanos), requestId, cause);
+        // The request id in the MDC (as withMdc does), inline: no capturing lambda.
+        String previous = null;
+        boolean swapped = false;
+        if (requestId != null) {
+            previous = MDC.get(VesperaProxyController.MDC_REQUEST_ID);
+            if (!requestId.equals(previous)) {
+                MDC.put(VesperaProxyController.MDC_REQUEST_ID, requestId);
+                swapped = true;
             }
-            if (observers.isEmpty()) {
-                return null;
+        }
+        try {
+            report(status, panicked, cause, durationNanos, appName, warn);
+        } finally {
+            if (swapped) {
+                restoreMdc(previous);
             }
-            DispatchEvent event = new DispatchEvent(
-                    appName, mode, method, path, status, durationNanos, panicked, requestId);
-            for (DispatchObserver observer : observers) {
-                try {
-                    observer.onComplete(event);
-                } catch (RuntimeException failure) {
-                    log.warn("DispatchObserver {} failed", observer, failure);
-                }
+        }
+    }
+
+    private void report(int status, boolean panicked, Throwable cause, long durationNanos,
+            String appName, boolean warn) {
+        if (warn) {
+            // A null trailing argument is ignored by SLF4J: same line, no cause.
+            log.warn("vespera {} {} {} app={} mode={} status={} latency={}ms requestId={}",
+                    panicked ? "Rust panic on" : "server error on",
+                    method, path, appName, mode, status,
+                    TimeUnit.NANOSECONDS.toMillis(durationNanos), requestId, cause);
+        }
+        if (observers.isEmpty()) {
+            return;
+        }
+        DispatchEvent event = new DispatchEvent(
+                appName, mode, method, path, status, durationNanos, panicked, requestId);
+        for (DispatchObserver observer : observers) {
+            try {
+                observer.onComplete(event);
+            } catch (RuntimeException failure) {
+                log.warn("DispatchObserver {} failed", observer, failure);
             }
-            return null;
-        });
+        }
     }
 
     /**
