@@ -2,14 +2,34 @@
 //! dispatch paths.
 //!
 //! Split out of `jni_impl.rs` to keep that file within the project's
-//! 1000-line source cap.  Semantics are unchanged: each streaming
-//! direction (request pull / response push) keeps one cached
-//! `Global<JByteArray>` of the configured chunk size, leased for the
+//! 1000-line source cap.  Each streaming direction (request pull / response
+//! push) keeps one cached `Global<JByteArray>` per thread, leased for the
 //! duration of a dispatch and marked reusable only after the streaming
 //! future returns normally (on a panic the lease's `Drop` discards the
 //! cached slot, so the next dispatch installs a fresh pooled buffer instead
 //! of aliasing the Java array that may still be in flight — the in-flight
 //! closure holds its own global ref to that array).
+//!
+//! # Sizing (retained memory)
+//!
+//! The cached arrays are GC roots that live as long as their thread, so a
+//! fixed chunk-size array per thread (256 KiB by default) pinned up to
+//! `2 × 256 KiB × threads` of Java heap (≈ 100 MiB for 200 servlet threads)
+//! whatever the traffic.  The arrays are sized to the traffic instead:
+//!
+//! * **push** (response): starts at [`MIN_STREAMING_BUFFER_BYTES`] (16 KiB);
+//!   `LocalPush` grows it within a dispatch the first time a frame does not
+//!   fit (straight to the power of two holding the frame, capped at the
+//!   chunk size), and the grown array replaces the cached one.
+//! * **pull** (request): sized up front by [`pull_buffer_len`] from the
+//!   request's `Content-Length` (the next power of two, clamped to
+//!   `[16 KiB, chunk size]`; the chunk size when unknown), so a body that fits
+//!   one chunk is still read in ONE `InputStream.read` and the inline
+//!   small-body fast path (two inline pulls: data + EOF) keeps working.  A
+//!   cached array at least that large is reused.
+//! * **shrink**: after [`SHRINK_AFTER_SMALL_DISPATCHES`] consecutive
+//!   dispatches that needed at most half of the cached array, the slot is
+//!   dropped and the next dispatch starts small again.
 
 use std::{
     cell::RefCell,
@@ -22,6 +42,13 @@ use std::{
 use jni::objects::{Global, JByteArray};
 
 use super::streaming_chunk_size;
+
+/// Smallest (and initial) per-thread streaming array.
+pub const MIN_STREAMING_BUFFER_BYTES: usize = 16 * 1024;
+
+/// Consecutive dispatches needing at most half of the cached array after
+/// which the cached array is dropped (the next dispatch allocates small).
+pub const SHRINK_AFTER_SMALL_DISPATCHES: u8 = 8;
 
 thread_local! {
     static STREAMING_PULL_BUFFER: ThreadSlot = const { ThreadSlot(RefCell::new(None)) };
@@ -118,6 +145,16 @@ struct CachedStreamingChunkBuffer {
     size: usize,
     array: StreamingChunkBuffer,
     checked_out: bool,
+    /// Consecutive released dispatches that needed at most half of `size`.
+    small_streak: u8,
+}
+
+/// A checked-out streaming array: the array, its length, and the lease
+/// (`None` for a throwaway array, see [`checkout_streaming_chunk_buffer`]).
+pub struct CheckedOutBuffer {
+    pub array: StreamingChunkBuffer,
+    pub len: usize,
+    pub lease: Option<StreamingChunkBufferLease>,
 }
 
 // Released after the streaming future returns normally via
@@ -126,10 +163,7 @@ struct CachedStreamingChunkBuffer {
 // If a panic instead unwinds through a dispatch — while the request producer
 // may STILL be parked in `InputStream.read` on a `spawn_blocking` thread — the
 // lease is dropped WITHOUT `mark_reusable`, and its [`Drop`] DISCARDS the
-// cached slot entirely.  The prior behaviour left the slot `checked_out`
-// forever, which permanently disabled pooling on that OS thread: every later
-// stream on a panic-touched (pooled servlet) thread then allocated a throwaway
-// Java array.  Discarding instead lets pooling recover on the next dispatch.
+// cached slot entirely, so pooling recovers on the next dispatch.
 //
 // Discarding is safe against the still-running producer: the in-flight closure
 // holds an `Arc` clone of the cached `Global<JByteArray>`, so dropping the
@@ -150,15 +184,44 @@ impl StreamingChunkBufferLease {
     }
 
     /// Release the lease after a dispatch that returned normally: the cached
-    /// buffer is free for reuse by the next dispatch on this thread.
-    fn mark_reusable(mut self) {
-        self.role.with_cache(|cache| {
-            if let Some(cached) = cache.borrow_mut().as_mut() {
-                cached.checked_out = false;
-            }
+    /// buffer (or `grown`, the larger array the dispatch switched to) is free
+    /// for reuse by the next dispatch on this thread.  `needed` is the size
+    /// this dispatch actually needed, the shrink policy's input.
+    fn mark_reusable(mut self, needed: usize, grown: Option<(StreamingChunkBuffer, usize)>) {
+        // Arrays replaced here are dropped after the slot borrow ends
+        // (`Global::drop` makes a JNI call on this attached thread).
+        let retired = self.role.with_cache(|cache| {
+            let mut slot = cache.borrow_mut();
+            let Some(cached) = slot.as_mut() else {
+                // The slot was discarded meanwhile: keep nothing.
+                return (grown.map(|(array, _)| array), None);
+            };
+            cached.checked_out = false;
+            let replaced = grown.map(|(array, size)| {
+                cached.size = size;
+                cached.small_streak = 0;
+                std::mem::replace(&mut cached.array, array)
+            });
+            cached.small_streak = next_small_streak(cached.small_streak, needed, cached.size);
+            let shrunk = (cached.small_streak >= SHRINK_AFTER_SMALL_DISPATCHES)
+                .then(|| slot.take())
+                .flatten();
+            (replaced, shrunk)
         });
+        drop(retired);
         // Mark released so the `Drop` below is a no-op for this clean release.
         self.released = true;
+    }
+}
+
+/// The shrink streak after a dispatch that needed `needed` bytes of a cached
+/// array of `size`: one more when it needed at most half (and the array is
+/// above the minimum), else reset.
+pub const fn next_small_streak(streak: u8, needed: usize, size: usize) -> u8 {
+    if size > MIN_STREAMING_BUFFER_BYTES && needed <= size / 2 {
+        streak.saturating_add(1)
+    } else {
+        0
     }
 }
 
@@ -173,9 +236,8 @@ impl Drop for StreamingChunkBufferLease {
         // forever allocating throwaways; the in-flight closure's own global
         // ref keeps the array alive, so clearing the cache reference here can
         // never alias or free a buffer still in flight.
-        self.role.with_cache(|cache| {
-            *cache.borrow_mut() = None;
-        });
+        let discarded = self.role.with_cache(|cache| cache.borrow_mut().take());
+        drop(discarded);
     }
 }
 
@@ -188,10 +250,15 @@ impl Drop for StreamingChunkBufferLease {
 /// reference handed to Java) has been dropped.  Only then is the cached array
 /// provably idle and safe to reuse; otherwise the lease is dropped un-released,
 /// which DISCARDS the slot so the next dispatch installs a fresh array instead
-/// of aliasing the one the detached producer may still fill.
-pub fn release_pull_lease(lease: Option<StreamingChunkBufferLease>, producer_dropped: bool) {
+/// of aliasing the one the detached producer may still fill.  `needed` is the
+/// pull size the dispatch asked for.
+pub fn release_pull_lease(
+    lease: Option<StreamingChunkBufferLease>,
+    needed: usize,
+    producer_dropped: bool,
+) {
     if producer_dropped {
-        mark_streaming_buffer_reusable(lease);
+        mark_streaming_buffer_reusable(lease, needed, None);
     } else {
         drop(lease);
     }
@@ -205,88 +272,232 @@ fn new_streaming_chunk_buffer(
     Ok(Arc::new(env.new_global_ref(&local)?))
 }
 
+/// Check out a streaming array of at least `wanted` bytes (clamped to
+/// `[MIN_STREAMING_BUFFER_BYTES, chunk size]`) for `role`.
 pub fn checkout_streaming_chunk_buffer(
     env: &mut jni::Env<'_>,
     role: StreamingBufferRole,
-) -> jni::errors::Result<(StreamingChunkBuffer, Option<StreamingChunkBufferLease>)> {
+    wanted: usize,
+) -> jni::errors::Result<CheckedOutBuffer> {
     drain_graveyard();
-    let size = streaming_chunk_size();
+    let chunk = streaming_chunk_size();
+    let wanted = wanted.clamp(MIN_STREAMING_BUFFER_BYTES.min(chunk), chunk);
     role.with_cache(|cache| {
         let mut slot = cache.borrow_mut();
-        // Three outcomes, decided by the cached slot's state:
         match slot.as_mut() {
-            // Still checked out — a concurrent dispatch on this thread holds
-            // it. Hand back a throwaway, unpooled buffer and leave the cache
-            // untouched so we never alias a Java array that may still be in
-            // flight. (A dispatch that panicked mid-stream does not leave the
-            // slot checked out: its lease's `Drop` clears the slot.)
+            // Still checked out — a concurrent (re-entrant) dispatch on this
+            // thread holds it. Hand back a throwaway, unpooled buffer and
+            // leave the cache untouched so we never alias a Java array that
+            // may still be in flight.
             Some(cached) if cached.checked_out => {
-                return Ok((new_streaming_chunk_buffer(env, size)?, None));
+                return Ok(CheckedOutBuffer {
+                    array: new_streaming_chunk_buffer(env, wanted)?,
+                    len: wanted,
+                    lease: None,
+                });
             }
-            // Free to reuse — refresh the backing array only if the configured
-            // chunk size changed, then lease it back to the caller.
+            // Free to reuse — replace the backing array only when it is too
+            // small for this dispatch or larger than the configured chunk
+            // size, then lease it back to the caller.
             Some(cached) => {
-                if cached.size != size {
-                    cached.array = new_streaming_chunk_buffer(env, size)?;
-                    cached.size = size;
+                if cached.size < wanted || cached.size > chunk {
+                    cached.array = new_streaming_chunk_buffer(env, wanted)?;
+                    cached.size = wanted;
+                    cached.small_streak = 0;
                 }
-                let dispatch_array = Arc::clone(&cached.array);
                 cached.checked_out = true;
-                return Ok((dispatch_array, Some(StreamingChunkBufferLease::new(role))));
+                return Ok(CheckedOutBuffer {
+                    array: Arc::clone(&cached.array),
+                    len: cached.size,
+                    lease: Some(StreamingChunkBufferLease::new(role)),
+                });
             }
             // Empty slot — fall through to install a fresh cached buffer.
             None => {}
         }
-        let array = new_streaming_chunk_buffer(env, size)?;
+        let array = new_streaming_chunk_buffer(env, wanted)?;
         let dispatch_array = Arc::clone(&array);
         *slot = Some(CachedStreamingChunkBuffer {
-            size,
+            size: wanted,
             array,
             checked_out: true,
+            small_streak: 0,
         });
-        Ok((dispatch_array, Some(StreamingChunkBufferLease::new(role))))
+        Ok(CheckedOutBuffer {
+            array: dispatch_array,
+            len: wanted,
+            lease: Some(StreamingChunkBufferLease::new(role)),
+        })
     })
 }
 
-pub fn mark_streaming_buffer_reusable(lease: Option<StreamingChunkBufferLease>) {
+/// Release a lease after a dispatch that returned normally (see
+/// [`StreamingChunkBufferLease::mark_reusable`]).
+pub fn mark_streaming_buffer_reusable(
+    lease: Option<StreamingChunkBufferLease>,
+    needed: usize,
+    grown: Option<(StreamingChunkBuffer, usize)>,
+) {
     if let Some(lease) = lease {
-        lease.mark_reusable();
+        lease.mark_reusable(needed, grown);
     }
+}
+
+/// Release a push lease with the report of its finished `LocalPush`.
+pub fn release_push_lease(
+    lease: Option<StreamingChunkBufferLease>,
+    report: crate::streaming_closures::PushReport,
+) {
+    mark_streaming_buffer_reusable(lease, report.needed, report.grown);
+}
+
+/// The pull array length for a request whose wire header is `header_wire`:
+/// the next power of two of its `Content-Length`, clamped to
+/// `[MIN_STREAMING_BUFFER_BYTES, chunk]`; `chunk` when it declares none.
+pub fn pull_buffer_len(header_wire: &[u8], chunk: usize) -> usize {
+    declared_content_length(header_wire).map_or(chunk, |len| {
+        usize::try_from(len)
+            .ok()
+            .and_then(usize::checked_next_power_of_two)
+            .unwrap_or(usize::MAX)
+            .clamp(MIN_STREAMING_BUFFER_BYTES.min(chunk), chunk)
+    })
+}
+
+/// A cheap scan of the request wire header JSON for a `content-length`
+/// header value (`"content-length":"<digits>"`, the shape the Java codec
+/// writes; name matched ASCII case-insensitively).
+///
+/// It only SIZES the pull array: a wrong or missing answer costs extra
+/// `InputStream.read` round trips (too small) or retained bytes (too large),
+/// never correctness — every read is bounded by the actual array length.  So
+/// a full JSON parse (done again by the dispatch itself) is not worth it.
+pub fn declared_content_length(header_wire: &[u8]) -> Option<u64> {
+    const KEY: &[u8] = b"\"content-length\":\"";
+    let pos = header_wire
+        .windows(KEY.len())
+        .position(|window| window.eq_ignore_ascii_case(KEY))?;
+    let digits = &header_wire[pos + KEY.len()..];
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    if end == 0 || digits[end] != b'"' {
+        return None;
+    }
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
 }
 
 /// The pull + push per-thread chunk buffers (and their leases) acquired
 /// together for one bidirectional streaming dispatch.
 pub struct PullPushBuffers {
-    pub pull_buf: StreamingChunkBuffer,
-    pub pull_buf_lease: Option<StreamingChunkBufferLease>,
-    pub push_buf: StreamingChunkBuffer,
-    pub push_buf_lease: Option<StreamingChunkBufferLease>,
+    pub pull: CheckedOutBuffer,
+    /// The pull size this dispatch asked for (the shrink policy input).
+    pub pull_wanted: usize,
+    pub push: CheckedOutBuffer,
 }
 
-/// Check out the pull + push chunk buffers for a bidirectional stream in
-/// one step.  Pull and push run concurrently on different threads, so each
-/// direction gets its own per-thread cached buffer.
+/// Check out the pull (sized `pull_wanted`) + push chunk buffers for a
+/// bidirectional stream in one step.  Pull and push run concurrently on
+/// different threads, so each direction gets its own per-thread cached
+/// buffer.
 ///
 /// If the push checkout fails after the pull buffer was already leased, the
 /// pull lease is released before returning the error so a half-acquired pair
-/// never leaks a leased buffer (which would force the next dispatch to
-/// allocate a fresh array).  Centralising this cleanup keeps the invariant in
-/// one place instead of duplicating it across every bidirectional entry point.
-pub fn checkout_pull_push_buffers(env: &mut jni::Env<'_>) -> jni::errors::Result<PullPushBuffers> {
-    let (pull_buf, pull_buf_lease) =
-        checkout_streaming_chunk_buffer(env, StreamingBufferRole::Pull)?;
-    let (push_buf, push_buf_lease) =
-        match checkout_streaming_chunk_buffer(env, StreamingBufferRole::Push) {
-            Ok(checked_out) => checked_out,
-            Err(err) => {
-                mark_streaming_buffer_reusable(pull_buf_lease);
-                return Err(err);
-            }
-        };
+/// never leaks a leased buffer.
+pub fn checkout_pull_push_buffers(
+    env: &mut jni::Env<'_>,
+    pull_wanted: usize,
+) -> jni::errors::Result<PullPushBuffers> {
+    let pull = checkout_streaming_chunk_buffer(env, StreamingBufferRole::Pull, pull_wanted)?;
+    let push = match checkout_streaming_chunk_buffer(
+        env,
+        StreamingBufferRole::Push,
+        MIN_STREAMING_BUFFER_BYTES,
+    ) {
+        Ok(checked_out) => checked_out,
+        Err(err) => {
+            mark_streaming_buffer_reusable(pull.lease, pull_wanted, None);
+            return Err(err);
+        }
+    };
     Ok(PullPushBuffers {
-        pull_buf,
-        pull_buf_lease,
-        push_buf,
-        push_buf_lease,
+        pull,
+        pull_wanted,
+        push,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::{
+        MIN_STREAMING_BUFFER_BYTES, SHRINK_AFTER_SMALL_DISPATCHES, declared_content_length,
+        next_small_streak, pull_buffer_len,
+    };
+
+    const CHUNK: usize = 256 * 1024;
+
+    fn wire(json: &str) -> Vec<u8> {
+        let mut wire = u32::try_from(json.len()).unwrap().to_be_bytes().to_vec();
+        wire.extend_from_slice(json.as_bytes());
+        wire
+    }
+
+    #[rstest]
+    #[case::java_codec(
+        r#"{"v":1,"method":"POST","path":"/e","headers":{"content-length":"65536"}}"#,
+        Some(65_536)
+    )]
+    #[case::mixed_case(r#"{"headers":{"Content-Length":"12"}}"#, Some(12))]
+    #[case::absent(r#"{"v":1,"method":"POST","path":"/e","headers":{}}"#, None)]
+    #[case::empty_value(r#"{"headers":{"content-length":""}}"#, None)]
+    #[case::not_a_number(r#"{"headers":{"content-length":"12x"}}"#, None)]
+    #[case::truncated(r#"{"headers":{"content-length":"12"#, None)]
+    #[case::overflowing(r#"{"headers":{"content-length":"99999999999999999999999"}}"#, None)]
+    fn content_length_scan(#[case] json: &str, #[case] expected: Option<u64>) {
+        assert_eq!(declared_content_length(&wire(json)), expected);
+    }
+
+    #[rstest]
+    #[case::unknown(None, CHUNK)]
+    #[case::tiny(Some(64), MIN_STREAMING_BUFFER_BYTES)]
+    #[case::exact_power(Some(65_536), 65_536)]
+    #[case::rounds_up(Some(65_537), 131_072)]
+    #[case::at_chunk(Some(262_144), CHUNK)]
+    #[case::above_chunk(Some(10_000_000), CHUNK)]
+    #[case::zero(Some(0), MIN_STREAMING_BUFFER_BYTES)]
+    fn pull_buffer_sizing(#[case] content_length: Option<u64>, #[case] expected: usize) {
+        let json = content_length.map_or_else(
+            || r#"{"headers":{}}"#.to_owned(),
+            |len| format!(r#"{{"headers":{{"content-length":"{len}"}}}}"#),
+        );
+        assert_eq!(pull_buffer_len(&wire(&json), CHUNK), expected);
+    }
+
+    /// A configured chunk below the 16 KiB minimum wins (the clamp's upper
+    /// bound): the array never exceeds the chunk size.
+    #[test]
+    fn pull_buffer_never_exceeds_a_small_chunk() {
+        let json = r#"{"headers":{"content-length":"1000000"}}"#;
+        assert_eq!(pull_buffer_len(&wire(json), 4096), 4096);
+        assert_eq!(pull_buffer_len(&wire(r#"{"headers":{}}"#), 4096), 4096);
+    }
+
+    #[test]
+    fn shrink_streak_counts_only_small_dispatches_above_the_minimum() {
+        // A 256 KiB array used for 100-byte events: counts towards a shrink.
+        assert_eq!(next_small_streak(0, 100, CHUNK), 1);
+        // Needing more than half resets.
+        assert_eq!(next_small_streak(5, CHUNK / 2 + 1, CHUNK), 0);
+        // Exactly half still counts.
+        assert_eq!(next_small_streak(5, CHUNK / 2, CHUNK), 6);
+        // The minimum-size array never shrinks further.
+        assert_eq!(next_small_streak(5, 1, MIN_STREAMING_BUFFER_BYTES), 0);
+        // Saturates instead of wrapping.
+        assert_eq!(next_small_streak(u8::MAX, 1, CHUNK), u8::MAX);
+        let mut streak = 0;
+        for _ in 0..SHRINK_AFTER_SMALL_DISPATCHES {
+            streak = next_small_streak(streak, 100, CHUNK);
+        }
+        assert_eq!(streak, SHRINK_AFTER_SMALL_DISPATCHES);
+    }
 }

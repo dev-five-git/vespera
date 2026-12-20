@@ -17,7 +17,7 @@ pub use operation::{
     OperationRouteConfig, build_operation_from_function, check_declared_success_status,
 };
 pub use path::{extract_path_parameters, normalize_route_path, openapi_path_template};
-pub use result_alias::{expand_return_type_alias, needs_alias_expansion};
+pub use result_alias::{expand_return_type_alias, needs_alias_expansion, with_parse_memo};
 pub use schema::{
     SerdeSide, extract_default, extract_deny_unknown_fields, extract_field_rename_for,
     extract_rename_all, extract_rename_all_for, extract_skip, parse_enum_to_schema,

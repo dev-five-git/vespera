@@ -127,9 +127,12 @@ fn root_declares_bin(root: &Path) -> bool {
         })
 }
 
+/// Names of the inline `mod`s whose braces enclose `line` of `file`, outermost
+/// first; `None` when the file cannot be read or parsed. Read off the module
+/// scope's cached line index (one fallback parse per content version, with real
+/// line positions): every schema of a file asks, once per `vespera!` expansion.
 fn get_inline_modules(file: &Path, line: usize) -> Option<Vec<String>> {
-    let content = crate::schema_macro::file_cache::get_file_content(file)?;
-    inline_modules(&content, line)
+    crate::schema_macro::module_scope::inline_chain_in(file, line)
 }
 
 /// The inline `mod` chain a source identity sits in, outermost first (empty
@@ -195,38 +198,6 @@ fn nested_items<'a>(items: &'a [syn::Item], chain: &[String]) -> Option<&'a [syn
     nested_items(inner, rest)
 }
 
-/// Names of the inline `mod`s whose braces enclose `line`, outermost first.
-///
-/// Parsed with proc-macro2's fallback forced so spans carry real positions
-/// (compiler spans of re-parsed text all point at the call site); the names
-/// are extracted before normal mode is restored.
-fn inline_modules(content: &str, line: usize) -> Option<Vec<String>> {
-    // A counted hold: a nested force of a parallel section stays in place.
-    let _forced = crate::schema_macro::file_cache::force_fallback();
-    let file = syn::parse_file(content).ok()?;
-    Some(nested(&file.items, line))
-}
-
-fn nested(items: &[syn::Item], line: usize) -> Vec<String> {
-    items
-        .iter()
-        .find_map(|item| match item {
-            syn::Item::Mod(syn::ItemMod {
-                ident,
-                content: Some((brace, inner)),
-                ..
-            }) if (brace.span.open().start().line..=brace.span.close().end().line)
-                .contains(&line) =>
-            {
-                let mut chain = vec![syn::ext::IdentExt::unraw(ident).to_string()];
-                chain.extend(nested(inner, line));
-                Some(chain)
-            }
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -244,6 +215,15 @@ mod tests {
     #[case::after_module(8, &[])]
     fn inline_module_chain_by_line(#[case] line: usize, #[case] expected: &[&str]) {
         assert_eq!(inline_modules(SOURCE, line).unwrap(), expected);
+    }
+
+    /// [`get_inline_modules`] of `content` written to a file.
+    fn inline_modules(content: &str, line: usize) -> Option<Vec<String>> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.rs");
+        fs::write(&file, content).unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        get_inline_modules(&file, line)
     }
 
     /// A platform twin pair of one inline module: the active twin's functions
