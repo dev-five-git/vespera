@@ -1,10 +1,11 @@
 //! Unit-test subscriber for the `tracing` diagnostics (tracing builds only).
 //!
-//! The `capture` seams in `cron` and `multipart` record a message just before
-//! the `tracing` event is emitted, so reading only those seams passes even if
-//! the event line is deleted or retargeted.  This installs a process-wide
-//! subscriber that records the events a real subscriber receives (level,
-//! target, message), so the tests assert the event itself.
+//! The `cron` `capture` seam records a message just before the `tracing`
+//! event is emitted, so reading only that seam passes even if the event line
+//! is deleted or retargeted; `multipart` has no capture seam at all.  This
+//! installs a process-wide subscriber that records the events a real
+//! subscriber receives (level, target, message), so the `cron` and
+//! `multipart` tests assert the event itself.
 
 use std::{
     fmt::Debug,

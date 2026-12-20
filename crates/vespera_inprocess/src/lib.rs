@@ -52,8 +52,10 @@
 //!                       no encoding applied)
 //!    ```
 //!
-//!    The failure modes listed above return a valid wire-format response
-//!    so the caller's decoder never has to special-case errors.  A handler
+//!    The non-panic failure modes (listed on [`dispatch_from_bytes`]:
+//!    malformed wire, unknown app, over-cap request, timeout, …) return a
+//!    valid wire-format response so the caller's decoder never has to
+//!    special-case errors.  A handler
 //!    panic becomes a `500` wire only on the JNI and C ABI entry points;
 //!    the Rust `dispatch_*` and `dispatch_*streaming*` functions let it
 //!    unwind to the caller.

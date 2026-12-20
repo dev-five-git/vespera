@@ -7,10 +7,6 @@
 //! cap.  Semantics are unchanged.
 
 use std::cell::Cell;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 use futures_util::FutureExt;
 use jni::EnvUnowned;
@@ -167,8 +163,11 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
 ) -> jlong {
     // Cancellation token of the spawned task; stays 0 on every on-thread path.
     let mut token: u64 = 0;
-    let future_notified = Arc::new(AtomicBool::new(false));
-    let future_notified_body = Arc::clone(&future_notified);
+    // Whether the body completed the future (or threw instead of completing
+    // a null one); read after the guard to decide on the panic fallback.  A
+    // plain local like `token`: it never leaves this thread, and the
+    // closure's `&mut` borrow ends when the guard returns.
+    let mut future_notified = false;
     // The only unrecoverable path is failing to promote the future to a
     // GlobalRef (below): without that ref there is nothing to complete,
     // and a failure there means the JVM is already in trouble.  Every
@@ -191,7 +190,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                 jni::jni_str!("java/lang/IllegalArgumentException"),
                 jni::jni_str!("future must not be null"),
             );
-            future_notified_body.store(true, Ordering::Release);
+            future_notified = true;
             return Ok(());
         }
         // On-thread cold paths (oversized, JNI conversion failure, VM
@@ -204,7 +203,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
         // queueing unbounded tasks (and their request buffers).
         let Some(permit) = try_acquire_async_permit() else {
             complete_on_thread(env, &future_obj, &async_overloaded_wire());
-            future_notified_body.store(true, Ordering::Release);
+            future_notified = true;
             return Ok(());
         };
         let input = match read_request_byte_array(env, &request_bytes) {
@@ -212,7 +211,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             Err(err) => {
                 drop(permit);
                 complete_on_thread(env, &future_obj, &err);
-                future_notified_body.store(true, Ordering::Release);
+                future_notified = true;
                 return Ok(());
             }
         };
@@ -228,7 +227,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                     &future_obj,
                     &vespera_inprocess::error_wire(500, "JNI VM promotion failed"),
                 );
-                future_notified_body.store(true, Ordering::Release);
+                future_notified = true;
                 return Err(e);
             }
         };
@@ -246,7 +245,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                     &future_obj,
                     &vespera_inprocess::error_wire(500, "JNI global ref failed"),
                 );
-                future_notified_body.store(true, Ordering::Release);
+                future_notified = true;
                 return Err(e);
             }
         };
@@ -313,11 +312,11 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             let wire = unscheduled_wire(&scheduled);
             complete_on_thread(env, &future_obj, &wire);
         }
-        future_notified_body.store(true, Ordering::Release);
+        future_notified = true;
 
         Ok(())
     });
-    if panicked && !future_notified.load(Ordering::Acquire) && !future_obj.is_null() {
+    if panicked && !future_notified && !future_obj.is_null() {
         let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
             complete_on_thread(env, &future_obj, &panic_wire());
             Ok(())

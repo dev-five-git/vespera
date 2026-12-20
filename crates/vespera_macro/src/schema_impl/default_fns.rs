@@ -42,7 +42,17 @@ pub(super) fn resolve_default_fn(
     // file is parsed (per field) only when the function lives in an inline
     // module, not for the common top-level case.
     let chain = module_scope::item_module_chain_cached(file_path, struct_name, line)?;
-    if let [owner] = module {
+    // A function the file's text never names is no item of it: the default
+    // functions `schema_type!` emits for its DTO (`default_<len>_<Dto>_<field>`)
+    // exist only in the expansion, so parsing the file for them finds nothing.
+    // A non-ASCII name is always looked up: rustc reads identifiers NFC
+    // normalized, so the text may spell the same name with other code points.
+    let named_in_file = !fn_name.is_ascii()
+        || file_cache::get_file_content(file_path)
+            .is_some_and(|content| content.contains(fn_name.as_str()));
+    if let [owner] = module
+        && named_in_file
+    {
         // `Self::f` / `Type::f`: an associated function of an inherent
         // `impl` in the struct's module.
         let owner = if owner == "Self" { struct_name } else { owner };
@@ -52,7 +62,7 @@ pub(super) fn resolve_default_fn(
             Found::Unique(None) | Found::Missing => {}
         }
     }
-    match in_file(chain.clone(), module, fn_name, file_path) {
+    match in_file(chain.clone(), module, fn_name, file_path, named_in_file) {
         Found::Unique(Some(value)) => Some(value),
         // A platform twin pair of the struct's own module: the module tree
         // would find the same pair again, so it is not searched (the search
@@ -237,8 +247,15 @@ pub(super) fn std_type_default(fn_path: &str, ty: &syn::Type) -> Option<serde_js
 }
 
 /// `fn_name` through `module` (`self` / `super` / child segments) from the
-/// inline `chain` of the struct's file, within that file only.
-fn in_file(mut chain: Vec<String>, module: &[String], fn_name: &str, file_path: &Path) -> Found {
+/// inline `chain` of the struct's file, within that file only. `named_in_file`
+/// is whether the file's text contains `fn_name` at all.
+fn in_file(
+    mut chain: Vec<String>,
+    module: &[String],
+    fn_name: &str,
+    file_path: &Path,
+    named_in_file: bool,
+) -> Found {
     for segment in module {
         match segment.as_str() {
             "self" => {}
@@ -251,8 +268,14 @@ fn in_file(mut chain: Vec<String>, module: &[String], fn_name: &str, file_path: 
         }
     }
     if chain.is_empty() {
-        // The file's top level: the per-file cache holds the unique literal
-        // defaults; any other name is classified from the parsed file.
+        // The file's top level has no item of a name its text lacks. A
+        // non-empty chain is still walked: a platform twin pair of a module on
+        // it is `Ambiguous` whatever the function's name (R65-SM0-2).
+        if !named_in_file {
+            return Found::Missing;
+        }
+        // The per-file cache holds the unique literal defaults; any other
+        // name is classified from the parsed file.
         if let Some(value) = super::cached_default_functions(file_path)
             .and_then(|values| values.get(fn_name).cloned())
         {
@@ -478,7 +501,7 @@ mod tests {
         let file = dir.path().join("broken.rs");
         std::fs::write(&file, "fn ((\n").unwrap();
         crate::schema_macro::file_cache::bump_epoch();
-        let found = in_file(vec!["inner".to_string()], &[], "limit", &file);
+        let found = in_file(vec!["inner".to_string()], &[], "limit", &file, true);
         assert!(matches!(found, Found::Missing));
     }
 

@@ -67,6 +67,8 @@ Output:
 - macOS: `target/release/librust_jni_demo.dylib`
 - Windows: `target/release/rust_jni_demo.dll`
 
+**Release profile.** The demo is a member of vespera's workspace, so it is built with the workspace `[profile.release]` (`lto = "fat"`, `codegen-units = 1`, `strip = "debuginfo"`). A cdylib in your own repository does not inherit it: copy that block into your `Cargo.toml` to get the same codegen. Never set `panic = "abort"` there: a handler panic is turned into a `500` by `catch_unwind` at the JNI boundary, which cannot run without unwinding, so with `abort` any handler panic crashes the JVM (see the bridge README, [Release profile](../../libs/vespera-bridge/README.md#release-profile)).
+
 ### Step 2: Publish the vespera-bridge JAR and Gradle plugin to mavenLocal
 
 The demo dogfoods the bridge and the `kr.devfive.vespera-bridge` Gradle plugin

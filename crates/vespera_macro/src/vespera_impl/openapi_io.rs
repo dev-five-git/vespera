@@ -259,6 +259,52 @@ fn validate_security_without_doc(
     Ok(())
 }
 
+/// The key of an `openapi.json` output in `VesperaCache::openapi_file_fingerprints`.
+fn output_key(openapi_file_name: &str) -> (std::path::PathBuf, String) {
+    let path = resolve_manifest_relative(openapi_file_name);
+    let key = path.to_string_lossy().into_owned();
+    (path, key)
+}
+
+/// The metadata fingerprint of every `openapi.json` output that holds exactly
+/// `pretty` right after a full generation wrote it (unchanged across the read
+/// that compares it, so a concurrent writer's file is never recorded as ours).
+pub(super) fn openapi_output_fingerprints(
+    openapi_file_names: &[String],
+    pretty: Option<&str>,
+) -> HashMap<String, u64> {
+    let Some(pretty) = pretty else {
+        return HashMap::new();
+    };
+    openapi_file_names
+        .iter()
+        .filter_map(|name| {
+            let (path, key) = output_key(name);
+            let before = path_fingerprint(&path)?;
+            (content_unchanged(&path, pretty) && path_fingerprint(&path) == Some(before))
+                .then_some((key, before))
+        })
+        .collect()
+}
+
+/// Whether every `openapi.json` output still has the metadata fingerprint
+/// `stored` recorded for it: then each still holds the cached pretty spec and a
+/// warm hit need not read it (nor the pretty sidecar it would be restored from).
+/// A deleted or edited output (or one without a recorded fingerprint) is not
+/// intact, so the sidecar is read and the output rewritten as before.
+pub(super) fn openapi_outputs_intact(
+    openapi_file_names: &[String],
+    stored: &HashMap<String, u64>,
+) -> bool {
+    !openapi_file_names.is_empty()
+        && openapi_file_names.iter().all(|name| {
+            let (path, key) = output_key(name);
+            stored
+                .get(&key)
+                .is_some_and(|fingerprint| path_fingerprint(&path) == Some(*fingerprint))
+        })
+}
+
 /// Write cached OpenAPI spec to output files if they are stale or missing.
 pub fn ensure_openapi_files_from_cache(
     openapi_file_names: &[String],
@@ -354,6 +400,7 @@ pub(super) struct SidecarSpecs {
 /// next build). A stored fingerprint that still matches accepts the file
 /// without hashing it: the metadata shortcut of `cache::sidecar_matches`, so
 /// content swapped behind an unchanged size and mtime is not detected here.
+#[cfg(test)]
 pub(super) fn load_validated_sidecar_specs(
     tag: &str,
     spec_json_hash: Option<u64>,
@@ -361,6 +408,29 @@ pub(super) fn load_validated_sidecar_specs(
     spec_json_fingerprint: Option<u64>,
     spec_pretty_fingerprint: Option<u64>,
 ) -> Option<SidecarSpecs> {
+    load_validated_sidecar_specs_for(
+        tag,
+        spec_json_hash,
+        spec_pretty_hash,
+        spec_json_fingerprint,
+        spec_pretty_fingerprint,
+        false,
+    )
+}
+
+/// `load_validated_sidecar_specs` (the test-only shorthand with
+/// `outputs_intact` false), told whether every `openapi.json` output still
+/// holds the pretty spec ([`openapi_outputs_intact`]): the pretty sidecar is
+/// then not read (`pretty` is `None`, so nothing is rewritten).
+pub(super) fn load_validated_sidecar_specs_for(
+    tag: &str,
+    spec_json_hash: Option<u64>,
+    spec_pretty_hash: Option<u64>,
+    spec_json_fingerprint: Option<u64>,
+    spec_pretty_fingerprint: Option<u64>,
+    outputs_intact: bool,
+) -> Option<SidecarSpecs> {
+    let spec_pretty_hash = spec_pretty_hash.filter(|_| !outputs_intact);
     // A missing stored fingerprint (mtime unavailable when it was written)
     // is "unknown": the content hash decides, as `path_fingerprint` documents.
     let spec_tokens = match spec_json_hash {
