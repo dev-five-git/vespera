@@ -94,11 +94,33 @@ final class VesperaDirectBufferPool {
      * after an idle streak instead of relying on heap-pressure-driven soft
      * reference clearing to manage off-heap memory.
      */
-    private static final ThreadLocal<ByteBuffer[]> DIRECT_POOL = new ThreadLocal<>();
+    private static final ThreadLocal<ThreadBuffers> THREAD_BUFFERS =
+            ThreadLocal.withInitial(ThreadBuffers::new);
+
+    /**
+     * Everything this class keeps per thread, behind one {@link ThreadLocal}
+     * lookup: the pooled direct buffers and the response-body copy scratch,
+     * with their idle streaks as plain {@code int}s (no boxed
+     * {@code Integer} get/set per request).
+     */
+    private static final class ThreadBuffers {
+        /** Index 0 = request buffer, index 1 = response buffer; {@code null} until first use. */
+        ByteBuffer[] pool;
+        int underRetainStreak;
+        /** {@code null} until first use ({@link #DIRECT_BODY_SCRATCH_INITIAL} bytes). */
+        byte[] bodyScratch;
+        int smallWriteStreak;
+
+        byte[] bodyScratch() {
+            byte[] scratch = bodyScratch;
+            if (scratch == null) {
+                scratch = bodyScratch = new byte[DIRECT_BODY_SCRATCH_INITIAL];
+            }
+            return scratch;
+        }
+    }
 
     private static final int DIRECT_SHRINK_IDLE_DISPATCHES = 8;
-    private static final ThreadLocal<Integer> DIRECT_UNDER_RETAIN_STREAK =
-            ThreadLocal.withInitial(() -> 0);
 
     private enum OversizePolicy { HEAP_FALLBACK, THROW }
 
@@ -253,26 +275,34 @@ final class VesperaDirectBufferPool {
      * a baseline pair when none exists for this thread.
      */
     private static ByteBuffer[] directPool() {
-        ByteBuffer[] pool = DIRECT_POOL.get();
-        if (pool == null) {
-            pool = new ByteBuffer[] {
+        return directBuffers().pool;
+    }
+
+    /** This thread's buffers, with the pooled pair (re)allocated when absent. */
+    private static ThreadBuffers directBuffers() {
+        ThreadBuffers buffers = THREAD_BUFFERS.get();
+        if (buffers.pool == null) {
+            buffers.pool = new ByteBuffer[] {
                     ByteBuffer.allocateDirect(DIRECT_INITIAL_CAPACITY),
                     ByteBuffer.allocateDirect(DIRECT_INITIAL_CAPACITY)};
-            DIRECT_POOL.set(pool);
-            DIRECT_UNDER_RETAIN_STREAK.set(0);
-            return pool;
+            buffers.underRetainStreak = 0;
         }
-        return pool;
+        return buffers;
     }
 
     private static void recordDirectPoolUse(ByteBuffer[] pool, int requestLen, int responseLen) {
+        recordDirectPoolUse(THREAD_BUFFERS.get(), pool, requestLen, responseLen);
+    }
+
+    private static void recordDirectPoolUse(
+            ThreadBuffers buffers, ByteBuffer[] pool, int requestLen, int responseLen) {
         if (requestLen > DIRECT_RETAIN_CAPACITY || responseLen > DIRECT_RETAIN_CAPACITY) {
-            DIRECT_UNDER_RETAIN_STREAK.set(0);
+            buffers.underRetainStreak = 0;
             return;
         }
-        int streak = DIRECT_UNDER_RETAIN_STREAK.get() + 1;
+        int streak = buffers.underRetainStreak + 1;
         if (streak < DIRECT_SHRINK_IDLE_DISPATCHES) {
-            DIRECT_UNDER_RETAIN_STREAK.set(streak);
+            buffers.underRetainStreak = streak;
             return;
         }
         boolean requestGrown = pool[0].capacity() > DIRECT_RETAIN_CAPACITY;
@@ -283,14 +313,11 @@ final class VesperaDirectBufferPool {
         if (responseGrown) {
             pool[1] = ByteBuffer.allocateDirect(DIRECT_INITIAL_CAPACITY);
         }
-        DIRECT_UNDER_RETAIN_STREAK.set(0);
+        buffers.underRetainStreak = 0;
     }
 
     static void clearCurrentThreadBuffers() {
-        DIRECT_POOL.remove();
-        DIRECT_UNDER_RETAIN_STREAK.remove();
-        DIRECT_BODY_SCRATCH.remove();
-        DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK.remove();
+        THREAD_BUFFERS.remove();
     }
 
     // ── DIRECT response-body copy scratch ─────────────────────────────────
@@ -304,64 +331,55 @@ final class VesperaDirectBufferPool {
     private static final int DIRECT_BODY_COPY_CHUNK = 1024 * 1024;
     private static final int DIRECT_BODY_SCRATCH_RETAIN_CAPACITY = 256 * 1024;
     private static final int DIRECT_BODY_SCRATCH_SHRINK_IDLE_WRITES = 8;
-    private static final ThreadLocal<byte[]> DIRECT_BODY_SCRATCH =
-            ThreadLocal.withInitial(() -> new byte[DIRECT_BODY_SCRATCH_INITIAL]);
-    private static final ThreadLocal<Integer> DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK =
-            ThreadLocal.withInitial(VesperaDirectBufferPool::initialSmallWriteStreak);
-
-    static Integer initialSmallWriteStreak() {
-        return 0;
-    }
 
     static void writeDirectBody(ByteBuffer body, OutputStream out) throws IOException {
         int initialRemaining = body.remaining();
+        // One ThreadLocal lookup for the scratch and its idle streak.
+        ThreadBuffers buffers = THREAD_BUFFERS.get();
         try {
-            byte[] scratch = directBodyScratch(Math.min(initialRemaining, DIRECT_BODY_COPY_CHUNK));
+            byte[] scratch = directBodyScratch(buffers, Math.min(initialRemaining, DIRECT_BODY_COPY_CHUNK));
             while (body.hasRemaining()) {
                 int n = Math.min(body.remaining(), scratch.length);
                 body.get(scratch, 0, n);
                 out.write(scratch, 0, n);
             }
         } finally {
-            shrinkDirectBodyScratchIfIdle(initialRemaining);
+            shrinkDirectBodyScratchIfIdle(buffers, initialRemaining);
         }
     }
 
-    private static byte[] directBodyScratch(int required) {
-        byte[] scratch = DIRECT_BODY_SCRATCH.get();
+    private static byte[] directBodyScratch(ThreadBuffers buffers, int required) {
+        byte[] scratch = buffers.bodyScratch();
         if (scratch.length < required) {
             scratch = new byte[Math.min(DIRECT_BODY_COPY_CHUNK, required)];
-            DIRECT_BODY_SCRATCH.set(scratch);
+            buffers.bodyScratch = scratch;
         }
         return scratch;
     }
 
-    private static void shrinkDirectBodyScratchIfIdle(int remainingAfterWrite) {
-        byte[] scratch = DIRECT_BODY_SCRATCH.get();
-        if (scratch.length <= DIRECT_BODY_SCRATCH_RETAIN_CAPACITY) {
-            DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK.set(0);
+    private static void shrinkDirectBodyScratchIfIdle(ThreadBuffers buffers, int remainingAfterWrite) {
+        byte[] scratch = buffers.bodyScratch();
+        if (scratch.length <= DIRECT_BODY_SCRATCH_RETAIN_CAPACITY
+                || remainingAfterWrite > DIRECT_BODY_SCRATCH_RETAIN_CAPACITY) {
+            // Nothing to shrink, or a large write: the idle run (re)starts at 0.
+            buffers.smallWriteStreak = 0;
             return;
         }
-        if (remainingAfterWrite > DIRECT_BODY_SCRATCH_RETAIN_CAPACITY) {
-            DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK.set(0);
-            return;
-        }
-        int streak = DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK.get() + 1;
+        int streak = buffers.smallWriteStreak + 1;
         if (streak >= DIRECT_BODY_SCRATCH_SHRINK_IDLE_WRITES) {
-            DIRECT_BODY_SCRATCH.set(new byte[DIRECT_BODY_SCRATCH_INITIAL]);
-            DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK.set(0);
+            buffers.bodyScratch = new byte[DIRECT_BODY_SCRATCH_INITIAL];
+            buffers.smallWriteStreak = 0;
         } else {
-            DIRECT_BODY_SCRATCH_SMALL_WRITE_STREAK.set(streak);
+            buffers.smallWriteStreak = streak;
         }
     }
 
-
     static int directBodyScratchCapacityForTest() {
-        return DIRECT_BODY_SCRATCH.get().length;
+        return THREAD_BUFFERS.get().bodyScratch().length;
     }
 
     static boolean directPoolPresentForTest() {
-        return DIRECT_POOL.get() != null;
+        return THREAD_BUFFERS.get().pool != null;
     }
 
     static ByteBuffer[] directPoolForTest() {
@@ -418,7 +436,8 @@ final class VesperaDirectBufferPool {
             // is not a streaming fallback.
             return dispatchHeap(wireRequest, heapDispatcher);
         }
-        ByteBuffer[] pool = directPool();
+        ThreadBuffers buffers = directBuffers();
+        ByteBuffer[] pool = buffers.pool;
         if (pool[0].capacity() < wireRequest.length) {
             pool[0] = ByteBuffer.allocateDirect(grownCapacity(wireRequest.length));
         }
@@ -426,7 +445,7 @@ final class VesperaDirectBufferPool {
         in.clear();
         in.put(wireRequest);
 
-        return dispatchViaPool(pool, wireRequest.length, retryOnOverflow);
+        return dispatchViaPool(buffers, pool, wireRequest.length, retryOnOverflow, false);
     }
 
     static ByteBuffer dispatchDirectPooled(
@@ -471,14 +490,15 @@ final class VesperaDirectBufferPool {
                 byte[] wire = VesperaWireCodec.assembleWire(hdr.backingArray(), headerLen, bodyBytes);
                 return dispatchHeap(wire, heapDispatcher);
             }
-            ByteBuffer[] pool = directPool();
+            ThreadBuffers buffers = directBuffers();
+            ByteBuffer[] pool = buffers.pool;
             if (pool[0].capacity() < total) {
                 pool[0] = ByteBuffer.allocateDirect(grownCapacity(total));
             }
             // Consume the reusable header buffer into the pooled direct buffer.
             int written = VesperaWireCodec.assembleInto(hdr.backingArray(), headerLen, bodyBytes, pool[0]);
             requireExpectedWrite(written, total);
-            return dispatchViaPool(pool, total, retryOnOverflow);
+            return dispatchViaPool(buffers, pool, total, retryOnOverflow, false);
         } finally {
             VesperaWireCodec.shrinkHeaderBufferIfOversized(hdr);
         }
@@ -560,13 +580,14 @@ final class VesperaDirectBufferPool {
                 byte[] wire = VesperaWireCodec.assembleWire(hdr.backingArray(), headerLen, bodyBytes);
                 return dispatchHeap(wire, heapDispatcher);
             }
-            ByteBuffer[] pool = directPool();
+            ThreadBuffers buffers = directBuffers();
+            ByteBuffer[] pool = buffers.pool;
             if (pool[0].capacity() < total) {
                 pool[0] = ByteBuffer.allocateDirect(grownCapacity(total));
             }
             int written = VesperaWireCodec.assembleInto(hdr.backingArray(), headerLen, bodyBytes, pool[0]);
             requireExpectedWrite(written, total);
-            return dispatchViaPool(pool, total, retryOnOverflow, keepStash);
+            return dispatchViaPool(buffers, pool, total, retryOnOverflow, keepStash);
         } finally {
             VesperaWireCodec.shrinkHeaderBufferIfOversized(hdr);
         }
@@ -578,14 +599,9 @@ final class VesperaDirectBufferPool {
      * the response-overflow policy (see
      * {@link #dispatchViaPool(ByteBuffer[], int, boolean, DirectDispatcher, DirectStash.Ops, boolean)}).
      */
-    private static ByteBuffer dispatchViaPool(
-            ByteBuffer[] pool, int reqLen, boolean retryOnOverflow) {
-        return dispatchViaPool(pool, reqLen, retryOnOverflow, false);
-    }
-
-    private static ByteBuffer dispatchViaPool(
+    private static ByteBuffer dispatchViaPool(ThreadBuffers buffers,
             ByteBuffer[] pool, int reqLen, boolean retryOnOverflow, boolean keepStash) {
-        return dispatchViaPool(pool, reqLen, retryOnOverflow,
+        return dispatchViaPool(buffers, pool, reqLen, retryOnOverflow,
                 DirectStash::dispatchResumable, DirectStash.NATIVE, keepStash);
     }
 
@@ -616,6 +632,18 @@ final class VesperaDirectBufferPool {
             DirectDispatcher dispatcher,
             DirectStash.Ops stash,
             boolean keepStash) {
+        return dispatchViaPool(THREAD_BUFFERS.get(), pool, reqLen, retryOnOverflow, dispatcher, stash, keepStash);
+    }
+
+    /** {@code buffers}: this thread's state, already looked up by the caller (its idle streak). */
+    private static ByteBuffer dispatchViaPool(
+            ThreadBuffers buffers,
+            ByteBuffer[] pool,
+            int reqLen,
+            boolean retryOnOverflow,
+            DirectDispatcher dispatcher,
+            DirectStash.Ops stash,
+            boolean keepStash) {
         boolean recorded = false;
         try {
             int n = dispatcher.dispatch(pool[0], reqLen, pool[1]);
@@ -630,12 +658,12 @@ final class VesperaDirectBufferPool {
             }
             ByteBuffer view = pool[1].asReadOnlyBuffer();
             view.position(0).limit(n);
-            recordDirectPoolUse(pool, reqLen, n);
+            recordDirectPoolUse(buffers, pool, reqLen, n);
             recorded = true;
             return view;
         } finally {
             if (!recorded) {
-                recordDirectPoolUse(pool, reqLen, 0);
+                recordDirectPoolUse(buffers, pool, reqLen, 0);
             }
         }
     }
