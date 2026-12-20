@@ -80,6 +80,23 @@ pub trait RangeBound: Sized + PartialOrd {
     fn admits_max(bound: f64) -> bool;
 }
 
+/// Record `error` at the path `path` builds: the failure branch of every
+/// rule a `#[derive(Schema)]` `Validate` impl checks.
+///
+/// Out of line and cold, so each emitted rule keeps only its check plus a
+/// call here instead of an inlined path build + `Report::append`; the
+/// generated `validate_into` stays small and its passing path straight.
+/// Non-generic (a `dyn` path builder), so one copy serves every field.
+#[cold]
+#[inline(never)]
+pub fn report_error(
+    report: &mut garde::Report,
+    path: &mut dyn FnMut() -> garde::Path,
+    error: garde::Error,
+) {
+    report.append(path(), error);
+}
+
 /// Cap on the lazy-DFA cache of a `#[schema(pattern = "...")]` regex.
 ///
 /// vespera's own `regex` dependency leaves `perf-dfa` off, so no lazy DFA is

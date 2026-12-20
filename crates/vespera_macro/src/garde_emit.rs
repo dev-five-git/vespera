@@ -336,7 +336,7 @@ fn emit_rule_blocks(
                     (#min, #max),
                 )
             {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
             }
         });
     }
@@ -352,7 +352,7 @@ fn emit_rule_blocks(
                     (#min, #max),
                 )
             {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
             }
         });
     }
@@ -391,7 +391,7 @@ fn emit_rule_blocks(
                     (#min_expr, #max_expr),
                 )
             {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
             }
         };
         // An aliased field's fractional bound saturates into its type's range
@@ -413,7 +413,7 @@ fn emit_rule_blocks(
         let has_fractional = numeric_kind.is_none()
             && (!min_literal && runtime_min.is_some() || !max_literal && runtime_max.is_some());
         let guard = if has_fractional {
-            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_unsatisfiable(__garde_binding, #unreachable_min, #unreachable_max) { __garde_report.append(__garde_path(), __garde_error); } else }
+            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_unsatisfiable(__garde_binding, #unreachable_min, #unreachable_max) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
         } else {
             TokenStream::new()
         };
@@ -421,7 +421,7 @@ fn emit_rule_blocks(
         // false); a float field, or one whose type the macro cannot see
         // through, rejects a non-finite value first.
         let finite = if matches!(numeric_kind, None | Some("f32" | "f64")) {
-            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::non_finite(__garde_binding) { __garde_report.append(__garde_path(), __garde_error); } else }
+            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::non_finite(__garde_binding) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
         } else {
             TokenStream::new()
         };
@@ -478,7 +478,7 @@ fn emit_rule_blocks(
                             (&*#static_ident,),
                         )
                     {
-                        __garde_report.append(__garde_path(), __garde_error);
+                        ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                     }
                 }
             });
@@ -495,7 +495,7 @@ fn emit_rule_blocks(
                         (),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "uri" | "url" => blocks.push(quote! {
@@ -505,7 +505,7 @@ fn emit_rule_blocks(
                         (),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "ipv4" => blocks.push(quote! {
@@ -515,7 +515,7 @@ fn emit_rule_blocks(
                         (::vespera::__validation::garde::rules::ip::IpKind::V4,),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "ipv6" => blocks.push(quote! {
@@ -525,7 +525,7 @@ fn emit_rule_blocks(
                         (::vespera::__validation::garde::rules::ip::IpKind::V6,),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             "ip" => blocks.push(quote! {
@@ -535,7 +535,7 @@ fn emit_rule_blocks(
                         (::vespera::__validation::garde::rules::ip::IpKind::Any,),
                     )
                 {
-                    __garde_report.append(__garde_path(), __garde_error);
+                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
                 }
             }),
             // "uuid" / "date" / "date-time" / "byte" / "binary" /
