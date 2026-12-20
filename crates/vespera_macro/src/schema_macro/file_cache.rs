@@ -327,6 +327,29 @@ pub fn current_epoch() -> u64 {
     FILE_CACHE.with(|cache| cache.borrow().epoch)
 }
 
+/// The process's current directory (empty when unreadable), read once per
+/// epoch: a host may change it between macro invocations (rust-analyzer's
+/// proc-macro server sets it per expansion), never during one, so path keys
+/// of one invocation share one `current_dir` call instead of one each.
+pub fn current_dir() -> std::rc::Rc<Path> {
+    thread_local! {
+        static MEMO: RefCell<Option<(u64, std::rc::Rc<Path>)>> = const { RefCell::new(None) };
+    }
+    let epoch = current_epoch();
+    MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        match memo.as_ref() {
+            Some((at, cwd)) if *at == epoch => std::rc::Rc::clone(cwd),
+            _ => {
+                profile::bump(profile::Counter::CurrentDir);
+                let cwd: std::rc::Rc<Path> = std::env::current_dir().unwrap_or_default().into();
+                *memo = Some((epoch, std::rc::Rc::clone(&cwd)));
+                cwd
+            }
+        }
+    })
+}
+
 /// Fetch the [`FileFingerprint`] (mtime + byte length) for `path`, using the
 /// epoch cache to avoid redundant `fs::metadata` syscalls within a single
 /// macro invocation.

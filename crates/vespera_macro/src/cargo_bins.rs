@@ -17,9 +17,7 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 /// The comparison key of `path`: absolute against the current directory,
 /// folded like [`normalize_path_key`].
 pub fn path_key(path: &Path) -> String {
-    file_cache::profile::bump(file_cache::profile::Counter::CurrentDir);
-    let cwd = std::env::current_dir().unwrap_or_default();
-    normalize_path_key(&path.to_string_lossy(), &cwd)
+    normalize_path_key(&path.to_string_lossy(), &file_cache::current_dir())
 }
 
 /// Whether the `src/bin/` file `file` (`entry`: its `<name>.rs` or `<name>/`

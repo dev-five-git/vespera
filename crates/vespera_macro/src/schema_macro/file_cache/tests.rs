@@ -99,6 +99,23 @@ fn test_print_profile_summary_without_profile_env() {
     print_profile_summary();
 }
 
+/// The current directory is read once per epoch and shared by every path key
+/// of the epoch.
+#[test]
+fn current_dir_is_read_once_per_epoch() {
+    use profile::Counter;
+    bump_epoch();
+    let first = current_dir();
+    let reads = profile::get(Counter::CurrentDir);
+    let second = current_dir();
+    assert!(std::rc::Rc::ptr_eq(&first, &second));
+    assert_eq!(&*first, std::env::current_dir().unwrap().as_path());
+    bump_epoch();
+    assert!(!std::rc::Rc::ptr_eq(&first, &current_dir()));
+    // Other test threads read too: the count only ever grows.
+    assert!(profile::get(Counter::CurrentDir) > reads);
+}
+
 /// `VESPERA_PROFILE=epoch` prints the report at every epoch bump (any other
 /// value only where `vespera!` prints it); the report carries the retained
 /// sizes and the process-wide counters.
