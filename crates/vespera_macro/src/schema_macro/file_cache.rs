@@ -82,6 +82,11 @@ mod derived;
 mod lookups;
 #[cfg(test)]
 pub use derived::derived_computes;
+#[allow(
+    unused_imports,
+    reason = "early cut-off API, adopted by parser::result_alias (PR #910)"
+)]
+pub use derived::derived_cutoff;
 pub use derived::{ForceHold, canonicalize_cached, derived, force_fallback, with_fallback_parse};
 /// Process-global profiling counters (`VESPERA_PROFILE=1`).
 pub mod profile;

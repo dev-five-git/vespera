@@ -124,6 +124,37 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
     Some(value)
 }
 
+/// [`derived`] with EARLY CUT-OFF: the enclosing tracked computation records
+/// the derived VALUE as its input instead of the file's content, so an edit
+/// that leaves the value unchanged (a function body, a comment) does not
+/// invalidate it, while an edit that changes the value does.
+///
+/// Revalidation (once per epoch) derives the value from the current content —
+/// a cache hit after one stat while the content is unchanged, one `compute`
+/// otherwise — and compares it with the value read, by equality (no hash
+/// collision can serve a stale result). The other files `compute` read stay
+/// inputs of the derived value itself, revalidated by that lookup.
+#[allow(
+    dead_code,
+    reason = "early cut-off API, adopted by parser::result_alias (PR #910)"
+)]
+pub fn derived_cutoff<T: PartialEq + 'static>(
+    path: &Path,
+    compute: fn(&str) -> T,
+) -> Option<Rc<T>> {
+    // The content read is replaced by the value: not recorded as such.
+    let value = tracked::untracked(|| derived(path, compute));
+    tracked::record_cutoff(path, TypeId::of::<T>(), || {
+        let path = path.to_path_buf();
+        let read = value.clone();
+        Box::new(move || {
+            let current = tracked::untracked(|| derived(&path, compute));
+            current == read
+        })
+    });
+    value
+}
+
 /// Record that `path`'s `type_id` value was confirmed in `epoch`.
 fn stamp(path: &Path, type_id: TypeId, epoch: u64) {
     DERIVED.with(|cache| {
@@ -353,6 +384,65 @@ mod tests {
         super::super::bump_epoch();
         assert_eq!(derived(&path, |c| Len(c.len())).unwrap().0, 2);
         assert_eq!(validated(&path).len(), 1, "the stale `Other` is dropped");
+    }
+
+    /// The names after `type` in a file (a stand-in for the alias name set).
+    #[derive(PartialEq)]
+    struct TypeNames(Vec<String>);
+
+    fn type_names(content: &str) -> TypeNames {
+        let words: Vec<&str> = content.split_whitespace().collect();
+        TypeNames(
+            words
+                .windows(2)
+                .filter(|pair| pair[0] == "type")
+                .map(|pair| pair[1].to_string())
+                .collect(),
+        )
+    }
+
+    /// Early cut-off: a dependant of a file's derived name set survives an
+    /// edit that leaves the set unchanged (a function body) and is invalidated
+    /// by one that changes it (a new `type` alias); its deps hold the value,
+    /// not the file, and an unreadable file is a value too.
+    #[test]
+    fn cutoff_dependants_follow_the_value_not_the_file() {
+        use super::super::Tracked;
+        let temp = tempfile::TempDir::new().unwrap();
+        let other = temp.path().join("other.rs");
+        let missing = temp.path().join("missing.rs");
+        std::fs::write(&other, "type A = u8;\nfn f() -> u8 { 1 }").unwrap();
+        super::super::bump_epoch();
+        let names = || derived_cutoff(&other, type_names).map(|names| names.0.join(","));
+        let mut memo = Tracked::compute(names);
+        assert_eq!(memo.get().flatten().as_deref(), Some("A"));
+        let (_, deps) = tracked::tracked(|| memo.get());
+        assert_eq!(deps.count(), 1, "one cut-off input, no file fingerprint");
+
+        std::fs::write(&other, "type A = u8;\nfn f() -> u8 { 1 + 22 }").unwrap();
+        super::super::bump_epoch();
+        assert_eq!(
+            memo.get().flatten().as_deref(),
+            Some("A"),
+            "body edit: still valid"
+        );
+        assert!(deps.still_valid());
+
+        std::fs::write(
+            &other,
+            "type A = u8;\ntype Foo = u16;\nfn f() -> u8 { 1 + 22 }",
+        )
+        .unwrap();
+        super::super::bump_epoch();
+        assert_eq!(memo.get(), None, "a new alias invalidates the dependant");
+        assert!(!deps.still_valid());
+
+        let mut absent = Tracked::compute(|| derived_cutoff(&missing, type_names).is_none());
+        super::super::bump_epoch();
+        assert_eq!(absent.get(), Some(true));
+        std::fs::write(&missing, "type B = u8;").unwrap();
+        super::super::bump_epoch();
+        assert_eq!(absent.get(), None, "creating the file changes the value");
     }
 
     #[test]

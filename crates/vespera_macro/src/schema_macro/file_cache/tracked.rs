@@ -40,6 +40,35 @@ enum Dep {
     Dir(Rc<Path>, u64),
     /// The inputs of a [`tracked_group`] computation, as one shared input.
     Group(Rc<Group>),
+    /// A value derived from a file, compared instead of the file (early
+    /// cut-off, see [`super::derived_cutoff`]).
+    Cutoff(Rc<Cutoff>),
+}
+
+/// Run `check` at most once per epoch through `checked` (`(epoch, valid)`),
+/// in a frame of its own (the holder records the shared input itself). Under
+/// rustc a valid input stays valid: nothing it reads can change.
+fn checked_once(checked: &Cell<(u64, bool)>, check: impl FnOnce() -> bool) -> bool {
+    let (epoch, stable) = super::epoch_and_stability();
+    match checked.get() {
+        (at, valid) if at == epoch || (valid && stable) => valid,
+        _ => {
+            let (valid, _) = in_frame(check);
+            checked.set((epoch, valid));
+            valid
+        }
+    }
+}
+
+/// A derived value an enclosing computation depends on: valid while the
+/// value derived from the file's CURRENT content equals the one it read, so an
+/// edit that leaves the value unchanged invalidates nothing. Compared by
+/// equality, not by hash: a collision can never serve a stale result.
+struct Cutoff {
+    path: Rc<Path>,
+    type_key: usize,
+    check: Box<dyn Fn() -> bool>,
+    checked: Cell<(u64, bool)>,
 }
 
 /// The shared inputs of a [`tracked_group`] computation and the result of
@@ -53,18 +82,7 @@ struct Group {
 
 impl Group {
     fn still_valid(&self) -> bool {
-        let (epoch, stable) = super::epoch_and_stability();
-        match self.checked.get() {
-            // Under rustc a valid group stays valid: its inputs cannot change.
-            (at, valid) if at == epoch || (valid && stable) => valid,
-            _ => {
-                // In a frame of its own: the members are inside the group, the
-                // holder records the group itself.
-                let (valid, _) = in_frame(|| self.deps.still_valid());
-                self.checked.set((epoch, valid));
-                valid
-            }
-        }
+        checked_once(&self.checked, || self.deps.still_valid())
     }
 }
 
@@ -76,6 +94,7 @@ impl Dep {
             Self::File(path, _) => (0, path, 0),
             Self::Dir(path, _) => (1, path, 0),
             Self::Group(group) => (2, Path::new(""), Rc::as_ptr(group) as usize),
+            Self::Cutoff(cutoff) => (3, &cutoff.path, cutoff.type_key),
         }
     }
 }
@@ -109,6 +128,11 @@ impl Deps {
             Dep::Dir(path, fingerprint) => super::dir_fingerprint(path) == *fingerprint,
             Dep::Group(group) => {
                 let valid = group.still_valid();
+                record_with(|| dep.clone());
+                valid
+            }
+            Dep::Cutoff(cutoff) => {
+                let valid = checked_once(&cutoff.checked, &cutoff.check);
                 record_with(|| dep.clone());
                 valid
             }
@@ -148,6 +172,29 @@ pub(super) fn record_dir(path: &Path, fingerprint: u64) {
     record_with(|| Dep::Dir(Rc::from(path), fingerprint));
 }
 
+/// Record that the enclosing computation read the `type_id` value derived
+/// from `path`; `check` (built only inside a frame) tells whether the current
+/// content still derives an equal value.
+pub(super) fn record_cutoff(
+    path: &Path,
+    type_id: std::any::TypeId,
+    check: impl FnOnce() -> Box<dyn Fn() -> bool>,
+) {
+    record_with(|| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        type_id.hash(&mut hasher);
+        #[allow(clippy::cast_possible_truncation)]
+        let type_key = hasher.finish() as usize;
+        Dep::Cutoff(Rc::new(Cutoff {
+            path: Rc::from(path),
+            type_key,
+            check: check(),
+            checked: Cell::new((super::current_epoch(), true)),
+        }))
+    });
+}
+
 /// Record the inputs of a cached value served WITHOUT re-reading them (the
 /// epoch fast path, or a revalidated entry): the enclosing computation depends
 /// on them exactly as if it had read them itself (R23-M1). Without this, a
@@ -183,6 +230,12 @@ fn in_frame<T>(compute: impl FnOnce() -> T) -> (T, Vec<Dep>) {
         .unwrap_or_default();
     normalize(&mut deps);
     (value, deps)
+}
+
+/// Run `compute` with its file-cache reads recorded nowhere (the caller
+/// records what it depends on itself).
+pub(super) fn untracked<T>(compute: impl FnOnce() -> T) -> T {
+    in_frame(compute).0
 }
 
 /// Add `deps` to the enclosing computation (it depends on them too).
