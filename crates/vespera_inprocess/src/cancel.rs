@@ -60,8 +60,37 @@ static REGISTRY: [Shard; SHARDS] =
 #[repr(align(128))]
 struct PaddedCounter(AtomicU64);
 
-/// Next token; starts at 1 so `0` can mean "not cancellable" to hosts.
+/// Start of the next unclaimed token block; starts at 1 so `0` can mean "not
+/// cancellable" to hosts.
 static NEXT_TOKEN: PaddedCounter = PaddedCounter(AtomicU64::new(1));
+
+/// Tokens a thread claims from [`NEXT_TOKEN`] at once: one shared RMW per
+/// block instead of one per async dispatch.  Tokens stay unique (blocks never
+/// overlap) and non-zero; a thread's consecutive tokens still fall on
+/// consecutive shards.
+const TOKEN_BLOCK: u64 = 1024;
+
+thread_local! {
+    /// This thread's unused token range `next..end` (empty until its first
+    /// registration).
+    static TOKENS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A fresh, never-before-issued, non-zero token.
+fn next_token() -> u64 {
+    let claim_block = || NEXT_TOKEN.0.fetch_add(TOKEN_BLOCK, Ordering::Relaxed);
+    // `with`, not `try_with`: a `const` `Cell` has no destructor, so it is
+    // reachable for the whole life of the thread.
+    TOKENS.with(|range| {
+        let (mut next, mut end) = range.get();
+        if next == end {
+            next = claim_block();
+            end = next + TOKEN_BLOCK;
+        }
+        range.set((next + 1, end));
+        next
+    })
+}
 
 /// Tokens are unique sequential integers, so they need no real hashing —
 /// one Fibonacci multiply is enough; a trivial hasher also keeps the shard
@@ -134,7 +163,7 @@ impl Drop for Deregister {
 /// Register-then-spawn: the token is live as soon as this returns, so the
 /// host may cancel even before the returned future is first polled.
 pub fn cancellable<F: Future>(future: F) -> (u64, impl Future<Output = Option<F::Output>>) {
-    let token = NEXT_TOKEN.0.fetch_add(1, Ordering::Relaxed);
+    let token = next_token();
     let (tx, mut rx) = oneshot::channel::<Infallible>();
     shard(token).lock().insert(token, tx);
     let guard = Deregister(token);
@@ -313,6 +342,28 @@ mod tests {
             assert!(output == Some(7) || (output.is_none() && won));
             assert!(!registered(token));
         }
+    }
+
+    /// Tokens come from per-thread blocks: unique across threads, never 0,
+    /// consecutive within a thread (so they still spread over the shards),
+    /// and a thread crossing a block boundary claims a fresh block.
+    #[test]
+    fn tokens_are_unique_across_threads_and_blocks() {
+        let per_thread = usize::try_from(TOKEN_BLOCK).unwrap() + 3;
+        let issued: Vec<Vec<u64>> = (0..4)
+            .map(|_| std::thread::spawn(move || (0..per_thread).map(|_| next_token()).collect()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        let mut all: Vec<u64> = issued.iter().flatten().copied().collect();
+        assert!(all.iter().all(|&t| t != 0));
+        for tokens in &issued {
+            assert_eq!(tokens[1], tokens[0] + 1, "consecutive within a block");
+        }
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 4 * per_thread, "no token issued twice");
     }
 
     #[test]
