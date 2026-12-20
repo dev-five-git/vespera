@@ -8,7 +8,6 @@ import java.util.Objects;
 
 import com.devfive.vespera.bridge.VesperaBridge.BufferTooSmallException;
 import com.devfive.vespera.bridge.VesperaBridge.HeaderSource;
-import com.devfive.vespera.bridge.VesperaWireCodec.ExposedByteArrayOutputStream;
 
 /**
  * Per-thread reusable <strong>direct</strong> {@link ByteBuffer} pool
@@ -476,7 +475,7 @@ final class VesperaDirectBufferPool {
         ExposedByteArrayOutputStream hdr =
                 VesperaWireCodec.fillHeaderJson(appName, method, path, query, headers);
         try {
-            int headerLen = hdr.size();
+            int headerLen = hdr.length();
             int total = VesperaWireCodec.wireTotalLength(headerLen, bodyBytes.length);
             if (virtualThreadSupplier.getAsBoolean() || total > DIRECT_MAX_CAPACITY) {
                 if (oversizePolicy() == OversizePolicy.THROW) {
@@ -569,7 +568,7 @@ final class VesperaDirectBufferPool {
         ExposedByteArrayOutputStream hdr =
                 VesperaWireCodec.fillHeaderJson(appName, method, path, query, headers);
         try {
-            int headerLen = hdr.size();
+            int headerLen = hdr.length();
             int total = VesperaWireCodec.wireTotalLength(headerLen, bodyBytes.length);
             if (currentThreadIsVirtual || total > DIRECT_MAX_CAPACITY) {
                 if (oversizePolicy() == OversizePolicy.THROW) {
@@ -605,7 +604,7 @@ final class VesperaDirectBufferPool {
         ExposedByteArrayOutputStream hdr =
                 VesperaWireCodec.fillHeaderJson(appName, method, path, query, headers);
         try {
-            int headerLen = hdr.size();
+            int headerLen = hdr.length();
             int total = VesperaWireCodec.wireTotalLength(headerLen, bodyBytes.length);
             ThreadBuffers buffers = directBuffers();
             ByteBuffer[] pool = buffers.pool;

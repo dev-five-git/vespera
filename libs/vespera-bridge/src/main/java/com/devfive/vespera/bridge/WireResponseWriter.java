@@ -141,11 +141,12 @@ final class WireResponseWriter {
             byte[] wire, int off, int len, HttpHeaders httpHeaders) {
         HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
         acc.status = WireHeaderReader.apply(wire, off, len, acc);
-        for (HeaderPolicy.HeaderPair header : acc.headers) {
-            if (!HeaderPolicy.isHopByHopResponseHeader(header.name())
-                    && !HeaderPolicy.isContentLengthHeader(header.name())
-                    && !HeaderPolicy.isConnectionNominatedHeader(header.name(), acc.connectionTokens)) {
-                httpHeaders.add(header.name(), header.value());
+        for (int i = 0, n = acc.size(); i < n; i++) {
+            String name = acc.name(i);
+            if (!HeaderPolicy.isHopByHopResponseHeader(name)
+                    && !HeaderPolicy.isContentLengthHeader(name)
+                    && !HeaderPolicy.isConnectionNominatedHeader(name, acc.connectionTokens)) {
+                httpHeaders.add(name, acc.value(i));
             }
         }
         return acc;

@@ -51,7 +51,7 @@ final class WireHeaderStringSupport {
         CANONICAL_BY_LEN[11] = new String[] {"retry-after"};
         CANONICAL_BY_LEN[12] = new String[] {"content-type", "x-request-id"};
         CANONICAL_BY_LEN[13] = new String[] {"cache-control", "last-modified", "accept-ranges"};
-        CANONICAL_BY_LEN[14] = new String[] {"content-length"};
+        CANONICAL_BY_LEN[14] = new String[] {WireHeaderStringSupport.CONTENT_LENGTH};
         CANONICAL_BY_LEN[15] = new String[] {"x-frame-options", "referrer-policy"};
         CANONICAL_BY_LEN[16] = new String[] {"content-encoding", "content-language", "www-authenticate"};
         CANONICAL_BY_LEN[19] = new String[] {"content-disposition"};
@@ -69,6 +69,159 @@ final class WireHeaderStringSupport {
     }
 
     private WireHeaderStringSupport() {}
+
+    /** The canonical {@code content-length} key instance (identity-compared by the reader). */
+    static final String CONTENT_LENGTH = "content-length";
+
+    /**
+     * Common response header values by byte length, handed back as one shared
+     * {@code String} instead of a fresh copy per response (row {@code n} holds
+     * only {@code n}-byte values, so a miss costs one array load, or a few
+     * byte compares that usually fail on the first byte).
+     */
+    private static final String[][] COMMON_VALUES_BY_LEN = new String[32][];
+
+    static {
+        String[] common = {
+            "*", "0", "DENY", "gzip", "true", "bytes", "close", "origin", "nosniff",
+            "no-cache", "no-store", "text/html", "text/plain", "SAMEORIGIN", "keep-alive",
+            "no-referrer", "same-origin", "accept-encoding", "application/json",
+            "text/event-stream", "application/x-ndjson", "application/octet-stream",
+            "application/problem+json", "text/html; charset=utf-8", "text/plain; charset=utf-8",
+            "Origin, Accept-Encoding", "application/json; charset=utf-8",
+            "strict-origin-when-cross-origin", "no-cache, no-store", "max-age=0",
+        };
+        for (String value : common) {
+            String[] row = COMMON_VALUES_BY_LEN[value.length()];
+            String[] grown = row == null ? new String[1] : java.util.Arrays.copyOf(row, row.length + 1);
+            grown[grown.length - 1] = value;
+            COMMON_VALUES_BY_LEN[value.length()] = grown;
+        }
+    }
+
+    /** Every common value, for tests (row {@code n} must hold only {@code n}-byte values). */
+    static String[][] commonValuesByLength() {
+        return COMMON_VALUES_BY_LEN;
+    }
+
+    /** The shared instance of the common value in {@code buf[start, start+len)}, else {@code null}. */
+    static String commonValue(byte[] buf, int start, int len) {
+        if (len >= COMMON_VALUES_BY_LEN.length) {
+            return null;
+        }
+        String[] candidates = COMMON_VALUES_BY_LEN[len];
+        if (candidates != null) {
+            for (String candidate : candidates) {
+                if (regionEquals(buf, start, candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** {@link #commonValue(byte[], int, int)} for a {@link ByteBuffer} (absolute reads). */
+    static String commonValue(ByteBuffer buf, int start, int len) {
+        if (len >= COMMON_VALUES_BY_LEN.length) {
+            return null;
+        }
+        String[] candidates = COMMON_VALUES_BY_LEN[len];
+        if (candidates != null) {
+            for (String candidate : candidates) {
+                if (regionEquals(buf, start, candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Parse a {@code Content-Length} field value: optional surrounding
+     * whitespace (space / tab) around 1–18 ASCII digits (so it cannot overflow
+     * a {@code long}). Anything else — signs, lists, empty — returns {@code -1}.
+     */
+    static long parseContentLength(String value) {
+        if (value == null) {
+            return -1;
+        }
+        int start = 0;
+        int end = value.length();
+        while (start < end && isHttpWhitespace(value.charAt(start))) {
+            start++;
+        }
+        while (end > start && isHttpWhitespace(value.charAt(end - 1))) {
+            end--;
+        }
+        if (start == end || end - start > 18) {
+            return -1;
+        }
+        long result = 0;
+        for (int i = start; i < end; i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
+    }
+
+    /**
+     * {@link #parseContentLength(String)} over raw ASCII bytes
+     * {@code buf[start, start+len)} (a JSON string body without escapes), so
+     * the reader parses the value without building a {@code String}.
+     */
+    static long parseContentLength(byte[] buf, int start, int len) {
+        int s = start;
+        int end = start + len;
+        while (s < end && isHttpWhitespace((char) buf[s])) {
+            s++;
+        }
+        while (end > s && isHttpWhitespace((char) buf[end - 1])) {
+            end--;
+        }
+        if (s == end || end - s > 18) {
+            return -1;
+        }
+        long result = 0;
+        for (int i = s; i < end; i++) {
+            int c = buf[i];
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
+    }
+
+    /** {@link #parseContentLength(byte[], int, int)} for a {@link ByteBuffer} (absolute reads). */
+    static long parseContentLength(ByteBuffer buf, int start, int len) {
+        int s = start;
+        int end = start + len;
+        while (s < end && isHttpWhitespace((char) buf.get(s))) {
+            s++;
+        }
+        while (end > s && isHttpWhitespace((char) buf.get(end - 1))) {
+            end--;
+        }
+        if (s == end || end - s > 18) {
+            return -1;
+        }
+        long result = 0;
+        for (int i = s; i < end; i++) {
+            int c = buf.get(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
+    }
+
+    private static boolean isHttpWhitespace(char c) {
+        return c == ' ' || c == '\t';
+    }
 
     static void clearCurrentThreadBuffers() {
         DIRECT_STRING_SCRATCH.remove();

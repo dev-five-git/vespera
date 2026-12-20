@@ -112,12 +112,12 @@ final class ReactiveProxyResponse {
         acc.status = WireHeaderReader.apply(wire, off, len, acc);
         response.setStatusCode(HttpStatusCode.valueOf(acc.status));
         status = acc.status;
-        for (HeaderPolicy.HeaderPair header : acc.headers) {
-            String name = header.name();
+        for (int i = 0, n = acc.size(); i < n; i++) {
+            String name = acc.name(i);
             if (!HeaderPolicy.isHopByHopResponseHeader(name)
                     && !HeaderPolicy.isContentLengthHeader(name)
                     && !HeaderPolicy.isConnectionNominatedHeader(name, acc.connectionTokens)) {
-                addUpstreamHeader(name, header.value());
+                addUpstreamHeader(name, acc.value(i));
             }
         }
         if (acc.panicked) {

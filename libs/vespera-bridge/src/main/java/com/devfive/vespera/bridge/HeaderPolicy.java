@@ -51,15 +51,20 @@ final class HeaderPolicy {
      * form the wire header carries.
      */
     static boolean isHopByHopResponseHeader(String name) {
-        return switch (name.length()) {
-            case 2 -> name.regionMatches(true, 0, "te", 0, 2);
-            case 7 -> name.regionMatches(true, 0, "trailer", 0, 7)
-                    || name.regionMatches(true, 0, "upgrade", 0, 7);
-            case 10 -> name.regionMatches(true, 0, "connection", 0, 10)
-                    || name.regionMatches(true, 0, "keep-alive", 0, 10);
-            case 17 -> name.regionMatches(true, 0, "transfer-encoding", 0, 17);
-            case 18 -> name.regionMatches(true, 0, "proxy-authenticate", 0, 18);
-            case 19 -> name.regionMatches(true, 0, "proxy-authorization", 0, 19);
+        return isHopByHop(name, 0, name.length());
+    }
+
+    /** {@link #isHopByHopResponseHeader} for {@code s[start, end)} (no substring). */
+    private static boolean isHopByHop(String s, int start, int end) {
+        return switch (end - start) {
+            case 2 -> s.regionMatches(true, start, "te", 0, 2);
+            case 7 -> s.regionMatches(true, start, "trailer", 0, 7)
+                    || s.regionMatches(true, start, "upgrade", 0, 7);
+            case 10 -> s.regionMatches(true, start, "connection", 0, 10)
+                    || s.regionMatches(true, start, "keep-alive", 0, 10);
+            case 17 -> s.regionMatches(true, start, "transfer-encoding", 0, 17);
+            case 18 -> s.regionMatches(true, start, "proxy-authenticate", 0, 18);
+            case 19 -> s.regionMatches(true, start, "proxy-authorization", 0, 19);
             default -> false;
         };
     }
@@ -67,11 +72,27 @@ final class HeaderPolicy {
     /**
      * Apply a Rust wire response header to the servlet response, dropping the
      * hop-by-hop / framing headers the proxy owns ({@link #isHopByHopResponseHeader}).
+     * A {@link ProxyServletResponse} adopts the accumulator's arrays as its
+     * record of the headers it wrote (no copy).
      */
     static void addServletResponseHeaders(
             HttpServletResponse response, ResponseHeaderAccumulator headers) {
-        for (HeaderPair header : headers.headers) {
-            addServletResponseHeader(response, header.name, header.value, headers.connectionTokens);
+        int n = headers.count;
+        if (n == 0) {
+            return;
+        }
+        String[] names = headers.names;
+        String[] values = headers.values;
+        if (response instanceof ProxyServletResponse proxied) {
+            proxied.adoptWrittenStorage(names, values);
+        }
+        Set<String> tokens = headers.connectionTokens;
+        for (int i = 0; i < n; i++) {
+            // Both read before addHeader: an adopting wrapper records entry i at
+            // an index <= i of these same arrays.
+            String name = names[i];
+            String value = values[i];
+            addServletResponseHeader(response, name, value, tokens);
         }
     }
 
@@ -88,31 +109,67 @@ final class HeaderPolicy {
         return connectionTokens != null && connectionTokens.contains(canonicalLowerHeaderName(name));
     }
 
-    record HeaderPair(String name, String value) {}
-
-    static final class ResponseHeaderAccumulator
-            implements BiConsumer<String, String>, WireHeaderReader.PanicFlagSink {
-        final List<HeaderPair> headers = new ArrayList<>(8);
+    /**
+     * The Rust response headers of one wire header, as two parallel arrays
+     * ({@link #name(int)} / {@link #value(int)}, {@link #size()} entries) plus
+     * the facts the proxy derives from them. {@code content-length} is not
+     * stored: every consumer drops it (proxy-owned framing), so only its
+     * parsed value is kept ({@link #declaredContentLength()}).
+     */
+    static final class ResponseHeaderAccumulator implements BiConsumer<String, String>,
+            WireHeaderReader.PanicFlagSink, WireHeaderReader.ContentLengthSink {
+        private static final String[] NONE = new String[0];
+        String[] names = NONE;
+        String[] values = NONE;
+        int count;
         Set<String> connectionTokens;
         /** Wire status, filled in by the caller once the header is parsed. */
         int status = 500;
         /** Whether the wire metadata flagged a caught Rust panic. */
         boolean panicked;
+        /** -1 = absent, -2 = present but invalid/conflicting, else the value. */
+        private long declaredContentLength = -1;
 
         @Override
         public void markPanicked() {
             panicked = true;
         }
-        /** -1 = absent, -2 = present but invalid/conflicting, else the value. */
-        private long declaredContentLength = -1;
+
+        int size() {
+            return count;
+        }
+
+        String name(int index) {
+            return names[index];
+        }
+
+        String value(int index) {
+            return values[index];
+        }
 
         @Override
         public void accept(String name, String value) {
-            headers.add(new HeaderPair(name, value));
+            if (isContentLengthHeader(name)) {
+                acceptContentLength(parseContentLength(value));
+                return;
+            }
+            if (count == names.length) {
+                int cap = Math.max(8, count * 2);
+                names = java.util.Arrays.copyOf(names, cap);
+                values = java.util.Arrays.copyOf(values, cap);
+            }
+            names[count] = name;
+            values[count] = value;
+            count++;
             if (name.length() == 10 && name.regionMatches(true, 0, "connection", 0, 10)) {
                 connectionTokens = addConnectionTokens(connectionTokens, value);
-            } else if (isContentLengthHeader(name) && declaredContentLength != -2) {
-                long parsed = parseContentLength(value);
+            }
+        }
+
+        /** A {@code content-length} value, already parsed ({@code -1} when malformed). */
+        @Override
+        public void acceptContentLength(long parsed) {
+            if (declaredContentLength != -2) {
                 declaredContentLength =
                         parsed < 0 || (declaredContentLength >= 0 && declaredContentLength != parsed)
                                 ? -2 : parsed;
@@ -137,23 +194,7 @@ final class HeaderPolicy {
      * {@code long}). Anything else — signs, lists, empty — returns {@code -1}.
      */
     static long parseContentLength(String value) {
-        if (value == null) {
-            return -1;
-        }
-        int start = trimHttpWhitespaceStart(value, 0, value.length());
-        int end = trimHttpWhitespaceEnd(value, start, value.length());
-        if (start == end || end - start > 18) {
-            return -1;
-        }
-        long result = 0;
-        for (int i = start; i < end; i++) {
-            char c = value.charAt(i);
-            if (c < '0' || c > '9') {
-                return -1;
-            }
-            result = result * 10 + (c - '0');
-        }
-        return result;
+        return WireHeaderStringSupport.parseContentLength(value);
     }
 
     /**
@@ -162,7 +203,9 @@ final class HeaderPolicy {
      * non-empty token is kept, however many there are and however long: a
      * capped list would forward the nominated headers past the cap, so the
      * header value itself is the bound (the container limits request headers,
-     * the wire header limit bounds responses).
+     * the wire header limit bounds responses). Tokens naming a hop-by-hop
+     * header are skipped: every caller drops those headers anyway, so
+     * {@code Connection: keep-alive} allocates nothing.
      */
     static Set<String> addConnectionTokens(Set<String> tokens, String value) {
         int start = 0;
@@ -173,11 +216,11 @@ final class HeaderPolicy {
             int end = comma >= 0 ? comma : len;
             int tokenStart = trimHttpWhitespaceStart(value, start, end);
             int tokenEnd = trimHttpWhitespaceEnd(value, tokenStart, end);
-            if (tokenStart < tokenEnd) {
+            if (tokenStart < tokenEnd && !isHopByHop(value, tokenStart, tokenEnd)) {
                 if (result == null) {
                     result = new HashSet<>(4);
                 }
-                result.add(toLowerCaseAscii(value, tokenStart, tokenEnd));
+                result.add(lowerCaseToken(value, tokenStart, tokenEnd));
             }
             if (comma < 0) {
                 break;
@@ -185,6 +228,17 @@ final class HeaderPolicy {
             start = comma + 1;
         }
         return result;
+    }
+
+    /** {@code value[start, end)} lower-cased; {@code value} itself when it is the whole, already lower-case value. */
+    private static String lowerCaseToken(String value, int start, int end) {
+        for (int i = start; i < end; i++) {
+            char c = value.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                return toLowerCaseAscii(value, start, end);
+            }
+        }
+        return start == 0 && end == value.length() ? value : value.substring(start, end);
     }
 
     private static int trimHttpWhitespaceStart(String value, int start, int end) {
@@ -224,63 +278,90 @@ final class HeaderPolicy {
     }
 
     static void forEachRequestHeader(HttpServletRequest request, VesperaBridge.HeaderSink sink) {
+        forEachRequestHeader(request, sink, new String[32]);
+    }
+
+    /**
+     * {@link #forEachRequestHeader(HttpServletRequest, VesperaBridge.HeaderSink)}
+     * recording the names in {@code scratch} (an even-length array of at least
+     * two entries, typically borrowed per thread). Every entry it writes is
+     * nulled again before it returns, so the scratch never keeps request data.
+     * Returns the scratch to keep (a grown copy when the request had more names).
+     *
+     * <p>{@code Connection} is read when its name shows up in the one
+     * enumeration (the names are buffered before anything is emitted), and the
+     * names it nominates are filtered at emit time, so a nominated header is
+     * dropped whether it is listed before or after {@code Connection}.
+     */
+    static String[] forEachRequestHeader(
+            HttpServletRequest request, VesperaBridge.HeaderSink sink, String[] scratch) {
         Enumeration<String> names = request.getHeaderNames();
         // The Servlet spec permits getHeaderNames() to return null when the
         // container disallows header access; treat that as "no headers"
         // rather than letting a NullPointerException turn a recoverable case
         // into an HTTP 500.
         if (names == null) {
-            return;
+            return scratch;
         }
-        Set<String> connectionTokens = requestConnectionTokens(request);
         // One enumeration of getHeaderNames() (Tomcat dedups names
         // case-insensitively on every enumeration, O(n^2)): the forwarded
         // (raw, lower-cased) name pairs are recorded while duplicate
         // lower-cased names are detected, then emitted from the array.
-        String[] pairs = new String[32];
+        String[] pairs = scratch;
         int count = 0;
+        Object connectionTokens = null;
+        boolean connectionRead = false;
         Set<String> overflowSeen = null;
-        while (names.hasMoreElements()) {
-            String name = names.nextElement();
-            String lowerName = canonicalLowerHeaderName(name);
-            // Hop-by-hop classification is direction-agnostic (RFC 9110 7.6.1),
-            // so the request filter reuses the response predicate directly. The
-            // response-only content-length rule is a separate check applied at
-            // addServletResponseHeader, not part of this predicate.
-            if (isHopByHopResponseHeader(lowerName)
-                    || isConnectionNominatedHeader(lowerName, connectionTokens)) {
-                continue;
-            }
-            if (count < DUPLICATE_SCAN_LIMIT) {
-                for (int i = 1; i < 2 * count; i += 2) {
-                    if (lowerName.equals(pairs[i])) {
-                        forEachMergedRequestHeader(request, sink, connectionTokens,
-                                pairs, count, name, names);
-                        return;
+        try {
+            while (names.hasMoreElements()) {
+                String name = names.nextElement();
+                String lowerName = canonicalLowerHeaderName(name);
+                // Hop-by-hop classification is direction-agnostic (RFC 9110
+                // 7.6.1), so the request filter reuses the response predicate.
+                if (isHopByHopResponseHeader(lowerName)) {
+                    if (!connectionRead && lowerName.equals("connection")) {
+                        connectionRead = true;
+                        connectionTokens = requestConnectionTokens(request);
                     }
+                    continue;
                 }
-            } else {
-                if (overflowSeen == null) {
-                    overflowSeen = new HashSet<>(2 * count);
+                if (count < DUPLICATE_SCAN_LIMIT) {
                     for (int i = 1; i < 2 * count; i += 2) {
-                        overflowSeen.add(pairs[i]);
+                        if (lowerName.equals(pairs[i])) {
+                            forEachMergedRequestHeader(request, sink, pairs, count, name, names,
+                                    connectionRead, connectionTokens);
+                            return pairs;
+                        }
+                    }
+                } else {
+                    if (overflowSeen == null) {
+                        overflowSeen = new HashSet<>(2 * count);
+                        for (int i = 1; i < 2 * count; i += 2) {
+                            overflowSeen.add(pairs[i]);
+                        }
+                    }
+                    if (!overflowSeen.add(lowerName)) {
+                        forEachMergedRequestHeader(request, sink, pairs, count, name, names,
+                                connectionRead, connectionTokens);
+                        return pairs;
                     }
                 }
-                if (!overflowSeen.add(lowerName)) {
-                    forEachMergedRequestHeader(request, sink, connectionTokens,
-                            pairs, count, name, names);
-                    return;
+                if (2 * count + 2 > pairs.length) {
+                    pairs = java.util.Arrays.copyOf(pairs, Math.max(4, pairs.length * 2));
+                }
+                pairs[2 * count] = name;
+                pairs[2 * count + 1] = lowerName;
+                count++;
+            }
+            for (int i = 0; i < count; i++) {
+                String lowerName = pairs[2 * i + 1];
+                if (!isNominated(connectionTokens, lowerName)) {
+                    sink.put(lowerName, joinHeaderValues(pairs[2 * i], request));
                 }
             }
-            if (2 * count + 2 > pairs.length) {
-                pairs = java.util.Arrays.copyOf(pairs, pairs.length * 2);
-            }
-            pairs[2 * count] = name;
-            pairs[2 * count + 1] = lowerName;
-            count++;
-        }
-        for (int i = 0; i < count; i++) {
-            sink.put(pairs[2 * i + 1], joinHeaderValues(pairs[2 * i], request));
+            return pairs;
+        } finally {
+            java.util.Arrays.fill(pairs, 0, 2 * count, null);
         }
     }
 
@@ -296,8 +377,9 @@ final class HeaderPolicy {
      * used to drop every request header, not only the duplicated one.
      */
     private static void forEachMergedRequestHeader(
-            HttpServletRequest request, VesperaBridge.HeaderSink sink, Set<String> connectionTokens,
-            String[] pairs, int count, String current, Enumeration<String> rest) {
+            HttpServletRequest request, VesperaBridge.HeaderSink sink,
+            String[] pairs, int count, String current, Enumeration<String> rest,
+            boolean connectionRead, Object knownConnectionTokens) {
         Map<String, String> merged = new LinkedHashMap<>(32);
         // What getHeaders returned for the first spelling of each lower-cased
         // name, and every raw name already read. A spec-conforming container
@@ -319,10 +401,20 @@ final class HeaderPolicy {
         while (rest.hasMoreElements()) {
             allNames.add(rest.nextElement());
         }
+        // A Connection listed before the duplicate was already read (and is
+        // not in pairs: hop-by-hop names are never recorded); else look for
+        // it among the names read since.
+        Object connectionTokens = knownConnectionTokens;
+        for (int i = count; !connectionRead && i < allNames.size(); i++) {
+            if (canonicalLowerHeaderName(allNames.get(i)).equals("connection")) {
+                connectionTokens = requestConnectionTokens(request);
+                break;
+            }
+        }
         for (String name : allNames) {
             String lowerName = canonicalLowerHeaderName(name);
             if (!isHopByHopResponseHeader(lowerName)
-                    && !isConnectionNominatedHeader(lowerName, connectionTokens)
+                    && !isNominated(connectionTokens, lowerName)
                     && readRawNames.add(name)) {
                 String value = joinHeaderValues(name, request);
                 String first = firstAnswer.putIfAbsent(lowerName, value);
@@ -335,16 +427,74 @@ final class HeaderPolicy {
         merged.forEach(sink::put);
     }
 
-    private static Set<String> requestConnectionTokens(HttpServletRequest request) {
+    /**
+     * The names the request's {@code Connection} values nominate, as
+     * {@code null} (none), one {@link String}, or a {@link Set}: what
+     * {@link #addConnectionTokens} collects, minus the tokens that name
+     * hop-by-hop headers (dropped anyway). {@code Connection: keep-alive} /
+     * {@code close}-free requests therefore allocate nothing.
+     */
+    private static Object requestConnectionTokens(HttpServletRequest request) {
         Enumeration<String> values = request.getHeaders("Connection");
-        Set<String> tokens = null;
         if (values == null) {
             return null;
         }
+        Object tokens = null;
         while (values.hasMoreElements()) {
-            tokens = addConnectionTokens(tokens, values.nextElement());
+            String value = values.nextElement();
+            if (value != null) {
+                tokens = addRequestTokens(tokens, value);
+            }
         }
         return tokens;
+    }
+
+    /** Whether {@code lowerName} is among {@code tokens} ({@code null} / {@link String} / {@link Set}). */
+    static boolean isNominated(Object tokens, String lowerName) {
+        if (tokens == null) {
+            return false;
+        }
+        if (tokens instanceof String single) {
+            return single.equals(lowerName);
+        }
+        @SuppressWarnings("unchecked")
+        Set<String> set = (Set<String>) tokens;
+        return set.contains(lowerName);
+    }
+
+    /** Adds the forwardable names {@code value} nominates to {@code tokens} (see {@link #requestConnectionTokens}). */
+    private static Object addRequestTokens(Object tokens, String value) {
+        int start = 0;
+        int len = value.length();
+        Object result = tokens;
+        while (start < len) {
+            int comma = value.indexOf(',', start);
+            int end = comma >= 0 ? comma : len;
+            int tokenStart = trimHttpWhitespaceStart(value, start, end);
+            int tokenEnd = trimHttpWhitespaceEnd(value, tokenStart, end);
+            if (tokenStart < tokenEnd && !isHopByHop(value, tokenStart, tokenEnd)) {
+                String token = lowerCaseToken(value, tokenStart, tokenEnd);
+                if (result == null) {
+                    result = token;
+                } else if (result instanceof String single) {
+                    if (!single.equals(token)) {
+                        Set<String> set = new HashSet<>(4);
+                        set.add(single);
+                        set.add(token);
+                        result = set;
+                    }
+                } else {
+                    @SuppressWarnings("unchecked")
+                    Set<String> set = (Set<String>) result;
+                    set.add(token);
+                }
+            }
+            if (comma < 0) {
+                break;
+            }
+            start = comma + 1;
+        }
+        return result;
     }
 
     /**

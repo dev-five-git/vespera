@@ -195,8 +195,22 @@ public final class ProxyPathBench {
             names = new String[headers.length];
             for (int i = 0; i < headers.length; i++) {
                 names[i] = headers[i][0];
-                values.put(headers[i][0].toLowerCase(Locale.ROOT), new String[] {headers[i][1]});
+                String[] value = {headers[i][1]};
+                values.put(headers[i][0], value);
+                values.put(headers[i][0].toLowerCase(Locale.ROOT), value);
+                // "Connection" is looked up by that literal spelling.
+                values.put(capitalized(headers[i][0]), value);
             }
+        }
+
+        private static String capitalized(String name) {
+            StringBuilder sb = new StringBuilder(name.toLowerCase(Locale.ROOT));
+            for (int i = 0; i < sb.length(); i++) {
+                if (i == 0 || sb.charAt(i - 1) == '-') {
+                    sb.setCharAt(i, Character.toUpperCase(sb.charAt(i)));
+                }
+            }
+            return sb.toString();
         }
 
         private String[] lookup(String name) {

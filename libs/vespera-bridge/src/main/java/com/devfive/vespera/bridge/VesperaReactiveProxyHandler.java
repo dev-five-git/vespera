@@ -849,9 +849,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         void onHeader(HeaderPolicy.ResponseHeaderAccumulator acc, String method) {
             super.onHeader(acc, method);
             this.acc = acc;
-            for (HeaderPolicy.HeaderPair header : acc.headers) {
-                if (header.name().equalsIgnoreCase(HttpHeaders.CONTENT_TYPE)
-                        && SmartDispatchModeResolver.isStreamingMediaType(header.value())) {
+            for (int i = 0, n = acc.size(); i < n; i++) {
+                if (acc.name(i).equalsIgnoreCase(HttpHeaders.CONTENT_TYPE)
+                        && SmartDispatchModeResolver.isStreamingMediaType(acc.value(i))) {
                     // A stream: hold like the explicit BodyGate (nothing is held yet).
                     streamType = true;
                     limit = STREAM_CHUNK_BYTES;

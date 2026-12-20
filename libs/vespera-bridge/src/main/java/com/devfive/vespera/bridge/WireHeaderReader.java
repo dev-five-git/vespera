@@ -122,13 +122,15 @@ final class WireHeaderReader {
                         // the per-request DIRECT/streaming apply() no longer
                         // allocates a fresh key String for each header.
                         while ((k = r.nextKeyCanonical()) != null) {
+                            boolean contentLength = k == WireHeaderStringSupport.CONTENT_LENGTH
+                                    && headerSink instanceof ContentLengthSink;
                             if (r.isArrayStart()) {
                                 r.beginArray();
                                 while (r.hasNextElement()) {
-                                    headerSink.accept(k, r.readString());
+                                    r.deliver(k, contentLength, headerSink);
                                 }
                             } else {
-                                headerSink.accept(k, r.readString());
+                                r.deliver(k, contentLength, headerSink);
                             }
                         }
                     } else {
@@ -163,6 +165,47 @@ final class WireHeaderReader {
     interface PanicFlagSink {
         void markPanicked();
     }
+
+    /**
+     * A header sink that takes {@code content-length} values already parsed
+     * ({@link WireHeaderStringSupport#parseContentLength(String)} semantics,
+     * {@code -1} when malformed) instead of as a {@code String} it would only
+     * parse and drop.
+     */
+    interface ContentLengthSink {
+        void acceptContentLength(long parsed);
+    }
+
+    /** Hand the next header value of {@code key} to {@code sink}. */
+    private void deliver(String key, boolean contentLength, BiConsumer<String, String> sink) {
+        if (contentLength) {
+            ((ContentLengthSink) sink).acceptContentLength(readContentLength());
+        } else {
+            sink.accept(key, readString());
+        }
+    }
+
+    /**
+     * Parse a {@code content-length} string value straight from the bytes when
+     * it is a plain ASCII run (always, for what Rust emits); an escaped one is
+     * decoded first.
+     */
+    private long readContentLength() {
+        skipWs();
+        if (cur() != '"') {
+            throw err("expected string");
+        }
+        int simpleLen = simpleAsciiRun(pos + 1);
+        if (simpleLen < 0) {
+            return WireHeaderStringSupport.parseContentLength(readString());
+        }
+        int start = pos + 1;
+        pos = start + simpleLen + 1;
+        return array != null
+                ? WireHeaderStringSupport.parseContentLength(array, start, simpleLen)
+                : WireHeaderStringSupport.parseContentLength(buf, start, simpleLen);
+    }
+
 
     /**
      * Scan the metadata value for {@code "panicked":"true"} without
@@ -328,41 +371,28 @@ final class WireHeaderReader {
     /**
      * Well-known response wire keys, kept as shared (interned string-literal)
      * instances so the per-response header / metadata / validation maps reuse
-     * one canonical key String instead of allocating a fresh one each call —
-     * the allocation Jackson's symbol table used to elide.  Plain ASCII by
-     * construction (HTTP field names + the fixed metadata / validation keys).
+     * one canonical key String instead of allocating a fresh one each call.
+     * Plain ASCII by construction (HTTP field names + the fixed metadata /
+     * validation keys).
      *
-     * <p>If the upcoming quoted member key is a plain-ASCII canonical-key entry,
-     * consume it (key + closing quote) and return the shared instance;
-     * otherwise leave {@code pos} untouched and return {@code null} so the
-     * caller falls back to {@link #readString()} — escaped / non-ASCII /
-     * unknown keys still allocate exactly as before.
+     * <p>If the upcoming quoted member key is a plain-ASCII run, consume it
+     * (key + closing quote) and return the shared canonical instance, or a
+     * new String built from that same scan; otherwise (an escape or a byte
+     * {@code >= 0x80}) leave {@code pos} untouched and return {@code null}
+     * so the caller falls back to {@link #readString()}.
      */
-    private String peekCanonicalKey() {
+    private String peekSimpleKey() {
         if (cur() != '"') {
             return null;
         }
-        int p = pos + 1;
-        int start = p;
-        while (p < end) {
-            int b = byteAt(p);
-            if (b == '"') {
-                break;
-            }
-            if (b == '\\' || b >= 0x80) {
-                return null;
-            }
-            p++;
-        }
-        if (p >= end) {
+        int start = pos + 1;
+        int len = simpleAsciiRun(start);
+        if (len < 0) {
             return null;
         }
-        String canon = canonicalKey(start, p - start);
-        if (canon != null) {
-            pos = p + 1;
-            return canon;
-        }
-        return null;
+        String canon = canonicalKey(start, len);
+        pos = start + len + 1;
+        return canon != null ? canon : readAsciiString(start, len);
     }
 
     /**
@@ -383,8 +413,8 @@ final class WireHeaderReader {
             pos++;
             return null;
         }
-        String canon = peekCanonicalKey();
-        String key = (canon != null) ? canon : readString();
+        String simple = peekSimpleKey();
+        String key = simple != null ? simple : readString();
         expect(':');
         return key;
     }
@@ -541,23 +571,23 @@ final class WireHeaderReader {
         pos++;
         // Fast path: a plain run of ASCII bytes (no escape, no byte
         // >= 0x80) — the overwhelmingly common shape for header names /
-        // values — is built in one bulk copy + String construction,
-        // skipping both the StringBuilder and the per-char escape / UTF-8
-        // decode loop below.
-        int simpleLen = simpleAsciiRun();
-        if (simpleLen >= 0) {
-            // `readAsciiString` already branches on `buf.hasArray()` itself:
-            // heap-backed buffers (SYNC / streaming / async, ByteBuffer.wrap)
-            // build the String straight from the backing array (one copy, no
-            // intermediate byte[]), while direct buffers (the DIRECT dispatch
-            // path) fall back to a pooled-scratch bulk-get — so this single
-            // call is already optimal for both buffer kinds. The previous outer
-            // `if (buf.hasArray()) ... else ...` invoked the identical call in
-            // both arms (dead branch); collapsed here.
-            String s = readAsciiString(pos, simpleLen);
-            pos += simpleLen + 1; // consume the run + the closing quote
-            return s;
+        // values — is one shared common value or one bulk String
+        // construction, skipping the escape / UTF-8 decoder (kept in
+        // readStringSlow so this method stays small enough to inline).
+        int simpleLen = simpleAsciiRun(pos);
+        if (simpleLen < 0) {
+            return readStringSlow();
         }
+        String common = array != null
+                ? WireHeaderStringSupport.commonValue(array, pos, simpleLen)
+                : WireHeaderStringSupport.commonValue(buf, pos, simpleLen);
+        String s = common != null ? common : readAsciiString(pos, simpleLen);
+        pos += simpleLen + 1; // consume the run + the closing quote
+        return s;
+    }
+
+    /** The escape / UTF-8 decoding path of {@link #readString()} ({@code pos} just past the opening quote). */
+    private String readStringSlow() {
         StringBuilder sb = new StringBuilder(Math.min(end - pos, 256));
         while (pos < end) {
             int b = byteAt(pos++);
@@ -725,17 +755,29 @@ final class WireHeaderReader {
      * return its byte length; otherwise {@code -1}, so the caller falls
      * back to the full escape / UTF-8 decoder.  Does not move {@code pos}.
      */
-    private int simpleAsciiRun() {
-        int p = pos;
-        while (p < end) {
-            int b = byteAt(p);
+    private int simpleAsciiRun(int from) {
+        byte[] a = array;
+        if (a != null) {
+            for (int p = from; p < end; p++) {
+                int b = a[p];
+                if (b == '"') {
+                    return p - from;
+                }
+                // Negative = a byte >= 0x80.
+                if (b == '\\' || b < 0) {
+                    return -1;
+                }
+            }
+            return -1;
+        }
+        for (int p = from; p < end; p++) {
+            int b = buf.get(p) & 0xFF;
             if (b == '"') {
-                return p - pos;
+                return p - from;
             }
             if (b == '\\' || b >= 0x80) {
                 return -1;
             }
-            p++;
         }
         return -1;
     }

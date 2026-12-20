@@ -40,17 +40,26 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     private boolean defaultApplied;
     private boolean upstreamRequestId;
     private boolean panicked;
-    /** Headers the proxy wrote, as alternating name / value entries. Lazily created. */
-    private List<String> written;
+    /**
+     * Headers the proxy wrote: {@code writtenNames[i]} / {@code writtenValues[i]}
+     * for {@code i < writtenCount}. Lazily created, or adopted from the
+     * response-header accumulator ({@link #adoptWrittenStorage}) so the Rust
+     * headers are not copied a second time.
+     */
+    private String[] writtenNames;
+    private String[] writtenValues;
+    private int writtenCount;
     /**
      * Values of filter-set {@code Access-Control-*} headers a Rust value
      * replaced ({@code cors=rust}), restored by {@link #resetProxyOutput()}.
      * Lazily created.
      */
     private Map<String, List<String>> replacedCors;
-    /** Guards {@link #asyncClosed} against the ASYNC executor's header writes. */
-    private final Object asyncLock = new Object();
-    /** Set once the ASYNC request ended (timeout, error, completion). */
+    /**
+     * Set once the ASYNC request ended (timeout, error, completion). Guarded by
+     * this wrapper's own monitor (it is created per request by the proxy and
+     * nothing else locks it), against the ASYNC executor's header writes.
+     */
     private boolean asyncClosed;
 
     /**
@@ -195,7 +204,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         if (cors == null) {
             return entityHeaders;
         }
-        synchronized (asyncLock) {
+        synchronized (this) {
             if (asyncClosed) {
                 return entityHeaders;
             }
@@ -234,7 +243,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      * alone.  Waits for a de-duplication already in progress.
      */
     void closeAsync() {
-        synchronized (asyncLock) {
+        synchronized (this) {
             asyncClosed = true;
         }
     }
@@ -244,23 +253,39 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
                 && super.containsHeader(name);
     }
 
+    /**
+     * Use {@code names} / {@code values} as the record of written headers,
+     * when nothing is recorded yet. The caller then replays their entries
+     * in order through {@link #addHeader}: each replayed entry is recorded at
+     * an index no greater than its own, so it only ever overwrites entries the
+     * caller already read. The arrays then belong to this response.
+     */
+    void adoptWrittenStorage(String[] names, String[] values) {
+        if (writtenCount == 0 && names.length > 0) {
+            writtenNames = names;
+            writtenValues = values;
+        }
+    }
+
     private void remember(String name, String value) {
         if (name == null) {
             return;
         }
-        if (written == null) {
-            written = new ArrayList<>(16);
+        if (writtenNames == null) {
+            writtenNames = new String[8];
+            writtenValues = new String[8];
+        } else if (writtenCount == writtenNames.length) {
+            writtenNames = java.util.Arrays.copyOf(writtenNames, writtenCount * 2);
+            writtenValues = java.util.Arrays.copyOf(writtenValues, writtenCount * 2);
         }
-        written.add(name);
-        written.add(value);
+        writtenNames[writtenCount] = name;
+        writtenValues[writtenCount] = value;
+        writtenCount++;
     }
 
     private boolean wrote(String name) {
-        if (written == null) {
-            return false;
-        }
-        for (int i = 0, n = written.size(); i < n; i += 2) {
-            if (written.get(i).equalsIgnoreCase(name)) {
+        for (int i = 0; i < writtenCount; i++) {
+            if (writtenNames[i].equalsIgnoreCase(name)) {
                 return true;
             }
         }
@@ -283,7 +308,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      * request-id echo is re-applied.
      */
     void resetProxyOutput() {
-        if (written == null && !upstreamRequestId) {
+        if (writtenCount == 0 && !upstreamRequestId) {
             resetBuffer();
             return;
         }
@@ -296,11 +321,11 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
             }
             Collection<String> current = getHeaders(name);
             List<String> values = current == null ? new ArrayList<>() : new ArrayList<>(current);
-            if (written != null) {
+            if (writtenCount != 0) {
                 // Drop one occurrence per value the proxy wrote under this name.
-                for (int i = 0, n = written.size(); i < n; i += 2) {
-                    if (written.get(i).equalsIgnoreCase(name)) {
-                        values.remove(written.get(i + 1));
+                for (int i = 0; i < writtenCount; i++) {
+                    if (writtenNames[i].equalsIgnoreCase(name)) {
+                        values.remove(writtenValues[i]);
                     }
                 }
             }
@@ -334,7 +359,9 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     @Override
     public void reset() {
         super.reset();
-        written = null;
+        writtenNames = null;
+        writtenValues = null;
+        writtenCount = 0;
         replacedCors = null;
         upstreamRequestId = false;
         if (defaultApplied) {
