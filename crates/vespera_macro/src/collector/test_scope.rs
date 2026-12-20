@@ -30,8 +30,10 @@ use syn::{Item, punctuated::Punctuated};
 use super::module_scope::{cfg_predicates, sibling_rs_file};
 use crate::{metadata::CollectedMetadata, schema_macro::file_cache};
 
-mod path_tree;
+pub(super) mod path_tree;
 mod path_variants;
+
+pub use super::file_facts::{FnDefinition, fn_definitions};
 
 /// Whether the `#[cfg(..)]` predicate `predicate` (token text) can only hold
 /// in a `cfg(test)` build.
@@ -145,8 +147,8 @@ pub struct TestScope {
     /// Canonical `<manifest>/src`, the fallback for a file whose logical
     /// path does not lie under `src_dir` (a different spelling of it).
     canonical_src_dir: Option<PathBuf>,
-    /// Declaring file → its test-gated `mod` declarations.
-    gated_mods: HashMap<PathBuf, std::rc::Rc<GatedMods>>,
+    /// Declaring file → its facts (test-gated `mod` declarations).
+    gated_mods: HashMap<PathBuf, std::rc::Rc<super::file_facts::FileFacts>>,
     /// The files the `#[path]` modules of `src/` name, found by one scan of
     /// the crate (`None` until a file needs it).
     path_targets: Option<PathTargets>,
@@ -211,7 +213,7 @@ impl TestScope {
             return false;
         };
         // The file's own inner `#![cfg(test)]` gates it in every declaration.
-        if self.gated_mods_of(file).inner_test_only {
+        if self.gated_mods_of(file).gated.inner_test_only {
             return true;
         }
         let mut parent = src_dir.clone();
@@ -222,6 +224,7 @@ impl TestScope {
             for declarer in &declarers {
                 let mods = self.gated_mods_of(declarer);
                 gated_here |= mods
+                    .gated
                     .chains
                     .iter()
                     .any(|gated| chain_starts_with(rest, gated));
@@ -327,6 +330,7 @@ impl TestScope {
             for declarer in &declarers {
                 let open = self
                     .gated_mods_of(declarer)
+                    .gated
                     .open_chains
                     .iter()
                     .any(|open| chain_is(rest, open));
@@ -351,11 +355,13 @@ impl TestScope {
                 .map(path_tree::path_declarations)
                 .unwrap_or_default();
             let mut targets = PathTargets::default();
-            for decl in decls {
+            for decl in decls.iter() {
                 if decl.gated {
-                    targets.gated.push(decl.target);
+                    targets.gated.push(decl.target.clone());
                 } else {
-                    targets.open.push((decl.declarer, decl.target));
+                    targets
+                        .open
+                        .push((decl.declarer.clone(), decl.target.clone()));
                 }
             }
             self.path_targets = Some(targets);
@@ -363,28 +369,15 @@ impl TestScope {
         self.path_targets.get_or_insert_with(PathTargets::default)
     }
 
-    /// A declarer's test-gated `mod`s, kept while the declarer is unchanged.
-    fn gated_mods_of(&mut self, declarer: &Path) -> std::rc::Rc<GatedMods> {
+    /// A declarer's facts (its test-gated `mod`s in `gated`), kept while the
+    /// declarer is unchanged. Every declarer's `mod`s load their files in some
+    /// build (ungated ones in every build), whatever cfg text the file holds,
+    /// so each file that declares any `mod` is read.
+    fn gated_mods_of(&mut self, declarer: &Path) -> std::rc::Rc<super::file_facts::FileFacts> {
         if let Some(gated) = self.gated_mods.get(declarer) {
             return gated.clone();
         }
-        let gated = file_cache::derived(declarer, |content| {
-            let mut gated = GatedMods::default();
-            // Every declarer's `mod`s load their files in some build (ungated
-            // ones in every build), whatever cfg text the file holds, so each
-            // file that declares any `mod` is read.
-            if (content.contains("mod") || content.contains("cfg"))
-                && let Ok(ast) = syn::parse_file(content)
-            {
-                // The inner `#![cfg(..)]` gates every `mod` the file declares,
-                // as an outer `cfg` on each would (`module_tree::declared_mods`).
-                let inner = attrs_test_only(&ast.attrs);
-                gated.inner_test_only = inner;
-                gated_mod_paths(&ast.items, "", inner, &mut gated);
-            }
-            gated
-        })
-        .unwrap_or_default();
+        let gated = super::file_facts::of(declarer).unwrap_or_default();
         self.gated_mods
             .insert(declarer.to_path_buf(), gated.clone());
         gated
@@ -394,14 +387,16 @@ impl TestScope {
 /// A declarer's `mod`s loaded by their own name: the `::`-joined chain paths
 /// (relative to the declarer: `b` for `#[cfg(test)] mod b;`, `a::b` inside an
 /// inline `mod a { .. }`), split by whether a test-only `cfg` gates them. A
-/// `#[path]` module is not here: `path_tree` resolves its file.
+/// `#[path]` module is not here: `path_tree` resolves its file. The inner
+/// `#![cfg(..)]` gates every `mod` the file declares, as an outer `cfg` on
+/// each would (`module_tree::DeclaredMod`).
 #[derive(Clone, Default)]
-struct GatedMods {
+pub(super) struct GatedMods {
     chains: HashSet<String>,
     /// The ungated `mod`s loaded by their own name (`::`-joined as `chains`).
     open_chains: HashSet<String>,
     /// The file's own inner `#![cfg(..)]` is test-only (the whole file is).
-    inner_test_only: bool,
+    pub(super) inner_test_only: bool,
 }
 
 /// Collect the `mod`s loaded by their own name among `items` (prefixed by
@@ -411,7 +406,12 @@ struct GatedMods {
 /// not, is skipped with everything inside it: `path_tree` resolves its files
 /// with the directory rules (an inline `#[path]` block nests its children
 /// under its `#[path]` value, not under the module name).
-fn gated_mod_paths(items: &[Item], prefix: &str, within_gated: bool, out: &mut GatedMods) {
+pub(super) fn gated_mod_paths(
+    items: &[Item],
+    prefix: &str,
+    within_gated: bool,
+    out: &mut GatedMods,
+) {
     for item in items {
         let Item::Mod(module) = item else { continue };
         if path_variants::definite_path(&module.attrs).is_some() {
@@ -509,99 +509,6 @@ fn module_segments(src_dir: &Path, file: &Path) -> Option<Vec<String>> {
         segments.pop();
     }
     Some(segments)
-}
-
-/// A top-level fn of a route file, with what tells the `#[route]` storage
-/// entry of one apart from a same-named fn behind another `cfg`.
-#[derive(Clone)]
-pub struct FnDefinition {
-    pub(super) name: String,
-    /// The `#[route(<method>)]` method, `get` for a bare `#[route]`.
-    pub(super) method: String,
-    /// `quote!(#sig)` of the alias-expanded signature: the text `StoredRouteInfo::fn_sig_str` keeps.
-    pub(super) signature: String,
-    pub(super) test_only: bool,
-}
-
-/// The `#[route]` method of `attrs`, lower case (`get` when none is named).
-/// Both spellings count: `#[route(..)]` and `#[vespera::route(..)]`.
-fn route_method(attrs: &[syn::Attribute]) -> String {
-    attrs
-        .iter()
-        .filter(|attr| crate::route::check_route_by_meta(&attr.meta))
-        .find_map(|attr| method_of_meta(&attr.meta))
-        .unwrap_or_else(|| "get".to_owned())
-}
-
-/// The HTTP method one `#[route]` attribute names, lower case: a bare method
-/// in the list (`#[route(post)]`). A bare `#[route]` and the name-value form
-/// (`#[route = "post"]`, no route) name none.
-fn method_of_meta(meta: &syn::Meta) -> Option<String> {
-    let candidates: Vec<String> = match meta {
-        syn::Meta::List(list) => list
-            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-            .ok()?
-            .iter()
-            .filter_map(|meta| match meta {
-                syn::Meta::Path(path) => path.get_ident().map(ToString::to_string),
-                _ => None,
-            })
-            .collect(),
-        // `#[route = "post"]` is no route (R56-MR3-L1); `check_route_by_meta`
-        // already drops it before this is called.
-        syn::Meta::Path(_) | syn::Meta::NameValue(_) => return None,
-    };
-    // The method set is `HttpMethod::ALL` (via `is_http_method`), so `trace`
-    // is named like the others.
-    candidates
-        .into_iter()
-        .map(|method| method.to_ascii_lowercase())
-        .find(|method| crate::http::is_http_method(method))
-}
-
-/// The top-level fns of `file` (kept while the file is unchanged; empty when
-/// it does not parse). Called for route files only, so it is not spared a
-/// parse by a text filter.
-pub fn fn_definitions(file: &Path) -> Vec<FnDefinition> {
-    struct FnDefinitions(Vec<FnDefinition>);
-    // One parse of each `src/` file the alias resolutions of its fns read.
-    file_cache::derived(file, |content| {
-        crate::parser::with_parse_memo(|| {
-            FnDefinitions(
-                syn::parse_file(content)
-                    .map(|ast| {
-                        ast.items
-                            .iter()
-                            .filter_map(|item| match item {
-                                Item::Fn(function) => {
-                                    // The storage form of the signature (alias-expanded, see
-                                    // `stored_signature`), so both sides of the match agree.
-                                    let sig = crate::route_impl::stored_signature_in(
-                                        &function.sig,
-                                        Some(file),
-                                        Some(&ast),
-                                    );
-                                    Some(FnDefinition {
-                                        name: sig
-                                            .ident
-                                            .to_string()
-                                            .trim_start_matches("r#")
-                                            .to_owned(),
-                                        method: route_method(&function.attrs),
-                                        signature: quote::quote!(#sig).to_string(),
-                                        test_only: fn_test_only(&function.attrs),
-                                    })
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            )
-        })
-    })
-    .map(|fns| fns.0.clone())
-    .unwrap_or_default()
 }
 
 /// Whether the `#[route]` storage entry `name` / `method` / `signature` of a
