@@ -3,7 +3,9 @@ package com.devfive.vespera.bridge;
 import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -42,10 +44,46 @@ final class DirectModeDispatcher {
                 String appName, String method, String path, String query,
                 VesperaBridge.HeaderSource headers, byte[] body,
                 boolean retryOnOverflow, boolean currentThreadIsVirtual);
+
+        /**
+         * {@link #dispatch(String, String, String, String, VesperaBridge.HeaderSource, byte[], boolean, boolean)}
+         * for a caller holding this thread's {@link BridgeThreadState} ({@code null}
+         * on a virtual thread); the production dispatch encodes into it
+         * instead of looking it up again.
+         */
+        default ByteBuffer dispatch(BridgeThreadState state,
+                String appName, String method, String path, String query,
+                VesperaBridge.HeaderSource headers, byte[] body,
+                boolean retryOnOverflow, boolean currentThreadIsVirtual) {
+            return dispatch(appName, method, path, query, headers, body, retryOnOverflow, currentThreadIsVirtual);
+        }
     }
 
+    /** The production {@link PooledDispatch}: the native pooled dispatch. */
+    private static final PooledDispatch NATIVE_POOLED = new PooledDispatch() {
+        @Override
+        public ByteBuffer dispatch(String appName, String method, String path, String query,
+                VesperaBridge.HeaderSource headers, byte[] body,
+                boolean retryOnOverflow, boolean currentThreadIsVirtual) {
+            return dispatchPooled(appName, method, path, query, headers, body,
+                    retryOnOverflow, currentThreadIsVirtual);
+        }
+
+        @Override
+        public ByteBuffer dispatch(BridgeThreadState state, String appName, String method, String path,
+                String query, VesperaBridge.HeaderSource headers, byte[] body,
+                boolean retryOnOverflow, boolean currentThreadIsVirtual) {
+            BridgeInputChecks.requireRequest(method, path);
+            return VesperaDirectBufferPool.dispatchProxyPooled(
+                    state, appName, method, path, query, headers, body, retryOnOverflow,
+                    currentThreadIsVirtual,
+                    currentThreadIsVirtual ? ParkingDispatch::park : VesperaBridge::dispatchBytes,
+                    DirectStash::dispatchResumable, DirectStash.NATIVE, true);
+        }
+    };
+
     DirectModeDispatcher(boolean retryOnOverflow) {
-        this(retryOnOverflow, DirectModeDispatcher::dispatchPooled);
+        this(retryOnOverflow, NATIVE_POOLED);
     }
 
     DirectModeDispatcher(boolean retryOnOverflow, PooledDispatch pooled) {
@@ -92,15 +130,17 @@ final class DirectModeDispatcher {
             VesperaBridge.HeaderSource headers, byte[] body,
             Boolean currentThreadIsVirtual, ProxyExchange exchange) throws IOException {
         boolean retry = shouldRetry(retryOnOverflow, method);
+        boolean virtual = currentThreadIsVirtual == null
+                ? VesperaDirectBufferPool.currentThreadIsVirtual()
+                : currentThreadIsVirtual.booleanValue();
+        // The one ThreadLocal lookup of this request: encode buffer, pooled
+        // buffers, header scratch and body scratch all come from it.
+        BridgeThreadState state = virtual ? null : BridgeThreadState.current();
         ByteBuffer wireResp;
         try {
             // Encodes straight into the pooled direct buffer — no
             // intermediate wire-sized byte[].
-            wireResp = pooled.dispatch(
-                    appName, method, path, query, headers, body, retry,
-                    currentThreadIsVirtual == null
-                            ? VesperaDirectBufferPool.currentThreadIsVirtual()
-                            : currentThreadIsVirtual.booleanValue());
+            wireResp = pooled.dispatch(state, appName, method, path, query, headers, body, retry, virtual);
         } catch (StashedOverflowException stashed) {
             // The finished response (an event stream, or larger than the
             // pooled buffer cap) is still held on the Rust side: stream it
@@ -108,11 +148,8 @@ final class DirectModeDispatcher {
             // front next time.
             overflowMemory.recordOverflow(appName, method, path, query);
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
-            WireResponseWriter.BodyPermittingOutputStream bodyOut =
-                    new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
-            HeaderConsumer header = new HeaderConsumer(headerBytes -> bodyOut.applyPermitsBody(
-                    WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
-            streamHeaderFirst(response, exchange, header, () -> stashed.streamTo(header, bodyOut));
+            StreamSink sink = new StreamSink(response, method, null, stashed);
+            streamHeaderFirst(response, exchange, sink, sink);
             return;
         } catch (VesperaDirectBufferPool.PooledFallbackRejectedException rejected) {
             // oversize-policy=throw refused the heap fallback before anything
@@ -156,13 +193,17 @@ final class DirectModeDispatcher {
         // still-uncommitted response is equivalent to setHeader for a
         // header's first value and appends for multi-valued headers
         // (e.g. set-cookie).
-        int bodyLen = WireResponseWriter.applyDirectHeaderAndPositionBody(wireResp, response, method);
+        int bodyLen = WireResponseWriter.applyDirectHeaderAndPositionBody(wireResp, response, method, state);
 
         // Stream the body region of the direct buffer with an explicit
         // per-thread heap scratch (Channels.newChannel(OutputStream) would
         // allocate its own temporary heap buffer per write).
         if (bodyLen > 0) {
-            VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream());
+            if (state != null) {
+                VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream(), state);
+            } else {
+                VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream());
+            }
         }
     }
 
@@ -173,7 +214,7 @@ final class DirectModeDispatcher {
      * first body byte hits the wire.  The {@code STREAMING} mode and the
      * DIRECT overflow fallback.  {@code exchange} (nullable) is completed
      * with the stream's failure when the proxy answers it (see
-     * {@link #streamHeaderFirst(HttpServletResponse, ProxyExchange, HeaderConsumer, HeaderFirstStream)}).
+     * {@link #streamHeaderFirst(HttpServletResponse, ProxyExchange, HeaderFailures, HeaderFirstStream)}).
      */
     static void streamResponse(
             HttpServletResponse response,
@@ -181,12 +222,95 @@ final class DirectModeDispatcher {
             VesperaBridge.HeaderSource headers, byte[] body, ProxyExchange exchange) throws IOException {
         byte[] wireReq = VesperaBridge.encodeRequest(
                 appName, method, path, query, headers, body);
-        WireResponseWriter.BodyPermittingOutputStream bodyOut =
-                new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
-        HeaderConsumer header = new HeaderConsumer(headerBytes -> bodyOut.applyPermitsBody(
-                WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
-        streamHeaderFirst(response, exchange, header,
-                () -> VesperaBridge.dispatchStreamingWithHeader(wireReq, header, bodyOut));
+        StreamSink sink = new StreamSink(response, method, wireReq, null);
+        streamHeaderFirst(response, exchange, sink, sink);
+    }
+
+    /**
+     * A header-first failure source: {@link #suppressInto} attaches the
+     * failure its header callback threw (if any) to the native abort.
+     */
+    interface HeaderFailures {
+        void suppressInto(Throwable aborted);
+    }
+
+    /**
+     * Everything one header-first response stream of this class needs, in one
+     * object: the header callback (applies the wire header, remembers what it
+     * threw), the body sink (drops writes once the committed status / method
+     * forbids a body) and the native call itself.
+     */
+    static final class StreamSink extends OutputStream
+            implements Consumer<byte[]>, HeaderFirstStream, HeaderFailures {
+        private final HttpServletResponse response;
+        private final String method;
+        private final OutputStream out;
+        /** The wire request to stream ({@code null} when streaming {@link #stashed}). */
+        private final byte[] wireReq;
+        private final StashedOverflowException stashed;
+        private boolean permitsBody = true;
+        /** Written by the callback thread, read once the native call returned. */
+        private volatile RuntimeException thrown;
+
+        StreamSink(HttpServletResponse response, String method, byte[] wireReq,
+                StashedOverflowException stashed) throws IOException {
+            this.response = response;
+            this.method = method;
+            this.out = Objects.requireNonNull(response.getOutputStream(), "delegate");
+            this.wireReq = wireReq;
+            this.stashed = stashed;
+        }
+
+        @Override
+        public void run() throws IOException {
+            if (stashed != null) {
+                stashed.streamTo(this, this);
+            } else {
+                VesperaBridge.dispatchStreamingWithHeader(wireReq, this, this);
+            }
+        }
+
+        @Override
+        public void accept(byte[] header) {
+            try {
+                permitsBody = WireResponseWriter.applyDecodedHeader(header, response, method)
+                        && WireResponseWriter.requestMethodPermitsBody(method);
+            } catch (RuntimeException failure) {
+                thrown = failure;
+                throw failure;
+            }
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (permitsBody) {
+                out.write(b);
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (permitsBody) {
+                out.write(b, off, len);
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            out.flush();
+        }
+
+        @Override
+        public void suppressInto(Throwable aborted) {
+            suppress(thrown, aborted);
+        }
+    }
+
+    /** Attach {@code failure} (nullable) to {@code aborted} as a suppressed exception, once. */
+    static void suppress(RuntimeException failure, Throwable aborted) {
+        if (failure != null && failure != aborted && aborted.getCause() != failure) {
+            aborted.addSuppressed(failure);
+        }
     }
 
     /**
@@ -196,7 +320,7 @@ final class DirectModeDispatcher {
      * {@link VesperaStreamAbortedException}; {@link #suppressInto} attaches the
      * callback's own failure to that abort so the WARN line shows it.
      */
-    static final class HeaderConsumer implements Consumer<byte[]> {
+    static final class HeaderConsumer implements Consumer<byte[]>, HeaderFailures {
         private final Consumer<byte[]> delegate;
         /** Written by the callback thread, read once the native call returned. */
         private volatile RuntimeException thrown;
@@ -216,11 +340,9 @@ final class DirectModeDispatcher {
         }
 
         /** Attach the callback's failure, if any, to {@code aborted} as a suppressed exception. */
-        void suppressInto(Throwable aborted) {
-            RuntimeException failure = thrown;
-            if (failure != null && failure != aborted && aborted.getCause() != failure) {
-                aborted.addSuppressed(failure);
-            }
+        @Override
+        public void suppressInto(Throwable aborted) {
+            suppress(thrown, aborted);
         }
     }
 
@@ -256,7 +378,7 @@ final class DirectModeDispatcher {
      * rethrown and the caller's catch completes the exchange with it.
      */
     static void streamHeaderFirst(HttpServletResponse response, ProxyExchange exchange,
-            HeaderConsumer header, HeaderFirstStream stream) throws IOException {
+            HeaderFailures header, HeaderFirstStream stream) throws IOException {
         try {
             stream.run();
         } catch (IOException aborted) {

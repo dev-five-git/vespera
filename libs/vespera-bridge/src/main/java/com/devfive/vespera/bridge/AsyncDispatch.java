@@ -31,6 +31,75 @@ final class AsyncDispatch {
     }
 
     /**
+     * Dispatch {@code wireRequest} into a future the bridge creates: a
+     * {@link CancellingFuture}, which cancels the native task from its own
+     * {@code cancel} / {@code completeExceptionally} instead of a dependent
+     * {@code whenComplete} stage (no stage + lambda per dispatch).
+     */
+    static CompletableFuture<byte[]> dispatch(byte[] wireRequest) {
+        CancellingFuture future = new CancellingFuture(AsyncDispatch::cancel0);
+        future.link(dispatch0(future, wireRequest));
+        return future;
+    }
+
+    /**
+     * The future of {@link #dispatch(byte[])}: once linked to its native task
+     * token, an exceptional completion through {@link #cancel} or
+     * {@link #completeExceptionally} (which {@code orTimeout} uses) aborts the
+     * task. {@link #obtrudeException} does not: it forcibly overwrites the
+     * outcome without that hook (as it bypasses dependents' ordering), so a
+     * caller that obtrudes must cancel the dispatch some other way. Dependent
+     * stages are plain {@link CompletableFuture}s.
+     */
+    static final class CancellingFuture extends CompletableFuture<byte[]> {
+        private final LongPredicate canceller;
+        /** The native task token; {@code 0} until linked, and when nothing was spawned. */
+        private volatile long token;
+
+        CancellingFuture(LongPredicate canceller) {
+            this.canceller = canceller;
+        }
+
+        /** Record the task token; cancels it at once when the future already failed. */
+        void link(long nativeToken) {
+            if (nativeToken == 0) {
+                return;
+            }
+            token = nativeToken;
+            if (isCompletedExceptionally()) {
+                // Failed between the native spawn and now: a second cancel of
+                // the same token (also via the override) is a harmless no-op.
+                canceller.test(nativeToken);
+            }
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable ex) {
+            boolean transitioned = super.completeExceptionally(ex);
+            if (transitioned) {
+                cancelTask();
+            }
+            return transitioned;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            boolean transitioned = super.cancel(mayInterruptIfRunning);
+            if (transitioned) {
+                cancelTask();
+            }
+            return transitioned;
+        }
+
+        private void cancelTask() {
+            long t = token;
+            if (t != 0) {
+                canceller.test(t);
+            }
+        }
+    }
+
+    /**
      * Abort native task {@code token} via {@code canceller} once {@code future}
      * completes exceptionally (also when that already happened between the
      * native spawn and this call).  No-op for token {@code 0} (nothing was

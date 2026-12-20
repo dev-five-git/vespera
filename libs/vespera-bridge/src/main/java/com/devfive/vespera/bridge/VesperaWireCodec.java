@@ -1,13 +1,11 @@
 package com.devfive.vespera.bridge;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.devfive.vespera.bridge.VesperaBridge.DecodedResponse;
-import com.devfive.vespera.bridge.VesperaBridge.HeaderSink;
 import com.devfive.vespera.bridge.VesperaBridge.HeaderSource;
 
 /**
@@ -60,7 +58,7 @@ final class VesperaWireCodec {
      * past it fails fast with an exception instead of doubling toward an
      * OutOfMemoryError.
      */
-    private static final int MAX_HEADER_BUFFER_BYTES = 64 * 1024 * 1024;
+    static final int MAX_HEADER_BUFFER_BYTES = 64 * 1024 * 1024;
     /**
      * Largest wire request header the Rust side parses (mirrors the private
      * {@code MAX_WIRE_HEADER_BYTES} const in {@code crates/vespera_inprocess/src/wire.rs},
@@ -73,18 +71,17 @@ final class VesperaWireCodec {
     static final int MAX_WIRE_HEADER_BYTES = 1024 * 1024;
 
     /**
-     * Per-thread reusable byte buffer for {@link #fillHeaderJson}.
-     * Reset (size cleared, capacity preserved) per call and filled
-     * byte-direct — no per-call encoder object.  If one request grows
-     * the backing array past {@link #HEADER_RETAIN_CAPACITY}, the next
-     * use on that thread drops it back to {@link #HEADER_INITIAL_CAPACITY}
-     * so oversized cookies/headers do not pin a large array for the
-     * servlet-thread lifetime.  Virtual-thread caveat as the direct pool:
-     * each vthread gets its own ~256 B buffer in Java 21+ and loses pooling
-     * until GC.
+     * The reusable encode buffer for {@link #fillHeaderJson} lives in this
+     * thread's {@link BridgeThreadState} ({@code header}). Reset (size cleared,
+     * capacity preserved) per call and filled byte-direct — no per-call
+     * encoder object. A buffer one request grew past
+     * {@link #HEADER_RETAIN_CAPACITY} is dropped right after use; a grown one
+     * decays back once requests stop needing it. A virtual thread never pools
+     * (a {@code ThreadLocal} would bind to the virtual thread): it gets one
+     * buffer sized from {@link #virtualHeaderHint}, so a typical header never
+     * regrows it.
      */
-    private static final ThreadLocal<ExposedByteArrayOutputStream> HEADER_BUF =
-            ThreadLocal.withInitial(() -> new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY));
+    private static volatile int virtualHeaderHint = HEADER_INITIAL_CAPACITY;
 
     /**
      * Drop this thread's reusable wire-header encoder buffer. Intended for
@@ -92,154 +89,22 @@ final class VesperaWireCodec {
      * the pool hot and must not call this per request.
      */
     static void clearCurrentThreadBuffers() {
-        HEADER_BUF.remove();
+        BridgeThreadState state = BridgeThreadState.peek();
+        if (state != null) {
+            state.header = null;
+        }
     }
 
     static int currentHeaderBufferCapacityForTest() {
-        return HEADER_BUF.get().capacity();
+        BridgeThreadState state = BridgeThreadState.current();
+        if (state.header == null) {
+            headerBuffer(state);
+        }
+        return state.header.capacity();
     }
 
-    /**
-     * {@link ByteArrayOutputStream} that exposes its backing array so the
-     * serialized header is copied straight into the wire (heap array or
-     * direct buffer) without {@link ByteArrayOutputStream#toByteArray()}
-     * first materialising a second, exact-sized copy per request.
-     *
-     * <p>Callers MUST read only {@code [0, size())}: the backing array is
-     * usually larger than the content (grow-by-doubling) and is reused
-     * across calls on the same thread, so the bytes must be consumed
-     * before the next {@link #fillHeaderJson} on that thread.
-     */
-    static final class ExposedByteArrayOutputStream extends ByteArrayOutputStream {
-        /**
-         * Set while {@link #fillHeaderJson} writes into this (per-thread)
-         * buffer: a user callback ({@link HeaderSource}, {@link Map}) that
-         * encodes another request on the same thread then gets a fresh buffer
-         * from {@link #reusableHeaderBuffer()} instead of resetting this one.
-         */
-        boolean filling;
-
-        ExposedByteArrayOutputStream(int size) {
-            super(size);
-        }
-
-        /** Drop every byte at or past {@code size} (rolls back a partial write). */
-        void truncate(int size) {
-            count = size;
-        }
-
-        /** Backing buffer; valid content is {@code [0, size())} only. */
-        byte[] backingArray() {
-            return buf;
-        }
-
-        int capacity() {
-            return buf.length;
-        }
-
-        /**
-         * Append one byte WITHOUT the inherited {@code synchronized} —
-         * {@link #HEADER_BUF} is thread-local, so the monitor is pure
-         * overhead on this single-threaded encode hot path.  Grows the
-         * backing array by doubling, mirroring {@link ByteArrayOutputStream}.
-         */
-        void put(int b) {
-            if (count == buf.length) {
-                buf = java.util.Arrays.copyOf(buf, growCap(buf.length, count + 1));
-            }
-            buf[count++] = (byte) b;
-        }
-
-        /**
-         * Append the bytes of an ASCII literal (caller guarantees every
-         * char is {@code < 0x80}) — used for the fixed JSON structure
-         * (keys, braces, colons).  Non-synchronized, single bulk reserve.
-         */
-        void putAscii(String lit) {
-            int n = lit.length();
-            if (count + n > buf.length) {
-                buf = java.util.Arrays.copyOf(buf, growCap(buf.length, count + n));
-            }
-            for (int i = 0; i < n; i++) {
-                buf[count++] = (byte) lit.charAt(i);
-            }
-        }
-
-        /**
-         * Bulk-append the ASCII bytes of {@code s[from..to)} — single bound
-         * check + tight per-char store loop. Caller MUST guarantee every char
-         * in the range is {@code < 0x80} (which the {@link #writeJsonStringBody}
-         * fast path does — it batches ONLY the verbatim ASCII run, not escapes
-         * or multi-byte UTF-8). No-op for {@code to <= from}.
-         *
-         * <p>Mirrors the Rust-side {@code wire/header_write.rs::write_json_string}
-         * bulk-run amortisation: that side already flushes verbatim ASCII runs
-         * via {@code sink.put(&bytes[start..i])}; this method closes the
-         * asymmetry so the Java per-request encode hot path pays one bound
-         * check per run instead of one per character.
-         */
-        void putAsciiSlice(String s, int from, int to) {
-            int n = to - from;
-            if (n <= 0) {
-                return;
-            }
-            if (count + n > buf.length) {
-                buf = java.util.Arrays.copyOf(buf, growCap(buf.length, count + n));
-            }
-            for (int i = from; i < to; i++) {
-                buf[count++] = (byte) s.charAt(i);
-            }
-        }
-
-        /**
-         * Smallest power-of-two growth of {@code current} that holds
-         * {@code needed} bytes, capped at {@link #MAX_HEADER_BUFFER_BYTES}.
-         * The cap is only ever consulted on a (rare) reallocation, so the
-         * encode hot path pays nothing. A {@code needed} beyond the ceiling —
-         * only reachable by a pathological header far larger than any servlet
-         * container admits — fails fast instead of doubling toward an OOM.
-         */
-        private static int growCap(int current, int needed) {
-            if (needed > MAX_HEADER_BUFFER_BYTES) {
-                throw new IllegalArgumentException(
-                        "wire header exceeds " + MAX_HEADER_BUFFER_BYTES + " bytes");
-            }
-            int cap = current < 1 ? 1 : current;
-            while (cap < needed) {
-                // No int-overflow guard is needed: the loop only runs while
-                // cap < needed <= MAX_HEADER_BUFFER_BYTES (64 MiB), so the
-                // doubled value stays under 128 MiB and never goes negative.
-                cap <<= 1;
-                if (cap > MAX_HEADER_BUFFER_BYTES) {
-                    return MAX_HEADER_BUFFER_BYTES;
-                }
-            }
-            return cap;
-        }
-    }
-
-    private static final class HeaderJsonSink implements HeaderSink {
-        private final ExposedByteArrayOutputStream buf;
-        private boolean started;
-
-        HeaderJsonSink(ExposedByteArrayOutputStream buf) {
-            this.buf = buf;
-        }
-
-        @Override
-        public void put(String lowerName, String value) {
-            Objects.requireNonNull(lowerName, "header key");
-            Objects.requireNonNull(value, "header value");
-            if (started) {
-                buf.put(',');
-            } else {
-                buf.putAscii(",\"headers\":{");
-                started = true;
-            }
-            writeJsonString(buf, lowerName);
-            buf.put(':');
-            writeJsonString(buf, value);
-        }
+    static int virtualHeaderHintForTest() {
+        return virtualHeaderHint;
     }
 
     // ── Encode ───────────────────────────────────────────────────────
@@ -253,7 +118,7 @@ final class VesperaWireCodec {
         byte[] body) {
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
         try {
-            return assembleWire(hdr.backingArray(), hdr.size(), body != null ? body : EMPTY_BODY);
+            return assembleWire(hdr.backingArray(), hdr.length(), body != null ? body : EMPTY_BODY);
         } finally {
             shrinkHeaderBufferIfOversized(hdr);
         }
@@ -263,12 +128,12 @@ final class VesperaWireCodec {
             String appName,
             String method,
             String path,
-            String query,
+            CharSequence query,
             HeaderSource headers,
         byte[] body) {
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
         try {
-            return assembleWire(hdr.backingArray(), hdr.size(), body != null ? body : EMPTY_BODY);
+            return assembleWire(hdr.backingArray(), hdr.length(), body != null ? body : EMPTY_BODY);
         } finally {
             shrinkHeaderBufferIfOversized(hdr);
         }
@@ -285,7 +150,7 @@ final class VesperaWireCodec {
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
         try {
             return assembleInto(
-                    hdr.backingArray(), hdr.size(), body != null ? body : EMPTY_BODY, target);
+                    hdr.backingArray(), hdr.length(), body != null ? body : EMPTY_BODY, target);
         } finally {
             shrinkHeaderBufferIfOversized(hdr);
         }
@@ -302,7 +167,7 @@ final class VesperaWireCodec {
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
         try {
             return assembleInto(
-                    hdr.backingArray(), hdr.size(), body != null ? body : EMPTY_BODY, target);
+                    hdr.backingArray(), hdr.length(), body != null ? body : EMPTY_BODY, target);
         } finally {
             shrinkHeaderBufferIfOversized(hdr);
         }
@@ -444,17 +309,17 @@ final class VesperaWireCodec {
     }
 
     /**
-     * {@link #encodeRequest(String, String, String, String, HeaderSource, byte[])}
+     * {@link #encodeRequest(String, String, String, CharSequence, HeaderSource, byte[])}
      * for a body of {@code bodyLength} bytes that {@code body} copies straight
      * into the wire array (e.g. from a pooled buffer), so no body-sized
      * {@code byte[]} is materialised first.
      */
-    static byte[] encodeRequest(String appName, String method, String path, String query,
+    static byte[] encodeRequest(String appName, String method, String path, CharSequence query,
             HeaderSource headers, int bodyLength, BodyWriter body) {
         BridgeInputChecks.requireRequest(method, path);
         ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
         try {
-            int headerLen = hdr.size();
+            int headerLen = hdr.length();
             byte[] wire = wireWithHeader(hdr.backingArray(), headerLen, bodyLength);
             body.writeTo(wire, 4 + headerLen);
             return wire;
@@ -479,25 +344,62 @@ final class VesperaWireCodec {
         return wire;
     }
 
+    // Precomputed ASCII literals of the fixed JSON structure (adjacent
+    // constants merged), copied with one System.arraycopy each.
+    private static final byte[] PREFIX_GET = prefixWithMethod("GET");
+    private static final byte[] PREFIX_POST = prefixWithMethod("POST");
+    private static final byte[] PREFIX_PUT = prefixWithMethod("PUT");
+    private static final byte[] PREFIX_PATCH = prefixWithMethod("PATCH");
+    private static final byte[] PREFIX_DELETE = prefixWithMethod("DELETE");
+    private static final byte[] PREFIX_HEAD = prefixWithMethod("HEAD");
+    private static final byte[] PREFIX_OPTIONS = prefixWithMethod("OPTIONS");
+    private static final byte[] PREFIX = ExposedByteArrayOutputStream.ascii("{\"v\":" + WIRE_VERSION + ",\"method\":");
+    private static final byte[] PATH_KEY = ExposedByteArrayOutputStream.ascii(",\"path\":");
+    private static final byte[] HEADERS_KEY = ExposedByteArrayOutputStream.ascii(",\"headers\":{");
+    private static final byte[] APP_KEY = ExposedByteArrayOutputStream.ascii(",\"app\":\"");
+    private static final byte[] REMOTE_ADDR_KEY = ExposedByteArrayOutputStream.ascii(",\"remote_addr\":\"");
+    private static final byte[] SCHEME_KEY = ExposedByteArrayOutputStream.ascii(",\"scheme\":\"");
+    private static final byte[] SCHEME_HTTP = ExposedByteArrayOutputStream.ascii(",\"scheme\":\"http\"");
+    private static final byte[] SCHEME_HTTPS = ExposedByteArrayOutputStream.ascii(",\"scheme\":\"https\"");
+    private static final byte[] PRINCIPAL_KEY = ExposedByteArrayOutputStream.ascii(",\"principal\":{\"name\":\"");
+    private static final byte[] AUTHORITIES_KEY = ExposedByteArrayOutputStream.ascii(",\"authorities\":[");
+    private static final byte[] ATTRIBUTES_KEY = ExposedByteArrayOutputStream.ascii(",\"attributes\":{");
+
+    /** {@code {"v":1,"method":"<METHOD>","path":} for a method that needs no escaping. */
+    private static byte[] prefixWithMethod(String method) {
+        return ExposedByteArrayOutputStream.ascii(
+                "{\"v\":" + WIRE_VERSION + ",\"method\":\"" + method + "\",\"path\":");
+    }
+
     /**
      * Internal: the shared prologue of both {@link #fillHeaderJson}
      * overloads — the opening brace, the {@code "v"} version digit, and the
      * {@code "method"} / {@code "path"} fields, in that exact order.  The
      * caller supplies the {@code "headers"} block and then calls
-     * {@link #finishHeaderJson}.
+     * {@link #finishHeaderJson}.  The common methods take one merged literal
+     * for everything up to the path value.
      */
     private static void beginHeaderJson(ExposedByteArrayOutputStream buf, String method,
-            String path, String query) {
+            String path, CharSequence query) {
         Objects.requireNonNull(method, "method");
         Objects.requireNonNull(path, "path");
-        buf.putAscii("{\"v\":");
-        // WIRE_VERSION is a single-digit constant; write its ASCII digit
-        // directly to avoid the per-request `Integer.toString(1)` allocation
-        // the old `writeAsciiInt` made on every encode. Byte-identical output.
-        buf.put((byte) ('0' + WIRE_VERSION));
-        buf.putAscii(",\"method\":");
-        writeJsonString(buf, method);
-        buf.putAscii(",\"path\":");
+        byte[] prefix = switch (method) {
+            case "GET" -> PREFIX_GET;
+            case "POST" -> PREFIX_POST;
+            case "PUT" -> PREFIX_PUT;
+            case "PATCH" -> PREFIX_PATCH;
+            case "DELETE" -> PREFIX_DELETE;
+            case "HEAD" -> PREFIX_HEAD;
+            case "OPTIONS" -> PREFIX_OPTIONS;
+            default -> null;
+        };
+        if (prefix != null) {
+            buf.putBytes(prefix);
+        } else {
+            buf.putBytes(PREFIX);
+            writeJsonString(buf, method);
+            buf.putBytes(PATH_KEY);
+        }
         writeCombinedPath(buf, path, query);
     }
 
@@ -509,15 +411,16 @@ final class VesperaWireCodec {
      */
     private static void finishHeaderJson(ExposedByteArrayOutputStream buf, String normalizedAppName) {
         if (normalizedAppName != null) {
-            buf.putAscii(",\"app\":");
-            writeJsonString(buf, normalizedAppName);
+            buf.putBytes(APP_KEY);
+            writeJsonStringBody(buf, normalizedAppName);
+            buf.put('"');
         }
         buf.put('}');
     }
 
     /**
      * Internal: serialise the wire request header JSON
-     * <strong>byte-direct</strong> into the per-thread {@link #HEADER_BUF}
+     * <strong>byte-direct</strong> into this thread's reusable encode buffer
      * — no intermediate object tree or generator buffer is allocated.
      * Emits {@code v}, {@code method}, {@code path} (with the
      * query string appended as {@code ?query} — no separate {@code query}
@@ -538,7 +441,7 @@ final class VesperaWireCodec {
         try {
             beginHeaderJson(buf, method, path, query);
             if (headers != null && !headers.isEmpty()) {
-                buf.putAscii(",\"headers\":{");
+                buf.putBytes(HEADERS_KEY);
                 boolean first = true;
                 for (Map.Entry<String, String> e : headers.entrySet()) {
                     if (!first) {
@@ -564,23 +467,34 @@ final class VesperaWireCodec {
     /**
      * Internal: the {@link HeaderSource} overload of {@link #fillHeaderJson}
      * — identical wire bytes, with the {@code "headers"} object streamed
-     * through {@link HeaderJsonSink} instead of iterating a {@link Map}.
+     * into the buffer itself (it is the {@link VesperaBridge.HeaderSink})
+     * instead of iterating a {@link Map}.
      */
     static ExposedByteArrayOutputStream fillHeaderJson(String appName, String method,
-            String path, String query, HeaderSource headers) {
+            String path, CharSequence query, HeaderSource headers) {
+        return fillHeaderJson(null, appName, method, path, query, headers);
+    }
+
+    /**
+     * {@link #fillHeaderJson(String, String, String, CharSequence, HeaderSource)}
+     * into {@code state}'s encode buffer ({@code null}: look it up), for a
+     * caller that already holds this thread's {@link BridgeThreadState}.
+     */
+    static ExposedByteArrayOutputStream fillHeaderJson(BridgeThreadState state, String appName,
+            String method, String path, CharSequence query, HeaderSource headers) {
         String normalizedAppName = normalizedAppName(appName);
-        ExposedByteArrayOutputStream buf = reusableHeaderBuffer();
+        ExposedByteArrayOutputStream buf = state != null ? headerBuffer(state) : reusableHeaderBuffer();
         buf.filling = true;
         try {
             beginHeaderJson(buf, method, path, query);
             if (headers != null) {
-                HeaderJsonSink sink = new HeaderJsonSink(buf);
-                headers.writeTo(sink);
-                if (sink.started) {
+                buf.headersStarted = false;
+                headers.writeTo(buf);
+                if (buf.headersStarted) {
                     buf.put('}');
                 }
-                writeOptionalField(buf, ",\"remote_addr\":", headers.remoteAddr());
-                writeOptionalField(buf, ",\"scheme\":", headers.scheme());
+                writeRemoteAddr(buf, headers);
+                writeScheme(buf, headers.scheme());
                 writePrincipal(buf, headers.principal(), principalLimit(normalizedAppName));
             }
             finishHeaderJson(buf, normalizedAppName);
@@ -626,23 +540,24 @@ final class VesperaWireCodec {
         if (principal == null) {
             return;
         }
-        buf.putAscii(",\"principal\":{\"name\":");
-        writeJsonString(buf, principal.name());
+        buf.putBytes(PRINCIPAL_KEY);
+        writeJsonStringBody(buf, principal.name());
+        buf.put('"');
         boolean full = false;
         if (!principal.authorities().isEmpty()) {
-            int open = buf.size();
-            buf.putAscii(",\"authorities\":[");
+            int open = buf.length();
+            buf.putBytes(AUTHORITIES_KEY);
             int written = 0;
             for (String authority : principal.authorities()) {
                 if (written == VesperaPrincipal.MAX_ENTRIES) {
                     break;
                 }
-                int before = buf.size();
+                int before = buf.length();
                 if (written != 0) {
                     buf.put(',');
                 }
                 writeJsonString(buf, authority);
-                if (full = buf.size() > limit) {
+                if (full = buf.length() > limit) {
                     buf.truncate(before);
                     break;
                 }
@@ -652,21 +567,21 @@ final class VesperaWireCodec {
         }
         boolean attributesDropped = full && !principal.attributes().isEmpty();
         if (!full && !principal.attributes().isEmpty()) {
-            int open = buf.size();
-            buf.putAscii(",\"attributes\":{");
+            int open = buf.length();
+            buf.putBytes(ATTRIBUTES_KEY);
             int written = 0;
             for (Map.Entry<String, String> e : principal.attributes().entrySet()) {
                 if (written == VesperaPrincipal.MAX_ENTRIES) {
                     break;
                 }
-                int before = buf.size();
+                int before = buf.length();
                 if (written != 0) {
                     buf.put(',');
                 }
                 writeJsonString(buf, e.getKey());
                 buf.put(':');
                 writeJsonString(buf, e.getValue());
-                if (full = buf.size() > limit) {
+                if (full = buf.length() > limit) {
                     buf.truncate(before);
                     break;
                 }
@@ -715,13 +630,56 @@ final class VesperaWireCodec {
         return false;
     }
 
-    /** Emit {@code prefix} + the JSON string {@code value}, unless it is {@code null}. */
-    private static void writeOptionalField(
-            ExposedByteArrayOutputStream buf, String prefix, String value) {
-        if (value != null) {
-            buf.putAscii(prefix);
-            writeJsonString(buf, value);
+    /**
+     * The client address the Rust side parses as a socket address:
+     * {@code ,"remote_addr":"host:port"}. A {@link SplitRemoteAddr} source
+     * hands host and port over separately, so no joined {@code host:port}
+     * string is built per request; the bytes are identical.
+     */
+    private static void writeRemoteAddr(ExposedByteArrayOutputStream buf, HeaderSource headers) {
+        if (headers instanceof SplitRemoteAddr split) {
+            String host = split.remoteHost();
+            if (host != null) {
+                buf.putBytes(REMOTE_ADDR_KEY);
+                writeJsonStringBody(buf, host);
+                buf.put(':');
+                buf.putDecimal(split.remotePort());
+                buf.put('"');
+            }
+            return;
         }
+        String value = headers.remoteAddr();
+        if (value != null) {
+            buf.putBytes(REMOTE_ADDR_KEY);
+            writeJsonStringBody(buf, value);
+            buf.put('"');
+        }
+    }
+
+    private static void writeScheme(ExposedByteArrayOutputStream buf, String scheme) {
+        if (scheme == null) {
+            return;
+        }
+        if ("https".equals(scheme)) {
+            buf.putBytes(SCHEME_HTTPS);
+        } else if ("http".equals(scheme)) {
+            buf.putBytes(SCHEME_HTTP);
+        } else {
+            buf.putBytes(SCHEME_KEY);
+            writeJsonStringBody(buf, scheme);
+            buf.put('"');
+        }
+    }
+
+    /**
+     * A {@link HeaderSource} whose client address is a host (IPv6 already
+     * bracketed) plus a port ({@code > 0}); {@link #remoteHost()} is
+     * {@code null} when there is none.
+     */
+    interface SplitRemoteAddr {
+        String remoteHost();
+
+        int remotePort();
     }
 
     /** The app name as Rust sees it: ASCII-trimmed, {@code null} when nothing is left. */
@@ -730,38 +688,77 @@ final class VesperaWireCodec {
         return trimmed == null || trimmed.isEmpty() ? null : trimmed;
     }
 
+    /** This thread's encode buffer (a hint-sized fresh one on a virtual thread). */
     static ExposedByteArrayOutputStream reusableHeaderBuffer() {
-        ExposedByteArrayOutputStream buf = HEADER_BUF.get();
-        if (buf.filling) {
+        if (VesperaDirectBufferPool.currentThreadIsVirtual()) {
+            ExposedByteArrayOutputStream buf = new ExposedByteArrayOutputStream(virtualHeaderHint);
+            buf.virtualThread = true;
+            return buf;
+        }
+        return headerBuffer(BridgeThreadState.current());
+    }
+
+    /** {@code state}'s encode buffer, cleared; a fresh, unpooled one while it is filling (re-entry). */
+    static ExposedByteArrayOutputStream headerBuffer(BridgeThreadState state) {
+        ExposedByteArrayOutputStream buf = state.header;
+        if (buf != null && buf.filling) {
             // Re-entered from a callback of the encode in progress on this
             // thread: leave that buffer alone (this one is not pooled).
             return new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
         }
-        if (buf.capacity() > HEADER_RETAIN_CAPACITY) {
+        if (buf == null || buf.capacity() > HEADER_RETAIN_CAPACITY) {
             buf = new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
-            HEADER_BUF.set(buf);
+            buf.owner = state;
+            state.header = buf;
         } else {
-            buf.reset();
+            buf.clear();
         }
         return buf;
     }
 
     /**
-     * Proactively release a per-thread header buffer that one pathologically
-     * large header grew past {@link #HEADER_RETAIN_CAPACITY}. Called right
-     * after the header is built and consumed, so the oversized backing array
-     * is dropped immediately instead of staying pinned for the servlet
-     * thread's lifetime until that thread happens to encode another request.
-     *
-     * <p>The bytes have already been consumed by the caller
-     * ({@code assembleWire} / {@code assembleInto} / {@code dispatchBytes})
-     * before this runs, so replacing the buffer here is safe.
-     * {@link #reusableHeaderBuffer()} still keeps its lazy shrink as a
-     * defense-in-depth fallback for any path that does not call this.
+     * Retention bookkeeping once the header in {@code buf} has been consumed
+     * (the caller's {@code assembleWire} / {@code assembleInto} /
+     * {@code dispatchBytes} ran, so replacing the buffer is safe): a pooled
+     * buffer one pathologically large header grew past
+     * {@link #HEADER_RETAIN_CAPACITY} is dropped immediately, and a grown one
+     * shrinks after {@link BridgeThreadState#DECAY_DISPATCHES} requests that
+     * used at most a quarter of it. A virtual thread's buffer feeds the size
+     * hint the next one starts from.
      */
     static void shrinkHeaderBufferIfOversized(ExposedByteArrayOutputStream buf) {
-        if (buf.capacity() > HEADER_RETAIN_CAPACITY) {
-            HEADER_BUF.set(new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY));
+        BridgeThreadState owner = buf.owner;
+        if (owner == null) {
+            if (buf.virtualThread) {
+                adjustVirtualHeaderHint(buf.length());
+            }
+            return;
+        }
+        if (owner.header != buf) {
+            return;
+        }
+        int capacity = buf.capacity();
+        int target = capacity > HEADER_RETAIN_CAPACITY
+                ? HEADER_INITIAL_CAPACITY
+                : owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE);
+        if (target != capacity) {
+            ExposedByteArrayOutputStream smaller = new ExposedByteArrayOutputStream(target);
+            smaller.owner = owner;
+            owner.header = smaller;
+        }
+    }
+
+    /**
+     * Track the header sizes virtual threads encode: grow the hint to hold the
+     * last one (at most {@link #HEADER_RETAIN_CAPACITY}), halve it when a header
+     * used no more than a quarter of it. Racy by design (a plain hint).
+     */
+    private static void adjustVirtualHeaderHint(int used) {
+        int hint = virtualHeaderHint;
+        if (used > hint) {
+            virtualHeaderHint = Math.min(HEADER_RETAIN_CAPACITY, BridgeThreadState.Decay.powerOfTwoAtLeast(used));
+        } else if (used <= hint / 4 && hint > HEADER_INITIAL_CAPACITY) {
+            virtualHeaderHint = hint / 2;
         }
     }
 
@@ -776,7 +773,7 @@ final class VesperaWireCodec {
      * (surrogate pairs become 4-byte sequences, an unpaired surrogate
      * becomes U+FFFD).
      */
-    private static void writeJsonString(ExposedByteArrayOutputStream out, String s) {
+    static void writeJsonString(ExposedByteArrayOutputStream out, String s) {
         out.put('"');
         writeJsonStringBody(out, s);
         out.put('"');
@@ -793,15 +790,28 @@ final class VesperaWireCodec {
      * (axum routes on the path component, the query is preserved verbatim).
      */
     private static void writeCombinedPath(
-            ExposedByteArrayOutputStream out, String path, String query) {
-        if (query == null || query.isEmpty()) {
+            ExposedByteArrayOutputStream out, String path, CharSequence query) {
+        if (query == null || query.length() == 0) {
             writeJsonString(out, path);
             return;
         }
         out.put('"');
         writeJsonStringBody(out, path);
         out.put('?');
-        writeJsonStringBody(out, query);
+        if (query instanceof String q) {
+            writeJsonStringBody(out, q);
+        } else {
+            // A builder (VesperaRequest's query): escaped straight from its
+            // chars, no toString() copy per request.
+            for (int i = 0, n = query.length(); i < n; i++) {
+                char c = query.charAt(i);
+                if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+                    out.put(c);
+                } else {
+                    i = writeEscaped(out, query, i, c);
+                }
+            }
+        }
         out.put('"');
     }
 
@@ -815,14 +825,13 @@ final class VesperaWireCodec {
      * {@code path + '?' + query} (~4% per query-GET; see the Rust `query_path`
      * bench and {@code wire_contract.rs}).
      */
-    private static void writeJsonStringBody(ExposedByteArrayOutputStream out, String s) {
+    static void writeJsonStringBody(ExposedByteArrayOutputStream out, String s) {
         // Accumulate runs of verbatim ASCII chars ([0x20, 0x80) minus " and \)
         // and flush each run as ONE bulk write through putAsciiSlice, instead
         // of paying a per-char bound check via put(int). Mirrors the Rust-side
         // wire/header_write.rs::write_json_string bulk-run amortisation. The
-        // emitted bytes are byte-identical for every input — only the batching
-        // of the verbatim path changes; every escape / UTF-8 branch below is
-        // copied verbatim from the prior implementation.
+        // escape / UTF-8 slow path lives in writeEscaped, so this loop stays
+        // small enough for the JIT to inline at every call site.
         int n = s.length();
         int runStart = 0;
         for (int i = 0; i < n; i++) {
@@ -835,80 +844,71 @@ final class VesperaWireCodec {
             if (i > runStart) {
                 out.putAsciiSlice(s, runStart, i);
             }
-            if (c < 0x20) {
-                switch (c) {
-                    case '\b' -> {
-                        out.put('\\');
-                        out.put('b');
-                    }
-                    case '\t' -> {
-                        out.put('\\');
-                        out.put('t');
-                    }
-                    case '\n' -> {
-                        out.put('\\');
-                        out.put('n');
-                    }
-                    case '\f' -> {
-                        out.put('\\');
-                        out.put('f');
-                    }
-                    case '\r' -> {
-                        out.put('\\');
-                        out.put('r');
-                    }
-                    default -> {
-                        out.put('\\');
-                        out.put('u');
-                        out.put('0');
-                        out.put('0');
-                        out.put(HEX[(c >> 4) & 0xF]);
-                        out.put(HEX[c & 0xF]);
-                    }
-                }
-            } else if (c < 0x80) {
-                // ASCII " or \\ — the only verbatim-path exclusions in the
-                // [0x20, 0x80) range. Same two bytes the prior implementation
-                // emitted (out.put('\\'); out.put(c)).
-                out.put('\\');
-                out.put(c);
-            } else if (c < 0x800) {
-                out.put(0xC0 | (c >> 6));
-                out.put(0x80 | (c & 0x3F));
-            } else if (Character.isHighSurrogate(c)
-                    && i + 1 < n
-                    && Character.isLowSurrogate(s.charAt(i + 1))) {
-                int cp = Character.toCodePoint(c, s.charAt(++i));
-                out.put(0xF0 | (cp >> 18));
-                out.put(0x80 | ((cp >> 12) & 0x3F));
-                out.put(0x80 | ((cp >> 6) & 0x3F));
-                out.put(0x80 | (cp & 0x3F));
-            } else if (Character.isSurrogate(c)) {
-                // Unpaired UTF-16 surrogate (a lone high surrogate not
-                // followed by a low surrogate, or a lone low surrogate).
-                // It names no Unicode scalar value: the 3-byte sequence the
-                // BMP branch below would produce is invalid UTF-8, and a
-                // `\uD800` JSON escape is rejected by the Rust wire parser
-                // (a Rust String cannot hold it → 400 malformed wire). Emit
-                // U+FFFD (EF BF BD) instead — the client's query / body
-                // encoding (VesperaClient.utf8) does the same, while
-                // String.getBytes(UTF_8) would emit '?' — so the request
-                // still reaches the handler.
-                out.put(0xEF);
-                out.put(0xBF);
-                out.put(0xBD);
-            } else {
-                out.put(0xE0 | (c >> 12));
-                out.put(0x80 | ((c >> 6) & 0x3F));
-                out.put(0x80 | (c & 0x3F));
-            }
-            // For the surrogate-pair branch ++i already moved i past the low
-            // surrogate inside the branch body, so i+1 is correct here too.
+            i = writeEscaped(out, s, i, c);
             runStart = i + 1;
         }
         if (n > runStart) {
             out.putAsciiSlice(s, runStart, n);
         }
+    }
+
+    /**
+     * The slow path of {@link #writeJsonStringBody}: write the escape / UTF-8
+     * bytes of {@code c = s.charAt(i)} and return the index of the last char
+     * consumed ({@code i + 1} for a surrogate pair, else {@code i}).
+     */
+    private static int writeEscaped(ExposedByteArrayOutputStream out, CharSequence s, int i, char c) {
+        if (c < 0x20) {
+            out.put('\\');
+            switch (c) {
+                case '\b' -> out.put('b');
+                case '\t' -> out.put('t');
+                case '\n' -> out.put('n');
+                case '\f' -> out.put('f');
+                case '\r' -> out.put('r');
+                default -> {
+                    out.put('u');
+                    out.put('0');
+                    out.put('0');
+                    out.put(HEX[(c >> 4) & 0xF]);
+                    out.put(HEX[c & 0xF]);
+                }
+            }
+        } else if (c < 0x80) {
+            // ASCII " or \\ — the only verbatim-path exclusions in the
+            // [0x20, 0x80) range.
+            out.put('\\');
+            out.put(c);
+        } else if (c < 0x800) {
+            out.put(0xC0 | (c >> 6));
+            out.put(0x80 | (c & 0x3F));
+        } else if (Character.isHighSurrogate(c)
+                && i + 1 < s.length()
+                && Character.isLowSurrogate(s.charAt(i + 1))) {
+            int cp = Character.toCodePoint(c, s.charAt(++i));
+            out.put(0xF0 | (cp >> 18));
+            out.put(0x80 | ((cp >> 12) & 0x3F));
+            out.put(0x80 | ((cp >> 6) & 0x3F));
+            out.put(0x80 | (cp & 0x3F));
+        } else if (Character.isSurrogate(c)) {
+            // Unpaired UTF-16 surrogate (a lone high surrogate not followed by
+            // a low surrogate, or a lone low surrogate). It names no Unicode
+            // scalar value: the 3-byte sequence the BMP branch below would
+            // produce is invalid UTF-8, and a `\uD800` JSON escape is rejected
+            // by the Rust wire parser (a Rust String cannot hold it → 400
+            // malformed wire). Emit U+FFFD (EF BF BD) instead — the client's
+            // query / body encoding (VesperaClient.utf8) does the same, while
+            // String.getBytes(UTF_8) would emit '?' — so the request still
+            // reaches the handler.
+            out.put(0xEF);
+            out.put(0xBF);
+            out.put(0xBD);
+        } else {
+            out.put(0xE0 | (c >> 12));
+            out.put(0x80 | ((c >> 6) & 0x3F));
+            out.put(0x80 | (c & 0x3F));
+        }
+        return i;
     }
 
     // ── Decode ─────────────────────────────────────────────────────────
@@ -939,37 +939,33 @@ final class VesperaWireCodec {
     }
 
     static Map<String, String> copyDecodedMetadata(Map<String, String> metadata) {
-        return metadata == null ? Map.of() : Map.copyOf(metadata);
+        if (metadata == null) {
+            return Map.of();
+        }
+        // readStringMap hands out an immutable Map.of for 0-1 entries and a
+        // LinkedHashMap nobody else holds for more: a read-only view suffices.
+        return metadata instanceof java.util.LinkedHashMap
+                ? java.util.Collections.unmodifiableMap(metadata) : Map.copyOf(metadata);
     }
 
+    /**
+     * The decoded headers as a read-only view of the decoder's own map (no
+     * copy; nobody else holds it), in wire order; multi-value lists are
+     * wrapped read-only in place.
+     */
     private static Map<String, Object> copyDecodedHeaders(Map<String, Object> headers) {
         if (headers == null || headers.isEmpty()) {
             return Map.of();
         }
-        // Fast path: no multi-value (List) headers -- the common case for HTTP
-        // responses (single content-type, content-length, etag, etc.).  The
-        // inner String values are already immutable, so Map.copyOf produces the
-        // byte-identical destination MapN in one allocation -- no intermediate
-        // LinkedHashMap.
-        boolean hasMultiValue = false;
-        for (Object v : headers.values()) {
-            if (v instanceof java.util.List<?>) {
-                hasMultiValue = true;
-                break;
-            }
-        }
-        if (!hasMultiValue) {
+        if (!(headers instanceof java.util.LinkedHashMap)) {
             return Map.copyOf(headers);
         }
-        // Slow path (multi-value headers like set-cookie): deep-copy the mutable
-        // inner ArrayList<String> instances to immutable List<String>, then
-        // Map.copyOf the outer.  Two allocations are required here because
-        // the inner Lists must be made immutable (locked by
-        // decodeResponse_publicCollectionsAreImmutableCopies in VesperaWireTest).
-        java.util.LinkedHashMap<String, Object> copy = new java.util.LinkedHashMap<>(headers.size());
-        headers.forEach((key, value) -> copy.put(key,
-                value instanceof java.util.List<?> list ? java.util.List.copyOf(list) : value));
-        return Map.copyOf(copy);
+        for (Map.Entry<String, Object> e : headers.entrySet()) {
+            if (e.getValue() instanceof java.util.List<?> list) {
+                e.setValue(java.util.Collections.unmodifiableList(list));
+            }
+        }
+        return java.util.Collections.unmodifiableMap(headers);
     }
 
     private static java.util.List<Map<String, Object>> copyValidationErrors(
