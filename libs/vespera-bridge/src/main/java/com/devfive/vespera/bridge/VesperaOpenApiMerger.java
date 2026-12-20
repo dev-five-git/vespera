@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -166,6 +167,10 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         final Map<String, Object> entries;
         final String name;
         final Object existing;
+        /** The component keys ({@link #ref} form) the Rust component's {@code $ref}s point at. */
+        final Set<String> refs = new HashSet<>();
+        /** How many renames had been made when this clash was last compared. */
+        int checkedAt = -1;
         String renamedTo;
 
         Clash(Section section, Map<String, Object> entries, String name, Object existing) {
@@ -173,6 +178,20 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             this.entries = entries;
             this.name = name;
             this.existing = existing;
+            collectRefs(entries.get(name), refs, false);
+        }
+
+        /** Whether a rename made since the last comparison can change its outcome. */
+        boolean needsCheck(List<String> renamed) {
+            if (checkedAt < 0) {
+                return true;
+            }
+            for (int i = checkedAt; i < renamed.size(); i++) {
+                if (refs.contains(renamed.get(i))) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -186,6 +205,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * {@code $ref} to {@code Item} now points at the renamed
      * {@code vespera_Item} is a different component, so it is renamed as
      * well instead of silently adopting springdoc's {@code Item}.
+     *
+     * <p>The comparison reads the Rust component through the renames
+     * ({@link #equalAfterRenames}) instead of rewriting a copy, and a component is
+     * compared again only when one of the components it refers to was renamed
+     * since its last comparison: any other comparison would give the same answer.
      */
     private static void resolveNames(Map<String, Object> components, Components existing,
                                      String label, Map<String, String> refRenames) {
@@ -205,22 +229,23 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 }
             }
         }
+        // The rename keys in the order they were made (Clash.checkedAt indexes it).
+        List<String> renamed = new ArrayList<>();
         boolean changed = true;
         while (changed) {
             changed = false;
             for (Clash clash : clashes) {
-                if (clash.renamedTo != null) {
+                if (clash.renamedTo != null || !clash.needsCheck(renamed)) {
                     continue;
                 }
-                Object candidate = OpenApiJson.deepCopy(clash.entries.get(clash.name));
-                if (!refRenames.isEmpty()) {
-                    rewriteRefs(candidate, refRenames);
-                }
-                if (Objects.equals(candidate, clash.existing)) {
+                clash.checkedAt = renamed.size();
+                if (equalAfterRenames(clash.entries.get(clash.name), clash.existing, refRenames, false)) {
                     continue; // identical (so far): reuse springdoc's component
                 }
                 clash.renamedTo = freeName(clash, clashes, section(existing, clash.section), label);
-                refRenames.put(ref(clash.section.key(), clash.name), ref(clash.section.key(), clash.renamedTo));
+                String from = ref(clash.section.key(), clash.name);
+                refRenames.put(from, ref(clash.section.key(), clash.renamedTo));
+                renamed.add(from);
                 changed = true;
             }
         }
@@ -266,7 +291,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * each {@code discriminator.mapping} value. Any other string that merely equals
      * a pointer (an example, a default, an enum member, a description) is left alone.
      */
-    private static void rewriteRefs(Object node, Map<String, String> renames) {
+    static void rewriteRefs(Object node, Map<String, String> renames) {
         rewriteRefs(node, renames, false);
     }
 
@@ -318,6 +343,142 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             for (Object element : array) {
                 rewriteRefs(element, renames, false);
             }
+        }
+    }
+
+    /**
+     * Whether {@code node}, with {@link #rewriteRefs} applied, would equal {@code other}
+     * ({@link Object#equals}), without copying or changing {@code node}: the same walk, the
+     * same pointer positions ({@code $ref} values, {@code discriminator.mapping} values).
+     */
+    static boolean equalAfterRenames(Object node, Object other, Map<String, String> renames,
+                                     boolean keysAreNames) {
+        Map<String, Object> object = asObject(node);
+        if (object != null) {
+            Map<String, Object> that = asObject(other);
+            if (that == null || that.size() != object.size()) {
+                return false;
+            }
+            for (Map.Entry<String, Object> entry : object.entrySet()) {
+                String key = entry.getKey();
+                Object theirs = that.get(key);
+                if (theirs == null && !that.containsKey(key)) {
+                    return false;
+                }
+                if (!entryEqualAfterRenames(key, entry.getValue(), theirs, renames, keysAreNames)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        List<Object> array = asArray(node);
+        if (array != null) {
+            List<Object> that = asArray(other);
+            if (that == null || that.size() != array.size()) {
+                return false;
+            }
+            for (int i = 0; i < array.size(); i++) {
+                if (!equalAfterRenames(array.get(i), that.get(i), renames, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return Objects.equals(node, other);
+    }
+
+    /** One object entry of {@link #equalAfterRenames}, branching exactly like {@link #rewriteRefs}. */
+    private static boolean entryEqualAfterRenames(String key, Object value, Object theirs,
+                                                  Map<String, String> renames, boolean keysAreNames) {
+        if (keysAreNames) {
+            return equalAfterRenames(value, theirs, renames, false);
+        }
+        if (value instanceof String pointer && "$ref".equals(key)) {
+            return renamedPointer(pointer, renames).equals(theirs);
+        }
+        Map<String, Object> discriminator = "discriminator".equals(key) ? asObject(value) : null;
+        Map<String, Object> mapping = discriminator != null ? asObject(discriminator.get("mapping")) : null;
+        if (mapping != null) {
+            // rewriteRefs rewrites the mapping's string values and nothing else in the discriminator.
+            Map<String, Object> that = asObject(theirs);
+            if (that == null || that.size() != discriminator.size()) {
+                return false;
+            }
+            for (Map.Entry<String, Object> entry : discriminator.entrySet()) {
+                Object other = that.get(entry.getKey());
+                if (other == null && !that.containsKey(entry.getKey())) {
+                    return false;
+                }
+                boolean equal = "mapping".equals(entry.getKey())
+                        ? mappingEqualAfterRenames(mapping, other, renames)
+                        : Objects.equals(entry.getValue(), other);
+                if (!equal) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (isDataKeyword(key, value)) {
+            return Objects.equals(value, theirs);
+        }
+        return equalAfterRenames(value, theirs, renames, NAME_MAPS.contains(key));
+    }
+
+    private static boolean mappingEqualAfterRenames(Map<String, Object> mapping, Object theirs,
+                                                    Map<String, String> renames) {
+        Map<String, Object> that = asObject(theirs);
+        if (that == null || that.size() != mapping.size()) {
+            return false;
+        }
+        for (Map.Entry<String, Object> entry : mapping.entrySet()) {
+            Object other = that.get(entry.getKey());
+            if (other == null && !that.containsKey(entry.getKey())) {
+                return false;
+            }
+            Object value = entry.getValue() instanceof String pointer
+                    ? renamedPointer(pointer, renames) : entry.getValue();
+            if (!Objects.equals(value, other)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The component keys of every pointer {@link #rewriteRefs} would rewrite in {@code node}. */
+    private static void collectRefs(Object node, Set<String> out, boolean keysAreNames) {
+        Map<String, Object> object = asObject(node);
+        List<Object> array = asArray(node);
+        if (object != null) {
+            for (Map.Entry<String, Object> entry : object.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                Map<String, Object> mapping = "discriminator".equals(key) && asObject(value) != null
+                        ? asObject(asObject(value).get("mapping")) : null;
+                if (keysAreNames) {
+                    collectRefs(value, out, false);
+                } else if (value instanceof String pointer && "$ref".equals(key)) {
+                    addComponentKey(pointer, out);
+                } else if (mapping != null) {
+                    for (Object target : mapping.values()) {
+                        if (target instanceof String pointer) {
+                            addComponentKey(pointer, out);
+                        }
+                    }
+                } else if (!isDataKeyword(key, value)) {
+                    collectRefs(value, out, NAME_MAPS.contains(key));
+                }
+            }
+        } else if (array != null) {
+            for (Object element : array) {
+                collectRefs(element, out, false);
+            }
+        }
+    }
+
+    private static void addComponentKey(String pointer, Set<String> out) {
+        int nameEnd = componentNameEnd(pointer);
+        if (nameEnd >= 0) {
+            out.add(componentKey(pointer, nameEnd));
         }
     }
 
