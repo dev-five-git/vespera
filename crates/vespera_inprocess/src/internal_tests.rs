@@ -64,24 +64,20 @@ fn malformed_path_returns_error_not_panic() {
 
 #[test]
 fn malformed_path_split_returns_error_not_panic() {
-    let result = block_on(async {
-        dispatch_and_split(
-            crate::Router::new(),
-            "GET",
-            "bad path with spaces",
-            "",
-            None,
-            std::iter::empty(),
-            None,
-            Body::empty(),
-            false,
-            ConnectionInfo::default(),
-        )
-        .await
-    });
+    let result = build_split_request(
+        "GET",
+        "bad path with spaces",
+        "",
+        None,
+        std::iter::empty(),
+        None,
+        Body::empty(),
+        false,
+        ConnectionInfo::default(),
+    );
     assert!(
         matches!(result, Err((400, _))),
-        "dispatch_and_split must reject a malformed path with 400"
+        "build_split_request must reject a malformed path with 400"
     );
 }
 
@@ -203,4 +199,73 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
         bench_build_request_old("GET", "bad path", "", &[], Bytes::new()),
         usize::MAX
     );
+}
+
+/// The wire dispatch futures do not carry the parsed `WireRequestHeader`
+/// (inline header slots, principal vectors, `Cow`s), the header `Bytes` or
+/// the borrowed request-line / header iterators across the router await:
+/// the request is built synchronously first.  Measured on x86_64 with all
+/// features (before → after): `dispatch_from_bytes_async` 2832 → 2032,
+/// `dispatch_into_async` 2944 → 2144, `dispatch_into_async_borrowed`
+/// 2760 → 2088, `dispatch_streaming_async` 2816 → 2016,
+/// `dispatch_streaming_with_header_async` 2576 → 1776,
+/// `dispatch_bidirectional_streaming` 3040 → 2640 bytes.  Each bound sits
+/// between the two (room for dependency growth, below a regression).  The
+/// futures are only constructed, never polled.
+#[test]
+fn dispatch_futures_do_not_carry_the_parsed_header() {
+    use std::ops::ControlFlow;
+
+    let mut out = [0u8; 1024];
+    let borrowed = [0u8; 8];
+    let sizes = [
+        (
+            "dispatch_from_bytes_async",
+            size_of_val(&crate::dispatch_from_bytes_async(Vec::new())),
+            2432,
+        ),
+        (
+            "dispatch_into_async",
+            size_of_val(&crate::dispatch_into_async(Vec::new(), &mut out)),
+            2544,
+        ),
+        (
+            "dispatch_into_async_borrowed",
+            size_of_val(&crate::dispatch_into_async_borrowed(
+                &borrowed,
+                &mut [0u8; 1024],
+            )),
+            2488,
+        ),
+        (
+            "dispatch_streaming_async",
+            size_of_val(&crate::dispatch_streaming_async(
+                Vec::new(),
+                |_: &[u8]| ControlFlow::Continue(()),
+            )),
+            2416,
+        ),
+        (
+            "dispatch_streaming_with_header_async",
+            size_of_val(&crate::dispatch_streaming_with_header_async(
+                Vec::new(),
+                |_: &[u8]| {},
+                |_: &[u8]| ControlFlow::Continue(()),
+            )),
+            2176,
+        ),
+        (
+            "dispatch_bidirectional_streaming",
+            size_of_val(&crate::dispatch_bidirectional_streaming(
+                Vec::new(),
+                || crate::RequestChunk::End,
+                |_: &[u8]| ControlFlow::Continue(()),
+            )),
+            2840,
+        ),
+    ];
+    for (name, size, bound) in sizes {
+        eprintln!("{name}: {size} bytes (bound {bound})");
+        assert!(size <= bound, "{name}: {size}-byte future exceeds {bound}");
+    }
 }
