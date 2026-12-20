@@ -153,7 +153,7 @@ Why `smart` as the default mode (since 0.2.0)? Measured on a small `GET /health`
 
 Trade-offs the new default makes on your behalf:
 
-- **DIRECT** writes the wire response straight into a pooled direct `ByteBuffer` (per-thread, 64 KiB → `vespera.direct.maxBufferBytes` default 4 MiB). A response larger than the pooled buffer is kept natively and copied into a bigger buffer (or, beyond the cap and for `text/event-stream`, streamed) — the Rust handler runs once. Requests that `Accept` an event stream / NDJSON are streamed from the start.
+- **DIRECT** writes the wire response straight into a pooled direct `ByteBuffer` (per-thread: 16 KiB response / 8 KiB request buffers growing to `vespera.direct.maxBufferBytes`, default 4 MiB, and decaying back when requests stop needing them). A response larger than the pooled buffer is kept natively and copied into a bigger buffer (or, beyond the cap and for `text/event-stream`, streamed) — the Rust handler runs once. Requests that `Accept` an event stream / NDJSON are streamed from the start.
 - **SYNC** fully buffers the response on the JVM heap. The 256 KiB request-size gate keeps the response size reasonable for JSON-RPC-shaped traffic; large or unknown-length bodies still stream.
 - **`BIDIRECTIONAL_STREAMING`** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download still runs chunk-bounded: about `chunkBytes x (slots + 1)` resident per stream (slots = `channelCapacity`, capped at 64 MiB / `chunkBytes` — see [Streaming tuning](#streaming-tuning)), ~4 MiB with the defaults (256 KiB x 17).
 
@@ -757,8 +757,8 @@ Contract:
 - `Integer.MIN_VALUE`: response exceeds 2 GiB (unrepresentable).
 
 `dispatchDirectPooled(byte[] wireRequest, boolean retryOnOverflow)`
-wraps the raw call with per-thread reusable direct buffers (64 KiB
-initial, doubling up to the `vespera.direct.maxBufferBytes` system
+wraps the raw call with per-thread reusable direct buffers (16 KiB
+response / 8 KiB request initial, doubling up to the `vespera.direct.maxBufferBytes` system
 property, default 4 MiB) and returns a read-only view of the response
 valid until the next dispatch on the same thread.  On response
 overflow the finished response stays in a native stash and is copied into
@@ -852,7 +852,7 @@ public DispatchModeResolver dispatchModeResolver() {
 
 The pooled direct-buffer methods (`dispatchDirectPooled`) use
 `ThreadLocal<ByteBuffer[]>` to maintain per-thread reusable buffers
-(64 KiB initial, growing to `vespera.direct.maxBufferBytes`, default
+(16 KiB response / 8 KiB request initial, growing to `vespera.direct.maxBufferBytes`, default
 4 MiB).  In Java 21+, `ThreadLocal` binds to the **virtual thread**
 (not the carrier thread) — so on a virtual thread each dispatch would
 allocate a fresh direct buffer, lose all pooling benefit, and
@@ -939,13 +939,19 @@ thread footprint no longer scales with the servlet pool size. On a large
 servlet pool (e.g. 200 Tomcat threads) the steady-state cost is:
 
 - **Off-heap**: the `DIRECT` fast path keeps two pooled direct
-  `ByteBuffer`s per platform thread — a response buffer (64 KiB →
-  `vespera.direct.maxBufferBytes`, default 4 MiB) and a request buffer (it
-  grows to the largest `DIRECT` request, at most 1 MiB) — so up to
-  `poolThreads × (maxBufferBytes + ~1 MiB)` retained direct memory once each
-  thread has served a large response (adaptive shrink reclaims it after idle
-  dispatches). Lower `vespera.direct.maxBufferBytes` if off-heap
-  pressure matters more than the DIRECT copy savings.
+  `ByteBuffer`s per platform thread: a response buffer that starts at
+  16 KiB and a request buffer that starts at 8 KiB (24 KiB per thread, about
+  5 MiB for 200 threads). Each grows on demand, up to
+  `vespera.direct.maxBufferBytes` (default 4 MiB) for one request, and a
+  grown buffer shrinks back after 8 consecutive dispatches that used at most
+  a quarter of it (to the smallest power of two holding twice the largest of
+  those uses, never below its starting size); a buffer above
+  `vespera.direct.maxRetainedBytes` (default 2 MiB) also shrinks, to at most
+  that cap, after 8 dispatches under it. A response larger than the response
+  buffer costs one native stash fetch, not a second handler run. The heap
+  scratches (8 KiB body copy, 512 B header parse, 256 B header encode) follow
+  the same rule. Lower `vespera.direct.maxBufferBytes` if off-heap pressure
+  matters more than the DIRECT copy savings.
 - **Runtime workers**: one fixed set of async workers for the whole process
   (default: logical CPUs). `SYNC`/`DIRECT` drive their request future on the
   calling Java thread (`block_on`), so they add no worker threads. Cap the
@@ -1540,7 +1546,7 @@ Pre-0.2.0 the autoconfigured default was [`BidirectionalStreamingDispatchModeRes
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | `BIDIRECTIONAL_STREAMING` |
 
 Trade-offs the new default makes:
-- **DIRECT** writes the wire response straight into a pooled per-thread direct `ByteBuffer` (64 KiB → `vespera.direct.maxBufferBytes`, default 4 MiB).  Responses larger than the pooled buffer trigger a single retry with a bigger buffer, which **re-runs the Rust handler** — which is why DIRECT is gated on safe methods only.  (Since the native overflow stash, an overflow is fetched into a grown buffer or streamed from the stash instead; the handler runs once.)
+- **DIRECT** writes the wire response straight into a pooled per-thread direct `ByteBuffer` (16 KiB response / 8 KiB request → `vespera.direct.maxBufferBytes`, default 4 MiB).  Responses larger than the pooled buffer trigger a single retry with a bigger buffer, which **re-runs the Rust handler** — which is why DIRECT is gated on safe methods only.  (Since the native overflow stash, an overflow is fetched into a grown buffer or streamed from the stash instead; the handler runs once.)
 - **SYNC** fully buffers the response on the JVM heap.  The 256 KiB request-size gate keeps the response size reasonable for JSON-RPC-shaped traffic; large or unknown-length bodies still stream.
 
 **Opt out** (restore the pre-0.2.0 default):

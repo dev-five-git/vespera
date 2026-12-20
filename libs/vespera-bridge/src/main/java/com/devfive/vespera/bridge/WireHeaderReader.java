@@ -39,12 +39,15 @@ final class WireHeaderReader {
         WireHeaderStringSupport.clearCurrentThreadBuffers();
     }
 
-    private final ByteBuffer buf;
-    private final byte[] array;
+    // Not final: a pooled reader ({@link #applyPooled}) is re-bound per parse.
+    private ByteBuffer buf;
+    private byte[] array;
     private int pos;
-    private final int end;
+    private int end;
     /** This thread's direct-buffer string scratch, fetched on the first direct string. */
     private byte[] directScratch;
+    /** Set while a pooled reader parses (a re-entrant parse gets a fresh reader). */
+    private boolean inUse;
 
     private WireHeaderReader(ByteBuffer buf, int off, int len) {
         this.buf = buf;
@@ -61,45 +64,46 @@ final class WireHeaderReader {
     }
 
     /**
+     * {@link #apply(byte[], int, int, BiConsumer)} with {@code state}'s pooled
+     * reader (one per thread, re-bound per parse) instead of a new one.
+     */
+    static int applyPooled(BridgeThreadState state, byte[] buf, int off, int len,
+            BiConsumer<String, String> headerSink) {
+        WireHeaderReader r = state.reader;
+        if (r == null) {
+            r = state.reader = new WireHeaderReader(buf, off, len);
+        } else if (r.inUse) {
+            return apply(buf, off, len, headerSink);
+        } else {
+            r.array = buf;
+            r.pos = off;
+            r.end = off + len;
+        }
+        r.inUse = true;
+        try {
+            return applyInner(r, headerSink);
+        } finally {
+            r.inUse = false;
+            r.array = null;
+        }
+    }
+
+    /**
      * Parse the header JSON in {@code buf[off .. off+len]} and apply
      * the headers via {@code headerSink} (invoked once per header value;
      * multiple times for multi-valued headers such as {@code set-cookie}).
      * Returns the parsed status — defaults to {@code 500} when the
      * {@code status} field is absent, matching {@code decodeResponse}.
-     *
-     * <p>The status was previously delivered through an {@code IntConsumer
-     * statusSink} parameter that callers had to thread through an
-     * {@code int[1]} holder + capturing lambda; returning the status
-     * directly drops both per-response allocations at every call site
-     * (sync, direct, streaming header callback, async build).
      */
-    static int apply(
-            ByteBuffer buf,
-            int off,
-            int len,
-            BiConsumer<String, String> headerSink) {
+    static int apply(ByteBuffer buf, int off, int len, BiConsumer<String, String> headerSink) {
         return applyInner(new WireHeaderReader(buf, off, len), headerSink);
     }
 
-    static int apply(
-            byte[] buf,
-            int off,
-            int len,
-            BiConsumer<String, String> headerSink) {
+    static int apply(byte[] buf, int off, int len, BiConsumer<String, String> headerSink) {
         return applyInner(new WireHeaderReader(buf, off, len), headerSink);
     }
 
-    /**
-     * Shared tokenizer body for both {@link #apply(ByteBuffer, int, int,
-     * BiConsumer)} and {@link #apply(byte[], int, int, BiConsumer)} —
-     * they differ only in which constructor built the reader, and the
-     * reader's {@link #byteAt} already branches on whichever backing
-     * storage is non-null, so the parse loop is byte-identical between
-     * the two overloads. Returns the parsed status (default {@code 500}
-     * when absent) — the {@code IntConsumer} sink the previous shape
-     * called exactly once at the very end was a per-response holder +
-     * lambda the caller could now skip.
-     */
+    /** Shared tokenizer body of both {@code apply} overloads (default status {@code 500}). */
     private static int applyInner(
             WireHeaderReader r,
             BiConsumer<String, String> headerSink) {
@@ -122,13 +126,15 @@ final class WireHeaderReader {
                         // the per-request DIRECT/streaming apply() no longer
                         // allocates a fresh key String for each header.
                         while ((k = r.nextKeyCanonical()) != null) {
+                            boolean contentLength = k == WireHeaderStringSupport.CONTENT_LENGTH
+                                    && headerSink instanceof ContentLengthSink;
                             if (r.isArrayStart()) {
                                 r.beginArray();
                                 while (r.hasNextElement()) {
-                                    headerSink.accept(k, r.readString());
+                                    r.deliver(k, contentLength, headerSink);
                                 }
                             } else {
-                                headerSink.accept(k, r.readString());
+                                r.deliver(k, contentLength, headerSink);
                             }
                         }
                     } else {
@@ -163,6 +169,47 @@ final class WireHeaderReader {
     interface PanicFlagSink {
         void markPanicked();
     }
+
+    /**
+     * A header sink that takes {@code content-length} values already parsed
+     * ({@link WireHeaderStringSupport#parseContentLength(String)} semantics,
+     * {@code -1} when malformed) instead of as a {@code String} it would only
+     * parse and drop.
+     */
+    interface ContentLengthSink {
+        void acceptContentLength(long parsed);
+    }
+
+    /** Hand the next header value of {@code key} to {@code sink}. */
+    private void deliver(String key, boolean contentLength, BiConsumer<String, String> sink) {
+        if (contentLength) {
+            ((ContentLengthSink) sink).acceptContentLength(readContentLength());
+        } else {
+            sink.accept(key, readString());
+        }
+    }
+
+    /**
+     * Parse a {@code content-length} string value straight from the bytes when
+     * it is a plain ASCII run (always, for what Rust emits); an escaped one is
+     * decoded first.
+     */
+    private long readContentLength() {
+        skipWs();
+        if (cur() != '"') {
+            throw err("expected string");
+        }
+        int simpleLen = simpleAsciiRun(pos + 1);
+        if (simpleLen < 0) {
+            return WireHeaderStringSupport.parseContentLength(readString());
+        }
+        int start = pos + 1;
+        pos = start + simpleLen + 1;
+        return array != null
+                ? WireHeaderStringSupport.parseContentLength(array, start, simpleLen)
+                : WireHeaderStringSupport.parseContentLength(buf, start, simpleLen);
+    }
+
 
     /**
      * Scan the metadata value for {@code "panicked":"true"} without
@@ -212,10 +259,7 @@ final class WireHeaderReader {
     static final class Decoded {
         int status = 500;
         Map<String, Object> headers;
-        // Defaults to the shared empty immutable map; overwritten by decode()
-        // when a metadata object is present — a single-entry Map.of for the
-        // common {"version":...} shape (no hash table), a LinkedHashMap only
-        // for the rare 2+ key case.
+        /** {@code Map.of()}, a one-entry {@code Map.of}, or a LinkedHashMap for 2+ keys (see decode()). */
         Map<String, String> metadata = Map.of();
         List<Map<String, Object>> validationErrors;
     }
@@ -224,9 +268,7 @@ final class WireHeaderReader {
      * Full decode of the response wire header for
      * {@link VesperaBridge#decodeResponse(byte[])} — {@code status},
      * {@code headers} ({@link String} or {@link List}&lt;String&gt; for
-     * multi-valued names), {@code metadata}, and {@code validation_errors}
-     * — reusing this reader's tested tokenizer (hand-rolled, no per-response
-     * parser or {@code IOContext} allocation).
+     * multi-valued names), {@code metadata}, and {@code validation_errors}.
      *
      * <p>Produces the well-formed, fixed-schema header the Rust {@code serde_json} side
      * emits: status defaults to {@code 500} when absent; {@code headers}
@@ -328,41 +370,28 @@ final class WireHeaderReader {
     /**
      * Well-known response wire keys, kept as shared (interned string-literal)
      * instances so the per-response header / metadata / validation maps reuse
-     * one canonical key String instead of allocating a fresh one each call —
-     * the allocation Jackson's symbol table used to elide.  Plain ASCII by
-     * construction (HTTP field names + the fixed metadata / validation keys).
+     * one canonical key String instead of allocating a fresh one each call.
+     * Plain ASCII by construction (HTTP field names + the fixed metadata /
+     * validation keys).
      *
-     * <p>If the upcoming quoted member key is a plain-ASCII canonical-key entry,
-     * consume it (key + closing quote) and return the shared instance;
-     * otherwise leave {@code pos} untouched and return {@code null} so the
-     * caller falls back to {@link #readString()} — escaped / non-ASCII /
-     * unknown keys still allocate exactly as before.
+     * <p>If the upcoming quoted member key is a plain-ASCII run, consume it
+     * (key + closing quote) and return the shared canonical instance, or a
+     * new String built from that same scan; otherwise (an escape or a byte
+     * {@code >= 0x80}) leave {@code pos} untouched and return {@code null}
+     * so the caller falls back to {@link #readString()}.
      */
-    private String peekCanonicalKey() {
+    private String peekSimpleKey() {
         if (cur() != '"') {
             return null;
         }
-        int p = pos + 1;
-        int start = p;
-        while (p < end) {
-            int b = byteAt(p);
-            if (b == '"') {
-                break;
-            }
-            if (b == '\\' || b >= 0x80) {
-                return null;
-            }
-            p++;
-        }
-        if (p >= end) {
+        int start = pos + 1;
+        int len = simpleAsciiRun(start);
+        if (len < 0) {
             return null;
         }
-        String canon = canonicalKey(start, p - start);
-        if (canon != null) {
-            pos = p + 1;
-            return canon;
-        }
-        return null;
+        String canon = canonicalKey(start, len);
+        pos = start + len + 1;
+        return canon != null ? canon : readAsciiString(start, len);
     }
 
     /**
@@ -383,8 +412,8 @@ final class WireHeaderReader {
             pos++;
             return null;
         }
-        String canon = peekCanonicalKey();
-        String key = (canon != null) ? canon : readString();
+        String simple = peekSimpleKey();
+        String key = simple != null ? simple : readString();
         expect(':');
         return key;
     }
@@ -541,23 +570,23 @@ final class WireHeaderReader {
         pos++;
         // Fast path: a plain run of ASCII bytes (no escape, no byte
         // >= 0x80) — the overwhelmingly common shape for header names /
-        // values — is built in one bulk copy + String construction,
-        // skipping both the StringBuilder and the per-char escape / UTF-8
-        // decode loop below.
-        int simpleLen = simpleAsciiRun();
-        if (simpleLen >= 0) {
-            // `readAsciiString` already branches on `buf.hasArray()` itself:
-            // heap-backed buffers (SYNC / streaming / async, ByteBuffer.wrap)
-            // build the String straight from the backing array (one copy, no
-            // intermediate byte[]), while direct buffers (the DIRECT dispatch
-            // path) fall back to a pooled-scratch bulk-get — so this single
-            // call is already optimal for both buffer kinds. The previous outer
-            // `if (buf.hasArray()) ... else ...` invoked the identical call in
-            // both arms (dead branch); collapsed here.
-            String s = readAsciiString(pos, simpleLen);
-            pos += simpleLen + 1; // consume the run + the closing quote
-            return s;
+        // values — is one shared common value or one bulk String
+        // construction, skipping the escape / UTF-8 decoder (kept in
+        // readStringSlow so this method stays small enough to inline).
+        int simpleLen = simpleAsciiRun(pos);
+        if (simpleLen < 0) {
+            return readStringSlow();
         }
+        String common = array != null
+                ? WireHeaderStringSupport.commonValue(array, pos, simpleLen)
+                : WireHeaderStringSupport.commonValue(buf, pos, simpleLen);
+        String s = common != null ? common : readAsciiString(pos, simpleLen);
+        pos += simpleLen + 1; // consume the run + the closing quote
+        return s;
+    }
+
+    /** The escape / UTF-8 decoding path of {@link #readString()} ({@code pos} just past the opening quote). */
+    private String readStringSlow() {
         StringBuilder sb = new StringBuilder(Math.min(end - pos, 256));
         while (pos < end) {
             int b = byteAt(pos++);
@@ -674,7 +703,7 @@ final class WireHeaderReader {
             pos = start;
             throw err("expected number");
         }
-        String token = asciiToken(start, pos - start);
+        String token = readAsciiString(start, pos - start);
         try {
             if (floating) {
                 return Double.valueOf(token);
@@ -696,10 +725,6 @@ final class WireHeaderReader {
             any = true;
         }
         return any;
-    }
-
-    private String asciiToken(int start, int len) {
-        return readAsciiString(start, len);
     }
 
     private String readAsciiString(int start, int len) {
@@ -725,17 +750,29 @@ final class WireHeaderReader {
      * return its byte length; otherwise {@code -1}, so the caller falls
      * back to the full escape / UTF-8 decoder.  Does not move {@code pos}.
      */
-    private int simpleAsciiRun() {
-        int p = pos;
-        while (p < end) {
-            int b = byteAt(p);
+    private int simpleAsciiRun(int from) {
+        byte[] a = array;
+        if (a != null) {
+            for (int p = from; p < end; p++) {
+                int b = a[p];
+                if (b == '"') {
+                    return p - from;
+                }
+                // Negative = a byte >= 0x80.
+                if (b == '\\' || b < 0) {
+                    return -1;
+                }
+            }
+            return -1;
+        }
+        for (int p = from; p < end; p++) {
+            int b = buf.get(p) & 0xFF;
             if (b == '"') {
-                return p - pos;
+                return p - from;
             }
             if (b == '\\' || b >= 0x80) {
                 return -1;
             }
-            p++;
         }
         return -1;
     }

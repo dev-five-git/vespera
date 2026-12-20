@@ -769,7 +769,7 @@ class VesperaWireTest {
                 "admin ", "GET", "/app", null, Map.of(), null);
         assertEquals("admin", headerJson(appWire).path("app").asText());
 
-        VesperaWireCodec.ExposedByteArrayOutputStream header = VesperaWireCodec.fillHeaderJson(
+        ExposedByteArrayOutputStream header = VesperaWireCodec.fillHeaderJson(
                 null, "GET", "/\uD800x", null, Map.of());
         String json = new String(
                 header.backingArray(), 0, header.size(), StandardCharsets.UTF_8);
@@ -790,17 +790,17 @@ class VesperaWireTest {
 
     @Test
     void exposedHeaderBufferGrowthAndBoundsAreSpecified() throws Exception {
-        VesperaWireCodec.ExposedByteArrayOutputStream bytes =
-                new VesperaWireCodec.ExposedByteArrayOutputStream(0);
+        ExposedByteArrayOutputStream bytes =
+                new ExposedByteArrayOutputStream(0);
         bytes.put('a');
-        bytes.putAscii("bc");
+        bytes.putBytes(ExposedByteArrayOutputStream.ascii("bc"));
         // A non-empty range: "ignored"[3, 6) is "ore", which must grow the buffer (4 -> 8).
         bytes.putAsciiSlice("ignored", 3, 6);
 
         assertEquals(8, bytes.capacity());
         assertEquals("abcore", new String(bytes.backingArray(), 0, bytes.size(), StandardCharsets.US_ASCII));
 
-        Method growCap = VesperaWireCodec.ExposedByteArrayOutputStream.class
+        Method growCap = ExposedByteArrayOutputStream.class
                 .getDeclaredMethod("growCap", int.class, int.class);
         growCap.setAccessible(true);
         assertEquals(64 * 1024 * 1024, growCap.invoke(null, 40 * 1024 * 1024, 60 * 1024 * 1024));
@@ -843,11 +843,11 @@ class VesperaWireTest {
     @Test
     void oversizedReusableBufferIsLazilyReplaced() {
         VesperaWireCodec.clearCurrentThreadBuffers();
-        VesperaWireCodec.ExposedByteArrayOutputStream oversized = VesperaWireCodec.fillHeaderJson(
+        ExposedByteArrayOutputStream oversized = VesperaWireCodec.fillHeaderJson(
                 null, "GET", "/x", null, Map.of("x-big", "x".repeat(40 * 1024)));
         assertTrue(oversized.capacity() > 32 * 1024);
 
-        VesperaWireCodec.ExposedByteArrayOutputStream replacement =
+        ExposedByteArrayOutputStream replacement =
                 VesperaWireCodec.fillHeaderJson(null, "GET", "/next", null, Map.of());
 
         assertEquals(256, replacement.capacity());

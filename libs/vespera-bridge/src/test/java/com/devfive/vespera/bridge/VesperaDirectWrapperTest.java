@@ -131,8 +131,8 @@ class VesperaDirectWrapperTest {
         }
 
         assertTrue(VesperaDirectBufferPool.directPoolPresentForTest());
-        assertEquals(64 * 1024, pool[0].capacity());
-        assertEquals(64 * 1024, pool[1].capacity());
+        assertEquals(VesperaDirectBufferPool.DIRECT_REQUEST_FLOOR, pool[0].capacity(), "never below the floor");
+        assertEquals(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR, pool[1].capacity(), "never below the floor");
     }
 
     @Test
@@ -142,13 +142,15 @@ class VesperaDirectWrapperTest {
         pool[0] = ByteBuffer.allocateDirect(3 * 1024 * 1024);
         pool[1] = ByteBuffer.allocateDirect(3 * 1024 * 1024);
 
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 7; i++) {
             VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, 1);
+            assertEquals(3 * 1024 * 1024, pool[1].capacity(), "kept for 7 small dispatches");
         }
+        VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, 1);
 
         assertTrue(VesperaDirectBufferPool.directPoolPresentForTest());
-        assertEquals(64 * 1024, pool[0].capacity());
-        assertEquals(64 * 1024, pool[1].capacity());
+        assertEquals(VesperaDirectBufferPool.DIRECT_REQUEST_FLOOR, pool[0].capacity());
+        assertEquals(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR, pool[1].capacity());
     }
 
     @Test
@@ -162,8 +164,66 @@ class VesperaDirectWrapperTest {
         }
 
         assertTrue(VesperaDirectBufferPool.directPoolPresentForTest());
-        assertEquals(64 * 1024, pool[0].capacity());
+        assertEquals(VesperaDirectBufferPool.DIRECT_REQUEST_FLOOR, pool[0].capacity());
         assertEquals(1024 * 1024, pool[1].capacity());
+    }
+
+    @Test
+    void anyGrownBufferDecaysToTwiceItsLargestRecentUse() {
+        VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
+        // Grown by one large response, well under the 2 MiB retain cap.
+        pool[1] = ByteBuffer.allocateDirect(1024 * 1024);
+        for (int i = 0; i < 8; i++) {
+            // Uses of at most a quarter (here 100 KiB of 1 MiB) count as small.
+            VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, i == 3 ? 100 * 1024 : 20 * 1024);
+        }
+        assertEquals(256 * 1024, pool[1].capacity(), "power of two >= 2 x 100 KiB");
+
+        // A use above a quarter restarts the streak: no further shrink.
+        for (int i = 0; i < 16; i++) {
+            VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, i % 4 == 0 ? 100 * 1024 : 1);
+        }
+        assertEquals(256 * 1024, pool[1].capacity());
+    }
+
+    @Test
+    void responseBufferNeverDecaysBelowTheMinDirectOutFloorOnAnyThread() throws Exception {
+        // Native answers an out buffer under MIN_DIRECT_OUT_BYTES (1 KiB) with
+        // -(1024) without dispatching, and synthesized error wires only fit in
+        // >= 1 KiB: the pooled response buffer must stay comfortably above it.
+        assertTrue(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR >= 4 * 1024);
+        Runnable maximalDecay = () -> {
+            VesperaDirectBufferPool.clearCurrentThreadBuffers();
+            ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
+            pool[1] = ByteBuffer.allocateDirect(8 * 1024 * 1024);
+            for (int i = 0; i < 10 * BridgeThreadState.DECAY_DISPATCHES; i++) {
+                VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 0, 0);
+            }
+            assertEquals(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR, pool[1].capacity());
+            VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        };
+        maximalDecay.run();
+        java.lang.reflect.Method ofVirtual;
+        try {
+            ofVirtual = Thread.class.getMethod("ofVirtual");
+        } catch (NoSuchMethodException pre21) {
+            return; // no virtual threads on this runtime
+        }
+        Object builder = ofVirtual.invoke(null);
+        Thread vt = (Thread) builder.getClass().getMethod("unstarted", Runnable.class)
+                .invoke(builder, (Runnable) () -> {
+                    maximalDecay.run();
+                    // The proxy path never pools on a virtual thread.
+                    assertTrue(VesperaDirectBufferPool.currentThreadIsVirtual());
+                });
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+        vt.setUncaughtExceptionHandler((t, e) -> failure.set(e));
+        vt.start();
+        vt.join();
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
     }
 
     @Test
@@ -342,18 +402,21 @@ class VesperaDirectWrapperTest {
 
     @Test
     void growthRoundsUpToTheNeedAndDoublesWithinTheCap() throws Exception {
-        Method grownCapacity = VesperaDirectBufferPool.class.getDeclaredMethod("grownCapacity", int.class);
+        Method grownCapacity = VesperaDirectBufferPool.class.getDeclaredMethod("grownCapacity", int.class, int.class);
         grownCapacity.setAccessible(true);
 
-        assertEquals(64 * 1024, grownCapacity.invoke(null, 1));
+        assertEquals(64 * 1024, grownCapacity.invoke(null, 64 * 1024, 1));
         // Each doubling step is exercised, not only the first and the last: 64 KiB -> 128 KiB
         // for a need just above the initial size, and 2 MiB -> 4 MiB for a need just above 2 MiB.
-        assertEquals(128 * 1024, grownCapacity.invoke(null, 100 * 1024));
-        assertEquals(4 * 1024 * 1024, grownCapacity.invoke(null, 2 * 1024 * 1024 + 1));
-        assertEquals(4 * 1024 * 1024, grownCapacity.invoke(null, 3 * 1024 * 1024));
+        assertEquals(128 * 1024, grownCapacity.invoke(null, 64 * 1024, 100 * 1024));
+        // The pooled buffers grow from their own floors (8 KiB request, 16 KiB response).
+        assertEquals(8 * 1024, grownCapacity.invoke(null, 8 * 1024, 1));
+        assertEquals(128 * 1024, grownCapacity.invoke(null, 16 * 1024, 70_000));
+        assertEquals(4 * 1024 * 1024, grownCapacity.invoke(null, 64 * 1024, 2 * 1024 * 1024 + 1));
+        assertEquals(4 * 1024 * 1024, grownCapacity.invoke(null, 64 * 1024, 3 * 1024 * 1024));
         // A need at the maximum is served at the maximum; larger needs never reach
         // the pool (they take the heap fallback), so no above-cap case is asserted.
-        assertEquals(4 * 1024 * 1024, grownCapacity.invoke(null, 4 * 1024 * 1024));
+        assertEquals(4 * 1024 * 1024, grownCapacity.invoke(null, 64 * 1024, 4 * 1024 * 1024));
     }
 
     @Test
