@@ -127,37 +127,48 @@ pub fn response_alloc_failed_wire(len: usize) -> Vec<u8> {
 /// [`Deadline::start`] reads [`crate::dispatch_timeout`] once; when the
 /// timeout is disabled (the default) no timer is created and
 /// [`Deadline::run`] is a plain `.await` — the hot path pays one
-/// `OnceLock` load.  When enabled, ONE timer is registered per dispatch and
-/// reused across every awaited phase (pre-commit dispatch, `422` prefetch,
-/// each post-commit body frame), so per-chunk streaming adds no timer
-/// registrations.
+/// `OnceLock` load.  When enabled, `start` only records the expiry instant:
+/// the timer (a boxed `Sleep`, whose construction clones the runtime handle)
+/// is created the first time a run's future is pending, so a dispatch that
+/// completes on its first poll never registers one.  Once created, ONE timer
+/// is reused across every awaited phase (pre-commit dispatch, `422`
+/// prefetch, each post-commit body frame), so per-chunk streaming adds no
+/// timer registrations.  The expiry instant is fixed at `start`, so a lazily
+/// created timer fires exactly when an eager one would have (at once, when
+/// the deadline already passed by the first pending poll).
 pub struct Deadline {
+    at: Option<tokio::time::Instant>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Deadline {
     /// Start the configured deadline (or a disabled one).
     ///
-    /// Must be called from within a Tokio runtime with the time driver
-    /// enabled **when a timeout is configured**.
+    /// A run that is pending must be polled within a Tokio runtime with the
+    /// time driver enabled **when a timeout is configured**.
     #[must_use]
     pub fn start() -> Self {
-        let sleep = crate::config::dispatch_timeout()
-            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
-            .map(|at| Box::pin(tokio::time::sleep_until(at)));
-        Self { sleep }
+        Self::until(
+            crate::config::dispatch_timeout()
+                .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout)),
+        )
+    }
+
+    /// A deadline expiring at `at` (`None`: never).
+    const fn until(at: Option<tokio::time::Instant>) -> Self {
+        Self { at, sleep: None }
     }
 
     /// A deadline that never expires (unit tests of the streaming tails).
     #[cfg(test)]
     pub const fn disabled() -> Self {
-        Self { sleep: None }
+        Self::until(None)
     }
 
-    /// Whether a timeout is configured (a timer is armed).
+    /// Whether a timeout is configured.
     #[must_use]
     pub const fn is_armed(&self) -> bool {
-        self.sleep.is_some()
+        self.at.is_some()
     }
 
     /// Drive `fut` until it completes (`Some`) or the deadline elapses
@@ -172,13 +183,15 @@ impl Deadline {
     /// every small request then moves around.  Pinned in the caller's state,
     /// the inner future is stored exactly once.
     pub async fn run<F: Future>(&mut self, mut fut: Pin<&mut F>) -> Option<F::Output> {
-        let Some(sleep) = self.sleep.as_mut() else {
+        let Some(at) = self.at else {
             return Some(fut.await);
         };
+        let sleep = &mut self.sleep;
         poll_fn(|cx| {
             if let Poll::Ready(out) = fut.as_mut().poll(cx) {
                 return Poll::Ready(Some(out));
             }
+            let sleep = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
             if sleep.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(None);
             }
@@ -509,11 +522,9 @@ mod tests {
     #[test]
     fn deadline_elapses_and_stays_elapsed() {
         block_on(async {
-            let mut deadline = Deadline {
-                sleep: Some(Box::pin(tokio::time::sleep(
-                    std::time::Duration::from_millis(5),
-                ))),
-            };
+            let mut deadline = Deadline::until(Some(
+                tokio::time::Instant::now() + std::time::Duration::from_millis(5),
+            ));
             assert_eq!(deadline.run(pin!(std::future::pending::<()>())).await, None);
             assert_eq!(
                 deadline.run(pin!(std::future::pending::<()>())).await,
@@ -525,6 +536,43 @@ mod tests {
                 Some(1),
                 "an immediately-ready future still wins"
             );
+        });
+    }
+
+    #[test]
+    fn deadline_creates_no_timer_for_a_future_ready_at_once() {
+        block_on(async {
+            let mut deadline = Deadline::until(Some(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            ));
+            assert!(deadline.is_armed());
+            assert_eq!(deadline.run(pin!(async { 7 })).await, Some(7));
+            assert!(deadline.sleep.is_none(), "no timer was registered");
+        });
+    }
+
+    #[test]
+    fn deadline_lets_a_pending_future_finish_in_time() {
+        block_on(async {
+            let mut deadline = Deadline::until(Some(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            ));
+            let pending_once = async {
+                tokio::task::yield_now().await;
+                8
+            };
+            assert_eq!(deadline.run(pin!(pending_once)).await, Some(8));
+            assert!(deadline.sleep.is_some(), "the first pending poll armed it");
+        });
+    }
+
+    #[test]
+    fn deadline_already_past_at_the_first_pending_poll_fires_at_once() {
+        block_on(async {
+            let past = tokio::time::Instant::now();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            let mut deadline = Deadline::until(Some(past));
+            assert_eq!(deadline.run(pin!(std::future::pending::<()>())).await, None);
         });
     }
 
