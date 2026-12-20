@@ -102,6 +102,11 @@ pub fn async_overloaded_wire() -> Vec<u8> {
 }
 
 /// Concurrency cap: a counter plus the admit/release protocol around it.
+///
+/// On its own 128-byte line (like the `cancel.rs` shards): every async
+/// dispatch writes it twice, from any thread, and the read-mostly cap value
+/// next to it must not share that line.
+#[repr(align(128))]
 pub struct InFlightCap {
     count: AtomicUsize,
 }

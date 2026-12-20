@@ -27,6 +27,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
 /// In-flight lease count + shut-down flag in one atomic word.
+///
+/// On its own 128-byte line (like the `cancel.rs` shards): every dispatch
+/// writes it from whichever thread it runs on, and the read-mostly statics
+/// next to it (the runtime `OnceLock` each dispatch also reads) must not
+/// share that line.
+#[repr(align(128))]
 pub struct LeaseGate {
     state: AtomicUsize,
 }
