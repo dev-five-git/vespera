@@ -418,6 +418,13 @@ pub fn get_shallow_parsed_file(path: &Path) -> Option<syn::File> {
     shallow::parse_shallow(&content)
 }
 
+/// `syn::parse_file` of `content` already read through this cache (a
+/// [`derived`] computation's argument), counted with the other AST parses.
+pub fn parse_content(content: &str) -> Option<syn::File> {
+    FILE_CACHE.with(|cache| cache.borrow_mut().ast_parses += 1);
+    syn::parse_file(content).ok()
+}
+
 /// Every `.rs` file under `dir` (sorted), served from the epoch-validated
 /// directory cache shared with the struct lookups.
 pub fn list_rs_files(dir: &Path) -> Arc<[PathBuf]> {

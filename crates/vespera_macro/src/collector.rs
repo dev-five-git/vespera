@@ -20,12 +20,40 @@ use crate::{
     route_impl::StoredRouteInfo,
 };
 
+/// What a route file's own inner attributes say about it (none for a file that
+/// cannot be read or parsed).
+#[derive(Default)]
+struct InnerAttrs {
+    /// Its `#![cfg(..)]` predicates.
+    cfgs: Vec<String>,
+    /// Whether an inner `#![cfg(test)]` makes it test-only.
+    test_only: bool,
+}
+
+/// The [`InnerAttrs`] of `file`, read off one parse per content version
+/// (`file_cache::derived`): every `vespera!` cache miss asks for each route
+/// file. Only a `cfg` / `cfg_attr` attribute yields a predicate, so a file
+/// whose text has no `cfg` is not parsed.
+fn inner_attrs(file: &Path) -> std::rc::Rc<InnerAttrs> {
+    use crate::schema_macro::file_cache;
+    file_cache::derived(file, |content| {
+        if !content.contains("cfg") {
+            return InnerAttrs::default();
+        }
+        file_cache::parse_content(content).map_or_else(InnerAttrs::default, |file_ast| {
+            InnerAttrs {
+                cfgs: module_scope::cfg_predicates(&file_ast.attrs),
+                test_only: test_scope::attrs_test_only(&file_ast.attrs),
+            }
+        })
+    })
+    .unwrap_or_default()
+}
+
 /// The `#![cfg(..)]` predicates of a route file's own inner attributes: they
 /// gate every route in it, as its declaration's `#[cfg(..)]` does.
 fn inner_cfgs(file: &Path) -> Vec<String> {
-    crate::schema_macro::file_cache::get_parsed_file(file).map_or_else(Vec::new, |file_ast| {
-        module_scope::cfg_predicates(&file_ast.attrs)
-    })
+    inner_attrs(file).cfgs.clone()
 }
 
 /// The compile error of a fast-path `file` whose stored handler is declared
@@ -45,8 +73,7 @@ fn reject_stored_inline_module(
 
 /// Whether `file` is test-only through its own inner `#![cfg(test)]`.
 fn inner_test_only(file: &Path) -> bool {
-    crate::schema_macro::file_cache::get_parsed_file(file)
-        .is_some_and(|file_ast| test_scope::attrs_test_only(&file_ast.attrs))
+    inner_attrs(file).test_only
 }
 
 /// Kebab-case a route path for the file-based routing convention
@@ -234,9 +261,10 @@ fn push_gated_file_routes(
 }
 
 /// Fast path: push one file's routes straight from its `ROUTE_STORAGE`
-/// entries, without parsing the route file for route discovery. The test-scope
-/// decision below reads the file cache's parse (`file_cache::derived`), so the
-/// file is parsed at most once per content version.
+/// entries, without parsing the route file for route discovery. The caller's
+/// test-scope and inner-attribute decisions read plain data kept once per
+/// content version (`file_cache::derived`), so they parse the file at most
+/// once per content version too.
 ///
 /// `module_path` / `file_path` are the per-file invariants; the last route
 /// MOVES them out via [`take_or_clone`], every earlier route clones.
@@ -609,16 +637,18 @@ fn not_test_twin_routes(
 
 /// `not_test_twin_routes` of a fast-path `file`; its stored entries name the
 /// routes the test build kept. Only a file whose text mentions `not` can hold
-/// such a gate, so any other file is not parsed.
+/// such a gate, so any other file is not parsed. Without a gate on the file's
+/// module (`module_cfg` empty) a route's gate is its own `#[cfg]` /
+/// `#[cfg_attr]`, so a file whose text has no `cfg` is not parsed either.
 fn unstored_not_test_routes(
     file: &Path,
     (file_path, base_path, module_path): (&str, &str, &str),
     module_cfg: &[String],
     stored_routes: &[&StoredRouteInfo],
 ) -> Vec<RouteMetadata> {
-    if !crate::schema_macro::file_cache::get_file_content(file)
-        .is_some_and(|content| content.contains("not"))
-    {
+    if !crate::schema_macro::file_cache::get_file_content(file).is_some_and(|content| {
+        content.contains("not") && (!module_cfg.is_empty() || content.contains("cfg"))
+    }) {
         return Vec::new();
     }
     let stored_names: Vec<&str> = stored_routes
