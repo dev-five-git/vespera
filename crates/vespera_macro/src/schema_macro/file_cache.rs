@@ -289,7 +289,7 @@ pub fn bump_epoch() {
 /// reads each source file once; the macro itself only ever writes `.json`
 /// files, never anything this cache reads.  Then a fingerprint or directory
 /// listing is fetched once per process instead of once per invocation.
-fn sources_stable() -> bool {
+pub(crate) fn sources_stable() -> bool {
     static STABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let compute = || {
         !crate::macro_storage::in_long_lived_server()
