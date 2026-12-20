@@ -1,5 +1,6 @@
 ---
 source: crates/vespera_macro/src/router_codegen/generator/tests_docs.rs
+assertion_line: 57
 expression: "render(docs_url, redoc_url, spec_url, &merge_apps)"
 ---
 fn create_app() {
@@ -8,36 +9,44 @@ fn create_app() {
         vespera::axum::Router::new()
             .route(
                 "/docs",
-                vespera::axum::routing::get(|| async {
-                    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                    let html = HTML
-                        .get_or_init(|| vespera::docs::swagger_ui_html(__VESPERA_SPEC));
-                    vespera::axum::response::Html(html.as_str())
+                vespera::axum::routing::get(|
+                    __vespera_request: vespera::axum::extract::Request|
+                async move {
+                    static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    DOCUMENT
+                        .respond(
+                            &__vespera_request,
+                            "text/html; charset=utf-8",
+                            || (vespera::docs::swagger_ui_html(__VESPERA_SPEC)).into(),
+                        )
                 }),
             )
             .route(
                 "/redoc",
-                vespera::axum::routing::get(|| async {
-                    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                    let html = HTML
-                        .get_or_init(|| vespera::docs::redoc_html(__VESPERA_SPEC));
-                    vespera::axum::response::Html(html.as_str())
+                vespera::axum::routing::get(|
+                    __vespera_request: vespera::axum::extract::Request|
+                async move {
+                    static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    DOCUMENT
+                        .respond(
+                            &__vespera_request,
+                            "text/html; charset=utf-8",
+                            || (vespera::docs::redoc_html(__VESPERA_SPEC)).into(),
+                        )
                 }),
             )
             .route(
                 "/openapi.json",
-                vespera::axum::routing::get(|| async {
-                    (
-                        [
-                            (
-                                vespera::axum::http::header::CONTENT_TYPE,
-                                vespera::axum::http::HeaderValue::from_static(
-                                    "application/json",
-                                ),
-                            ),
-                        ],
-                        __VESPERA_SPEC,
-                    )
+                vespera::axum::routing::get(|
+                    __vespera_request: vespera::axum::extract::Request|
+                async move {
+                    static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    DOCUMENT
+                        .respond(
+                            &__vespera_request,
+                            "application/json",
+                            || (__VESPERA_SPEC).into(),
+                        )
                 }),
             )
     }
