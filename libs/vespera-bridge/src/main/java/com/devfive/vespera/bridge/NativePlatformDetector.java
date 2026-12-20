@@ -1,15 +1,17 @@
 package com.devfive.vespera.bridge;
 
-import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.Stream;
 
 /**
  * Resolves the {@code native/<platform>/} resource folders the bundled cdylib
@@ -48,8 +50,12 @@ final class NativePlatformDetector {
 
     /** Host file system access, injectable so tests do not depend on the host. */
     interface LibcProbe {
-        /** Lines of {@code /proc/self/maps}, or {@code null} when unreadable. */
-        List<String> selfMaps();
+        /**
+         * Lines of {@code /proc/self/maps}, read lazily (the caller closes the
+         * stream and stops at the first recognised libc), or {@code null} when
+         * unreadable.
+         */
+        Stream<String> selfMaps();
 
         /** File names in {@code dir}; empty when it is missing or unreadable. */
         List<String> listDir(String dir);
@@ -58,14 +64,9 @@ final class NativePlatformDetector {
     /** The real host probe. */
     static final LibcProbe HOST = new LibcProbe() {
         @Override
-        public List<String> selfMaps() {
-            try (BufferedReader reader = Files.newBufferedReader(
-                    Paths.get("/proc/self/maps"), StandardCharsets.ISO_8859_1)) {
-                List<String> lines = new ArrayList<>();
-                for (String line; (line = reader.readLine()) != null; ) {
-                    lines.add(line);
-                }
-                return lines;
+        public Stream<String> selfMaps() {
+            try {
+                return Files.lines(Paths.get("/proc/self/maps"), StandardCharsets.ISO_8859_1);
             } catch (IOException | SecurityException | UnsupportedOperationException unreadable) {
                 return null;
             }
@@ -128,19 +129,24 @@ final class NativePlatformDetector {
             if (libc.equals("glibc") || libc.equals("gnu")) return false;
             // Unknown value: ignore it and detect.
         }
-        List<String> maps = probe.selfMaps();
-        if (maps != null) {
-            for (String line : maps) {
-                String file = mappedFileName(line);
-                if (file == null) continue;
-                if (file.startsWith("ld-musl-") || file.startsWith("libc.musl-")) return true;
-                if (file.startsWith("libc.so.6") || file.startsWith("libc-2.")
-                        || file.startsWith("ld-linux")) {
-                    return false;
+        // Streamed: the libc is mapped near the top, so the scan stops long
+        // before the end of a JVM's (thousands of lines long) maps.
+        try (Stream<String> maps = probe.selfMaps()) {
+            if (maps != null) {
+                for (Iterator<String> lines = maps.iterator(); lines.hasNext(); ) {
+                    String file = mappedFileName(lines.next());
+                    if (file == null) continue;
+                    if (file.startsWith("ld-musl-") || file.startsWith("libc.musl-")) return true;
+                    if (file.startsWith("libc.so.6") || file.startsWith("libc-2.")
+                            || file.startsWith("ld-linux")) {
+                        return false;
+                    }
                 }
             }
             // Readable maps without a recognisable libc (a static launcher?):
             // fall through to the file-system heuristic.
+        } catch (UncheckedIOException | SecurityException unreadable) {
+            // A read failure before a recognised libc: the file-system heuristic.
         }
         boolean muslLoader = probe.listDir("/lib").stream().anyMatch(n -> n.startsWith("ld-musl-"));
         if (!muslLoader) return false;
