@@ -428,3 +428,48 @@ fn external_crate_renders_the_leading_colon_only_when_written(
     .to_string();
     assert!(rendered.contains(expected), "{rendered}");
 }
+
+/// The call-site module is the file's module plus the inline `mod`s around the
+/// line, kept for the invocation (a repeated ask in the same epoch, a new epoch
+/// with the files unchanged and a line elsewhere all answer like a fresh
+/// computation), and an edit of the file is seen by the next invocation.
+#[rstest::rstest]
+#[case::inside_inline_mod(3, "crate::models::inner")]
+#[case::top_level(1, "crate::models")]
+fn call_site_module_at_is_memoised_per_invocation(#[case] line: usize, #[case] expected: &str) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod models;\n").unwrap();
+    let models = src.join("models.rs");
+    std::fs::write(
+        &models,
+        "pub struct Top;\npub mod inner {\n    pub struct In;\n}\n",
+    )
+    .unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let ask = || call_site_module_at(models.clone(), line).map(|module| module.join("::"));
+
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(ask().as_deref(), Some(expected));
+    assert_eq!(
+        ask().as_deref(),
+        Some(expected),
+        "a hit in the same invocation"
+    );
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(
+        ask().as_deref(),
+        Some(expected),
+        "a new invocation recomputes"
+    );
+
+    // The inline module moves below the line: the next invocation sees it.
+    std::fs::write(
+        &models,
+        "pub struct Top;\npub struct Moved;\n\n\npub mod inner {}\n",
+    )
+    .unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(ask().as_deref(), Some("crate::models"));
+}

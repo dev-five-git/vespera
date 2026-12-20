@@ -735,6 +735,20 @@ fn requested_module_path_in(
 /// module plus its enclosing inline `mod`s); `None` without a call-site
 /// file (unit tests).
 pub fn call_site_module() -> Option<Vec<String>> {
+    #[cfg(test)]
+    if let Some(module) = TEST_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
+        return Some(module);
+    }
+    if let Some(module) = INHERITED_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
+        return Some(module);
+    }
+    proc_macro2::Span::call_site()
+        .local_file()
+        .and_then(|file| call_site_module_at(file, call_site_line()))
+}
+
+/// [`call_site_module`] of a macro invoked on `line` of `file`.
+fn call_site_module_at(file: std::path::PathBuf, line: usize) -> Option<Vec<String>> {
     use crate::schema_macro::file_cache::{Tracked, current_epoch};
     type Memo = Option<(
         (u64, std::path::PathBuf, usize),
@@ -743,15 +757,6 @@ pub fn call_site_module() -> Option<Vec<String>> {
     thread_local! {
         static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
     }
-    #[cfg(test)]
-    if let Some(module) = TEST_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
-        return Some(module);
-    }
-    if let Some(module) = INHERITED_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
-        return Some(module);
-    }
-    let file = proc_macro2::Span::call_site().local_file()?;
-    let line = call_site_line();
     // One macro invocation asks many times (every field type and serde path
     // of a `schema_type!`); its answer cannot change within the invocation,
     // whose crate layout is fixed (`crate_layout` is memoised per epoch). A

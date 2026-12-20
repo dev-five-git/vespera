@@ -853,6 +853,19 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Ends a [`with_parse_memo`] scope on drop (also while unwinding) when it
+/// opened the memo; declared outside the generic function, so it is one
+/// non-generic `Drop` impl.
+struct MemoScope(bool);
+
+impl Drop for MemoScope {
+    fn drop(&mut self) {
+        if self.0 {
+            PARSE_MEMO.with(|memo| *memo.borrow_mut() = None);
+        }
+    }
+}
+
 /// Run `compute` with the parses of [`parse_items`] kept for its duration: one
 /// alias resolution, and more so a file's batch of handler signatures, reads
 /// the same few files of `src/` again and again (each nominal / glob check
@@ -860,19 +873,11 @@ thread_local! {
 /// invocation that parsed it, and the files cannot change meanwhile (the file
 /// cache revalidates once per invocation). A nested call shares the outer memo.
 pub fn with_parse_memo<T>(compute: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            if self.0 {
-                PARSE_MEMO.with(|memo| *memo.borrow_mut() = None);
-            }
-        }
-    }
     let owner = PARSE_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         memo.is_none() && memo.replace(HashMap::new()).is_none()
     });
-    let _reset = Reset(owner);
+    let _scope = MemoScope(owner);
     compute()
 }
 
