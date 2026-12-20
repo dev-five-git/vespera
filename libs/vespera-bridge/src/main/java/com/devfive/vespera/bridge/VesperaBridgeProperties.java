@@ -183,6 +183,20 @@ public class VesperaBridgeProperties {
     private boolean multipartPassthrough = true;
 
     /**
+     * Servlet proxy only: whether the proxy's handler method is called
+     * directly by {@link VesperaProxyHandlerAdapter} instead of through
+     * {@code RequestMappingHandlerAdapter} (about thirty fewer objects per
+     * request).  Takes effect only where it is provably equivalent (exactly
+     * {@link VesperaProxyController} with a built-in dispatch-mode resolver,
+     * no applicable {@code @ControllerAdvice} {@code @ModelAttribute}
+     * methods, default handler-adapter cache / session settings); mapping,
+     * interceptors, CORS, exception handling and filters are unchanged.
+     * Default {@code true}; {@code false} always uses the handler-method
+     * adapter.
+     */
+    private boolean fastHandlerAdapter = true;
+
+    /**
      * Maximum request-body bytes the Spring proxy may buffer for
      * SYNC/ASYNC/DIRECT/STREAMING dispatch modes, and the WebFlux proxy, which
      * always aggregates the request body ({@code 413} when exceeded).  The
@@ -354,6 +368,14 @@ public class VesperaBridgeProperties {
 
     public void setMultipartPassthrough(boolean multipartPassthrough) {
         this.multipartPassthrough = multipartPassthrough;
+    }
+
+    public boolean isFastHandlerAdapter() {
+        return fastHandlerAdapter;
+    }
+
+    public void setFastHandlerAdapter(boolean fastHandlerAdapter) {
+        this.fastHandlerAdapter = fastHandlerAdapter;
     }
 
     public long getMaxBufferedRequestBytes() {

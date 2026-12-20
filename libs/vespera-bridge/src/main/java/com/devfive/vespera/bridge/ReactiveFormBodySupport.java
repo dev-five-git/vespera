@@ -222,6 +222,24 @@ final class ReactiveFormBodySupport {
     }
 
     /**
+     * Whether a safe request ({@code GET} / {@code HEAD} / {@code OPTIONS}) provably has
+     * no body without reading it: {@code Content-Length: 0}, or neither
+     * {@code Content-Length} nor {@code Transfer-Encoding} on HTTP/1.x (RFC 9112 6.3) —
+     * the servlet {@code RequestShape} rule. An HTTP/2 or unknown-protocol request
+     * without a length may still carry DATA frames, so it is read as before (the servlet
+     * proxy asks its container whether the stream ended; WebFlux cannot).
+     */
+    static boolean definitelyBodyless(ServerHttpRequest request, String method, long contentLength) {
+        if (contentLength == 0) {
+            return true;
+        }
+        return contentLength < 0
+                && HttpMethods.isSafe(method)
+                && request.getHeaders().getFirst(HttpHeaders.TRANSFER_ENCODING) == null
+                && reactorHttpVersion(request).startsWith("HTTP/1.");
+    }
+
+    /**
      * The protocol text reactor-netty reports for {@code request} (for example
      * {@code HTTP/1.1}), or {@code ""} when it cannot be read: the decorators are
      * unwrapped to the reactor request, whose {@code getNativeRequest()} and the
@@ -272,10 +290,13 @@ final class ReactiveFormBodySupport {
     }
 
     /** {@code null} — read as an unknown protocol — when the cached lookup found no method. */
+    /** Shared empty argument array (a bare varargs call allocates one per invocation). */
+    private static final Object[] NO_ARGS = new Object[0];
+
     private static Object invokeNoArg(Object target, ClassValue<Optional<Method>> lookup)
             throws ReflectiveOperationException {
         Method method = lookup.get(target.getClass()).orElse(null);
-        return method == null ? null : method.invoke(target);
+        return method == null ? null : method.invoke(target, NO_ARGS);
     }
 
     /** Re-encode {@code form} as an {@code application/x-www-form-urlencoded} body. */

@@ -91,6 +91,49 @@ class NativeExtractionSweepTest {
         }
     }
 
+    /**
+     * The start-up cleanup lists the temp directory once, filtered to {@code vespera-*}, and runs
+     * both passes over that listing: an old legacy file and an old fresh directory go, a young
+     * fresh directory, a cache directory and unrelated entries stay.
+     */
+    @Test
+    void oneFilteredListingServesTheLegacyCleanupAndTheSweep() throws IOException {
+        Path tmp = Files.createTempDirectory("vespera-native-sweep-combined-");
+        try {
+            String suffix = posix() ? ".so" : ".dll";
+            Path legacy = Files.writeString(tmp.resolve("vespera-123" + suffix), "x");
+            Files.setLastModifiedTime(legacy, OLD);
+            Path oldFresh = Files.createDirectory(tmp.resolve(NativeExtractionSweep.FRESH_PREFIX + "8"));
+            Files.writeString(oldFresh.resolve("demo" + suffix), "x");
+            Files.setLastModifiedTime(oldFresh, OLD);
+            Path youngFresh = Files.createDirectory(tmp.resolve(NativeExtractionSweep.FRESH_PREFIX + "9"));
+            Path cache = Files.createDirectory(tmp.resolve("vespera-native-0123456789abcdef"));
+            Files.setLastModifiedTime(cache, OLD);
+            Path unrelated = Files.writeString(tmp.resolve("other-123" + suffix), "x");
+            Files.setLastModifiedTime(unrelated, OLD);
+            int[] listings = {0};
+            UserPrincipal me = me(tmp);
+
+            int[] removed = NativeExtractionSweep.cleanupTempDir(tmp, NOW, me, dir -> {
+                listings[0]++;
+                return Files.newDirectoryStream(dir, entry -> entry.getFileName().toString()
+                        .startsWith(NativeExtractionSweep.TMP_ENTRY_PREFIX));
+            });
+
+            assertArrayEquals(new int[] {1, 1}, removed);
+            assertEquals(1, listings[0]);
+            assertFalse(Files.exists(legacy));
+            assertFalse(Files.exists(oldFresh));
+            assertTrue(Files.isDirectory(youngFresh));
+            assertTrue(Files.isDirectory(cache));
+            assertTrue(Files.isRegularFile(unrelated));
+            assertArrayEquals(new int[] {0, 0},
+                    NativeExtractionSweep.cleanupTempDir(tmp, NOW, me, dir -> failingListing()));
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
     @Test
     void aYoungFreshDirectoryIsLeftToItsJvm() throws IOException {
         Path tmp = Files.createTempDirectory("vespera-native-sweep-young-");
