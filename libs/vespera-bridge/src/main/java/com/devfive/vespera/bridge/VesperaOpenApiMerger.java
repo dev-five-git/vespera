@@ -841,13 +841,19 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     }
 
     private static void mergeTags(OpenAPI openApi, List<Tag> tags) {
-        if (tags == null) {
+        if (tags == null || tags.isEmpty()) {
             return;
         }
+        // The names already present (springdoc's, then each one added here): O(T) instead of a
+        // scan of the host's tags per Rust tag. A null name is a name too (HashSet holds it).
+        Set<String> present = new HashSet<>();
+        if (openApi.getTags() != null) {
+            for (Tag existing : openApi.getTags()) {
+                present.add(existing.getName());
+            }
+        }
         for (Tag tag : tags) {
-            boolean present = openApi.getTags() != null && openApi.getTags().stream()
-                    .anyMatch(existing -> Objects.equals(existing.getName(), tag.getName()));
-            if (!present) {
+            if (present.add(tag.getName())) {
                 openApi.addTagsItem(tag);
             }
         }

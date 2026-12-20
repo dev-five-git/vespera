@@ -392,6 +392,25 @@ class VesperaOpenApiMergerTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 
+    /** Tags are added once per name, after springdoc's, the first Rust spelling winning. */
+    @Test
+    void tagsAreAddedOncePerName() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "tags": [{"name": "java", "description": "rust java"}, {"name": "a", "description": "first"},
+                    {"name": "a", "description": "second"}, {"description": "unnamed 1"},
+                    {"description": "unnamed 2"}, {"name": "b"}]}
+                """;
+        OpenAPI doc = new OpenAPI().addTagsItem(new Tag().name("java").description("Java tag"));
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        assertEquals(java.util.Arrays.asList("java", "a", null, "b"),
+                doc.getTags().stream().map(Tag::getName).toList());
+        assertEquals("Java tag", doc.getTags().get(0).getDescription());
+        assertEquals("first", doc.getTags().get(1).getDescription());
+        assertEquals("unnamed 1", doc.getTags().get(2).getDescription());
+    }
+
     /** A {@code $ref} into a renamed component (not only to it) follows the rename. */
     @Test
     void refsIntoARenamedComponentFollowTheRename() {
