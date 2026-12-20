@@ -1,7 +1,7 @@
 //! Runtime half of the `docs_url` / `redoc_url` / `spec_url` routes that
 //! `vespera!` emits (private: only generated code names it).
 //!
-//! Each route keeps its document in a `static` [`CachedDocument`]: built on
+//! Each route keeps its document in a `static` [`CachedDocument`](crate::__docs::CachedDocument): built on
 //! the first request (the Swagger UI / ReDoc page rendered from the spec, or
 //! the spec itself), then served for the rest of the process as a
 //! `&'static str` body with a strong `ETag`. A request whose `If-None-Match`
