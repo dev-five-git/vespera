@@ -879,7 +879,8 @@ pub fn with_parse_memo<T>(compute: impl FnOnce() -> T) -> T {
 /// The items of the file at `path`. Function bodies are skipped: only item
 /// names, `use` trees and inline modules are ever read here.
 fn parse_items(path: &Path) -> Option<syn::File> {
-    let memoized = PARSE_MEMO.with(|memo| memo.borrow().as_ref().map(|memo| memo.get(path).cloned()));
+    let memoized =
+        PARSE_MEMO.with(|memo| memo.borrow().as_ref().map(|memo| memo.get(path).cloned()));
     match memoized {
         None => file_cache::get_shallow_parsed_file(path),
         Some(Some(parsed)) => {

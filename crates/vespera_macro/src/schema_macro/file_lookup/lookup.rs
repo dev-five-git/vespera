@@ -735,6 +735,14 @@ fn requested_module_path_in(
 /// module plus its enclosing inline `mod`s); `None` without a call-site
 /// file (unit tests).
 pub fn call_site_module() -> Option<Vec<String>> {
+    use crate::schema_macro::file_cache::{Tracked, current_epoch};
+    type Memo = Option<(
+        (u64, std::path::PathBuf, usize),
+        Tracked<Option<Vec<String>>>,
+    )>;
+    thread_local! {
+        static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
+    }
     #[cfg(test)]
     if let Some(module) = TEST_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
         return Some(module);
@@ -749,11 +757,6 @@ pub fn call_site_module() -> Option<Vec<String>> {
     // whose crate layout is fixed (`crate_layout` is memoised per epoch). A
     // hit reports the files the answer read to an enclosing tracked
     // computation, as the computation itself did (`Tracked::get`).
-    use crate::schema_macro::file_cache::{Tracked, current_epoch};
-    type Memo = Option<((u64, std::path::PathBuf, usize), Tracked<Option<Vec<String>>>)>;
-    thread_local! {
-        static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
-    }
     let key = (current_epoch(), file, line);
     let hit = MEMO.with(|memo| match memo.borrow_mut().as_mut() {
         Some((memo_key, module)) if *memo_key == key => module.get(),

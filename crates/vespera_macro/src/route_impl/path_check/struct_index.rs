@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::schema_macro::file_cache;
 use crate::schema_macro::field_attrs::field_cfgs;
+use crate::schema_macro::file_cache;
 
 /// Inline module path (unraw'd names, `[]` = the file's top level) -> struct
 /// name (unraw'd) -> the token string of the one ungated struct of that name,

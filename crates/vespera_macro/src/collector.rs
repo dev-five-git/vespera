@@ -40,11 +40,9 @@ fn inner_attrs(file: &Path) -> std::rc::Rc<InnerAttrs> {
         if !content.contains("cfg") {
             return InnerAttrs::default();
         }
-        file_cache::parse_content(content).map_or_else(InnerAttrs::default, |file_ast| {
-            InnerAttrs {
-                cfgs: module_scope::cfg_predicates(&file_ast.attrs),
-                test_only: test_scope::attrs_test_only(&file_ast.attrs),
-            }
+        file_cache::parse_content(content).map_or_else(InnerAttrs::default, |file_ast| InnerAttrs {
+            cfgs: module_scope::cfg_predicates(&file_ast.attrs),
+            test_only: test_scope::attrs_test_only(&file_ast.attrs),
         })
     })
     .unwrap_or_default()
@@ -508,7 +506,11 @@ fn production_route(
                     && !test_scope::fn_test_only(&fn_item.attrs) =>
             {
                 let route_info = extract_route_info(&fn_item.attrs)?;
-                let sig = crate::route_impl::stored_signature_in(&fn_item.sig, Some(file), Some(file_ast));
+                let sig = crate::route_impl::stored_signature_in(
+                    &fn_item.sig,
+                    Some(file),
+                    Some(file_ast),
+                );
                 let exact = route_info.method.eq_ignore_ascii_case(method)
                     && quote::quote!(#sig).to_string() == stored.fn_sig_str
                     && (own_cfg_is_production(fn_item)

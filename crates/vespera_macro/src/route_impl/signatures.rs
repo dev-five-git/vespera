@@ -66,8 +66,7 @@ pub fn stored_signature_string(sig: &syn::Signature, source_file: Option<&Path>)
 fn has_invisible_group(tokens: proc_macro2::TokenStream) -> bool {
     tokens.into_iter().any(|tree| match tree {
         proc_macro2::TokenTree::Group(group) => {
-            group.delimiter() == proc_macro2::Delimiter::None
-                || has_invisible_group(group.stream())
+            group.delimiter() == proc_macro2::Delimiter::None || has_invisible_group(group.stream())
         }
         _ => false,
     })
@@ -104,10 +103,10 @@ fn collect(
             {
                 let sig = &function.sig;
                 let key = quote::quote!(#sig).to_string();
-                if !stored.contains_key(&key) {
+                stored.entry(key).or_insert_with(|| {
                     let expanded = super::stored_signature_in(sig, Some(file), Some(ast));
-                    stored.insert(key, quote::quote!(#expanded).to_string());
-                }
+                    quote::quote!(#expanded).to_string()
+                });
             }
             syn::Item::Mod(syn::ItemMod {
                 content: Some((_, inner)),
@@ -121,9 +120,12 @@ fn collect(
 /// Whether `attrs` hold an attribute named `route` (`#[route]`,
 /// `#[vespera::route(..)]`): only those fns reach `#[route]`.
 fn is_route(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().segments.last().is_some_and(|s| s.ident == "route"))
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "route")
+    })
 }
 
 #[cfg(test)]
@@ -177,7 +179,13 @@ mod tests {
         }
         assert_eq!(file_cache::derived_computes() - before, 1, "one parse");
         assert_eq!(
-            stored_signature_string(&handlers(SOURCE).into_iter().find(|sig| sig.ident == "one").unwrap(), None),
+            stored_signature_string(
+                &handlers(SOURCE)
+                    .into_iter()
+                    .find(|sig| sig.ident == "one")
+                    .unwrap(),
+                None
+            ),
             "async fn one () -> ApiResult < User >",
             "without a source file the signature is stored verbatim"
         );
@@ -199,10 +207,10 @@ mod tests {
     fn an_invisible_group_is_found_at_any_depth() {
         let plain: syn::Signature = syn::parse_quote!(fn f() -> Json<User>);
         assert!(!has_invisible_group(quote::quote!(#plain)));
-        let fragment = proc_macro2::Group::new(
-            proc_macro2::Delimiter::None,
-            quote::quote!(ApiResult<User>),
-        );
-        assert!(has_invisible_group(quote::quote!(fn f() -> Json<#fragment>)));
+        let fragment =
+            proc_macro2::Group::new(proc_macro2::Delimiter::None, quote::quote!(ApiResult<User>));
+        assert!(has_invisible_group(
+            quote::quote!(fn f() -> Json<#fragment>)
+        ));
     }
 }

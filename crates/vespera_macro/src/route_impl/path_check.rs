@@ -319,7 +319,8 @@ mod tests {
         let file = dir.path().join("route.rs");
         std::fs::write(&file, source).unwrap();
         crate::schema_macro::file_cache::bump_epoch();
-        struct_index::struct_in_file(&file, scope, name).map(|item| quote::quote!(#item).to_string())
+        struct_index::struct_in_file(&file, scope, name)
+            .map(|item| quote::quote!(#item).to_string())
     }
 
     #[test]
@@ -593,7 +594,11 @@ mod tests {
         let file: syn::File = syn::parse_str(SCOPED).unwrap();
         let found =
             struct_in_module(file.items, scope, name).map(|item| quote::quote!(#item).to_string());
-        assert_eq!(indexed(SCOPED, scope, name), found, "the cached index agrees");
+        assert_eq!(
+            indexed(SCOPED, scope, name),
+            found,
+            "the cached index agrees"
+        );
         match expected {
             Some(fields) => assert!(
                 found.as_deref().is_some_and(|s| s.contains(fields)),

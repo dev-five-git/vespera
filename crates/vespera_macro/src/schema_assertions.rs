@@ -59,9 +59,8 @@ mod map_leaf;
 pub use map_leaf::with_test_call_site_aliases;
 use map_leaf::{
     BareImports, CrateAliasImport, DeriveSite, FieldResolver, InheritedNames, bare_imports,
-    crate_alias_import,
-    expand_std_aliases, inherited_errors, inherited_names, is_serde_json_map_leaf,
-    through_crate_alias,
+    crate_alias_import, expand_std_aliases, inherited_errors, inherited_names,
+    is_serde_json_map_leaf, through_crate_alias,
 };
 pub use map_leaf::{call_site_path, resolve_file_aliases, with_declaring_item};
 

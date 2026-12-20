@@ -340,7 +340,10 @@ fn default_fn_absent_from_the_file_text_is_resolved_through_the_module_tree() {
             "shared.rs",
             "pub fn generated_role() -> String { \"generated\".to_string() }",
         ),
-        ("models.rs", "use crate::shared::*;\npub struct G { role: String }\n"),
+        (
+            "models.rs",
+            "use crate::shared::*;\npub struct G { role: String }\n",
+        ),
     ];
     for (path, content) in files {
         std::fs::create_dir_all(src.join(path).parent().unwrap()).unwrap();
@@ -348,8 +351,12 @@ fn default_fn_absent_from_the_file_text_is_resolved_through_the_module_tree() {
     }
     let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
     crate::schema_macro::file_cache::bump_epoch();
-    let input: syn::DeriveInput =
-        syn::parse_quote!(pub struct G { #[serde(default = "generated_role")] role: String });
+    let input: syn::DeriveInput = syn::parse_quote!(
+        pub struct G {
+            #[serde(default = "generated_role")]
+            role: String,
+        }
+    );
     let defaults = extract_field_defaults_from_path(&input, &src.join("models.rs"));
     assert_eq!(
         defaults.get("role"),
