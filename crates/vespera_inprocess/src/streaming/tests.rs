@@ -808,6 +808,84 @@ async fn batch_is_capped_at_the_chunk_size(
     assert!(calls.iter().all(|c| c.len() == half.len()));
 }
 
+/// Frames of `MERGE_MAX` bytes or more are never merged: each ready large
+/// frame reaches the sink on its own, as the frame's own bytes (no copy),
+/// and small frames around it keep their order.
+#[rstest::rstest]
+#[case::two_large(&[Frm::Large, Frm::Large], vec![vec![Frm::Large], vec![Frm::Large]])]
+#[case::small_then_large(&[Frm::Small, Frm::Large], vec![vec![Frm::Small], vec![Frm::Large]])]
+#[case::large_then_small(&[Frm::Large, Frm::Small], vec![vec![Frm::Large], vec![Frm::Small]])]
+#[case::small_small(&[Frm::Small, Frm::Small], vec![vec![Frm::Small, Frm::Small]])]
+#[case::small_large_small_small(
+    &[Frm::Small, Frm::Large, Frm::Small, Frm::Small],
+    vec![vec![Frm::Small], vec![Frm::Large], vec![Frm::Small, Frm::Small]]
+)]
+#[tokio::test]
+async fn large_ready_frames_pass_through_uncopied(
+    #[case] frames: &[Frm],
+    #[case] expected: Vec<Vec<Frm>>,
+) {
+    let steps = frames.iter().map(|f| Step::Data(f.bytes())).collect();
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    let outcome = super::stream_body_tail(
+        Body::new(ScriptedBody { steps, next: 0 }),
+        &mut |chunk: &[u8]| {
+            calls.push((chunk.as_ptr() as usize, chunk.len()));
+            ControlFlow::Continue(())
+        },
+        false,
+    )
+    .await;
+    assert_eq!(outcome, StreamOutcome::Complete);
+    let lens: Vec<usize> = expected
+        .iter()
+        .map(|call| call.iter().map(|f| f.bytes().len()).sum())
+        .collect();
+    assert_eq!(calls.iter().map(|c| c.1).collect::<Vec<_>>(), lens);
+    for (&(ptr, _), call) in calls.iter().zip(&expected) {
+        if let [Frm::Large] = call.as_slice() {
+            assert_eq!(
+                ptr,
+                Frm::Large.bytes().as_ptr() as usize,
+                "large frame was copied"
+            );
+        }
+    }
+}
+
+/// Frame kinds for [`large_ready_frames_pass_through_uncopied`].
+#[derive(Debug, Clone, Copy)]
+enum Frm {
+    Small,
+    Large,
+}
+
+impl Frm {
+    fn bytes(self) -> &'static [u8] {
+        static LARGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        match self {
+            Self::Small => b"small",
+            Self::Large => LARGE.get_or_init(|| vec![b'L'; super::frame_batch::MERGE_MAX]),
+        }
+    }
+}
+
+/// Frames just below `MERGE_MAX` still coalesce (when two fit the chunk
+/// size, which `VESPERA_STREAMING_CHUNK_BYTES` may lower to 4 KiB).
+#[tokio::test]
+async fn frames_below_merge_max_still_coalesce() {
+    static BELOW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let below: &'static [u8] = BELOW.get_or_init(|| vec![b'b'; super::frame_batch::MERGE_MAX - 1]);
+    let (outcome, calls) = scripted(vec![Step::Data(below), Step::Data(below)], true, None).await;
+    assert_eq!(outcome, StreamOutcome::Complete);
+    let expected = if 2 * below.len() <= crate::streaming_chunk_bytes() {
+        vec![2 * below.len()]
+    } else {
+        vec![below.len(), below.len()]
+    };
+    assert_eq!(calls.iter().map(String::len).collect::<Vec<_>>(), expected);
+}
+
 /// `send_frame` on a full channel: waits for space (`true` once the
 /// receiver makes room), gives up once the dispatch finished (`false`, the
 /// frame is dropped), and reports a dropped receiver as `false`.

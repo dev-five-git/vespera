@@ -165,7 +165,7 @@ impl WirePrincipal<'_> {
 impl WireRequestHeader<'_> {
     /// Iterate the parsed request headers as `(&str, &str)` pairs — the
     /// only shape every wire dispatch entry point hands to
-    /// `dispatch_and_split` / `dispatch_response_streaming` /
+    /// `build_split_request` / `dispatch_response_streaming` /
     /// `dispatch_parts`.  Centralised so every call site stays a single
     /// `header.iter_str_pairs()` call instead of duplicating the same
     /// `map(|(k, v)| (k.as_ref(), v.as_ref()))` closure across six

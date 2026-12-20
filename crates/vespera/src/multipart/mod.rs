@@ -730,6 +730,9 @@ mod scalar_parsers;
 
 // ─── NamedTempFile ──────────────────────────────────────────────────────────
 
+/// Write buffer in front of a `NamedTempFile` field's file handle.
+const TEMP_FILE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
 /// Create a temp file and reopen a second handle to it (both blocking).
 fn create_reopened_temp_file() -> std::io::Result<(tempfile::NamedTempFile, std::fs::File)> {
     let temp = tempfile::NamedTempFile::new()?;
@@ -761,7 +764,17 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
             .map_err(|e| TypedMultipartError::Other {
                 source: e.to_string(),
             })?;
-        let mut file = tokio::fs::File::from_std(std_file);
+        // Buffered: every `tokio::fs::File` write is one blocking-pool round
+        // trip, and multer yields many small chunks, so coalesce them into
+        // `TEMP_FILE_WRITE_BUFFER_BYTES` writes (a chunk at least that large
+        // bypasses the buffer).  The final `flush` drains the buffer AND
+        // flushes the inner file, so `temp` sees every byte before it is
+        // returned; on an early error both are dropped with `temp`, which
+        // deletes the file.
+        let mut file = tokio::io::BufWriter::with_capacity(
+            TEMP_FILE_WRITE_BUFFER_BYTES,
+            tokio::fs::File::from_std(std_file),
+        );
 
         let limit_bytes = limit_bytes.unwrap_or_else(default_temp_file_field_limit_bytes);
         let mut total = 0usize;

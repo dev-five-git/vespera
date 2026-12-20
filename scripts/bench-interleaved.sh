@@ -27,11 +27,12 @@
 # Needs: git, cargo, jq, awk, sort. Exit 1 when any benchmark regresses, and
 # also when NO benchmark could be compared (a filter that matches nothing, a
 # renamed group, criterion output that did not parse): a gate that measured
-# nothing must not pass.
+# nothing must not pass. Exception: base and head binaries with byte-identical
+# code and data sections (checked with objcopy) are not timed at all.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-  sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 fi
 base_rev=$1
@@ -90,6 +91,45 @@ head_bin=$(build_side "$repo" "$work/target-head")
 [ "$base_bin" != "$head_bin" ] || { echo "base and head resolved to one binary" >&2; exit 1; }
 echo "base: $base_rev  ($base_bin)"
 echo "head: $(git -C "$repo" rev-parse HEAD)  ($head_bin)"
+
+# Two binaries whose code and data are byte-identical cannot differ in speed,
+# yet timing them can still "regress": PR #900 changed only vespera_macro (not
+# a dependency of the bench), both dispatch binaries held the same .text, and
+# the 64 KiB JSON-echo cases measured +34..40% on head in all five paired rounds.
+# Those cases are bistable (their 64 KiB buffers are 4 KiB-aligned and the
+# response copy runs 9 bytes ahead of its source, a 4K-aliasing pattern), so
+# machine state the binaries do not control can flip them. When every code /
+# data section matches there is nothing to measure: report it and pass. Needs
+# objcopy (binutils); without it, or on any difference, the gate runs. The
+# per-section result is printed either way.
+same_code() {
+  command -v objcopy >/dev/null 2>&1 || return 1
+  local sec side bin status="" same=1
+  for sec in .text .rodata .data.rel.ro .data .rdata; do
+    for side in base head; do
+      rm -f "$work/sec-$side"
+      if [ "$side" = base ]; then bin=$base_bin; else bin=$head_bin; fi
+      objcopy --dump-section "$sec=$work/sec-$side" "$bin" "$work/sec-copy" \
+        >/dev/null 2>&1 || : >"$work/sec-$side"
+    done
+    if [ ! -s "$work/sec-base" ] && [ ! -s "$work/sec-head" ]; then
+      status+=" $sec=absent"
+      # No code section at all means the dump did not work: never skip then.
+      if [ "$sec" = .text ]; then same=0; fi
+    elif cmp -s "$work/sec-base" "$work/sec-head"; then
+      status+=" $sec=same"
+    else
+      status+=" $sec=differs"
+      same=0
+    fi
+  done
+  echo "binary sections:$status"
+  [ "$same" = 1 ]
+}
+if same_code; then
+  echo "::notice::base and head bench binaries have byte-identical code and data; nothing to compare, not gated."
+  exit 0
+fi
 
 run_side() { # <side> <round> <binary> <package-dir>
   (cd "$4" && CRITERION_HOME="$work/criterion/$1/$2" "$3" --bench \

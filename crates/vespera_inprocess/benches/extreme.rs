@@ -17,7 +17,7 @@
 //! Groups: `thread_scaling` (a printed report, selected by `--bench` with no
 //! filter or a `thread_scaling` substring filter), `route_table`, `request_headers`, `request_header_value`,
 //! `response_headers`, `errors_422`, `path_query`, `body_echo`,
-//! `stream_response`, `stream_upload`, `concurrent`, `registry`.
+//! `stream_response`, `stream_frames`, `stream_upload`, `concurrent`, `registry`.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::fmt::Write as _;
@@ -201,6 +201,23 @@ async fn stream_body(Path(mib): Path<usize>) -> Response {
     Response::new(Body::from_stream(stream))
 }
 
+/// Largest frame the `stream_frames` group serves.
+const MAX_FRAME: usize = 64 * 1024;
+static FRAME: [u8; MAX_FRAME] = [0xA5; MAX_FRAME];
+
+/// 16 MiB of zero-copy `kib`-KiB frames that are all ready at once: the
+/// producer costs nothing, so the group isolates the header-first tail's
+/// ready-frame coalescing (copy vs pass-through) per frame size.
+async fn stream_frames(Path(kib): Path<usize>) -> Response {
+    let len = (kib * 1024).min(MAX_FRAME);
+    let count = 16 * 1024 * 1024 / len;
+    let stream =
+        futures_util::stream::iter((0..count).map(move |_| {
+            Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(&FRAME[..len]))
+        }));
+    Response::new(Body::from_stream(stream))
+}
+
 async fn sink(body: Body) -> String {
     let mut total = 0usize;
     let mut stream = body;
@@ -219,6 +236,7 @@ fn build_app(routes: usize) -> Router {
         .route("/headers/{n}", get(many_headers))
         .route("/errors/{n}", get(errors_422))
         .route("/stream/{mib}", get(stream_body))
+        .route("/frames/{kib}", get(stream_frames))
         .route("/sink", post(sink))
         .layer(axum::extract::DefaultBodyLimit::disable());
     for i in 0..routes {
@@ -520,6 +538,39 @@ fn bench_stream_response(c: &mut Criterion) {
     group.finish();
 }
 
+/// Response streaming of 16 MiB in ready zero-copy frames of 1-64 KiB: the
+/// per-frame-size cost of the tail's coalescing (small frames are merged
+/// into one sink call, large ones are passed through without a copy).
+fn bench_stream_frames(c: &mut Criterion) {
+    install_default();
+    let runtime = Runtime::new().expect("runtime");
+    let mut group = c.benchmark_group("stream_frames");
+    heavy(&mut group);
+    group.throughput(Throughput::Bytes(16 * 1024 * 1024));
+    for kib in [1usize, 4, 8, 16, 32, 64] {
+        let wire = get_wire(&format!("/frames/{kib}"));
+        // The sink copies every chunk out, like the JNI sink (`SetByteArrayRegion`
+        // into the Java chunk array): a merged batch is then copied twice, a
+        // passed-through frame once.
+        let mut scratch = vec![0u8; vespera_inprocess::streaming_chunk_bytes().max(MAX_FRAME)];
+        let mut run = || {
+            let mut seen = 0usize;
+            runtime.block_on(dispatch_streaming_async(wire.clone(), |chunk| {
+                scratch[..chunk.len()].copy_from_slice(chunk);
+                std::hint::black_box(&scratch);
+                seen += chunk.len();
+                ControlFlow::Continue(())
+            }));
+            assert_eq!(seen, 16 * 1024 * 1024, "stream_frames: short body");
+            seen
+        };
+        group.bench_with_input(BenchmarkId::from_parameter(kib), &kib, |b, _| {
+            b.iter(&mut run);
+        });
+    }
+    group.finish();
+}
+
 /// Bidirectional streaming upload into a sink handler: request bytes flow through
 /// the bounded channel; peak heap must stay `O(chunk * channel capacity)`.
 fn bench_stream_upload(c: &mut Criterion) {
@@ -748,6 +799,7 @@ criterion_group!(
     bench_path_query,
     bench_body_echo,
     bench_stream_response,
+    bench_stream_frames,
     bench_stream_upload,
     bench_concurrent,
     bench_registry,

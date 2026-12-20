@@ -142,17 +142,30 @@ impl Drop for PanicGuard<'_> {
 
 /// The current span, if it is a `vespera.dispatch` span (a host span that
 /// happens to have a `status` field is never written to).
-fn current_dispatch_span() -> Option<Span> {
+pub fn current_dispatch_span() -> Option<Span> {
     let span = Span::current();
     span.metadata()
         .is_some_and(|meta| meta.name() == SPAN_NAME)
         .then_some(span)
 }
 
-/// Record the request method (never the concrete path) onto the current
-/// dispatch span, as [`span_method`] buckets it.
-pub fn record_request(method: &str) {
-    if let Some(span) = current_dispatch_span() {
+/// Whether the current span is a `vespera.dispatch` span — the metadata
+/// check of [`current_dispatch_span`] without a `Span` handle (no
+/// `clone_span` / `try_close` round trip through the subscriber).
+fn in_dispatch_span() -> bool {
+    tracing::dispatcher::get_default(|dispatch| {
+        dispatch
+            .current_span()
+            .metadata()
+            .is_some_and(|meta| meta.name() == SPAN_NAME)
+    })
+}
+
+/// Record the request method (never the concrete path) onto `span` (the
+/// [`current_dispatch_span`] the caller resolved once for the request
+/// prelude), as [`span_method`] buckets it.
+pub fn record_request(span: Option<&Span>, method: &str) {
+    if let Some(span) = span {
         span.record("method", span_method(method));
     }
 }
@@ -183,8 +196,8 @@ fn span_method(method: &str) -> &'static str {
 /// client-controlled raw value would otherwise put arbitrary text and
 /// unbounded cardinality into every subscriber's span (the reason `route`
 /// is the matched template, not the path).
-pub fn record_app(app: Option<&str>) {
-    if let Some(span) = current_dispatch_span() {
+pub fn record_app(span: Option<&Span>, app: Option<&str>) {
+    if let Some(span) = span {
         let app = app
             .map(str::trim_ascii)
             .filter(|app| !app.is_empty())
@@ -222,7 +235,7 @@ impl TracedApp {
 
     /// The router to dispatch: the twin inside a recording dispatch span.
     pub fn router(&self) -> crate::Router {
-        if current_dispatch_span().is_some() {
+        if in_dispatch_span() {
             self.traced.clone()
         } else {
             self.plain.clone()
