@@ -338,12 +338,15 @@ pub fn stored_signature_in(
         };
         let src_dir =
             file_cache::get_manifest_dir().map(|dir| std::path::PathBuf::from(dir).join("src"));
-        crate::parser::expand_return_type_alias(
-            &mut sig,
-            Some(file),
-            same_file.or(parsed.as_ref()),
-            src_dir.as_deref(),
-        );
+        // The resolution reads the same `src/` files repeatedly: one parse each.
+        crate::parser::with_parse_memo(|| {
+            crate::parser::expand_return_type_alias(
+                &mut sig,
+                Some(file),
+                same_file.or(parsed.as_ref()),
+                src_dir.as_deref(),
+            );
+        });
     }
     sig
 }

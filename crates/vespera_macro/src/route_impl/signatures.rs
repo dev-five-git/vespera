@@ -78,7 +78,8 @@ fn file_signatures(file: &Path) -> Option<Rc<FileSignatures>> {
     file_cache::derived(file, |content| {
         let mut stored = HashMap::new();
         if let Some(ast) = file_cache::parse_content_shallow(content) {
-            collect(&ast.items, file, &ast, &mut stored);
+            // One parse of each `src/` file the handlers' resolutions read.
+            crate::parser::with_parse_memo(|| collect(&ast.items, file, &ast, &mut stored));
         }
         FileSignatures {
             stamp: env_stamp(),
@@ -163,6 +164,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("users.rs");
         std::fs::write(&file, SOURCE).unwrap();
+        // No `src/` beside it: only this file is read.
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
         file_cache::bump_epoch();
         let before = file_cache::derived_computes();
         for sig in handlers(SOURCE) {

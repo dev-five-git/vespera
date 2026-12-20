@@ -564,7 +564,8 @@ fn method_of_meta(meta: &syn::Meta) -> Option<String> {
 /// parse by a text filter.
 pub fn fn_definitions(file: &Path) -> Vec<FnDefinition> {
     struct FnDefinitions(Vec<FnDefinition>);
-    file_cache::derived(file, |content| {
+    // One parse of each `src/` file the alias resolutions of its fns read.
+    file_cache::derived(file, |content| crate::parser::with_parse_memo(|| {
         FnDefinitions(
             syn::parse_file(content)
                 .map(|ast| {
@@ -589,7 +590,7 @@ pub fn fn_definitions(file: &Path) -> Vec<FnDefinition> {
                 })
                 .unwrap_or_default(),
         )
-    })
+    }))
     .map(|fns| fns.0.clone())
     .unwrap_or_default()
 }

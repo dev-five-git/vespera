@@ -804,10 +804,13 @@ fn is_external_path(path: &syn::Path, scope: Option<&Scope<'_>>, src_dir: Option
 }
 
 /// The parsed file at `path`, when it may declare a `type` named `name` (see
-/// [`declares_type_named`]). Files that do not are skipped without parsing.
+/// `declares_type_named`). Files that do not are skipped without parsing.
+/// The names a file declares that way are read once per content version
+/// (`file_cache::derived`): every alias name scans every file of `src/`.
 fn parsed_declaring_type(path: &Path, name: &str) -> Option<syn::File> {
-    file_cache::get_file_content(path)
-        .filter(|content| declares_type_named(content, name))
+    struct TypeNames(Option<std::collections::HashSet<String>>);
+    file_cache::derived(path, |content| TypeNames(type_names(content)))
+        .filter(|names| names.0.as_ref().is_none_or(|names| names.contains(name)))
         .and_then(|_| parse_items(path))
 }
 
@@ -817,29 +820,84 @@ fn parsed_declaring_type(path: &Path, name: &str) -> Option<syn::File> {
 /// `type /* c */ Name`), at any module depth, while a string or a comment
 /// that merely mentions the pair does not. Content the lexer rejects is
 /// parsed (`true`), and the parse decides.
+#[cfg(test)]
 fn declares_type_named(content: &str, name: &str) -> bool {
-    let Ok(tokens) = content.parse::<proc_macro2::TokenStream>() else {
-        return true;
-    };
-    has_type_then_name(tokens, name)
+    type_names(content).is_none_or(|names| names.contains(name))
 }
 
-/// Whether `tokens`, or a group inside them, holds `type` followed by `name`.
-fn has_type_then_name(tokens: proc_macro2::TokenStream, name: &str) -> bool {
-    use proc_macro2::TokenTree;
-    let mut after_type = false;
-    tokens.into_iter().any(|tree| {
-        let found = after_type && matches!(&tree, TokenTree::Ident(ident) if ident.unraw() == name);
-        after_type = matches!(&tree, TokenTree::Ident(ident) if ident == "type");
-        found
-            || matches!(&tree, TokenTree::Group(group) if has_type_then_name(group.stream(), name))
-    })
+/// Every (unraw'd) ident that directly follows the ident `type` in `content`'s
+/// token stream, inside any group; `None` when the lexer rejects the content.
+fn type_names(content: &str) -> Option<std::collections::HashSet<String>> {
+    fn collect(tokens: proc_macro2::TokenStream, names: &mut std::collections::HashSet<String>) {
+        use proc_macro2::TokenTree;
+        let mut after_type = false;
+        for tree in tokens {
+            if after_type && let TokenTree::Ident(ident) = &tree {
+                names.insert(ident.unraw().to_string());
+            }
+            after_type = matches!(&tree, TokenTree::Ident(ident) if ident == "type");
+            if let TokenTree::Group(group) = &tree {
+                collect(group.stream(), names);
+            }
+        }
+    }
+    let tokens = content.parse::<proc_macro2::TokenStream>().ok()?;
+    let mut names = std::collections::HashSet::new();
+    collect(tokens, &mut names);
+    Some(names)
+}
+
+thread_local! {
+    /// The shallow parses [`parse_items`] made inside [`with_parse_memo`].
+    static PARSE_MEMO: RefCell<Option<HashMap<PathBuf, Option<Rc<syn::File>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Run `compute` with the parses of [`parse_items`] kept for its duration: one
+/// alias resolution, and more so a file's batch of handler signatures, reads
+/// the same few files of `src/` again and again (each nominal / glob check
+/// walks them). Nothing outlives `compute`, so no `syn` value leaves the
+/// invocation that parsed it, and the files cannot change meanwhile (the file
+/// cache revalidates once per invocation). A nested call shares the outer memo.
+pub fn with_parse_memo<T>(compute: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if self.0 {
+                PARSE_MEMO.with(|memo| *memo.borrow_mut() = None);
+            }
+        }
+    }
+    let owner = PARSE_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        memo.is_none() && memo.replace(HashMap::new()).is_none()
+    });
+    let _reset = Reset(owner);
+    compute()
 }
 
 /// The items of the file at `path`. Function bodies are skipped: only item
 /// names, `use` trees and inline modules are ever read here.
 fn parse_items(path: &Path) -> Option<syn::File> {
-    file_cache::get_shallow_parsed_file(path)
+    let memoized = PARSE_MEMO.with(|memo| memo.borrow().as_ref().map(|memo| memo.get(path).cloned()));
+    match memoized {
+        None => file_cache::get_shallow_parsed_file(path),
+        Some(Some(parsed)) => {
+            // The read a parse makes is an input of an enclosing tracked
+            // computation: a memoised parse reports it the same way.
+            file_cache::get_file_fingerprint(path);
+            parsed.as_deref().cloned()
+        }
+        Some(None) => {
+            let parsed = file_cache::get_shallow_parsed_file(path).map(Rc::new);
+            PARSE_MEMO.with(|memo| {
+                if let Some(memo) = memo.borrow_mut().as_mut() {
+                    memo.insert(path.to_path_buf(), parsed.clone());
+                }
+            });
+            parsed.as_deref().cloned()
+        }
+    }
 }
 
 /// Whether two definitions of an alias name are the same one: the same
