@@ -526,8 +526,24 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      */
     private static String componentKey(String pointer, int nameEnd) {
         int nameStart = pointer.lastIndexOf('/', nameEnd - 1) + 1;
+        if (isPlainSegment(pointer, nameStart, nameEnd)) {
+            // Nothing to decode or unescape: the segment already is its canonical form, and a
+            // pointer to the component itself is its own key (no allocation).
+            return nameEnd == pointer.length() ? pointer : pointer.substring(0, nameEnd);
+        }
         String name = unescape(percentDecode(pointer.substring(nameStart, nameEnd)));
         return pointer.substring(0, nameStart) + name.replace("~", "~0").replace("/", "~1");
+    }
+
+    /** Whether {@code pointer[start, end)} has no {@code %} (percent-encoding) and no {@code ~} (pointer escape). */
+    private static boolean isPlainSegment(String pointer, int start, int end) {
+        for (int i = start; i < end; i++) {
+            char c = pointer.charAt(i);
+            if (c == '%' || c == '~') {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -537,7 +553,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      */
     static String canonicalPointer(String pointer) {
         int nameEnd = componentNameEnd(pointer);
-        return nameEnd < 0 ? pointer : componentKey(pointer, nameEnd) + pointer.substring(nameEnd);
+        if (nameEnd < 0) {
+            return pointer;
+        }
+        String key = componentKey(pointer, nameEnd);
+        return nameEnd == pointer.length() ? key : key + pointer.substring(nameEnd);
     }
 
     /** The inverse of {@link #canonicalPointer} for a pointer built by {@link #ref}: the name segment percent-encoded as Rust does. */

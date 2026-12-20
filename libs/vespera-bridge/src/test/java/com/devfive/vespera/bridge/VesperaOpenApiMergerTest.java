@@ -636,6 +636,9 @@ class VesperaOpenApiMergerTest {
         assertEquals(base + "~01", VesperaOpenApiMerger.canonicalPointer(base + "~01"));
         // Not a pointer with a name segment: unchanged.
         assertEquals("no-slash", VesperaOpenApiMerger.canonicalPointer("no-slash"));
+        // Nothing to decode: the pointer is its own canonical form (the same instance, no copy).
+        String plain = base + "Plain_Dto-1.v2";
+        org.junit.jupiter.api.Assertions.assertSame(plain, VesperaOpenApiMerger.canonicalPointer(plain));
         // A pointer into a component: the component segment is canonical, the rest kept as written.
         assertEquals(base + "My Dto/properties/a%20b",
                 VesperaOpenApiMerger.canonicalPointer(base + "My%20Dto/properties/a%20b"));
