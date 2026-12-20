@@ -22,7 +22,7 @@ use crate::direct::{
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes,
+    BODY_STREAM_ERROR_MSG, ConnectionInfo, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes,
     build_split_request, dispatch_parts, oneshot_and_split, to_response_envelope_text,
 };
 use crate::registry::{AppRouter, resolve_app, resolve_app_router};
@@ -129,17 +129,19 @@ pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>
     // registered, so the split happens first and the shared
     // parse/version/resolve follows.  See [`cap_and_split`].
     let (header_bytes, body_bytes) = cap_and_split(input)?;
-    let (header, router) = parse_validate_resolve_app(&header_bytes)?;
+    let (mut header, router) = parse_validate_resolve_app(&header_bytes)?;
     // Content-Type defaulting (non-empty body with no explicit
     // content-type → application/json) is applied by build_split_request,
     // which detects the header during its build pass; we only signal that a
     // non-empty body should default.  Computed before `body_bytes` is moved.
     let default_json_when_absent = !body_bytes.is_empty();
-    let request = build_owned_request(
+    let connection = header.take_connection_info();
+    let request = build_owned_request_with(
         &header_bytes,
         &header,
         body_from_bytes(body_bytes),
         default_json_when_absent,
+        connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
     Ok((router, request))
@@ -160,6 +162,27 @@ pub fn build_owned_request(
     body: Body,
     default_json_when_absent: bool,
 ) -> Result<Request<Body>, (u16, String)> {
+    let connection = header.connection_info();
+    build_owned_request_with(
+        header_bytes,
+        header,
+        body,
+        default_json_when_absent,
+        connection,
+    )
+}
+
+/// [`build_owned_request`] with the request's connection facts given — a
+/// caller owning the parsed header moves its principal in
+/// ([`WireRequestHeader::take_connection_info`]) instead of cloning it.
+#[inline]
+fn build_owned_request_with(
+    header_bytes: &Bytes,
+    header: &WireRequestHeader<'_>,
+    body: Body,
+    default_json_when_absent: bool,
+    connection: ConnectionInfo,
+) -> Result<Request<Body>, (u16, String)> {
     build_split_request(
         &header.method,
         &header.path,
@@ -171,7 +194,7 @@ pub fn build_owned_request(
         // A present `Content-Type` needs no default slot: see
         // `WireRequestHeader::has_content_type`.
         default_json_when_absent && !header.has_content_type(),
-        header.connection_info(),
+        connection,
     )
 }
 
@@ -884,7 +907,7 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     }
     let (header_bytes, body_bytes) =
         split_wire_borrowed(input).map_err(|msg| error_wire(400, &msg))?;
-    let (header, router) = parse_validate_resolve_app(header_bytes)?;
+    let (mut header, router) = parse_validate_resolve_app(header_bytes)?;
 
     // build_split_request detects Content-Type during its build pass; we
     // only signal that a non-empty body should default to JSON.
@@ -905,6 +928,7 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     // Same reasoning for the header-owner argument: no owning `Bytes`, so
     // `header_value_from_owner` copies each value (ASCII via `from_str`,
     // non-ASCII through the Latin-1 mapping) exactly as before.
+    let connection = header.take_connection_info();
     let request = build_split_request(
         &header.method,
         &header.path,
@@ -916,7 +940,7 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
         // A present `Content-Type` needs no default slot: see
         // `WireRequestHeader::has_content_type`.
         default_json_when_absent && !header.has_content_type(),
-        header.connection_info(),
+        connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
     Ok((router, request))

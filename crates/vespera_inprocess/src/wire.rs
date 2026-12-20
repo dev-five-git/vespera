@@ -133,36 +133,9 @@ pub struct WireRequestHeader<'a> {
     /// as a `Principal` request extension; `null` / absent → none.
     #[cfg_attr(
         any(test, feature = "bench-support"),
-        serde(default, borrow, deserialize_with = "de_opt_principal")
+        serde(default, deserialize_with = "de_opt_principal")
     )]
-    pub principal: Option<WirePrincipal<'a>>,
-}
-
-/// The request wire header's `principal` object
-/// (`{"name", "authorities"?, "attributes"?}`), borrowing from the wire input.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct WirePrincipal<'a> {
-    pub name: Cow<'a, str>,
-    pub authorities: Vec<Cow<'a, str>>,
-    /// `string -> string` pairs in wire order; a repeated key keeps its last
-    /// value once converted to [`crate::Principal::attributes`].
-    pub attributes: CowPairs<'a>,
-}
-
-impl WirePrincipal<'_> {
-    /// Owned [`crate::Principal`] for the request extension.
-    #[must_use]
-    pub fn to_principal(&self) -> crate::Principal {
-        crate::Principal {
-            name: self.name.to_string(),
-            authorities: self.authorities.iter().map(ToString::to_string).collect(),
-            attributes: self
-                .attributes
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        }
-    }
+    pub principal: Option<crate::Principal>,
 }
 
 impl WireRequestHeader<'_> {
@@ -192,22 +165,27 @@ impl WireRequestHeader<'_> {
             .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
     }
 
-    /// The optional `remote_addr` / `scheme` fields, parsed into the
-    /// request extensions dispatch inserts (see [`ConnectionInfo`]).
+    /// The optional `remote_addr` / `scheme` / `principal` fields, parsed
+    /// into the request extensions dispatch inserts (see
+    /// [`ConnectionInfo`]); the principal is cloned.
     #[must_use]
     pub fn connection_info(&self) -> ConnectionInfo {
-        let mut info = ConnectionInfo::parse(self.remote_addr.as_deref(), self.scheme.as_deref());
-        info.principal = self.principal.as_ref().map(WirePrincipal::to_principal);
-        info
+        ConnectionInfo {
+            principal: self.principal.clone(),
+            ..ConnectionInfo::parse(self.remote_addr.as_deref(), self.scheme.as_deref())
+        }
+    }
+
+    /// [`Self::connection_info`], moving the principal out instead of
+    /// cloning it (the parser already built it owned).
+    #[must_use]
+    pub fn take_connection_info(&mut self) -> ConnectionInfo {
+        ConnectionInfo {
+            principal: self.principal.take(),
+            ..ConnectionInfo::parse(self.remote_addr.as_deref(), self.scheme.as_deref())
+        }
     }
 }
-
-/// Flat list of `(name, value)` request-header pairs borrowing from
-/// the wire input.  Also referenced from [`bench_serde`] via
-/// `super::CowPairs` (private-item visibility to descendant modules) —
-/// keeps a single canonical shape for both the production hand-rolled
-/// parser and the bench-only serde twin.
-type CowPairs<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
 
 /// Minimum byte capacity reserved for a serialized response wire header
 /// (the `[u32 BE header_len | header JSON]` prefix).  This is the *floor*

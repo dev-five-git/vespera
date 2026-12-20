@@ -29,7 +29,7 @@
 
 use std::borrow::Cow;
 
-use super::{CowPairs, HeaderPairs, WirePrincipal, WireRequestHeader};
+use super::{HeaderPairs, WireRequestHeader};
 
 /// Parser for the optional `principal` object (split out to keep this file
 /// under the size cap; it extends [`Parser`] with `impl` blocks).
@@ -133,7 +133,7 @@ impl<'a> Parser<'a> {
         let mut app = OptField::default();
         let mut remote_addr = OptField::default();
         let mut scheme = OptField::default();
-        let mut principal: Option<WirePrincipal<'a>> = None;
+        let mut principal: Option<crate::Principal> = None;
         let mut principal_seen = false;
 
         self.skip_ws();

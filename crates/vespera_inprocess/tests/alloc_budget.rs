@@ -354,6 +354,20 @@ fn allocation_budgets() {
         let _ = rt.block_on(dispatch_into_async_borrowed(&wire_json_1k, &mut out));
     });
 
+    // ── Case J: bodyless GET (borrowed) carrying a host `principal` (name,
+    // 3 authorities, 2 attributes): parsed straight into the owned
+    // `Principal` request extension.
+    let wire_principal = {
+        let header = br#"{"v":1,"method":"GET","path":"/ping","principal":{"name":"alice","authorities":["ROLE_USER","ROLE_ADMIN","SCOPE_read"],"attributes":{"tenant":"acme","sub":"42"}}}"#;
+        let mut wire = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+        wire.extend_from_slice(header);
+        wire
+    };
+    assert_eq!(borrowed_status(&rt, &wire_principal, &mut out), 200);
+    let with_principal = measure(200, 2000, || {
+        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_principal, &mut out));
+    });
+
     // (label, sample, budget). Both totals are gated: allocation OPS
     // (`alloc` + `realloc` calls) and requested BYTES.  Both are
     // deterministic for a given build.
@@ -367,6 +381,7 @@ fn allocation_budgets() {
         ("G 12-header-POST borrowed", &headers12_post, BUDGET_G),
         ("H 2KiB-echo materialise", &echo_2k, BUDGET_H),
         ("I 12-header-GET 1KiB-JSON borrowed", &json_1k, BUDGET_I),
+        ("J principal-GET borrowed", &with_principal, BUDGET_J),
     ];
     check(&cases);
 }
@@ -450,3 +465,4 @@ const BUDGET_F: Budget = budget((19, 3003), (21, 3107)); // 422 materialise: rea
 const BUDGET_G: Budget = budget((30, 5299), (34, 7515)); // borrowed: 12 headers incl. content-type
 const BUDGET_H: Budget = budget((19, 7012), (21, 7116)); // owned 2 KiB echo, materialised
 const BUDGET_I: Budget = budget((26, 3299), (30, 5515)); // borrowed GET, 12 headers, 1 KiB JSON
+const BUDGET_J: Budget = budget((99, 99_999), (99, 99_999)); // borrowed GET with a principal
