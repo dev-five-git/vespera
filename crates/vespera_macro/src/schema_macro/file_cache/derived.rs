@@ -20,7 +20,9 @@
 //! A computation may read OTHER files too (a signature's type alias is
 //! expanded from its defining file, R56-SMB1-L2): its file-cache inputs are
 //! recorded with the value ([`tracked`](super::tracked)) and revalidated on
-//! every reuse, so editing such a file invalidates the value as well.
+//! the first reuse of each epoch (they are read through the per-epoch
+//! fingerprint cache, so a second check in the same epoch could only agree),
+//! so editing such a file invalidates the value as well.
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
@@ -32,15 +34,20 @@ use std::sync::Arc;
 use super::{profile, tracked};
 
 /// One derived value: the content it was computed from, the other inputs
-/// its computation read, and the value itself.
+/// its computation read, the epoch they were last confirmed in, and the
+/// value itself.
 struct Entry {
     source: Arc<String>,
     deps: tracked::Deps,
+    validated_epoch: u64,
     value: Rc<dyn Any>,
 }
 
-/// `(file, derived type)` → its [`Entry`].
-type Entries = HashMap<(PathBuf, TypeId), Entry>;
+/// File → its derived values, one per derived type. Keyed by the file alone
+/// so a lookup borrows the path (no key allocation per hit) and an entry of a
+/// replaced content version is dropped with its old content as soon as any
+/// value of the file is recomputed.
+type Entries = HashMap<PathBuf, Vec<(TypeId, Entry)>>;
 
 thread_local! {
     static DERIVED: RefCell<Entries> = RefCell::new(HashMap::new());
@@ -66,18 +73,26 @@ pub fn derived_computes() -> usize {
 /// cache; those reads are the value's inputs and are revalidated on reuse.
 pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Option<Rc<T>> {
     let content = super::get_file_content(path)?;
-    let key = (path.to_path_buf(), TypeId::of::<T>());
+    let epoch = super::current_epoch();
+    let type_id = TypeId::of::<T>();
     let hit = DERIVED.with(|cache| {
-        cache
-            .borrow()
-            .get(&key)
-            .filter(|entry| Arc::ptr_eq(&entry.source, &content))
-            .map(|entry| (entry.deps.clone(), Rc::clone(&entry.value)))
+        let cache = cache.borrow();
+        let (_, entry) = cache.get(path)?.iter().find(|(id, _)| *id == type_id)?;
+        Arc::ptr_eq(&entry.source, &content).then(|| {
+            (
+                entry.validated_epoch == epoch,
+                entry.deps.clone(),
+                Rc::clone(&entry.value),
+            )
+        })
     });
-    if let Some((deps, value)) = hit
-        && deps.still_valid()
+    if let Some((fresh, deps, value)) = hit
+        && (fresh || deps.still_valid())
         && let Ok(value) = value.downcast::<T>()
     {
+        if !fresh {
+            stamp(path, type_id, epoch);
+        }
         // The enclosing computation depends on the inputs of a served value.
         profile::bump(profile::Counter::DerivedHit);
         tracked::replay(&deps);
@@ -89,24 +104,48 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
     let (value, deps) = tracked::tracked(|| compute(&content));
     let value = Rc::new(value);
     let erased: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
-    let entry = Entry {
-        source: content,
-        deps,
-        value: erased,
-    };
-    DERIVED.with(|cache| cache.borrow_mut().insert(key, entry));
+    DERIVED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entries = cache.entry(path.to_path_buf()).or_default();
+        // Values of an older content version are stale for good (the content
+        // cache never hands that allocation out again): drop them, and the
+        // old content with them, instead of keeping both until recomputed.
+        entries.retain(|(id, entry)| *id != type_id && Arc::ptr_eq(&entry.source, &content));
+        entries.push((
+            type_id,
+            Entry {
+                source: content,
+                deps,
+                validated_epoch: epoch,
+                value: erased,
+            },
+        ));
+    });
     Some(value)
+}
+
+/// Record that `path`'s `type_id` value was confirmed in `epoch`.
+fn stamp(path: &Path, type_id: TypeId, epoch: u64) {
+    DERIVED.with(|cache| {
+        if let Some((_, entry)) = cache
+            .borrow_mut()
+            .get_mut(path)
+            .and_then(|entries| entries.iter_mut().find(|(id, _)| *id == type_id))
+        {
+            entry.validated_epoch = epoch;
+        }
+    });
 }
 
 /// This thread's derived entries and the dependencies stored with them (for
 /// the profile report).
 pub fn retained() -> (usize, usize) {
     DERIVED.with(|cache| {
-        let cache = cache.borrow();
-        (
-            cache.len(),
-            cache.values().map(|entry| entry.deps.count()).sum(),
-        )
+        let entries = cache.borrow();
+        let entries = entries.values().flatten();
+        entries.fold((0, 0), |(count, deps), (_, entry)| {
+            (count + 1, deps + entry.deps.count())
+        })
     })
 }
 
@@ -269,6 +308,40 @@ mod tests {
         super::super::bump_epoch();
         assert_eq!(derived(&path, compute).unwrap().0, 10);
         assert_eq!(calls.get(), 2);
+    }
+
+    /// A value served again in its epoch skips revalidation; a later epoch
+    /// revalidates once and restamps it; a new content version drops every
+    /// stale value of the file (and its old content) on the first recompute.
+    #[test]
+    fn epoch_stamps_and_stale_versions_are_dropped() {
+        struct Other(usize);
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("a.rs");
+        std::fs::write(&path, "x").unwrap();
+        super::super::bump_epoch();
+        let validated = |path: &Path| {
+            DERIVED.with(|cache| {
+                cache.borrow()[path]
+                    .iter()
+                    .map(|(_, entry)| entry.validated_epoch)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = derived_computes();
+        assert_eq!(derived(&path, |c| Len(c.len())).unwrap().0, 1);
+        assert_eq!(derived(&path, |_| Other(7)).unwrap().0, 7);
+        assert_eq!(derived(&path, |_| Len(99)).unwrap().0, 1, "same epoch");
+        super::super::bump_epoch();
+        let epoch = super::super::current_epoch();
+        assert_eq!(derived(&path, |_| Len(99)).unwrap().0, 1, "next epoch");
+        assert_eq!(validated(&path), [epoch, epoch - 1]);
+        assert_eq!(derived_computes() - before, 2);
+
+        std::fs::write(&path, "xy").unwrap();
+        super::super::bump_epoch();
+        assert_eq!(derived(&path, |c| Len(c.len())).unwrap().0, 2);
+        assert_eq!(validated(&path).len(), 1, "the stale `Other` is dropped");
     }
 
     #[test]
