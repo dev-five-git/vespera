@@ -27,5 +27,10 @@ public final class VesperaBridgeRuntimeHints implements RuntimeHintsRegistrar {
     public void registerHints(RuntimeHints hints, ClassLoader classLoader) {
         hints.reflection().registerMethod(
                 VesperaPreflightHandlerMapping.proxyMethod(), ExecutableMode.INVOKE);
+        // VesperaProxyHandlerAdapter reads this field (no getter) to check the
+        // handler-method adapter's defaults; unreadable, the shortcut stays off.
+        hints.reflection().registerType(
+                org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter.class,
+                builder -> builder.withField("synchronizeOnSession"));
     }
 }

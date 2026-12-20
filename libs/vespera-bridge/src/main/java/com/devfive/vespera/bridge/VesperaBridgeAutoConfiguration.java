@@ -327,6 +327,25 @@ public class VesperaBridgeAutoConfiguration {
      * so Spring's content negotiation does not invent one (SYNC / DIRECT
      * parity).
      */
+    /**
+     * Calls the proxy method without {@code RequestMappingHandlerAdapter}'s
+     * per-request machinery where that is provably equivalent (see
+     * {@link VesperaProxyHandlerAdapter}); {@code
+     * vespera.bridge.fast-handler-adapter=false} turns it off.
+     */
+    @Bean
+    @ConditionalOnBean(VesperaProxyController.class)
+    @ConditionalOnProperty(prefix = "vespera.bridge", name = "fast-handler-adapter", havingValue = "true",
+            matchIfMissing = true)
+    @ConditionalOnMissingBean
+    public VesperaProxyHandlerAdapter vesperaProxyHandlerAdapter(
+            org.springframework.context.ApplicationContext context,
+            ObjectProvider<VesperaProxyController> controllers,
+            ObjectProvider<org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter>
+                    adapters) {
+        return new VesperaProxyHandlerAdapter(context, controllers, adapters);
+    }
+
     @Bean
     @ConditionalOnBean(VesperaProxyController.class)
     @ConditionalOnMissingBean
