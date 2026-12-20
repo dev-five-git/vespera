@@ -13,7 +13,9 @@ import java.util.Map;
  * <p>Values are plain Java objects: an object is a {@link LinkedHashMap}
  * ({@code String} keys, document order, a repeated key keeps its first position
  * and its last value), an array an {@link ArrayList}, a string a
- * {@link String}, a number a {@link BigDecimal} (written back exactly as read),
+ * {@link String}, a number a {@link JsonNumber} (its source text, written back
+ * exactly as read: {@code 1e10}, {@code 0.0000001} and {@code -0} stay as they
+ * are; compared numerically, so {@code 1} equals {@code 1.0}),
  * {@code true} / {@code false} a {@link Boolean} and {@code null} Java
  * {@code null}. Equality is {@link Object#equals} (deep for maps and lists).
  *
@@ -29,6 +31,47 @@ final class OpenApiJson {
     static final int MAX_DEPTH = 1000;
 
     private OpenApiJson() {
+    }
+
+    /**
+     * A JSON number: its source text (what {@link #write} emits, so the number
+     * reaches swagger's mapper exactly as Rust wrote it — {@link BigDecimal#toString}
+     * would turn {@code 1e10} into {@code 1E+10} and {@code 0.0000001} into
+     * {@code 1E-7}, and {@code -0} into {@code 0}) and its value. Two numbers are
+     * equal when their values are ({@link BigDecimal#compareTo}): {@code 1},
+     * {@code 1.0} and {@code 1e0} are one number, so a component that differs from
+     * springdoc's only in how a number is spelled is shared, not renamed.
+     */
+    static final class JsonNumber {
+        private final String text;
+        private final BigDecimal value;
+
+        /** {@code text} must be an RFC 8259 number (the parser checked it). */
+        JsonNumber(String text) {
+            this.text = text;
+            this.value = new BigDecimal(text);
+        }
+
+        BigDecimal value() {
+            return value;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other == this || other instanceof JsonNumber number && value.compareTo(number.value) == 0;
+        }
+
+        @Override
+        public int hashCode() {
+            // Consistent with compareTo: equal values strip to the same unscaled value and scale.
+            return value.signum() == 0 ? 0 : value.stripTrailingZeros().hashCode();
+        }
+
+        /** The source text. */
+        @Override
+        public String toString() {
+            return text;
+        }
     }
 
     /** The object {@code node} is, or {@code null} when it is not a JSON object. */
@@ -91,7 +134,7 @@ final class OpenApiJson {
             out.append("null");
         } else if (node instanceof String text) {
             writeString(text, out);
-        } else if (node instanceof Boolean || node instanceof BigDecimal) {
+        } else if (node instanceof Boolean || node instanceof JsonNumber) {
             out.append(node);
         } else if (node instanceof Map<?, ?> object) {
             out.append('{');
@@ -336,7 +379,7 @@ final class OpenApiJson {
             return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
         }
 
-        private BigDecimal number() {
+        private JsonNumber number() {
             int start = pos;
             consume('-');
             if (consume('0')) {
@@ -355,7 +398,11 @@ final class OpenApiJson {
                     throw error("invalid number");
                 }
             }
-            return new BigDecimal(text.substring(start, pos));
+            try {
+                return new JsonNumber(text.substring(start, pos));
+            } catch (NumberFormatException outOfRange) { // an exponent beyond BigDecimal's int scale
+                throw error("number out of range");
+            }
         }
 
         /** Consume {@code [0-9]+}; false when there was none. */

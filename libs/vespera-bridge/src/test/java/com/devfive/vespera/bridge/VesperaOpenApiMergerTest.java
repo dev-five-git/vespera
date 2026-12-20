@@ -392,6 +392,24 @@ class VesperaOpenApiMergerTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 
+    /** A component that differs from springdoc's only in how a number is spelled is shared, not renamed. */
+    @Test
+    void componentsEqualUpToNumberSpellingAreShared() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"responses": {"200": {"description": "ok", "content":
+                    {"application/json": {"schema": {"$ref": "#/components/schemas/Limit"}}}}}}}},
+                  "components": {"schemas": {"Limit": {"maximum": 150.0, "minimum": 1e0}}}}
+                """;
+        OpenAPI doc = new OpenAPI().components(new Components().addSchemas("Limit", new Schema<>()
+                .maximum(new java.math.BigDecimal("150")).minimum(java.math.BigDecimal.ONE)));
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        assertEquals(List.of("Limit"), List.copyOf(doc.getComponents().getSchemas().keySet()));
+        assertEquals("#/components/schemas/Limit", doc.getPaths().get("/n").getGet().getResponses().get("200")
+                .getContent().get("application/json").getSchema().get$ref());
+    }
+
     /** Numbers, escapes and non-ASCII text survive the merger's own JSON tree into swagger's model. */
     @Test
     void scalarsRoundTripIntoTheSwaggerModel() {

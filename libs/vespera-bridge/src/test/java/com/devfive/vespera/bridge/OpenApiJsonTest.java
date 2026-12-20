@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -22,9 +21,9 @@ class OpenApiJsonTest {
         Map<String, Object> object = OpenApiJson.asObject(tree);
         assertEquals(List.of("b", "a"), List.copyOf(object.keySet()));
         List<Object> array = OpenApiJson.asArray(object.get("b"));
-        assertEquals(new BigDecimal("1"), array.get(0));
-        assertEquals(new BigDecimal("-2.50"), array.get(1));
-        assertEquals(new BigDecimal("3e2"), array.get(2));
+        assertEquals(new OpenApiJson.JsonNumber("1"), array.get(0));
+        assertEquals(new OpenApiJson.JsonNumber("-2.50"), array.get(1));
+        assertEquals(new OpenApiJson.JsonNumber("3e2"), array.get(2));
         assertEquals(Boolean.TRUE, array.get(3));
         assertEquals(Boolean.FALSE, array.get(4));
         assertNull(array.get(5));
@@ -56,10 +55,35 @@ class OpenApiJsonTest {
     }
 
     @Test
+    void numbersKeepTheirTextAndCompareByValue() {
+        // BigDecimal#toString would write 1E+10, 1E-7 and 0.
+        String json = "[1e10,0.0000001,-0,1E-2,-0.0,12345678901234567890123]";
+        assertEquals(json, OpenApiJson.write(OpenApiJson.parse(json)));
+        // Equal by value whatever the spelling (and hash-consistent).
+        List<String> one = List.of("1", "1.0", "1e0", "10E-1", "0.1e1", "1.000");
+        for (String a : one) {
+            for (String b : one) {
+                OpenApiJson.JsonNumber x = new OpenApiJson.JsonNumber(a);
+                OpenApiJson.JsonNumber y = new OpenApiJson.JsonNumber(b);
+                assertEquals(x, y, a + " vs " + b);
+                assertEquals(x.hashCode(), y.hashCode(), a + " vs " + b);
+            }
+        }
+        assertEquals(new OpenApiJson.JsonNumber("0"), new OpenApiJson.JsonNumber("-0.00"));
+        assertEquals(new OpenApiJson.JsonNumber("0").hashCode(), new OpenApiJson.JsonNumber("-0e5").hashCode());
+        assertEquals(OpenApiJson.parse("{\"a\":[1,2.50]}"), OpenApiJson.parse("{\"a\":[1.0,2.5]}"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"),
+                new OpenApiJson.JsonNumber("1.0000000001"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"), "1");
+        // An exponent beyond BigDecimal's range is rejected like any malformed input.
+        assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse("1e99999999999"));
+    }
+
+    @Test
     void aRepeatedKeyKeepsItsFirstPositionAndLastValue() {
         Map<String, Object> object = OpenApiJson.asObject(OpenApiJson.parse("{\"a\":1,\"b\":2,\"a\":3}"));
         assertEquals(List.of("a", "b"), List.copyOf(object.keySet()));
-        assertEquals(new BigDecimal("3"), object.get("a"));
+        assertEquals(new OpenApiJson.JsonNumber("3"), object.get("a"));
     }
 
     @Test
