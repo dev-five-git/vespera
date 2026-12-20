@@ -315,53 +315,73 @@ where
             Poll::Ready(Ok(())) => {}
         }
 
-        let Some(rx) = self.rx.as_mut() else {
-            // No channel left: a failed body keeps failing; a cleanly ended
-            // one is EOF.
-            return if self.failed {
-                Poll::Ready(Some(Err(StreamAbort)))
-            } else {
-                Poll::Ready(None)
-            };
-        };
+        let this = &mut *self;
+        recv_frame(
+            &mut this.rx,
+            &mut this.received,
+            this.max_bytes,
+            &mut this.failed,
+            &this.shared,
+            cx,
+        )
+    }
+}
 
-        match rx.poll_recv(cx) {
-            Poll::Ready(Some(Ok(bytes))) => {
-                self.received = self.received.saturating_add(bytes.len());
-                if self.max_bytes != 0 && self.received > self.max_bytes {
-                    // Over the streaming request cap: latch the flag, drop the
-                    // receiver (the producer's next send fails → it stops
-                    // pulling) and fail the body instead of truncating it.
-                    self.shared.limit_exceeded.store(true, Ordering::Release);
-                    self.failed = true;
-                    self.rx = None;
-                    return Poll::Ready(Some(Err(StreamAbort)));
-                }
-                Poll::Ready(Some(Ok(Frame::data(bytes))))
+/// The channel half of [`ChannelBody::poll_frame`], independent of the pull
+/// closure type (not monomorphised per closure).
+fn recv_frame(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<RequestFrame>>,
+    received: &mut usize,
+    max_bytes: usize,
+    failed: &mut bool,
+    shared: &BidiShared,
+    cx: &mut Context<'_>,
+) -> Poll<Option<Result<Frame<Bytes>, StreamAbort>>> {
+    let Some(channel) = rx.as_mut() else {
+        // No channel left: a failed body keeps failing; a cleanly ended
+        // one is EOF.
+        return if *failed {
+            Poll::Ready(Some(Err(StreamAbort)))
+        } else {
+            Poll::Ready(None)
+        };
+    };
+    match channel.poll_recv(cx) {
+        Poll::Ready(Some(Ok(bytes))) => {
+            *received = received.saturating_add(bytes.len());
+            if max_bytes != 0 && *received > max_bytes {
+                // Over the streaming request cap: latch the flag, drop the
+                // receiver (the producer's next send fails → it stops
+                // pulling) and fail the body instead of truncating it.
+                shared.limit_exceeded.store(true, Ordering::Release);
+                *failed = true;
+                *rx = None;
+                return Poll::Ready(Some(Err(StreamAbort)));
             }
-            // Producer reported an abort: surface it as a body error so
-            // axum/the handler rejects the truncated upload.
-            Poll::Ready(Some(Err(abort))) => {
-                self.rx = None;
-                self.failed = true;
-                Poll::Ready(Some(Err(abort)))
-            }
-            // The channel closed.  Only a producer that saw the host's
-            // explicit `End` marks the body complete; any other close (the
-            // `spawn_blocking` task dropped unrun during runtime shutdown, a
-            // producer torn down mid-stream) must not be mistaken for a clean
-            // EOF — that would accept a truncated upload as complete.
-            Poll::Ready(None) => {
-                self.rx = None;
-                if self.shared.clean_end.load(Ordering::Acquire) {
-                    Poll::Ready(None)
-                } else {
-                    self.failed = true;
-                    Poll::Ready(Some(Err(StreamAbort)))
-                }
-            }
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(Frame::data(bytes))))
         }
+        // Producer reported an abort: surface it as a body error so
+        // axum/the handler rejects the truncated upload.
+        Poll::Ready(Some(Err(abort))) => {
+            *rx = None;
+            *failed = true;
+            Poll::Ready(Some(Err(abort)))
+        }
+        // The channel closed.  Only a producer that saw the host's
+        // explicit `End` marks the body complete; any other close (the
+        // `spawn_blocking` task dropped unrun during runtime shutdown, a
+        // producer torn down mid-stream) must not be mistaken for a clean
+        // EOF — that would accept a truncated upload as complete.
+        Poll::Ready(None) => {
+            *rx = None;
+            if shared.clean_end.load(Ordering::Acquire) {
+                Poll::Ready(None)
+            } else {
+                *failed = true;
+                Poll::Ready(Some(Err(StreamAbort)))
+            }
+        }
+        Poll::Pending => Poll::Pending,
     }
 }
 
@@ -471,58 +491,12 @@ where
             // `<= max_chunk` pieces below keeps the channel's `slots * chunk_bytes`
             // memory bound REAL instead of `slots * arbitrary`.
             let max_chunk = crate::config::streaming_chunk_bytes();
-            'producer: loop {
-                // A body that outlived the dispatch never reads the host
-                // source again (its caller frame may be gone).
-                if state.finished() {
-                    break 'producer;
-                }
-                match pull() {
-                    RequestChunk::Data(chunk) => {
-                        if chunk.is_empty() {
-                            // Empty means "nothing right now, keep open": the
-                            // back-off yields for a short spin, then sleeps with
-                            // a growing delay so a slow source does not peg a
-                            // blocking-pool core. Only a source silent for the
-                            // whole `MAX_EMPTY_WAIT` budget (a stuck or hostile
-                            // producer) is aborted with a `StreamAbort`.
-                            if !empty.on_empty() {
-                                let _ = send_frame(&tx, Err(StreamAbort), state, wake_ref);
-                                break 'producer;
-                            }
-                            continue;
-                        }
-                        empty.on_data();
-                        // Enforce the per-frame size cap: split an oversized
-                        // host chunk into `<= max_chunk` pieces (`split_to` is
-                        // an O(1) refcount slice, no copy); a conformant chunk
-                        // sends in a single iteration.
-                        let mut bytes = Bytes::from(chunk);
-                        while !bytes.is_empty() {
-                            let piece = if bytes.len() > max_chunk {
-                                bytes.split_to(max_chunk)
-                            } else {
-                                std::mem::take(&mut bytes)
-                            };
-                            // Receiver gone (the dispatch finished or the
-                            // handler abandoned the request): stop producing.
-                            if !send_frame(&tx, Ok(piece), state, wake_ref) {
-                                break 'producer;
-                            }
-                        }
-                    }
-                    RequestChunk::End => {
-                        // Published BEFORE `tx` drops, so the receiver sees
-                        // the flag once it observes the closed channel.
-                        state.clean_end.store(true, Ordering::Release);
-                        break 'producer;
-                    }
-                    RequestChunk::Error => {
-                        // Best-effort: if the receiver is already gone there
-                        // is nothing to abort.
-                        let _ = send_frame(&tx, Err(StreamAbort), state, wake_ref);
-                        break 'producer;
-                    }
+            // A body that outlived the dispatch never reads the host source
+            // again (its caller frame may be gone).
+            while !state.finished() {
+                let next = pull();
+                if forward_chunk(next, &tx, state, wake_ref, &mut empty, max_chunk).is_break() {
+                    break;
                 }
             }
         }));
@@ -535,6 +509,66 @@ where
         // tx / tx_fallback dropped at end of scope → axum sees end-of-stream
         // (or the forwarded error above).
     })
+}
+
+/// Forward one host pull result into the request channel; `Break` = stop
+/// producing.  Independent of the pull closure type (not monomorphised per
+/// closure).
+fn forward_chunk(
+    next: RequestChunk,
+    tx: &tokio::sync::mpsc::Sender<RequestFrame>,
+    state: &BidiShared,
+    wake: &ProducerWake,
+    empty: &mut EmptyPullBackoff,
+    max_chunk: usize,
+) -> std::ops::ControlFlow<()> {
+    use std::ops::ControlFlow::{Break, Continue};
+    match next {
+        RequestChunk::Data(chunk) => {
+            if chunk.is_empty() {
+                // Empty means "nothing right now, keep open": the back-off
+                // yields for a short spin, then sleeps with a growing delay so
+                // a slow source does not peg a blocking-pool core. Only a
+                // source silent for the whole `MAX_EMPTY_WAIT` budget (a stuck
+                // or hostile producer) is aborted with a `StreamAbort`.
+                if empty.on_empty() {
+                    return Continue(());
+                }
+                let _ = send_frame(tx, Err(StreamAbort), state, wake);
+                return Break(());
+            }
+            empty.on_data();
+            // Enforce the per-frame size cap: split an oversized host chunk
+            // into `<= max_chunk` pieces (`split_to` is an O(1) refcount
+            // slice, no copy); a conformant chunk sends in a single iteration.
+            let mut bytes = Bytes::from(chunk);
+            while !bytes.is_empty() {
+                let piece = if bytes.len() > max_chunk {
+                    bytes.split_to(max_chunk)
+                } else {
+                    std::mem::take(&mut bytes)
+                };
+                // Receiver gone (the dispatch finished or the handler
+                // abandoned the request): stop producing.
+                if !send_frame(tx, Ok(piece), state, wake) {
+                    return Break(());
+                }
+            }
+            Continue(())
+        }
+        RequestChunk::End => {
+            // Published BEFORE `tx` drops, so the receiver sees the flag once
+            // it observes the closed channel.
+            state.clean_end.store(true, Ordering::Release);
+            Break(())
+        }
+        RequestChunk::Error => {
+            // Best-effort: if the receiver is already gone there is nothing
+            // to abort.
+            let _ = send_frame(tx, Err(StreamAbort), state, wake);
+            Break(())
+        }
+    }
 }
 
 /// Join the request producer (if it was started), waiting at most

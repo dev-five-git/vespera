@@ -13,6 +13,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+/// A producer-slot semaphore of `$permits` for one call site: the production
+/// cap is a `'static` semaphore, so the test seam takes a `static` of its
+/// own (one per expansion; nothing is leaked, which Miri would report).
+macro_rules! slots {
+    ($permits:expr) => {{
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new($permits);
+        &SLOTS
+    }};
+}
+
 /// A panicking user close hook must be CONTAINED by `close_if_started`:
 /// the method also runs from `Drop` during unwind, where an escaping panic
 /// would be a double-panic → process `abort()`.  Build a "started" producer
@@ -205,7 +215,7 @@ async fn channel_body_without_a_producer_is_clean_eof() {
         capacity: 1,
         max_bytes: 0,
         received: 0,
-        slots: Some(leaked_slots(1)),
+        slots: Some(slots!(1)),
         permit_wait: None,
         inline_budget: 0,
         inline_pending: Bytes::new(),
@@ -218,12 +228,6 @@ async fn channel_body_without_a_producer_is_clean_eof() {
 
 /// A pull closure behind one type, so differently built bodies unify.
 type BoxedPull = Box<dyn FnMut() -> crate::RequestChunk + Send>;
-
-/// A producer-slot semaphore of `permits` for one test (the production
-/// cap is a `'static` semaphore, so the test seam takes a leaked one).
-fn leaked_slots(permits: usize) -> &'static tokio::sync::Semaphore {
-    Box::leak(Box::new(tokio::sync::Semaphore::new(permits)))
-}
 
 fn channel_body<P>(pull: P) -> ChannelBody<BoxedPull>
 where
@@ -311,7 +315,7 @@ async fn channel_close_is_eof_only_after_a_clean_end(
         capacity: 1,
         max_bytes: 0,
         received: 0,
-        slots: Some(leaked_slots(1)),
+        slots: Some(slots!(1)),
         permit_wait: None,
         inline_budget: 0,
         inline_pending: Bytes::new(),
@@ -436,7 +440,7 @@ async fn validation_body_error_sends_its_message_through_chunks() {
 /// boxing, and a saturated cap leaves the body pending until a slot frees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn producer_slot_waits_while_saturated() {
-    let slots = leaked_slots(1);
+    let slots = slots!(1);
     let mut first = channel_body(|| crate::RequestChunk::End);
     first.slots = Some(slots);
     let held = std::future::poll_fn(|cx| first.poll_producer_slot(cx)).await;
@@ -465,7 +469,7 @@ async fn producer_slot_waits_while_saturated() {
 /// thread) and starts once a slot frees up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn body_waits_for_a_producer_slot() {
-    let slots = leaked_slots(0);
+    let slots = slots!(0);
     let mut sent = false;
     let mut body = channel_body(move || {
         if std::mem::replace(&mut sent, true) {
@@ -538,7 +542,7 @@ async fn a_finished_dispatch_does_not_wait_for_a_producer_slot() {
         Arc::clone(&shared),
     );
     // Every slot is held by another upload.
-    body.slots = Some(leaked_slots(0));
+    body.slots = Some(slots!(0));
     shared.finish();
     let polled = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
     assert!(
@@ -565,7 +569,7 @@ async fn a_dispatch_finished_while_waiting_never_starts_the_producer() {
         0,
         Arc::clone(&shared),
     );
-    let slots = leaked_slots(0);
+    let slots = slots!(0);
     body.slots = Some(slots);
     let waiting =
         std::future::poll_fn(|cx| Poll::Ready(body.poll_start_producer(cx).is_pending())).await;
@@ -601,7 +605,7 @@ fn a_dispatch_finishing_wakes_a_body_parked_for_a_slot() {
     let shared = BidiShared::new(false);
     let mut body = body_with(|| crate::RequestChunk::End, 0, Arc::clone(&shared));
     // Every slot is held by another upload, and none is released.
-    body.slots = Some(leaked_slots(0));
+    body.slots = Some(slots!(0));
     let counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
     let waker = std::task::Waker::from(Arc::clone(&counter));
     let mut cx = Context::from_waker(&waker);

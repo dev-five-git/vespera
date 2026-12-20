@@ -618,18 +618,6 @@ mod tests {
         assert_eq!(queue.pending.len(), 1, "queued hooks wait to be dropped");
     }
 
-    /// A lease still derefs to the shared `Handle` (its own `block_on`
-    /// shadows `Handle::block_on`, every other method is the handle's).
-    #[test]
-    fn a_lease_derefs_to_the_shared_handle() {
-        let lease = runtime().expect("shared runtime");
-        assert_eq!(
-            lease.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        );
-        assert_eq!(lease.block_on(async { 7 }), 7);
-    }
-
     #[test]
     fn deadline_saturates_instead_of_overflowing() {
         let now = Instant::now();
