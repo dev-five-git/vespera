@@ -724,6 +724,18 @@ class NativeImageMetadataTest {
         new VesperaSpringdocRuntimeHints().registerHints(hints, getClass().getClassLoader());
         // VesperaOpenApiDocsMapping registers it via getMethod("openApi", String.class).
         assertInvokable(hints, VesperaOpenApiDocsController.class.getName(), "openApi");
+        // Merge mode: SwaggerJson31's method handles, for whichever Jackson line is present.
+        assertInvokable(hints, SwaggerJson31.JSON31, "mapper");
+
+        RuntimeHints both = new RuntimeHints();
+        VesperaSpringdocRuntimeHints.registerMergerHints(both, type -> true);
+        for (String mapper : SwaggerJson31.MAPPER_TYPES) {
+            assertInvokable(both, mapper, "readValue");
+            assertInvokable(both, mapper, "writeValueAsString");
+        }
+        RuntimeHints none = new RuntimeHints();
+        VesperaSpringdocRuntimeHints.registerMergerHints(none, type -> false);
+        assertEquals(0, none.reflection().typeHints().count());
     }
 
     @Test
