@@ -196,12 +196,17 @@ public final class VesperaResponse {
      * must not use that fallback, see {@link VesperaRequest#body(String, String)}.
      */
     static Charset charsetOf(@Nullable String contentType) {
-        String name = charsetParameter(contentType);
-        if (name == null) {
+        long range = charsetRange(contentType);
+        if (range < 0) {
             return StandardCharsets.UTF_8;
         }
+        int start = (int) (range >>> 32);
+        int end = (int) range;
+        if (end - start == 5 && contentType.regionMatches(true, start, "utf-8", 0, 5)) {
+            return StandardCharsets.UTF_8; // the common case: no substring, no lookup
+        }
         try {
-            return Charset.forName(name);
+            return Charset.forName(contentType.substring(start, end));
         } catch (IllegalCharsetNameException | UnsupportedCharsetException e) {
             return StandardCharsets.UTF_8;
         }
@@ -210,19 +215,52 @@ public final class VesperaResponse {
     /** The raw (unquoted) {@code charset=} parameter of a media type, or {@code null} when absent. */
     @Nullable
     static String charsetParameter(@Nullable String contentType) {
+        long range = charsetRange(contentType);
+        return range < 0 ? null : contentType.substring((int) (range >>> 32), (int) range);
+    }
+
+    /**
+     * Where the {@code charset=} value sits in {@code contentType}, as
+     * {@code start << 32 | end}, or {@code -1} when absent — an index scan
+     * with the exact semantics of the former
+     * {@code split(";")} / {@code trim()} / {@code substring} parse: the first
+     * {@code ;}-separated segment (the media type included) that starts, after
+     * trimming chars {@code <= ' '}, with {@code charset=} (any case); its value
+     * trimmed, one pair of surrounding double quotes removed.
+     */
+    private static long charsetRange(@Nullable String contentType) {
         if (contentType == null) {
-            return null;
+            return -1;
         }
-        for (String param : contentType.split(";")) {
-            String p = param.trim();
-            if (p.regionMatches(true, 0, "charset=", 0, 8)) {
-                String name = p.substring(8).trim();
-                if (name.length() >= 2 && name.charAt(0) == '"' && name.charAt(name.length() - 1) == '"') {
-                    name = name.substring(1, name.length() - 1);
-                }
-                return name;
+        int length = contentType.length();
+        int segment = 0;
+        while (segment <= length) {
+            int semi = contentType.indexOf(';', segment);
+            int segmentEnd = semi < 0 ? length : semi;
+            int s = segment;
+            int e = segmentEnd;
+            while (s < e && contentType.charAt(s) <= ' ') {
+                s++;
             }
+            while (e > s && contentType.charAt(e - 1) <= ' ') {
+                e--;
+            }
+            if (e - s >= 8 && contentType.regionMatches(true, s, "charset=", 0, 8)) {
+                int v = s + 8;
+                while (v < e && contentType.charAt(v) <= ' ') {
+                    v++;
+                }
+                if (e - v >= 2 && contentType.charAt(v) == '"' && contentType.charAt(e - 1) == '"') {
+                    v++;
+                    e--;
+                }
+                return ((long) v << 32) | e;
+            }
+            if (semi < 0) {
+                break;
+            }
+            segment = semi + 1;
         }
-        return null;
+        return -1;
     }
 }

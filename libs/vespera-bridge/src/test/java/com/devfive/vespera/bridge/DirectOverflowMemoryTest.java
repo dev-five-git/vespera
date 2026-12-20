@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Method;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -80,23 +80,62 @@ class DirectOverflowMemoryTest {
     }
 
     @Test
-    void routeKeyEqualityHandlesIdentityForeignTypeAndFieldMismatch() throws Exception {
-        Class<?> routeKey = Class.forName(
-                "com.devfive.vespera.bridge.DirectOverflowMemory$RouteKey");
-        Method of = routeKey.getDeclaredMethod("of", String.class, String.class, String.class);
-        of.setAccessible(true);
-        Object key = of.invoke(null, null, "GET", "/items");
-        Object equal = of.invoke(null, " ", "GET", "/items");
-        Object differentApp = of.invoke(null, "admin", "GET", "/items");
-        Object differentMethod = of.invoke(null, null, "POST", "/items");
-        Object differentPath = of.invoke(null, null, "GET", "/other");
+    void hashNormalisesBlankAppsAndSeparatesEveryField() {
+        long key = DirectOverflowMemory.hash(null, "GET", "/items");
+        assertEquals(key, DirectOverflowMemory.hash(" ", "GET", "/items"));
+        assertEquals(key, DirectOverflowMemory.hash("_default", "GET", "/items"));
+        assertNotEquals(key, DirectOverflowMemory.hash("admin", "GET", "/items"));
+        assertNotEquals(key, DirectOverflowMemory.hash(null, "POST", "/items"));
+        assertNotEquals(key, DirectOverflowMemory.hash(null, "GET", "/other"));
+        assertNotEquals(0L, key, "0 marks a free slot");
+    }
 
-        assertTrue(key.equals(key));
-        assertTrue(key.equals(equal));
-        assertFalse(key.equals("not a route key"));
-        assertFalse(key.equals(differentApp));
-        assertFalse(key.equals(differentMethod));
-        assertFalse(key.equals(differentPath));
-        assertEquals(key.hashCode(), equal.hashCode());
+    @Test
+    void tableIsAllocatedOnFirstOverflowAndNeverGrows() {
+        DirectOverflowMemory mem = new DirectOverflowMemory(4);
+        assertFalse(mem.allocated(), "an app that never overflows holds no table");
+        assertEquals(8, mem.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            mem.recordOverflow("GET", "/route/" + i);
+            assertTrue(mem.size() <= 4, "bounded by the entry cap");
+        }
+        assertEquals(8, mem.capacity(), "fixed size: a path is never retained");
+        // The latest route is always remembered after an eviction round.
+        assertTrue(mem.shouldAvoidDirect("GET", "/route/999"));
+        // Re-recording a known route neither grows nor clears the table.
+        int before = mem.size();
+        mem.recordOverflow("GET", "/route/999");
+        assertEquals(before, mem.size());
+    }
+
+    @Test
+    void defaultCapUsesTwiceTheCapInSlotsAndKeepsEveryRouteUpToIt() {
+        DirectOverflowMemory mem = new DirectOverflowMemory();
+        assertEquals(2 * DirectOverflowMemory.DEFAULT_MAX_ENTRIES, mem.capacity());
+        for (int i = 0; i < DirectOverflowMemory.DEFAULT_MAX_ENTRIES; i++) {
+            mem.recordOverflow("GET", "/r" + i);
+        }
+        assertEquals(DirectOverflowMemory.DEFAULT_MAX_ENTRIES, mem.size());
+        for (int i = 0; i < DirectOverflowMemory.DEFAULT_MAX_ENTRIES; i++) {
+            assertTrue(mem.shouldAvoidDirect("GET", "/r" + i));
+        }
+        assertFalse(mem.shouldAvoidDirect("GET", "/never-overflowed"));
+    }
+
+    /**
+     * A tiny table makes every route probe the same few slots; only an exact
+     * 64-bit hash match counts as remembered. (A genuine 64-bit collision would
+     * only stream the colliding route, which STREAMING always serves correctly.)
+     */
+    @Test
+    void sharedSlotsDoNotConfuseRoutesWithDifferentHashes() {
+        DirectOverflowMemory mem = new DirectOverflowMemory(1);
+        assertEquals(4, mem.capacity());
+        mem.recordOverflow("GET", "/a");
+        // Most other routes probe the same few slots, but match only on the full hash.
+        for (int i = 0; i < 200; i++) {
+            assertFalse(mem.shouldAvoidDirect("GET", "/b" + i));
+        }
+        assertTrue(mem.shouldAvoidDirect("GET", "/a"));
     }
 }

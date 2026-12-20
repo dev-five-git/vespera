@@ -392,6 +392,119 @@ class VesperaOpenApiMergerTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 
+    /**
+     * A document the merge leaves untouched (no rename, no operation change) reaches swagger as
+     * fetched, a UTF-8 byte order mark included; a component identical to springdoc's is still
+     * shared (springdoc's instance kept).
+     */
+    @Test
+    void anUntouchedDocumentIsReadAsFetched() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"description": "caf\\u00e9 1e10", "responses": {"200":
+                    {"description": "ok", "content": {"application/json":
+                      {"schema": {"$ref": "#/components/schemas/Shared"}}}}}}}},
+                  "components": {"schemas": {"Shared": {"type": "string"}, "Rust": {"type": "integer"}}}}
+                """;
+        byte[] withBom = new byte[bytes(spec).length + 3];
+        withBom[0] = (byte) 0xEF;
+        withBom[1] = (byte) 0xBB;
+        withBom[2] = (byte) 0xBF;
+        System.arraycopy(bytes(spec), 0, withBom, 3, withBom.length - 3);
+        OpenAPI doc = springdocDocument();
+        Schema<?> shared = doc.getComponents().getSchemas().get("Shared");
+        doc.getTags().clear();
+        merger(app -> withBom, List.of("_default")).customise(doc);
+
+        assertEquals("café 1e10", doc.getPaths().get("/n").getGet().getDescription());
+        org.junit.jupiter.api.Assertions.assertSame(shared, doc.getComponents().getSchemas().get("Shared"));
+        assertNotNull(doc.getComponents().getSchemas().get("Rust"));
+        assertNull(doc.getComponents().getSchemas().get("vespera_Shared"));
+    }
+
+    /** Tags are added once per name, after springdoc's, the first Rust spelling winning. */
+    @Test
+    void tagsAreAddedOncePerName() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "tags": [{"name": "java", "description": "rust java"}, {"name": "a", "description": "first"},
+                    {"name": "a", "description": "second"}, {"description": "unnamed 1"},
+                    {"description": "unnamed 2"}, {"name": "b"}]}
+                """;
+        OpenAPI doc = new OpenAPI().addTagsItem(new Tag().name("java").description("Java tag"));
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        assertEquals(java.util.Arrays.asList("java", "a", null, "b"),
+                doc.getTags().stream().map(Tag::getName).toList());
+        assertEquals("Java tag", doc.getTags().get(0).getDescription());
+        assertEquals("first", doc.getTags().get(1).getDescription());
+        assertEquals("unnamed 1", doc.getTags().get(2).getDescription());
+    }
+
+    /** A {@code $ref} into a renamed component (not only to it) follows the rename. */
+    @Test
+    void refsIntoARenamedComponentFollowTheRename() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/p": {"get": {"responses": {"200": {"description": "ok", "content":
+                    {"application/json": {"schema": {"$ref": "#/components/schemas/Page/properties/items"}}}}}}}},
+                  "components": {"schemas": {
+                    "Page": {"type": "object", "properties": {"items": {"type": "array"}}},
+                    "Other": {"$ref": "#/components/schemas/Page/properties/items"},
+                    "My Dto": {"$ref": "#/components/schemas/My%20Dto/properties/self"}}}}
+                """;
+        Schema<Object> javaPage = new Schema<>();
+        javaPage.setDescription("the Java page");
+        Schema<Object> javaDto = new Schema<>();
+        javaDto.setDescription("the Java dto");
+        OpenAPI doc = new OpenAPI().components(new Components().addSchemas("Page", javaPage)
+                .addSchemas("My Dto", javaDto));
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        Map<String, Schema> schemas = doc.getComponents().getSchemas();
+        assertEquals("the Java page", schemas.get("Page").getDescription());
+        assertEquals("#/components/schemas/vespera_Page/properties/items", doc.getPaths().get("/p").getGet()
+                .getResponses().get("200").getContent().get("application/json").getSchema().get$ref());
+        assertEquals("#/components/schemas/vespera_Page/properties/items", schemas.get("Other").get$ref());
+        assertEquals("#/components/schemas/vespera_My%20Dto/properties/self",
+                schemas.get("vespera_My Dto").get$ref());
+    }
+
+    /** A document that is not valid UTF-8 is skipped, never merged with U+FFFD in place of its bytes. */
+    @Test
+    void malformedUtf8DocumentIsNotMerged() {
+        byte[] spec = bytes("""
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"description": "X", "responses": {"200": {"description": "ok"}}}}}}
+                """);
+        for (int i = 0; i < spec.length; i++) {
+            if (spec[i] == 'X') {
+                spec[i] = (byte) 0xFF;
+            }
+        }
+        OpenAPI doc = new OpenAPI();
+        merger(app -> spec, List.of("_default")).customise(doc);
+        assertNull(doc.getPaths());
+    }
+
+    /** A component that differs from springdoc's only in how a number is spelled is shared, not renamed. */
+    @Test
+    void componentsEqualUpToNumberSpellingAreShared() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1.0.0"},
+                  "paths": {"/n": {"get": {"responses": {"200": {"description": "ok", "content":
+                    {"application/json": {"schema": {"$ref": "#/components/schemas/Limit"}}}}}}}},
+                  "components": {"schemas": {"Limit": {"maximum": 150.0, "minimum": 1e0}}}}
+                """;
+        OpenAPI doc = new OpenAPI().components(new Components().addSchemas("Limit", new Schema<>()
+                .maximum(new java.math.BigDecimal("150")).minimum(java.math.BigDecimal.ONE)));
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        assertEquals(List.of("Limit"), List.copyOf(doc.getComponents().getSchemas().keySet()));
+        assertEquals("#/components/schemas/Limit", doc.getPaths().get("/n").getGet().getResponses().get("200")
+                .getContent().get("application/json").getSchema().get$ref());
+    }
+
     /** Numbers, escapes and non-ASCII text survive the merger's own JSON tree into swagger's model. */
     @Test
     void scalarsRoundTripIntoTheSwaggerModel() {
@@ -572,6 +685,14 @@ class VesperaOpenApiMergerTest {
         assertEquals(base + "~01", VesperaOpenApiMerger.canonicalPointer(base + "~01"));
         // Not a pointer with a name segment: unchanged.
         assertEquals("no-slash", VesperaOpenApiMerger.canonicalPointer("no-slash"));
+        // Nothing to decode: the pointer is its own canonical form (the same instance, no copy).
+        String plain = base + "Plain_Dto-1.v2";
+        org.junit.jupiter.api.Assertions.assertSame(plain, VesperaOpenApiMerger.canonicalPointer(plain));
+        // A pointer into a component: the component segment is canonical, the rest kept as written.
+        assertEquals(base + "My Dto/properties/a%20b",
+                VesperaOpenApiMerger.canonicalPointer(base + "My%20Dto/properties/a%20b"));
+        assertEquals("#/components/schemas", VesperaOpenApiMerger.canonicalPointer("#/components/schemas"));
+        assertEquals("#/paths/a%20b", VesperaOpenApiMerger.canonicalPointer("#/paths/a%20b"));
         assertEquals(base + "%G1", VesperaOpenApiMerger.canonicalPointer(base + "%G1"));
         assertEquals(base + "My%20Dto", VesperaOpenApiMerger.encodedPointer(base + "My Dto"));
         assertEquals(base + "Pet~1Dog%C3%A9~0", VesperaOpenApiMerger.encodedPointer(base + "Pet~1Dogé~0"));

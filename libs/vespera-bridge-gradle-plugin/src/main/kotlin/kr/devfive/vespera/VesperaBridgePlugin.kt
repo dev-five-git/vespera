@@ -202,7 +202,19 @@ class VesperaBridgePlugin : Plugin<Project> {
                             }
                         })
                     }
-                    t.from(ext.extraNativeLibs.map { listOf(it) }.orElse(emptyList())) { include("native/**") }
+                    t.from(ext.extraNativeLibs.map { listOf(it) }.orElse(emptyList())) {
+                        include("native/**")
+                        // Recomputed below from the bundled bytes: a copied sidecar could be stale.
+                        exclude("**/*${SIDECAR_SUFFIX}")
+                    }
+                    // A `<lib>.sha256` digest next to every bundled library: the bridge
+                    // verifies a cached extraction against it on a warm start instead of
+                    // inflating and hashing the bundled library first.
+                    t.doLast(object : org.gradle.api.Action<org.gradle.api.Task> {
+                        override fun execute(task: org.gradle.api.Task) {
+                            writeDigestSidecars(File((task as Sync).destinationDir, "native"))
+                        }
+                    })
                 }
             }
         )
@@ -266,6 +278,31 @@ class VesperaBridgePlugin : Plugin<Project> {
     internal companion object {
         /** Classpath resource (next to this class) holding the bridge version this plugin was built with. */
         const val VERSION_RESOURCE = "vespera-bridge-plugin.properties"
+
+        /** Suffix of the digest sidecar the bridge's loader reads (`VesperaNativeLoader`). */
+        const val SIDECAR_SUFFIX = ".sha256"
+
+        /**
+         * Write `<lib>.sha256` (`sha256sum` format: hex digest, two spaces,
+         * file name) next to every file under `nativeDir`. Static so the task
+         * action captures no plugin instance (configuration cache).
+         */
+        fun writeDigestSidecars(nativeDir: File) {
+            if (!nativeDir.isDirectory) return
+            nativeDir.walk().filter { it.isFile && !it.name.endsWith(SIDECAR_SUFFIX) }.forEach { lib ->
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                lib.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        digest.update(buffer, 0, n)
+                    }
+                }
+                val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                File(lib.parentFile, lib.name + SIDECAR_SUFFIX).writeText("$hex  ${lib.name}\n", Charsets.US_ASCII)
+            }
+        }
 
         /** Normalised absolute path: matches a planned library to the file Gradle copies. */
         fun pathKey(file: File): String = file.absoluteFile.normalize().path

@@ -21,7 +21,7 @@ import org.springframework.util.ClassUtils;
  *
  * <p>Merge mode ({@link VesperaOpenApiMerger}) reaches swagger's mapper through
  * {@link SwaggerJson31}'s method handles: {@code Json31#mapper()} and the
- * {@code ObjectMapper#readValue(String, Class)} /
+ * {@code ObjectMapper#readValue(byte[], Class)} /
  * {@code ObjectMapper#writeValueAsString(Object)} of whichever Jackson line is
  * present (Jackson 2 for swagger-core 2.2.x, Jackson 3 for swagger-core 3).
  *
@@ -47,7 +47,7 @@ public final class VesperaSpringdocRuntimeHints implements RuntimeHintsRegistrar
             if (present.test(mapper)) {
                 hints.reflection().registerType(TypeReference.of(mapper), type -> type
                         .withMethod("readValue",
-                                List.of(TypeReference.of(String.class), TypeReference.of(Class.class)),
+                                List.of(TypeReference.of(byte[].class), TypeReference.of(Class.class)),
                                 ExecutableMode.INVOKE)
                         .withMethod("writeValueAsString", List.of(TypeReference.of(Object.class)),
                                 ExecutableMode.INVOKE));

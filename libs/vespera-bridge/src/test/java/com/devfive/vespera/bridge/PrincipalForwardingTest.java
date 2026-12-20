@@ -314,7 +314,9 @@ class PrincipalForwardingTest {
         };
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> SECURITY_AWARE.resolvePrincipal(requestAs(broken)));
-        assertInstanceOf(IllegalArgumentException.class, failure.getCause().getCause());
+        // The getter's own exception is the cause (a method handle does not wrap it
+        // in an InvocationTargetException as Method.invoke did).
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
     }
 
     @Test

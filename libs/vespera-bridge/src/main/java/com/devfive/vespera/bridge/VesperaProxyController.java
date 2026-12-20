@@ -6,7 +6,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -85,6 +84,12 @@ public class VesperaProxyController {
     private final List<DispatchObserver> observers;
     /** Bounded app names for logs / metrics / {@link DispatchEvent}s. */
     private final AppTags appTags;
+    /**
+     * Set when the context starts closing on an embedded server
+     * ({@link VesperaBridgeContextCloseCleanup}): from then on each proxied
+     * request clears its thread's per-thread buffers when it ends.
+     */
+    private volatile boolean contextClosing;
     /** {@code Access-Control-*} de-duplication mode, or {@code null} (none). */
     private final CorsHandling cors;
 
@@ -103,17 +108,6 @@ public class VesperaProxyController {
      * Rust would receive without a native library.
      */
     static volatile BiConsumer<DispatchMode, byte[]> nativeRequestTap;
-
-    /**
-     * One-time guard for the "custom resolver routed an UNSAFE method to
-     * DIRECT, downgraded to SYNC" warning. A misconfigured custom
-     * {@link DispatchModeResolver} would otherwise log on every unsafe
-     * request; warn once at WARN, then DEBUG thereafter, so the
-     * misconfiguration is observable without per-request log spam.
-     */
-    private static final java.util.concurrent.atomic.AtomicBoolean
-            UNSAFE_DIRECT_DOWNGRADE_WARNED =
-                    new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public VesperaProxyController(AppNameResolver appResolver,
                                   DispatchModeResolver modeResolver) {
@@ -265,6 +259,9 @@ public class VesperaProxyController {
             if (requestId != null) {
                 ProxyExchange.restoreMdc(previousMdcId);
             }
+            if (contextClosing) {
+                VesperaBridge.clearCurrentThreadBuffers();
+            }
         }
     }
 
@@ -309,6 +306,22 @@ public class VesperaProxyController {
     }
 
     /**
+     * Whether {@link #proxy} provably never returns an async result: the
+     * resolver is exactly a built-in one, neither of which chooses
+     * {@link DispatchMode#ASYNC} (see {@link VesperaProxyHandlerAdapter}).
+     */
+    boolean neverAsync() {
+        Class<?> type = modeResolver.getClass();
+        return type == SmartDispatchModeResolver.class
+                || type == BidirectionalStreamingDispatchModeResolver.class;
+    }
+
+    /** Called once the context starts closing (embedded server; see {@link #contextClosing}). */
+    void markContextClosing() {
+        contextClosing = true;
+    }
+
+    /**
      * The client's request id when it is a sane token (1-128 visible ASCII
      * characters), else a fresh random UUID.
      */
@@ -323,7 +336,15 @@ public class VesperaProxyController {
     /** The routing + dispatch body of {@link #proxy}; {@code null} once the response is written. */
     private Object dispatch(HttpServletRequest request, ProxyServletResponse response,
             ProxyExchange exchange) throws IOException {
-        final RequestShape shape = RequestShape.capture(request);
+        // Exactly the built-in class: a subclass may override
+        // resolveMode(HttpServletRequest), which the package-private fast
+        // path below would bypass. The built-in resolver gets the shape
+        // directly; only a custom resolver needs it as a request attribute.
+        final SmartDispatchModeResolver smartResolver =
+                modeResolver.getClass() == SmartDispatchModeResolver.class
+                        ? (SmartDispatchModeResolver) modeResolver : null;
+        final RequestShape shape = smartResolver != null
+                ? RequestShape.from(request) : RequestShape.capture(request);
         // Path RELATIVE to the servlet context: a Spring app deployed under
         // a non-root context (e.g. server.servlet.context-path=/api) must
         // still forward `/health` — not `/api/health` — so the Rust router
@@ -336,20 +357,11 @@ public class VesperaProxyController {
         // Before the mode is resolved: a throwing DispatchModeResolver's 500
         // is still reported under the selected app.
         exchange.app = appName;
-        final Boolean currentThreadIsVirtual;
-        final DispatchMode mode;
-        // Exactly the built-in class: a subclass may override
-        // resolveMode(HttpServletRequest), which the package-private fast
-        // path below would bypass.
-        if (modeResolver.getClass() == SmartDispatchModeResolver.class) {
-            SmartDispatchModeResolver smartResolver = (SmartDispatchModeResolver) modeResolver;
-            boolean virtualThread = VesperaDirectBufferPool.currentThreadIsVirtual();
-            currentThreadIsVirtual = Boolean.valueOf(virtualThread);
-            mode = smartResolver.resolveMode(request, virtualThread);
-        } else {
-            currentThreadIsVirtual = null;
-            mode = modeResolver.resolveMode(request);
-        }
+        // Computed once per request, shared by the resolver and the dispatch.
+        final boolean virtualThread = VesperaDirectBufferPool.currentThreadIsVirtual();
+        final DispatchMode mode = smartResolver != null
+                ? smartResolver.resolveMode(request, shape, virtualThread)
+                : modeResolver.resolveMode(request);
         final String method = shape.method;
         final String query = Objects.toString(request.getQueryString(), "");
         // Adaptive DIRECT-overflow avoidance: a route that overflowed the
@@ -397,32 +409,68 @@ public class VesperaProxyController {
         // Every other mode materialises the REQUEST body (STREAMING only
         // streams the response), so all of them honour the same
         // vespera.bridge.max-buffered-request-bytes cap.
+        if (effectiveMode != DispatchMode.DIRECT && nativeRequestTap == null
+                && ProxyRequestBody.singleCopy(request, shape, maxBufferedRequestBytes,
+                        smartResolver != null ? smartResolver.maxSyncBytes()
+                                : SmartDispatchModeResolver.DEFAULT_MAX_SYNC_BYTES)) {
+            // A declared, gated length: read the servlet stream straight into
+            // the wire request (one array, no body-sized copy).
+            byte[] wireReq = ProxyRequestBody.encodeWithBody(appName, method, path, query,
+                    forwardedHeaders(request, null, exchange), request, shape);
+            exchange.reachedRust = true;
+            return dispatchWire(effectiveMode, request, response, exchange, method, wireReq,
+                    virtualThread);
+        }
         final byte[] body = recordNativeRequest(effectiveMode,
-                readBody(request, shape, maxBufferedRequestBytes));
+                ProxyRequestBody.readBody(request, shape, maxBufferedRequestBytes));
         final VesperaBridge.HeaderSource headers = forwardedHeaders(
                 request, forwardedContentLength(shape, body), exchange);
         exchange.reachedRust = true;
-        switch (effectiveMode) {
-            case SYNC:
-                dispatchSync(response, appName, method, path, query, headers, body,
-                        maxBufferedResponseBytes);
-                return null;
+        if (effectiveMode == DispatchMode.DIRECT) {
+            dispatchDirectMode(response, appName, method, path, query, headers, body,
+                    Boolean.valueOf(virtualThread), exchange);
+            return null;
+        }
+        return dispatchWire(effectiveMode, request, response, exchange, method,
+                VesperaBridge.encodeRequest(appName, method, path, query, headers, body),
+                virtualThread);
+    }
+
+    /** SYNC / ASYNC / STREAMING dispatch of an encoded wire request. */
+    private Object dispatchWire(DispatchMode mode, HttpServletRequest request,
+            ProxyServletResponse response, ProxyExchange exchange, String method, byte[] wireReq,
+            boolean virtualThread) throws IOException {
+        switch (mode) {
             case ASYNC:
                 // A body without a Rust Content-Type is written by
                 // VesperaAsyncResponseBodyAdvice (no negotiated type).
                 VesperaAsyncResponseBodyAdvice.markProxied(request, response);
-                return dispatchAsyncFlow(appName, method, path, query, headers, body,
-                        response, exchange);
+                return dispatchAsyncFlow(wireReq, method, response, exchange);
             case STREAMING:
-                DirectModeDispatcher.streamResponse(
-                        response, appName, method, path, query, headers, body, exchange);
+                streamResponse(response, method, wireReq, exchange);
                 return null;
-            case DIRECT:
+            case SYNC:
             default:
-                dispatchDirectMode(response, appName, method, path, query, headers, body,
-                        currentThreadIsVirtual, exchange);
+                dispatchSyncWire(response, method, wireReq, maxBufferedResponseBytes, virtualThread);
                 return null;
         }
+    }
+
+    /**
+     * Response-only streaming of an encoded wire request (the
+     * {@code STREAMING} mode): status and headers commit through the header
+     * callback before the first body byte, as in
+     * {@link DirectModeDispatcher#streamResponse}.
+     */
+    private static void streamResponse(ProxyServletResponse response, String method, byte[] wireReq,
+            ProxyExchange exchange) throws IOException {
+        WireResponseWriter.BodyPermittingOutputStream bodyOut =
+                new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
+        DirectModeDispatcher.HeaderConsumer header = new DirectModeDispatcher.HeaderConsumer(
+                headerBytes -> bodyOut.applyPermitsBody(
+                        WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
+        DirectModeDispatcher.streamHeaderFirst(response, exchange, header,
+                () -> VesperaBridge.dispatchStreamingWithHeader(wireReq, header, bodyOut));
     }
 
     /** Hands {@code body} to the {@link #nativeRequestTap} seam, when a test installed one. */
@@ -447,7 +495,7 @@ public class VesperaProxyController {
             exchange.app = unknown.appName();
             // Fixed body: the app name is client-controlled, so the 404 neither
             // echoes it nor tells exposed and unexposed-but-registered apps apart.
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, UNKNOWN_APP_MSG);
+            throw new ProxyRejection(HttpStatus.NOT_FOUND, UNKNOWN_APP_MSG);
         }
     }
 
@@ -518,31 +566,9 @@ public class VesperaProxyController {
         return mode == DispatchMode.DIRECT && avoidDirect ? DispatchMode.STREAMING : mode;
     }
 
-    /**
-     * Built-in bound (64 MiB) of {@link #readBufferedBody} when
-     * {@code vespera.bridge.max-buffered-request-bytes} is {@code 0}
-     * (unlimited).  Up to it, a known {@code Content-Length} is trusted to
-     * size the result exactly (read through {@code readNBytes}, which copies
-     * the chunks it reads once); an unknown length is read with a bounded
-     * {@code readNBytes(MAX_FIXED_BODY + 1)} and answered {@code 413} above
-     * it (the message then names this bound, as the effective cap); a known
-     * length above it is read up to the frame bound
-     * ({@link VesperaWireCodec#MAX_FRAME_BODY}), stopping at the actual
-     * {@code Content-Length}, and a declared length above the frame bound is
-     * answered {@code 413} before any read.  With a positive cap every read is
-     * bounded by that cap instead.
-     */
-    private static final int MAX_FIXED_BODY = 64 * 1024 * 1024;
-
-    /**
-     * 413 as a raw status code: {@code HttpStatus.CONTENT_TOO_LARGE} only exists
-     * in Spring Framework 7 (6.x calls it {@code PAYLOAD_TOO_LARGE}), so naming
-     * either constant would break the other supported Spring Boot line.
-     */
-    private static final HttpStatusCode CONTENT_TOO_LARGE = HttpStatusCode.valueOf(413);
-
     // Package-private (not private) so unit tests can exercise the
     // bodyless fast path and length-based reads with MockHttpServletRequest.
+    // The reading itself lives in ProxyRequestBody.
     static byte[] readBody(HttpServletRequest request) throws IOException {
         return readBody(request, 0);
     }
@@ -555,56 +581,7 @@ public class VesperaProxyController {
     static byte[] readBody(
             HttpServletRequest request, RequestShape shape, long maxBufferedRequestBytes)
             throws IOException {
-        // Provably bodyless requests skip the servlet InputStream
-        // acquisition + readAllBytes allocations entirely. This covers
-        // both Content-Length: 0 AND length-less GET/HEAD/OPTIONS (the
-        // hottest path — the small safe GETs the SmartDispatch
-        // resolver routes through DIRECT, which previously still paid a
-        // getInputStream()+readAllBytes() round-trip on an empty body).
-        if (shape.definitelyBodyless) {
-            return VesperaWireCodec.EMPTY_BODY;
-        }
-        long contentLength = shape.contentLength;
-        long cap = Math.max(0, maxBufferedRequestBytes);
-        if (cap > 0 && contentLength > cap) {
-            throw payloadTooLarge(contentLength, cap);
-        }
-        // A buffered body must fit a single Java byte[] (≈ 2 GiB). A larger
-        // known Content-Length can never be materialised here, so reject it
-        // (413) instead of letting readAllBytes()/readNBytes() attempt an
-        // impossible allocation and throw OutOfMemoryError. Such requests must
-        // go through BIDIRECTIONAL_STREAMING. The bound leaves room for the
-        // wire header (VesperaWireCodec.MAX_FRAME_BODY), so a body whose frame
-        // could not be encoded is refused here, not after ~2 GiB was read.
-        if (contentLength > VesperaWireCodec.MAX_FRAME_BODY) {
-            throw declaredAboveSingleArrayBound(contentLength, cap);
-        }
-        byte[] raw;
-        boolean drainedBeforeRead;
-        try (InputStream in = request.getInputStream()) {
-            drainedBeforeRead = FormBodySupport.drainedBeforeRead(in);
-            raw = readBufferedBody(in, contentLength, cap);
-        }
-        // Spring's FormContentFilter / an earlier getParameter() call may have
-        // consumed a form-urlencoded body into request parameters already.
-        byte[] body = FormBodySupport.recoverConsumedBody(request, raw, contentLength, drainedBeforeRead);
-        // A multipart body parsed into parts cannot be rebuilt: fail loudly.
-        MultipartBodySupport.rejectIfConsumed(request, shape, body, drainedBeforeRead);
-        // The container ended a body of known length early (client gone, or a
-        // truncated upload). forwardedContentLength would rewrite the length to
-        // the short size, so Rust would see a complete-looking request: refuse it.
-        // A rebuilt form body (a different array) is the legitimate short case.
-        if (body == raw && contentLength > 0 && raw.length < contentLength) {
-            // Drained before the proxy read it: the server consumed a form with no parameters to
-            // rebuild from, so it is a 500 with a WARN, not a 400 blaming the client's short body.
-            if (drainedBeforeRead && FormBodySupport.isFormUrlEncoded(request)) {
-                throw FormBodySupport.consumed(request);
-            }
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                    "request body ended after " + raw.length + " of the declared "
-                            + contentLength + " bytes");
-        }
-        return body;
+        return ProxyRequestBody.readBody(request, shape, maxBufferedRequestBytes);
     }
 
     /**
@@ -631,89 +608,11 @@ public class VesperaProxyController {
      */
     static byte[] readBufferedBody(InputStream in, long contentLength, long cap, long frameBound)
             throws IOException {
-        if (cap > 0 && contentLength <= 0) {
-            // An undeclared body is read one byte past the lower of the cap and the frame
-            // bound, so an over-long one is detected exactly and never buffered to the
-            // ~2 GiB array ceiling only to fail when its wire frame is encoded.
-            long cappedPlusOne = cap == Long.MAX_VALUE ? Long.MAX_VALUE : cap + 1;
-            long effectiveLimit = Math.min(cappedPlusOne, frameBound + 1);
-            byte[] body = in.readNBytes((int) effectiveLimit);
-            if ((long) body.length > cap) {
-                // The read stopped one byte past the cap: the real size of an
-                // undeclared body is unknown, so never report the read limit
-                // as the client's size.
-                throw undeclaredPayloadTooLarge(cap);
-            }
-            if ((long) body.length > frameBound) {
-                throw undeclaredAboveFrameBound(cap, frameBound);
-            }
-            return body;
-        }
-        if (contentLength > 0) {
-            if (contentLength > frameBound) {
-                // Refused before the allocation, as readBody refuses a declared
-                // length above the built-in bound (the frame bound is that bound).
-                throw declaredAboveFrameBound(contentLength, cap, frameBound);
-            }
-            // Known length, cap or not: readNBytes(int) stops at
-            // contentLength bytes or EOF, so it never reads past the
-            // declared length. It is not a single in-place allocation:
-            // InputStream's implementation reads in chunks of up to 8 KiB
-            // and copies them once into the result, and
-            // ByteArrayInputStream does not override it. The
-            // servlet container caps the stream at Content-Length, so a
-            // well-formed request returns exactly contentLength bytes (a
-            // short read yields a correctly-sized smaller array). readBody has
-            // already refused a length above MAX_FRAME_BODY, so the
-            // array always fits. With cap=0 and a length above
-            // MAX_FIXED_BODY this is the documented unlimited read.
-            return in.readNBytes((int) contentLength);
-        }
-        // Unknown length (-1, or a Content-Length of 0 on a request that is
-        // not provably bodyless — e.g. one that also carries
-        // Transfer-Encoding) with NO soft cap: a buffered mode is the
-        // WRONG path for an open-ended stream (it should have been routed
-        // to BIDIRECTIONAL_STREAMING). Bound the read at MAX_FIXED_BODY
-        // (64 MiB) instead of the ~2 GiB single-array ceiling, so a
-        // (mis)configured resolver feeding a runaway chunked upload into a
-        // buffered mode cannot grow the JVM heap toward OOM. Reading one
-        // byte past the bound distinguishes "exactly at the bound" from
-        // "over". Known-length bodies returned above (the documented `cap=0`
-        // "unlimited" reads are exact too), so only an undeclared body is here.
-        byte[] body = in.readNBytes(MAX_FIXED_BODY + 1);
-        rejectAboveDefaultBufferedLimit(body.length);
-        return body;
+        return ProxyRequestBody.readBufferedBody(in, contentLength, cap, frameBound);
     }
 
     static void rejectAboveDefaultBufferedLimit(long bodyLength) {
-        if (bodyLength > MAX_FIXED_BODY) {
-            throw new ResponseStatusException(
-                    CONTENT_TOO_LARGE,
-                    "buffered request body of unknown length exceeds the built-in " + MAX_FIXED_BODY
-                            + "-byte bound (vespera.bridge.max-buffered-request-bytes=0; more than "
-                            + MAX_FIXED_BODY + " bytes, length not declared)");
-        }
-    }
-
-    static ResponseStatusException undeclaredPayloadTooLarge(long capBytes) {
-        return new ResponseStatusException(
-                CONTENT_TOO_LARGE,
-                "buffered request body exceeds vespera.bridge.max-buffered-request-bytes="
-                        + capBytes + " (more than " + capBytes + " bytes, length not declared)");
-    }
-
-    /**
-     * {@code 413} for an undeclared body longer than the frame bound, which the
-     * cap ({@code capBytes}, unlimited when {@code <= 0} or above the bound) does
-     * not limit: names the built-in bound, never the cap as the limit.
-     */
-    static ResponseStatusException undeclaredAboveFrameBound(long capBytes, long frameBound) {
-        return new ResponseStatusException(
-                CONTENT_TOO_LARGE,
-                "buffered request body of unknown length exceeds the built-in " + frameBound
-                        + "-byte single-array bound (vespera.bridge.max-buffered-request-bytes="
-                        + capBytes + "; more than " + frameBound
-                        + " bytes, length not declared); use BIDIRECTIONAL_STREAMING");
+        ProxyRequestBody.rejectAboveDefaultBufferedLimit(bodyLength);
     }
 
     /**
@@ -722,24 +621,7 @@ public class VesperaProxyController {
      * value the user did not set.
      */
     static ResponseStatusException declaredAboveSingleArrayBound(long actualBytes, long cap) {
-        return declaredAboveFrameBound(actualBytes, cap, VesperaWireCodec.MAX_FRAME_BODY);
-    }
-
-    /** {@link #declaredAboveSingleArrayBound} against an explicit frame bound (the seam). */
-    static ResponseStatusException declaredAboveFrameBound(
-            long actualBytes, long cap, long frameBound) {
-        return new ResponseStatusException(
-                CONTENT_TOO_LARGE,
-                "buffered request body reaches the built-in " + frameBound
-                        + "-byte single-array bound (vespera.bridge.max-buffered-request-bytes="
-                        + cap + "; actual " + actualBytes + " bytes); use BIDIRECTIONAL_STREAMING");
-    }
-
-    private static ResponseStatusException payloadTooLarge(long actualBytes, long capBytes) {
-        return new ResponseStatusException(
-                CONTENT_TOO_LARGE,
-                "buffered request body exceeds vespera.bridge.max-buffered-request-bytes="
-                        + capBytes + " (actual " + actualBytes + " bytes)");
+        return ProxyRequestBody.declaredAboveFrameBound(actualBytes, cap, VesperaWireCodec.MAX_FRAME_BODY);
     }
 
     /**
@@ -758,18 +640,15 @@ public class VesperaProxyController {
             HttpServletResponse response,
             String appName, String method, String path, String query,
             VesperaBridge.HeaderSource headers, byte[] body) throws IOException {
-        dispatchSync(response, appName, method, path, query, headers, body, 0);
+        dispatchSyncWire(response, method,
+                VesperaBridge.encodeRequest(appName, method, path, query, headers, body), 0,
+                VesperaDirectBufferPool.currentThreadIsVirtual());
     }
 
-    private static void dispatchSync(
-            HttpServletResponse response,
-            String appName, String method, String path, String query,
-            VesperaBridge.HeaderSource headers, byte[] body,
-            long maxBufferedResponseBytes) throws IOException {
-        byte[] wireReq = VesperaBridge.encodeRequest(
-                appName, method, path, query, headers, body);
+    private static void dispatchSyncWire(HttpServletResponse response, String method, byte[] wireReq,
+            long maxBufferedResponseBytes, boolean virtualThread) throws IOException {
         // Parks (instead of pinning the carrier) on a virtual thread.
-        byte[] wireResp = ParkingDispatch.dispatchBytes(wireReq, VesperaDirectBufferPool.currentThreadIsVirtual());
+        byte[] wireResp = ParkingDispatch.dispatchBytes(wireReq, virtualThread);
         rejectOversizedBufferedResponse(wireResp, javaResponseCap(maxBufferedResponseBytes));
         WireResponseWriter.writeWireResponse(wireResp, response, method);
     }
@@ -822,11 +701,7 @@ public class VesperaProxyController {
      * it run to completion for a response nobody can receive.
      */
     private DeferredResult<ResponseEntity<?>> dispatchAsyncFlow(
-            String appName, String method, String path, String query,
-            VesperaBridge.HeaderSource headers, byte[] body,
-            ProxyServletResponse response, ProxyExchange exchange) {
-        byte[] wireReq = VesperaBridge.encodeRequest(
-                appName, method, path, query, headers, body);
+            byte[] wireReq, String method, ProxyServletResponse response, ProxyExchange exchange) {
         final long cap = javaResponseCap(maxBufferedResponseBytes);
         // Admission BEFORE the handler runs: a refused request (the response
         // executor has no room for its completion) is answered 503 without
@@ -955,43 +830,20 @@ public class VesperaProxyController {
     }
 
     /**
-     * {@link DispatchMode#DIRECT} boundary: a <em>safe</em> method goes to
-     * {@link DirectModeDispatcher}; every other method is served via
-     * {@code SYNC} (recorded on {@code exchange}, which may be {@code null}),
-     * because a DIRECT overflow that cannot use the stash re-runs the handler
-     * (e.g. DELETE → 204 then 404).
+     * {@link DispatchMode#DIRECT} for any method: {@link DirectModeDispatcher}
+     * runs the handler exactly once. Its pooled path keeps a response that
+     * overflows the pooled buffer in the native stash and fetches it into a
+     * grown buffer or streams it from there (any method); a stash that cannot
+     * take it answers a complete {@code 503}; the legacy re-dispatch it falls
+     * back to without a stash handle is only allowed for safe methods
+     * ({@link DirectModeDispatcher#shouldRetry}), so an unsafe request is
+     * never re-run — it gets an explicit {@code 500} instead.
      */
     void dispatchDirectMode(
             HttpServletResponse response,
             String appName, String method, String path, String query,
             VesperaBridge.HeaderSource headers, byte[] body,
             Boolean currentThreadIsVirtual, ProxyExchange exchange) throws IOException {
-        if (!HttpMethods.isSafe(method)) {
-            // DIRECT runs the Rust handler on the FIRST dispatch before any
-            // overflow is known; for an UNSAFE method an overflow would 500
-            // *after* the side effect already happened (partial unsafe
-            // execution).  A custom DispatchModeResolver can route an unsafe
-            // method here, so gate it at the controller boundary: serve unsafe
-            // requests via SYNC, which never re-runs the handler.
-            //
-            // The autoconfigured SmartDispatchModeResolver never routes unsafe
-            // methods to DIRECT, so reaching here means a CUSTOM resolver is
-            // misconfigured. Make it observable: warn once (then DEBUG) so the
-            // operator sees the silent downgrade without per-request spam.
-            if (UNSAFE_DIRECT_DOWNGRADE_WARNED.compareAndSet(false, true)) {
-                log.warn("DispatchModeResolver routed unsafe method {} to DIRECT; "
-                        + "downgrading to SYNC (DIRECT overflow retry re-runs the handler, "
-                        + "unsafe for non-safe methods). Fix the custom resolver to avoid "
-                        + "this downgrade. Further occurrences log at DEBUG.", method);
-            } else if (log.isDebugEnabled()) {
-                log.debug("DispatchModeResolver routed unsafe method {} to DIRECT; "
-                        + "downgrading to SYNC.", method);
-            }
-            ProxyExchange.servedAs(exchange, DispatchMode.SYNC);
-            dispatchSync(response, appName, method, path, query, headers, body,
-                    maxBufferedResponseBytes);
-            return;
-        }
         direct.dispatch(response, appName, method, path, query, headers, body,
                 currentThreadIsVirtual, exchange);
     }
