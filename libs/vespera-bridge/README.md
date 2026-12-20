@@ -1437,7 +1437,7 @@ With Spring Boot, the autoconfigurations also contribute Spring AOT hints via `@
 
 ```kotlin
 plugins {
-    id("org.springframework.boot") version "4.2.0"
+    id("org.springframework.boot") version "4.2.1"
     id("org.graalvm.buildtools.native") version "1.1.14"   // the version Spring Boot manages
     id("kr.devfive.vespera-bridge") version "0.9.1"
 }

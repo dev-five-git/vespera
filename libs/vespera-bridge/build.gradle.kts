@@ -80,11 +80,11 @@ repositories {
 //
 // Compile target: Spring Boot 4.2 / Spring Framework 7.1.  Runtime support
 // for Spring Boot 3.5 / Framework 6.2 is verified by the `testBoot3` task.
-val springBootVersion = "4.2.0"
-val springFrameworkVersion = "7.1.0"
+val springBootVersion = "4.2.1"
+val springFrameworkVersion = "7.1.1"
 val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
-val micrometerVersion = "1.18.0"
+val micrometerVersion = "1.18.1"
 // Optional springdoc-openapi integration (VesperaSpringdocAutoConfiguration):
 // springdoc 3.x targets Boot 4, 2.x Boot 3.5 — the APIs the bridge uses exist in both.
 val springdocVersion = "3.2.0"
@@ -124,7 +124,7 @@ dependencies {
     // VesperaOpenApiMerger calls Jackson directly (ObjectMapper / JsonNode) next to
     // swagger Json31; it loads only with springdoc. Declared so compileJava does not
     // rely on springdoc pulling Jackson in transitively. compileOnly keeps it out of the POM.
-    compileOnly("com.fasterxml.jackson.core:jackson-databind:2.23.0")
+    compileOnly("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     // Optional: the `vespera` Actuator health indicator. Boot 4 moved the health
     // API to spring-boot-health (org.springframework.boot.health.contributor);
     // Boot 3.5 keeps it in spring-boot-actuator (org.springframework.boot.actuate
@@ -151,7 +151,7 @@ dependencies {
     testImplementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
     testImplementation("org.springframework.boot:spring-boot-health:$springBootVersion")
     // VesperaWireTest cross-checks the hand-rolled JSON codec against Jackson.
-    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testImplementation("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")
