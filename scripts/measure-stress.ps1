@@ -13,6 +13,8 @@
   markdown table plus a log-log slope (1.0 = linear, >1 superlinear) of
   macro_expand_crate vs N.
 
+  -Extended measures the varied handler shapes of gen-stress-app.ps1 -Extended.
+
   Example: ./scripts/measure-stress.ps1 -Sizes 10,100,500 -Runs 3
 #>
 param(
@@ -21,7 +23,8 @@ param(
   [int]$Runs = 3,
   [switch]$MacroStats,
   [switch]$Control,
-  [string]$Keep = ""
+  [string]$Keep = "",
+  [switch]$Extended
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -110,7 +113,7 @@ function Median($xs) {
 
 $rows = @()
 foreach ($n in $Sizes) {
-  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep
+  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep -Extended:$Extended
   $manifest = Join-Path $dir "Cargo.toml"
   Remove-Item "$dir\openapi.json" -ErrorAction SilentlyContinue
   # warm: build deps + one pass so only the stress crate is measured

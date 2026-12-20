@@ -1,7 +1,7 @@
-use syn::ext::IdentExt;
 use syn::{GenericArgument, PathArguments, Type, punctuated::Punctuated, token::Comma};
 
 use super::type_groups::strip_type_groups;
+use crate::parser::{ident_is, ident_text};
 
 /// The extractor a handler argument documents: `ty` with every
 /// `Validated<E>` / `ValidatedWith<C, E>`, `Result<E, Rejection>`,
@@ -13,18 +13,53 @@ use super::type_groups::strip_type_groups;
 /// it changes requiredness, so each caller unwraps it itself.
 pub fn request_extractor(mut ty: &Type) -> &Type {
     ty = strip_type_groups(ty);
-    while let Some(inner) = validated_inner_type(ty).or_else(|| transparent_inner(ty)) {
+    while let Some(inner) = peel_wrapper(ty, true) {
         ty = strip_type_groups(inner);
     }
     ty
 }
 
+/// The last path segment of `ty` (groups stripped) with its unraw'd name,
+/// read with one `to_string` (every wrapper check of a type shares it).
+fn last_segment(ty: &Type) -> Option<(&syn::TypePath, &syn::PathSegment, String)> {
+    let Type::Path(type_path) = strip_type_groups(ty) else {
+        return None;
+    };
+    let segment = type_path.path.segments.last()?;
+    Some((type_path, segment, ident_text(&segment.ident)))
+}
+
+/// The angle-bracketed arguments of `segment`.
+fn segment_args(segment: &syn::PathSegment) -> Option<&Punctuated<GenericArgument, Comma>> {
+    match &segment.arguments {
+        PathArguments::AngleBracketed(args) => Some(&args.args),
+        _ => None,
+    }
+}
+
+/// What one wrapper of `ty` hands on: the extractor of `Validated<E>` /
+/// `ValidatedWith<C, E>` (when `validated`), else `E` of a [`transparent_inner`]
+/// wrapper. The wrapper is told by the last segment's name, read once.
+fn peel_wrapper(ty: &Type, validated: bool) -> Option<&Type> {
+    let (type_path, segment, name) = last_segment(ty)?;
+    let args = segment_args(segment)?;
+    match name.as_str() {
+        "Validated" if validated => as_type(args.first()),
+        "ValidatedWith" if validated => as_type(args.last()),
+        "Result" => is_prelude_result(type_path)
+            .then_some(args)
+            .filter(|args| args.len() == 2)
+            .and_then(|args| as_type(args.first())),
+        "WithRejection" | "Cached" => as_type(args.first()),
+        _ => None,
+    }
+}
+
 /// `E` of a wrapper that extracts exactly what `E` extracts: `Result<E, _>`,
 /// `WithRejection<E, R>` and `Cached<E>` (their FIRST type argument).
+#[cfg(feature = "validation")]
 fn transparent_inner(ty: &Type) -> Option<&Type> {
-    result_ok_type(ty)
-        .or_else(|| extractor_inner_type(ty, "WithRejection"))
-        .or_else(|| extractor_inner_type(ty, "Cached"))
+    peel_wrapper(ty, false)
 }
 
 /// `ty` with every [`transparent_inner`] wrapper removed (`Validated` kept).
@@ -36,31 +71,23 @@ fn strip_transparent(mut ty: &Type) -> &Type {
     ty
 }
 
-/// `T` of `Result<T, E>` / `std::result::Result<T, E>` /
-/// `core::result::Result<T, E>` (two type arguments: a one-argument
-/// `io::Result<T>`-style alias is not the prelude `Result`).
-fn result_ok_type(ty: &Type) -> Option<&Type> {
-    let Type::Path(type_path) = strip_type_groups(ty) else {
-        return None;
-    };
+/// Whether the path whose last segment is `Result` is the prelude `Result`:
+/// a bare `Result` or `std::result::Result` / `core::result::Result` (a
+/// one-argument `io::Result<T>`-style alias is not, see the callers' argument
+/// count check).
+fn is_prelude_result(type_path: &syn::TypePath) -> bool {
     if type_path.qself.is_some() {
-        return None;
+        return false;
     }
-    let segments: Vec<String> = type_path
-        .path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.unraw().to_string())
-        .collect();
-    let is_result = match segments.as_slice() {
-        [result] => result == "Result" && type_path.path.leading_colon.is_none(),
-        [krate, module, result] => {
-            (krate == "std" || krate == "core") && module == "result" && result == "Result"
+    let segments = &type_path.path.segments;
+    match segments.len() {
+        1 => type_path.path.leading_colon.is_none(),
+        3 => {
+            let krate = ident_text(&segments[0].ident);
+            (krate == "std" || krate == "core") && ident_is(&segments[1].ident, "result")
         }
         _ => false,
-    };
-    let args = extractor_args(ty, "Result").filter(|args| is_result && args.len() == 2)?;
-    as_type(args.first())
+    }
 }
 
 /// Return true when the type is a `Validated<...>` or `ValidatedWith<..., ...>`
@@ -78,8 +105,13 @@ pub(super) fn is_validated_type(mut ty: &Type) -> bool {
 /// `ValidatedWith<C, T>` (its LAST generic argument — the first one is the
 /// validation context, which never reaches the wire).
 pub(super) fn validated_inner_type(ty: &Type) -> Option<&Type> {
-    extractor_inner_type(ty, "Validated")
-        .or_else(|| as_type(extractor_args(ty, "ValidatedWith")?.last()))
+    let (_, segment, name) = last_segment(ty)?;
+    let args = segment_args(segment)?;
+    match name.as_str() {
+        "Validated" => as_type(args.first()),
+        "ValidatedWith" => as_type(args.last()),
+        _ => None,
+    }
 }
 
 /// Payload-carrying extractors that `vespera::Validated` / `ValidatedWith`
@@ -103,9 +135,11 @@ pub fn validated_payload_type(ty: &Type) -> Option<&Type> {
     // `Result<Validated<E<U>>, _>` / `WithRejection<Validated<E<U>>, R>` still
     // validate `U` (only the rejection is answered differently).
     let extractor = validated_inner_type(strip_transparent(ty))?;
+    let (_, segment, name) = last_segment(extractor)?;
     PAYLOAD_EXTRACTORS
-        .iter()
-        .find_map(|name| extractor_inner_type(extractor, name))
+        .contains(&name.as_str())
+        .then(|| as_type(segment_args(segment)?.first()))
+        .flatten()
 }
 
 /// Extract the first generic type argument from an extractor by final path segment.
@@ -123,13 +157,10 @@ fn extractor_args<'a>(
         return None;
     };
     let segment = type_path.path.segments.last()?;
-    if segment.ident.unraw() != extractor {
+    if !ident_is(&segment.ident, extractor) {
         return None;
     }
-    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return None;
-    };
-    Some(&args.args)
+    segment_args(segment)
 }
 
 /// `Some(ty)` when `arg` is a type argument (not a lifetime / const).

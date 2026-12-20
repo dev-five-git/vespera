@@ -2,12 +2,12 @@
 //! (the lookup rules are in the parent module's docs).
 
 use proc_macro2::Span;
-use syn::ext::IdentExt;
 use syn::visit_mut::VisitMut;
 
 use super::imports::local_glob_supplies_result;
+use super::names::AliasNames;
 use super::{
-    Cow, DefinitionKey, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
+    DefinitionKey, FileRef, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
     alias_candidate, alias_qualifier, definition_key, find_alias, fn_module, glob_parents,
     import_kind, is_external_path, source_key,
 };
@@ -15,6 +15,7 @@ use crate::{
     parser::schema::{
         const_argument_exprs, is_builtin_openapi_type, substitute_const_type, substitute_type,
     },
+    parser::{ident_is, ident_text},
     schema_macro::type_utils::last_path_segment,
 };
 
@@ -73,6 +74,47 @@ pub(super) fn has_alias_position(ty: &Type, body: bool) -> bool {
     }
 }
 
+/// Calls `found` with the name of every position of `ty` an alias can apply
+/// to, the ones [`expand_position`] walks when no alias applies (a superset of
+/// the names it looks up: `has_alias_position` positions, nested ones too).
+pub(super) fn for_each_alias_candidate(ty: &Type, found: &mut dyn FnMut(&str)) {
+    fn walk(ty: &Type, body: bool, found: &mut dyn FnMut(&str)) {
+        if let Some(name) = alias_candidate(ty) {
+            found(&name);
+        }
+        match ty {
+            Type::Tuple(tuple) => {
+                for elem in &tuple.elems {
+                    walk(elem, body, found);
+                }
+            }
+            Type::Paren(syn::TypeParen { elem, .. }) | Type::Group(syn::TypeGroup { elem, .. }) => {
+                walk(elem, body, found);
+            }
+            Type::Array(syn::TypeArray { elem, .. })
+            | Type::Slice(syn::TypeSlice { elem, .. })
+            | Type::Reference(syn::TypeReference { elem, .. })
+                if body =>
+            {
+                walk(elem, body, found);
+            }
+            Type::Path(type_path) => {
+                if let Some(segment) = type_path.path.segments.last()
+                    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+                {
+                    let count = type_argument_count_of(args);
+                    let (indices, inner_body) = response_positions(&segment.ident, count, body);
+                    for inner in type_arguments_at(args, &indices) {
+                        walk(inner, inner_body, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(ty, false, found);
+}
+
 /// Whether one of the response positions of `segment` (see
 /// [`response_positions`]) has an alias position.
 fn nested_args_have_alias(segment: &syn::PathSegment, body: bool) -> bool {
@@ -127,7 +169,7 @@ fn type_arguments_at<'a>(
 /// Other wrappers (`Html`, `Sse`, `Bytes`, `Response`, ...) carry no schema of
 /// their own, so an alias inside them documents nothing.
 fn response_positions(ident: &syn::Ident, count: usize, body: bool) -> (Vec<usize>, bool) {
-    match ident.unraw().to_string().as_str() {
+    match ident_text(ident).as_str() {
         "Json" | "Form" => (vec![0], true),
         "Result" => ((0..count).collect(), body),
         "HashMap" | "BTreeMap" if body => (vec![1], true),
@@ -166,7 +208,7 @@ pub fn expand_return_type_alias(
     same_file: Option<&syn::File>,
     src_dir: Option<&Path>,
 ) -> bool {
-    let handler = sig.ident.clone();
+    let handler = ident_text(&sig.ident);
     // The handler's own type parameters name the parameter, not an alias, even
     // where the crate declares `type Item = ..` (`fn h<Item>() -> Json<Item>`):
     // they are renamed to placeholders no alias lookup matches while the type
@@ -186,12 +228,13 @@ pub fn expand_return_type_alias(
     let handler_scope = same_file.map(|file| {
         NextScope::Ready(Scope {
             module: fn_module(&file.items, &handler).unwrap_or_default(),
-            file: Cow::Borrowed(file),
+            file: FileRef::Borrowed(file),
             path: same_path.map(source_key),
         })
     });
+    let names = AliasNames::new(same_file, src_dir);
     rename_idents(ty, &params, &placeholders);
-    expand_position(ty, handler_scope.as_ref(), src_dir, 0, &[], false);
+    expand_position(ty, handler_scope.as_ref(), src_dir, &names, 0, &[], false);
     rename_idents(ty, &placeholders, &params);
     quote::quote!(#ty).to_string() != before
 }
@@ -206,15 +249,16 @@ fn rename_idents(ty: &mut Type, from: &[syn::Ident], to: &[syn::Ident]) {
     impl VisitMut for Rename<'_> {
         fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
             let path = &mut type_path.path;
-            if type_path.qself.is_none()
+            if !self.from.is_empty()
+                && type_path.qself.is_none()
                 && path.leading_colon.is_none()
                 && path.segments.len() == 1
                 && let Some(segment) = path.segments.first_mut()
                 && segment.arguments.is_empty()
-                && let Some(index) = self
-                    .from
-                    .iter()
-                    .position(|ident| ident.unraw() == segment.ident.unraw())
+                && let Some(index) = {
+                    let name = ident_text(&segment.ident);
+                    self.from.iter().position(|ident| ident_is(ident, &name))
+                }
             {
                 segment.ident = self.to[index].clone();
             }
@@ -234,6 +278,7 @@ fn expand_position(
     ty: &mut Type,
     scope: Option<&NextScope<'_>>,
     src_dir: Option<&Path>,
+    names: &AliasNames,
     depth: usize,
     active: &[DefinitionKey],
     body: bool,
@@ -241,18 +286,18 @@ fn expand_position(
     if depth >= MAX_ALIAS_DEPTH {
         return;
     }
-    if let Some(expanded) = expand_alias(ty, scope, src_dir, depth, active, body) {
+    if let Some(expanded) = expand_alias(ty, scope, src_dir, names, depth, active, body) {
         *ty = expanded;
         return;
     }
     match ty {
         Type::Tuple(tuple) => {
             for elem in &mut tuple.elems {
-                expand_position(elem, scope, src_dir, depth + 1, active, body);
+                expand_position(elem, scope, src_dir, names, depth + 1, active, body);
             }
         }
         Type::Paren(syn::TypeParen { elem, .. }) | Type::Group(syn::TypeGroup { elem, .. }) => {
-            expand_position(elem, scope, src_dir, depth + 1, active, body);
+            expand_position(elem, scope, src_dir, names, depth + 1, active, body);
         }
         // The element of an array / slice / reference inside a body is that
         // body's element (`Json<[Row; 2]>`, `Json<&[Row]>`, `Json<&Row>`); a
@@ -262,7 +307,7 @@ fn expand_position(
         | Type::Reference(syn::TypeReference { elem, .. })
             if body =>
         {
-            expand_position(elem, scope, src_dir, depth + 1, active, body);
+            expand_position(elem, scope, src_dir, names, depth + 1, active, body);
         }
         Type::Path(type_path) => {
             if let Some(segment) = type_path.path.segments.last_mut()
@@ -274,7 +319,15 @@ fn expand_position(
                 for arg in &mut args.args {
                     if let syn::GenericArgument::Type(inner) = arg {
                         if indices.contains(&index) {
-                            expand_position(inner, scope, src_dir, depth + 1, active, inner_body);
+                            expand_position(
+                                inner,
+                                scope,
+                                src_dir,
+                                names,
+                                depth + 1,
+                                active,
+                                inner_body,
+                            );
                         }
                         index += 1;
                     }
@@ -325,12 +378,19 @@ fn expand_alias(
     ty: &Type,
     scope: Option<&NextScope<'_>>,
     src_dir: Option<&Path>,
+    alias_names: &AliasNames,
     depth: usize,
     active: &[DefinitionKey],
     in_body: bool,
 ) -> Option<Type> {
     let name = alias_candidate(ty)?;
     if name.starts_with(PARAM_PREFIX) || depth + 1 >= MAX_ALIAS_DEPTH {
+        return None;
+    }
+    // Only a `type <name>` item or a `use .. as <name>` rename can make the
+    // name an alias (see `names`): any other name is left as written before
+    // a scope is built or a file is read.
+    if !alias_names.may_be_alias(&name) {
         return None;
     }
     // An alias found under `src/` names its file, parsed only now that the
@@ -381,7 +441,7 @@ fn expand_alias(
     }
     let param_names: Vec<String> = params
         .iter()
-        .map(|param| param.ident.unraw().to_string())
+        .map(|param| ident_text(&param.ident))
         .collect();
     let names: Vec<String> = (0..params.len())
         .map(|index| format!("{PARAM_PREFIX}{index}"))
@@ -397,7 +457,7 @@ fn expand_alias(
     // is not known until it is expanded, so every argument is a body position
     // (only a transparent container inside one is walked further).
     for arg in &mut args {
-        expand_position(arg, scope, src_dir, depth + 1, active, true);
+        expand_position(arg, scope, src_dir, alias_names, depth + 1, active, true);
     }
     let mut body_active = active.to_vec();
     body_active.push(key);
@@ -418,6 +478,7 @@ fn expand_alias(
                 &mut default,
                 Some(&alias_scope),
                 src_dir,
+                alias_names,
                 depth + 1,
                 &body_active,
                 true,
@@ -432,6 +493,7 @@ fn expand_alias(
         &mut body,
         Some(&alias_scope),
         src_dir,
+        alias_names,
         depth + 1,
         &body_active,
         in_body,
