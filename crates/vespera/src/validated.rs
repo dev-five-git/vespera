@@ -688,12 +688,53 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
             // Bounded like the serde side: a long `#[schema(dive)]` map key
             // reaches the garde path verbatim and would otherwise push the
             // 422 body past the wire hoist cap.
-            error.serialize_field(
-                "message",
-                &DisplayValue(bounded_text(self.err.message().to_owned())),
-            )?;
-            error.serialize_field("path", &DisplayValue(bounded_text(self.path.to_string())))?;
+            // Streamed through `collect_str` with the same cut as
+            // `bounded_text`, so no per-error `String` is built.
+            error.serialize_field("message", &DisplayValue(Bounded(self.err.message())))?;
+            error.serialize_field("path", &DisplayValue(Bounded(self.path)))?;
             error.end()
+        }
+    }
+
+    /// `Display` of `T` cut exactly like [`bounded_text`]: the first
+    /// [`MAX_ENVELOPE_MESSAGE_CHARS`] characters, then `... (truncated)`
+    /// when there were more — written straight to the formatter.
+    struct Bounded<T>(T);
+
+    impl<T: Display> Display for Bounded<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            struct Cut<'a, 'b> {
+                out: &'a mut std::fmt::Formatter<'b>,
+                left: usize,
+                truncated: bool,
+            }
+            impl std::fmt::Write for Cut<'_, '_> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    if self.truncated {
+                        return Ok(());
+                    }
+                    let mut seen = 0;
+                    for (byte_idx, _) in s.char_indices() {
+                        if seen == self.left {
+                            self.truncated = true;
+                            return self.out.write_str(&s[..byte_idx]);
+                        }
+                        seen += 1;
+                    }
+                    self.left -= seen;
+                    self.out.write_str(s)
+                }
+            }
+            let mut cut = Cut {
+                out: f,
+                left: MAX_ENVELOPE_MESSAGE_CHARS,
+                truncated: false,
+            };
+            std::fmt::Write::write_fmt(&mut cut, format_args!("{}", self.0))?;
+            if cut.truncated {
+                cut.out.write_str("... (truncated)")?;
+            }
+            Ok(())
         }
     }
 
