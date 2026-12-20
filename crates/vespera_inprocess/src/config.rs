@@ -33,7 +33,11 @@ pub const DEFAULT_STREAMING_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Default capacity (slots) of the bounded mpsc channel that feeds
 /// request-body chunks into axum during bidirectional streaming.
-pub const DEFAULT_STREAMING_CHANNEL_CAPACITY: usize = 16;
+///
+/// 4 slots: with the default 256 KiB chunk a slow-consumer upload buffers
+/// about 1.5 MiB instead of the 4.6 MiB 16 slots held, with no consistent
+/// throughput change in the upload benches.
+pub const DEFAULT_STREAMING_CHANNEL_CAPACITY: usize = 4;
 
 const MIN_STREAMING_CHUNK_BYTES: usize = 4 * 1024;
 const MAX_STREAMING_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -150,7 +154,7 @@ pub fn set_streaming_chunk_bytes(bytes: usize) -> bool {
 /// Same resolution order as [`streaming_chunk_bytes`]:
 /// [`set_streaming_channel_capacity`] >
 /// `VESPERA_STREAMING_CHANNEL_CAPACITY` env var >
-/// [`DEFAULT_STREAMING_CHANNEL_CAPACITY`] (16).  Clamped to
+/// [`DEFAULT_STREAMING_CHANNEL_CAPACITY`] (4).  Clamped to
 /// `[1, 1024]`.
 #[must_use]
 #[inline]
@@ -472,7 +476,7 @@ mod tests {
 
     #[test]
     fn channel_slots_unchanged_when_within_budget() {
-        // Default config (256 KiB chunk * 16 slots = 4 MiB) is well under the
+        // 256 KiB chunks * 16 slots = 4 MiB is well under the
         // 64 MiB ceiling, so the configured capacity passes through unchanged.
         assert_eq!(
             cap_channel_slots(16, 256 * 1024, MAX_STREAMING_BUFFERED_BYTES),
