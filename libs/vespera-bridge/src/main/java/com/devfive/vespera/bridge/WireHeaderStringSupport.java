@@ -28,7 +28,7 @@ import java.nio.charset.StandardCharsets;
 final class WireHeaderStringSupport {
 
     private static final int DIRECT_STRING_SCRATCH_INITIAL = 256;
-    private static final int DIRECT_STRING_SCRATCH_MAX = 8 * 1024;
+    static final int DIRECT_STRING_SCRATCH_MAX = 8 * 1024;
     private static final ThreadLocal<byte[]> DIRECT_STRING_SCRATCH =
             ThreadLocal.withInitial(() -> new byte[DIRECT_STRING_SCRATCH_INITIAL]);
 
@@ -83,13 +83,17 @@ final class WireHeaderStringSupport {
                     StandardCharsets.US_ASCII);
         }
         if (len <= DIRECT_STRING_SCRATCH_MAX) {
-            byte[] scratch = directStringScratch(len);
-            buf.get(start, scratch, 0, len);
-            return new String(scratch, 0, len, StandardCharsets.US_ASCII);
+            return readAsciiString(buf, start, len, directStringScratch(len));
         }
         byte[] tmp = new byte[len];
         buf.get(start, tmp, 0, len);
         return new String(tmp, StandardCharsets.US_ASCII);
+    }
+
+    /** A direct-buffer string of at most {@code scratch.length} bytes, copied through {@code scratch}. */
+    static String readAsciiString(ByteBuffer buf, int start, int len, byte[] scratch) {
+        buf.get(start, scratch, 0, len);
+        return new String(scratch, 0, len, StandardCharsets.US_ASCII);
     }
 
     static String readAsciiString(byte[] buf, int start, int len) {
@@ -136,7 +140,8 @@ final class WireHeaderStringSupport {
         return true;
     }
 
-    private static byte[] directStringScratch(int required) {
+    /** This thread's string scratch, grown to at least {@code required} (at most {@link #DIRECT_STRING_SCRATCH_MAX}) bytes. */
+    static byte[] directStringScratch(int required) {
         byte[] scratch = DIRECT_STRING_SCRATCH.get();
         if (scratch.length < required) {
             scratch = new byte[Math.min(

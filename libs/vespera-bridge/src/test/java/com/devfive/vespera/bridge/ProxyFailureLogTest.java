@@ -343,4 +343,88 @@ class ProxyFailureLogTest {
         assertEquals(16, VesperaProxyController.readBufferedBody(
                 new ByteArrayInputStream(new byte[16]), 16, 100, 16).length);
     }
+
+    private static ProxyExchange exchange(String method, String path) {
+        ProxyExchange exchange = new ProxyExchange(
+                LoggerFactory.getLogger(VesperaProxyController.class), List.of(), method, "rid-8");
+        exchange.path = path;
+        return exchange;
+    }
+
+    /**
+     * A header-first (response-only) stream that fails while the response is still
+     * uncommitted is answered with the proxy's 500, and the exchange's one WARN carries
+     * the failure, as the bidirectional path does. The later cause-less complete in
+     * proxy() is ignored (first-wins).
+     */
+    @Test
+    void headerFirstStreamAbortIsAnsweredWithOneWarnCarryingTheCause() throws Exception {
+        ListAppender<ILoggingEvent> appender = capture(VesperaProxyController.class);
+        try {
+            ProxyServletResponse proxied = new ProxyServletResponse(
+                    new MockHttpServletResponse(), "X-Request-Id", "rid-8");
+            ProxyExchange exchange = exchange("GET", "/events");
+
+            DirectModeDispatcher.streamHeaderFirst(proxied, exchange, null, () -> {
+                proxied.setStatus(200);
+                throw new VesperaStreamAbortedException(VesperaStreamAbortedException.PANIC_MESSAGE);
+            });
+            exchange.complete(proxied.getStatus(), proxied.panicked());
+
+            assertEquals(500, proxied.getStatus());
+            List<ILoggingEvent> warns = warns(appender);
+            assertEquals(1, warns.size(), "the abort is logged once");
+            assertTrue(warns.get(0).getFormattedMessage().startsWith("vespera Rust panic on GET /events"),
+                    warns.get(0).getFormattedMessage());
+            assertEquals(VesperaStreamAbortedException.PANIC_MESSAGE,
+                    warns.get(0).getThrowableProxy().getMessage());
+        } finally {
+            release(VesperaProxyController.class, appender);
+        }
+    }
+
+    /** What the native side does when the header callback throws: clear it, abort cause-less. */
+    private static void nativeHeaderCallback(Consumer<byte[]> header) throws IOException {
+        try {
+            header.accept(new byte[0]);
+        } catch (RuntimeException cleared) {
+            throw new VesperaStreamAbortedException(
+                    "vespera: response header callback failed before body streaming");
+        }
+    }
+
+    /** A throwing header callback's own exception rides along, suppressed, on the abort. */
+    @Test
+    void throwingHeaderConsumerIsSuppressedOntoTheAbortInBothStreamingPaths() throws Exception {
+        ListAppender<ILoggingEvent> appender = capture(VesperaProxyController.class);
+        try {
+            DirectModeDispatcher.HeaderConsumer header = new DirectModeDispatcher.HeaderConsumer(bytes -> {
+                throw new IllegalStateException("bad rust header");
+            });
+            ProxyServletResponse proxied = new ProxyServletResponse(
+                    new MockHttpServletResponse(), "X-Request-Id", "rid-8");
+            DirectModeDispatcher.streamHeaderFirst(proxied, exchange("GET", "/a"), header,
+                    () -> nativeHeaderCallback(header));
+
+            DirectModeDispatcher.HeaderConsumer bidiHeader = new DirectModeDispatcher.HeaderConsumer(bytes -> {
+                throw new IllegalStateException("bad rust header");
+            });
+            ProxyServletResponse bidi = new ProxyServletResponse(
+                    new MockHttpServletResponse(), "X-Request-Id", "rid-8");
+            VesperaProxyController.streamBidirectional(() -> nativeHeaderCallback(bidiHeader), bidi,
+                    new GatedRequestInputStream(new ByteArrayInputStream(new byte[0])),
+                    exchange("POST", "/b"), bidiHeader);
+
+            assertEquals(500, proxied.getStatus());
+            assertEquals(500, bidi.getStatus());
+            List<ILoggingEvent> warns = warns(appender);
+            assertEquals(2, warns.size(), "one WARN per request");
+            for (ILoggingEvent warn : warns) {
+                assertEquals(1, warn.getThrowableProxy().getSuppressed().length, warn.getFormattedMessage());
+                assertEquals("bad rust header", warn.getThrowableProxy().getSuppressed()[0].getMessage());
+            }
+        } finally {
+            release(VesperaProxyController.class, appender);
+        }
+    }
 }

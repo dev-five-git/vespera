@@ -432,7 +432,40 @@ final class VesperaWireCodec {
 
     /** Internal: assemble a heap wire array from pre-serialised parts. */
     static byte[] assembleWire(byte[] headerJson, int headerLen, byte[] body) {
-        byte[] wire = new byte[wireTotalLength(headerLen, body.length)];
+        byte[] wire = wireWithHeader(headerJson, headerLen, body.length);
+        System.arraycopy(body, 0, wire, 4 + headerLen, body.length);
+        return wire;
+    }
+
+    /** Copies exactly the body's bytes into {@code wire} from {@code offset} on. */
+    @FunctionalInterface
+    interface BodyWriter {
+        void writeTo(byte[] wire, int offset);
+    }
+
+    /**
+     * {@link #encodeRequest(String, String, String, String, HeaderSource, byte[])}
+     * for a body of {@code bodyLength} bytes that {@code body} copies straight
+     * into the wire array (e.g. from a pooled buffer), so no body-sized
+     * {@code byte[]} is materialised first.
+     */
+    static byte[] encodeRequest(String appName, String method, String path, String query,
+            HeaderSource headers, int bodyLength, BodyWriter body) {
+        BridgeInputChecks.requireRequest(method, path);
+        ExposedByteArrayOutputStream hdr = fillHeaderJson(appName, method, path, query, headers);
+        try {
+            int headerLen = hdr.size();
+            byte[] wire = wireWithHeader(hdr.backingArray(), headerLen, bodyLength);
+            body.writeTo(wire, 4 + headerLen);
+            return wire;
+        } finally {
+            shrinkHeaderBufferIfOversized(hdr);
+        }
+    }
+
+    /** A wire array of {@code bodyLength} body bytes with its prefix and header already written. */
+    private static byte[] wireWithHeader(byte[] headerJson, int headerLen, int bodyLength) {
+        byte[] wire = new byte[wireTotalLength(headerLen, bodyLength)];
         // Write the u32 BE length prefix directly — avoids the
         // HeapByteBuffer wrapper object that
         // ByteBuffer.allocate(...).array() allocates per request; the
@@ -443,7 +476,6 @@ final class VesperaWireCodec {
         wire[2] = (byte) (headerLen >>> 8);
         wire[3] = (byte) headerLen;
         System.arraycopy(headerJson, 0, wire, 4, headerLen);
-        System.arraycopy(body, 0, wire, 4 + headerLen, body.length);
         return wire;
     }
 

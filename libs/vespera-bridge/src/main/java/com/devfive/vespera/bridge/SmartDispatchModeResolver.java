@@ -223,7 +223,17 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
         if (lines == null || !lines.hasMoreElements()) {
             return null;
         }
-        return String.join(", ", java.util.Collections.list(lines));
+        // String.valueOf / StringBuilder.append render a null line as "null",
+        // exactly as String.join did; the common single line is returned as is.
+        String first = String.valueOf(lines.nextElement());
+        if (!lines.hasMoreElements()) {
+            return first;
+        }
+        StringBuilder joined = new StringBuilder(first);
+        do {
+            joined.append(", ").append(lines.nextElement());
+        } while (lines.hasMoreElements());
+        return joined.toString();
     }
 
     /**

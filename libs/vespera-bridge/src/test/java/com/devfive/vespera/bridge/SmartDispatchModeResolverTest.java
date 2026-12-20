@@ -7,6 +7,7 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Pure-Java gating tests for {@link SmartDispatchModeResolver}. */
@@ -281,5 +282,20 @@ class SmartDispatchModeResolverTest {
         assertNull(SmartDispatchModeResolver.acceptValue(java.util.Collections.emptyEnumeration()));
         assertEquals("application/json, text/event-stream", SmartDispatchModeResolver.acceptValue(
                 java.util.Collections.enumeration(java.util.List.of("application/json", "text/event-stream"))));
+    }
+
+    /** One field line is returned as is (no join, no copy); three lines join in order. */
+    @Test
+    void acceptValueReturnsASingleLineAsIsAndJoinsThreeInOrder() {
+        String only = "text/event-stream";
+        assertSame(only, SmartDispatchModeResolver.acceptValue(
+                java.util.Collections.enumeration(java.util.List.of(only))));
+        assertEquals("a/b, c/d, text/event-stream", SmartDispatchModeResolver.acceptValue(
+                java.util.Collections.enumeration(java.util.List.of("a/b", "c/d", "text/event-stream"))));
+        // A null line renders as "null", exactly as String.join did.
+        assertEquals("null", SmartDispatchModeResolver.acceptValue(
+                java.util.Collections.enumeration(java.util.Collections.singletonList((String) null))));
+        assertEquals("a/b, null", SmartDispatchModeResolver.acceptValue(
+                java.util.Collections.enumeration(java.util.Arrays.asList("a/b", null))));
     }
 }

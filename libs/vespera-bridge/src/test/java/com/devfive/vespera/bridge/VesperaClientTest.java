@@ -897,4 +897,21 @@ class VesperaClientTest {
             }
         }
     }
+
+    /**
+     * A decoded wire response decodes its body in place from the wire array: the text is
+     * exactly the body view's, and the bytes handed out stay copies (no aliasing).
+     */
+    @Test
+    void decodedWireBodyStringReadsTheBodyInPlaceWithoutAliasing() {
+        VesperaResponse response = VesperaRequest.decode(
+                responseWire(200, "{\"content-type\":\"text/plain; charset=utf-8\"}", null, "héllo 😀"));
+
+        assertEquals("héllo 😀", response.bodyString());
+        byte[] copy = response.bodyBytes();
+        java.util.Arrays.fill(copy, (byte) 'x');
+        assertEquals("héllo 😀", response.bodyString(), "bodyBytes() is a copy");
+        assertEquals("héllo 😀", StandardCharsets.UTF_8.decode(response.body()).toString());
+        assertEquals("", VesperaRequest.decode(responseWire(204, "{}", null, "")).bodyString());
+    }
 }
