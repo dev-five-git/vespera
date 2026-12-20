@@ -57,3 +57,35 @@ fn identical_inputs_are_dropped(
         assert!(reduced.get("A").is_none());
     }
 }
+
+/// `input_names` hands each documented type its own scoped registry keys
+/// (`crate::models::A`), so the request view is named under them as well.
+#[test]
+fn input_names_register_scoped_keys() {
+    let mut metadata = crate::metadata::CollectedMetadata::new();
+    metadata.structs.push(crate::metadata::StructMetadata::new(
+        "A".to_owned(),
+        "struct A { note: Option<String> }".to_owned(),
+    ));
+    let scoped = [
+        ScopedRustIdent {
+            keys: vec!["crate::models::A".to_owned(), "models::A".to_owned()],
+            name: "A",
+            definition: "struct A { note: Option<String> }",
+        },
+        ScopedRustIdent {
+            keys: vec!["crate::other::B".to_owned()],
+            name: "B",
+            definition: "struct B;",
+        },
+    ];
+    let known = HashSet::from(["A"]);
+    let names = input_names(&metadata, &known, &scoped);
+    assert_eq!(names.get("A").map(String::as_str), Some("AInput"));
+    assert_eq!(
+        names.get("crate::models::A").map(String::as_str),
+        Some("AInput")
+    );
+    assert_eq!(names.get("models::A").map(String::as_str), Some("AInput"));
+    assert!(names.get("crate::other::B").is_none());
+}
