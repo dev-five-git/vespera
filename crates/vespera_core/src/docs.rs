@@ -37,35 +37,122 @@ const REDOC_BUNDLE_SRI: &str =
 /// valid JSON (and a valid JS literal) with the same value — but it can no
 /// longer contain `</script>`, `<!--` or a JS line terminator.
 pub fn escape_json_for_script(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    for ch in json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
+    // Sized exactly up front: a spec with any `<`, `>` or `&` would
+    // otherwise outgrow a `json.len()` buffer and reallocate to about twice
+    // its size.
+    let mut out = String::with_capacity(escaped_len(json));
+    push_escaped(&mut out, json);
+    out
+}
+
+/// The `\uXXXX` escape replacing the special character starting at
+/// `bytes[i]`, and that character's UTF-8 length; `None` for any other byte.
+///
+/// U+2028 / U+2029 are the only characters starting with the bytes
+/// `E2 80 A8` / `E2 80 A9`, so a byte match is a character match.
+fn script_escape_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+    match bytes[i] {
+        b'<' => Some(("\\u003c", 1)),
+        b'>' => Some(("\\u003e", 1)),
+        b'&' => Some(("\\u0026", 1)),
+        0xE2 if bytes.get(i + 1) == Some(&0x80) => match bytes.get(i + 2) {
+            Some(0xA8) => Some(("\\u2028", 3)),
+            Some(0xA9) => Some(("\\u2029", 3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The length of `json` once escaped by [`escape_json_for_script`].
+fn escaped_len(json: &str) -> usize {
+    let bytes = json.as_bytes();
+    let mut len = bytes.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((escape, width)) = script_escape_at(bytes, i) {
+            len += escape.len() - width;
+            i += width;
+        } else {
+            i += 1;
         }
     }
-    out
+    len
+}
+
+/// Append `json` escaped for a `<script>` element to `out` (unchanged runs
+/// are copied as whole slices).
+fn push_escaped(out: &mut String, json: &str) {
+    let bytes = json.as_bytes();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((escape, width)) = script_escape_at(bytes, i) {
+            // `i` is a char boundary: an ASCII byte or a UTF-8 lead byte.
+            out.push_str(&json[copied..i]);
+            out.push_str(escape);
+            i += width;
+            copied = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&json[copied..]);
+}
+
+/// Build a page as `head`, the escaped `spec_json`, then `tail`, in one
+/// allocation of exactly the page's length: the page is kept for the rest of
+/// the process (`vespera!` renders it once), so no spare capacity is held.
+fn render_page(head: &[&str], spec_json: &str, tail: &str) -> String {
+    let len =
+        head.iter().map(|piece| piece.len()).sum::<usize>() + escaped_len(spec_json) + tail.len();
+    let mut page = String::with_capacity(len);
+    for piece in head {
+        page.push_str(piece);
+    }
+    push_escaped(&mut page, spec_json);
+    page.push_str(tail);
+    debug_assert_eq!(page.len(), len);
+    page
 }
 
 /// Render the Swagger UI page with `spec_json` (a serialized OpenAPI
 /// document) embedded inline.
 pub fn swagger_ui_html(spec_json: &str) -> String {
-    let spec = escape_json_for_script(spec_json);
-    format!(
-        r##"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Swagger UI</title><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="{SWAGGER_UI_CSS_URL}" integrity="{SWAGGER_UI_CSS_SRI}" crossorigin="anonymous" /></head><body style="margin: 0; padding: 0;"><div id="swagger-ui"></div><script src="{SWAGGER_UI_BUNDLE_URL}" integrity="{SWAGGER_UI_BUNDLE_SRI}" crossorigin="anonymous"></script><script src="{SWAGGER_UI_PRESET_URL}" integrity="{SWAGGER_UI_PRESET_SRI}" crossorigin="anonymous"></script><script>const openapiSpec = {spec};window.onload = () => {{ SwaggerUIBundle({{ spec: openapiSpec, dom_id: "#swagger-ui", presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset], layout: "StandaloneLayout" }}); }};</script></body></html>"##
+    render_page(
+        &[
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Swagger UI</title><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href=""#,
+            SWAGGER_UI_CSS_URL,
+            r#"" integrity=""#,
+            SWAGGER_UI_CSS_SRI,
+            r#"" crossorigin="anonymous" /></head><body style="margin: 0; padding: 0;"><div id="swagger-ui"></div><script src=""#,
+            SWAGGER_UI_BUNDLE_URL,
+            r#"" integrity=""#,
+            SWAGGER_UI_BUNDLE_SRI,
+            r#"" crossorigin="anonymous"></script><script src=""#,
+            SWAGGER_UI_PRESET_URL,
+            r#"" integrity=""#,
+            SWAGGER_UI_PRESET_SRI,
+            r#"" crossorigin="anonymous"></script><script>const openapiSpec = "#,
+        ],
+        spec_json,
+        r##";window.onload = () => { SwaggerUIBundle({ spec: openapiSpec, dom_id: "#swagger-ui", presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset], layout: "StandaloneLayout" }); };</script></body></html>"##,
     )
 }
 
 /// Render the ReDoc page with `spec_json` (a serialized OpenAPI document)
 /// embedded inline.
 pub fn redoc_html(spec_json: &str) -> String {
-    let spec = escape_json_for_script(spec_json);
-    format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ReDoc</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>body {{ margin: 0; padding: 0; }}</style></head><body><div id="redoc-container"></div><script src="{REDOC_BUNDLE_URL}" integrity="{REDOC_BUNDLE_SRI}" crossorigin="anonymous"></script><script>const openapiSpec = {spec};Redoc.init(openapiSpec, {{}}, document.getElementById("redoc-container"));</script></body></html>"#
+    render_page(
+        &[
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ReDoc</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>body { margin: 0; padding: 0; }</style></head><body><div id="redoc-container"></div><script src=""#,
+            REDOC_BUNDLE_URL,
+            r#"" integrity=""#,
+            REDOC_BUNDLE_SRI,
+            r#"" crossorigin="anonymous"></script><script>const openapiSpec = "#,
+        ],
+        spec_json,
+        r#";Redoc.init(openapiSpec, {}, document.getElementById("redoc-container"));</script></body></html>"#,
     )
 }
 
@@ -85,8 +172,24 @@ mod tests {
     #[case::ampersand("a&b", "a\\u0026b")]
     #[case::line_separators("\u{2028}\u{2029}", "\\u2028\\u2029")]
     #[case::non_ascii_kept("héllo ✓", "héllo ✓")]
+    // Same lead bytes (`E2 80`) as U+2028 / U+2029, different characters.
+    #[case::other_general_punctuation_kept("†‡ …", "†‡ …")]
+    #[case::mixed("a<b>\u{2028}c&", "a\\u003cb\\u003e\\u2028c\\u0026")]
     fn escape_json_for_script_cases(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(escape_json_for_script(input), expected);
+        let escaped = escape_json_for_script(input);
+        assert_eq!(escaped, expected);
+        assert_eq!(escaped.capacity(), escaped.len(), "sized exactly");
+    }
+
+    /// The rendered page (kept for the life of the process) holds no spare
+    /// capacity, however many characters the spec escapes.
+    #[rstest]
+    #[case::swagger_ui(swagger_ui_html(HOSTILE_SPEC))]
+    #[case::redoc(redoc_html(HOSTILE_SPEC))]
+    #[case::swagger_ui_plain(swagger_ui_html(r#"{"a":1}"#))]
+    #[case::redoc_plain(redoc_html(r#"{"a":1}"#))]
+    fn rendered_pages_are_sized_exactly(#[case] html: String) {
+        assert_eq!(html.capacity(), html.len());
     }
 
     #[test]

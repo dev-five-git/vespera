@@ -128,6 +128,28 @@ fn register_multipart_bytes_lets_custom_parsers_enforce_aggregate_cap() {
     assert!(register_multipart_bytes("custom", usize::MAX).is_ok());
 }
 
+/// A failed temp-file step is an `Other` error carrying the source text, and
+/// a batch write that fails stops at the failing chunk.
+#[test]
+fn temp_file_write_failures_become_other_errors() {
+    assert!(matches!(
+        temp_file_error("disk full"),
+        TypedMultipartError::Other { source } if source == "disk full"
+    ));
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    // A read-only handle: every write fails.
+    let mut read_only = std::fs::File::open(temp.path()).unwrap();
+    let batch = [axum::body::Bytes::from_static(b"a")];
+    assert!(write_batch(&mut read_only, &batch).is_err());
+    let mut writable = temp.reopen().unwrap();
+    write_batch(
+        &mut writable,
+        &[batch[0].clone(), axum::body::Bytes::from_static(b"bc")],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(temp.path()).unwrap(), b"abc");
+}
+
 // ─── Display tests for all error variants ───────────────────────────
 
 #[test]

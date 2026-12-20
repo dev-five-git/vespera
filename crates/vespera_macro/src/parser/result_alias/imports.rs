@@ -4,12 +4,14 @@
 //! of `result_alias` (its helpers are reached through `super`).
 
 use std::{cell::RefCell, path::Path};
-use syn::ext::IdentExt;
 
-use crate::collector::test_scope::{TestScope, attrs_test_only};
+use crate::{
+    collector::test_scope::attrs_test_only,
+    parser::{ident_is, ident_text},
+};
 
 use super::{
-    MAX_ALIAS_DEPTH, Qualifier, Scope, alias_item, binary_roots, declares_nominal, file_module,
+    MAX_ALIAS_DEPTH, Qualifier, Scope, binary_roots, declares_alias_in, declares_nominal,
     glob_parent_entries, glob_parents, import_parent, import_qualifier, is_local_root, parse_items,
     renames_to,
 };
@@ -17,8 +19,11 @@ use super::{
 /// Whether `items` declare `mod name` (inline or file module). A `#[cfg(test)]`
 /// declaration does not count: the module is absent from a non-test build.
 pub(super) fn declares_mod(items: &[syn::Item], name: &str) -> bool {
+    if let Some(names) = super::item_index::names(items) {
+        return names.mods.contains(name);
+    }
     items.iter().any(|item| match item {
-        syn::Item::Mod(module) => module.ident.unraw() == name && !attrs_test_only(&module.attrs),
+        syn::Item::Mod(module) => ident_is(&module.ident, name) && !attrs_test_only(&module.attrs),
         _ => false,
     })
 }
@@ -55,9 +60,7 @@ fn supplies_result_in(
 ) -> bool {
     depth <= MAX_ALIAS_DEPTH
         && any_module_items(parent, scope, src_dir, &|items| {
-            items
-                .iter()
-                .any(|item| alias_item(item, "Result").is_some())
+            declares_alias_in(items, "Result")
                 || import_kind(items, "Result") == Some(Import::Local)
                 || glob_parents(items)
                     .iter()
@@ -139,7 +142,7 @@ fn reexports_nominal(
     src_dir: Option<&Path>,
     depth: usize,
 ) -> bool {
-    if items.iter().any(|item| alias_item(item, name).is_some()) {
+    if declares_alias_in(items, name) {
         return false;
     }
     // A rename of a crate-root / named-module item is nominal unless it names
@@ -194,11 +197,10 @@ pub(super) fn any_module_items(
     // or a struct the handler can name, so they are not searched.
     let top_level = |root_only: bool| {
         src_dir.is_some_and(|src_dir| {
-            let mut test_scope = TestScope::new(Some(src_dir));
-            binary_roots::own_source_files(src_dir).iter().any(|path| {
-                (!root_only || file_module(path, src_dir).is_none())
-                    && !test_scope.file_test_only(path)
-                    && parse_items(path).is_some_and(|file| check(&file.items))
+            binary_roots::lookup_files(src_dir).iter().any(|file| {
+                (!root_only || file.module.is_none())
+                    && !file.test_only
+                    && parse_items(&file.path).is_some_and(|parsed| check(&parsed.items))
             })
         })
     };
@@ -242,23 +244,21 @@ fn module_items(
                     content: Some((_, inner)),
                     ..
                 }) if !attrs_test_only(attrs) => {
-                    walk(inner, Some(&ident.unraw().to_string()), module, check)
+                    walk(inner, Some(&ident_text(ident)), module, check)
                 }
                 _ => false,
             })
     }
     walk(&scope.file.items, None, module, check)
         || src_dir.is_some_and(|src_dir| {
-            let mut test_scope = TestScope::new(Some(src_dir));
-            binary_roots::own_source_files(src_dir).iter().any(|path| {
-                !test_scope.file_test_only(path)
-                    && parse_items(path).is_some_and(|file| {
-                        walk(
-                            &file.items,
-                            file_module(path, src_dir).as_deref(),
-                            module,
-                            check,
-                        )
+            binary_roots::lookup_files(src_dir).iter().any(|file| {
+                // Only the file of that module, or one that may hold an inline
+                // `mod <module>`, can run `check`: no other file is parsed.
+                !file.test_only
+                    && (file.module.as_deref() == Some(module)
+                        || super::names::may_declare_mod(&file.path, module))
+                    && parse_items(&file.path).is_some_and(|parsed| {
+                        walk(&parsed.items, file.module.as_deref(), module, check)
                     })
             })
         })
@@ -281,10 +281,10 @@ pub(super) fn renamed_import(
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), parent.is_some(), name),
             syn::UseTree::Rename(rename)
-                if rename.rename.unraw() == name && rename.ident.unraw() != name =>
+                if ident_is(&rename.rename, name) && !ident_is(&rename.ident, name) =>
             {
                 Some((
-                    rename.ident.unraw().to_string(),
+                    ident_text(&rename.ident),
                     parent.and_then(|parent| import_qualifier(parent, nested)),
                 ))
             }
@@ -344,7 +344,7 @@ fn declares_alias(
     src_dir: Option<&Path>,
 ) -> bool {
     any_module_items(parent, scope, src_dir, &|items| {
-        items.iter().any(|item| alias_item(item, name).is_some())
+        declares_alias_in(items, name)
     })
 }
 
@@ -363,8 +363,8 @@ fn named_use_is_public(items: &[syn::Item], name: &str) -> bool {
 fn use_binds(tree: &syn::UseTree, name: &str) -> bool {
     match tree {
         syn::UseTree::Path(path) => use_binds(&path.tree, name),
-        syn::UseTree::Name(used) => used.ident.unraw() == name,
-        syn::UseTree::Rename(rename) => rename.rename.unraw() == name,
+        syn::UseTree::Name(used) => ident_is(&used.ident, name),
+        syn::UseTree::Rename(rename) => ident_is(&rename.rename, name),
         syn::UseTree::Group(group) => group.items.iter().any(|tree| use_binds(tree, name)),
         syn::UseTree::Glob(_) => false,
     }
@@ -392,7 +392,7 @@ pub(super) fn import_kind(items: &[syn::Item], name: &str) -> Option<Import> {
             && !attrs_test_only(&item_use.attrs)
         {
             let root = item_use.leading_colon.is_some().then_some(None);
-            let local_module = |ident: &syn::Ident| declares_mod(items, &ident.unraw().to_string());
+            let local_module = |ident: &syn::Ident| declares_mod(items, &ident_text(ident));
             use_tree_imports(&item_use.tree, root, None, &local_module, &mut imports);
         }
     }
@@ -439,12 +439,12 @@ fn use_tree_imports(
         ),
         syn::UseTree::Name(used) => {
             if let Some(origin) = leaf_origin(&used.ident, parent) {
-                out.push((Some(origin.unraw().to_string()), kind(Some(origin))));
+                out.push((Some(ident_text(origin)), kind(Some(origin))));
             }
         }
         syn::UseTree::Rename(rename) => {
             if let Some(origin) = leaf_origin(&rename.ident, parent) {
-                out.push((Some(rename.rename.unraw().to_string()), kind(Some(origin))));
+                out.push((Some(ident_text(&rename.rename)), kind(Some(origin))));
             }
         }
         syn::UseTree::Group(group) => {
@@ -484,7 +484,7 @@ pub(super) fn renamed_module(items: &[syn::Item], name: &str) -> Option<Qualifie
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), parent.is_some(), name),
             syn::UseTree::Rename(rename)
-                if rename.rename.unraw() == name && rename.ident.unraw() != name =>
+                if ident_is(&rename.rename, name) && !ident_is(&rename.ident, name) =>
             {
                 if rename.ident == "self" {
                     parent.and_then(|parent| import_qualifier(parent, parent_nested))

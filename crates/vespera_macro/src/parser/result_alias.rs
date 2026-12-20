@@ -47,18 +47,18 @@
 //! inventing a schema.
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
-use syn::{ReturnType, Type, ext::IdentExt};
+use syn::{ReturnType, Type};
 
 use crate::{
-    collector::test_scope::{TestScope, attrs_test_only},
+    collector::test_scope::attrs_test_only,
     file_utils::normalize_path_key,
+    parser::{ident_is, ident_text},
     schema_macro::file_cache,
 };
 
@@ -78,12 +78,31 @@ pub fn needs_alias_expansion(sig: &syn::Signature) -> bool {
 /// module inside it.
 #[derive(Clone)]
 struct Scope<'a> {
-    file: Cow<'a, syn::File>,
+    file: FileRef<'a>,
     module: Vec<String>,
     /// The [`source_key`] of the file `file` is, when it is known (the
     /// handler's file, or a file under `src/`); `None` when the caller gave
     /// no path.
     path: Option<String>,
+}
+
+/// A parsed file a [`Scope`] reads: the caller's (borrowed) or one parsed here
+/// (shared). Cloning either is cheap: a scope never deep-copies its file.
+#[derive(Clone)]
+enum FileRef<'a> {
+    Borrowed(&'a syn::File),
+    Shared(Rc<syn::File>),
+}
+
+impl std::ops::Deref for FileRef<'_> {
+    type Target = syn::File;
+
+    fn deref(&self) -> &syn::File {
+        match self {
+            Self::Borrowed(file) => file,
+            Self::Shared(file) => file,
+        }
+    }
 }
 
 /// The identity of a source file: its path normalized against the current
@@ -105,10 +124,10 @@ impl Scope<'_> {
 /// the shallowest one: a same-named helper in an inline module never shadows
 /// a top-level handler, and test-only (`#[cfg(test)]`) modules and functions
 /// are skipped (a test twin of the handler is not the handler).
-fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
+fn fn_module(items: &[syn::Item], name: &str) -> Option<Vec<String>> {
     if items.iter().any(|item| {
         matches!(item, syn::Item::Fn(function)
-            if !attrs_test_only(&function.attrs) && function.sig.ident.unraw() == name.unraw())
+            if !attrs_test_only(&function.attrs) && ident_is(&function.sig.ident, name))
     }) {
         return Some(Vec::new());
     }
@@ -119,7 +138,7 @@ fn fn_module(items: &[syn::Item], name: &syn::Ident) -> Option<Vec<String>> {
             content: Some((_, inner)),
             ..
         }) if !attrs_test_only(attrs) => fn_module(inner, name).map(|mut path| {
-            path.insert(0, ident.unraw().to_string());
+            path.insert(0, ident_text(ident));
             path
         }),
         _ => None,
@@ -130,6 +149,9 @@ mod binary_roots;
 mod expansion;
 mod imports;
 mod inline_modules;
+mod item_index;
+mod names;
+mod parse_memo;
 use binary_roots::{BuildIdentity, build_identity};
 pub use expansion::expand_return_type_alias;
 use expansion::has_alias_position;
@@ -138,6 +160,11 @@ use imports::{
     renamed_import, renamed_module,
 };
 use inline_modules::module_items;
+pub use names::return_type_may_name_alias;
+#[cfg(test)]
+use parse_memo::PARSE_MEMO;
+use parse_memo::parse_items;
+pub use parse_memo::with_parse_memo;
 
 /// Identifies one alias definition: its tokens, its file (the [`source_key`]
 /// of it, `None` when the caller gave no path) and the inline module path
@@ -164,7 +191,7 @@ fn alias_candidate(ty: &Type) -> Option<String> {
         return None;
     }
     let segment = type_path.path.segments.last()?;
-    let ident = IdentExt::unraw(&segment.ident).to_string();
+    let ident = ident_text(&segment.ident);
     if ident == "Result" {
         // `Result<T>` and `Result<T, E>` can name a user alias (`type
         // Result<T, E = AppError> = ..`). `expand_alias` rejects an argument
@@ -215,9 +242,7 @@ fn alias_qualifier(ty: &Type) -> Option<Qualifier> {
     let segments = &type_path.path.segments;
     let module = &segments.iter().rev().nth(1)?.ident;
     if !is_local_root(module) {
-        return Some(Qualifier::Module(
-            syn::ext::IdentExt::unraw(module).to_string(),
-        ));
+        return Some(Qualifier::Module(ident_text(module)));
     }
     match (segments.len(), module.to_string().as_str()) {
         (2, "crate") => Some(Qualifier::CrateRoot),
@@ -246,7 +271,7 @@ impl<'a> NextScope<'a> {
         match self {
             Self::Ready(scope) => Some(scope),
             Self::File(path, module) => parse_items(&path).map(|file| Scope {
-                file: Cow::Owned(file),
+                file: FileRef::Shared(file),
                 module,
                 path: Some(source_key(&path)),
             }),
@@ -300,17 +325,16 @@ thread_local! {
 fn scan_src_definitions(src_dir: &Path, name: &str) -> Rc<[SrcDefinition]> {
     #[cfg(test)]
     SCANS.with(|scans| scans.set(scans.get() + 1));
-    let mut test_scope = TestScope::new(Some(src_dir));
     let mut definitions = Vec::new();
-    for path in &binary_roots::own_source_files(src_dir) {
-        if let Some(file) = parsed_declaring_type(path, name)
-            && !test_scope.file_test_only(path)
+    for source in binary_roots::lookup_files(src_dir).iter() {
+        if let Some(file) = parsed_declaring_type(&source.path, name)
+            && !source.test_only
         {
-            let module = file_module(path, src_dir);
+            let module = source.module.as_deref();
             let root = module.is_none();
             let mut found = Vec::new();
-            collect_aliases(&Cow::Owned(file), module.as_deref(), root, name, &mut found);
-            let file = Rc::new(path.clone());
+            collect_aliases(&FileRef::Shared(file), module, root, name, &mut found);
+            let file = Rc::new(source.path.clone());
             definitions.extend(found.into_iter().map(|(alias, scope, innermost, root)| {
                 SrcDefinition {
                     alias: quote::quote!(#alias).to_string(),
@@ -389,7 +413,7 @@ fn find_alias<'a>(
     let mut imported = None;
     if let Some(scope) = scope.filter(|_| qualifier.is_none()) {
         let items = scope.items();
-        if let Some(alias) = items.iter().find_map(|item| alias_item(item, name)) {
+        if let Some(alias) = module_alias(items, name) {
             return Some((alias, NextScope::Ready(scope.clone())));
         }
         // A struct / enum of that name in the handler's module (or imported
@@ -446,8 +470,7 @@ fn find_alias<'a>(
     let qualifier = renamed.as_ref().or(qualifier.or(imported.as_ref()));
     let mut definitions = definitions_named(name, scope, src_dir);
     if let Some(qualifier) = qualifier {
-        let own =
-            scope.and_then(|scope| scope.items().iter().find_map(|item| alias_item(item, name)));
+        let own = scope.and_then(|scope| module_alias(scope.items(), name));
         let named: Vec<Definition<'a>> = definitions
             .iter()
             .filter(|(alias, found, module, root)| match qualifier {
@@ -528,10 +551,7 @@ fn inline_parent_alias<'a>(
         module: parent.to_vec(),
         path: scope.path.clone(),
     };
-    let alias = parent_scope
-        .items()
-        .iter()
-        .find_map(|item| alias_item(item, name))?;
+    let alias = module_alias(parent_scope.items(), name)?;
     Some((alias, NextScope::Ready(parent_scope)))
 }
 
@@ -560,21 +580,24 @@ fn file_module(file: &Path, src_dir: &Path) -> Option<String> {
 /// `item` when it is a non-test `type <name>` alias.
 fn alias_item(item: &syn::Item, name: &str) -> Option<syn::ItemType> {
     match item {
-        syn::Item::Type(alias) if alias.ident.unraw() == name && !attrs_test_only(&alias.attrs) => {
-            Some(alias.clone())
-        }
+        syn::Item::Type(alias) if is_alias_item(item, name) => Some(alias.clone()),
         _ => None,
     }
+}
+
+/// Whether `item` is a non-test `type <name>` alias ([`alias_item`] without
+/// the copy).
+fn is_alias_item(item: &syn::Item, name: &str) -> bool {
+    matches!(item, syn::Item::Type(alias)
+        if crate::parser::ident_is(&alias.ident, name) && !attrs_test_only(&alias.attrs))
 }
 
 /// Every non-test `type <name>` item of `file` (inline modules searched,
 /// test-only modules skipped), each with the module it is defined in;
 /// `file_module` is the module the file itself declares, `file_root` whether
 /// the file is the crate root.
-// The `Cow` itself is cloned into each scope (cheap when borrowed).
-#[allow(clippy::ptr_arg)]
 fn collect_aliases<'a>(
-    file: &Cow<'a, syn::File>,
+    file: &FileRef<'a>,
     file_module: Option<&str>,
     file_root: bool,
     name: &str,
@@ -597,7 +620,7 @@ fn collect_aliases<'a>(
             }) = item
                 && !attrs_test_only(attrs)
             {
-                path.push(syn::ext::IdentExt::unraw(ident).to_string());
+                path.push(ident_text(ident));
                 walk(inner, name, path, found);
                 path.pop();
             }
@@ -627,12 +650,31 @@ fn collect_aliases<'a>(
 
 /// Whether `items` declare a non-test struct / enum / union `name`.
 fn declares_nominal(items: &[syn::Item], name: &str) -> bool {
+    if let Some(names) = item_index::names(items) {
+        return names.nominal.contains(name);
+    }
     items.iter().any(|item| match item {
-        syn::Item::Struct(item) => item.ident.unraw() == name && !attrs_test_only(&item.attrs),
-        syn::Item::Enum(item) => item.ident.unraw() == name && !attrs_test_only(&item.attrs),
-        syn::Item::Union(item) => item.ident.unraw() == name && !attrs_test_only(&item.attrs),
+        syn::Item::Struct(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
+        syn::Item::Enum(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
+        syn::Item::Union(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
         _ => false,
     })
+}
+
+/// The non-test `type <name>` alias among the module's own `items`.
+fn module_alias(items: &[syn::Item], name: &str) -> Option<syn::ItemType> {
+    if item_index::names(items).is_some_and(|names| !names.aliases.contains(name)) {
+        return None;
+    }
+    items.iter().find_map(|item| alias_item(item, name))
+}
+
+/// Whether `items` declare a non-test `type <name>` alias.
+fn declares_alias_in(items: &[syn::Item], name: &str) -> bool {
+    item_index::names(items).map_or_else(
+        || items.iter().any(|item| is_alias_item(item, name)),
+        |names| names.aliases.contains(name),
+    )
 }
 
 /// The [`Qualifier`] of an import whose immediate parent segment is `parent`.
@@ -645,9 +687,7 @@ fn import_qualifier(parent: &syn::Ident, nested: bool) -> Option<Qualifier> {
         "crate" => Some(Qualifier::CrateRoot),
         "super" => Some(Qualifier::Super),
         "self" => None,
-        _ => Some(Qualifier::Module(
-            syn::ext::IdentExt::unraw(parent).to_string(),
-        )),
+        _ => Some(Qualifier::Module(ident_text(parent))),
     }
 }
 
@@ -689,7 +729,7 @@ fn glob_parent_entries(items: &[syn::Item]) -> Vec<(Qualifier, bool)> {
             }
             syn::UseTree::Glob(_) => {
                 let local = root.is_some_and(|root| {
-                    is_local_root(root) || declares_mod(items, &root.unraw().to_string())
+                    is_local_root(root) || declares_mod(items, &ident_text(root))
                 });
                 if let Some(parent) = parent.filter(|_| local) {
                     out.extend(import_qualifier(parent, nested));
@@ -728,7 +768,7 @@ fn import_parent(items: &[syn::Item], name: &str) -> Option<Qualifier> {
     ) -> Option<Option<Qualifier>> {
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, Some(&path.ident), parent.is_some(), name),
-            syn::UseTree::Name(used) => (used.ident.unraw() == name)
+            syn::UseTree::Name(used) => ident_is(&used.ident, name)
                 .then(|| parent.and_then(|parent| import_qualifier(parent, nested))),
             syn::UseTree::Group(group) => group
                 .items
@@ -736,9 +776,9 @@ fn import_parent(items: &[syn::Item], name: &str) -> Option<Qualifier> {
                 .find_map(|tree| walk(tree, parent, nested, name)),
             // `use a::X as X;` brings `X` itself into scope, so it is followed
             // like `use a::X;`; a real rename (`X as Y`) imports another name.
-            syn::UseTree::Rename(rename) => (rename.ident.unraw() == name
-                && rename.rename.unraw() == name)
-                .then(|| parent.and_then(|parent| import_qualifier(parent, nested))),
+            syn::UseTree::Rename(rename) => (ident_is(&rename.ident, name)
+                && ident_is(&rename.rename, name))
+            .then(|| parent.and_then(|parent| import_qualifier(parent, nested))),
             syn::UseTree::Glob(_) => None,
         }
     }
@@ -761,7 +801,7 @@ fn renames_to(items: &[syn::Item], name: &str) -> bool {
         match tree {
             syn::UseTree::Path(path) => walk(&path.tree, name),
             syn::UseTree::Rename(rename) => {
-                rename.rename.unraw() == name && rename.ident.unraw() != name
+                ident_is(&rename.rename, name) && !ident_is(&rename.ident, name)
             }
             syn::UseTree::Group(group) => group.items.iter().any(|tree| walk(tree, name)),
             syn::UseTree::Name(_) | syn::UseTree::Glob(_) => false,
@@ -775,7 +815,7 @@ fn renames_to(items: &[syn::Item], name: &str) -> bool {
 
 /// `crate` / `self` / `super`: a path root inside the current crate.
 pub(super) fn is_local_root(ident: &syn::Ident) -> bool {
-    ident == "crate" || ident == "self" || ident == "super"
+    matches!(ident.to_string().as_str(), "crate" | "self" | "super")
 }
 
 /// Whether the return type `ty` is a qualified path into another crate
@@ -790,10 +830,12 @@ pub(super) fn is_local_root(ident: &syn::Ident) -> bool {
 /// an un-imported `axum::` under `use crate::models::*;` stays external. An
 /// external `use` of the qualifier still wins.
 fn is_external_path(path: &syn::Path, scope: Option<&Scope<'_>>, src_dir: Option<&Path>) -> bool {
+    if path.segments.len() < 2 {
+        return false;
+    }
     let first = &path.segments[0].ident;
-    let first_name = first.unraw().to_string();
-    path.segments.len() > 1
-        && !is_local_root(first)
+    let first_name = ident_text(first);
+    !is_local_root(first)
         && !scope.is_some_and(|scope| {
             let items = scope.items();
             let named = import_kind(items, &first_name);
@@ -806,11 +848,10 @@ fn is_external_path(path: &syn::Path, scope: Option<&Scope<'_>>, src_dir: Option
 /// The parsed file at `path`, when it may declare a `type` named `name` (see
 /// `declares_type_named`). Files that do not are skipped without parsing.
 /// The names a file declares that way are read once per content version
-/// (`file_cache::derived`): every alias name scans every file of `src/`.
-fn parsed_declaring_type(path: &Path, name: &str) -> Option<syn::File> {
-    struct TypeNames(Option<std::collections::HashSet<String>>);
-    file_cache::derived(path, |content| TypeNames(type_names(content)))
-        .filter(|names| names.0.as_ref().is_none_or(|names| names.contains(name)))
+/// ([`names::file_names`]): every alias name scans every file of `src/`.
+fn parsed_declaring_type(path: &Path, name: &str) -> Option<Rc<syn::File>> {
+    names::file_names(path)
+        .filter(|names| names.may_declare_type(name))
         .and_then(|_| parse_items(path))
 }
 
@@ -822,88 +863,7 @@ fn parsed_declaring_type(path: &Path, name: &str) -> Option<syn::File> {
 /// parsed (`true`), and the parse decides.
 #[cfg(test)]
 fn declares_type_named(content: &str, name: &str) -> bool {
-    type_names(content).is_none_or(|names| names.contains(name))
-}
-
-/// Every (unraw'd) ident that directly follows the ident `type` in `content`'s
-/// token stream, inside any group; `None` when the lexer rejects the content.
-fn type_names(content: &str) -> Option<std::collections::HashSet<String>> {
-    fn collect(tokens: proc_macro2::TokenStream, names: &mut std::collections::HashSet<String>) {
-        use proc_macro2::TokenTree;
-        let mut after_type = false;
-        for tree in tokens {
-            if after_type && let TokenTree::Ident(ident) = &tree {
-                names.insert(ident.unraw().to_string());
-            }
-            after_type = matches!(&tree, TokenTree::Ident(ident) if ident == "type");
-            if let TokenTree::Group(group) = &tree {
-                collect(group.stream(), names);
-            }
-        }
-    }
-    let tokens = content.parse::<proc_macro2::TokenStream>().ok()?;
-    let mut names = std::collections::HashSet::new();
-    collect(tokens, &mut names);
-    Some(names)
-}
-
-thread_local! {
-    /// The shallow parses [`parse_items`] made inside [`with_parse_memo`].
-    static PARSE_MEMO: RefCell<Option<HashMap<PathBuf, Option<Rc<syn::File>>>>> =
-        const { RefCell::new(None) };
-}
-
-/// Ends a [`with_parse_memo`] scope on drop (also while unwinding) when it
-/// opened the memo; declared outside the generic function, so it is one
-/// non-generic `Drop` impl.
-struct MemoScope(bool);
-
-impl Drop for MemoScope {
-    fn drop(&mut self) {
-        if self.0 {
-            PARSE_MEMO.with(|memo| *memo.borrow_mut() = None);
-        }
-    }
-}
-
-/// Run `compute` with the parses of [`parse_items`] kept for its duration: one
-/// alias resolution, and more so a file's batch of handler signatures, reads
-/// the same few files of `src/` again and again (each nominal / glob check
-/// walks them). Nothing outlives `compute`, so no `syn` value leaves the
-/// invocation that parsed it, and the files cannot change meanwhile (the file
-/// cache revalidates once per invocation). A nested call shares the outer memo.
-pub fn with_parse_memo<T>(compute: impl FnOnce() -> T) -> T {
-    let owner = PARSE_MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        memo.is_none() && memo.replace(HashMap::new()).is_none()
-    });
-    let _scope = MemoScope(owner);
-    compute()
-}
-
-/// The items of the file at `path`. Function bodies are skipped: only item
-/// names, `use` trees and inline modules are ever read here.
-fn parse_items(path: &Path) -> Option<syn::File> {
-    let memoized =
-        PARSE_MEMO.with(|memo| memo.borrow().as_ref().map(|memo| memo.get(path).cloned()));
-    match memoized {
-        None => file_cache::get_shallow_parsed_file(path),
-        Some(Some(parsed)) => {
-            // The read a parse makes is an input of an enclosing tracked
-            // computation: a memoised parse reports it the same way.
-            file_cache::get_file_fingerprint(path);
-            parsed.as_deref().cloned()
-        }
-        Some(None) => {
-            let parsed = file_cache::get_shallow_parsed_file(path).map(Rc::new);
-            PARSE_MEMO.with(|memo| {
-                if let Some(memo) = memo.borrow_mut().as_mut() {
-                    memo.insert(path.to_path_buf(), parsed.clone());
-                }
-            });
-            parsed.as_deref().cloned()
-        }
-    }
+    names::type_names(content).is_none_or(|names| names.contains(name))
 }
 
 /// Whether two definitions of an alias name are the same one: the same

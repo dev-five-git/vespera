@@ -572,14 +572,24 @@ fn envelope_response(entries: &[EnvelopeEntry]) -> Response {
         }
     }
 
-    let body = ::serde_json::to_vec(&Envelope(entries))
-        .unwrap_or_else(|_| FALLBACK_VALIDATION_ENVELOPE.to_vec());
+    let mut body = envelope_buffer(entries.len());
+    ::serde_json::to_writer(&mut body, &Envelope(entries))
+        .unwrap_or_else(|_| body = FALLBACK_VALIDATION_ENVELOPE.to_vec());
     (
         StatusCode::UNPROCESSABLE_ENTITY,
         [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
         body,
     )
         .into_response()
+}
+
+/// The buffer a `{"errors":[...]}` body of `errors` entries is serialized into:
+/// sized for the typical entry (`{"message":"...","path":"..."}` is ~40-70
+/// bytes) so a usual report serializes without reallocating, where
+/// `serde_json::to_vec`'s fixed 128-byte start grows 2-3 times for 5-10
+/// errors.
+fn envelope_buffer(errors: usize) -> Vec<u8> {
+    Vec::with_capacity(errors.saturating_mul(64).saturating_add(16))
 }
 
 /// Minimal 422 envelope emitted when serializing the real report fails.
@@ -746,8 +756,10 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
     // to axum as raw bytes (content-type is overridden to
     // application/json below regardless).  Byte-identical to the previous
     // `to_string` body.
-    ::serde_json::to_vec(&ValidationEnvelope { report })
-        .unwrap_or_else(|_| FALLBACK_VALIDATION_ENVELOPE.to_vec())
+    let mut body = envelope_buffer(report.iter().count());
+    ::serde_json::to_writer(&mut body, &ValidationEnvelope { report })
+        .unwrap_or_else(|_| body = FALLBACK_VALIDATION_ENVELOPE.to_vec());
+    body
 }
 
 #[cfg(test)]

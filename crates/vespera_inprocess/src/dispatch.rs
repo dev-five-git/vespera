@@ -22,13 +22,13 @@ use crate::direct::{
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, HEADER_TOO_LARGE_MSG, SplitResponse, build_split_request,
-    dispatch_parts, oneshot_and_split, to_response_envelope_text,
+    BODY_STREAM_ERROR_MSG, ConnectionInfo, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes,
+    build_split_request, dispatch_parts, oneshot_and_split, to_response_envelope_text,
 };
-use crate::registry::resolve_app_router;
+use crate::registry::{AppRouter, resolve_app, resolve_app_router};
 use crate::wire::{
     MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
-    header_capacity_with_floor, parse_wire_header, split_wire_borrowed, split_wire_request,
+    header_capacity_with_floor, parse_wire_header_into, split_wire_borrowed, split_wire_request,
     to_wire_bytes, write_wire_header_into_vec,
 };
 
@@ -122,24 +122,28 @@ fn detach_header(header_bytes: Bytes, body_bytes: &Bytes) -> Bytes {
 /// zero-copy URI and header values of [`path_bytes_for_owned`] /
 /// `slice_from_owner`.  Synchronous, and the parsed header and its bytes are
 /// dropped when it returns, so the dispatch future that awaits the router
-/// afterwards never carries them (`tests/dispatch_future_size.rs`).
-pub fn prepare_owned_request(input: Vec<u8>) -> Result<(Router, Request<Body>), Vec<u8>> {
+/// afterwards never carries them (`internal_tests.rs`,
+/// `dispatch_futures_do_not_carry_the_parsed_header`).
+pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
     // Ingress cap (defense-in-depth, 413) then wire split (400).  Malformed
     // input must report parse errors regardless of whether an app is
     // registered, so the split happens first and the shared
     // parse/version/resolve follows.  See [`cap_and_split`].
     let (header_bytes, body_bytes) = cap_and_split(input)?;
-    let (header, router) = parse_validate_resolve(&header_bytes)?;
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_resolve_app_into(&header_bytes, &mut header)?;
     // Content-Type defaulting (non-empty body with no explicit
     // content-type → application/json) is applied by build_split_request,
     // which detects the header during its build pass; we only signal that a
     // non-empty body should default.  Computed before `body_bytes` is moved.
     let default_json_when_absent = !body_bytes.is_empty();
-    let request = build_owned_request(
+    let connection = header.take_connection_info();
+    let request = build_owned_request_with(
         &header_bytes,
         &header,
-        Body::from(body_bytes),
+        body_from_bytes(body_bytes),
         default_json_when_absent,
+        connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
     Ok((router, request))
@@ -160,6 +164,27 @@ pub fn build_owned_request(
     body: Body,
     default_json_when_absent: bool,
 ) -> Result<Request<Body>, (u16, String)> {
+    let connection = header.connection_info();
+    build_owned_request_with(
+        header_bytes,
+        header,
+        body,
+        default_json_when_absent,
+        connection,
+    )
+}
+
+/// [`build_owned_request`] with the request's connection facts given — a
+/// caller owning the parsed header moves its principal in
+/// ([`WireRequestHeader::take_connection_info`]) instead of cloning it.
+#[inline]
+fn build_owned_request_with(
+    header_bytes: &Bytes,
+    header: &WireRequestHeader<'_>,
+    body: Body,
+    default_json_when_absent: bool,
+    connection: ConnectionInfo,
+) -> Result<Request<Body>, (u16, String)> {
     build_split_request(
         &header.method,
         &header.path,
@@ -168,8 +193,10 @@ pub fn build_owned_request(
         header.iter_str_pairs(),
         Some(header_bytes),
         body,
-        default_json_when_absent,
-        header.connection_info(),
+        // A present `Content-Type` needs no default slot: see
+        // `WireRequestHeader::has_content_type`.
+        default_json_when_absent && !header.has_content_type(),
+        connection,
     )
 }
 
@@ -190,7 +217,35 @@ pub fn build_owned_request(
 pub fn parse_validate_resolve(
     header_bytes: &[u8],
 ) -> Result<(WireRequestHeader<'_>, Router), Vec<u8>> {
-    let header = parse_wire_header(header_bytes)
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_with(header_bytes, &mut header, resolve_app_router)?;
+    Ok((header, router))
+}
+
+/// [`parse_validate_resolve`] into a caller-owned `header` (a fresh
+/// [`WireRequestHeader::default`], never moved: with its inline header slots
+/// it is about 1 KB), resolving to an [`AppRouter`], which calls a
+/// registered app without cloning its `Router`.  Used by every path that
+/// routes the request at once.
+#[inline]
+pub fn parse_validate_resolve_app_into<'a>(
+    header_bytes: &'a [u8],
+    header: &mut WireRequestHeader<'a>,
+) -> Result<AppRouter, Vec<u8>> {
+    parse_validate_with(header_bytes, header, |header| {
+        resolve_app(header).map(AppRouter::Registered)
+    })
+}
+
+/// The shared body of [`parse_validate_resolve`] /
+/// [`parse_validate_resolve_app_into`], resolving the app with `resolve`.
+#[inline]
+fn parse_validate_with<'a, T>(
+    header_bytes: &'a [u8],
+    header: &mut WireRequestHeader<'a>,
+    resolve: impl FnOnce(&WireRequestHeader<'a>) -> Result<T, Vec<u8>>,
+) -> Result<T, Vec<u8>> {
+    parse_wire_header_into(header_bytes, header)
         .map_err(|msg| error_wire(parse_error_status(&msg), &msg))?;
     // Resolved once for the prelude's two records (method, app): one span
     // handle instead of one per record.
@@ -207,10 +262,10 @@ pub fn parse_validate_resolve(
             ),
         ));
     }
-    let router = resolve_app_router(&header)?;
+    let app = resolve(header)?;
     #[cfg(feature = "tracing")]
     crate::obs::record_app(span.as_ref(), header.app.as_deref());
-    Ok((header, router))
+    Ok(app)
 }
 
 /// `431` envelope for a [`dispatch_owned`] call with more than
@@ -849,14 +904,15 @@ async fn dispatch_borrowed_to_parts(input: &[u8]) -> Result<SplitResponse, Vec<u
 /// Ingress cap → borrowed split → parse/validate/resolve → request build,
 /// synchronously, so the parsed header is gone before the router is
 /// awaited.
-fn prepare_borrowed_request(input: &[u8]) -> Result<(Router, Request<Body>), Vec<u8>> {
+fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
     // Ingress cap (defense-in-depth) — same policy as `dispatch_into_async`.
     if let Some(err) = check_ingress_cap(input.len()) {
         return Err(err);
     }
     let (header_bytes, body_bytes) =
         split_wire_borrowed(input).map_err(|msg| error_wire(400, &msg))?;
-    let (header, router) = parse_validate_resolve(header_bytes)?;
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_resolve_app_into(header_bytes, &mut header)?;
 
     // build_split_request detects Content-Type during its build pass; we
     // only signal that a non-empty body should default to JSON.
@@ -877,6 +933,7 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(Router, Request<Body>), Vec
     // Same reasoning for the header-owner argument: no owning `Bytes`, so
     // `header_value_from_owner` copies each value (ASCII via `from_str`,
     // non-ASCII through the Latin-1 mapping) exactly as before.
+    let connection = header.take_connection_info();
     let request = build_split_request(
         &header.method,
         &header.path,
@@ -885,97 +942,15 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(Router, Request<Body>), Vec
         header.iter_str_pairs(),
         None,
         body,
-        default_json_when_absent,
-        header.connection_info(),
+        // A present `Content-Type` needs no default slot: see
+        // `WireRequestHeader::has_content_type`.
+        default_json_when_absent && !header.has_content_type(),
+        connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
     Ok((router, request))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Drift tripwire for [`ENVELOPE_SERIALIZATION_FALLBACK`]: the
-    /// hand-rendered `500` JSON must stay byte-identical to what the derived
-    /// `Serialize` impl emits for the equivalent [`ResponseEnvelope`].
-    ///
-    /// Fails when a serialized field is added, removed, renamed, or reordered
-    /// on [`ResponseEnvelope`] or [`ResponseMetadata`] (`envelope.rs`) without
-    /// updating the literal in lockstep.
-    #[test]
-    fn fallback_matches_serde_serialization() {
-        let derived = serde_json::to_string(&ResponseEnvelope {
-            status: 500,
-            headers: BTreeMap::new(),
-            body: "envelope serialization failed".to_owned(),
-            metadata: ResponseMetadata::current(),
-        })
-        .expect("ResponseEnvelope serialization cannot fail");
-
-        let fallback = envelope_serialization_fallback();
-        assert_eq!(derived, fallback);
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&fallback).expect("fallback must remain valid JSON");
-        assert_eq!(parsed["status"].as_u64(), Some(500));
-        assert_eq!(parsed["headers"], serde_json::json!({}));
-        assert_eq!(
-            parsed["body"].as_str(),
-            Some("envelope serialization failed")
-        );
-        assert_eq!(
-            parsed["metadata"]["version"].as_str(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-    }
-
-    fn request_wire(header: &[u8]) -> Vec<u8> {
-        let mut wire = u32::try_from(header.len())
-            .expect("test header fits u32")
-            .to_be_bytes()
-            .to_vec();
-        wire.extend_from_slice(header);
-        wire
-    }
-
-    fn response_status(wire: &[u8]) -> u64 {
-        let header_len = u32::from_be_bytes(wire[..4].try_into().expect("wire prefix")) as usize;
-        let header: serde_json::Value =
-            serde_json::from_slice(&wire[4..4 + header_len]).expect("response header JSON");
-        header["status"].as_u64().expect("numeric response status")
-    }
-
-    #[tokio::test]
-    async fn borrowed_direct_write_surfaces_parse_and_dispatch_errors() {
-        crate::register_app_named("dispatch_unit_edges", crate::Router::new);
-        let mut out = vec![0u8; 1024];
-
-        let malformed = request_wire(br#"{"v":1,"method":}"#);
-        let DirectWriteResult::Complete(n) =
-            dispatch_into_async_borrowed(&malformed, &mut out).await
-        else {
-            panic!("malformed-input error wire must fit");
-        };
-        assert_eq!(response_status(&out[..n]), 400);
-
-        let invalid_method = request_wire(
-            br#"{"v":1,"method":"BAD METHOD","path":"/","app":"dispatch_unit_edges"}"#,
-        );
-        let DirectWriteResult::Complete(n) =
-            dispatch_into_async_borrowed(&invalid_method, &mut out).await
-        else {
-            panic!("invalid-method error wire must fit");
-        };
-        assert_eq!(response_status(&out[..n]), 405);
-    }
-
-    #[test]
-    fn assembled_wire_copy_reports_exact_overflow() {
-        let mut out = [0u8; 2];
-        assert_eq!(
-            write_wire_into(&mut out, b"three"),
-            DirectWriteResult::Overflow(5)
-        );
-    }
-}
+#[path = "dispatch_tests.rs"]
+mod tests;

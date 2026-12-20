@@ -202,19 +202,30 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
 }
 
 /// The wire dispatch futures do not carry the parsed `WireRequestHeader`
-/// (inline header slots, principal vectors, `Cow`s), the header `Bytes` or
-/// the borrowed request-line / header iterators across the router await:
-/// the request is built synchronously first.  Measured on x86_64 with all
-/// features (before → after): `dispatch_from_bytes_async` 2832 → 2032,
-/// `dispatch_into_async` 2944 → 2144, `dispatch_into_async_borrowed`
-/// 2760 → 2088, `dispatch_streaming_async` 2816 → 2016,
-/// `dispatch_streaming_with_header_async` 2576 → 1776,
-/// `dispatch_bidirectional_streaming` 3040 → 2640 bytes.  Each bound sits
-/// between the two (room for dependency growth, below a regression).  The
+/// (inline header slots, principal, borrowed `Cow`s), the header `Bytes`,
+/// the borrowed request-line / header iterators, or a router + request pair
+/// across the router await: the request is built and routed synchronously
+/// first, and only axum's route future is held (in a plain struct, not an
+/// `async` block that would keep a second copy).  Measured on x86_64
+/// Windows, all features (= `tracing`) / default features, in bytes:
+/// `dispatch_from_bytes_async` 1296 / 568, `dispatch_into_async` 1760 / 792,
+/// `dispatch_into_async_borrowed` 1720 / 776, `dispatch_streaming_async`
+/// 1424 / 648, `dispatch_streaming_with_header_async` 1072 / 456,
+/// `dispatch_bidirectional_streaming` 1936 / 928 (all features before the
+/// per-thread router and the plain route future: 2032, 2144, 2088, 2016,
+/// 1776, 2640).  Each bound leaves ~10% room for dependency growth.  The
 /// futures are only constructed, never polled.
 #[test]
 fn dispatch_futures_do_not_carry_the_parsed_header() {
     use std::ops::ControlFlow;
+    // `(tracing, default)`: the `tracing` span wrapper roughly doubles a future.
+    let bound = |tracing: usize, default: usize| {
+        if cfg!(feature = "tracing") {
+            tracing
+        } else {
+            default
+        }
+    };
 
     let mut out = [0u8; 1024];
     let borrowed = [0u8; 8];
@@ -222,12 +233,12 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
         (
             "dispatch_from_bytes_async",
             size_of_val(&crate::dispatch_from_bytes_async(Vec::new())),
-            2432,
+            bound(1424, 624),
         ),
         (
             "dispatch_into_async",
             size_of_val(&crate::dispatch_into_async(Vec::new(), &mut out)),
-            2544,
+            bound(1936, 872),
         ),
         (
             "dispatch_into_async_borrowed",
@@ -235,7 +246,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 &borrowed,
                 &mut [0u8; 1024],
             )),
-            2488,
+            bound(1888, 856),
         ),
         (
             "dispatch_streaming_async",
@@ -243,7 +254,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 Vec::new(),
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            2416,
+            bound(1568, 712),
         ),
         (
             "dispatch_streaming_with_header_async",
@@ -252,7 +263,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 |_: &[u8]| {},
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            2176,
+            bound(1184, 504),
         ),
         (
             "dispatch_bidirectional_streaming",
@@ -261,7 +272,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 || crate::RequestChunk::End,
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            2840,
+            bound(2128, 1024),
         ),
     ];
     for (name, size, bound) in sizes {

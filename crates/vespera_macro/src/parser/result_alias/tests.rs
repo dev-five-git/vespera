@@ -753,9 +753,11 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     for _ in 0..3 {
         assert_eq!(expand_in(), "-> Result < Json < u8 > , AppError >");
     }
-    // One scan for `ApiResult`, one for the nested `AppError` error position: the
-    // body's prelude two-argument `Result` is std's, never a crate-wide lookup.
-    assert_eq!(scans() - before, 2);
+    // One scan for `ApiResult`. The nested `AppError` error position is no
+    // `type` / rename target anywhere (`names`), so it is never looked up, and
+    // the body's prelude two-argument `Result` is std's, never a crate-wide
+    // lookup.
+    assert_eq!(scans() - before, 1);
 
     std::fs::write(
         src.join("error.rs"),
@@ -763,7 +765,7 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     )
     .unwrap();
     assert_eq!(expand_in(), "-> Result < Json < u8 > , ChangedError >");
-    assert_eq!(scans() - before, 4);
+    assert_eq!(scans() - before, 2);
 
     std::fs::write(
         src.join("other.rs"),
@@ -772,7 +774,7 @@ fn crate_wide_scan_is_memoised_until_src_changes() {
     .unwrap();
     // Two different definitions: ambiguous, left unexpanded.
     assert_eq!(expand_in(), "-> ApiResult < u8 >");
-    assert_eq!(scans() - before, 5);
+    assert_eq!(scans() - before, 3);
 }
 
 #[test]
@@ -971,7 +973,7 @@ fn use_site_argument_resolves_in_the_handler_scope_not_the_body_scope() {
 #[test]
 fn unresolved_chain_names_no_declared_struct() {
     let scope = Scope {
-        file: Cow::Owned(syn::parse_str("struct R;").unwrap()),
+        file: FileRef::Shared(Rc::new(syn::parse_str("struct R;").unwrap())),
         module: Vec::new(),
         path: None,
     };
