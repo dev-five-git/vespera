@@ -134,13 +134,18 @@ mod tests {
         assert!(top.nominal.contains("S") && !top.nominal.contains("Hidden"));
         assert!(top.mods.contains("m") && top.mods.contains("empty"));
         assert!(top.aliases.contains("T"));
-        let syn::Item::Mod(syn::ItemMod {
-            content: Some((_, inner)),
-            ..
-        }) = &file.items[3]
-        else {
-            panic!("inline module");
-        };
+        let inner = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Mod(syn::ItemMod {
+                    ident,
+                    content: Some((_, inner)),
+                    ..
+                }) if ident == "m" => Some(inner),
+                _ => None,
+            })
+            .expect("inline module");
         assert!(names(inner).expect("inline list").aliases.contains("Inner"));
         assert!(names(&other.items).is_none(), "unregistered");
         set_open(false);
