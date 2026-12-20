@@ -162,8 +162,8 @@ mod tests {
                     assert_eq!(get_manifest_dir().as_deref(), temp.path().to_str());
                     assert_eq!((metadata_call_count(), read_attempt_count()), (0, 0));
                     assert!(get_file_content(&unread).is_some());
-                    // Its fingerprint came with the listing: only the read is new.
-                    assert_eq!((metadata_call_count(), read_attempt_count()), (0, 1));
+                    // Listing it read no fingerprint: the stat and the read are new.
+                    assert_eq!((metadata_call_count(), read_attempt_count()), (1, 1));
                 })
                 .join()
                 .unwrap();

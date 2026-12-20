@@ -134,10 +134,6 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
 /// otherwise — and compares it with the value read, by equality (no hash
 /// collision can serve a stale result). The other files `compute` read stay
 /// inputs of the derived value itself, revalidated by that lookup.
-#[allow(
-    dead_code,
-    reason = "early cut-off API, adopted by parser::result_alias (PR #910)"
-)]
 pub fn derived_cutoff<T: PartialEq + 'static>(
     path: &Path,
     compute: fn(&str) -> T,

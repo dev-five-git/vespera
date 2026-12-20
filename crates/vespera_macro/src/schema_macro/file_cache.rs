@@ -82,10 +82,6 @@ mod derived;
 mod lookups;
 #[cfg(test)]
 pub use derived::derived_computes;
-#[allow(
-    unused_imports,
-    reason = "early cut-off API, adopted by parser::result_alias (PR #910)"
-)]
 pub use derived::derived_cutoff;
 pub use derived::{ForceHold, canonicalize_cached, derived, force_fallback, with_fallback_parse};
 /// Process-global profiling counters (`VESPERA_PROFILE=1`).
@@ -515,39 +511,23 @@ fn parse_file_cached(cache: &mut FileCache, path: &Path) -> Option<syn::File> {
     syn::parse_file(&content).ok()
 }
 
-/// Walk every `.rs` file under `dir` and produce a content-stable
-/// fingerprint of `(sorted path, mtime)` pairs.
+/// Walk every `.rs` file under `dir` and fingerprint the sorted PATHS.
 ///
-/// The fingerprint is a `DefaultHasher` (SipHash) digest computed in
-/// path-sorted order so it is determinstic and stable across runs.  It
-/// changes iff a `.rs` file under `dir` is added, removed, or modified
-/// in a way that perturbs its mtime — which is exactly the trigger we
-/// need to invalidate the cached file list and the dependent struct
-/// identifier index.
-///
-/// Fingerprint lookups reuse the per-epoch [`get_fingerprint_cached`] so this
-/// is effectively one `fs::metadata` per file per epoch, and zero subsequent
-/// `fs::metadata` calls for the same path within the same epoch.
-fn walk_and_fingerprint(cache: &mut FileCache, dir: &Path) -> (Vec<PathBuf>, u64) {
+/// The fingerprint is a `DefaultHasher` (SipHash) digest in path-sorted order,
+/// deterministic across runs. It changes iff a `.rs` file under `dir` is added,
+/// removed or renamed: a listing dependency is the set of files, never their
+/// content. A computation that reads a listed file records that file's own
+/// fingerprint (and the crate group records every file's), so an edit still
+/// invalidates what read the file, while one that only listed it (or read a
+/// value derived from it with early cut-off) survives. No `fs::metadata` per
+/// listed file.
+fn walk_and_fingerprint(dir: &Path) -> (Vec<PathBuf>, u64) {
     let mut files = Vec::new();
     collect_rs_files_recursive(dir, &mut files);
     files.sort();
 
     let mut hasher = DefaultHasher::new();
-    for path in &files {
-        path.hash(&mut hasher);
-        if let Some(fp) = get_fingerprint_cached(cache, path) {
-            if let Ok(duration) = fp.mtime.duration_since(std::time::UNIX_EPOCH) {
-                duration.as_secs().hash(&mut hasher);
-                duration.subsec_nanos().hash(&mut hasher);
-            }
-            // Fold the byte length in too: a size-changing,
-            // timestamp-preserving edit now perturbs the directory fingerprint
-            // (and thus invalidates the file list + struct index), matching the
-            // per-file `FileFingerprint` invalidation.
-            fp.len.hash(&mut hasher);
-        }
-    }
+    files.hash(&mut hasher);
     (files, hasher.finish())
 }
 
@@ -587,7 +567,7 @@ fn ensure_file_list_untracked(cache: &mut FileCache, src_dir: &Path) -> Arc<[Pat
         return Arc::clone(&entry.files);
     }
 
-    let (files_vec, fp) = walk_and_fingerprint(cache, src_dir);
+    let (files_vec, fp) = walk_and_fingerprint(src_dir);
 
     if let Some(entry) = cache.file_lists.get_mut(src_dir)
         && entry.fingerprint == fp
