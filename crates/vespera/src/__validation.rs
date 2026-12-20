@@ -250,7 +250,9 @@ fn inward_f32(value: f32, bound: f64, lower: bool) -> f32 {
 /// Whether the shortest decimal of `value` (its `Display`) parses back to
 /// `bound`.  Formatted into a stack buffer: an `f32`'s `Display` (never in
 /// exponent form) is at most 48 bytes (`-0.` + 45 digits for the smallest
-/// subnormal), so the `format!` fallback never runs in practice.
+/// subnormal), so the 64-byte buffer always holds it.  Were it ever to
+/// overflow, the answer is `false`: the value is then nudged inward, the
+/// stricter side.
 fn shortest_decimal_is(value: f32, bound: f64) -> bool {
     struct StackBuf {
         buf: [u8; 64],
@@ -271,12 +273,9 @@ fn shortest_decimal_is(value: f32, bound: f64) -> bool {
         buf: [0; 64],
         len: 0,
     };
-    if std::fmt::Write::write_fmt(&mut out, format_args!("{value}")).is_ok() {
-        // Only whole `&str`s were copied in, so the prefix is valid UTF-8.
-        std::str::from_utf8(&out.buf[..out.len]).map(str::parse::<f64>) == Ok(Ok(bound))
-    } else {
-        format!("{value}").parse::<f64>() == Ok(bound)
-    }
+    // Only whole `&str`s are copied in, so the prefix is valid UTF-8.
+    std::fmt::Write::write_fmt(&mut out, format_args!("{value}")).is_ok()
+        && std::str::from_utf8(&out.buf[..out.len]).map(str::parse::<f64>) == Ok(Ok(bound))
 }
 
 impl RangeBound for f32 {

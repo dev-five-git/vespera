@@ -710,9 +710,8 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
             }
             impl std::fmt::Write for Cut<'_, '_> {
                 fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                    if self.truncated {
-                        return Ok(());
-                    }
+                    // Once cut, `left` is 0: the first character of any later
+                    // piece meets `seen == left` and writes an empty prefix.
                     let mut seen = 0;
                     for (byte_idx, _) in s.char_indices() {
                         if seen == self.left {

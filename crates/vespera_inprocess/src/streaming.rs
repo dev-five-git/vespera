@@ -391,21 +391,6 @@ where
     StreamOutcome::Complete
 }
 
-/// [`pre_header_error`] for a failure given as a status and message.
-fn reject<H, F>(
-    delivery: Delivery,
-    on_header: &mut H,
-    on_chunk: &mut F,
-    status: u16,
-    msg: &str,
-) -> StreamOutcome
-where
-    H: FnMut(&[u8]),
-    F: FnMut(&[u8]) -> ControlFlow<()>,
-{
-    pre_header_error(delivery, on_header, on_chunk, &error_wire(status, msg))
-}
-
 /// Post-header body tail shared by every header-first streaming path and
 /// [`crate::PendingDirectResponse::stream`]: frame-by-frame delivery with
 /// ready-frame coalescing and (with `flush_hints`) an empty-chunk flush hint
@@ -792,6 +777,80 @@ where
     })
 }
 
+/// What [`prepare_bidirectional`] hands the dispatch: the router, the built
+/// request (or its `405` / `400`) and the state the request body shares with
+/// the response tail.
+struct BidiPrepared {
+    router: axum::Router,
+    built: Result<axum::extract::Request<Body>, (u16, String)>,
+    deadline: Deadline,
+    max_request_body: usize,
+    limit_exceeded: Arc<AtomicBool>,
+    producer_handle: RequestProducerHandle,
+    inline: Arc<InlineState>,
+}
+
+/// Synchronous bidirectional prelude: split → header-only check →
+/// parse/validate/resolve → request build.  The parsed header and its bytes
+/// are dropped when it returns, so the dispatch future that awaits the router
+/// never carries them.  `Err` is the complete pre-commit error wire.
+fn prepare_bidirectional<P>(input_header: Vec<u8>, pull_chunk: P) -> Result<BidiPrepared, Vec<u8>>
+where
+    P: FnMut() -> RequestChunk + Send + 'static,
+{
+    let (header_bytes, body_tail) =
+        split_wire_request(input_header).map_err(|msg| error_wire(400, &msg))?;
+    // `input_header` MUST be header-only on the bidirectional path — the
+    // request body arrives via `pull_chunk`.  A non-empty tail means the
+    // caller mis-built the frame; reject it (400) instead of silently
+    // retaining (then discarding) a full body allocation, which would also
+    // violate the advertised O(chunk) memory contract.
+    if !body_tail.is_empty() {
+        return Err(error_wire(
+            400,
+            "bidirectional streaming input_header must be header-only \
+             (no trailing body bytes); send the request body via pull_chunk",
+        ));
+    }
+    let (header, router) = parse_validate_resolve(&header_bytes)?;
+
+    let deadline = Deadline::start();
+    let max_request_body = crate::config::max_streaming_request_bytes();
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
+    // Small-body fast path (`streaming/inline_pull.rs`): until the handler
+    // returns, pulls may run on a `block_on` caller thread — never with a
+    // deadline, which an inline blocking read could not honour.
+    let inline = InlineState::new(!deadline.is_armed());
+    let body = Body::new(ChannelBody::new(
+        pull_chunk,
+        Arc::clone(&producer_handle),
+        max_request_body,
+        Arc::clone(&limit_exceeded),
+        Arc::clone(&inline),
+    ));
+
+    // Content-Type parity with the buffered / direct / response-streaming
+    // paths: a request body with no explicit Content-Type defaults to
+    // `application/json` (see `build_axum_request_inner` for the CSRF
+    // implication).  The streamed body's emptiness is unknowable up front,
+    // so default unless the headers declare it empty (`Content-Length: 0`),
+    // like the buffered paths never default an empty body.
+    let default_json_when_absent = !crate::internal::declares_empty_body(header.iter_str_pairs());
+    // Owned wire path: zero-copy URI + header values, as in the
+    // response-streaming sibling.
+    let built = build_owned_request(&header_bytes, &header, body, default_json_when_absent);
+    Ok(BidiPrepared {
+        router,
+        built,
+        deadline,
+        max_request_body,
+        limit_exceeded,
+        producer_handle,
+        inline,
+    })
+}
+
 async fn bidirectional_streaming_body<P, F, H, C>(
     input_header: Vec<u8>,
     pull_chunk: P,
@@ -806,72 +865,17 @@ where
     H: FnMut(&[u8]),
     C: FnOnce(),
 {
-    // Everything that needs the parsed header runs in this block, which ends
-    // with the request built: the header and its bytes are dropped before
-    // the router is awaited, so the dispatch future does not carry them.
-    let (router, built, mut deadline, max_request_body, limit_exceeded, producer_handle, inline) = {
-        let (header_bytes, body_tail) = match split_wire_request(input_header) {
-            Ok(parts) => parts,
-            Err(msg) => return reject(delivery, &mut on_header, &mut on_chunk, 400, &msg),
-        };
-        // `input_header` MUST be header-only on the bidirectional path — the
-        // request body arrives via `pull_chunk`.  A non-empty tail means the
-        // caller mis-built the frame; reject it (400) instead of silently
-        // retaining (then discarding) a full body allocation, which would also
-        // violate the advertised O(chunk) memory contract.
-        if !body_tail.is_empty() {
-            return pre_header_error(
-                delivery,
-                &mut on_header,
-                &mut on_chunk,
-                &error_wire(
-                    400,
-                    "bidirectional streaming input_header must be header-only \
-                     (no trailing body bytes); send the request body via pull_chunk",
-                ),
-            );
-        }
-        let (header, router) = match parse_validate_resolve(&header_bytes) {
-            Ok(parts) => parts,
-            Err(wire) => return pre_header_error(delivery, &mut on_header, &mut on_chunk, &wire),
-        };
-
-        let deadline = Deadline::start();
-        let max_request_body = crate::config::max_streaming_request_bytes();
-        let limit_exceeded = Arc::new(AtomicBool::new(false));
-        let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
-        // Small-body fast path (`streaming/inline_pull.rs`): until the handler
-        // returns, pulls may run on a `block_on` caller thread — never with a
-        // deadline, which an inline blocking read could not honour.
-        let inline = InlineState::new(!deadline.is_armed());
-        let body = Body::new(ChannelBody::new(
-            pull_chunk,
-            Arc::clone(&producer_handle),
-            max_request_body,
-            Arc::clone(&limit_exceeded),
-            Arc::clone(&inline),
-        ));
-
-        // Content-Type parity with the buffered / direct / response-streaming
-        // paths: a request body with no explicit Content-Type defaults to
-        // `application/json` (see `build_axum_request_inner` for the CSRF
-        // implication).  The streamed body's emptiness is unknowable up front,
-        // so default unless the headers declare it empty (`Content-Length: 0`),
-        // like the buffered paths never default an empty body.
-        let default_json_when_absent =
-            !crate::internal::declares_empty_body(header.iter_str_pairs());
-        // Owned wire path: zero-copy URI + header values, as in the
-        // response-streaming sibling.
-        let built = build_owned_request(&header_bytes, &header, body, default_json_when_absent);
-        (
-            router,
-            built,
-            deadline,
-            max_request_body,
-            limit_exceeded,
-            producer_handle,
-            inline,
-        )
+    let BidiPrepared {
+        router,
+        built,
+        mut deadline,
+        max_request_body,
+        limit_exceeded,
+        producer_handle,
+        inline,
+    } = match prepare_bidirectional(input_header, pull_chunk) {
+        Ok(prepared) => prepared,
+        Err(wire) => return pre_header_error(delivery, &mut on_header, &mut on_chunk, &wire),
     };
     // RAII guard: closes the request source iff the producer was started, on
     // EVERY exit path — including a panic unwinding out of the handler or out
