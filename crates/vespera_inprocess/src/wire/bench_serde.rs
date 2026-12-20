@@ -26,8 +26,8 @@ use crate::envelope::ResponseMetadata;
 
 use super::header_write::{JsonSink, SliceSink};
 use super::{
-    CowPairs, MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, STACK_CAP, TOO_MANY_HEADERS_MSG,
-    ValidationErrorItem, WIRE_VERSION, WirePrincipal, WireRequestHeader, parse_wire_header,
+    HeaderPairs, MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, STACK_CAP, TOO_MANY_HEADERS_MSG,
+    ValidationErrorItem, WIRE_VERSION, WireRequestHeader, parse_wire_header,
     write_wire_header_into_slice,
 };
 
@@ -67,31 +67,37 @@ impl<'de> serde::Deserialize<'de> for BorrowableCow<'de> {
     }
 }
 
-/// Deserialize a JSON object into a flat `Vec` of `(name, value)`
-/// pairs whose strings borrow from the input where possible — one
-/// `Vec` allocation instead of `HashMap` buckets + per-key hashing.
-/// Rejects more than [`MAX_REQUEST_HEADERS`] pairs like the hand parser's
-/// `read_headers`.  Bench-only (feeds the serde A/B twin).
+/// Deserialize a JSON object into a flat list of `(name, value)` pairs
+/// whose strings borrow from the input where possible — the production
+/// [`HeaderPairs`] (inline first) instead of `HashMap` buckets + per-key
+/// hashing.  Rejects more than [`MAX_REQUEST_HEADERS`] pairs like the hand
+/// parser's `read_headers`.  Bench-only (feeds the serde A/B twin).
 pub(super) fn de_cow_pairs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<CowPairs<'de>, D::Error> {
+) -> Result<HeaderPairs<'de>, D::Error> {
     de_cow_pairs_capped(deserializer, MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG)
 }
 
-/// [`de_cow_pairs`] with an explicit entry cap and over-cap message, so
-/// the twin rejects exactly the documents the hand parser rejects for size
-/// (request headers and principal attributes carry separate caps).
-fn de_cow_pairs_capped<'de, D: serde::Deserializer<'de>>(
+/// [`de_cow_pairs`] into any pair collection `C`, with an explicit entry cap
+/// and over-cap message, so the twin rejects exactly the documents the hand
+/// parser rejects for size (request headers and principal attributes carry
+/// separate caps).
+fn de_cow_pairs_capped<'de, D, C>(
     deserializer: D,
     cap: usize,
     too_many: &'static str,
-) -> Result<CowPairs<'de>, D::Error> {
-    struct V {
+) -> Result<C, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    C: Default + Extend<(Cow<'de, str>, Cow<'de, str>)>,
+{
+    struct V<C> {
         cap: usize,
         too_many: &'static str,
+        out: std::marker::PhantomData<C>,
     }
-    impl<'de> serde::de::Visitor<'de> for V {
-        type Value = CowPairs<'de>;
+    impl<'de, C: Default + Extend<(Cow<'de, str>, Cow<'de, str>)>> serde::de::Visitor<'de> for V<C> {
+        type Value = C;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a map of strings")
@@ -101,19 +107,25 @@ fn de_cow_pairs_capped<'de, D: serde::Deserializer<'de>>(
             self,
             mut access: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(access.size_hint().unwrap_or(0));
+            let mut out = C::default();
+            let mut len = 0usize;
             while let Some((k, v)) =
                 access.next_entry::<BorrowableCow<'de>, BorrowableCow<'de>>()?
             {
-                if out.len() == self.cap {
+                if len == self.cap {
                     return Err(serde::de::Error::custom(self.too_many));
                 }
-                out.push((k.0, v.0));
+                out.extend(std::iter::once((k.0, v.0)));
+                len += 1;
             }
             Ok(out)
         }
     }
-    deserializer.deserialize_map(V { cap, too_many })
+    deserializer.deserialize_map(V {
+        cap,
+        too_many,
+        out: std::marker::PhantomData,
+    })
 }
 
 /// Deserialize an `Option<Cow>` that borrows from the input where
@@ -153,21 +165,21 @@ pub(super) fn de_opt_cow<'de, D: serde::Deserializer<'de>>(
 /// (a derived struct would also accept the sequence form).  Bench-only.
 pub(super) fn de_opt_principal<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<WirePrincipal<'de>>, D::Error> {
+) -> Result<Option<crate::Principal>, D::Error> {
     // serde_json's `deserialize_option` answers `null` itself and hands
     // anything else to `deserialize_map` below, so the error path always
     // reports the object visitor's `expecting`.
-    Option::<PrincipalObject<'de>>::deserialize(deserializer).map(|p| p.map(|p| p.0))
+    Option::<PrincipalObject>::deserialize(deserializer).map(|p| p.map(|p| p.0))
 }
 
-/// `WirePrincipal` newtype carrying the map-only `Deserialize` impl.
-struct PrincipalObject<'a>(WirePrincipal<'a>);
+/// [`crate::Principal`] newtype carrying the map-only `Deserialize` impl.
+struct PrincipalObject(crate::Principal);
 
-impl<'de> serde::Deserialize<'de> for PrincipalObject<'de> {
+impl<'de> serde::Deserialize<'de> for PrincipalObject {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
-            type Value = PrincipalObject<'de>;
+            type Value = PrincipalObject;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a principal object")
@@ -200,10 +212,21 @@ impl<'de> serde::Deserialize<'de> for PrincipalObject<'de> {
                         }
                     }
                 }
-                Ok(PrincipalObject(WirePrincipal {
-                    name: name.ok_or_else(|| A::Error::missing_field("name"))?,
-                    authorities: authorities.unwrap_or_default(),
-                    attributes: attributes.unwrap_or_default(),
+                // The twin borrows while it reads, then converts once.
+                Ok(PrincipalObject(crate::Principal {
+                    name: name
+                        .ok_or_else(|| A::Error::missing_field("name"))?
+                        .into_owned(),
+                    authorities: authorities
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Cow::into_owned)
+                        .collect(),
+                    attributes: attributes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect(),
                 }))
             }
         }
@@ -214,6 +237,10 @@ impl<'de> serde::Deserialize<'de> for PrincipalObject<'de> {
 /// Principal `attributes`: [`de_cow_pairs`] capped at
 /// [`MAX_PRINCIPAL_ENTRIES`], as a `Deserialize` type (for `next_value`).
 struct CowMap<'a>(CowPairs<'a>);
+
+/// Flat list of borrowed `(key, value)` pairs (the twin's principal
+/// attributes before conversion).
+type CowPairs<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
 
 impl<'de> serde::Deserialize<'de> for CowMap<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -468,7 +495,7 @@ fn header_field_len_sum(header: &WireRequestHeader<'_>) -> usize {
     }
     if let Some(principal) = &header.principal {
         acc += principal.name.len();
-        acc += principal.authorities.iter().map(|a| a.len()).sum::<usize>();
+        acc += principal.authorities.iter().map(String::len).sum::<usize>();
         for (key, value) in &principal.attributes {
             acc += key.len() + value.len();
         }
@@ -527,7 +554,7 @@ mod tests {
         let header = br#"{"v":1,"method":"GET","path":"/p","headers":{"a":"b","a":"c"},"principal":{"name":"n","attributes":{"k":"v"}}}"#;
         let hand = bench_parse_hand_repr(header).expect("hand accepts");
         assert_eq!(Some(&hand), bench_parse_serde_repr(header).as_ref());
-        for needle in ["\"/p\"", "\"a\", \"c\"", "\"k\", \"v\""] {
+        for needle in ["\"/p\"", "\"a\", \"c\"", "\"k\": \"v\""] {
             assert!(hand.contains(needle), "{needle} missing in {hand}");
         }
         let swapped = br#"{"v":1,"method":"GET","path":"/q"}"#;

@@ -21,24 +21,37 @@ impl DocsPage {
     }
 }
 
+/// A `GET` route serving the document `build` returns (built once per
+/// process) as `content_type` through `vespera::__docs::CachedDocument`, which
+/// adds a strong `ETag` and answers a matching `If-None-Match` with `304`.
+fn cached_document_route(
+    url: &str,
+    content_type: &str,
+    build: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let method_path = http_method_to_token_stream(HttpMethod::Get);
+    quote!(
+        .route(#url, #method_path(|__vespera_request: vespera::axum::extract::Request| async move {
+            static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+            DOCUMENT.respond(&__vespera_request, #content_type, || (#build).into())
+        }))
+    )
+}
+
 /// Generate a documentation route handler (Swagger UI or ReDoc).
 ///
-/// The page is rendered once per process (`OnceLock`) from `spec_expr`,
-/// which is either the compile-time spec constant or the runtime-merged spec.
+/// The page is rendered once per process from `spec_expr`, which is either
+/// the compile-time spec constant or the runtime-merged spec.
 pub(super) fn generate_docs_route_tokens(
     url: &str,
     page: DocsPage,
     spec_expr: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let method_path = http_method_to_token_stream(HttpMethod::Get);
     let renderer = page.renderer();
-
-    quote!(
-        .route(#url, #method_path(|| async {
-            static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let html = HTML.get_or_init(|| #renderer(#spec_expr));
-            vespera::axum::response::Html(html.as_str())
-        }))
+    cached_document_route(
+        url,
+        "text/html; charset=utf-8",
+        &quote!(#renderer(#spec_expr)),
     )
 }
 
@@ -48,17 +61,5 @@ pub(super) fn generate_spec_route_tokens(
     url: &str,
     spec_expr: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let method_path = http_method_to_token_stream(HttpMethod::Get);
-
-    quote!(
-        .route(#url, #method_path(|| async {
-            (
-                [(
-                    vespera::axum::http::header::CONTENT_TYPE,
-                    vespera::axum::http::HeaderValue::from_static("application/json"),
-                )],
-                #spec_expr,
-            )
-        }))
-    )
+    cached_document_route(url, "application/json", spec_expr)
 }

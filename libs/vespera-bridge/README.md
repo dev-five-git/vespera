@@ -1205,7 +1205,7 @@ try (InputStream upload = Files.newInputStream(Path.of("huge.mp4"));
 }
 ```
 
-Memory characteristics: **roughly a 256 KiB chunk buffer + a 16-slot
+Memory characteristics: **roughly a 256 KiB chunk buffer + a 4-slot
 mpsc channel buffer** in Rust (both configurable, see below), plus
 normal JVM `byte[]` chunks. A 1 GiB upload paired with a 1 GiB
 download runs in low-single-digit MiB resident memory on each side.
@@ -1225,7 +1225,7 @@ runs. Configuration precedence (first hit wins, then cached):
 | Setting | System property | Env var (fallback) | Default | Range |
 |---|---|---|---|---|
 | Chunk buffer size | `vespera.streaming.chunkBytes` | `VESPERA_STREAMING_CHUNK_BYTES` | 256 KiB | 4 KiB – 8 MiB |
-| Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 16 | 1 – 1024 |
+| Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 4 | 1 – 1024 |
 | Tokio worker threads | `vespera.runtime.workerThreads` | `VESPERA_RUNTIME_WORKERS` | logical CPUs | 1 – 1024 |
 | Concurrent upload producers (bidirectional streaming; further uploads wait for a slot) | `vespera.streaming.maxRequestProducers` | `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | `0` = unlimited |
 
@@ -1429,6 +1429,25 @@ strip = "debuginfo"
 ```
 
 **Do not set `panic = "abort"`** in the profile that builds the cdylib. A handler panic is normally caught at the JNI boundary (`catch_unwind`) and answered as a `500` with `"panicked":"true"` metadata; with `panic = "abort"` there is no unwinding, so `catch_unwind` cannot run and any panic in a handler, extractor or middleware aborts the whole host process, the JVM included. The same applies to the C ABI (`ffi_app!`).
+
+### mimalloc tuning (untested guidance)
+
+> **Untested guidance.** Nothing below is measured or exercised by vespera's CI; it lists knobs the bundled allocator already reads, for you to evaluate on your own workload.
+
+With the default `mimalloc` feature (and `jni`), the cdylib's Rust allocations go through mimalloc (`libmimalloc-sys` 0.1.49 builds mimalloc **v3.3.2** unless its `v2` feature is enabled; the JVM heap is unaffected). mimalloc reads `MIMALLOC_<OPTION>` environment variables of the process once, at its first allocation, so they must be set in the JVM's environment before it starts (not as `-D` system properties). Knobs that may matter next to a JVM:
+
+| Variable | Default (v3) | Effect |
+|---|---|---|
+| `MIMALLOC_PURGE_DELAY` | `1000` (ms) | how long freed memory stays committed before it is returned to the OS; lower trades CPU for a smaller RSS between bursts (`0` = purge at once, `-1` = never) |
+| `MIMALLOC_PURGE_DECOMMITS` | `1` | purge by decommitting (`MADV_DONTNEED` on Linux) instead of resetting |
+| `MIMALLOC_ARENA_EAGER_COMMIT` | `2` (only on overcommitting OSes, i.e. Linux) | commit whole arenas up front |
+| `MIMALLOC_ARENA_RESERVE` | 1 GiB on 64-bit | address space reserved per arena (virtual, not RSS) |
+| `MIMALLOC_RESERVE_OS_MEMORY` | `0` | reserve this much OS memory at start (`512MiB` style sizes) |
+| `MIMALLOC_ALLOW_LARGE_OS_PAGES` | `0` | use large (2 MiB) OS pages |
+| `MIMALLOC_USE_NUMA_NODES` | `0` (all) | use at most N NUMA nodes |
+| `MIMALLOC_SHOW_STATS` / `MIMALLOC_VERBOSE` / `MIMALLOC_SHOW_ERRORS` | `0` | print statistics at exit / diagnostics / errors to stderr |
+
+See the mimalloc documentation (`docs/environment` in its repository) for the full list; option names and defaults differ between v2 and v3.
 
 ## Native library loading
 

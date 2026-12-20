@@ -60,3 +60,37 @@ async fn docs_pages_embed_the_escaped_spec_and_pinned_assets() {
         assert_eq!(html.matches("</script>").count(), script_elements, "{path}");
     }
 }
+
+/// Every generated docs route (spec, Swagger UI, ReDoc) carries a strong
+/// `ETag`; a re-fetch naming it gets `304` with no body, any other tag the
+/// full document again.
+#[tokio::test]
+async fn docs_routes_revalidate_with_etag() {
+    use vespera::axum::http::{
+        StatusCode,
+        header::{ETAG, IF_NONE_MATCH},
+    };
+
+    let server = TestServer::new(create_app().await);
+    for path in ["/openapi.json", "/docs", "/redoc"] {
+        let first = server.get(path).await;
+        first.assert_status_ok();
+        let tag = first.headers()[ETAG].to_str().unwrap().to_owned();
+        assert!(
+            tag.starts_with('"') && !tag.starts_with("W/"),
+            "{path}: {tag}"
+        );
+
+        let cached = server.get(path).add_header(IF_NONE_MATCH, &tag).await;
+        cached.assert_status(StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers()[ETAG], tag.as_str());
+        assert!(cached.text().is_empty(), "{path}: 304 has no body");
+
+        let stale = server
+            .get(path)
+            .add_header(IF_NONE_MATCH, "\"stale\"")
+            .await;
+        stale.assert_status_ok();
+        assert_eq!(stale.text(), first.text());
+    }
+}

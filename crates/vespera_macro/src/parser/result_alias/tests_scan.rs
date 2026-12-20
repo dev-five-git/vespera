@@ -243,8 +243,9 @@ fn parse_memo_parses_each_file_once_within_its_scope() {
     let missing = dir.path().join("missing.rs");
     std::fs::write(&file, "pub type Api = u8;\nfn f() -> u8 { 1 }\n").unwrap();
     file_cache::bump_epoch();
-    let tokens = |parsed: Option<syn::File>| parsed.map(|file| quote::quote!(#file).to_string());
-    let expected = tokens(file_cache::get_shallow_parsed_file(&file));
+    let tokens =
+        |parsed: Option<Rc<syn::File>>| parsed.map(|file| quote::quote!(#file).to_string());
+    let expected = tokens(file_cache::get_shallow_parsed_file(&file).map(Rc::new));
     assert!(expected.is_some());
 
     let tracked = with_parse_memo(|| {
