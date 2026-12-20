@@ -61,6 +61,8 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         REALLOCS.fetch_add(1, Ordering::Relaxed);
+        // A grow requests its extra bytes; a shrink requests none.
+        BYTES.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -97,6 +99,26 @@ async fn validate_fail() -> axum::response::Response {
         .into_response()
 }
 
+/// A 1 KiB JSON response (a static body: the bytes are not allocated per
+/// request, so the case measures the dispatch, not the handler).
+async fn json_1k() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    static BODY: [u8; 1024] = {
+        let mut body = [b' '; 1024];
+        body[0] = b'"';
+        body[1023] = b'"';
+        body
+    };
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        &BODY[..],
+    )
+        .into_response()
+}
+
 fn install() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -105,6 +127,7 @@ fn install() {
                 .route("/ping", get(ping))
                 .route("/echo", post(echo))
                 .route("/validate", post(validate_fail))
+                .route("/json1k", get(json_1k))
         });
     });
 }
@@ -214,6 +237,9 @@ const HEADERS_16: &[(&str, &str)] = &[
     ("dnt", "1"),
 ];
 
+/// The first 12 of [`HEADERS_16`], `content-type` included.
+const HEADERS_12: &[(&str, &str)] = HEADERS_16.split_at(12).0;
+
 #[test]
 fn allocation_budgets() {
     install();
@@ -294,112 +320,129 @@ fn allocation_budgets() {
         let _ = dispatch_from_bytes(wire_validate.clone(), &rt);
     });
 
-    // (label, sample, budget). The gate metric is total per-op allocation
-    // OPS (`alloc` + `realloc` calls) — the deterministic, noise-free
-    // figure; bytes/op is informational only.
+    // ── Case G: 12-header POST (borrowed) that already carries
+    // `content-type`: the request `HeaderMap` must be sized for exactly the
+    // 12 headers (one 12-entry bucket), not 13 (http rounds 13 up to a
+    // 24-entry table) — locked by the byte budget.
+    let wire_h12 = encode("POST", "/echo", HEADERS_12, br#"{"k":1}"#);
+    assert_eq!(borrowed_status(&rt, &wire_h12, &mut out), 200);
+    let headers12_post = measure(200, 2000, || {
+        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_h12, &mut out));
+    });
+
+    // ── Case H: owned 2 KiB POST echo via the buffered materialise path.
+    let body_2k = vec![b'x'; 2048];
+    let wire_echo_2k = encode(
+        "POST",
+        "/echo",
+        &[("content-type", "application/octet-stream")],
+        &body_2k,
+    );
+    assert_eq!(
+        status_of(&dispatch_from_bytes(wire_echo_2k.clone(), &rt)),
+        200
+    );
+    let echo_2k = measure(200, 2000, || {
+        let _ = dispatch_from_bytes(wire_echo_2k.clone(), &rt);
+    });
+
+    // ── Case I: borrowed DIRECT GET with 12 request headers answering a
+    // 1 KiB JSON body.
+    let wire_json_1k = encode("GET", "/json1k", HEADERS_12, &[]);
+    assert_eq!(borrowed_status(&rt, &wire_json_1k, &mut out), 200);
+    let json_1k = measure(200, 2000, || {
+        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_json_1k, &mut out));
+    });
+
+    // (label, sample, budget). Both totals are gated: allocation OPS
+    // (`alloc` + `realloc` calls) and requested BYTES.  Both are
+    // deterministic for a given build.
     let cases = [
-        (
-            "A bodyless-GET borrowed",
-            &bodyless,
-            BUDGET_BODYLESS_BORROWED,
-        ),
-        ("B small-POST borrowed", &small_post, BUDGET_SMALL_POST),
-        (
-            "C 16-header-POST borrowed",
-            &headers_post,
-            BUDGET_HEADERS_POST,
-        ),
-        (
-            "D bodyless-GET materialise",
-            &materialise,
-            BUDGET_MATERIALISE,
-        ),
-        (
-            "E bodyless-GET dispatch_into",
-            &direct_into,
-            BUDGET_DISPATCH_INTO,
-        ),
-        (
-            "F 422-validate materialise",
-            &validate_422,
-            BUDGET_VALIDATE_422,
-        ),
+        ("A bodyless-GET borrowed", &bodyless, BUDGET_A),
+        ("B small-POST borrowed", &small_post, BUDGET_B),
+        ("C 16-header-POST borrowed", &headers_post, BUDGET_C),
+        ("D bodyless-GET materialise", &materialise, BUDGET_D),
+        ("E bodyless-GET dispatch_into", &direct_into, BUDGET_E),
+        ("F 422-validate materialise", &validate_422, BUDGET_F),
+        ("G 12-header-POST borrowed", &headers12_post, BUDGET_G),
+        ("H 2KiB-echo materialise", &echo_2k, BUDGET_H),
+        ("I 12-header-GET 1KiB-JSON borrowed", &json_1k, BUDGET_I),
     ];
 
     // Print every case first so a regression failure still shows the full
     // picture (the asserts below would otherwise stop at the first miss).
     for &(name, sample, budget) in &cases {
         eprintln!(
-            "VESPERA_ALLOC {name}: allocs/op={} reallocs/op={} bytes/op={} ops/op={} (budget {budget})",
+            "VESPERA_ALLOC {name}: allocs/op={} reallocs/op={} bytes/op={} ops/op={} \
+             (budget {} ops, {} bytes)",
             sample.per_op(sample.allocs),
             sample.per_op(sample.reallocs),
             sample.per_op(sample.bytes),
-            sample.per_op(sample.ops())
+            sample.per_op(sample.ops()),
+            budget.ops,
+            budget.bytes
         );
     }
-    // The budget is per op; compare the raw total against `budget * iters`
+    // The budget is per op; compare the raw totals against `budget * iters`
     // so a fractional per-op excess still fails.
     for &(name, sample, budget) in &cases {
         assert!(
-            sample.ops() <= budget * sample.iters,
+            sample.ops() <= budget.ops * sample.iters,
             "{name} allocation regressed: {} alloc-ops/op \
-             (allocs={}, reallocs={} over {} ops) exceeds budget {budget}",
+             (allocs={}, reallocs={} over {} ops) exceeds budget {}",
             sample.per_op(sample.ops()),
             sample.allocs,
             sample.reallocs,
-            sample.iters
+            sample.iters,
+            budget.ops
+        );
+        assert!(
+            sample.bytes <= budget.bytes * sample.iters,
+            "{name} allocated bytes regressed: {} bytes/op exceeds budget {}",
+            sample.per_op(sample.bytes),
+            budget.bytes
         );
     }
 }
 
-// Budgets — total per-op allocation OPS (`alloc` + `realloc` calls), set to
-// the EXACT count measured in a debug test build (the only profile CI runs
-// this binary in; a release build boxes fewer `block_on` futures and can only
-// count less).  Allocation counts are deterministic, so a change that ADDS
-// even one allocation trips the matching assert; one that REMOVES some passes
-// and SHOULD then tighten the constant.  Most of each count is axum
-// `router.oneshot` + tokio `block_on` (framework), not vespera wire code.
+/// Per-op allocation budget of one case: `alloc` + `realloc` calls, and
+/// bytes requested (a grow counts its extra bytes).
+#[derive(Clone, Copy)]
+struct Budget {
+    ops: usize,
+    bytes: usize,
+}
+
+// Budgets — set to the EXACT per-op figures measured in a debug test build
+// (the only profile CI runs this binary in; a release build boxes fewer
+// `block_on` futures and can only count less).  Both figures are
+// deterministic, so a change that ADDS one allocation (or one byte) trips
+// the matching assert; one that REMOVES some passes and SHOULD then tighten
+// the constant.  Most of each count is axum routing + tokio `block_on`
+// (framework), not vespera wire code.
 //
-// Measured 2026-11 (round 14), no realloc in any case:
-//
-// | case | `-p vespera_inprocess` | `-p ... --features tracing` | workspace |
-// |------|------------------------|-----------------------------|-----------|
-// | A    | 11                     | 13                          | 15        |
-// | B    | 19                     | 21                          | 23        |
-// | C    | 34                     | 36                          | 38        |
-// | D    | 14                     | 16                          | 17        |
-// | E    | 13                     | 15                          | 16        |
-// | F    | 19                     | 21                          | 22        |
-//
-// The package-only column is the same with `--no-default-features`,
-// `connect-info`, `runtime`, `ffi` or `bench-support` (local Windows; the
-// Linux "Feature isolation" job passes it).  The workspace column is
-// identical on Linux, Windows and macOS CI (`Test`, `Test (windows-latest)`,
-// `Test (macos-latest)`, branch coverage): there `tracing` is on (through
-// `examples/testkit`) and the examples unify more dependency features, which
-// add further framework allocations.  `tracing` is the cfg this binary can
-// see, so it selects the workspace budgets; a package-only `--features
-// tracing` run counts less and passes them.
-const fn budget(package: usize, workspace: usize) -> usize {
-    if cfg!(feature = "tracing") {
+// The package-only figures are the same with `--no-default-features`,
+// `connect-info`, `runtime`, `ffi` or `bench-support`.  The workspace
+// figures apply on Linux, Windows and macOS CI (`Test`, `Test
+// (windows-latest)`, `Test (macos-latest)`, branch coverage): there
+// `tracing` is on (through `examples/testkit`) and the examples unify more
+// dependency features, which add further framework allocations.  `tracing`
+// is the cfg this binary can see, so it selects the workspace budgets; a
+// package-only `--features tracing` run counts less and passes them.
+const fn budget(package: (usize, usize), workspace: (usize, usize)) -> Budget {
+    let (ops, bytes) = if cfg!(feature = "tracing") {
         workspace
     } else {
         package
-    }
+    };
+    Budget { ops, bytes }
 }
-// The request-header `Vec` is pre-reserved at `TYPICAL_HEADER_CAP` (16) and
-// the common non-standard names of the set (`x-request-id`,
-// `x-forwarded-for`, `x-forwarded-proto`) are interned (`header_names.rs`):
-// a re-introduced realloc or name copy trips BUDGET_HEADERS_POST.
-const BUDGET_BODYLESS_BORROWED: usize = budget(11, 15); // borrowed: no clone / no output Vec / no body copy
-const BUDGET_SMALL_POST: usize = budget(19, 23); // borrowed: +1 body copy over bodyless
-const BUDGET_HEADERS_POST: usize = budget(34, 38); // borrowed: 16 headers, header Vec pre-reserved at 16
-// The OWNED wire path shares the request's owning header `Bytes` to build the
-// `Uri` (`Uri::from_maybe_shared` via `slice_from_owner`): a re-introduced
-// path copy trips MATERIALISE / DISPATCH_INTO.
-const BUDGET_MATERIALISE: usize = budget(14, 17); // dispatch_from_bytes: +input clone +response Vec, URI shared
-const BUDGET_DISPATCH_INTO: usize = budget(13, 16); // dispatch_into: +input clone, reused out, URI shared
-// 422 materialise path: the hoisted `validation_errors` JSON is folded into
-// the response-`Vec` capacity estimate (no mid-write realloc) and hoisted
-// error strings borrow from the 422 body.
-const BUDGET_VALIDATE_422: usize = budget(19, 22); // realloc-free, borrowed-string 422 hoist
+const BUDGET_A: Budget = budget((11, 932), (15, 3148)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
+const BUDGET_B: Budget = budget((19, 2625), (23, 4841)); // borrowed: +1 body copy over A
+const BUDGET_C: Budget = budget((34, 5341), (38, 7557)); // borrowed: 16 headers
+const BUDGET_D: Budget = budget((14, 1237), (16, 1341)); // dispatch_from_bytes: +input clone +response Vec
+const BUDGET_E: Budget = budget((13, 1037), (16, 3285)); // dispatch_into: +input clone, reused out
+const BUDGET_F: Budget = budget((19, 3003), (21, 3107)); // 422 materialise: realloc-free borrowed-string hoist
+const BUDGET_G: Budget = budget((30, 5299), (34, 7515)); // borrowed: 12 headers incl. content-type
+const BUDGET_H: Budget = budget((19, 7012), (21, 7116)); // owned 2 KiB echo, materialised
+const BUDGET_I: Budget = budget((26, 3299), (30, 5515)); // borrowed GET, 12 headers, 1 KiB JSON
