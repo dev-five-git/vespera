@@ -54,7 +54,7 @@ final class ReactiveProxyCall implements Function<Object, Mono<?>>, Consumer<Obj
     boolean streaming;
     boolean implicitStreaming;
     /** The joined body buffer until it is encoded or released (doOnNext / doFinally). */
-    private ReactiveRequestBody joined;
+    private volatile ReactiveRequestBody joined;
     /** Whether the consumed-body check already ran on the body being continued. */
     private boolean bodyChecked;
     /** The principal-free continuation: body read without a principal stage. */
