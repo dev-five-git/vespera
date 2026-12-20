@@ -324,19 +324,57 @@ pub(in crate::parser) fn substitute_const_type(ty: &Type, consts: &[(String, syn
 /// `into` / `from` / `try_from` keys, in the order [`SchemaDef::rewrite_types`]
 /// visits them (read through the same walk, nothing rewritten).
 pub fn attribute_types(attrs: &[syn::Attribute]) -> Vec<Type> {
-    let found = std::cell::RefCell::new(Vec::new());
-    let record = |ty: &Type| {
-        found.borrow_mut().push(ty.clone());
-        ty.clone()
-    };
+    let mut found = Vec::new();
     for attr in attrs {
         if let syn::Meta::List(list) = &attr.meta
             && (list.path.is_ident("schema") || list.path.is_ident("serde"))
         {
-            drop(substitute_tokens(list.tokens.clone(), &record));
+            collect_tokens(list.tokens.clone(), &mut found);
         }
     }
-    found.into_inner()
+    found
+}
+
+/// The types [`substitute_tokens`] hands to its `rewrite`, in the same order
+/// (the same walk, read only: no token stream is rebuilt, and only the values
+/// of the typed keys are collected and parsed).
+fn collect_tokens(tokens: TokenStream, found: &mut Vec<Type>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut index = 0;
+    while index < trees.len() {
+        let key = match &trees[index] {
+            TokenTree::Ident(ident) => ident.to_string(),
+            TokenTree::Group(group) => {
+                collect_tokens(group.stream(), found);
+                index += 1;
+                continue;
+            }
+            _ => String::new(),
+        };
+        let assigned =
+            matches!(trees.get(index + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=');
+        index += 1;
+        if !assigned {
+            continue;
+        }
+        index += 1;
+        let end = value_end(&trees, index);
+        if matches!(key.as_str(), "value_type" | "into" | "from" | "try_from") {
+            let value: TokenStream = trees[index..end].iter().cloned().collect();
+            found.extend(value_type_of(&key, value));
+        }
+        index = end;
+    }
+}
+
+/// The type the value of the typed key `key` names (see [`substitute_value`]).
+fn value_type_of(key: &str, value: TokenStream) -> Option<Type> {
+    if key == "value_type" {
+        return syn::parse2::<Type>(value).ok();
+    }
+    syn::parse2::<syn::LitStr>(value)
+        .ok()
+        .and_then(|lit| lit.parse::<Type>().ok())
 }
 
 /// Applies `rewrite` to the types `attrs` name (see [`attribute_types`]), in
@@ -500,6 +538,47 @@ mod tests {
             SchemaDef::Enum(item) => quote::ToTokens::into_token_stream(item),
         };
         assert_eq!(tokens.to_string(), expected);
+    }
+
+    /// Differential: the read-only `attribute_types` walk collects exactly the
+    /// types (in the same order) the rewriting walk hands to its `rewrite`,
+    /// malformed / unknown / nested / non-list attributes included.
+    #[rstest]
+    #[case::typed_keys(
+        "#[schema(value_type = Vec<T>, format = \"x\")] #[serde(into = \"Wire<T>\", try_from = \"A\", from = \"B\")]"
+    )]
+    #[case::nested_groups(
+        "#[serde(rename(serialize = \"T\"), x(value_type = Inner, into = \"In\"))]"
+    )]
+    #[case::map_and_arrow(
+        "#[schema(value_type = HashMap<String, T>, other = Pair<fn() -> u8, T>, value_type = Result<T, Vec<T>>)]"
+    )]
+    #[case::malformed(
+        "#[schema(value_type = +, into = 1, flag, from = \"<\", try_from = )] #[serde(= value_type, into =)]"
+    )]
+    #[case::raw_and_repeated("#[serde(r#from = \"A\", from = \"B\", from = \"C\")]")]
+    #[case::other_attributes(
+        "#[doc = \"x\"] #[derive(Clone)] #[schema] #[serde = \"x\"] #[garde(value_type = X)]"
+    )]
+    #[case::empty("")]
+    fn attribute_types_match_the_rewriting_walk(#[case] attrs: &str) {
+        let item: syn::ItemStruct = syn::parse_str(&format!("{attrs} struct S;")).unwrap();
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let mut copy = item.attrs.clone();
+        rewrite_attribute_types(&mut copy, &|ty: &Type| {
+            recorded.borrow_mut().push(ty.clone());
+            ty.clone()
+        });
+        let print = |types: &[Type]| -> Vec<String> {
+            types
+                .iter()
+                .map(|ty| quote::ToTokens::to_token_stream(ty).to_string())
+                .collect()
+        };
+        assert_eq!(
+            print(&attribute_types(&item.attrs)),
+            print(&recorded.into_inner())
+        );
     }
 
     /// The generic parameters of `struct X{params}` and the arguments of
