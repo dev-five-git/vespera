@@ -122,7 +122,8 @@ fn detach_header(header_bytes: Bytes, body_bytes: &Bytes) -> Bytes {
 /// zero-copy URI and header values of [`path_bytes_for_owned`] /
 /// `slice_from_owner`.  Synchronous, and the parsed header and its bytes are
 /// dropped when it returns, so the dispatch future that awaits the router
-/// afterwards never carries them (`tests/dispatch_future_size.rs`).
+/// afterwards never carries them (`internal_tests.rs`,
+/// `dispatch_futures_do_not_carry_the_parsed_header`).
 pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
     // Ingress cap (defense-in-depth, 413) then wire split (400).  Malformed
     // input must report parse errors regardless of whether an app is

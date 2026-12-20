@@ -762,7 +762,7 @@ pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
 /// header `Bytes` only to build the request, so building it before the
 /// router is awaited — in a scope that ends there — keeps all of them out
 /// of the dispatch future's state for the whole handler run (locked by
-/// `tests/dispatch_future_size.rs`).
+/// `dispatch_futures_do_not_carry_the_parsed_header` in `internal_tests.rs`).
 ///
 /// `default_json_when_absent` requests `content-type: application/json`
 /// defaulting (mirroring [`dispatch_parts`]'s defaulting).  This function
