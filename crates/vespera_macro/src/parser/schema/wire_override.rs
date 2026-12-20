@@ -267,26 +267,33 @@ pub fn derive_codec_error(input: &syn::DeriveInput) -> Option<syn::Error> {
         return None;
     }
     // `flags` are the skips of the variant holding `fields` (none for a struct).
-    let first_error = |fields: &syn::Fields, prefix: &str, flags: SerdeSkipFlags| {
+    let first_error = |fields: &syn::Fields, prefix: &dyn Fn() -> String, flags: SerdeSkipFlags| {
         let variant_sides = sides_serde_runs(&sides, flags);
-        fields.iter().enumerate().find_map(|(index, field)| {
-            // A side that skips the field never runs its codec, so only the
-            // sides that do can need a wire shape (none: no error).
-            let field_sides =
-                sides_serde_runs(&variant_sides, extract_serde_skip_flags(&field.attrs));
-            let name = field
-                .ident
-                .as_ref()
-                .map_or_else(|| index.to_string(), ToString::to_string);
-            unknown_codec_error(field, &format!("{prefix}{name}"), &field_sides)
-        })
+        // A field without attributes has no codec (and no override): never an
+        // error, so its name is not even spelled.
+        let attributed = fields.iter().enumerate();
+        attributed
+            .filter(|(_, field)| !field.attrs.is_empty())
+            .find_map(|(index, field)| {
+                // A side that skips the field never runs its codec, so only the
+                // sides that do can need a wire shape (none: no error).
+                let field_sides =
+                    sides_serde_runs(&variant_sides, extract_serde_skip_flags(&field.attrs));
+                let name = field
+                    .ident
+                    .as_ref()
+                    .map_or_else(|| index.to_string(), ToString::to_string);
+                unknown_codec_error(field, &format!("{}{name}", prefix()), &field_sides)
+            })
     };
     match &input.data {
-        syn::Data::Struct(data) => first_error(&data.fields, "", SerdeSkipFlags::default()),
+        syn::Data::Struct(data) => {
+            first_error(&data.fields, &String::new, SerdeSkipFlags::default())
+        }
         syn::Data::Enum(data) => data.variants.iter().find_map(|variant| {
             first_error(
                 &variant.fields,
-                &format!("{}::", variant.ident),
+                &|| format!("{}::", variant.ident),
                 extract_serde_skip_flags(&variant.attrs),
             )
         }),
