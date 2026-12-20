@@ -10,7 +10,7 @@ use std::{
     hash::Hash,
 };
 
-use syn::{Type, ext::IdentExt};
+use syn::Type;
 use vespera_core::schema::{AdditionalProperties, Reference, Schema, SchemaRef, SchemaType};
 
 /// Maximum recursion depth for type-to-schema conversion.
@@ -21,6 +21,7 @@ thread_local! {
     pub(super) static SCHEMA_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
+use super::super::ident_text::ident_text;
 use super::super::{
     enum_schema::parse_enum_to_schema,
     generics::{parameter_bounds, substitute_type},
@@ -102,7 +103,7 @@ pub(in crate::parser::schema) fn is_external_crate_path(path: &syn::Path) -> boo
         && path
             .segments
             .first()
-            .is_some_and(|root| is_external_crate_root(&root.ident.unraw().to_string()))
+            .is_some_and(|root| is_external_crate_root(&ident_text(&root.ident)))
 }
 
 /// Whether `root` (the first segment of a module-qualified path) names one of
@@ -144,9 +145,10 @@ fn documented_ident(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
     !is_external_crate_path(path)
-        && path.segments.last().is_some_and(|segment| {
-            known_schemas.contains(segment.ident.unraw().to_string().as_str())
-        })
+        && path
+            .segments
+            .last()
+            .is_some_and(|segment| known_schemas.contains(ident_text(&segment.ident).as_str()))
 }
 
 /// Check if a type is a primitive Rust type that maps directly to a JSON Schema type.
@@ -155,7 +157,7 @@ pub fn is_primitive_type(ty: &Type) -> bool {
         Type::Path(type_path) => {
             let path = &type_path.path;
             if path.segments.len() == 1 {
-                let ident = path.segments[0].ident.unraw().to_string();
+                let ident = ident_text(&path.segments[0].ident);
                 ident == "str"
                     || crate::schema_macro::type_utils::PRIMITIVE_TYPE_NAMES
                         .contains(&ident.as_str())
@@ -225,13 +227,13 @@ fn parse_type_impl(
             let Some(segment) = path.segments.last() else {
                 return SchemaRef::Inline(Box::default());
             };
-            let ident_str = segment.ident.unraw().to_string();
+            let ident_str = ident_text(&segment.ident);
             // A user `#[derive(Schema)]` type named like a builtin (`Date`,
             // `Decimal`, `StatusCode`, `Ipv4Addr`, ...) keeps its `$ref`,
             // unless the path is qualified with the external crate
             // (`chrono::DateTime<Utc>`, `rust_decimal::Decimal`).
-            let user_shadowed =
-                known_schemas.contains(ident_str.as_str()) && !is_external_crate_path(path);
+            let known_ident = known_schemas.contains(ident_str.as_str());
+            let user_shadowed = known_ident && !is_external_crate_path(path);
 
             // Handle generic types. A user type named like a builtin takes no
             // builtin shape for its arguments either (`Result<A, B>` of a user
@@ -421,11 +423,11 @@ fn parse_type_impl(
             // output is byte-identical: every primitive arm still produces the
             // same `SchemaRef`, and the fallback path consumes the same
             // `resolved_name` string.
-            if is_json_value_path(path, segment, known_schemas) {
+            if is_json_value_path(path, segment, &ident_str, known_schemas) {
                 // `serde_json::Value` accepts any JSON value → `{}`.
                 return SchemaRef::Inline(Box::default());
             }
-            if is_serde_json_map_path(path, known_schemas) {
+            if is_serde_json_map_path(path, &ident_str, known_schemas) {
                 // `serde_json::Map<String, V>` is a JSON object whose members
                 // are `V`; a `Value` member (or none written) is any JSON value.
                 return SchemaRef::Inline(Box::new(Schema {
@@ -438,7 +440,10 @@ fn parse_type_impl(
                 }));
             }
             let primitive_result: Option<SchemaRef> = match ident_str.as_str() {
-                _ if is_chrono_time_delta_path(path) => {
+                // (Only a `Duration` / `TimeDelta` can be one: the path walk is skipped.)
+                _ if matches!(ident_str.as_str(), "Duration" | "TimeDelta")
+                    && is_chrono_time_delta_path(path) =>
+                {
                     Some(time_schemas::chrono_time_delta_schema())
                 }
                 _ if user_shadowed => None,
@@ -549,8 +554,15 @@ fn parse_type_impl(
             // `b::Foo` names the `Foo` declared in module `b` (two
             // `#[schema(name)]` renames may share the ident): its module-scoped
             // registry key, when one is registered.
+            // A bare ident has no module to scope it (and no key to look up).
             let scoped_key = || {
-                crate::parser::schema::definition_key(path, |key| known_schemas.contains(key))
+                (path.segments.len() > 1)
+                    .then(|| {
+                        crate::parser::schema::definition_key(path, |key| {
+                            known_schemas.contains(key)
+                        })
+                    })
+                    .flatten()
                     .filter(|key| key.contains("::"))
             };
             // `module::Schema` names its module-scoped key when one is registered:
@@ -559,8 +571,10 @@ fn parse_type_impl(
             // named `ModuleSchema` (or `moduleSchema`). A path keyword parent
             // (`crate::Schema`, `self::Schema`, `super::Schema`) is no module
             // name, so it never selects a `CrateSchema`-style component.
-            let resolved_name = match scoped_key() {
-                Some(key) => key,
+            // With whether it is known: a scoped key is (it was looked up as
+            // one), the ident was checked above.
+            let (resolved_name, known) = match scoped_key() {
+                Some(key) => (key, true),
                 None if type_name == "Schema"
                     && path.segments.len() > 1
                     && !matches!(
@@ -572,10 +586,7 @@ fn parse_type_impl(
                     ) =>
                 {
                     // The parent module name (e.g., "user" from "crate::models::user::Schema")
-                    let parent_name = path.segments[path.segments.len() - 2]
-                        .ident
-                        .unraw()
-                        .to_string();
+                    let parent_name = ident_text(&path.segments[path.segments.len() - 2].ident);
                     // "user" -> "UserSchema", then "userSchema"
                     [
                         format!("{}Schema", capitalize_first(&parent_name)),
@@ -583,12 +594,12 @@ fn parse_type_impl(
                     ]
                     .into_iter()
                     .find(|name| known_schemas.contains(name.as_str()))
-                    .unwrap_or(type_name)
+                    .map_or((type_name, known_ident), |name| (name, true))
                 }
-                None => type_name,
+                None => (type_name, known_ident),
             };
 
-            if known_schemas.contains(resolved_name.as_str()) {
+            if known {
                 // Parse the struct definition lazily, ONLY when the parsed AST
                 // will actually be consumed downstream.  `parsed_def` feeds two
                 // sites: the `#[schema(ref = ...)]` override check below and
@@ -648,7 +659,7 @@ fn parse_type_impl(
                             .type_params()
                             .map(|param| {
                                 let default = param.default.as_ref().map(|(_, ty)| ty.clone());
-                                (param.ident.unraw().to_string(), default)
+                                (ident_text(&param.ident), default)
                             })
                             .unzip();
 
