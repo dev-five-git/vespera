@@ -730,14 +730,76 @@ mod scalar_parsers;
 
 // ─── NamedTempFile ──────────────────────────────────────────────────────────
 
-/// Write buffer in front of a `NamedTempFile` field's file handle.
-const TEMP_FILE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+/// Bytes of request chunks a `NamedTempFile` field holds before writing them
+/// to the temp file in one blocking-pool round trip.
+const TEMP_FILE_WRITE_BATCH_BYTES: usize = 256 * 1024;
 
 /// Create a temp file and reopen a second handle to it (both blocking).
 fn create_reopened_temp_file() -> std::io::Result<(tempfile::NamedTempFile, std::fs::File)> {
     let temp = tempfile::NamedTempFile::new()?;
     let std_file = temp.reopen()?;
     Ok((temp, std_file))
+}
+
+/// Write every chunk of `batch` to `file` (blocking), in order.
+fn write_batch(file: &mut std::fs::File, batch: &[axum::body::Bytes]) -> std::io::Result<()> {
+    batch
+        .iter()
+        .try_for_each(|chunk| std::io::Write::write_all(file, chunk))
+}
+
+/// The `Other` error of a failed temp-file step (its source goes to the
+/// `tracing` ERROR event when the error becomes a response).
+fn temp_file_error(error: impl ToString) -> TypedMultipartError {
+    TypedMultipartError::Other {
+        source: error.to_string(),
+    }
+}
+
+/// A batch write running on the blocking pool; hands the file and the
+/// emptied batch (its capacity kept for reuse) back.
+type BatchWrite = tokio::task::JoinHandle<std::io::Result<(std::fs::File, Vec<axum::body::Bytes>)>>;
+
+/// The temp file of one field: idle, or owned by the one batch write in flight
+/// while the next batch is collected.
+struct TempFileWriter {
+    idle: Option<std::fs::File>,
+    in_flight: Option<BatchWrite>,
+    /// The emptied vector of the previous batch, reused for the next.
+    spare: Vec<axum::body::Bytes>,
+}
+
+impl TempFileWriter {
+    /// The file, once the write in flight (if any) finished.
+    async fn file(&mut self) -> Result<std::fs::File, TypedMultipartError> {
+        let Some(write) = self.in_flight.take() else {
+            return Ok(self
+                .idle
+                .take()
+                .expect("no write in flight: the file is idle"));
+        };
+        let (file, spare) = write
+            .await
+            .map_err(temp_file_error)?
+            .map_err(temp_file_error)?;
+        self.spare = spare;
+        Ok(file)
+    }
+
+    /// Start writing `batch` (left empty) once the previous write finished.
+    async fn submit(
+        &mut self,
+        batch: &mut Vec<axum::body::Bytes>,
+    ) -> Result<(), TypedMultipartError> {
+        let mut file = self.file().await?;
+        let mut full = std::mem::replace(batch, std::mem::take(&mut self.spare));
+        self.in_flight = Some(tokio::task::spawn_blocking(move || {
+            write_batch(&mut file, &full)?;
+            full.clear();
+            Ok((file, full))
+        }));
+        Ok(())
+    }
 }
 
 impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
@@ -750,40 +812,46 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
         // (`register_multipart_part`); the temp-file parser no longer counts.
         // Temp-file creation AND reopen() are both blocking syscalls —
         // run them together on the blocking pool so neither stalls the
-        // async worker (the reopen previously ran inline on the async
-        // task).  `NamedTempFile` (not `tokio::fs::File`) is retained so
-        // cleanup-on-drop semantics survive; the reopened std handle is
-        // wrapped in `tokio::fs` below so large writes also route to the
-        // blocking pool.  `temp` keeps ownership of the path + delete-on-
-        // drop guard.
-        let (temp, std_file) = tokio::task::spawn_blocking(create_reopened_temp_file)
+        // async worker.  `NamedTempFile` (not a bare file) is retained so
+        // cleanup-on-drop semantics survive; `temp` keeps ownership of the
+        // path + delete-on-drop guard, the reopened std handle is the one
+        // written.
+        let (temp, file) = tokio::task::spawn_blocking(create_reopened_temp_file)
             .await
-            .map_err(|e| TypedMultipartError::Other {
-                source: e.to_string(),
-            })?
-            .map_err(|e| TypedMultipartError::Other {
-                source: e.to_string(),
-            })?;
-        // Buffered: every `tokio::fs::File` write is one blocking-pool round
-        // trip, and multer yields many small chunks, so coalesce them into
-        // `TEMP_FILE_WRITE_BUFFER_BYTES` writes (a chunk at least that large
-        // bypasses the buffer).  The final `flush` drains the buffer AND
-        // flushes the inner file, so `temp` sees every byte before it is
-        // returned; on an early error both are dropped with `temp`, which
-        // deletes the file.
-        let mut file = tokio::io::BufWriter::with_capacity(
-            TEMP_FILE_WRITE_BUFFER_BYTES,
-            tokio::fs::File::from_std(std_file),
-        );
+            .map_err(temp_file_error)?
+            .map_err(temp_file_error)?;
 
+        // multer yields many small chunks: they are held as the `Bytes` it
+        // already allocated (by reference, no copy, no up-front buffer) until
+        // `TEMP_FILE_WRITE_BATCH_BYTES` have arrived, then written straight
+        // from them to the std file in ONE blocking-pool round trip.  One batch
+        // write is in flight at a time, while the next batch is collected (so
+        // parsing overlaps the disk write, as `tokio::fs::File`'s write-behind
+        // did).  A small upload costs one write and no buffer of its own; there
+        // is no user-space copy between multer and the kernel.
+        //
+        // Errors and cancellation: an early return (or a dropped request
+        // future) drops `temp`, which deletes the file, and detaches a batch
+        // write still in flight: that one blocking task finishes its
+        // `write_all` on the handle it owns (at most one batch, then the
+        // handle closes); the path is already gone (Unix: an unlinked inode
+        // freed on close; Windows: delete-pending until that handle closes),
+        // so nothing is left behind.
         let limit_bytes = limit_bytes.unwrap_or_else(default_temp_file_field_limit_bytes);
         let mut total = 0usize;
+        let mut writer = TempFileWriter {
+            idle: Some(file),
+            in_flight: None,
+            spare: Vec::new(),
+        };
+        let mut batch: Vec<axum::body::Bytes> = Vec::new();
+        let mut batch_bytes = 0usize;
         while let Some(chunk) = field.chunk().await? {
             // `MeteredField::chunk` already counts the chunk against the
             // request-wide `max_total_bytes` aggregate cap (no double-count).
             // `saturating_add` (matching `read_field_data`) prevents a
             // pathological chunk size from wrapping `total` and slipping
-            // past the limit check below.
+            // past the limit check below, which runs before the chunk is kept.
             total = total.saturating_add(chunk.len());
             if total > limit_bytes {
                 return Err(TypedMultipartError::FieldTooLarge {
@@ -791,17 +859,19 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
                     limit_bytes,
                 });
             }
-            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-                .await
-                .map_err(|e| TypedMultipartError::Other {
-                    source: e.to_string(),
-                })?;
+            batch_bytes += chunk.len();
+            batch.push(chunk);
+            if batch_bytes >= TEMP_FILE_WRITE_BATCH_BYTES {
+                writer.submit(&mut batch).await?;
+                batch_bytes = 0;
+            }
         }
-        tokio::io::AsyncWriteExt::flush(&mut file)
-            .await
-            .map_err(|e| TypedMultipartError::Other {
-                source: e.to_string(),
-            })?;
+        if !batch.is_empty() {
+            writer.submit(&mut batch).await?;
+        }
+        // Every byte reached the kernel through `write_all` on an unbuffered
+        // std handle, so `temp` (another handle to the same file) sees it.
+        drop(writer.file().await?);
 
         Ok(temp)
     }

@@ -167,6 +167,9 @@ serde_json = "1.0.157"
 trybuild = "1"
 # Table-driven integration cases (AGENTS.md: rstest for unit tests).
 rstest = "0.29"
+# `benches/multipart_upload.rs`: a request body streamed in fixed-size frames
+# (`Body::from_stream`; already in the graph through axum).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "validation"
@@ -177,6 +180,13 @@ required-features = ["validation"]
 # (same borrowing-`Serialize` win as `validation`, on `TypedMultipartError`).
 [[bench]]
 name = "multipart_error"
+harness = false
+required-features = ["multipart"]
+
+# `NamedTempFile` upload: time + peak heap of a 16 MiB upload in 8 KiB frames
+# and of a 1 KiB upload (the temp-file write path).
+[[bench]]
+name = "multipart_upload"
 harness = false
 required-features = ["multipart"]
 

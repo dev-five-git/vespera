@@ -3514,6 +3514,7 @@ dependencies = [
  "axum-extra",
  "chrono",
  "criterion",
+ "futures-util",
  "garde",
  "insta",
  "regex",
