@@ -2,17 +2,21 @@
 //! request building, router oneshot driving, and response collection.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
 use axum::body::Body;
 #[cfg(feature = "connect-info")]
 use axum::extract::ConnectInfo;
+use axum::routing::future::RouteFuture;
 use bytes::Bytes;
 use http::{Method, Request, Uri, header::CONTENT_TYPE, uri::Scheme};
-use tower::ServiceExt;
 
 use crate::Router;
 use crate::envelope::{HeaderValue, ResponseEnvelope, ResponseMetadata};
+use crate::registry::AppRouter;
 
 // ── Internal Helpers ─────────────────────────────────────────────────
 
@@ -118,6 +122,20 @@ pub const BODY_SINK_STOPPED_MSG: &str = "response body sink stopped before compl
 /// literal is unchanged, so wire output stays byte-for-byte the same.
 pub const HEADER_TOO_LARGE_MSG: &str = "response header exceeds u32::MAX bytes";
 
+/// The request [`Body`] for a buffered body: [`Body::empty`] when it is empty
+/// (`http_body_util::Empty` is zero-sized, so axum's `Body` box allocates
+/// nothing), else a `Full` over `bytes`.  `Body::from(Bytes::new())` boxed a
+/// `Full` even for the bodyless request.  Both report an exact size of 0 and
+/// end at once, so a handler sees no difference.
+#[inline]
+pub fn body_from_bytes(bytes: Bytes) -> Body {
+    if bytes.is_empty() {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    }
+}
+
 /// Parse the wire `method` string into an [`http::Method`], surfacing the
 /// invalid-method failure as the canonical `405 Method Not Allowed` wire
 /// error.  The two owned-wire entry points
@@ -195,39 +213,60 @@ fn header_value_from_owner(
     value: &str,
     owner: Option<&Bytes>,
 ) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
-    if !value.is_ascii() {
-        // Non-ASCII values follow the wire's Latin-1 contract (see
-        // `crate::header_latin1`): the servlet's ISO-8859-1 view of the raw
-        // request bytes maps back to those bytes, wider chars keep UTF-8.
-        return http::HeaderValue::from_bytes(&crate::header_latin1::header_value_wire_bytes(
-            value,
-        ));
-    }
+    // Shared only when ASCII: `from_maybe_shared` accepts `obs-text` bytes,
+    // but a non-ASCII value follows the Latin-1 contract below instead.
     if let Some(owner) = owner
+        && value.is_ascii()
         && let Some(slice) = crate::dispatch::slice_from_owner(owner, value)
     {
-        http::HeaderValue::from_maybe_shared(slice)
-    } else {
-        http::HeaderValue::from_str(value)
+        return http::HeaderValue::from_maybe_shared(slice);
     }
+    // One validating pass for the (common) visible-ASCII value: `from_str`
+    // rejects any byte `>= 0x80` before copying.  Only then does a value
+    // take the wire's Latin-1 contract (see `crate::header_latin1`): the
+    // servlet's ISO-8859-1 view of the raw request bytes maps back to those
+    // bytes, wider chars keep UTF-8.  An invalid ASCII value maps to itself
+    // and fails `from_bytes` with the same `InvalidHeaderValue`.
+    http::HeaderValue::from_str(value).or_else(|_| {
+        http::HeaderValue::from_bytes(&crate::header_latin1::header_value_wire_bytes(value))
+    })
 }
 
-/// Drive a [`Router`] with the request and return the resulting response.
+/// Route `request` through `app` now; the returned future awaits the
+/// response.
 ///
-/// Carries the axum `Service<_, Error = Infallible>` contract once: the `Err`
-/// variant is uninhabited, so the `match err {}` is exhaustive and emits
-/// **no panic/unwind site on this FFI-adjacent hot path**.  Used by every
-/// dispatcher in this module ([`dispatch_parts`],
-/// [`oneshot_and_split`]).  `#[inline]` so the state machine collapses into
-/// each caller exactly as the prior copy-pasted `match` shape did.
+/// `app.call` runs routing synchronously and returns axum's `'static` route
+/// future, so the dispatch future holds only that (no router + request pair
+/// waiting for a first poll, as `tower::ServiceExt::oneshot` held).  Used by
+/// every dispatcher in this module ([`dispatch_parts`], [`oneshot_and_split`]).
 #[inline]
-async fn router_oneshot(router: Router, request: Request<Body>) -> axum::response::Response {
-    match router.oneshot(request).await {
-        Ok(response) => response,
-        // axum routers are `Service<_, Error = Infallible>`; the `Err`
-        // variant is uninhabited, so this match is exhaustive and emits
-        // no panic/unwind site on this FFI-adjacent hot path.
-        Err(err) => match err {},
+fn route(app: AppRouter, request: Request<Body>) -> Routed {
+    Routed(app.call(request))
+}
+
+/// Response future of [`route`]: axum's route future, held once (an `async`
+/// block that awaited a captured future kept a second copy of it,
+/// rust-lang/rust#62958) and mapped to its response.  Carries the axum
+/// `Service<_, Error = Infallible>` contract once: the `Err` variant is
+/// uninhabited, so `let Ok(response)` is irrefutable and emits **no
+/// panic/unwind site on this FFI-adjacent hot path**.
+struct Routed(RouteFuture<Infallible>);
+
+// `Routed` polls the route future through `Pin::new`, which needs it `Unpin`
+// (its parts are a boxed service, a boxed-body request and plain fields).
+const _: fn() = || {
+    fn unpin<T: Unpin>() {}
+    unpin::<RouteFuture<Infallible>>();
+};
+
+impl Future for Routed {
+    type Output = axum::response::Response;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // `Infallible` has no values: the `Ok` pattern is irrefutable.
+        let Ok(response) = ready!(Pin::new(&mut self.0).poll(cx));
+        Poll::Ready(response)
     }
 }
 
@@ -276,7 +315,7 @@ pub async fn dispatch_parts<'h>(
         request.extensions_mut().insert(principal);
     }
 
-    let response = router_oneshot(router, request).await;
+    let response = route(AppRouter::Owned(router), request).await;
 
     collect_response_parts(response).await
 }
@@ -464,7 +503,7 @@ fn build_request_from_bytes<'h>(
     build_axum_request_inner(
         http_method,
         uri,
-        Body::from(body_bytes),
+        body_from_bytes(body_bytes),
         headers,
         header_bytes_owner,
         !body_is_empty,
@@ -722,7 +761,7 @@ pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
 /// header `Bytes` only to build the request, so building it before the
 /// router is awaited — in a scope that ends there — keeps all of them out
 /// of the dispatch future's state for the whole handler run (locked by
-/// `tests/dispatch_future_size.rs`).
+/// `dispatch_futures_do_not_carry_the_parsed_header` in `internal_tests.rs`).
 ///
 /// `default_json_when_absent` requests `content-type: application/json`
 /// defaulting (mirroring [`dispatch_parts`]'s defaulting).  This function
@@ -789,20 +828,34 @@ pub fn build_split_request<'h>(
     )?))
 }
 
-/// Drive `router` with a request from [`build_split_request`] and split the
+/// Route a request from [`build_split_request`] through `app` and split the
 /// response into [`SplitResponse`] parts.
-pub async fn oneshot_and_split(router: Router, request: Request<Body>) -> SplitResponse {
-    let response = router_oneshot(router, request).await;
+///
+/// Routing runs when this is called (inside the caller's poll, as the first
+/// poll of a `oneshot` did); the returned future awaits the handler.
+pub fn oneshot_and_split(app: impl Into<AppRouter>, request: Request<Body>) -> Split {
+    Split(route(app.into(), request))
+}
 
-    let (parts, body) = response.into_parts();
-    #[cfg(feature = "tracing")]
-    crate::obs::record_status(parts.status.as_u16());
-    (
-        parts.status.as_u16(),
-        parts.headers,
-        ResponseMetadata::current(),
-        body,
-    )
+/// Future of [`oneshot_and_split`] (a plain struct for the reason
+/// [`Routed`] is one).
+pub struct Split(Routed);
+
+impl Future for Split {
+    type Output = SplitResponse;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<SplitResponse> {
+        let (parts, body) = ready!(Pin::new(&mut self.0).poll(cx)).into_parts();
+        #[cfg(feature = "tracing")]
+        crate::obs::record_status(parts.status.as_u16());
+        Poll::Ready((
+            parts.status.as_u16(),
+            parts.headers,
+            ResponseMetadata::current(),
+            body,
+        ))
+    }
 }
 
 #[cfg(test)]

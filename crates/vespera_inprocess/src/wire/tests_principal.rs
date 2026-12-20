@@ -2,26 +2,16 @@
 //! twin (accept/reject + value identity), edge errors, the entry cap, and the
 //! owned [`crate::Principal`] conversion.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::bench_serde::parse_wire_header_serde;
-use super::{MAX_PRINCIPAL_ENTRIES, WirePrincipal, parse_wire_header};
+use super::{MAX_PRINCIPAL_ENTRIES, parse_wire_header};
 
-/// Comparable projection of a parsed `principal` (borrow vs owned ignored).
-type OwnedPrincipal = Option<(String, Vec<String>, Vec<(String, String)>)>;
+/// Comparable projection of a parsed `principal`.
+type OwnedPrincipal = Option<crate::Principal>;
 
-fn owned(p: Option<&WirePrincipal<'_>>) -> OwnedPrincipal {
-    p.map(|p| {
-        (
-            p.name.to_string(),
-            p.authorities.iter().map(ToString::to_string).collect(),
-            p.attributes
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
-    })
+fn owned(p: Option<&crate::Principal>) -> OwnedPrincipal {
+    p.cloned()
 }
 
 fn header(principal: &str) -> Vec<u8> {
@@ -39,7 +29,7 @@ fn header(principal: &str) -> Vec<u8> {
 )]
 #[case::escapes(r#"{"name":"a\"bé😀","authorities":["\n"],"attributes":{"A":"\\"}}"#)]
 #[case::unknown_keys_skipped(r#"{"x":[1,{"y":null}],"name":"a","z":true}"#)]
-#[case::duplicate_attribute_keys_kept(r#"{"name":"a","attributes":{"k":"1","k":"2"}}"#)]
+#[case::duplicate_attribute_keys_keep_the_last(r#"{"name":"a","attributes":{"k":"1","k":"2"}}"#)]
 #[case::empty_name(r#"{"name":""}"#)]
 fn hand_and_serde_accept_identically(#[case] principal: &str) {
     let input = header(principal);
@@ -144,21 +134,21 @@ fn entry_cap_is_enforced(
 }
 
 #[test]
-fn plain_strings_borrow_and_convert_to_an_owned_principal() {
-    let input = header(r#"{"name":"alice","authorities":["R"],"attributes":{"k":"1","k":"2"}}"#);
-    let parsed = parse_wire_header(&input).expect("valid");
-    let wire = parsed.principal.as_ref().expect("present");
-    assert!(matches!(wire.name, Cow::Borrowed("alice")));
-    assert!(matches!(wire.authorities[0], Cow::Borrowed("R")));
-
-    let principal = wire.to_principal();
+fn principal_parses_owned_and_moves_into_the_connection_info() {
+    let input =
+        header(r#"{"name":"alice","authorities":["R","\u0053"],"attributes":{"k":"1","k":"2"}}"#);
+    let mut parsed = parse_wire_header(&input).expect("valid");
+    let principal = crate::Principal {
+        name: "alice".to_owned(),
+        authorities: vec!["R".to_owned(), "S".to_owned()],
+        attributes: BTreeMap::from([("k".to_owned(), "2".to_owned())]),
+    };
+    assert_eq!(parsed.principal.as_ref(), Some(&principal));
     assert_eq!(
-        principal,
-        crate::Principal {
-            name: "alice".to_owned(),
-            authorities: vec!["R".to_owned()],
-            attributes: BTreeMap::from([("k".to_owned(), "2".to_owned())]),
-        }
+        parsed.connection_info().principal.as_ref(),
+        Some(&principal),
+        "connection_info clones"
     );
-    assert_eq!(parsed.connection_info().principal, Some(principal));
+    assert_eq!(parsed.take_connection_info().principal, Some(principal));
+    assert_eq!(parsed.principal, None, "take_connection_info moved it out");
 }

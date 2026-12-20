@@ -1205,7 +1205,7 @@ try (InputStream upload = Files.newInputStream(Path.of("huge.mp4"));
 }
 ```
 
-Memory characteristics: **roughly a 256 KiB chunk buffer + a 16-slot
+Memory characteristics: **roughly a 256 KiB chunk buffer + a 4-slot
 mpsc channel buffer** in Rust (both configurable, see below), plus
 normal JVM `byte[]` chunks. A 1 GiB upload paired with a 1 GiB
 download runs in low-single-digit MiB resident memory on each side.
@@ -1225,7 +1225,7 @@ runs. Configuration precedence (first hit wins, then cached):
 | Setting | System property | Env var (fallback) | Default | Range |
 |---|---|---|---|---|
 | Chunk buffer size | `vespera.streaming.chunkBytes` | `VESPERA_STREAMING_CHUNK_BYTES` | 256 KiB | 4 KiB – 8 MiB |
-| Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 16 | 1 – 1024 |
+| Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 4 | 1 – 1024 |
 | Tokio worker threads | `vespera.runtime.workerThreads` | `VESPERA_RUNTIME_WORKERS` | logical CPUs | 1 – 1024 |
 | Concurrent upload producers (bidirectional streaming; further uploads wait for a slot) | `vespera.streaming.maxRequestProducers` | `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | `0` = unlimited |
 
