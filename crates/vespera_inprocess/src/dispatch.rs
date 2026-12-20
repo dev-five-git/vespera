@@ -517,7 +517,10 @@ pub async fn dispatch_owned(router: Router, envelope: RequestEnvelope) -> Respon
 /// that applies the deadline (`dispatch_into`, the streaming and `*_async`
 /// variants — for those, the runtime polling them).
 pub fn dispatch_from_bytes(input: Vec<u8>, runtime: &tokio::runtime::Runtime) -> Vec<u8> {
-    runtime.block_on(dispatch_from_bytes_async(input))
+    // Pinned in place: `block_on` then moves an 8-byte `Pin<&mut _>` through
+    // its call levels instead of the ~2 KB future (and a debug build no
+    // longer boxes it).
+    runtime.block_on(pin!(dispatch_from_bytes_async(input)))
 }
 
 /// Async sibling of [`dispatch_from_bytes`].  Use this when the caller
@@ -675,7 +678,8 @@ pub fn dispatch_into(
     out: &mut [u8],
     runtime: &tokio::runtime::Runtime,
 ) -> DirectWriteResult {
-    runtime.block_on(dispatch_into_async(input, out))
+    // Pinned in place, as in `dispatch_from_bytes`.
+    runtime.block_on(pin!(dispatch_into_async(input, out)))
 }
 
 /// Dispatch a wire-format request and write the wire response
