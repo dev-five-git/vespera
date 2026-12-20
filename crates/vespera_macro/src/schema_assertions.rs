@@ -58,9 +58,10 @@ mod map_leaf;
 #[cfg(test)]
 pub use map_leaf::with_test_call_site_aliases;
 use map_leaf::{
-    BareImports, CrateAliasImport, DeriveSite, InheritedNames, bare_imports, crate_alias_import,
+    BareImports, CrateAliasImport, DeriveSite, FieldResolver, InheritedNames, bare_imports,
+    crate_alias_import,
     expand_std_aliases, inherited_errors, inherited_names, is_serde_json_map_leaf,
-    resolve_derive_field, through_crate_alias,
+    through_crate_alias,
 };
 pub use map_leaf::{call_site_path, resolve_file_aliases, with_declaring_item};
 
@@ -235,10 +236,12 @@ fn emit_field_assertions(
     // The field types as the stored derive text reads them: a renamed serde_json / SeaORM
     // leaf (`use serde_json::Map as M;`) is its full path, so it is not asserted.
     let site = DeriveSite::of(&input.ident);
+    // The bare-name rewrites are read once for the derive, not once per field.
+    let resolver = FieldResolver::for_derive(&generic_idents, &site);
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| container_override_type(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        let ty = &resolve_derive_field(ty, &generic_idents, &site);
+        let ty = &resolver.resolve(ty);
         // A field that roots an inherited name is refused by that error alone: its
         // leaves are not asserted too (they would name the glob's item).
         if !push_inherited_errors(ty, &generic_idents, &inherited, &mut blocks) {
@@ -271,7 +274,7 @@ fn emit_field_assertions(
                 None if codec.serialize && codec.deserialize => continue,
                 None => &field.ty,
             };
-            let documented = &resolve_derive_field(documented, &generic_idents, &site);
+            let documented = &resolver.resolve(documented);
             // Span the entire `const _ : () = { ... };` block to the
             // field's span (the design pins the diagnostic to the field,
             // not just its type, so `field.span()` covers the whole
