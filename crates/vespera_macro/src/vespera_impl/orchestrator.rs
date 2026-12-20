@@ -19,7 +19,8 @@ use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
         compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, read_cache, sidecar_matches, storage_hash, write_cache,
+        get_export_cache_path, hash_str, read_fresh_cache, sidecar_matches, storage_hash,
+        write_cache,
     },
     cron_discovery::discover_cron_jobs,
     invocation::invocation_tag,
@@ -145,7 +146,7 @@ pub fn process_vespera_macro(
         schema_hash,
         config_hash,
     };
-    let cached = read_cache(&cache_path).filter(|c| c.is_fresh(&cache_key));
+    let cached = read_fresh_cache(&cache_path, &cache_key);
     stage("read_cache");
     // Hash-validate the sidecar spec files (the cache only stores
     // hashes — content lives in `target/vespera/`).  Validation
@@ -192,8 +193,9 @@ pub fn process_vespera_macro(
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, &processed.folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("vespera! macro: failed to scan route folder '{}'. Error: {}. Check that all .rs files have valid Rust syntax.", processed.folder_name, e)))?;
         stage("collect_metadata");
 
-        // Clone metadata before extending (cache stores file-only structs)
-        let cache_metadata = metadata.clone();
+        // Serialized before extending (the cache stores file-only structs);
+        // an unserializable one is stored empty, which misses next time.
+        let cache_metadata = serde_json::to_string(&metadata).unwrap_or_default();
         finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
         stage("metadata merge");
 
@@ -243,13 +245,13 @@ pub fn process_vespera_macro(
                 file_fingerprints: fingerprints,
                 schema_hash,
                 config_hash,
-                metadata: cache_metadata,
                 spec_json_hash,
                 spec_pretty_hash,
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: spec_pretty_hash.and(spec_pretty_fingerprint),
                 openapi_file_fingerprints,
             },
+            &cache_metadata,
         );
         stage("write_cache");
 
@@ -460,10 +462,9 @@ pub fn process_export_app(
         schema_hash,
         config_hash,
     };
-    let cached = read_cache(&cache_path);
+    let cached = read_fresh_cache(&cache_path, &cache_key);
     let cache_hit = cached.as_ref().is_some_and(|c| {
-        c.is_fresh(&cache_key)
-            && sidecar_matches(&spec_file, c.spec_json_hash, c.spec_json_fingerprint)
+        sidecar_matches(&spec_file, c.spec_json_hash, c.spec_json_fingerprint)
             && c.spec_json_hash.is_some_and(|hash| {
                 let include = content_addressed(&export_dir, &include_stem, hash);
                 super::profile::bump(super::profile::Counter::FileRead);
@@ -487,7 +488,7 @@ pub fn process_export_app(
         )
     } else {
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to scan route folder '{folder_name}'. Error: {e}. Check that all .rs files have valid Rust syntax.")))?;
-        let cache_metadata = metadata.clone();
+        let cache_metadata = serde_json::to_string(&metadata).unwrap_or_default();
         metadata = finish_export_metadata(metadata, schema_storage, route_storage, prefix)?;
 
         // B2: same-file extractor structs without `#[derive(Schema)]` would be
@@ -530,13 +531,13 @@ pub fn process_export_app(
                 file_fingerprints: fingerprints,
                 schema_hash,
                 config_hash,
-                metadata: cache_metadata,
                 spec_json_hash,
                 spec_pretty_hash: None,
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: None,
                 openapi_file_fingerprints: HashMap::new(),
             },
+            &cache_metadata,
         );
         (metadata, hash)
     };

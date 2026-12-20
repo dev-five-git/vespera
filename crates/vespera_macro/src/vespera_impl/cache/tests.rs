@@ -267,13 +267,62 @@ fn fresh_cache() -> VesperaCache {
         file_fingerprints: HashMap::from([("routes/users.rs".to_string(), 22u64)]),
         schema_hash: 33,
         config_hash: 44,
-        metadata: CollectedMetadata::new(),
         spec_json_hash: None,
         spec_pretty_hash: None,
         spec_json_fingerprint: None,
         spec_pretty_fingerprint: None,
         openapi_file_fingerprints: HashMap::new(),
     }
+}
+
+/// A written cache reads back fresh with its metadata; a stale header, a
+/// missing or broken metadata line and a format-2 file (one JSON object with
+/// the metadata inside) are misses.
+#[test]
+fn fresh_cache_reads_metadata_only_when_fresh() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("routes.cache");
+    let fingerprints = fresh_cache().file_fingerprints;
+    let key = fresh_key(&fingerprints);
+    let mut metadata = CollectedMetadata::new();
+    metadata.routes.push(
+        serde_json::from_value(serde_json::json!({
+            "method": "get", "path": "/a", "function_name": "a",
+            "module_path": "routes", "file_path": "src/routes/a.rs",
+        }))
+        .unwrap(),
+    );
+    write_cache(
+        &path,
+        &fresh_cache(),
+        &serde_json::to_string(&metadata).unwrap(),
+    );
+    let read = read_fresh_cache(&path, &key).expect("fresh");
+    assert_eq!(read.metadata.routes.len(), 1);
+    assert_eq!(read.config_hash, 44);
+    assert_eq!(read_cache(&path).unwrap().schema_hash, 33);
+
+    let mut stale = fresh_cache();
+    stale.schema_hash = 0;
+    write_cache(&path, &stale, "not json");
+    assert!(read_fresh_cache(&path, &key).is_none());
+    write_cache(&path, &fresh_cache(), "not json");
+    assert!(read_fresh_cache(&path, &key).is_none());
+    let header = serde_json::to_string(&fresh_cache()).unwrap();
+    std::fs::write(&path, &header).unwrap();
+    assert!(read_fresh_cache(&path, &key).is_none(), "no metadata line");
+    std::fs::write(&path, "{broken\n{}").unwrap();
+    assert!(read_fresh_cache(&path, &key).is_none());
+    assert!(read_fresh_cache(&dir.path().join("absent"), &key).is_none());
+
+    let mut old = serde_json::to_value(fresh_cache()).unwrap();
+    old["cache_format"] = 2.into();
+    old["metadata"] = serde_json::to_value(&metadata).unwrap();
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert!(
+        read_fresh_cache(&path, &key).is_none(),
+        "format 2 is ignored"
+    );
 }
 
 fn fresh_key(fingerprints: &HashMap<String, u64>) -> CacheKey<'_> {

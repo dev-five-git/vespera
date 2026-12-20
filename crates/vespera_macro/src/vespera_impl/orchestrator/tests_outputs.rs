@@ -43,10 +43,7 @@ fn mark_cache(manifest: &Path) -> PathBuf {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "cache"))
         .expect("the first expansion writes a route cache");
-    let mut json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
-    json["hit_probe"] = serde_json::Value::Bool(true);
-    fs::write(&cache, json.to_string()).unwrap();
+    crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
     cache
 }
 

@@ -20,11 +20,17 @@ use super::stable_hash::{feed_opt_str, feed_str, feed_strs};
 /// Current cache format. Bump when the on-disk layout changes —
 /// old caches deserialize with `cache_format: 0` (serde default) and
 /// are treated as a miss.
-pub(super) const CACHE_FORMAT: u32 = 2;
+pub(super) const CACHE_FORMAT: u32 = 3;
 
 /// Cache for avoiding redundant route scanning and OpenAPI generation.
 /// Persisted to `target/vespera/routes-<tag>.cache` across builds (one
 /// file per `vespera!` invocation — see `super::invocation`).
+///
+/// The file is this header's JSON on its first line, then the cached route
+/// metadata's JSON (compact JSON never holds a raw newline): the header alone
+/// decides freshness, so a stale cache never deserializes its metadata, and
+/// the metadata is serialized straight from the scan instead of being cloned
+/// for it (see [`write_cache`], [`read_fresh_cache`]).
 ///
 /// The spec JSON strings themselves live in **sidecar files** (the
 /// `include_str!` embed file and the pretty sidecar) — the cache only
@@ -52,8 +58,6 @@ pub(super) struct VesperaCache {
     pub(super) schema_hash: u64,
     /// Hash of OpenAPI config (title, version, servers, docs_url, etc.)
     pub(super) config_hash: u64,
-    /// Cached route/struct metadata
-    pub(super) metadata: CollectedMetadata,
     /// Content hash of the compact spec in the embed sidecar file
     /// (content-addressed `vespera_spec-<tag>-<16 hex>.json`, see
     /// `openapi_io::embed_spec_path`).  `None` if docs disabled.
@@ -685,22 +689,69 @@ fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
     hasher.finish()
 }
 
-/// Try to read and deserialize a cache file. Returns None on any failure.
+/// A fresh cache: its header and its route metadata.
+pub(super) struct FreshCache {
+    pub(super) header: VesperaCache,
+    pub(super) metadata: CollectedMetadata,
+}
+
+impl std::ops::Deref for FreshCache {
+    type Target = VesperaCache;
+
+    fn deref(&self) -> &VesperaCache {
+        &self.header
+    }
+}
+
+/// Test-only: add a `hit_probe` key to the header of the cache at `path` (a
+/// miss rewrites the file and drops it, a hit leaves it).
+#[cfg(test)]
+pub(super) fn mark_cache_hit_probe(path: &Path) {
+    let content = std::fs::read_to_string(path).unwrap();
+    let (header, metadata) = split_cache(&content);
+    let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    header["hit_probe"] = serde_json::Value::Bool(true);
+    std::fs::write(path, format!("{header}\n{metadata}")).unwrap();
+}
+
+/// The header line and the metadata text of a cache file's `content`.
+fn split_cache(content: &str) -> (&str, &str) {
+    content.split_once('\n').unwrap_or((content, ""))
+}
+
+/// Try to read and deserialize a cache file's header. Returns None on any
+/// failure.
+#[cfg(test)]
 pub(super) fn read_cache(cache_path: &Path) -> Option<VesperaCache> {
     super::profile::bump(super::profile::Counter::FileRead);
     let content = std::fs::read_to_string(cache_path).ok()?;
-    serde_json::from_str(&content).ok()
+    serde_json::from_str(split_cache(&content).0).ok()
 }
 
-/// Write cache to disk. Failures are silently ignored (cache is best-effort).
-pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache) {
+/// The cache at `cache_path` when it is fresh for `key`; its metadata is
+/// deserialized only then. `None` on any failure (a miss).
+pub(super) fn read_fresh_cache(cache_path: &Path, key: &CacheKey<'_>) -> Option<FreshCache> {
+    super::profile::bump(super::profile::Counter::FileRead);
+    let content = std::fs::read_to_string(cache_path).ok()?;
+    let (header, metadata) = split_cache(&content);
+    let header: VesperaCache = serde_json::from_str(header).ok()?;
+    if !header.is_fresh(key) {
+        return None;
+    }
+    let metadata = serde_json::from_str(metadata).ok()?;
+    Some(FreshCache { header, metadata })
+}
+
+/// Write cache to disk: `cache`'s header line, then `metadata_json`.
+/// Failures are silently ignored (cache is best-effort).
+pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json: &str) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     super::profile::bump(super::profile::Counter::SpecSerialize);
-    if let Ok(json) = serde_json::to_string(cache) {
-        let _ = std::fs::write(cache_path, json);
-    }
+    // An unserializable header leaves an empty first line: a miss next time.
+    let header = serde_json::to_string(cache).unwrap_or_default();
+    let _ = std::fs::write(cache_path, format!("{header}\n{metadata_json}"));
 }
 
 #[cfg(test)]
