@@ -18,6 +18,7 @@ mod route_merge;
 mod schema_merge;
 mod sidecar_write;
 pub mod stable_hash;
+mod tag_gc;
 
 pub use orchestrator::{process_export_app, process_vespera_macro};
 /// For the hermetic-environment test in `env_access`.

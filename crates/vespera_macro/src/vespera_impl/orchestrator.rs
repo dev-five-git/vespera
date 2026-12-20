@@ -287,6 +287,11 @@ pub fn process_vespera_macro(
 
     let cron_jobs = current_crate_cron_jobs()?;
     stage("cron_discovery");
+    // Abandoned tags of this crate (edited macro arguments) are collected.
+    if let (Some(vespera_dir), Some((crate_tag, _))) = (cache_path.parent(), tag.rsplit_once('-')) {
+        super::tag_gc::note_tag(vespera_dir, crate_tag, &tag);
+    }
+    stage("tag_gc");
 
     let router = generate_router_code(
         &metadata,
