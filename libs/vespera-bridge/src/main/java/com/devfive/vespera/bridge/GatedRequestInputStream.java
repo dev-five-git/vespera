@@ -30,9 +30,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class GatedRequestInputStream extends InputStream {
 
+    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
+
     private final InputStream delegate;
     private final AtomicInteger inFlight = new AtomicInteger();
     private volatile boolean closed;
+    /** Whether a read failure was logged (at most once per stream). */
+    private volatile boolean readFailureLogged;
 
     GatedRequestInputStream(InputStream delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
@@ -63,8 +67,28 @@ final class GatedRequestInputStream extends InputStream {
         inFlight.incrementAndGet();
         try {
             return closed ? -1 : delegate.read(b, off, len);
+        } catch (IOException failure) {
+            logReadFailure(failure);
+            throw failure;
         } finally {
             inFlight.decrementAndGet();
+        }
+    }
+
+    /**
+     * The diagnostic for a failed body read (typically a client that aborted
+     * its upload), once per stream at DEBUG. The native pull clears the Java
+     * exception and aborts the request body without printing it, so this is
+     * the only trace, and it goes through the host's logging configuration.
+     */
+    private void logReadFailure(IOException failure) {
+        if (readFailureLogged) {
+            return;
+        }
+        readFailureLogged = true;
+        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "vespera: reading the streamed request body failed; the request body is aborted", failure);
         }
     }
 

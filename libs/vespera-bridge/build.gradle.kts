@@ -80,15 +80,25 @@ repositories {
 //
 // Compile target: Spring Boot 4.2 / Spring Framework 7.1.  Runtime support
 // for Spring Boot 3.5 / Framework 6.2 is verified by the `testBoot3` task.
-val springBootVersion = "4.2.0"
-val springFrameworkVersion = "7.1.0"
+val springBootVersion = "4.2.1"
+val springFrameworkVersion = "7.1.1"
 val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
-val micrometerVersion = "1.18.0"
+val micrometerVersion = "1.18.1"
 // Optional springdoc-openapi integration (VesperaSpringdocAutoConfiguration):
 // springdoc 3.x targets Boot 4, 2.x Boot 3.5 — the APIs the bridge uses exist in both.
+// springdoc <= 3.2.0 (and 2.x) bring swagger-core 2.2.x on Jackson 2; springdoc 3.2.1+
+// brings swagger-core 3 on Jackson 3 (`Json31.mapper()` returns tools.jackson's
+// ObjectMapper). VesperaOpenApiMerger links against neither Jackson (OpenApiJson +
+// SwaggerJson31), and all three lines are tested:
+//   `test`              springdocVersion             (Boot 4, swagger-core 2.2.x)
+//   `testSwaggerCore3`  springdocSwaggerCore3Version (Boot 4, swagger-core 3, no Jackson 2)
+//   `testBoot3`         springdoc3Version            (Boot 3.5, swagger-core 2.2.x)
+// Keep springdocVersion on the last swagger-core-2.2.x release (3.2.0) while that
+// line is supported: bumping it to 3.2.1+ leaves only `testBoot3` on swagger-core 2.2.x.
 val springdocVersion = "3.2.0"
-val springdoc3Version = "2.10.0"
+val springdocSwaggerCore3Version = "3.3.0"
+val springdoc3Version = "2.10.2"
 // Kotlin extensions: compiled against these, provided by the Kotlin app.
 // kotlinx-coroutines >= 1.7 carries `kotlinx.coroutines.future.await` in core.
 val kotlinVersion = "2.4.21"
@@ -118,13 +128,9 @@ dependencies {
     // only load when the application ships Micrometer (e.g. via Actuator).
     compileOnly("io.micrometer:micrometer-core:$micrometerVersion")
     // Optional: VesperaSpringdocAutoConfiguration only loads when the application
-    // ships springdoc-openapi (webmvc-api or -ui); its swagger-core / Jackson 2
-    // types come with it.
+    // ships springdoc-openapi (webmvc-api or -ui); its swagger-core types come
+    // with it. No bridge class references a Jackson type (see springdocVersion).
     compileOnly("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
-    // VesperaOpenApiMerger calls Jackson directly (ObjectMapper / JsonNode) next to
-    // swagger Json31; it loads only with springdoc. Declared so compileJava does not
-    // rely on springdoc pulling Jackson in transitively. compileOnly keeps it out of the POM.
-    compileOnly("com.fasterxml.jackson.core:jackson-databind:2.23.0")
     // Optional: the `vespera` Actuator health indicator. Boot 4 moved the health
     // API to spring-boot-health (org.springframework.boot.health.contributor);
     // Boot 3.5 keeps it in spring-boot-actuator (org.springframework.boot.actuate
@@ -151,7 +157,7 @@ dependencies {
     testImplementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
     testImplementation("org.springframework.boot:spring-boot-health:$springBootVersion")
     // VesperaWireTest cross-checks the hand-rolled JSON codec against Jackson.
-    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testImplementation("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")
@@ -185,7 +191,7 @@ dependencies {
     testBoot3Runtime("org.springframework.boot:spring-boot-actuator:$springBoot3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-test:$springBoot3Version")
     testBoot3Runtime("org.springframework:spring-test:$springFramework3Version")
-    testBoot3Runtime("com.fasterxml.jackson.core:jackson-databind:2.23.0")
+    testBoot3Runtime("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     testBoot3Runtime("org.junit.jupiter:junit-jupiter:6.1.3")
     testBoot3Runtime("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     testBoot3Runtime("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")
@@ -210,6 +216,58 @@ tasks.named("test") {
 
 tasks.named("check") {
     dependsOn(testBoot3)
+}
+
+// ── swagger-core 3 run (springdoc 3.2.1+) ─────────────────────────────────
+// The SAME compiled main + test classes on a Boot 4 runtime with springdoc
+// $springdocSwaggerCore3Version, whose swagger-core 3 is built on Jackson 3. Jackson 2
+// databind is excluded, so any bridge code still linked to Jackson 2 (or to
+// swagger-core 2.2.x's Jackson-2 signatures, like the pre-fix
+// `Json31.mapper()` call) fails here. Only the springdoc tests run: the rest of the
+// unit suite uses Jackson 2 as a test helper and does not touch springdoc.
+val testSwaggerCore3Runtime: Configuration = configurations.create("testSwaggerCore3Runtime") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    exclude(group = "com.fasterxml.jackson.core", module = "jackson-databind")
+}
+
+dependencies {
+    testSwaggerCore3Runtime("org.springframework.boot:spring-boot-starter-web:$springBootVersion")
+    testSwaggerCore3Runtime("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocSwaggerCore3Version")
+    testSwaggerCore3Runtime("org.springframework.boot:spring-boot-test:$springBootVersion")
+    testSwaggerCore3Runtime("org.springframework:spring-test:$springFrameworkVersion")
+    testSwaggerCore3Runtime("org.junit.jupiter:junit-jupiter:6.1.3")
+    testSwaggerCore3Runtime("org.assertj:assertj-core:3.27.7")
+    testSwaggerCore3Runtime("org.junit.platform:junit-platform-launcher:6.1.3")
+}
+
+val testSwaggerCore3 = tasks.register<Test>("testSwaggerCore3") {
+    description = "Runs the springdoc tests against springdoc $springdocSwaggerCore3Version (swagger-core 3, Jackson 3)."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    useJUnitPlatform()
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["main"].output + sourceSets["test"].output + testSwaggerCore3Runtime
+    // Class-file patterns (not a JUnit filter): the other test classes are never
+    // even loaded, as some of them link Jackson 2 test helpers.
+    include(
+        "**/OpenApiJsonTest*.class",
+        "**/VesperaOpenApiMergerTest*.class",
+        "**/VesperaSpringdoc*Test*.class",
+        "**/VesperaOpenApiDocsMappingTest*.class",
+        "**/InProcessOpenApiSourceTest*.class",
+        "**/SpringdocUiPathsTest*.class",
+        "**/SwaggerCoreLineTest*.class",
+    )
+    systemProperty("vespera.test.swaggerCoreMajor", "3")
+    shouldRunAfter(tasks.named("test"))
+}
+
+tasks.named("test") {
+    finalizedBy(testSwaggerCore3)
+}
+
+tasks.named("check") {
+    dependsOn(testSwaggerCore3)
 }
 
 tasks.named<Test>("test") {

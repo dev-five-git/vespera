@@ -43,6 +43,8 @@ final class WireHeaderReader {
     private final byte[] array;
     private int pos;
     private final int end;
+    /** This thread's direct-buffer string scratch, fetched on the first direct string. */
+    private byte[] directScratch;
 
     private WireHeaderReader(ByteBuffer buf, int off, int len) {
         this.buf = buf;
@@ -701,9 +703,19 @@ final class WireHeaderReader {
     }
 
     private String readAsciiString(int start, int len) {
-        return array != null
-                ? WireHeaderStringSupport.readAsciiString(array, start, len)
-                : WireHeaderStringSupport.readAsciiString(buf, start, len);
+        if (array != null) {
+            return WireHeaderStringSupport.readAsciiString(array, start, len);
+        }
+        if (buf.hasArray() || len > WireHeaderStringSupport.DIRECT_STRING_SCRATCH_MAX) {
+            return WireHeaderStringSupport.readAsciiString(buf, start, len);
+        }
+        // A direct buffer: the thread's string scratch, looked up once per
+        // parse (again only to grow it) instead of once per string.
+        byte[] scratch = directScratch;
+        if (scratch == null || scratch.length < len) {
+            scratch = directScratch = WireHeaderStringSupport.directStringScratch(len);
+        }
+        return WireHeaderStringSupport.readAsciiString(buf, start, len, scratch);
     }
 
     /**

@@ -503,8 +503,11 @@ public final class VesperaRequest {
             return head;
         }
         DecodedResponse d = head.decoded();
+        // `out` is local and complete (the native call returned), so its array
+        // backs this response alone.
         return new VesperaResponse(new DecodedResponse(
-                d.status(), d.headers(), d.metadata(), out.view(), d.validationErrors()));
+                d.status(), d.headers(), d.metadata(), out.view(), d.validationErrors()),
+                out.array(), 0);
     }
 
     /** Encode this request (with {@code payload} as body) via the shared wire codec. */
@@ -543,7 +546,10 @@ public final class VesperaRequest {
             throw new VesperaClientException("native dispatch returned no wire response");
         }
         try {
-            return new VesperaResponse(VesperaWireCodec.decodeResponse(wire));
+            // The body view is the tail of `wire` (a fresh native result nothing
+            // else holds), so bodyString() can decode it in place.
+            DecodedResponse decoded = VesperaWireCodec.decodeResponse(wire);
+            return new VesperaResponse(decoded, wire, wire.length - decoded.body().remaining());
         } catch (RuntimeException e) {
             throw new VesperaClientException("malformed wire response (" + wire.length + " bytes)", e);
         }
@@ -714,6 +720,11 @@ public final class VesperaRequest {
 
         ByteBuffer view() {
             return ByteBuffer.wrap(buf, 0, count).slice().asReadOnlyBuffer();
+        }
+
+        /** The array {@link #view()} reads (its first {@code size()} bytes); not a copy. */
+        byte[] array() {
+            return buf;
         }
     }
 }

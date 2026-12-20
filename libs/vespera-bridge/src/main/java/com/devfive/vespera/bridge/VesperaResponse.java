@@ -30,9 +30,34 @@ import com.devfive.vespera.bridge.VesperaBridge.DecodedResponse;
 public final class VesperaResponse {
 
     private final DecodedResponse decoded;
+    /**
+     * The array backing the body view, or {@code null} when unknown: lets
+     * {@link #bodyString(Charset)} decode in place instead of copying the body
+     * first. Never exposed; only {@link #body()}'s read-only view reads it.
+     */
+    private final byte @Nullable [] bodyArray;
+    private final int bodyOffset;
+    private final int bodyLength;
 
     VesperaResponse(DecodedResponse decoded) {
+        this(decoded, null, 0);
+    }
+
+    /**
+     * A response whose body bytes are {@code bodyArray[bodyOffset ..
+     * bodyOffset + body length)}, the same bytes the read-only body view of
+     * {@code decoded} reads. The array must belong to this response alone:
+     * nothing writes it afterwards and it is never handed out.
+     */
+    VesperaResponse(DecodedResponse decoded, byte @Nullable [] bodyArray, int bodyOffset) {
         this.decoded = Objects.requireNonNull(decoded, "decoded");
+        int length = decoded.body().remaining();
+        if (bodyArray != null) {
+            Objects.checkFromIndexSize(bodyOffset, length, bodyArray.length);
+        }
+        this.bodyArray = bodyArray;
+        this.bodyOffset = bodyOffset;
+        this.bodyLength = length;
     }
 
     /** HTTP status code the Rust router answered. */
@@ -118,7 +143,11 @@ public final class VesperaResponse {
         // new String(byte[]) decodes in bulk; Charset.decode on the read-only
         // body view (hasArray() == false) went byte by byte into a CharBuffer
         // and then copied it again. Malformed input is replaced the same way.
-        return new String(decoded.bodyBytes(), charset);
+        // With the backing array known, it decodes in place (no body copy).
+        byte[] array = bodyArray;
+        return array != null
+                ? new String(array, bodyOffset, bodyLength, charset)
+                : new String(decoded.bodyBytes(), charset);
     }
 
     /**

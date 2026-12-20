@@ -1,5 +1,4 @@
-import * as devup from '@devup-ui/react'
-import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterEach, describe, expect, it } from 'bun:test'
 import { act, fireEvent, render, waitFor } from 'bun-test-env-dom'
 import { useEffect } from 'react'
 
@@ -25,17 +24,21 @@ function DimmedProbe() {
 
 describe('ThemeToggle', () => {
   it('applies the theme after the click has finished propagating', async () => {
-    const setThemeSpy = spyOn(devup, 'setTheme').mockImplementation(() => {})
+    // Observed through the attribute setTheme writes: the devup-ui bun plugin
+    // rejects the `@devup-ui/react` namespace as a value, so it cannot be spied.
+    const root = document.documentElement
+    root.removeAttribute('data-theme')
     try {
       const { getByLabelText } = render(<ThemeToggle>toggle</ThemeToggle>)
 
       fireEvent.click(getByLabelText('Toggle color theme'))
       // The swap would detach the button mid-dispatch if it ran synchronously.
-      expect(setThemeSpy).not.toHaveBeenCalled()
+      expect(root.getAttribute('data-theme')).toBeNull()
 
-      await waitFor(() => expect(setThemeSpy).toHaveBeenCalledWith('light'))
+      await waitFor(() => expect(root.getAttribute('data-theme')).toBe('light'))
     } finally {
-      setThemeSpy.mockRestore()
+      root.removeAttribute('data-theme')
+      localStorage.removeItem('__DF_THEME_SELECTED__')
     }
   })
 

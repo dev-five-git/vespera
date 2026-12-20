@@ -19,6 +19,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -85,7 +86,12 @@ final class ReactiveFormBodySupport {
     static Mono<byte[]> recoverConsumedBody(ServerWebExchange exchange, byte[] body, long contentLength) {
         boolean shortRead = contentLength != 0
                 && (body.length == 0 || (contentLength > 0 && body.length < contentLength));
-        MediaType form = shortRead && !framedBodyless(exchange, contentLength) ? formContentType(exchange) : null;
+        // The cheap header check first: framedBodyless reads the protocol reflectively, and
+        // every length-less GET is a short read, so it only runs for a short form body.
+        MediaType form = shortRead ? formContentType(exchange) : null;
+        if (form != null && framedBodyless(exchange, contentLength)) {
+            form = null;
+        }
         if (form == null) {
             return Mono.just(body);
         }
@@ -227,17 +233,49 @@ final class ReactiveFormBodySupport {
             while (inner instanceof ServerHttpRequestDecorator decorator) {
                 inner = decorator.getDelegate();
             }
-            Object nativeRequest = invokeNoArg(inner, "getNativeRequest");
-            return nativeRequest == null ? "" : String.valueOf(invokeNoArg(nativeRequest, "version"));
+            Object nativeRequest = invokeNoArg(inner, NATIVE_REQUEST);
+            if (nativeRequest == null) {
+                return "";
+            }
+            Object version = invokeNoArg(nativeRequest, VERSION);
+            return version == null ? "" : String.valueOf(version);
         } catch (ReflectiveOperationException | RuntimeException unknown) {
             return "";
         }
     }
 
-    private static Object invokeNoArg(Object target, String name) throws ReflectiveOperationException {
-        Method method = target.getClass().getMethod(name);
-        method.setAccessible(true);
-        return method.invoke(target);
+    /** {@code getNativeRequest()} per request class, looked up once (absent → {@code ""}). */
+    private static final ClassValue<Optional<Method>> NATIVE_REQUEST = noArgMethod("getNativeRequest");
+
+    /** {@code version()} per native request class, looked up once (absent → {@code ""}). */
+    private static final ClassValue<Optional<Method>> VERSION = noArgMethod("version");
+
+    /**
+     * A per-class cache of the public no-arg method {@code name}, made accessible; empty when
+     * the class has none or it cannot be made accessible (for example in a native image
+     * without reflection metadata), which {@link #reactorHttpVersion} reads as an unknown
+     * protocol, as an uncached failed lookup did.
+     */
+    private static ClassValue<Optional<Method>> noArgMethod(String name) {
+        return new ClassValue<>() {
+            @Override
+            protected Optional<Method> computeValue(Class<?> type) {
+                try {
+                    Method method = type.getMethod(name);
+                    method.setAccessible(true);
+                    return Optional.of(method);
+                } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                    return Optional.empty();
+                }
+            }
+        };
+    }
+
+    /** {@code null} — read as an unknown protocol — when the cached lookup found no method. */
+    private static Object invokeNoArg(Object target, ClassValue<Optional<Method>> lookup)
+            throws ReflectiveOperationException {
+        Method method = lookup.get(target.getClass()).orElse(null);
+        return method == null ? null : method.invoke(target);
     }
 
     /** Re-encode {@code form} as an {@code application/x-www-form-urlencoded} body. */

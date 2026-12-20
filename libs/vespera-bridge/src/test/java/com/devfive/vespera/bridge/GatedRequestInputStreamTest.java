@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -168,5 +169,60 @@ class GatedRequestInputStreamTest {
         gate.available();
         assertEquals(Boolean.TRUE, inFlightDuringAvailable.get(),
                 "the delegate's available() was in flight when the gate detached");
+    }
+
+    /**
+     * A failed body read (a client that aborted its upload) is rethrown unchanged, so the
+     * native pull still aborts the request body, and logged at DEBUG once per stream (the
+     * native side no longer prints the stack trace to stderr).
+     */
+    @Test
+    void aFailedReadIsRethrownAndLoggedAtDebugOncePerStream() throws Exception {
+        java.util.logging.Logger jul = java.util.logging.Logger.getLogger(VesperaBridge.class.getName());
+        java.util.logging.Level previousLevel = jul.getLevel();
+        java.util.List<java.util.logging.LogRecord> records =
+                java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.logging.Handler capture = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                records.add(record);
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        capture.setLevel(java.util.logging.Level.ALL);
+        jul.setLevel(java.util.logging.Level.FINE);
+        jul.addHandler(capture);
+        try {
+            IOException reset = new IOException("connection reset by peer");
+            GatedRequestInputStream gate = new GatedRequestInputStream(new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw reset;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    throw reset;
+                }
+            });
+
+            assertSame(reset, assertThrows(IOException.class, () -> gate.read(new byte[8], 0, 8)));
+            assertSame(reset, assertThrows(IOException.class, () -> gate.read(new byte[8], 0, 8)));
+
+            java.util.List<java.util.logging.LogRecord> failures = records.stream()
+                    .filter(record -> record.getThrown() == reset)
+                    .toList();
+            assertEquals(1, failures.size(), "logged once per stream");
+            assertEquals(java.util.logging.Level.FINE, failures.get(0).getLevel());
+            assertFalse(gate.detach(), "no read is left in flight after a failure");
+        } finally {
+            jul.removeHandler(capture);
+            jul.setLevel(previousLevel);
+        }
     }
 }

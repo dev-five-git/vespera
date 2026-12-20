@@ -455,11 +455,12 @@ pub fn make_pull_closure(
         // the per-chunk frame would be pure overhead.
         let result: jni::errors::Result<RequestChunk> =
             with_cached_daemon_env_no_frame(&jvm, |env| {
-                // The Java `read()` threw. Print its stack trace to System.err
-                // (`ExceptionDescribe` also clears the exception); the request
-                // body aborts either way.
+                // The Java `read()` threw: clear it and abort the request body.
+                // No `ExceptionDescribe`: a client-aborted upload is routine, and
+                // a raw stack trace on stderr bypasses the host's logging; the
+                // Java side (`GatedRequestInputStream`) logs the failure at DEBUG.
                 let Ok(n) = call_input_stream_read(env, &stream, &buf) else {
-                    env.exception_describe();
+                    clear_pending_exception(env);
                     return Ok(RequestChunk::Error);
                 };
                 // A thrown `read()` must ABORT the request body so a truncated
@@ -469,7 +470,7 @@ pub fn make_pull_closure(
                 // `call_method_unchecked` post-checks the exception like the
                 // checked `call_method` (see `call_object_arg_method`) — so the
                 // `Err` arm above aborts (`RequestChunk::Error`) after
-                // describing and clearing the exception. This
+                // clearing the exception. This
                 // check is defence in depth: should an `Ok(n)` ever arrive
                 // with an exception pending (a jni version whose unchecked
                 // call stops post-checking), `n` is garbage and is not

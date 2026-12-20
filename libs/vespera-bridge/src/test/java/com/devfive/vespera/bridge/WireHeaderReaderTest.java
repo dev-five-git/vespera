@@ -549,4 +549,21 @@ class WireHeaderReaderTest {
                 "wire header JSON: truncated unicode escape at offset "
                         + (truncatedUnicode.length() - 2));
     }
+
+    /**
+     * A direct-buffer parse fetches the string scratch once and grows it mid-parse
+     * (a value past the 256-byte initial scratch, one past the 8 KiB scratch cap);
+     * every string, before and after each growth, still decodes exactly as on the
+     * heap path.
+     */
+    @Test
+    void directParseReusesAndGrowsTheStringScratchAcrossStrings() {
+        String mid = "m".repeat(300);
+        String huge = "h".repeat(9000);
+        Captured captured = run("{\"status\":200,\"headers\":{\"a\":\"short\",\"x-mid\":\"" + mid
+                + "\",\"b\":\"after-mid\",\"x-huge\":\"" + huge + "\",\"c\":\"after-huge\"}}");
+
+        assertEquals(List.of("a=short", "x-mid=" + mid, "b=after-mid", "x-huge=" + huge, "c=after-huge"),
+                captured.headers());
+    }
 }

@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.function.Consumer;
 
 /**
  * The proxy's {@link DispatchMode#DIRECT} path: a pooled direct-buffer
@@ -109,10 +110,9 @@ final class DirectModeDispatcher {
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
             WireResponseWriter.BodyPermittingOutputStream bodyOut =
                     new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
-            streamHeaderFirst(response, () -> stashed.streamTo(
-                    headerBytes -> bodyOut.applyPermitsBody(
-                            WireResponseWriter.applyDecodedHeader(headerBytes, response, method)),
-                    bodyOut));
+            HeaderConsumer header = new HeaderConsumer(headerBytes -> bodyOut.applyPermitsBody(
+                    WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
+            streamHeaderFirst(response, exchange, header, () -> stashed.streamTo(header, bodyOut));
             return;
         } catch (VesperaDirectBufferPool.PooledFallbackRejectedException rejected) {
             // oversize-policy=throw refused the heap fallback before anything
@@ -121,7 +121,7 @@ final class DirectModeDispatcher {
             // request (any method — it runs once) without remembering the
             // route as an overflowing one.
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
-            streamResponse(response, appName, method, path, query, headers, body);
+            streamResponse(response, appName, method, path, query, headers, body, exchange);
             return;
         } catch (VesperaBridge.BufferTooSmallException overflow) {
             // The first dispatch already ran; its oversized result was discarded.
@@ -139,7 +139,7 @@ final class DirectModeDispatcher {
                 // front — recorded only here, where we actually fall back.
                 overflowMemory.recordOverflow(appName, method, path, query);
                 ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
-                streamResponse(response, appName, method, path, query, headers, body);
+                streamResponse(response, appName, method, path, query, headers, body, exchange);
                 return;
             }
             // Retry disabled: re-running could return a different response,
@@ -171,21 +171,57 @@ final class DirectModeDispatcher {
      * streams chunk-by-chunk to the servlet output stream.  Status
      * and headers commit through the JNI header callback BEFORE the
      * first body byte hits the wire.  The {@code STREAMING} mode and the
-     * DIRECT overflow fallback.
+     * DIRECT overflow fallback.  {@code exchange} (nullable) is completed
+     * with the stream's failure when the proxy answers it (see
+     * {@link #streamHeaderFirst(HttpServletResponse, ProxyExchange, HeaderConsumer, HeaderFirstStream)}).
      */
     static void streamResponse(
             HttpServletResponse response,
             String appName, String method, String path, String query,
-            VesperaBridge.HeaderSource headers, byte[] body) throws IOException {
+            VesperaBridge.HeaderSource headers, byte[] body, ProxyExchange exchange) throws IOException {
         byte[] wireReq = VesperaBridge.encodeRequest(
                 appName, method, path, query, headers, body);
         WireResponseWriter.BodyPermittingOutputStream bodyOut =
                 new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
-        streamHeaderFirst(response, () -> VesperaBridge.dispatchStreamingWithHeader(
-                wireReq,
-                headerBytes -> bodyOut.applyPermitsBody(
-                        WireResponseWriter.applyDecodedHeader(headerBytes, response, method)),
-                bodyOut));
+        HeaderConsumer header = new HeaderConsumer(headerBytes -> bodyOut.applyPermitsBody(
+                WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
+        streamHeaderFirst(response, exchange, header,
+                () -> VesperaBridge.dispatchStreamingWithHeader(wireReq, header, bodyOut));
+    }
+
+    /**
+     * The header callback of a header-first native call, remembering the
+     * {@link RuntimeException} it threw.  The native side clears a Java
+     * exception thrown by the callback and aborts with a cause-less
+     * {@link VesperaStreamAbortedException}; {@link #suppressInto} attaches the
+     * callback's own failure to that abort so the WARN line shows it.
+     */
+    static final class HeaderConsumer implements Consumer<byte[]> {
+        private final Consumer<byte[]> delegate;
+        /** Written by the callback thread, read once the native call returned. */
+        private volatile RuntimeException thrown;
+
+        HeaderConsumer(Consumer<byte[]> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void accept(byte[] header) {
+            try {
+                delegate.accept(header);
+            } catch (RuntimeException failure) {
+                thrown = failure;
+                throw failure;
+            }
+        }
+
+        /** Attach the callback's failure, if any, to {@code aborted} as a suppressed exception. */
+        void suppressInto(Throwable aborted) {
+            RuntimeException failure = thrown;
+            if (failure != null && failure != aborted && aborted.getCause() != failure) {
+                aborted.addSuppressed(failure);
+            }
+        }
     }
 
     /**
@@ -208,11 +244,30 @@ final class DirectModeDispatcher {
      */
     static void streamHeaderFirst(HttpServletResponse response, HeaderFirstStream stream)
             throws IOException {
+        streamHeaderFirst(response, null, null, stream);
+    }
+
+    /**
+     * {@link #streamHeaderFirst(HttpServletResponse, HeaderFirstStream)}, plus:
+     * a failure of {@code header} (nullable) is attached to the abort, and when
+     * the proxy answers the abort itself, {@code exchange} (nullable) is
+     * completed with it as the cause (first-wins, as the bidirectional path
+     * does), so the WARN line and the observers see why.  A committed failure is
+     * rethrown and the caller's catch completes the exchange with it.
+     */
+    static void streamHeaderFirst(HttpServletResponse response, ProxyExchange exchange,
+            HeaderConsumer header, HeaderFirstStream stream) throws IOException {
         try {
             stream.run();
         } catch (IOException aborted) {
+            if (header != null) {
+                header.suppressInto(aborted);
+            }
             if (!ProxyErrors.writeStreamAbort(response, aborted, false)) {
                 throw aborted;
+            }
+            if (exchange != null) {
+                exchange.complete(response.getStatus(), ProxyServletResponse.panicked(response), aborted);
             }
             return;
         }
