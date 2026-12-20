@@ -356,4 +356,9 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
             proxied.markPanicked();
         }
     }
+
+    /** Whether {@code response} is a proxy wrapper flagged as panicked. */
+    static boolean panicked(HttpServletResponse response) {
+        return response instanceof ProxyServletResponse proxied && proxied.panicked();
+    }
 }

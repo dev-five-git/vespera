@@ -414,7 +414,8 @@ public class VesperaProxyController {
                 return dispatchAsyncFlow(appName, method, path, query, headers, body,
                         response, exchange);
             case STREAMING:
-                DirectModeDispatcher.streamResponse(response, appName, method, path, query, headers, body);
+                DirectModeDispatcher.streamResponse(
+                        response, appName, method, path, query, headers, body, exchange);
                 return null;
             case DIRECT:
             default:
@@ -874,13 +875,18 @@ public class VesperaProxyController {
         // read() (bounded join); the gate keeps it off the servlet stream
         // once the dispatch returned.
         GatedRequestInputStream requestBody = new GatedRequestInputStream(servletBody);
-        DirectModeDispatcher.HeaderFirstStream stream = () -> VesperaBridge.dispatchFullStreamingWithHeader(
-                wireHeader,
+        DirectModeDispatcher.HeaderConsumer header = new DirectModeDispatcher.HeaderConsumer(
                 headerBytes -> bodyOut.applyPermitsBody(
-                        WireResponseWriter.applyDecodedHeader(headerBytes, response, method)),
-                requestBody,
-                bodyOut);
-        streamBidirectional(stream, response, requestBody, exchange);
+                        WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
+        DirectModeDispatcher.HeaderFirstStream stream = () ->
+                VesperaBridge.dispatchFullStreamingWithHeader(wireHeader, header, requestBody, bodyOut);
+        streamBidirectional(stream, response, requestBody, exchange, header);
+    }
+
+    static void streamBidirectional(DirectModeDispatcher.HeaderFirstStream stream,
+            ProxyServletResponse response, GatedRequestInputStream requestBody, ProxyExchange exchange)
+            throws IOException {
+        streamBidirectional(stream, response, requestBody, exchange, null);
     }
 
     /**
@@ -889,11 +895,12 @@ public class VesperaProxyController {
      * {@code 500} once the request body is detached, and the exchange is completed
      * with that failure as its cause (the one WARN line carries it). When the
      * response is already committed the failure is rethrown, and the caller's
-     * catch completes the exchange with it.
+     * catch completes the exchange with it. A failure of {@code header}
+     * (nullable) is attached to the abort as a suppressed exception.
      */
     static void streamBidirectional(DirectModeDispatcher.HeaderFirstStream stream,
-            ProxyServletResponse response, GatedRequestInputStream requestBody, ProxyExchange exchange)
-            throws IOException {
+            ProxyServletResponse response, GatedRequestInputStream requestBody, ProxyExchange exchange,
+            DirectModeDispatcher.HeaderConsumer header) throws IOException {
         IOException aborted = null;
         boolean detached;
         try {
@@ -901,6 +908,9 @@ public class VesperaProxyController {
         } catch (IOException failure) {
             // Failed after the Rust header was applied (panic, body error):
             // answered below once the request body is detached.
+            if (header != null) {
+                header.suppressInto(failure);
+            }
             aborted = failure;
         } finally {
             detached = detachRequestBody(requestBody, response);
