@@ -915,7 +915,7 @@ mod tests {
         let layout = layout_for(dir.path(), None);
         let path = dir.path().join(file);
         assert_eq!(layout.module_path_of(&path).join("::"), module);
-        // Memoised within the epoch.
+        // Memoised (across invocations while the tree is unchanged).
         assert_eq!(layout.module_path_of(&path).join("::"), module);
     }
 
