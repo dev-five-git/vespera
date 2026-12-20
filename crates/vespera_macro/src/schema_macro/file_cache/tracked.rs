@@ -66,7 +66,7 @@ fn checked_once(checked: &Cell<(u64, bool)>, check: impl FnOnce() -> bool) -> bo
 /// equality, not by hash: a collision can never serve a stale result.
 struct Cutoff {
     path: Rc<Path>,
-    type_key: usize,
+    type_id: std::any::TypeId,
     check: Box<dyn Fn() -> bool>,
     checked: Cell<(u64, bool)>,
 }
@@ -89,12 +89,12 @@ impl Group {
 impl Dep {
     /// The sort / dedup key: files and directories by path, a group by
     /// identity.
-    fn key(&self) -> (u8, &Path, usize) {
+    fn key(&self) -> (u8, &Path, usize, Option<std::any::TypeId>) {
         match self {
-            Self::File(path, _) => (0, path, 0),
-            Self::Dir(path, _) => (1, path, 0),
-            Self::Group(group) => (2, Path::new(""), Rc::as_ptr(group) as usize),
-            Self::Cutoff(cutoff) => (3, &cutoff.path, cutoff.type_key),
+            Self::File(path, _) => (0, path, 0, None),
+            Self::Dir(path, _) => (1, path, 0, None),
+            Self::Group(group) => (2, Path::new(""), Rc::as_ptr(group) as usize, None),
+            Self::Cutoff(cutoff) => (3, &cutoff.path, 0, Some(cutoff.type_id)),
         }
     }
 }
@@ -181,14 +181,9 @@ pub(super) fn record_cutoff(
     check: impl FnOnce() -> Box<dyn Fn() -> bool>,
 ) {
     record_with(|| {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        type_id.hash(&mut hasher);
-        #[allow(clippy::cast_possible_truncation)]
-        let type_key = hasher.finish() as usize;
         Dep::Cutoff(Rc::new(Cutoff {
             path: Rc::from(path),
-            type_key,
+            type_id,
             check: check(),
             checked: Cell::new((super::current_epoch(), true)),
         }))

@@ -208,6 +208,13 @@ fn probe<L: LookupTable>(key: (&str, &str)) -> Probe<L::Value> {
     Probe::Miss(layout)
 }
 
+/// Count a hit of table `L` and hand its value out.
+fn served<L: LookupTable>(value: L::Value) -> L::Value {
+    profile::bump(profile::Counter::PathLookupHit);
+    FILE_CACHE.with(|cache| L::count_hit(&mut cache.borrow_mut()));
+    value
+}
+
 /// Serve `key` from table `L`, or `resolve` it and cache the result with every
 /// input the probe and the resolution read.
 fn cached_lookup<L: LookupTable>(
@@ -216,11 +223,7 @@ fn cached_lookup<L: LookupTable>(
 ) -> L::Value {
     let (probe, mut deps) = tracked::tracked(|| probe::<L>(key));
     let layout = match probe {
-        Probe::Hit(value) => {
-            profile::bump(profile::Counter::PathLookupHit);
-            FILE_CACHE.with(|cache| L::count_hit(&mut cache.borrow_mut()));
-            return value;
-        }
+        Probe::Hit(value) => return served::<L>(value),
         Probe::Miss(layout) => layout,
     };
     profile::bump(profile::Counter::PathLookupMiss);

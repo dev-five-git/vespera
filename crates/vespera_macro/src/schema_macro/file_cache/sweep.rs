@@ -69,7 +69,7 @@ pub fn sweep_if_due(epoch: u64, stable: bool) {
 mod tests {
     use tempfile::TempDir;
 
-    use super::super::{FILE_CACHE, bump_epoch, get_struct_from_schema_path};
+    use super::super::{FILE_CACHE, bump_epoch, get_fk_column, get_struct_from_schema_path};
     use super::*;
 
     /// 10,000 distinct bogus lookups (one per epoch, as an IDE typing paths
@@ -90,6 +90,7 @@ mod tests {
             bump_epoch();
             assert!(get_struct_from_schema_path("crate::Model").is_some());
             assert!(get_struct_from_schema_path(&format!("crate::bogus{n}::Model")).is_none());
+            assert!(get_fk_column(&format!("crate::bogus{n}::Schema"), "Rel").is_none());
             FILE_CACHE.with(|cache| {
                 let cache = cache.borrow();
                 assert!(
@@ -98,6 +99,7 @@ mod tests {
                     cache.struct_lookup.len()
                 );
                 assert!(cache.mtime_epoch_cache.len() <= 4 * bound);
+                assert!(cache.fk_column_lookup.len() <= bound);
                 assert!(cache.missing_file_content_epoch.len() <= 4 * bound);
             });
         }
