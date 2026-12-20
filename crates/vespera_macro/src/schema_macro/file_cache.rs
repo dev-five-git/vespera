@@ -5,7 +5,7 @@
 //! - The list of `.rs` files per source directory
 //! - File contents with mtime-based invalidation
 //! - Struct definitions per file (struct name → definition string), struct
-//!   / FK-column lookups by schema path, module paths and circular-reference
+//!   / FK-column lookups by schema path, and circular-reference
 //!   analyses
 //!
 //! Uses `thread_local!` because `syn::File` (and proc-macro types within it)
@@ -193,8 +193,8 @@ struct FileCache {
     ast_parses: usize,
 
     // --- Phase 4 caches ---
-    /// Cached circular reference analysis results: (module_path, definition) → analysis.
-    circular_analysis: HashMap<(String, String), (u64, CircularAnalysis)>,
+    /// Circular reference analyses of this epoch: modules → (definition, analysis).
+    circular_analysis: HashMap<String, Vec<(String, CircularAnalysis)>>,
     /// Cached struct lookups by schema path plus dependency fingerprint.
     /// `None` values are cached (negative cache) to avoid repeated failed lookups.
     /// `Arc` because `StructMetadata.definition` holds the full struct
@@ -202,8 +202,6 @@ struct FileCache {
     struct_lookup: HashMap<String, PathLookupEntry<Option<Arc<StructMetadata>>>>,
     /// Cached FK column lookups plus dependency fingerprint.
     fk_column_lookup: HashMap<String, HashMap<String, PathLookupEntry<Option<FkColumns>>>>,
-    /// Cached module path extraction from schema paths: path_str → Vec<module segments>.
-    module_path_cache: HashMap<String, Vec<String>>,
     /// Cached struct definitions from files: file_path → (fingerprint, struct_name → definition_string).
     /// Unlike `syn::File`, strings have no `proc_macro::Span` handles, safe to cache.
     struct_definitions: HashMap<PathBuf, (FileFingerprint, HashMap<String, String>)>,
@@ -221,7 +219,6 @@ struct FileCache {
     circular_cache_hits: usize,
     struct_lookup_cache_hits: usize,
     fk_column_cache_hits: usize,
-    module_path_cache_hits: usize,
     struct_def_cache_hits: usize,
 
     // --- Epoch caching ---
@@ -253,13 +250,11 @@ thread_local! {
         circular_analysis: HashMap::with_capacity(16),
         struct_lookup: HashMap::with_capacity(32),
         fk_column_lookup: HashMap::with_capacity(16),
-        module_path_cache: HashMap::with_capacity(32),
         manifest_dir: None,
         manifest_dir_epoch: 0,
         circular_cache_hits: 0,
         struct_lookup_cache_hits: 0,
         fk_column_cache_hits: 0,
-        module_path_cache_hits: 0,
         struct_definitions: HashMap::with_capacity(32),
         struct_def_cache_hits: 0,
         epoch: 0,
@@ -809,11 +804,6 @@ fn profile_summary_report() -> Option<String> {
                 "  struct definitions: {} cache hits, {} entries",
                 cache.struct_def_cache_hits,
                 cache.struct_definitions.len()
-            ),
-            format!(
-                "  module path: {} cache hits, {} entries",
-                cache.module_path_cache_hits,
-                cache.module_path_cache.len()
             ),
             retained_line(&cache),
         ]

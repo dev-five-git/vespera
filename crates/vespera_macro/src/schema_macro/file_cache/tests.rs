@@ -82,7 +82,7 @@ fn test_print_profile_summary_with_profile_env() {
     let before = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert!(before.starts_with("[vespera-profile] File cache stats:\n"));
     assert!(before.contains("\n  struct parses: "));
-    assert!(before.contains("\n  module path: "));
+    assert!(before.contains("\n  struct definitions: "));
     parse_struct_cached("pub struct Probe;").expect("probe parses");
     let after = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert_ne!(before, after, "a struct parse must change the report");

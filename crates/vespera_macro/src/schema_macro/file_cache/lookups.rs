@@ -7,7 +7,7 @@
 //! resolution: struct / FK / module-path / circular lookups) from the raw
 //! file/dir/content caching that remains in `file_cache.rs`, and operate on a
 //! disjoint set of [`super::FileCache`] fields (`circular_analysis`,
-//! `struct_lookup`, `fk_column_lookup`, `module_path_cache`). They share the
+//! `struct_lookup`, `fk_column_lookup`). They share the
 //! parent's `FILE_CACHE` thread-local and read files only through its public
 //! readers, so every input they read is recorded ([`tracked`]).
 
@@ -241,21 +241,18 @@ fn cached_lookup<L: LookupTable>(
 
 /// Get or compute circular reference analysis, with caching.
 ///
-/// The cache key is `(source module | related module, definition)`; an
-/// entry lives for one epoch (macro invocation), since a transitive cycle
-/// check reads other models from disk.
+/// Keyed by `source module | related module`, then by the definition text
+/// (compared, not cloned or hashed, on a hit). The table is cleared at every
+/// epoch bump: a transitive cycle check reads other models from disk.
 pub fn get_circular_analysis(
     source_module_path: &[String],
     related_module_path: &[String],
     definition: &str,
 ) -> CircularAnalysis {
-    let key = (
-        format!(
-            "{}|{}",
-            source_module_path.join("::"),
-            related_module_path.join("::")
-        ),
-        definition.to_string(),
+    let modules = format!(
+        "{}|{}",
+        source_module_path.join("::"),
+        related_module_path.join("::")
     );
 
     // The borrow must end before analyzing: analysis re-enters FILE_CACHE.
@@ -263,8 +260,9 @@ pub fn get_circular_analysis(
         let cache = cache.borrow();
         cache
             .circular_analysis
-            .get(&key)
-            .filter(|(epoch, _)| *epoch == cache.epoch)
+            .get(&modules)?
+            .iter()
+            .find(|(cached, _)| cached == definition)
             .map(|(_, analysis)| analysis.clone())
     });
     if let Some(result) = cached {
@@ -275,9 +273,12 @@ pub fn get_circular_analysis(
     let result = analyze_circular_refs(source_module_path, related_module_path, definition);
 
     FILE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let epoch = cache.epoch;
-        cache.circular_analysis.insert(key, (epoch, result.clone()));
+        cache
+            .borrow_mut()
+            .circular_analysis
+            .entry(modules)
+            .or_default()
+            .push((definition.to_string(), result.clone()));
     });
 
     result
@@ -309,19 +310,11 @@ pub fn get_fk_column(schema_path: &str, via_rel: &str) -> Option<(String, Option
     })
 }
 
-/// Get or compute module path from schema path, with caching.
-///
-/// Wraps `extract_module_path_from_schema_path` logic with a `HashMap<String, Vec<String>>`
-/// cache. The `schema_path` TokenStream is stringified once for both cache key and computation,
-/// avoiding the double `.to_string()` that would occur when calling the uncached function.
+/// The module path of a schema path (its segments without the last). Not
+/// cached: a cache hit cost as much as the computation (stringify, hash,
+/// clone) and its entries were never evicted.
 pub fn get_module_path_from_schema_path(schema_path: &proc_macro2::TokenStream) -> Vec<String> {
     let path_str = schema_path.to_string();
-
-    let cached = FILE_CACHE.with(|cache| cache.borrow().module_path_cache.get(&path_str).cloned());
-    if let Some(result) = cached {
-        FILE_CACHE.with(|cache| cache.borrow_mut().module_path_cache_hits += 1);
-        return result;
-    }
 
     // Raw identifiers (`r#type`) are un-raw'd like every other module path.
     // A leading `::` keeps its empty first segment (the extern-crate root, as
@@ -336,13 +329,6 @@ pub fn get_module_path_from_schema_path(schema_path: &proc_macro2::TokenStream) 
         .map(|(_, s)| s.to_string())
         .collect();
     result.pop();
-
-    FILE_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .module_path_cache
-            .insert(path_str, result.clone());
-    });
 
     result
 }
@@ -524,16 +510,12 @@ mod tests {
         );
     }
 
-    /// The second lookup of one schema path is a cache hit.
+    /// A schema path's module path is its segments without the last.
     #[test]
-    fn module_path_lookup_returns_cached_value() {
+    fn module_path_drops_the_last_segment() {
         let schema_path = quote::quote!(crate::models::user::Schema);
         let expected = vec!["crate", "models", "user"];
-        let hits = || FILE_CACHE.with(|cache| cache.borrow().module_path_cache_hits);
         assert_eq!(get_module_path_from_schema_path(&schema_path), expected);
-        let before = hits();
-        assert_eq!(get_module_path_from_schema_path(&schema_path), expected);
-        assert_eq!(hits(), before + 1);
     }
 
     /// L4 (round 13): a probed but MISSING file outside the module directory
@@ -573,6 +555,26 @@ mod tests {
             "{}",
             found.definition
         );
+    }
+
+    /// Two definitions under the same module pair are two entries; repeating
+    /// one is a hit.
+    #[test]
+    fn circular_analysis_is_keyed_by_modules_then_definition() {
+        bump_epoch();
+        let modules = (
+            ["crate".to_string()],
+            ["crate".to_string(), "y".to_string()],
+        );
+        let analyze = |definition: &str| get_circular_analysis(&modules.0, &modules.1, definition);
+        let hits = || FILE_CACHE.with(|cache| cache.borrow().circular_cache_hits);
+        let _ = analyze("pub struct Model { pub id: i32 }");
+        let _ = analyze("pub struct Model { pub other: i64 }");
+        let before = hits();
+        let _ = analyze("pub struct Model { pub id: i32 }");
+        assert_eq!(hits(), before + 1);
+        FILE_CACHE
+            .with(|cache| assert_eq!(cache.borrow().circular_analysis["crate|crate::y"].len(), 2));
     }
 
     /// L5 (round 13): circular analyses are readable only in their epoch, so
