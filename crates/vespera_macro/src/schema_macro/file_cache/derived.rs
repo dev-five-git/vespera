@@ -127,13 +127,12 @@ pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Opti
 /// Record that `path`'s `type_id` value was confirmed in `epoch`.
 fn stamp(path: &Path, type_id: TypeId, epoch: u64) {
     DERIVED.with(|cache| {
-        if let Some((_, entry)) = cache
-            .borrow_mut()
-            .get_mut(path)
-            .and_then(|entries| entries.iter_mut().find(|(id, _)| *id == type_id))
-        {
-            entry.validated_epoch = epoch;
-        }
+        // Always present: nothing between the hit and the stamp removes it.
+        let mut cache = cache.borrow_mut();
+        let entries = cache.get_mut(path).into_iter().flatten();
+        entries
+            .filter(|(id, _)| *id == type_id)
+            .for_each(|(_, entry)| entry.validated_epoch = epoch);
     });
 }
 

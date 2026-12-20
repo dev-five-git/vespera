@@ -297,11 +297,9 @@ pub fn bump_epoch() {
 fn profile_every_epoch() -> bool {
     static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let compute = || crate::env_access::var("VESPERA_PROFILE").is_ok_and(|value| value == "epoch");
-    if cfg!(test) {
-        compute()
-    } else {
-        *EVERY.get_or_init(compute)
-    }
+    cfg!(test)
+        .then(compute)
+        .unwrap_or_else(|| *EVERY.get_or_init(compute))
 }
 
 /// Whether the sources cannot change for the rest of this process: the

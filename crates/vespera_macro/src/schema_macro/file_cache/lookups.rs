@@ -190,9 +190,13 @@ fn probe<L: LookupTable>(key: (&str, &str)) -> Probe<L::Value> {
         FILE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let epoch = cache.epoch;
-            if let Some(entry) = L::entry(&mut cache, key) {
+            let entry = L::entry(&mut cache, key);
+            // Always present: the probe holds no borrow that could drop it.
+            let stamped = entry.is_some_and(|entry| {
                 entry.last_epoch_validated = epoch;
-            }
+                true
+            });
+            debug_assert!(stamped);
         });
         tracked::replay(&deps);
         return Probe::Hit(value);
