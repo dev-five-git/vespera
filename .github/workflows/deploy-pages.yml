@@ -45,16 +45,15 @@ jobs:
         with:
           node-version: 22
 
-      - name: Cache Next.js build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            apps/landing/.next/cache
-          # One pattern per extension: hashFiles (@actions/glob) has no brace
-          # expansion, so a `*.{js,ts}` pattern matched nothing and froze the key.
-          key: nextjs-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}-${{ hashFiles('apps/landing/**/*.js', 'apps/landing/**/*.jsx', 'apps/landing/**/*.ts', 'apps/landing/**/*.tsx', 'apps/landing/**/*.md', 'apps/landing/**/*.mdx') }}
-          restore-keys: |
-            nextjs-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}-
+      # No `apps/landing/.next/cache` (Turbopack persistent cache) on purpose:
+      # with @devup-ui/next-plugin 1.1 the Turbopack setup that writes
+      # `df/devup-ui/devup-ui.css` runs deferred, in the background, and on a
+      # fresh checkout (no `df/`) a restored cache lets Turbopack resolve the
+      # cached modules' `df/devup-ui/devup-ui.css?fileNum=N` imports before
+      # that file exists, so the build fails with "Module not found" (CI runs
+      # 50662246563 / 50662442261 restored main's cache; reproduced locally: restored
+      # cache + no `df/` fails every time, a cold build or an existing `df/`
+      # passes). A cold build takes about 10 s, so the cache saved little.
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
