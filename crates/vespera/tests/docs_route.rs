@@ -7,6 +7,7 @@
 //! (the macro's own output is covered by `axum-example`'s
 //! `integration_docs.rs`).
 
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,10 +28,14 @@ use vespera::axum::{
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
+// `jni` + `mimalloc` (an `--all-features` build) installs mimalloc as the
+// global allocator; the counters then stay at zero.
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 struct Counting;
 
 // SAFETY: every method delegates to `System` with the same arguments; the
 // relaxed counter bump cannot affect allocation correctness.
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -45,6 +50,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 

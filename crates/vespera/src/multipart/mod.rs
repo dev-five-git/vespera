@@ -750,6 +750,7 @@ fn write_batch(file: &mut std::fs::File, batch: &[axum::body::Bytes]) -> std::io
 
 /// The `Other` error of a failed temp-file step (its source goes to the
 /// `tracing` ERROR event when the error becomes a response).
+#[allow(clippy::needless_pass_by_value)] // a `map_err` fn: takes the error by value
 fn temp_file_error(error: impl ToString) -> TypedMultipartError {
     TypedMultipartError::Other {
         source: error.to_string(),

@@ -9,6 +9,7 @@
 //! byte-exact against the payload, so the bench cannot measure a broken
 //! write path.
 
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
@@ -29,10 +30,14 @@ use vespera::tempfile::NamedTempFile;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// `jni` + `mimalloc` (an `--all-features` build) installs mimalloc as the
+// global allocator; the counters then stay at zero.
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 struct Tracking;
 
 // SAFETY: every method delegates to `System` with the same arguments; the
 // counters only observe sizes.
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 unsafe impl GlobalAlloc for Tracking {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
@@ -55,6 +60,7 @@ unsafe impl GlobalAlloc for Tracking {
     }
 }
 
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 #[global_allocator]
 static GLOBAL: Tracking = Tracking;
 
@@ -124,14 +130,15 @@ async fn send(app: &Router, frames: &[Bytes]) -> String {
     use tower::ServiceExt;
     // One frame per poll, like a socket: an always-ready stream would let
     // multer pull (and copy) the whole body into its parse buffer at once.
-    let stream = futures_util::stream::iter(frames.to_vec().into_iter().enumerate()).then(
-        |(i, frame)| async move {
+    // Owned: `Body::from_stream` needs a `'static` stream.
+    let owned: Vec<Bytes> = frames.to_vec();
+    let stream =
+        futures_util::stream::iter(owned.into_iter().enumerate()).then(|(i, frame)| async move {
             if i > 0 {
                 tokio::task::yield_now().await;
             }
             Ok::<_, Infallible>(frame)
-        },
-    );
+        });
     let request = Request::post("/upload")
         .header(
             "content-type",
