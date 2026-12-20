@@ -7,11 +7,11 @@
   "author": "devfive",
   "devDependencies": {
     "eslint-plugin-devup": "^2.1.0",
-    "oxlint": "^1.96.0",
+    "oxlint": "^1.98.0",
     "husky": "^9.1",
     "bun-test-env-dom": "^1.1",
-    "@devup-ui/bun-plugin": "^1.0",
-    "@types/bun": "^1.4"
+    "@devup-ui/bun-plugin": "^1.1",
+    "@types/bun": "^1.5"
   },
   "workspaces": [
     "apps/*",

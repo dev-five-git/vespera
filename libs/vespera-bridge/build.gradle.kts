@@ -80,11 +80,11 @@ repositories {
 //
 // Compile target: Spring Boot 4.2 / Spring Framework 7.1.  Runtime support
 // for Spring Boot 3.5 / Framework 6.2 is verified by the `testBoot3` task.
-val springBootVersion = "4.2.0"
-val springFrameworkVersion = "7.1.0"
+val springBootVersion = "4.2.1"
+val springFrameworkVersion = "7.1.1"
 val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
-val micrometerVersion = "1.18.0"
+val micrometerVersion = "1.18.1"
 // Optional springdoc-openapi integration (VesperaSpringdocAutoConfiguration):
 // springdoc 3.x targets Boot 4, 2.x Boot 3.5 — the APIs the bridge uses exist in both.
 // springdoc <= 3.2.0 (and 2.x) bring swagger-core 2.2.x on Jackson 2; springdoc 3.2.1+
@@ -97,8 +97,8 @@ val micrometerVersion = "1.18.0"
 // Keep springdocVersion on the last swagger-core-2.2.x release (3.2.0) while that
 // line is supported: bumping it to 3.2.1+ leaves only `testBoot3` on swagger-core 2.2.x.
 val springdocVersion = "3.2.0"
-val springdocSwaggerCore3Version = "3.2.1"
-val springdoc3Version = "2.10.0"
+val springdocSwaggerCore3Version = "3.3.0"
+val springdoc3Version = "2.10.2"
 // Kotlin extensions: compiled against these, provided by the Kotlin app.
 // kotlinx-coroutines >= 1.7 carries `kotlinx.coroutines.future.await` in core.
 val kotlinVersion = "2.4.21"
@@ -157,7 +157,7 @@ dependencies {
     testImplementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
     testImplementation("org.springframework.boot:spring-boot-health:$springBootVersion")
     // VesperaWireTest cross-checks the hand-rolled JSON codec against Jackson.
-    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testImplementation("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")
@@ -191,7 +191,7 @@ dependencies {
     testBoot3Runtime("org.springframework.boot:spring-boot-actuator:$springBoot3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-test:$springBoot3Version")
     testBoot3Runtime("org.springframework:spring-test:$springFramework3Version")
-    testBoot3Runtime("com.fasterxml.jackson.core:jackson-databind:2.23.0")
+    testBoot3Runtime("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     testBoot3Runtime("org.junit.jupiter:junit-jupiter:6.1.3")
     testBoot3Runtime("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     testBoot3Runtime("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")

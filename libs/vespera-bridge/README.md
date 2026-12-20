@@ -620,7 +620,7 @@ pub async fn me(principal: Principal) -> String {          // 401 when anonymous
 
 ## springdoc-openapi (Swagger UI)
 
-An application that uses [springdoc-openapi](https://springdoc.org/) for its Java controllers gets the Rust routes into the same Swagger UI. The integration (`VesperaSpringdocAutoConfiguration`) activates by itself when springdoc is on the classpath — springdoc stays **your** dependency (`org.springdoc:springdoc-openapi-starter-webmvc-ui`, 3.x for Boot 4, 2.8+ for Boot 3.5); the bridge only compiles against it. Both swagger-core lines work: 2.2.x on Jackson 2 (springdoc 2.x and up to 3.2.0) and 3.x on Jackson 3 (springdoc 3.2.1+). The bridge links against no Jackson version (tested with springdoc 2.10.0, 3.2.0 and 3.2.1).
+An application that uses [springdoc-openapi](https://springdoc.org/) for its Java controllers gets the Rust routes into the same Swagger UI. The integration (`VesperaSpringdocAutoConfiguration`) activates by itself when springdoc is on the classpath — springdoc stays **your** dependency (`org.springdoc:springdoc-openapi-starter-webmvc-ui`, 3.x for Boot 4, 2.8+ for Boot 3.5); the bridge only compiles against it. Both swagger-core lines work: 2.2.x on Jackson 2 (springdoc 2.x and up to 3.2.0) and 3.x on Jackson 3 (springdoc 3.2.1+). The bridge links against no Jackson version (tested with springdoc 2.10.2, 3.2.0 and 3.3.0).
 
 **Swagger UI paths are never proxied.** The proxy's catch-all would otherwise win over springdoc-ui's resource handler, sending `/swagger-ui/index.html` and its assets to Rust (`404`). So when springdoc's UI is configured (the servlet `org.springdoc.webmvc.ui.SwaggerConfig` or WebFlux `org.springdoc.webflux.ui.SwaggerConfig` is a bean and `springdoc.swagger-ui.enabled` is not `false`), its paths are added to the proxy's excludes automatically:
 - `springdoc.swagger-ui.path` (default `/swagger-ui.html`);
@@ -1437,7 +1437,7 @@ With Spring Boot, the autoconfigurations also contribute Spring AOT hints via `@
 
 ```kotlin
 plugins {
-    id("org.springframework.boot") version "4.2.0"
+    id("org.springframework.boot") version "4.2.1"
     id("org.graalvm.buildtools.native") version "1.1.14"   // the version Spring Boot manages
     id("kr.devfive.vespera-bridge") version "0.9.1"
 }

@@ -3,7 +3,7 @@
 exports[`ThemeScript should render the theme bootstrap script 1`] = `
 "<div>
   <script>
-    (function (){document.documentElement.setAttribute('data-theme',localStorage.getItem('__DF_THEME_SELECTED__')||(true&&window.matchMedia('(prefers-color-scheme:dark)').matches?'dark':"default"));})()
+    (function (){var d=document.documentElement,k='__DF_THEME_SELECTED__',q='(prefers-color-scheme:dark)';function r(){var t=null;try{t=localStorage.getItem(k)}catch(e){}if(!t){try{if(true&&window.matchMedia(q).matches)t='dark'}catch(e){}}d.setAttribute('data-theme',t||"default")}r();try{window.addEventListener('storage',function(e){if(e.key===k||e.key===null)r()})}catch(e){}if(true)try{window.matchMedia(q).addEventListener('change',r)}catch(e){}})()
   </script>
 </div>"
 `;

@@ -99,9 +99,9 @@ vespera_core = { workspace = true }
 vespera_macro = { workspace = true }
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "matched-path", "original-uri", "query", "tokio"] }
 axum-extra = { version = "0.12", default-features = false }
-chrono = { version = "0.4.45", default-features = false, features = ["serde", "now"] }
+chrono = { version = "0.4.46", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
@@ -122,13 +122,13 @@ garde = { workspace = true, optional = true }
 # the graph via axum's json/form/query features).
 serde_path_to_error = { version = "0.1.20", optional = true }
 # `tracing` feature: cron diagnostics as `tracing` events (see the feature).
-tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
+tracing = { version = "0.1.45", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 # Used by integration tests under `tests/` that exercise the
 # `Validated<T>` extractor and the macro-emitted `garde::Validate`
 # impls.  Not pulled into the production build.
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 # `test-util`: paused-clock tests of the cron scheduler's sleep slicing.
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "test-util"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
@@ -137,7 +137,7 @@ tower = { version = "0.5.3", features = ["util"] }
 # `tracing` builds only: the unit-test subscriber (`src/tracing_probe.rs`) that
 # records the diagnostics a real subscriber receives. Same spec and features as
 # `vespera_inprocess`, so the lock file gains no new package.
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }
 # Integration tests for the JNI dispatch path call
 # `vespera_inprocess::{register_app, dispatch_from_bytes}` directly so
 # they don't need the `inprocess` cargo feature to be enabled.
