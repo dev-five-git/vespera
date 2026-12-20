@@ -640,7 +640,9 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 #                   in-process hot path: merge base vs head, 5 interleaved
 #                   paired rounds, FAIL iff median > +30% AND every round > +20%
 #                   (scripts/bench-interleaved.sh; also fails when no bench
-#                   could be compared — a gate that measured nothing)
+#                   could be compared — a gate that measured nothing; not
+#                   timed at all when objcopy finds byte-identical code and
+#                   data sections on both sides, e.g. a vespera_macro-only PR)
 #   jni-bench-gate  (jni-bench-gate.yml, PRs touching crates/vespera* /
 #                   libs/vespera-bridge / rust-jni-demo's Rust side /
 #                   Cargo.toml/.lock / its scripts) the same rule over real
