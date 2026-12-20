@@ -28,7 +28,7 @@ use crate::internal::{
 use crate::registry::{AppRouter, resolve_app, resolve_app_router};
 use crate::wire::{
     MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
-    header_capacity_with_floor, parse_wire_header, split_wire_borrowed, split_wire_request,
+    header_capacity_with_floor, parse_wire_header_into, split_wire_borrowed, split_wire_request,
     to_wire_bytes, write_wire_header_into_vec,
 };
 
@@ -130,7 +130,8 @@ pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>
     // registered, so the split happens first and the shared
     // parse/version/resolve follows.  See [`cap_and_split`].
     let (header_bytes, body_bytes) = cap_and_split(input)?;
-    let (mut header, router) = parse_validate_resolve_app(&header_bytes)?;
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_resolve_app_into(&header_bytes, &mut header)?;
     // Content-Type defaulting (non-empty body with no explicit
     // content-type → application/json) is applied by build_split_request,
     // which detects the header during its build pass; we only signal that a
@@ -216,29 +217,35 @@ fn build_owned_request_with(
 pub fn parse_validate_resolve(
     header_bytes: &[u8],
 ) -> Result<(WireRequestHeader<'_>, Router), Vec<u8>> {
-    parse_validate_with(header_bytes, resolve_app_router)
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_with(header_bytes, &mut header, resolve_app_router)?;
+    Ok((header, router))
 }
 
-/// [`parse_validate_resolve`] resolving to an [`AppRouter`], which calls a
-/// registered app without cloning its `Router` (used by every path that
-/// routes the request at once).
+/// [`parse_validate_resolve`] into a caller-owned `header` (a fresh
+/// [`WireRequestHeader::default`], never moved: with its inline header slots
+/// it is about 1 KB), resolving to an [`AppRouter`], which calls a
+/// registered app without cloning its `Router`.  Used by every path that
+/// routes the request at once.
 #[inline]
-pub fn parse_validate_resolve_app(
-    header_bytes: &[u8],
-) -> Result<(WireRequestHeader<'_>, AppRouter), Vec<u8>> {
-    parse_validate_with(header_bytes, |header| {
+pub fn parse_validate_resolve_app_into<'a>(
+    header_bytes: &'a [u8],
+    header: &mut WireRequestHeader<'a>,
+) -> Result<AppRouter, Vec<u8>> {
+    parse_validate_with(header_bytes, header, |header| {
         resolve_app(header).map(AppRouter::Registered)
     })
 }
 
 /// The shared body of [`parse_validate_resolve`] /
-/// [`parse_validate_resolve_app`], resolving the app with `resolve`.
+/// [`parse_validate_resolve_app_into`], resolving the app with `resolve`.
 #[inline]
 fn parse_validate_with<'a, T>(
     header_bytes: &'a [u8],
+    header: &mut WireRequestHeader<'a>,
     resolve: impl FnOnce(&WireRequestHeader<'a>) -> Result<T, Vec<u8>>,
-) -> Result<(WireRequestHeader<'a>, T), Vec<u8>> {
-    let header = parse_wire_header(header_bytes)
+) -> Result<T, Vec<u8>> {
+    parse_wire_header_into(header_bytes, header)
         .map_err(|msg| error_wire(parse_error_status(&msg), &msg))?;
     // Resolved once for the prelude's two records (method, app): one span
     // handle instead of one per record.
@@ -255,10 +262,10 @@ fn parse_validate_with<'a, T>(
             ),
         ));
     }
-    let app = resolve(&header)?;
+    let app = resolve(header)?;
     #[cfg(feature = "tracing")]
     crate::obs::record_app(span.as_ref(), header.app.as_deref());
-    Ok((header, app))
+    Ok(app)
 }
 
 /// `431` envelope for a [`dispatch_owned`] call with more than
@@ -908,7 +915,8 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     }
     let (header_bytes, body_bytes) =
         split_wire_borrowed(input).map_err(|msg| error_wire(400, &msg))?;
-    let (mut header, router) = parse_validate_resolve_app(header_bytes)?;
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_resolve_app_into(header_bytes, &mut header)?;
 
     // build_split_request detects Content-Type during its build pass; we
     // only signal that a non-empty body should default to JSON.

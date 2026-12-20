@@ -69,7 +69,7 @@ pub const WIRE_VERSION: u8 = 1;
 /// `bench_serde::parse_wire_header_serde` uses it as the criterion A/B
 /// "before" arm — the production path never goes through serde, so it is
 /// not part of the shipped build.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 #[cfg_attr(any(test, feature = "bench-support"), derive(serde::Deserialize))]
 pub struct WireRequestHeader<'a> {
     /// Wire protocol version; clients MUST send 1.
@@ -718,5 +718,19 @@ pub fn split_wire_borrowed(input: &[u8]) -> Result<(&[u8], &[u8]), String> {
 /// (it validates UTF-8 and `\u` surrogate pairs, which `IgnoredAny` skips).
 #[inline]
 pub fn parse_wire_header(header_json: &[u8]) -> Result<WireRequestHeader<'_>, String> {
-    header_read::parse(header_json).map_err(|e| format!("wire header JSON parse error: {e}"))
+    let mut header = WireRequestHeader::default();
+    parse_wire_header_into(header_json, &mut header)?;
+    Ok(header)
+}
+
+/// [`parse_wire_header`] into a caller-owned `out` (a fresh
+/// [`WireRequestHeader::default`]), so the ~1 KB header is never copied
+/// through a return; `out` is partly filled on `Err` and must be discarded.
+#[inline]
+pub fn parse_wire_header_into<'a>(
+    header_json: &'a [u8],
+    out: &mut WireRequestHeader<'a>,
+) -> Result<(), String> {
+    header_read::parse_into(header_json, out)
+        .map_err(|e| format!("wire header JSON parse error: {e}"))
 }
