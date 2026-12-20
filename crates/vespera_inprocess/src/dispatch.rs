@@ -22,7 +22,7 @@ use crate::direct::{
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, HEADER_TOO_LARGE_MSG, SplitResponse, build_split_request,
+    BODY_STREAM_ERROR_MSG, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes, build_split_request,
     dispatch_parts, oneshot_and_split, to_response_envelope_text,
 };
 use crate::registry::resolve_app_router;
@@ -138,7 +138,7 @@ pub fn prepare_owned_request(input: Vec<u8>) -> Result<(Router, Request<Body>), 
     let request = build_owned_request(
         &header_bytes,
         &header,
-        Body::from(body_bytes),
+        body_from_bytes(body_bytes),
         default_json_when_absent,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;

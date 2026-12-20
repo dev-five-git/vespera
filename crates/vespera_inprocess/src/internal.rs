@@ -118,6 +118,20 @@ pub const BODY_SINK_STOPPED_MSG: &str = "response body sink stopped before compl
 /// literal is unchanged, so wire output stays byte-for-byte the same.
 pub const HEADER_TOO_LARGE_MSG: &str = "response header exceeds u32::MAX bytes";
 
+/// The request [`Body`] for a buffered body: [`Body::empty`] when it is empty
+/// (`http_body_util::Empty` is zero-sized, so axum's `Body` box allocates
+/// nothing), else a `Full` over `bytes`.  `Body::from(Bytes::new())` boxed a
+/// `Full` even for the bodyless request.  Both report an exact size of 0 and
+/// end at once, so a handler sees no difference.
+#[inline]
+pub fn body_from_bytes(bytes: Bytes) -> Body {
+    if bytes.is_empty() {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    }
+}
+
 /// Parse the wire `method` string into an [`http::Method`], surfacing the
 /// invalid-method failure as the canonical `405 Method Not Allowed` wire
 /// error.  The two owned-wire entry points
@@ -464,7 +478,7 @@ fn build_request_from_bytes<'h>(
     build_axum_request_inner(
         http_method,
         uri,
-        Body::from(body_bytes),
+        body_from_bytes(body_bytes),
         headers,
         header_bytes_owner,
         !body_is_empty,
