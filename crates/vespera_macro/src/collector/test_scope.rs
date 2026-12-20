@@ -575,7 +575,7 @@ pub fn fn_definitions(file: &Path) -> Vec<FnDefinition> {
                                 // The storage form of the signature (alias-expanded, see
                                 // `stored_signature`), so both sides of the match agree.
                                 let sig =
-                                    crate::route_impl::stored_signature(&function.sig, Some(file));
+                                    crate::route_impl::stored_signature_in(&function.sig, Some(file), Some(&ast));
                                 Some(FnDefinition {
                                     name: sig.ident.to_string().trim_start_matches("r#").to_owned(),
                                     method: route_method(&function.attrs),

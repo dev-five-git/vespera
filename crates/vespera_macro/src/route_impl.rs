@@ -313,18 +313,34 @@ pub fn stored_signature(
     sig: &syn::Signature,
     source_file: Option<&std::path::Path>,
 ) -> syn::Signature {
+    stored_signature_in(sig, source_file, None)
+}
+
+/// [`stored_signature`] with the parsed `source_file` already in hand
+/// (`same_file`; `None` parses it when it is needed). The alias lookup reads
+/// only the file's module items, `use` trees, inline modules and the
+/// attributes and signatures of its fns, never a top-level fn body, so a full
+/// parse and the shallow one it otherwise takes read the same.
+pub fn stored_signature_in(
+    sig: &syn::Signature,
+    source_file: Option<&std::path::Path>,
+    same_file: Option<&syn::File>,
+) -> syn::Signature {
     let mut sig = sig.clone();
     if let Some(file) = source_file.filter(|_| crate::parser::needs_alias_expansion(&sig)) {
         use crate::schema_macro::file_cache;
         // Only item names, `use` trees and inline modules are read: the
         // handler bodies are skipped.
-        let same_file = file_cache::get_shallow_parsed_file(file);
+        let parsed = match same_file {
+            Some(_) => None,
+            None => file_cache::get_shallow_parsed_file(file),
+        };
         let src_dir =
             file_cache::get_manifest_dir().map(|dir| std::path::PathBuf::from(dir).join("src"));
         crate::parser::expand_return_type_alias(
             &mut sig,
             Some(file),
-            same_file.as_ref(),
+            same_file.or(parsed.as_ref()),
             src_dir.as_deref(),
         );
     }
