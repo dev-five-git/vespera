@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use axum::body::Body;
 #[cfg(feature = "connect-info")]
@@ -248,7 +248,7 @@ fn route(app: AppRouter, request: Request<Body>) -> Routed {
 /// block that awaited a captured future kept a second copy of it,
 /// rust-lang/rust#62958) and mapped to its response.  Carries the axum
 /// `Service<_, Error = Infallible>` contract once: the `Err` variant is
-/// uninhabited, so the `match err {}` is exhaustive and emits **no
+/// uninhabited, so `let Ok(response)` is irrefutable and emits **no
 /// panic/unwind site on this FFI-adjacent hot path**.
 struct Routed(RouteFuture<Infallible>);
 
@@ -264,10 +264,9 @@ impl Future for Routed {
 
     #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx).map(|result| match result {
-            Ok(response) => response,
-            Err(err) => match err {},
-        })
+        // `Infallible` has no values: the `Ok` pattern is irrefutable.
+        let Ok(response) = ready!(Pin::new(&mut self.0).poll(cx));
+        Poll::Ready(response)
     }
 }
 
@@ -847,17 +846,15 @@ impl Future for Split {
 
     #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<SplitResponse> {
-        Pin::new(&mut self.0).poll(cx).map(|response| {
-            let (parts, body) = response.into_parts();
-            #[cfg(feature = "tracing")]
-            crate::obs::record_status(parts.status.as_u16());
-            (
-                parts.status.as_u16(),
-                parts.headers,
-                ResponseMetadata::current(),
-                body,
-            )
-        })
+        let (parts, body) = ready!(Pin::new(&mut self.0).poll(cx)).into_parts();
+        #[cfg(feature = "tracing")]
+        crate::obs::record_status(parts.status.as_u16());
+        Poll::Ready((
+            parts.status.as_u16(),
+            parts.headers,
+            ResponseMetadata::current(),
+            body,
+        ))
     }
 }
 
