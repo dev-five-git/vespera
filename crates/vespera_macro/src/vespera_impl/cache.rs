@@ -143,12 +143,14 @@ pub(super) fn sidecar_matches(
     if expected_fingerprint.is_some_and(|fingerprint| path_fingerprint(path) == Some(fingerprint)) {
         return true;
     }
+    super::profile::bump(super::profile::Counter::FileRead);
     std::fs::read_to_string(path).is_ok_and(|content| hash_str(&content) == hash)
 }
 
 /// Deterministic content hash for sidecar spec validation. It names the
 /// content-addressed sidecar file, so it uses the fixed [`stable_hash`] FNV-1a.
 pub(super) fn hash_str(s: &str) -> u64 {
+    super::profile::bump(super::profile::Counter::FnvPass);
     super::stable_hash::stable_str_hash(s)
 }
 
@@ -193,6 +195,7 @@ impl MergeSpecCache {
         &self,
         merge_path: &syn::Path,
     ) -> Option<super::merge_lookup::ResolvedExport> {
+        super::profile::bump(super::profile::Counter::MergeResolve);
         super::merge_lookup::resolve_export(merge_path, self.aliases(), self.dir.as_ref()?)
     }
 
@@ -241,6 +244,7 @@ impl MergeSpecCache {
     /// which is exactly the cost this cache exists to avoid.
     pub(super) fn read(&mut self, path: &Path) -> &MergeSpecRead {
         self.reads.entry(path.to_path_buf()).or_insert_with(|| {
+            super::profile::bump(super::profile::Counter::FileRead);
             match std::fs::read_to_string(path) {
                 Ok(content) => MergeSpecRead::Present(content),
                 Err(err) => MergeSpecRead::Error(err.to_string()),
@@ -596,6 +600,7 @@ fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
 
 /// Try to read and deserialize a cache file. Returns None on any failure.
 pub(super) fn read_cache(cache_path: &Path) -> Option<VesperaCache> {
+    super::profile::bump(super::profile::Counter::FileRead);
     let content = std::fs::read_to_string(cache_path).ok()?;
     serde_json::from_str(&content).ok()
 }
@@ -605,6 +610,7 @@ pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    super::profile::bump(super::profile::Counter::SpecSerialize);
     if let Ok(json) = serde_json::to_string(cache) {
         let _ = std::fs::write(cache_path, json);
     }

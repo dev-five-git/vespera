@@ -52,8 +52,11 @@ pub(super) struct EmbeddedSpecWrite {
 /// count as "changed", so the caller writes — exactly like the previous
 /// `read_to_string(...).map_or(true, |e| e != content)` this replaces.
 pub(super) fn content_unchanged(path: &Path, content: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.len() == content.len() as u64)
-        && std::fs::read_to_string(path).is_ok_and(|existing| existing == content)
+    super::profile::bump(super::profile::Counter::FileCompare);
+    std::fs::metadata(path).is_ok_and(|m| m.len() == content.len() as u64) && {
+        super::profile::bump(super::profile::Counter::FileRead);
+        std::fs::read_to_string(path).is_ok_and(|existing| existing == content)
+    }
 }
 
 /// Atomically replace `path` with `content` (no-op when identical) and
@@ -128,6 +131,7 @@ pub fn generate_and_write_openapi(
                         )));
                     }
                 };
+                super::profile::bump(super::profile::Counter::MergeParse);
                 let child_spec = serde_json::from_str::<vespera_core::openapi::OpenApi>(spec_content).map_err(|e| err_call_site(format!("OpenAPI merge: failed to parse child spec for `{struct_name}` at '{}'. Error: {e}.", spec_file.display())))?;
                 let child_origin = format!("merged app `{}`", display_merge_path(merge_path));
                 schema_guard.check_child(&child_spec, &child_origin, merge_path.span())?;
@@ -189,25 +193,11 @@ pub fn generate_and_write_openapi(
     // file users diff in CI.  Keep two direct serialisations.
     //
     // Pretty-print for user-visible files.
-    let spec_pretty = if input.openapi_file_names.is_empty() {
-        None
-    } else {
-        let json_pretty = serde_json::to_string_pretty(&openapi_doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))?;
-        for openapi_file_name in &input.openapi_file_names {
-            let file_path = &resolve_manifest_relative(openapi_file_name);
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| err_call_site(format!("OpenAPI output: failed to create directory '{}'. Error: {}. Ensure the path is valid and writable.", parent.display(), e)))?;
-            }
-            // Atomic (temp file + rename, skipped when unchanged): the lib,
-            // test, bin and IDE builds write the same file concurrently, and
-            // `include_str!` / a CI diff must never read a torn one.
-            super::sidecar_write::write_atomic(file_path, &json_pretty).map_err(|e| err_call_site(format!("OpenAPI output: failed to write file '{openapi_file_name}'. Error: {e}. Ensure the file path is writable.")))?;
-        }
-        Some(json_pretty)
-    };
+    let spec_pretty = write_pretty_outputs(&input.openapi_file_names, &openapi_doc)?;
 
     // Compact JSON for embedding (smaller binary, faster downstream compilation).
     let spec_json = if serves_spec(input) {
+        super::profile::bump(super::profile::Counter::SpecSerialize);
         Some(serde_json::to_string(&openapi_doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))?)
     } else {
         None
@@ -217,6 +207,30 @@ pub fn generate_and_write_openapi(
         spec_json,
         spec_pretty,
     })
+}
+
+/// Serialise the pretty document and write it to every `openapi.json` output;
+/// `None` when no output is configured.
+fn write_pretty_outputs(
+    openapi_file_names: &[String],
+    openapi_doc: &vespera_core::openapi::OpenApi,
+) -> MacroResult<Option<String>> {
+    if openapi_file_names.is_empty() {
+        return Ok(None);
+    }
+    super::profile::bump(super::profile::Counter::SpecSerialize);
+    let json_pretty = serde_json::to_string_pretty(openapi_doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))?;
+    for openapi_file_name in openapi_file_names {
+        let file_path = &resolve_manifest_relative(openapi_file_name);
+        if let Some(parent) = file_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| err_call_site(format!("OpenAPI output: failed to create directory '{}'. Error: {}. Ensure the path is valid and writable.", parent.display(), e)))?;
+        }
+        // Atomic (temp file + rename, skipped when unchanged): the lib,
+        // test, bin and IDE builds write the same file concurrently, and
+        // `include_str!` / a CI diff must never read a torn one.
+        super::sidecar_write::write_atomic(file_path, &json_pretty).map_err(|e| err_call_site(format!("OpenAPI output: failed to write file '{openapi_file_name}'. Error: {e}. Ensure the file path is writable.")))?;
+    }
+    Ok(Some(json_pretty))
 }
 
 /// [`validate_security_references`] for an expansion that generates no
@@ -447,6 +461,7 @@ pub(super) fn load_validated_sidecar_specs_for(
         None => None,
         Some(expected_hash) => {
             let path = pretty_sidecar_path(tag, expected_hash);
+            super::profile::bump(super::profile::Counter::FileRead);
             let content = std::fs::read_to_string(&path).ok()?;
             let fingerprint_matches = spec_pretty_fingerprint.is_some_and(|fingerprint| {
                 super::cache::path_fingerprint(&path) == Some(fingerprint)

@@ -117,15 +117,17 @@ pub fn process_vespera_macro(
     let scanned = crate::collector::scan_route_folder(&folder_path)
         .map_err(|e| syn::Error::new(Span::call_site(), format!("vespera! macro: {e}")))?;
     let fingerprints = crate::collector::fingerprints_from_scan(&folder_path, &scanned);
+    stage("scan + fingerprints");
     let schema_hash = storage_hash(
         schema_storage,
         route_storage,
         crate::collector::module_table_hash(&folder_path),
     );
+    stage("storage_hash");
     let mut merge_specs = MergeSpecCache::new();
     merge_specs.check_unambiguous(&processed.merge)?;
     let config_hash = compute_config_hash_with_merge_cache(processed, &mut merge_specs);
-    stage("fingerprints + hashes");
+    stage("config_hash");
 
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
     let macro_dev_fingerprint = compute_macro_dev_fingerprint();
@@ -177,6 +179,7 @@ pub fn process_vespera_macro(
             &processed.merge,
             &mut merge_specs,
         )?;
+        stage("merge_conflicts");
 
         // Ensure openapi.json files exist and are up-to-date from cache
         ensure_openapi_files_from_cache(&processed.openapi_file_names, sidecars.pretty.as_deref())?;
@@ -206,6 +209,7 @@ pub fn process_vespera_macro(
             &processed.merge,
             &mut merge_specs,
         )?;
+        stage("merge_conflicts");
 
         let openapi = generate_and_write_openapi(
             processed,
@@ -253,8 +257,10 @@ pub fn process_vespera_macro(
     };
     let mut export_checks = merged_export_checks(&processed.merge, &merge_specs);
     export_checks.extend(gated_conflicts);
+    stage("merged_export_checks");
 
     let cron_jobs = current_crate_cron_jobs()?;
+    stage("cron_discovery");
 
     let router = generate_router_code(
         &metadata,
@@ -279,6 +285,7 @@ pub fn process_vespera_macro(
         );
         crate::schema_macro::print_profile_summary();
     }
+    super::profile::report(profile_start.is_some(), "vespera!");
 
     result
 }
@@ -353,6 +360,7 @@ fn export_include_matches(include: &Path, sidecar: &str) -> bool {
     let Some(at) = sidecar.rfind(&key) else {
         return false;
     };
+    super::profile::bump(super::profile::Counter::FileRead);
     std::fs::read_to_string(include).is_ok_and(|content| content == format!("{}}}", &sidecar[..at]))
 }
 
@@ -386,6 +394,13 @@ pub fn process_export_app(
         Some(std::time::Instant::now())
     } else {
         None
+    };
+    let mut stage_start = std::time::Instant::now();
+    let mut stage = |name: &str| {
+        if profile_start.is_some() {
+            eprintln!("[vespera-profile]   {name}: {:?}", stage_start.elapsed());
+            stage_start = std::time::Instant::now();
+        }
     };
 
     // One sidecar / cache / key per `<crate>/<App>`: a second same-named
@@ -435,6 +450,7 @@ pub fn process_export_app(
         crate::collector::module_table_hash(&folder_path),
     );
     let config_hash = compute_export_config_hash(&app_name, folder_name, prefix);
+    stage("scan + hashes");
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
     let macro_dev_fingerprint = compute_macro_dev_fingerprint();
     let cache_key = CacheKey {
@@ -450,10 +466,12 @@ pub fn process_export_app(
             && sidecar_matches(&spec_file, c.spec_json_hash, c.spec_json_fingerprint)
             && c.spec_json_hash.is_some_and(|hash| {
                 let include = content_addressed(&export_dir, &include_stem, hash);
+                super::profile::bump(super::profile::Counter::FileRead);
                 std::fs::read_to_string(&spec_file)
                     .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
             })
     });
+    stage("read_cache + validate_sidecars");
 
     // Build a single fully-extended `metadata` per branch — previously the
     // cache-miss path did extend+merge+check twice (once inside this `else`
@@ -522,6 +540,7 @@ pub fn process_export_app(
         );
         (metadata, hash)
     };
+    stage("metadata + spec");
     let spec_path_str = crate::file_utils::path_to_include_str_literal(content_addressed(
         &export_dir,
         &include_stem,
@@ -529,6 +548,7 @@ pub fn process_export_app(
     ));
 
     let cron_jobs = current_crate_cron_jobs()?;
+    stage("cron_discovery");
     let router_code = generate_router_code(&metadata, None, None, None, None, &[], &cron_jobs);
 
     let result = Ok(quote! {
@@ -559,6 +579,7 @@ pub fn process_export_app(
         );
         crate::schema_macro::print_profile_summary();
     }
+    super::profile::report(profile_start.is_some(), "export_app!");
 
     result
 }

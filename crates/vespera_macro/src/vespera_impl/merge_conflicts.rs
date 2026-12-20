@@ -85,6 +85,7 @@ pub(super) fn check_merge_route_conflicts(
         let MergeSpecRead::Present(content) = merge_specs.read(&spec_file) else {
             continue;
         };
+        super::profile::bump(super::profile::Counter::MergeParse);
         let Ok(spec) = serde_json::from_str::<vespera_core::openapi::OpenApi>(content) else {
             continue;
         };

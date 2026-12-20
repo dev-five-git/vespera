@@ -564,7 +564,7 @@ impl ModuleTree {
                         // `..` is folded lexically: a verbatim-prefixed base is not
                         // normalised by the filesystem, so `is_file` would miss it.
                         let child = fold_parent_dirs(&base.join(path));
-                        if child.is_file() {
+                        if probe_file(&child) {
                             let dir = child.parent().unwrap_or(base).to_path_buf();
                             self.walk(&child, &dir, &child_path, &gate, own, root);
                         }
@@ -575,7 +575,7 @@ impl ModuleTree {
                             child_dir.join("mod.rs"),
                         ]
                         .into_iter()
-                        .find(|candidate| candidate.is_file())
+                        .find(|candidate| probe_file(candidate))
                         {
                             self.walk(&child, &child_dir, &child_path, &gate, own, root);
                         }
@@ -642,6 +642,13 @@ fn fold_parent_dirs(path: &Path) -> PathBuf {
         }
     }
     folded
+}
+
+/// Whether a `mod` declaration's candidate file exists (counted for
+/// `VESPERA_PROFILE`).
+fn probe_file(path: &Path) -> bool {
+    super::profile::bump(super::profile::Counter::CronProbe);
+    path.is_file()
 }
 
 fn join_module(parent: &str, name: &str) -> String {

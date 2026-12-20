@@ -135,7 +135,10 @@ pub(super) fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
         let collect_jobs = content.contains(CRON_ATTR_MARKER) || content.contains("use");
         CachedSummary(
             (content.contains("mod") || collect_jobs)
-                .then(|| syn::parse_file(content).ok())
+                .then(|| {
+                    super::super::profile::bump(super::super::profile::Counter::CronParse);
+                    syn::parse_file(content).ok()
+                })
                 .flatten()
                 .map(|ast| {
                     let mut module = summarize(&ast.items, collect_jobs);

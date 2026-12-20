@@ -62,6 +62,7 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    super::profile::bump(super::profile::Counter::FileWrite);
     if let Err(err) = std::fs::write(&temp, content) {
         // A partial write (disk full, permissions) must not leave the temp file.
         let _ = std::fs::remove_file(&temp);
@@ -87,9 +88,11 @@ fn prune_interrupted_temps(path: &Path, file_name: &str) {
     let Ok(entries) = std::fs::read_dir(path.parent().unwrap_or(Path::new(""))) else {
         return;
     };
+    super::profile::bump(super::profile::Counter::ReadDir);
     let prefix = format!(".{file_name}.");
     let now = SystemTime::now();
     for entry in entries.flatten() {
+        super::profile::bump(super::profile::Counter::EntryStat);
         let name = entry.file_name().to_string_lossy().into_owned();
         let leftover = name
             .strip_prefix(&prefix)
@@ -202,6 +205,7 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     }) else {
         return;
     };
+    super::profile::bump(super::profile::Counter::ReadDir);
     let prefix = format!("{stem}-");
     let now = SystemTime::now();
     let times = supersession_times(&marker);
@@ -213,6 +217,7 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
+        super::profile::bump(super::profile::Counter::EntryStat);
         let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
         let stale = if is_temp_leftover(&name, stem) {
             // An interrupted write's temp file is superseded by nothing: only

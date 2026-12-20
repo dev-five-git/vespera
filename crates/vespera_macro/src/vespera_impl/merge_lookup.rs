@@ -80,6 +80,7 @@ pub(super) fn catch_all_templates(routes: &[RouteMetadata]) -> BTreeMap<String, 
 /// The [`CATCH_ALL_KEY`] markers of an exported spec's `content`: `None` when
 /// the spec predates the marker (its paths are then read leniently).
 pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String>> {
+    super::profile::bump(super::profile::Counter::MergeParse);
     let value: serde_json::Value = serde_json::from_str(content).ok()?;
     // A present but malformed marker reads leniently like an absent one: an
     // empty map would claim that no path-final parameter is a catch-all.
