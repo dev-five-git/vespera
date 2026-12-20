@@ -470,9 +470,9 @@ fn typed_multipart_non_utf8_bytes_preserved() {
 }
 
 /// A `NamedTempFile` field streamed in many small request chunks reaches the
-/// temp file byte-exact through its write buffer (256 KiB): a payload larger
-/// than the buffer (flushed mid-field and at the end) and one smaller than it
-/// (its bytes reach the file only through the final flush).
+/// temp file byte-exact through its write batches (256 KiB of held chunks): a
+/// payload larger than a batch (written mid-field and at the end) and one
+/// smaller than it (its bytes reach the file only through the final batch).
 #[rstest::rstest]
 #[case::larger_than_write_buffer(1024 * 1024 + 13, 4093)]
 #[case::smaller_than_write_buffer(10 * 1024 + 7, 1000)]

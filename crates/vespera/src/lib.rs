@@ -110,6 +110,11 @@ pub mod docs {
     pub use vespera_core::docs::*;
 }
 
+/// Runtime of the generated `docs_url` / `redoc_url` / `spec_url` routes
+/// (`ETag` / `304`). Not public API: only `vespera!` output names it.
+#[doc(hidden)]
+pub mod __docs;
+
 // Re-export OpenApi directly for convenience (used by merge feature)
 pub use vespera_core::openapi::OpenApi;
 

@@ -1,6 +1,6 @@
 ---
 source: crates/vespera_macro/src/garde_emit/tests.rs
-assertion_line: 600
+assertion_line: 661
 expression: emit_pretty(&input)
 ---
 #[allow(
@@ -32,7 +32,11 @@ impl ::vespera::__validation::garde::Validate for U {
                 __garde_binding,
                 (::std::option::Option::Some(0u32), ::std::option::Option::None),
             ) {
-                __garde_report.append(__garde_path(), __garde_error);
+                ::vespera::__validation::report_error(
+                    __garde_report,
+                    &mut __garde_path,
+                    __garde_error,
+                );
             }
         }
     }

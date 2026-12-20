@@ -16,7 +16,9 @@ use crate::internal::{ConnectionInfo, HEADER_TOO_LARGE_MSG, ResponseParts};
 /// derive path: identical on known fields, stricter inside unknown values;
 /// the serde version is retained as
 /// `bench_serde::parse_wire_header_serde` for the criterion A/B).
+mod header_pairs;
 mod header_read;
+pub use header_pairs::HeaderPairs;
 pub use header_read::{MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG};
 /// Hand-rolled response-header serializer (byte-identical to the
 /// `serde_json` path retained as
@@ -67,7 +69,7 @@ pub const WIRE_VERSION: u8 = 1;
 /// `bench_serde::parse_wire_header_serde` uses it as the criterion A/B
 /// "before" arm — the production path never goes through serde, so it is
 /// not part of the shipped build.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 #[cfg_attr(any(test, feature = "bench-support"), derive(serde::Deserialize))]
 pub struct WireRequestHeader<'a> {
     /// Wire protocol version; clients MUST send 1.
@@ -79,8 +81,9 @@ pub struct WireRequestHeader<'a> {
     pub path: Cow<'a, str>,
     #[cfg_attr(any(test, feature = "bench-support"), serde(default, borrow))]
     pub query: Cow<'a, str>,
-    /// Request headers as a flat list — dispatch only ever *iterates*
-    /// them (never looks one up by key), so a `Vec` skips the
+    /// Request headers as a flat list (the first 16 inline, see
+    /// [`HeaderPairs`]) — dispatch only ever *iterates*
+    /// them (never looks one up by key), so a list skips the
     /// `HashMap` bucket allocation + per-key hashing entirely.
     /// Repeated names are forwarded as repeated request headers
     /// (valid HTTP; the previous `HashMap` silently kept the last
@@ -89,7 +92,7 @@ pub struct WireRequestHeader<'a> {
         any(test, feature = "bench-support"),
         serde(default, borrow, deserialize_with = "de_cow_pairs")
     )]
-    pub headers: CowPairs<'a>,
+    pub headers: HeaderPairs<'a>,
     /// Optional name of the target app for multi-app routing.  When
     /// omitted, or empty / whitespace-only after ASCII trimming, the request
     /// is dispatched to the default app registered via
@@ -130,36 +133,9 @@ pub struct WireRequestHeader<'a> {
     /// as a `Principal` request extension; `null` / absent → none.
     #[cfg_attr(
         any(test, feature = "bench-support"),
-        serde(default, borrow, deserialize_with = "de_opt_principal")
+        serde(default, deserialize_with = "de_opt_principal")
     )]
-    pub principal: Option<WirePrincipal<'a>>,
-}
-
-/// The request wire header's `principal` object
-/// (`{"name", "authorities"?, "attributes"?}`), borrowing from the wire input.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct WirePrincipal<'a> {
-    pub name: Cow<'a, str>,
-    pub authorities: Vec<Cow<'a, str>>,
-    /// `string -> string` pairs in wire order; a repeated key keeps its last
-    /// value once converted to [`crate::Principal::attributes`].
-    pub attributes: CowPairs<'a>,
-}
-
-impl WirePrincipal<'_> {
-    /// Owned [`crate::Principal`] for the request extension.
-    #[must_use]
-    pub fn to_principal(&self) -> crate::Principal {
-        crate::Principal {
-            name: self.name.to_string(),
-            authorities: self.authorities.iter().map(ToString::to_string).collect(),
-            attributes: self
-                .attributes
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        }
-    }
+    pub principal: Option<crate::Principal>,
 }
 
 impl WireRequestHeader<'_> {
@@ -176,22 +152,40 @@ impl WireRequestHeader<'_> {
         self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
 
-    /// The optional `remote_addr` / `scheme` fields, parsed into the
-    /// request extensions dispatch inserts (see [`ConnectionInfo`]).
+    /// Whether the request carries a `Content-Type` header (ASCII
+    /// case-insensitive, as `HeaderName` parsing lowercases it).  A caller
+    /// that knows it is present passes `default_json_when_absent = false`, so
+    /// the request `HeaderMap` reserves no slot for a default it never adds
+    /// (`http` sizes its table in steps: 12 headers + 1 spare slot doubled
+    /// the allocation).
+    #[must_use]
+    pub fn has_content_type(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    }
+
+    /// The optional `remote_addr` / `scheme` / `principal` fields, parsed
+    /// into the request extensions dispatch inserts (see
+    /// [`ConnectionInfo`]); the principal is cloned.
     #[must_use]
     pub fn connection_info(&self) -> ConnectionInfo {
-        let mut info = ConnectionInfo::parse(self.remote_addr.as_deref(), self.scheme.as_deref());
-        info.principal = self.principal.as_ref().map(WirePrincipal::to_principal);
-        info
+        ConnectionInfo {
+            principal: self.principal.clone(),
+            ..ConnectionInfo::parse(self.remote_addr.as_deref(), self.scheme.as_deref())
+        }
+    }
+
+    /// [`Self::connection_info`], moving the principal out instead of
+    /// cloning it (the parser already built it owned).
+    #[must_use]
+    pub fn take_connection_info(&mut self) -> ConnectionInfo {
+        ConnectionInfo {
+            principal: self.principal.take(),
+            ..ConnectionInfo::parse(self.remote_addr.as_deref(), self.scheme.as_deref())
+        }
     }
 }
-
-/// Flat list of `(name, value)` request-header pairs borrowing from
-/// the wire input.  Also referenced from [`bench_serde`] via
-/// `super::CowPairs` (private-item visibility to descendant modules) —
-/// keeps a single canonical shape for both the production hand-rolled
-/// parser and the bench-only serde twin.
-type CowPairs<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
 
 /// Minimum byte capacity reserved for a serialized response wire header
 /// (the `[u32 BE header_len | header JSON]` prefix).  This is the *floor*
@@ -722,7 +716,22 @@ pub fn split_wire_borrowed(input: &[u8]) -> Result<(&[u8], &[u8]), String> {
 /// A/B): any key order, unknown keys ignored, plain strings borrowed /
 /// escaped strings owned. Inside the value of an unknown key it is stricter
 /// (it validates UTF-8 and `\u` surrogate pairs, which `IgnoredAny` skips).
+#[cfg(any(test, feature = "bench-support"))]
 #[inline]
 pub fn parse_wire_header(header_json: &[u8]) -> Result<WireRequestHeader<'_>, String> {
-    header_read::parse(header_json).map_err(|e| format!("wire header JSON parse error: {e}"))
+    let mut header = WireRequestHeader::default();
+    parse_wire_header_into(header_json, &mut header)?;
+    Ok(header)
+}
+
+/// Parse the wire request header (as described above) into a caller-owned `out` (a fresh
+/// [`WireRequestHeader::default`]), so the ~1 KB header is never copied
+/// through a return; `out` is partly filled on `Err` and must be discarded.
+#[inline]
+pub fn parse_wire_header_into<'a>(
+    header_json: &'a [u8],
+    out: &mut WireRequestHeader<'a>,
+) -> Result<(), String> {
+    header_read::parse_into(header_json, out)
+        .map_err(|e| format!("wire header JSON parse error: {e}"))
 }
