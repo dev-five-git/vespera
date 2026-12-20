@@ -496,6 +496,31 @@ unsafe fn consumer_accept(
     }
 }
 
+/// A response-body callback, type-erased at the `vespera_inprocess`
+/// boundary.
+///
+/// The streaming entry points of `vespera_inprocess` are generic over their
+/// callbacks, so every distinct closure type instantiated its own copy of
+/// the (large) streaming state machines — once per JNI symbol.  Passing
+/// `&mut dyn FnMut` instead (the generic API accepts it: `&mut F` is
+/// `FnMut` for any `F: FnMut`) makes all symbols share one instantiation of
+/// each; the cost is one indirect call per chunk, next to a JNI upcall.
+pub type DynChunk<'a> = &'a mut dyn FnMut(&[u8]) -> std::ops::ControlFlow<()>;
+
+/// The header callback, type-erased like [`DynChunk`].
+pub type DynHeader<'a> = &'a mut dyn FnMut(&[u8]);
+
+/// The `request_close` callback of the bidirectional symbols: one named
+/// factory, so both symbols pass the SAME closure type (one instantiation of
+/// the bidirectional state machine, see [`DynChunk`]) without boxing it.
+pub fn close_on_finish<'a>(
+    env: LocalEnv<'a>,
+    stream: jobject,
+    methods: Option<&'static MethodCache>,
+) -> impl FnOnce() + 'a {
+    move || close_input_stream_local(env, stream, methods)
+}
+
 /// Best-effort `InputStream.close()` through the caller's **local** ref —
 /// invoked after a bidirectional dispatch finishes to unblock a request
 /// producer parked in a blocking `read`, so the dispatch cannot hang on a

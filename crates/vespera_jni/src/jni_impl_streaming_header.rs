@@ -21,8 +21,8 @@ use crate::jni_impl::{
     },
 };
 use crate::streaming_closures::{
-    LocalEnv, LocalPush, MethodCache, call_header_consumer_local, close_input_stream_local,
-    deliver_header_local, make_pull_closure, write_output_local,
+    DynChunk, DynHeader, LocalEnv, LocalPush, MethodCache, call_header_consumer_local,
+    close_on_finish, deliver_header_local, make_pull_closure, write_output_local,
 };
 
 struct StreamingFlags {
@@ -466,15 +466,17 @@ fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullH
     );
     let input_stream_raw = args.input_stream.as_raw();
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut on_chunk = |chunk: &[u8]| {
+            push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
+        };
+        let mut on_header = make_header_callback(local_env, args.header_consumer, methods, flags);
         runtime.block_on(
             vespera_inprocess::dispatch_bidirectional_streaming_with_header_closing(
                 header_input,
                 pull_fn,
-                |chunk: &[u8]| {
-                    push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
-                },
-                make_header_callback(local_env, args.header_consumer, methods, flags),
-                move || close_input_stream_local(local_env, input_stream_raw, methods),
+                &mut on_chunk as DynChunk<'_>,
+                &mut on_header as DynHeader<'_>,
+                close_on_finish(local_env, input_stream_raw, methods),
             ),
         )
     }));
@@ -562,12 +564,14 @@ fn dispatch_streaming_with_header_body(env: &mut jni::Env<'_>, args: &StreamHead
         None,
     );
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut on_chunk = |chunk: &[u8]| {
+            push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
+        };
+        let mut on_header = make_header_callback(local_env, args.header_consumer, methods, flags);
         runtime.block_on(vespera_inprocess::dispatch_streaming_with_header_async(
             input,
-            make_header_callback(local_env, args.header_consumer, methods, flags),
-            |chunk: &[u8]| {
-                push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
-            },
+            &mut on_header as DynHeader<'_>,
+            &mut on_chunk as DynChunk<'_>,
         ))
     }));
     finish_header_dispatch(
@@ -728,11 +732,13 @@ fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
         None,
     );
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut on_chunk = |chunk: &[u8]| {
+            push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
+        };
+        let mut on_header = make_header_callback(local_env, args.header_consumer, methods, flags);
         runtime.block_on(pending.stream(
-            make_header_callback(local_env, args.header_consumer, methods, flags),
-            |chunk: &[u8]| {
-                push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
-            },
+            &mut on_header as DynHeader<'_>,
+            &mut on_chunk as DynChunk<'_>,
         ))
     }));
     finish_header_dispatch(

@@ -6,7 +6,9 @@ use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::jbyteArray;
 
-use crate::streaming_closures::{LocalEnv, LocalPush, close_input_stream_local, make_pull_closure};
+use crate::streaming_closures::{
+    DynChunk, DynHeader, LocalEnv, LocalPush, close_on_finish, make_pull_closure,
+};
 
 // Per-thread reusable Java chunk buffers for the streaming paths live in
 // a sidecar module to keep this file within the 1000-line source cap.
@@ -575,12 +577,13 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
                     methods,
                     Some(delivered),
                 );
+                // This variant emits no flush hints: every call carries body
+                // bytes.
+                let mut on_chunk = |chunk: &[u8]| sink.push(chunk);
                 let dispatched = block_on_shared_runtime(
-                    // This variant emits no flush hints: every call
-                    // carries body bytes.
                     vespera_inprocess::dispatch_streaming_with_outcome_async(
                         input,
-                        |chunk: &[u8]| sink.push(chunk),
+                        &mut on_chunk as DynChunk<'_>,
                     ),
                 );
                 release_push_lease(push.lease, sink.finish(env));
@@ -712,32 +715,33 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 );
                 let input_stream_raw = input_stream.as_raw();
                 let mut captured_header: Vec<u8> = Vec::new();
+                // Push response body chunks to Java OutputStream on the thread
+                // driving the dispatch.  The header-first dispatcher also
+                // sends EMPTY flush hints; this variant returns its header
+                // only afterwards, so a hint is dropped: flushing the caller's
+                // stream (a servlet response) would commit it before the
+                // status is applied, and a hint is no body byte — a failure
+                // after it is still a clean error response.
+                let mut on_chunk = |chunk: &[u8]| {
+                    if chunk.is_empty() {
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    sink.push(chunk)
+                };
+                let mut on_header = |h: &[u8]| captured_header.extend_from_slice(h);
                 let outcome = block_on_shared_runtime(
                     vespera_inprocess::dispatch_bidirectional_streaming_with_header_closing(
                         header_input,
                         pull_fn,
-                        // Push response body chunks to Java OutputStream on
-                        // the thread driving the dispatch.  The header-first
-                        // dispatcher also sends EMPTY flush hints; this
-                        // variant returns its header only afterwards, so a
-                        // hint is dropped: flushing the caller's stream (a
-                        // servlet response) would commit it before the status
-                        // is applied, and a hint is no body byte — a failure
-                        // after it is still a clean error response.
-                        |chunk: &[u8]| {
-                            if chunk.is_empty() {
-                                return std::ops::ControlFlow::Continue(());
-                            }
-                            sink.push(chunk)
-                        },
-                        |h: &[u8]| captured_header.extend_from_slice(h),
+                        &mut on_chunk as DynChunk<'_>,
+                        &mut on_header as DynHeader<'_>,
                         // Close the InputStream once the response is fully
                         // streamed, so a producer parked in a blocking read is
                         // unblocked and the dispatch cannot hang on a stuck
                         // upload that never reaches EOF.  A non-`Send`
                         // `FnOnce` run by the root future on this thread: it
                         // uses this native frame's local `input_stream` ref.
-                        move || close_input_stream_local(local_env, input_stream_raw, methods),
+                        close_on_finish(local_env, input_stream_raw, methods),
                     ),
                 );
                 release_pull_lease(pull.lease, pull_wanted, pull_token.producer_dropped());
