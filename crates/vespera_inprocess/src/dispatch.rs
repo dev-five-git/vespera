@@ -25,7 +25,7 @@ use crate::internal::{
     BODY_STREAM_ERROR_MSG, ConnectionInfo, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes,
     build_split_request, dispatch_parts, oneshot_and_split, to_response_envelope_text,
 };
-use crate::registry::{AppRouter, resolve_app, resolve_app_router};
+use crate::registry::{AppRouter, resolve_app};
 use crate::wire::{
     MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
     header_capacity_with_floor, parse_wire_header_into, split_wire_borrowed, split_wire_request,
@@ -149,36 +149,12 @@ pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>
     Ok((router, request))
 }
 
-/// Build the request of an owned wire dispatch from its parsed `header`.
-///
-/// Owned path: with no query and a path borrowed from the owning
-/// `header_bytes`, the URI SHARES those bytes instead of `Uri::try_from`
-/// copying them, and each plain header value (`Cow::Borrowed` straight out
-/// of the wire input) is built zero-copy via `HeaderValue::from_maybe_shared`
-/// (escaped `Cow::Owned` values miss the in-range bound check and fall back
-/// to the copy path).
-#[inline]
-pub fn build_owned_request(
-    header_bytes: &Bytes,
-    header: &WireRequestHeader<'_>,
-    body: Body,
-    default_json_when_absent: bool,
-) -> Result<Request<Body>, (u16, String)> {
-    let connection = header.connection_info();
-    build_owned_request_with(
-        header_bytes,
-        header,
-        body,
-        default_json_when_absent,
-        connection,
-    )
-}
-
-/// [`build_owned_request`] with the request's connection facts given — a
-/// caller owning the parsed header moves its principal in
+/// Build the request of an owned wire dispatch from its parsed `header`,
+/// with the request's connection facts given — a caller owning the parsed
+/// header moves its principal in
 /// ([`WireRequestHeader::take_connection_info`]) instead of cloning it.
 #[inline]
-fn build_owned_request_with(
+pub fn build_owned_request_with(
     header_bytes: &Bytes,
     header: &WireRequestHeader<'_>,
     body: Body,
@@ -207,22 +183,14 @@ fn build_owned_request_with(
 /// byte-identical across all dispatchers — the previous per-entry-point
 /// copies were a drift hazard.
 ///
-/// `header_bytes` is the wire header-JSON region; the returned
+/// `header_bytes` is the wire header-JSON region; the parsed
 /// [`WireRequestHeader`] borrows from it, so the caller MUST keep it alive
 /// for as long as the header is used.  On failure the `Err` carries the
 /// exact wire error bytes to deliver in the caller's shape (`400` for a
 /// parse error or version mismatch, `431` for a header with more than
 /// [`crate::MAX_REQUEST_HEADERS`] entries, `400`/`404` from app resolution).
-#[inline]
-pub fn parse_validate_resolve(
-    header_bytes: &[u8],
-) -> Result<(WireRequestHeader<'_>, Router), Vec<u8>> {
-    let mut header = WireRequestHeader::default();
-    let router = parse_validate_with(header_bytes, &mut header, resolve_app_router)?;
-    Ok((header, router))
-}
-
-/// [`parse_validate_resolve`] into a caller-owned `header` (a fresh
+///
+/// Parses into a caller-owned `header` (a fresh
 /// [`WireRequestHeader::default`], never moved: with its inline header slots
 /// it is about 1 KB), resolving to an [`AppRouter`], which calls a
 /// registered app without cloning its `Router`.  Used by every path that
@@ -237,8 +205,8 @@ pub fn parse_validate_resolve_app_into<'a>(
     })
 }
 
-/// The shared body of [`parse_validate_resolve`] /
-/// [`parse_validate_resolve_app_into`], resolving the app with `resolve`.
+/// The body of [`parse_validate_resolve_app_into`], resolving the app with
+/// `resolve`.
 #[inline]
 fn parse_validate_with<'a, T>(
     header_bytes: &'a [u8],
@@ -247,12 +215,10 @@ fn parse_validate_with<'a, T>(
 ) -> Result<T, Vec<u8>> {
     parse_wire_header_into(header_bytes, header)
         .map_err(|msg| error_wire(parse_error_status(&msg), &msg))?;
-    // Resolved once for the prelude's two records (method, app): one span
-    // handle instead of one per record.
+    // Each record reads the dispatch span through the thread-local
+    // `obs::with_dispatch_span` (no span clone).
     #[cfg(feature = "tracing")]
-    let span = crate::obs::current_dispatch_span();
-    #[cfg(feature = "tracing")]
-    crate::obs::record_request(span.as_ref(), &header.method);
+    crate::obs::record_request(&header.method);
     if header.v != WIRE_VERSION {
         return Err(error_wire(
             400,
@@ -264,7 +230,7 @@ fn parse_validate_with<'a, T>(
     }
     let app = resolve(header)?;
     #[cfg(feature = "tracing")]
-    crate::obs::record_app(span.as_ref(), header.app.as_deref());
+    crate::obs::record_app(header.app.as_deref());
     Ok(app)
 }
 

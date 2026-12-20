@@ -130,7 +130,7 @@ impl Drop for DispatchSpanScope {
 
 /// Run `f` with the recording `vespera.dispatch` span of the dispatch being
 /// polled on this thread (`None` outside one, or when no subscriber records
-/// it) — the cheap form of [`current_dispatch_span`]: no `Span::current()`
+/// it) — no `Span::current()`
 /// lookup and no span clone / close through the subscriber.  Unlike
 /// `Span::current()` it also finds the dispatch span while a span of the
 /// handler's own is entered inside the poll.
@@ -184,26 +184,20 @@ impl Drop for PanicGuard<'_> {
     }
 }
 
-/// The recording `vespera.dispatch` span of the dispatch being polled on
-/// this thread, as an owned handle (a host span is never written to).
-/// Prefer [`with_dispatch_span`], which lends it without the clone.
-pub fn current_dispatch_span() -> Option<Span> {
-    with_dispatch_span(|span: Option<&Span>| span.cloned())
-}
-
 /// Whether a recording `vespera.dispatch` span is being polled on this
 /// thread (one thread-local read).
 fn in_dispatch_span() -> bool {
     with_dispatch_span(|span| span.is_some())
 }
 
-/// Record the request method (never the concrete path) onto `span` (the
-/// [`current_dispatch_span`] the caller resolved once for the request
-/// prelude), as [`span_method`] buckets it.
-pub fn record_request(span: Option<&Span>, method: &str) {
-    if let Some(span) = span {
-        span.record("method", span_method(method));
-    }
+/// Record the request method (never the concrete path) onto the dispatch
+/// span ([`with_dispatch_span`]), as [`span_method`] buckets it.
+pub fn record_request(method: &str) {
+    with_dispatch_span(|span| {
+        if let Some(span) = span {
+            span.record("method", span_method(method));
+        }
+    });
 }
 
 /// The `method` span value: one of the nine standard methods verbatim,
@@ -227,25 +221,27 @@ fn span_method(method: &str) -> &'static str {
 }
 
 /// Record the app a request **resolved** to (called only after
-/// `resolve_app_router` hit), as the registry looked it up: trimmed, empty →
+/// `resolve_app` hit), as the registry looked it up: trimmed, empty →
 /// `_default`.  An invalid or unregistered name is never recorded — the
 /// client-controlled raw value would otherwise put arbitrary text and
 /// unbounded cardinality into every subscriber's span (the reason `route`
 /// is the matched template, not the path).
-pub fn record_app(span: Option<&Span>, app: Option<&str>) {
-    if let Some(span) = span {
-        let app = app
-            .map(str::trim_ascii)
-            .filter(|app| !app.is_empty())
-            .unwrap_or(crate::DEFAULT_APP_NAME);
-        span.record("app", app);
-    }
+pub fn record_app(app: Option<&str>) {
+    with_dispatch_span(|span| {
+        if let Some(span) = span {
+            let app = app
+                .map(str::trim_ascii)
+                .filter(|app| !app.is_empty())
+                .unwrap_or(crate::DEFAULT_APP_NAME);
+            span.record("app", app);
+        }
+    });
 }
 
 /// A registered app as the registry stores it with the feature on: the
 /// factory's router, plus a twin whose routes carry [`RecordRouteLayer`]
 /// (built once per registration, never per request; both share the
-/// handlers).  [`TracedApp::router`] hands out the twin only while a
+/// handlers).  [`TracedApp::router_mut`] lends the twin only while a
 /// `vespera.dispatch` span is recording, so a build with the feature on but
 /// no interested subscriber dispatches the exact uninstrumented router.
 #[derive(Clone)]
@@ -269,12 +265,14 @@ impl TracedApp {
         }
     }
 
-    /// The router to dispatch: the twin inside a recording dispatch span.
-    pub fn router(&self) -> crate::Router {
+    /// The router to dispatch — the twin inside a recording dispatch span —
+    /// lent by `&mut`: the registry keeps a copy of the app per thread and
+    /// calls it in place, so no router is cloned per dispatch.
+    pub fn router_mut(&mut self) -> &mut crate::Router {
         if in_dispatch_span() {
-            self.traced.clone()
+            &mut self.traced
         } else {
-            self.plain.clone()
+            &mut self.plain
         }
     }
 }
@@ -320,16 +318,20 @@ impl<S: tower::Service<axum::extract::Request>> tower::Service<axum::extract::Re
 
 /// Record the matched route template onto the current dispatch span.
 fn record_route(route: &str) {
-    if let Some(span) = current_dispatch_span() {
-        span.record("route", route);
-    }
+    with_dispatch_span(|span| {
+        if let Some(span) = span {
+            span.record("route", route);
+        }
+    });
 }
 
 /// Record the response status onto the current dispatch span.
 pub fn record_status(status: u16) {
-    if let Some(span) = current_dispatch_span() {
-        span.record("status", status);
-    }
+    with_dispatch_span(|span| {
+        if let Some(span) = span {
+            span.record("status", status);
+        }
+    });
 }
 
 /// Hook for every synthesised error response (`wire::error_wire`): record
@@ -478,7 +480,10 @@ mod tests {
             TracedApp::new(crate::Router::new().route("/x", axum::routing::get(|| async { "x" })));
         // Picked with no subscriber (so no recording dispatch span): the
         // plain router, which has no route-recording layer.
-        assert_eq!(routes_recorded_by(app.router()), Vec::<String>::new());
+        assert_eq!(
+            routes_recorded_by(app.clone().router_mut().clone()),
+            Vec::<String>::new()
+        );
         // Control: the twin records the matched route template.
         assert_eq!(routes_recorded_by(app.traced.clone()), ["\"/x\""]);
     }

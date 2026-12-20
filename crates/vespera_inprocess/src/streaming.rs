@@ -11,8 +11,12 @@ use axum::body::Body;
 use http_body_util::BodyExt;
 
 use crate::bounded::{Deadline, Prefetched422, prefetch_422_body, timeout_wire};
-use crate::dispatch::{build_owned_request, parse_validate_resolve, prepare_owned_request};
+use crate::dispatch::{
+    build_owned_request_with, parse_validate_resolve_app_into, prepare_owned_request,
+};
 use crate::internal::{BODY_STREAM_ERROR_MSG, oneshot_and_split};
+use crate::registry::AppRouter;
+use crate::wire::WireRequestHeader;
 use crate::wire::{
     build_wire_header_bytes, build_wire_header_bytes_hoisting, error_wire, split_wire_borrowed,
     split_wire_request,
@@ -599,7 +603,7 @@ where
 /// started lazily on the first request-body poll, so handlers that never read
 /// the body never touch the `InputStream`. Backpressure is enforced by
 /// a bounded mpsc channel ([`crate::effective_streaming_channel_capacity`] slots,
-/// default 16): if axum reads slowly, the `pull_chunk` call blocks
+/// default [`crate::DEFAULT_STREAMING_CHANNEL_CAPACITY`]): if axum reads slowly, the `pull_chunk` call blocks
 /// naturally.
 ///
 /// **Small-body fast path:** when this future is driven directly by a
@@ -796,7 +800,7 @@ where
 /// request (or its `405` / `400`) and the state the request body shares with
 /// the response tail.
 struct BidiPrepared {
-    router: axum::Router,
+    router: AppRouter,
     built: Result<axum::extract::Request<Body>, (u16, String)>,
     deadline: Deadline,
     max_request_body: usize,
@@ -825,7 +829,10 @@ where
              (no trailing body bytes); send the request body via pull_chunk",
         ));
     }
-    let (header, router) = parse_validate_resolve(&header_bytes)?;
+    // Resolved to the registered app itself (called through the per-thread
+    // router cache, no router clone per dispatch).
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_resolve_app_into(&header_bytes, &mut header)?;
 
     let deadline = Deadline::start();
     let max_request_body = crate::config::max_streaming_request_bytes();
@@ -850,7 +857,15 @@ where
     let default_json_when_absent = !crate::internal::declares_empty_body(header.iter_str_pairs());
     // Owned wire path: zero-copy URI + header values, as in the
     // response-streaming sibling.
-    let built = build_owned_request(&header_bytes, &header, body, default_json_when_absent);
+    // The parsed header is ours: its principal moves into the request.
+    let connection = header.take_connection_info();
+    let built = build_owned_request_with(
+        &header_bytes,
+        &header,
+        body,
+        default_json_when_absent,
+        connection,
+    );
     Ok(BidiPrepared {
         router,
         built,

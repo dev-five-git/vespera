@@ -171,8 +171,8 @@ fn bidirectional_allocation_budgets() {
 //
 // | case | before (r1) | `-p vespera_inprocess` | `-p ... --all-features` |
 // |------|-------------|------------------------|-------------------------|
-// | inline 1 x 64 B      | 26 allocs / 2329 B    | 21 / 2005 B    | 23 / 4797 B    |
-// | producer 4 x 256 KiB | 32 allocs / 1052675 B | 28 / 1052383 B | 30 / 1055175 B |
+// | inline 1 x 64 B      | 26 allocs / 2329 B    | 20 / 1997 B    | 22 / 4101 B    |
+// | producer 4 x 256 KiB | 32 allocs / 1052675 B | 27 / 1052375 B | 29 / 1054479 B |
 //
 // (before: the inline budget was 2, so the producer case then ran 2 pulls
 // inline instead of 3.)  The workspace column (CI `Test` jobs: `tracing` on
@@ -187,10 +187,10 @@ const fn budget(package: usize, workspace: usize) -> usize {
         package
     }
 }
-const BUDGET_INLINE: usize = budget(21, 27);
-const BUDGET_INLINE_BYTES: usize = budget(2_010, 6_000);
-const BUDGET_PRODUCER: usize = budget(28, 34);
-const BUDGET_PRODUCER_BYTES: usize = budget(1_052_400, 1_057_000);
+const BUDGET_INLINE: usize = budget(20, 26);
+const BUDGET_INLINE_BYTES: usize = budget(2_000, 6_000);
+const BUDGET_PRODUCER: usize = budget(27, 33);
+const BUDGET_PRODUCER_BYTES: usize = budget(1_052_380, 1_057_000);
 /// Allocations a runtime may make once in a while during the measured
 /// window (an occasional worker / timer bookkeeping allocation, not per
 /// upload): the totals may exceed `budget * ITERS` by at most this.
