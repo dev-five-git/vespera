@@ -14,7 +14,7 @@ use proc_macro2::Span;
 use syn::spanned::Spanned;
 
 use super::{
-    cache::{MergeSpecCache, MergeSpecRead, path_fingerprint},
+    cache::{ChildSpecError, MergeSpecCache, path_fingerprint},
     path_utils::{find_target_dir, resolve_manifest_relative},
     schema_merge::SchemaMergeGuard,
 };
@@ -122,17 +122,21 @@ pub fn generate_and_write_openapi(
         for merge_path in &input.merge {
             // Extract the struct name (last segment, e.g., "ThirdApp" from "third::ThirdApp")
             if let Some((struct_name, spec_file)) = merge_specs.spec_file_for(merge_path) {
-                let spec_content = match merge_specs.read(&spec_file) {
-                    MergeSpecRead::Present(content) => content,
-                    MergeSpecRead::Error(e) => {
+                let child_spec = match merge_specs.take_child_spec(&spec_file) {
+                    Ok(spec) => spec,
+                    Err(ChildSpecError::Read(e)) => {
                         return Err(err_call_site(format!(
                             "OpenAPI merge: failed to read child spec for `{struct_name}` at '{}'. Error: {e}. Ensure the child crate containing `export_app!({struct_name})` is built before the parent app.",
                             spec_file.display()
                         )));
                     }
+                    Err(ChildSpecError::Parse(e)) => {
+                        return Err(err_call_site(format!(
+                            "OpenAPI merge: failed to parse child spec for `{struct_name}` at '{}'. Error: {e}.",
+                            spec_file.display()
+                        )));
+                    }
                 };
-                super::profile::bump(super::profile::Counter::MergeParse);
-                let child_spec = serde_json::from_str::<vespera_core::openapi::OpenApi>(spec_content).map_err(|e| err_call_site(format!("OpenAPI merge: failed to parse child spec for `{struct_name}` at '{}'. Error: {e}.", spec_file.display())))?;
                 let child_origin = format!("merged app `{}`", display_merge_path(merge_path));
                 schema_guard.check_child(&child_spec, &child_origin, merge_path.span())?;
                 openapi_doc.merge(child_spec);
@@ -253,9 +257,8 @@ fn validate_security_without_doc(
         let Some((_, spec_file)) = merge_specs.spec_file_for(merge_path) else {
             continue;
         };
-        if let MergeSpecRead::Present(content) = merge_specs.read(&spec_file)
-            && let Ok(child) = serde_json::from_str::<vespera_core::openapi::OpenApi>(content)
-        {
+        if let Some(child) = merge_specs.child_spec(&spec_file) {
+            let child = child.clone();
             let child_schemes = child
                 .components
                 .and_then(|components| components.security_schemes)

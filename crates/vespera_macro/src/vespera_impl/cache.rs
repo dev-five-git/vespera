@@ -159,6 +159,18 @@ pub enum MergeSpecRead {
     Error(String),
 }
 
+/// Why a merged child's spec could not be used (see
+/// [`MergeSpecCache::take_child_spec`]).
+pub enum ChildSpecError {
+    /// The sidecar could not be read.
+    Read(String),
+    /// It does not deserialize as an OpenAPI document.
+    Parse(String),
+}
+
+/// One expansion's view of its merged children: each merge path is resolved,
+/// each sidecar read, deserialized and scanned for its catch-all markers at
+/// most once, however many checks consult it.
 pub struct MergeSpecCache {
     dir: Option<PathBuf>,
     /// The `vespera!` call-site file.
@@ -168,6 +180,13 @@ pub struct MergeSpecCache {
     /// never parses its call-site file.
     aliases: std::cell::OnceCell<super::merge_lookup::UseAliases>,
     reads: HashMap<PathBuf, MergeSpecRead>,
+    /// [`Self::resolve`] per merge path (its segments, all it reads).
+    resolved: std::cell::RefCell<HashMap<Vec<String>, Option<super::merge_lookup::ResolvedExport>>>,
+    /// The deserialized child spec per sidecar (or why it is unusable); the
+    /// spec merge takes it out.
+    parsed: HashMap<PathBuf, Result<vespera_core::openapi::OpenApi, ChildSpecError>>,
+    /// The catch-all markers per sidecar.
+    markers: HashMap<PathBuf, Option<std::collections::BTreeMap<String, String>>>,
 }
 
 impl MergeSpecCache {
@@ -182,6 +201,9 @@ impl MergeSpecCache {
             call_site: call_site.map(Path::to_path_buf),
             aliases: std::cell::OnceCell::new(),
             reads: HashMap::new(),
+            resolved: std::cell::RefCell::default(),
+            parsed: HashMap::new(),
+            markers: HashMap::new(),
         }
     }
 
@@ -195,8 +217,23 @@ impl MergeSpecCache {
         &self,
         merge_path: &syn::Path,
     ) -> Option<super::merge_lookup::ResolvedExport> {
+        let segments: Vec<String> = merge_path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if let Some(resolved) = self.resolved.borrow().get(&segments) {
+            return resolved.clone();
+        }
         super::profile::bump(super::profile::Counter::MergeResolve);
-        super::merge_lookup::resolve_export(merge_path, self.aliases(), self.dir.as_ref()?)
+        let resolved = self
+            .dir
+            .as_ref()
+            .and_then(|dir| super::merge_lookup::resolve_export(merge_path, self.aliases(), dir));
+        self.resolved
+            .borrow_mut()
+            .insert(segments, resolved.clone());
+        resolved
     }
 
     /// Reject a merge path whose export several crates published (see
@@ -216,15 +253,13 @@ impl MergeSpecCache {
             let Some(dir) = self.dir.as_ref() else {
                 return Ok(());
             };
-            super::merge_lookup::ambiguous_export_error(merge_path, self.aliases(), dir).map_or(
-                Ok(()),
-                |message| {
+            super::merge_lookup::ambiguous_export_error(merge_path, self.resolve(merge_path), dir)
+                .map_or(Ok(()), |message| {
                     Err(syn::Error::new(
                         syn::spanned::Spanned::span(merge_path),
                         message,
                     ))
-                },
-            )
+                })
         })
     }
 
@@ -250,6 +285,58 @@ impl MergeSpecCache {
                 Err(err) => MergeSpecRead::Error(err.to_string()),
             }
         })
+    }
+
+    /// Read and deserialize the child spec at `path` once.
+    fn load_child_spec(&mut self, path: &Path) {
+        if self.parsed.contains_key(path) {
+            return;
+        }
+        let parsed = match self.read(path) {
+            MergeSpecRead::Present(content) => {
+                super::profile::bump(super::profile::Counter::MergeParse);
+                serde_json::from_str(content)
+                    .map_err(|error| ChildSpecError::Parse(error.to_string()))
+            }
+            MergeSpecRead::Error(error) => Err(ChildSpecError::Read(error.clone())),
+        };
+        self.parsed.insert(path.to_path_buf(), parsed);
+    }
+
+    /// The child spec at `path`, deserialized; `None` when it cannot be read
+    /// or does not deserialize.
+    pub(super) fn child_spec(&mut self, path: &Path) -> Option<&vespera_core::openapi::OpenApi> {
+        self.load_child_spec(path);
+        self.parsed.get(path)?.as_ref().ok()
+    }
+
+    /// The child spec at `path`, taken out (the spec merge consumes it), or
+    /// why it cannot be used.
+    pub(super) fn take_child_spec(
+        &mut self,
+        path: &Path,
+    ) -> Result<vespera_core::openapi::OpenApi, ChildSpecError> {
+        self.load_child_spec(path);
+        self.parsed
+            .remove(path)
+            .unwrap_or_else(|| Err(ChildSpecError::Read(String::new())))
+    }
+
+    /// The catch-all markers of the child spec at `path` (see
+    /// `merge_lookup::catch_all_markers`); the outer `None` when it cannot be
+    /// read.
+    pub(super) fn catch_all_markers(
+        &mut self,
+        path: &Path,
+    ) -> Option<&Option<std::collections::BTreeMap<String, String>>> {
+        if !self.markers.contains_key(path) {
+            let MergeSpecRead::Present(content) = self.read(path) else {
+                return None;
+            };
+            let markers = super::merge_lookup::catch_all_markers(content);
+            self.markers.insert(path.to_path_buf(), markers);
+        }
+        self.markers.get(path)
     }
 }
 
