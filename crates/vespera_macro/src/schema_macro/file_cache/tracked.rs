@@ -17,17 +17,20 @@
 //! enclosing computation too.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::rc::Rc;
 
 use super::FileFingerprint;
+use super::profile::{self, Counter};
 
-/// One input a tracked computation read.
+/// One input a tracked computation read. The path is shared (`Rc`): replaying
+/// a cached value's inputs into an enclosing computation copies no path.
 #[derive(Clone, PartialEq, Eq)]
 enum Dep {
     /// A file's fingerprint (`None`: the file did not exist / was unreadable).
-    File(PathBuf, Option<FileFingerprint>),
+    File(Rc<Path>, Option<FileFingerprint>),
     /// A directory's `.rs` listing fingerprint (see `ensure_file_list`).
-    Dir(PathBuf, u64),
+    Dir(Rc<Path>, u64),
 }
 
 impl Dep {
@@ -39,15 +42,19 @@ impl Dep {
     }
 }
 
-/// The inputs of one [`tracked`] computation.
+/// The inputs of one [`tracked`] computation, sorted by path without
+/// duplicates; shared, so cloning a cached value's inputs is one count bump.
 #[derive(Clone, Default)]
-pub struct Deps(Vec<Dep>);
+pub struct Deps(Rc<[Dep]>);
 
 impl Deps {
     /// Add `other`'s inputs (a revalidated path-lookup entry keeps the inputs
-    /// of its probe and of its resolution together).
+    /// of its probe and of its resolution together). Both were read in the
+    /// same epoch, so a path both hold has one fingerprint: kept once.
     pub(super) fn extend(&mut self, other: &Self) {
-        self.0.extend(other.0.iter().cloned());
+        let mut all: Vec<Dep> = self.0.iter().chain(other.0.iter()).cloned().collect();
+        normalize(&mut all);
+        self.0 = all.into();
     }
 
     /// How many inputs are recorded.
@@ -64,28 +71,36 @@ impl Deps {
     }
 }
 
+/// Sort by path and keep the first input of each path.
+fn normalize(deps: &mut Vec<Dep>) {
+    deps.sort_by(|a, b| a.path().cmp(&b.path()));
+    deps.dedup_by(|a, b| a.path() == b.path());
+}
+
 thread_local! {
     /// One frame per active [`tracked`] computation, innermost last.
     static FRAMES: RefCell<Vec<Vec<Dep>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn record(dep: Dep) {
+/// Push the input `make` builds onto the innermost frame. Outside any
+/// [`tracked`] computation nothing is built: no path is copied.
+fn record_with(make: impl FnOnce() -> Dep) {
     FRAMES.with(|frames| {
         if let Some(frame) = frames.borrow_mut().last_mut() {
-            super::profile::bump(super::profile::Counter::DepsReplayed);
-            frame.push(dep);
+            profile::bump(Counter::DepsReplayed);
+            frame.push(make());
         }
     });
 }
 
 /// Record a file fingerprint the cache served (no-op outside [`tracked`]).
 pub(super) fn record_file(path: &Path, fingerprint: Option<FileFingerprint>) {
-    record(Dep::File(path.to_path_buf(), fingerprint));
+    record_with(|| Dep::File(Rc::from(path), fingerprint));
 }
 
 /// Record a directory listing the cache served (no-op outside [`tracked`]).
 pub(super) fn record_dir(path: &Path, fingerprint: u64) {
-    record(Dep::Dir(path.to_path_buf(), fingerprint));
+    record_with(|| Dep::Dir(Rc::from(path), fingerprint));
 }
 
 /// Record the inputs of a cached value served WITHOUT re-reading them (the
@@ -95,7 +110,7 @@ pub(super) fn record_dir(path: &Path, fingerprint: u64) {
 pub(super) fn replay(deps: &Deps) {
     FRAMES.with(|frames| {
         if let Some(frame) = frames.borrow_mut().last_mut() {
-            super::profile::add(super::profile::Counter::DepsReplayed, deps.0.len());
+            profile::add(Counter::DepsReplayed, deps.0.len());
             frame.extend(deps.0.iter().cloned());
         }
     });
@@ -121,15 +136,15 @@ pub fn tracked<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
     let mut deps = FRAMES
         .with(|frames| frames.borrow_mut().pop())
         .unwrap_or_default();
-    deps.sort_by(|a, b| a.path().cmp(&b.path()));
-    deps.dedup_by(|a, b| a.path() == b.path());
+    normalize(&mut deps);
+    let deps = Deps(deps.into());
     // The enclosing computation depends on these inputs too.
     FRAMES.with(|frames| {
         if let Some(parent) = frames.borrow_mut().last_mut() {
-            parent.extend(deps.iter().cloned());
+            parent.extend(deps.0.iter().cloned());
         }
     });
-    (value, Deps(deps))
+    (value, deps)
 }
 
 /// A cross-invocation memo entry: the value, its inputs and the epoch they
@@ -163,12 +178,10 @@ impl<T: Clone> Tracked<T> {
         let epoch = super::current_epoch();
         if self.validated_epoch == epoch {
             // Same epoch: report the inputs to an enclosing computation.
-            for dep in &self.deps.0 {
-                record(dep.clone());
-            }
+            replay(&self.deps);
         } else {
             if !self.deps.still_valid() {
-                super::profile::bump(super::profile::Counter::TrackedMiss);
+                profile::bump(Counter::TrackedMiss);
                 return None;
             }
             self.validated_epoch = epoch;
