@@ -701,29 +701,33 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
     /// when there were more — written straight to the formatter.
     struct Bounded<T>(T);
 
+    /// The writer behind [`Bounded`]: forwards at most `left` characters to
+    /// `out` and records whether anything was cut.
+    struct Cut<'a, 'b> {
+        out: &'a mut std::fmt::Formatter<'b>,
+        left: usize,
+        truncated: bool,
+    }
+
+    impl std::fmt::Write for Cut<'_, '_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            // Once cut, `left` is 0: the first character of any later piece
+            // meets `seen == left` and writes an empty prefix.
+            let mut seen = 0;
+            for (byte_idx, _) in s.char_indices() {
+                if seen == self.left {
+                    self.truncated = true;
+                    return self.out.write_str(&s[..byte_idx]);
+                }
+                seen += 1;
+            }
+            self.left -= seen;
+            self.out.write_str(s)
+        }
+    }
+
     impl<T: Display> Display for Bounded<T> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            struct Cut<'a, 'b> {
-                out: &'a mut std::fmt::Formatter<'b>,
-                left: usize,
-                truncated: bool,
-            }
-            impl std::fmt::Write for Cut<'_, '_> {
-                fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                    // Once cut, `left` is 0: the first character of any later
-                    // piece meets `seen == left` and writes an empty prefix.
-                    let mut seen = 0;
-                    for (byte_idx, _) in s.char_indices() {
-                        if seen == self.left {
-                            self.truncated = true;
-                            return self.out.write_str(&s[..byte_idx]);
-                        }
-                        seen += 1;
-                    }
-                    self.left -= seen;
-                    self.out.write_str(s)
-                }
-            }
             let mut cut = Cut {
                 out: f,
                 left: MAX_ENVELOPE_MESSAGE_CHARS,
