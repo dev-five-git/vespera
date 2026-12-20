@@ -269,7 +269,11 @@ where
     // `factory()` call and cleared by `ReentryGuard::drop` on every exit path
     // (incl. a factory panic), so a re-entrant `register_app*` from inside the
     // factory is rejected with an error rather than deadlocking.
-    let router = run_factory_guarded(&factory);
+    // `with_state(())` turns every handler endpoint into a `Route` once, here,
+    // as `Router::into_make_service` does for `axum::serve`: a stored router
+    // that skipped it re-boxed the handler (`BoxedIntoRoute::into_route`) on
+    // every dispatch.  Routing and responses are unchanged.
+    let router = run_factory_guarded(&factory).with_state::<()>(());
     // Feature `tracing`: also keep a route-recording twin of the router.
     #[cfg(feature = "tracing")]
     let router = crate::obs::TracedApp::new(router);
