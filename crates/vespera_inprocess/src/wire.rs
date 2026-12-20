@@ -16,7 +16,9 @@ use crate::internal::{ConnectionInfo, HEADER_TOO_LARGE_MSG, ResponseParts};
 /// derive path: identical on known fields, stricter inside unknown values;
 /// the serde version is retained as
 /// `bench_serde::parse_wire_header_serde` for the criterion A/B).
+mod header_pairs;
 mod header_read;
+pub use header_pairs::HeaderPairs;
 pub use header_read::{MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG};
 /// Hand-rolled response-header serializer (byte-identical to the
 /// `serde_json` path retained as
@@ -79,8 +81,9 @@ pub struct WireRequestHeader<'a> {
     pub path: Cow<'a, str>,
     #[cfg_attr(any(test, feature = "bench-support"), serde(default, borrow))]
     pub query: Cow<'a, str>,
-    /// Request headers as a flat list — dispatch only ever *iterates*
-    /// them (never looks one up by key), so a `Vec` skips the
+    /// Request headers as a flat list (the first 16 inline, see
+    /// [`HeaderPairs`]) — dispatch only ever *iterates*
+    /// them (never looks one up by key), so a list skips the
     /// `HashMap` bucket allocation + per-key hashing entirely.
     /// Repeated names are forwarded as repeated request headers
     /// (valid HTTP; the previous `HashMap` silently kept the last
@@ -89,7 +92,7 @@ pub struct WireRequestHeader<'a> {
         any(test, feature = "bench-support"),
         serde(default, borrow, deserialize_with = "de_cow_pairs")
     )]
-    pub headers: CowPairs<'a>,
+    pub headers: HeaderPairs<'a>,
     /// Optional name of the target app for multi-app routing.  When
     /// omitted, or empty / whitespace-only after ASCII trimming, the request
     /// is dispatched to the default app registered via

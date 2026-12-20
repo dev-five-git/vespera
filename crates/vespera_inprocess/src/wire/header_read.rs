@@ -29,7 +29,7 @@
 
 use std::borrow::Cow;
 
-use super::{CowPairs, WirePrincipal, WireRequestHeader};
+use super::{CowPairs, HeaderPairs, WirePrincipal, WireRequestHeader};
 
 /// Parser for the optional `principal` object (split out to keep this file
 /// under the size cap; it extends [`Parser`] with `impl` blocks).
@@ -56,18 +56,6 @@ const _: () = assert!(
     INLINE_SKIP_DEPTH.is_multiple_of(64),
     "INLINE_SKIP_DEPTH must be a multiple of 64 to size the u64 inline bitset without silent truncation"
 );
-
-/// Initial capacity for the request-header `(name, value)` pair `Vec`.
-///
-/// Sized for a realistic browser / reverse-proxy / API request header set
-/// (host, user-agent, accept*, content-type, authorization, cookie,
-/// forwarded / trace headers, cache-control, ...) so the common case fills
-/// without a single reallocation.  The previous capacity of `8` reallocated
-/// once at the 9th header — the exact realloc the 16-header
-/// `tests/alloc_budget.rs` Case C documented.  A small request transiently
-/// over-reserves a few hundred bytes (same alloc *count*); removing the
-/// realloc on the larger, common request shape is the priority (speed first).
-const TYPICAL_HEADER_CAP: usize = 16;
 
 /// Hard cap on the number of request headers accepted in one wire header.
 ///
@@ -140,7 +128,7 @@ impl<'a> Parser<'a> {
         let mut path: Option<Cow<'a, str>> = None;
         let mut query: Cow<'a, str> = Cow::Borrowed("");
         let mut query_seen = false;
-        let mut headers: CowPairs<'a> = Vec::new();
+        let mut headers = HeaderPairs::default();
         let mut headers_seen = false;
         let mut app = OptField::default();
         let mut remote_addr = OptField::default();
@@ -236,24 +224,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse a JSON object of `string -> string` into a flat `Vec` of
+    /// Parse a JSON object of `string -> string` into a flat list of
     /// `(name, value)` pairs, each borrowing from the input where
     /// possible.  Repeated names are preserved (matching the previous
     /// `de_cow_pairs` `Vec` behaviour — no dedup).
-    fn read_headers(&mut self) -> Result<CowPairs<'a>, String> {
+    fn read_headers(&mut self) -> Result<HeaderPairs<'a>, String> {
         self.expect(b'{')?;
         self.skip_ws();
         if self.cur() == Some(b'}') {
-            // Zero-allocation fast path for the common bodyless /
-            // headerless request — no capacity is reserved for `{}`.
+            // Empty object (the common headerless request).
             self.pos += 1;
-            return Ok(Vec::new());
+            return Ok(HeaderPairs::default());
         }
-        // Pre-reserve for a typical request's header count so the pushes
-        // don't trigger the Vec's early doubling reallocations (the previous
-        // `Vec::new()` reallocated at 1, 2, 4, 8, ...).  See
-        // [`TYPICAL_HEADER_CAP`] for the chosen size and rationale.
-        let mut out: CowPairs<'a> = Vec::with_capacity(TYPICAL_HEADER_CAP);
+        // The first `INLINE_HEADERS` pairs fill inline slots: no allocation
+        // for a typical request (see `HeaderPairs`).
+        let mut out = HeaderPairs::default();
         loop {
             let name = self.read_string()?;
             self.expect(b':')?;

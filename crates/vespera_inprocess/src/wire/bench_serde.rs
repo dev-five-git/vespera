@@ -26,9 +26,9 @@ use crate::envelope::ResponseMetadata;
 
 use super::header_write::{JsonSink, SliceSink};
 use super::{
-    CowPairs, MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, STACK_CAP, TOO_MANY_HEADERS_MSG,
-    ValidationErrorItem, WIRE_VERSION, WirePrincipal, WireRequestHeader, parse_wire_header,
-    write_wire_header_into_slice,
+    CowPairs, HeaderPairs, MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, STACK_CAP,
+    TOO_MANY_HEADERS_MSG, ValidationErrorItem, WIRE_VERSION, WirePrincipal, WireRequestHeader,
+    parse_wire_header, write_wire_header_into_slice,
 };
 
 // ── Borrowed Cow helper for the bench-only serde parse ───────────────
@@ -67,31 +67,37 @@ impl<'de> serde::Deserialize<'de> for BorrowableCow<'de> {
     }
 }
 
-/// Deserialize a JSON object into a flat `Vec` of `(name, value)`
-/// pairs whose strings borrow from the input where possible — one
-/// `Vec` allocation instead of `HashMap` buckets + per-key hashing.
-/// Rejects more than [`MAX_REQUEST_HEADERS`] pairs like the hand parser's
-/// `read_headers`.  Bench-only (feeds the serde A/B twin).
+/// Deserialize a JSON object into a flat list of `(name, value)` pairs
+/// whose strings borrow from the input where possible — the production
+/// [`HeaderPairs`] (inline first) instead of `HashMap` buckets + per-key
+/// hashing.  Rejects more than [`MAX_REQUEST_HEADERS`] pairs like the hand
+/// parser's `read_headers`.  Bench-only (feeds the serde A/B twin).
 pub(super) fn de_cow_pairs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<CowPairs<'de>, D::Error> {
+) -> Result<HeaderPairs<'de>, D::Error> {
     de_cow_pairs_capped(deserializer, MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG)
 }
 
-/// [`de_cow_pairs`] with an explicit entry cap and over-cap message, so
-/// the twin rejects exactly the documents the hand parser rejects for size
-/// (request headers and principal attributes carry separate caps).
-fn de_cow_pairs_capped<'de, D: serde::Deserializer<'de>>(
+/// [`de_cow_pairs`] into any pair collection `C`, with an explicit entry cap
+/// and over-cap message, so the twin rejects exactly the documents the hand
+/// parser rejects for size (request headers and principal attributes carry
+/// separate caps).
+fn de_cow_pairs_capped<'de, D, C>(
     deserializer: D,
     cap: usize,
     too_many: &'static str,
-) -> Result<CowPairs<'de>, D::Error> {
-    struct V {
+) -> Result<C, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    C: Default + Extend<(Cow<'de, str>, Cow<'de, str>)>,
+{
+    struct V<C> {
         cap: usize,
         too_many: &'static str,
+        out: std::marker::PhantomData<C>,
     }
-    impl<'de> serde::de::Visitor<'de> for V {
-        type Value = CowPairs<'de>;
+    impl<'de, C: Default + Extend<(Cow<'de, str>, Cow<'de, str>)>> serde::de::Visitor<'de> for V<C> {
+        type Value = C;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a map of strings")
@@ -101,19 +107,25 @@ fn de_cow_pairs_capped<'de, D: serde::Deserializer<'de>>(
             self,
             mut access: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(access.size_hint().unwrap_or(0));
+            let mut out = C::default();
+            let mut len = 0usize;
             while let Some((k, v)) =
                 access.next_entry::<BorrowableCow<'de>, BorrowableCow<'de>>()?
             {
-                if out.len() == self.cap {
+                if len == self.cap {
                     return Err(serde::de::Error::custom(self.too_many));
                 }
-                out.push((k.0, v.0));
+                out.extend(std::iter::once((k.0, v.0)));
+                len += 1;
             }
             Ok(out)
         }
     }
-    deserializer.deserialize_map(V { cap, too_many })
+    deserializer.deserialize_map(V {
+        cap,
+        too_many,
+        out: std::marker::PhantomData,
+    })
 }
 
 /// Deserialize an `Option<Cow>` that borrows from the input where
