@@ -136,9 +136,17 @@ pub fn response_alloc_failed_wire(len: usize) -> Vec<u8> {
 /// timer registrations.  The expiry instant is fixed at `start`, so a lazily
 /// created timer fires exactly when an eager one would have (at once, when
 /// the deadline already passed by the first pending poll).
-pub struct Deadline {
-    at: Option<tokio::time::Instant>,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+pub struct Deadline(Timer);
+
+/// State of a [`Deadline`] (one 16-byte enum: it is part of every dispatch
+/// future).
+enum Timer {
+    /// No timeout configured.
+    Off,
+    /// Expires at this instant; no timer created yet.
+    At(tokio::time::Instant),
+    /// The timer, created at the first pending poll.
+    Armed(Pin<Box<tokio::time::Sleep>>),
 }
 
 impl Deadline {
@@ -156,7 +164,10 @@ impl Deadline {
 
     /// A deadline expiring at `at` (`None`: never).
     const fn until(at: Option<tokio::time::Instant>) -> Self {
-        Self { at, sleep: None }
+        Self(match at {
+            Some(at) => Timer::At(at),
+            None => Timer::Off,
+        })
     }
 
     /// A deadline that never expires (unit tests of the streaming tails).
@@ -168,7 +179,7 @@ impl Deadline {
     /// Whether a timeout is configured.
     #[must_use]
     pub const fn is_armed(&self) -> bool {
-        self.at.is_some()
+        !matches!(self.0, Timer::Off)
     }
 
     /// Drive `fut` until it completes (`Some`) or the deadline elapses
@@ -183,16 +194,20 @@ impl Deadline {
     /// every small request then moves around.  Pinned in the caller's state,
     /// the inner future is stored exactly once.
     pub async fn run<F: Future>(&mut self, mut fut: Pin<&mut F>) -> Option<F::Output> {
-        let Some(at) = self.at else {
+        let timer = &mut self.0;
+        if matches!(timer, Timer::Off) {
             return Some(fut.await);
-        };
-        let sleep = &mut self.sleep;
+        }
         poll_fn(|cx| {
             if let Poll::Ready(out) = fut.as_mut().poll(cx) {
                 return Poll::Ready(Some(out));
             }
-            let sleep = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-            if sleep.as_mut().poll(cx).is_ready() {
+            if let Timer::At(at) = *timer {
+                *timer = Timer::Armed(Box::pin(tokio::time::sleep_until(at)));
+            }
+            if let Timer::Armed(sleep) = timer
+                && sleep.as_mut().poll(cx).is_ready()
+            {
                 return Poll::Ready(None);
             }
             Poll::Pending
@@ -547,7 +562,10 @@ mod tests {
             ));
             assert!(deadline.is_armed());
             assert_eq!(deadline.run(pin!(async { 7 })).await, Some(7));
-            assert!(deadline.sleep.is_none(), "no timer was registered");
+            assert!(
+                matches!(deadline.0, Timer::At(_)),
+                "no timer was registered"
+            );
         });
     }
 
@@ -562,7 +580,10 @@ mod tests {
                 8
             };
             assert_eq!(deadline.run(pin!(pending_once)).await, Some(8));
-            assert!(deadline.sleep.is_some(), "the first pending poll armed it");
+            assert!(
+                matches!(deadline.0, Timer::Armed(_)),
+                "the first pending poll armed it"
+            );
         });
     }
 
