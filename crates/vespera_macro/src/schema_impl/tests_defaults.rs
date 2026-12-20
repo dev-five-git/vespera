@@ -326,6 +326,37 @@ fn default_fn_is_resolved_through_the_module_tree(
     );
 }
 
+/// A default function the struct's file never names (what `schema_type!`
+/// emits for its DTO: the derive input carries the attribute, the file only
+/// the invocation) is not looked for in the file, but still through the
+/// module tree: a glob import of the file brings it in.
+#[test]
+fn default_fn_absent_from_the_file_text_is_resolved_through_the_module_tree() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let src = temp_dir.path().join("src");
+    let files = [
+        ("lib.rs", "pub mod models;\npub mod shared;"),
+        (
+            "shared.rs",
+            "pub fn generated_role() -> String { \"generated\".to_string() }",
+        ),
+        ("models.rs", "use crate::shared::*;\npub struct G { role: String }\n"),
+    ];
+    for (path, content) in files {
+        std::fs::create_dir_all(src.join(path).parent().unwrap()).unwrap();
+        std::fs::write(src.join(path), content).unwrap();
+    }
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let input: syn::DeriveInput =
+        syn::parse_quote!(pub struct G { #[serde(default = "generated_role")] role: String });
+    let defaults = extract_field_defaults_from_path(&input, &src.join("models.rs"));
+    assert_eq!(
+        defaults.get("role"),
+        Some(&serde_json::Value::String("generated".to_string()))
+    );
+}
+
 /// L12 (round 12): without the call-site file (`Span::local_file` is `None`)
 /// no default function can be looked up, so a `default = "fn"` field is not
 /// rejected as unresolvable; a bare default is still checked.
