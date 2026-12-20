@@ -742,10 +742,33 @@ pub fn call_site_module() -> Option<Vec<String>> {
     if let Some(module) = INHERITED_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
         return Some(module);
     }
-    let call_site = proc_macro2::Span::call_site().local_file();
-    call_site
-        .zip(crate::schema_macro::crate_layout::crate_layout())
-        .map(|(file, layout)| call_site_module_of(&layout, &file, call_site_line()))
+    let file = proc_macro2::Span::call_site().local_file()?;
+    let line = call_site_line();
+    // One macro invocation asks many times (every field type and serde path
+    // of a `schema_type!`); its answer cannot change within the invocation,
+    // whose crate layout is fixed (`crate_layout` is memoised per epoch). A
+    // hit reports the files the answer read to an enclosing tracked
+    // computation, as the computation itself did (`Tracked::get`).
+    use crate::schema_macro::file_cache::{Tracked, current_epoch};
+    type Memo = Option<((u64, std::path::PathBuf, usize), Tracked<Option<Vec<String>>>)>;
+    thread_local! {
+        static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
+    }
+    let key = (current_epoch(), file, line);
+    let hit = MEMO.with(|memo| match memo.borrow_mut().as_mut() {
+        Some((memo_key, module)) if *memo_key == key => module.get(),
+        _ => None,
+    });
+    if let Some(module) = hit {
+        return module;
+    }
+    let module = Tracked::compute(|| {
+        crate::schema_macro::crate_layout::crate_layout()
+            .map(|layout| call_site_module_of(&layout, &key.1, line))
+    });
+    let found = module.peek().clone();
+    MEMO.with(|memo| *memo.borrow_mut() = Some((key, module)));
+    found
 }
 
 thread_local! {
