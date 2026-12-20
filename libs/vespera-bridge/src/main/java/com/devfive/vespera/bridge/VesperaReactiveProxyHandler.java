@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -329,26 +330,62 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         // A WebFilter (Spring Security's CsrfWebFilter) may have consumed a
         // form body through exchange.getFormData(): rebuild it from that. A
         // consumed multipart body cannot be rebuilt: 500, never forwarded empty.
-        Mono<byte[]> body = readBody(request, declared, cap)
+        // The joined body buffer is copied once, straight into the wire; it is released
+        // right after the encode, or by the doFinally below on every other exit (an error,
+        // a principal failure, a cancel).
+        AtomicReference<ReactiveRequestBody> joined = new AtomicReference<>();
+        Mono<ReactiveRequestBody> body = readRequestBody(request, declared, cap)
+                .doOnNext(joined::set)
                 .onErrorResume(IllegalStateException.class,
-                        failure -> ReactiveFormBodySupport.secondMultipartRead(exchange, failure))
-                .flatMap(read -> ReactiveFormBodySupport.recoverConsumedBody(exchange, read, declared)
-                        .map(recovered -> ReactiveFormBodySupport.rejectConsumedMultipart(exchange, recovered,
-                                declared))
-                        .flatMap(checked -> shortBodyGuard(read, checked, declared)));
+                        failure -> ReactiveFormBodySupport.secondMultipartRead(exchange, failure)
+                                .map(ReactiveRequestBody::of))
+                .flatMap(read -> checkConsumedBody(exchange, read, declared));
         return Mono.zip(body, principal).flatMap(parts -> {
-            byte[] bodyBytes = parts.getT1();
+            ReactiveRequestBody bodyParts = parts.getT1();
+            int bodyLength = bodyParts.length();
             // A rebuilt form body can differ in length from the declared one.
-            String contentLength = declared >= 0 && bodyBytes.length != declared
-                    ? Integer.toString(bodyBytes.length) : null;
+            String contentLength = declared >= 0 && bodyLength != declared
+                    ? Integer.toString(bodyLength) : null;
             VesperaBridge.HeaderSource headers = new ReactiveHeaderSource(request, appSelectionHeader,
                     requestIdHeaderLower, px.requestId, parts.getT2().orElse(null), contentLength);
-            byte[] wire = VesperaBridge.encodeRequest(appName, method, px.path, query, headers, bodyBytes);
+            byte[] wire;
+            try {
+                wire = VesperaWireCodec.encodeRequest(
+                        appName, method, px.path, query, headers, bodyLength, bodyParts);
+            } finally {
+                bodyParts.release();
+            }
             if (streaming) {
                 return stream(wire, out, px, method, false);
             }
             return implicitStreaming ? stream(wire, out, px, method, true) : buffered(wire, out, px, method);
+        }).doFinally(signal -> {
+            ReactiveRequestBody read = joined.get();
+            if (read != null) {
+                read.release();
+            }
         });
+    }
+
+    /**
+     * The consumed-body checks (form recovery, multipart rejection, the short-body
+     * guard) on {@code read}. They only act on a short body (shorter than the
+     * declared length, or empty when the length is not declared as {@code 0}), so a
+     * complete body passes through untouched, still buffer-backed; a short one is
+     * materialised (its buffer released) and checked exactly as before.
+     */
+    static Mono<ReactiveRequestBody> checkConsumedBody(
+            ServerWebExchange exchange, ReactiveRequestBody read, long declared) {
+        int length = read.length();
+        boolean shortBody = declared != 0 && (length == 0 || (declared > 0 && length < declared));
+        if (!shortBody) {
+            return Mono.just(read);
+        }
+        byte[] bytes = read.toBytes();
+        return ReactiveFormBodySupport.recoverConsumedBody(exchange, bytes, declared)
+                .map(recovered -> ReactiveFormBodySupport.rejectConsumedMultipart(exchange, recovered, declared))
+                .flatMap(checked -> shortBodyGuard(bytes, checked, declared))
+                .map(ReactiveRequestBody::of);
     }
 
     /**
@@ -418,23 +455,25 @@ public class VesperaReactiveProxyHandler implements WebHandler {
      */
     static Mono<byte[]> readBody(
             ServerHttpRequest request, long declared, long cap, long frameBound) {
+        return readRequestBody(request, declared, cap, frameBound).map(ReactiveRequestBody::toBytes);
+    }
+
+    /** {@link #readBody(ServerHttpRequest, long, long)}, keeping the joined buffer (owned by the result). */
+    static Mono<ReactiveRequestBody> readRequestBody(ServerHttpRequest request, long declared, long cap) {
+        return readRequestBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
+    }
+
+    static Mono<ReactiveRequestBody> readRequestBody(
+            ServerHttpRequest request, long declared, long cap, long frameBound) {
         if (declared == 0) {
-            return Mono.just(VesperaWireCodec.EMPTY_BODY);
+            return Mono.just(ReactiveRequestBody.EMPTY);
         }
         long limit = cap > 0
                 ? Math.min(cap, frameBound)
                 : (declared > 0 ? MAX_BUFFERED_BODY : MAX_FIXED_BODY);
         return DataBufferUtils.join(request.getBody(), (int) limit)
-                .map(buffer -> {
-                    try {
-                        byte[] bytes = new byte[buffer.readableByteCount()];
-                        buffer.read(bytes);
-                        return bytes;
-                    } finally {
-                        DataBufferUtils.release(buffer);
-                    }
-                })
-                .defaultIfEmpty(VesperaWireCodec.EMPTY_BODY)
+                .map(ReactiveRequestBody::of)
+                .defaultIfEmpty(ReactiveRequestBody.EMPTY)
                 .onErrorMap(DataBufferLimitException.class, tooLarge -> new ResponseStatusException(
                         HttpStatusCode.valueOf(413), bodyTooLargeMessage(cap, limit)));
     }
