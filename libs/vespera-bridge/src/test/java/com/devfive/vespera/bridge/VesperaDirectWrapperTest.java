@@ -188,6 +188,45 @@ class VesperaDirectWrapperTest {
     }
 
     @Test
+    void responseBufferNeverDecaysBelowTheMinDirectOutFloorOnAnyThread() throws Exception {
+        // Native answers an out buffer under MIN_DIRECT_OUT_BYTES (1 KiB) with
+        // -(1024) without dispatching, and synthesized error wires only fit in
+        // >= 1 KiB: the pooled response buffer must stay comfortably above it.
+        assertTrue(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR >= 4 * 1024);
+        Runnable maximalDecay = () -> {
+            VesperaDirectBufferPool.clearCurrentThreadBuffers();
+            ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
+            pool[1] = ByteBuffer.allocateDirect(8 * 1024 * 1024);
+            for (int i = 0; i < 10 * BridgeThreadState.DECAY_DISPATCHES; i++) {
+                VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 0, 0);
+            }
+            assertEquals(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR, pool[1].capacity());
+            VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        };
+        maximalDecay.run();
+        java.lang.reflect.Method ofVirtual;
+        try {
+            ofVirtual = Thread.class.getMethod("ofVirtual");
+        } catch (NoSuchMethodException pre21) {
+            return; // no virtual threads on this runtime
+        }
+        Object builder = ofVirtual.invoke(null);
+        Thread vt = (Thread) builder.getClass().getMethod("unstarted", Runnable.class)
+                .invoke(builder, (Runnable) () -> {
+                    maximalDecay.run();
+                    // The proxy path never pools on a virtual thread.
+                    assertTrue(VesperaDirectBufferPool.currentThreadIsVirtual());
+                });
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+        vt.setUncaughtExceptionHandler((t, e) -> failure.set(e));
+        vt.start();
+        vt.join();
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+    }
+
+    @Test
     void directPoolAllocatesOnceReusesAndCanBeCleared() {
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
         assertFalse(VesperaDirectBufferPool.directPoolPresentForTest());

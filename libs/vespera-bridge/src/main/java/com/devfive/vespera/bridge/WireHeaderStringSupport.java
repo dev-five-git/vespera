@@ -80,6 +80,8 @@ final class WireHeaderStringSupport {
      * byte compares that usually fail on the first byte).
      */
     private static final String[][] COMMON_VALUES_BY_LEN = new String[32][];
+    /** The ASCII bytes of {@link #COMMON_VALUES_BY_LEN}, compared with the vectorised {@code Arrays.equals}. */
+    private static final byte[][][] COMMON_VALUE_BYTES_BY_LEN = new byte[32][][];
 
     static {
         String[] common = {
@@ -92,10 +94,16 @@ final class WireHeaderStringSupport {
             "strict-origin-when-cross-origin", "no-cache, no-store", "max-age=0",
         };
         for (String value : common) {
-            String[] row = COMMON_VALUES_BY_LEN[value.length()];
-            String[] grown = row == null ? new String[1] : java.util.Arrays.copyOf(row, row.length + 1);
-            grown[grown.length - 1] = value;
-            COMMON_VALUES_BY_LEN[value.length()] = grown;
+            int len = value.length();
+            String[] row = COMMON_VALUES_BY_LEN[len];
+            byte[][] bytes = COMMON_VALUE_BYTES_BY_LEN[len];
+            int n = row == null ? 0 : row.length;
+            row = row == null ? new String[1] : java.util.Arrays.copyOf(row, n + 1);
+            bytes = bytes == null ? new byte[1][] : java.util.Arrays.copyOf(bytes, n + 1);
+            row[n] = value;
+            bytes[n] = value.getBytes(StandardCharsets.US_ASCII);
+            COMMON_VALUES_BY_LEN[len] = row;
+            COMMON_VALUE_BYTES_BY_LEN[len] = bytes;
         }
     }
 
@@ -106,14 +114,16 @@ final class WireHeaderStringSupport {
 
     /** The shared instance of the common value in {@code buf[start, start+len)}, else {@code null}. */
     static String commonValue(byte[] buf, int start, int len) {
-        if (len >= COMMON_VALUES_BY_LEN.length) {
+        if (len >= COMMON_VALUE_BYTES_BY_LEN.length) {
             return null;
         }
-        String[] candidates = COMMON_VALUES_BY_LEN[len];
+        byte[][] candidates = COMMON_VALUE_BYTES_BY_LEN[len];
         if (candidates != null) {
-            for (String candidate : candidates) {
-                if (regionEquals(buf, start, candidate)) {
-                    return candidate;
+            byte first = buf[start];
+            for (int i = 0; i < candidates.length; i++) {
+                byte[] candidate = candidates[i];
+                if (candidate[0] == first && java.util.Arrays.equals(buf, start, start + len, candidate, 0, len)) {
+                    return COMMON_VALUES_BY_LEN[len][i];
                 }
             }
         }
