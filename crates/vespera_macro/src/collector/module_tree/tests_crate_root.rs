@@ -254,3 +254,37 @@ fn a_folder_outside_the_crate_is_not_walked_from_its_root() {
     assert!(table.from_root.is_empty());
     assert!(!table.crate_rooted(&segs(&["admin"])));
 }
+
+/// A custom target root (`[lib] path = "src/core/root.rs"`) reaches the
+/// layout as the compiler's own argument, which cargo gives relative to the
+/// directory it runs rustc in: the walk still finds the route file below the
+/// (absolute) folder.
+#[test]
+fn a_root_given_relative_to_the_working_directory_is_walked() {
+    // Below the working directory, so the crate has a relative spelling.
+    let dir = tempfile::Builder::new()
+        .prefix("vespera-relative-root-")
+        .tempdir_in(".")
+        .unwrap();
+    let src = Path::new(dir.path().file_name().unwrap()).join("src");
+    for (file, content) in [
+        (
+            "core/root.rs",
+            "#[path = \"../routes/admin.rs\"] mod panel;",
+        ),
+        ("routes/admin.rs", ""),
+    ] {
+        let file = src.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    assert!(src.is_relative());
+    file_cache::bump_epoch();
+    let layout = crate::schema_macro::crate_layout::CrateLayout {
+        module_dir: src.join("core"),
+        roots: vec![src.join("core").join("root.rs")],
+    };
+    let folder = fold_dots(&std::env::current_dir().unwrap().join(&src).join("routes"));
+    let chains = chains_from_root(&folder, &layout);
+    assert_eq!(chains[&segs(&["admin"])][0][0].name, "panel");
+}
