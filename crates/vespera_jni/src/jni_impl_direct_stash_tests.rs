@@ -23,7 +23,11 @@ fn pending() -> PendingDirectResponse {
 
 /// Ceilings for a test stash: `entries` count, `bytes` budget.
 const fn limits(entries: usize, bytes: usize) -> Limits {
-    Limits { entries, bytes }
+    Limits {
+        entries,
+        bytes,
+        ttl: STASH_TTL,
+    }
 }
 
 /// A stash that shares no state with the process-global one.
@@ -36,6 +40,7 @@ fn local() -> Stash {
         checked_out: 0,
         checked_out_bytes: 0,
         closed: false,
+        sweeper: false,
     }
 }
 
@@ -82,16 +87,25 @@ fn stash_handle_protocol_and_eviction() {
     assert!(lock_stash().entries.is_empty());
     reset_stash();
 
-    // Live entries are never evicted early.  At the hard ceiling a fresh
-    // overflow is refused with a retryable 503 wire, and every entry still
-    // awaiting redemption stays redeemable (R41-J2-MED1).
-    let live: Vec<u64> = (0..MAX_STASHED).map(|_| put(None, pending())).collect();
-    assert_eq!(stashed_count(), MAX_STASHED);
+    // Live entries are never evicted early.  At the entry ceiling a fresh
+    // overflow is refused — the handler ran, so with a `500` flagged
+    // `handler_ran`, never a retryable 503 — and every entry still awaiting
+    // redemption stays redeemable (R41-J2-MED1).
+    let max = vespera_inprocess::direct_stash_max_entries();
+    let live: Vec<u64> = (0..max).map(|_| put(None, pending())).collect();
+    assert_eq!(stashed_count(), max);
     let mut out = vec![0u8; 1024];
     let code = stash_overflow(&mut out, pending());
-    let len = usize::try_from(code).expect("a complete 503 wire");
-    assert!(wire_status(&out[..len]).contains(r#""status":503"#));
-    assert_eq!(stashed_count(), MAX_STASHED, "nothing was evicted");
+    let len = usize::try_from(code).expect("a complete refusal wire");
+    let header = wire_status(&out[..len]);
+    assert!(header.contains(r#""status":500"#), "{header}");
+    assert!(header.contains(r#""handler_ran":"true""#), "{header}");
+    assert!(
+        out[..len].ends_with(b"(DIRECT overflow stash full); do not retry it blindly"),
+        "{:?}",
+        String::from_utf8_lossy(&out[..len])
+    );
+    assert_eq!(stashed_count(), max, "nothing was evicted");
     for token in live {
         assert!(
             stash_take(token).is_some(),
@@ -128,7 +142,7 @@ fn stash_handle_protocol_and_eviction() {
     reset_stash();
 
     // Closed by the shutdown's cleanup: nothing is stored (a new entry or a
-    // re-stash), and an overflow answers the retryable 503 wire instead.
+    // re-stash), and an overflow answers the closed refusal wire instead.
     clear_stash();
     assert_eq!(
         stash_put(None, pending()).err(),
@@ -138,12 +152,13 @@ fn stash_handle_protocol_and_eviction() {
     assert_eq!(stash_put(Some(7), pending()).err(), Some(Refusal::Closed));
     let mut out = vec![0u8; 1024];
     let code = stash_overflow(&mut out, pending());
-    let len = usize::try_from(code).expect("a complete unavailable wire");
+    let len = usize::try_from(code).expect("a complete refusal wire");
     assert_eq!(
         &out[..len],
-        runtime_unavailable_wire().as_slice(),
-        "the refused overflow answers the unavailable wire"
+        closed_refusal_wire().as_slice(),
+        "the refused overflow answers the closed refusal wire"
     );
+    assert!(wire_status(&out[..len]).contains(r#""handler_ran":"true""#));
     assert_eq!(stashed_count(), 0, "nothing stored after the close");
     reset_stash();
 }
@@ -423,7 +438,7 @@ fn resumable_dispatch_never_reruns_a_handler() {
 
     // An error wire that overflows `out` without a handle: `-(len)`
     // and a zeroed handle area, never `Integer.MIN_VALUE`.
-    let wire = runtime_unavailable_wire();
+    let wire = closed_refusal_wire();
     let mut out = [0xAAu8; 16];
     assert_eq!(
         write_error_wire(&mut out, &wire),
@@ -478,7 +493,7 @@ fn an_unread_exact_length_body_counts_at_its_full_size() {
     assert!(pending.required_bytes() > BODY);
     assert_eq!(stash_cost(&pending), pending.required_bytes());
 
-    // Under a 1.5 MiB ceiling one fits, the second is refused (`503`).
+    // Under a 1.5 MiB ceiling one fits, the second is refused.
     let mut stash = local();
     let now = Instant::now();
     let caps = limits(usize::MAX, BODY + BODY / 2);
@@ -553,7 +568,7 @@ fn sweep_pops_only_the_expired_prefix_in_timestamp_order() {
     stash.backdate(tokens[1], old(10));
     assert_eq!(stash.expiry.len(), 5);
 
-    stash.sweep(now, &mut evicted);
+    stash.sweep(now, STASH_TTL, &mut evicted);
     assert_eq!(evicted.len(), 2, "exactly the two expired entries left");
     assert!(!stash.entries.contains_key(&tokens[1]));
     assert!(!stash.entries.contains_key(&tokens[3]));
@@ -582,9 +597,63 @@ fn sweep_pops_only_the_expired_prefix_in_timestamp_order() {
 
     // A sweep with nothing expired touches nothing.
     let before = evicted.len();
-    stash.sweep(now, &mut evicted);
+    stash.sweep(now, STASH_TTL, &mut evicted);
     assert_eq!(evicted.len(), before);
     assert_eq!(stash.drain().len(), 2);
     assert!(stash.expiry.is_empty());
     assert_eq!(stash.held, 0);
+}
+
+/// The sweeper releases an abandoned entry at its TTL without any further
+/// stash access, then stops (and re-arms on the next put).  Runs in a CHILD
+/// process with a 100 ms TTL: the stash and its knobs are process-global.
+#[test]
+fn sweeper_releases_an_abandoned_entry_without_another_access() {
+    const CHILD_ENV: &str = "VESPERA_JNI_STASH_SWEEPER_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("current unit-test executable"),
+        )
+        .args([
+            "--exact",
+            "jni_impl::direct::stash::tests::sweeper_releases_an_abandoned_entry_without_another_access",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("VESPERA_DIRECT_STASH_TTL_MS", "100")
+        .output()
+        .expect("run isolated sweeper child test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated sweeper test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(
+        vespera_inprocess::direct_stash_ttl(),
+        Duration::from_millis(100)
+    );
+    reset_stash();
+    let (first, second) = (pending(), pending());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        put(None, first);
+        assert!(lock_stash().sweeper, "the put armed the sweeper");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let stash = lock_stash();
+        assert!(stash.entries.is_empty(), "swept without another access");
+        assert_eq!(stash.held, 0);
+        assert!(!stash.sweeper, "the sweeper stopped on an empty stash");
+    });
+    rt.block_on(async {
+        put(None, second);
+        assert!(lock_stash().sweeper, "the next put re-armed it");
+    });
+    reset_stash();
 }

@@ -169,6 +169,12 @@ pub use config::{
     set_max_streaming_request_producers, set_streaming_channel_capacity, set_streaming_chunk_bytes,
     streaming_channel_capacity, streaming_chunk_bytes,
 };
+pub use config::{
+    DEFAULT_DIRECT_STASH_MAX_ENTRIES, DEFAULT_DIRECT_STASH_TTL, DIRECT_STASH_BUFFERED_RESPONSES,
+    DIRECT_STASH_FALLBACK_MAX_BYTES, default_direct_stash_max_bytes, direct_stash_max_bytes,
+    direct_stash_max_entries, direct_stash_ttl, set_direct_stash_max_bytes,
+    set_direct_stash_max_entries, set_direct_stash_ttl,
+};
 pub use direct::{
     DirectWriteResult, MIN_DIRECT_OUT_BYTES, PendingDirectResponse, ResumableDirectWrite,
     resumable_from_wire,
@@ -193,7 +199,10 @@ pub use streaming::{
     dispatch_bidirectional_streaming_with_header_closing, dispatch_streaming_async,
     dispatch_streaming_with_header_async, dispatch_streaming_with_outcome_async,
 };
-pub use wire::{MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, error_wire, panic_error_wire};
+pub use wire::{
+    MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, error_wire, handler_ran_error_wire,
+    panic_error_wire,
+};
 
 /// Bench-only surface for the same-run hand-rolled vs `serde_json` A/B in
 /// `benches/dispatch.rs` (the `wire_header_serde` criterion group).
