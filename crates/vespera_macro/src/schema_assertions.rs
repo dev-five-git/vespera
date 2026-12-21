@@ -21,16 +21,20 @@
 //!    generic type parameter of the current struct, NOT `PhantomData` (std's;
 //!    see the exemptions of `emit_field_assertions`), and NOT marked
 //!    with `#[schema(any)]` and no `value_type` (a `value_type` on an `any`
-//!    field is still asserted), this module emits a const block:
+//!    field is still asserted), this module emits one block in the type's
+//!    single `const _` item:
 //!
 //!    ```ignore
 //!    const _: () = {
-//!        const fn __vespera_assert_schema<T: ::vespera::Schema>() {}
-//!        let _ = __vespera_assert_schema::<#leaf_ty>;
+//!        {
+//!            const fn __vespera_assert_schema<T: ::vespera::Schema>() {}
+//!            let _ = __vespera_assert_schema::<#leaf_ty>;
+//!        }
+//!        // ... one block per asserted leaf
 //!    };
 //!    ```
 //!
-//!    The assertion is `quote_spanned!`-ed at the field's span so the
+//!    Each block is `quote_spanned!`-ed at the field's span so the
 //!    compile error points at the offending field — a forgotten
 //!    `#[derive(Schema)]` on a custom type becomes a loud build break
 //!    instead of a silent `{type:"object"}` in `openapi.json`.
@@ -225,7 +229,10 @@ fn emit_field_assertions(
         })
         .collect();
 
+    // The inherited-name refusals, and the leaf assertions (gathered into one
+    // `const _` item below).
     let mut blocks: Vec<TokenStream> = Vec::new();
+    let mut assertions: Vec<TokenStream> = Vec::new();
     // Read at most once, and only when a bare `Map` leaf needs it.
     let bare = bare_imports(DeriveSite::of(&input.ident));
     // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
@@ -244,7 +251,14 @@ fn emit_field_assertions(
         // A field that roots an inherited name is refused by that error alone: its
         // leaves are not asserted too (they would name the glob's item).
         if !push_inherited_errors(ty, &generic_idents, &inherited, &mut blocks) {
-            push_leaf_assertions(ty, ty.span(), &generic_idents, &bare, &aliases, &mut blocks);
+            push_leaf_assertions(
+                ty,
+                ty.span(),
+                &generic_idents,
+                &bare,
+                &aliases,
+                &mut assertions,
+            );
         }
     }
     let fields_documented = overrides.iter().any(Option::is_none);
@@ -285,7 +299,7 @@ fn emit_field_assertions(
                     &generic_idents,
                     &bare,
                     &aliases,
-                    &mut blocks,
+                    &mut assertions,
                 );
             }
         }
@@ -299,7 +313,12 @@ fn emit_field_assertions(
         }
     }
 
-    quote! { #(#blocks)* }
+    // One `const _` item holds every leaf assertion of the type: each keeps its
+    // own block, generic fn and field span (the "required by a bound" note
+    // points at that fn, so a shared fn would move it to another field).
+    let assertions =
+        (!assertions.is_empty()).then(|| quote! { const _: () = { #(#assertions)* }; });
+    quote! { #(#blocks)* #assertions }
 }
 
 /// The fields `emit_field_assertions` does not walk as named struct fields: a
@@ -357,7 +376,8 @@ fn push_inherited_errors(
     found
 }
 
-/// Push one `T: ::vespera::Schema` assertion per non-exempt leaf of `ty`.
+/// Push one `T: ::vespera::Schema` assertion block per non-exempt leaf of `ty`
+/// (the caller wraps them in one `const _` item).
 fn push_leaf_assertions(
     ty: &Type,
     span: proc_macro2::Span,
@@ -410,13 +430,13 @@ fn push_leaf_assertions(
         {
             continue;
         }
-        // The const item name is `_` so multiple assertions per struct
-        // never collide.
+        // Each leaf's fn sits in a block of its own, so the assertions of one
+        // type never collide.
         blocks.push(quote_spanned! { span =>
-            const _: () = {
+            {
                 const fn __vespera_assert_schema<T: ::vespera::Schema>() {}
                 let _ = __vespera_assert_schema::<#leaf>;
-            };
+            }
         });
     }
 }
