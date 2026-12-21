@@ -150,10 +150,20 @@ cannot match) is a compile error on the path literal. A static prefix is fine
 (`/report-{year}` documents `year`); escaped literal braces `{{` / `}}` are not
 parameters and are documented percent-encoded (`%7B` / `%7D`).
 
-Known limit: a route module behind `#[cfg(..)]` that is compiled in is served,
-but the OpenAPI document leaves it out when the module is declared after
-`vespera!`. Declare gated route modules before `vespera!` so the document lists
-them.
+A route file is normally a module of the route folder (`mod users;` in
+`routes/mod.rs`). One that a `#[path]` declaration outside the folder loads
+(`#[path = "routes/admin.rs"] mod admin;` in `src/lib.rs`) keeps its URL, by
+its place in the folder, and is called through the module that declares it
+(`crate::admin`).
+
+A route, or a route module, behind `#[cfg(feature = "..")]` is documented and
+served when that feature is enabled for the build, and left out of both when
+it is not: the macro reads the feature set the compiler was given, so it does
+not matter whether the module is declared before or after `vespera!`. A gate
+the macro cannot evaluate (`unix`, `target_os = ".."`, a custom `--cfg`) is
+left to the compiler: the route is served when it is compiled in, and the
+OpenAPI document leaves it out. `#[cfg(test)]` / `#[cfg(not(test))]` routes
+follow the rules under [Multiple OpenAPI Files](#multiple-openapi-files) instead.
 
 ### Route Handlers
 
@@ -675,8 +685,12 @@ pub async fn get_user(Path(id): Path<u32>) -> Result<Json<User>, (StatusCode, Js
 Use `responses = [(status, Type)]` to document typed error bodies. `Type` may be
 a bare type name or a path such as `crate::errors::NotFoundError`; the path is
 resolved like any other type reference, so a `#[schema(name = "...")]` rename is
-honoured and a module qualifier picks between same-named types (a bare name two
-renamed types share is a compile error). A JSON `$ref` to that schema is emitted
+honoured and a module qualifier picks between same-named types. When two
+documented types share a Rust name and one keeps it as its schema name
+(`a::Page`, and `b::Page` renamed with `#[schema(name = "RowPage")]`), a bare
+`Page` means the one the module writing it imports, in a handler signature, a
+`responses` entry and a struct field alike. A bare name that two renamed types
+share is a compile error: write the module-qualified path. A JSON `$ref` to that schema is emitted
 under that status; a type defined elsewhere (a merged child app) is referenced by
 its last path segment. `error_status = [400, 404]` remains available for schema-less extra
 error statuses; when both are present, a typed `responses` entry wins for the

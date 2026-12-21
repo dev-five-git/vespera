@@ -3,7 +3,7 @@
 //! A `#[route]` handler's return-type alias is looked up in the module the
 //! handler is declared in. The name of the handler does not say which module
 //! that is: `mod v1 { pub async fn list() }` and `mod v2 { pub async fn list() }`
-//! share it. [`ambiguous_names`] lists those names, so `#[route]` takes the
+//! share it. [`AmbiguousHandlers`] lists those names, so `#[route]` takes the
 //! handler's module from its position (`inline_module_of`) instead of the
 //! stored-signature cache, which is keyed by the signature's tokens alone.
 
@@ -14,18 +14,24 @@ use crate::collector::test_scope::attrs_test_only;
 use crate::parser::ident_text;
 use crate::schema_macro::file_cache;
 
-/// The names of the `#[route]` fns of the file at `file` that more than one
-/// module of it declares (the top level counts as a module). Empty when the
-/// file cannot be read.
-pub fn ambiguous_names(file: &Path) -> HashSet<String> {
-    struct Names(HashSet<String>);
-    file_cache::derived(file, |content| {
-        Names(
-            file_cache::parse_content_shallow(content)
-                .map_or_else(HashSet::new, |ast| ambiguous(&ast.items)),
-        )
-    })
-    .map_or_else(HashSet::new, |names| names.0.clone())
+/// The names of the `#[route]` fns of one file that more than one module of it
+/// declares (the top level counts as a module): one of the file's
+/// `file_cache::facet`s, so it comes with the parse `#[route]` already needs
+/// to place the handler, not with a parse of its own.
+#[derive(Debug, Default)]
+pub struct AmbiguousHandlers(HashSet<String>);
+
+impl AmbiguousHandlers {
+    /// The ambiguous handler names of a parsed file.
+    pub fn of(file: &syn::File) -> Self {
+        Self(ambiguous(&file.items))
+    }
+}
+
+/// Whether more than one module of the file at `file` declares a `#[route]`
+/// fn named `name`. `false` when the file cannot be read or parsed.
+pub fn is_ambiguous(file: &Path, name: &str) -> bool {
+    file_cache::facet::<AmbiguousHandlers>(file).is_some_and(|names| names.0.contains(name))
 }
 
 /// [`ambiguous_names`] over parsed `items`.
@@ -93,7 +99,7 @@ pub(super) fn stored_signature_for_handler(
 ) -> String {
     let ambiguous = source_file.is_some_and(|file| {
         crate::parser::needs_alias_expansion(sig)
-            && ambiguous_names(file).contains(&crate::parser::ident_text(&sig.ident))
+            && is_ambiguous(file, &crate::parser::ident_text(&sig.ident))
     });
     if !ambiguous {
         return super::signatures::stored_signature_string(sig, source_file);
