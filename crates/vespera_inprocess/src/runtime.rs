@@ -347,7 +347,7 @@ impl RuntimeLease {
 
 /// How long a host thread waiting for a request producer it started spins
 /// before it parks (see [`RuntimeLease::block_on`] and
-/// [`crate::park::set_spin_waits`]).
+/// `park::set_spin_waits`).
 ///
 /// Long enough to cover a chunk read that is already running on the producer
 /// thread (copying 256 KiB takes 10–20 µs), short enough that an upload
@@ -553,10 +553,14 @@ fn must_not_block_here() -> bool {
     }
 }
 
-/// [`shutdown_runtime`], running `cleanup` once the runtime is down (on the
+/// [`shutdown_runtime`], running `cleanup` once the drain is over (on the
 /// background thread when called inside a runtime).  Transports use it to
 /// drop state that only makes sense while the runtime lives (the JNI DIRECT
-/// overflow stash).
+/// overflow stash): `cleanup` runs right before the runtime stops, inside
+/// its context, so a value whose `Drop` uses Tokio (`tokio::spawn`, a timer)
+/// can still be dropped there — whatever it spawns is cancelled with the
+/// runtime a moment later.  With a runtime that was never built it runs
+/// bare.  A panic of `cleanup` propagates after the runtime was stopped.
 pub fn shutdown_runtime_then(timeout: Duration, cleanup: fn()) -> bool {
     // Refuse hooks before anything else: once the queue is closed no hook can
     // be queued or flushed, so none is accepted after the drain starts.
@@ -577,8 +581,8 @@ pub fn shutdown_runtime_then(timeout: Duration, cleanup: fn()) -> bool {
     true
 }
 
-/// Drain in-flight leases (bounded by `timeout`), shut the runtime down,
-/// then run `cleanup`.
+/// Drain in-flight leases (bounded by `timeout`), run `cleanup` inside the
+/// runtime's context, then shut the runtime down.
 fn finish_shutdown(timeout: Duration, cleanup: fn()) {
     // A never-started runtime stays unbuilt (a concurrent first dispatch
     // that is mid-build completes first and is shut down below).
@@ -590,9 +594,23 @@ fn finish_shutdown(timeout: Duration, cleanup: fn()) {
         .and_then(Option::as_ref)
         .and_then(|shared| shared.runtime.lock().ok()?.take());
     if let Some(runtime) = owned {
+        // What the cleanup drops may need a runtime to be dropped at all (a
+        // stashed response body whose `Drop` spawns or deregisters a timer),
+        // so it runs after the drain but while the runtime still lives, in
+        // its context.  A panicking cleanup must not skip the shutdown: it
+        // resumes afterwards.
+        let cleaned = {
+            let _context = runtime.enter();
+            std::panic::catch_unwind(cleanup)
+        };
         runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+        if let Err(payload) = cleaned {
+            std::panic::resume_unwind(payload);
+        }
+    } else {
+        // Never built (or already taken): nothing to enter.
+        cleanup();
     }
-    cleanup();
     // Hooks still queued (the runtime never built) are dropped here, outside
     // the lock.
     let stranded = std::mem::take(&mut lock_hooks().pending);

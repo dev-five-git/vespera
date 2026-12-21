@@ -360,13 +360,16 @@ impl Drop for CheckedOut {
 /// `tokio::spawn`, a timer deregistering.  Inside a dispatch (`block_on`) or
 /// the sweeper task the context is already there; the redemption natives
 /// (`fetchAt0`'s sweep, `stream0`'s sweep, `discard0`) run on a bare Java
-/// thread, where such a `Drop` would panic ("there is no reactor running").
-/// So the drop takes a lease and enters the runtime first.
+/// thread, where such a `Drop` would panic ("there is no reactor running") —
+/// unless that thread already drove a synchronous dispatch and so stays
+/// entered (`RuntimeLease::block_on`).  So the drop takes a lease and enters
+/// the runtime first when the thread has no context.
 ///
 /// The runtime is never built for this (a stashed response implies a
-/// dispatch ran on it; the probe keeps JVM-free tests from building it), and
-/// once it is shut down there is no context to give: the value is dropped
-/// bare (see [`clear_stash`]).
+/// dispatch ran on it; the probe keeps JVM-free tests from building it).
+/// The shutdown's own cleanup ([`clear_stash`]) is called inside the
+/// runtime's context, right before the runtime stops; only a drop that comes
+/// after the shutdown on a thread without a context is bare.
 fn drop_in_runtime<T>(value: T) {
     if tokio::runtime::Handle::try_current().is_err()
         && vespera_inprocess::runtime::runtime_built()
@@ -503,11 +506,12 @@ fn check_out_stashed(token: jlong) -> Option<(CheckedOut, PendingDirectResponse)
 /// Drop every stashed response and close the stash (the runtime shutdown's
 /// cleanup, run after its drain): later [`stash_put`]s are refused.
 ///
-/// The runtime is already down here, so these responses are the one case
-/// dropped with no runtime context ([`drop_in_runtime`] finds no lease): a
-/// body whose `Drop` needs one fails as it would in any task the shutdown
-/// itself dropped.  A panic of such a `Drop` is contained so the shutdown
-/// still completes.
+/// `vespera_inprocess::runtime::shutdown_runtime_then` calls it inside the
+/// runtime's context, right before the runtime stops, so a body whose `Drop`
+/// needs Tokio is dropped like in a dispatch (what it spawns is cancelled
+/// with the runtime).  With a runtime that was never built there is no
+/// context — and no stashed response either.  A panic of such a `Drop` is
+/// contained so the shutdown still completes.
 pub fn clear_stash() {
     let drained = {
         let mut stash = lock_stash();
