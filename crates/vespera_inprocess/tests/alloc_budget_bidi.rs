@@ -11,14 +11,18 @@
 //!   spent, the `spawn_blocking` producer takes the rest through the bounded
 //!   channel.
 //!
-//! Counted: every `alloc` / `realloc` in the process during the measured
-//! dispatches (the producer thread's included; the runtime's idle workers
-//! allocate nothing) — the host pull closure's own chunk `Vec`s too, so the
-//! byte figures read "host chunks + engine overhead".  Budgets are upper
-//! bounds: a change that adds an allocation fails, one that removes some
-//! passes and should tighten them.
+//! Counted per upload, every `alloc` / `realloc` — the host pull closure's own
+//! chunk `Vec`s too, so the byte figures read "host chunks + engine overhead"
+//! — split by thread: the host `block_on` thread, and every other thread (the
+//! runtime workers, the producer's blocking thread). Each figure has an exact
+//! **floor**, the minimum over the uploads, that must not rise (a change
+//! that removes allocations passes and should tighten it), and a documented
+//! allowance for the allocations only some uploads make because of thread
+//! scheduling (see the budgets at the end). The single-thread inline case
+//! has no allowance on the host thread: every upload allocates the same.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -31,27 +35,40 @@ use vespera_inprocess::{RequestChunk, dispatch_bidirectional_streaming, register
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// `(allocs, bytes)` of the current thread: const-initialised, no
+    /// destructor, so the allocator can bump it without allocating.
+    static THREAD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Count one allocation of `size` bytes, process-wide and for this thread.
+fn bump(size: usize) {
+    ALLOCS.fetch_add(1, Ordering::Relaxed);
+    BYTES.fetch_add(size, Ordering::Relaxed);
+    let _ = THREAD.try_with(|count| {
+        let (allocs, bytes) = count.get();
+        count.set((allocs + 1, bytes + size));
+    });
+}
+
 struct Counting;
 
 // SAFETY: every method delegates to the `System` allocator with the exact
 // same arguments; only relaxed counters are bumped first.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        bump(layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        bump(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(new_size, Ordering::Relaxed);
+        bump(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -101,19 +118,100 @@ fn upload(rt: &tokio::runtime::Runtime, wire: &[u8], chunks: usize, len: usize) 
     assert_eq!(echoed, (chunks * len).to_string().as_bytes());
 }
 
-/// `(allocs, bytes)` over `iters` uploads, after 20 settling ones.
-fn measure(iters: usize, mut op: impl FnMut()) -> (usize, usize) {
+/// What one upload allocated: on the thread that drives it (the host's
+/// `block_on` thread: request parse, routing, the handler, inline pulls) and
+/// on every other thread (the runtime workers and the producer's blocking
+/// thread), as `(allocs, bytes)` each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sample {
+    host: (usize, usize),
+    other: (usize, usize),
+}
+
+/// One [`Sample`] per upload, over `iters` uploads after 20 settling ones.
+/// This binary's single test is the only code running, so the process-wide
+/// counters minus the host thread's hold exactly what the other threads
+/// allocated for the upload.
+fn samples(iters: usize, mut op: impl FnMut()) -> Vec<Sample> {
     for _ in 0..20 {
         op();
     }
-    let (a0, b0) = (ALLOCS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst));
+    let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
+        let all = (ALLOCS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst));
+        let host = THREAD.with(Cell::get);
         op();
+        let host = THREAD.with(Cell::get).sub(host);
+        let all = (ALLOCS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst)).sub(all);
+        samples.push(Sample {
+            host,
+            other: all.sub(host),
+        });
     }
-    (
-        ALLOCS.load(Ordering::SeqCst) - a0,
-        BYTES.load(Ordering::SeqCst) - b0,
-    )
+    samples
+}
+
+/// Component-wise difference of two `(allocs, bytes)` counts.
+trait Sub {
+    fn sub(self, earlier: Self) -> Self;
+}
+
+impl Sub for (usize, usize) {
+    fn sub(self, earlier: Self) -> Self {
+        (self.0 - earlier.0, self.1 - earlier.1)
+    }
+}
+
+/// Fill the blocking pool with idle threads: run `threads` blocking tasks at
+/// once, each waiting until all have started, so each holds its own thread.
+fn warm_blocking_pool(rt: &tokio::runtime::Runtime, threads: usize) {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let tasks: Vec<_> = (0..threads)
+        .map(|_| {
+            let barrier = std::sync::Arc::clone(&barrier);
+            rt.spawn_blocking(move || {
+                barrier.wait();
+            })
+        })
+        .collect();
+    for task in tasks {
+        rt.block_on(task).unwrap();
+    }
+}
+
+/// The `(min, max)` of `pick` over `samples`.
+fn range(
+    samples: &[Sample],
+    pick: fn(&Sample) -> (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    let values = samples.iter().map(pick);
+    (values.clone().min().unwrap(), values.max().unwrap())
+}
+
+/// One per-thread figure of a case: its exact floor (the minimum over the
+/// uploads, which must not rise) and the scheduling allowance on top of it.
+struct Bound {
+    floor: (usize, usize),
+    extra: (usize, usize),
+}
+
+/// Check `pick` over `samples` against `bound`; returns the observed range.
+fn check(name: &str, samples: &[Sample], pick: fn(&Sample) -> (usize, usize), bound: &Bound) {
+    let (min, max) = range(samples, pick);
+    eprintln!(
+        "VESPERA_ALLOC bidi {name}: {min:?}..={max:?} (floor {:?}, + at most {:?})",
+        bound.floor, bound.extra
+    );
+    assert!(
+        min.0 <= bound.floor.0 && min.1 <= bound.floor.1,
+        "{name}: the floor regressed to {min:?} (budget {:?})",
+        bound.floor
+    );
+    assert!(
+        max.0 <= min.0 + bound.extra.0 && max.1 <= min.1 + bound.extra.1,
+        "{name}: {max:?} exceeds the floor {min:?} by more than {:?}",
+        bound.extra
+    );
 }
 
 #[test]
@@ -127,72 +225,79 @@ fn bidirectional_allocation_budgets() {
         .unwrap();
     let wire = wire();
 
-    let (inline_allocs, inline_bytes) = measure(ITERS, || upload(&rt, &wire, 1, 64));
-    let (producer_allocs, producer_bytes) = measure(ITERS, || upload(&rt, &wire, 4, CHUNK));
+    let inline = samples(ITERS, || upload(&rt, &wire, 1, 64));
+    // Idle blocking threads before the producer case: a producer whose
+    // previous thread has not yet returned to the pool takes another idle
+    // one instead of spawning a thread (several allocations, timing-dependent).
+    warm_blocking_pool(&rt, IDLE_BLOCKING_THREADS);
+    let producer = samples(ITERS, || upload(&rt, &wire, 4, CHUNK));
 
-    #[allow(clippy::cast_precision_loss)]
-    let per = |v: usize| v as f64 / ITERS as f64;
-    eprintln!(
-        "VESPERA_ALLOC bidi inline 1x64B: allocs/op={} bytes/op={} (budget {BUDGET_INLINE} / {BUDGET_INLINE_BYTES} B)",
-        per(inline_allocs),
-        per(inline_bytes)
+    check("inline 1x64B host", &inline, |s| s.host, &INLINE_HOST);
+    check("inline 1x64B other", &inline, |s| s.other, &INLINE_OTHER);
+    check(
+        "producer 4x256KiB host",
+        &producer,
+        |s| s.host,
+        &PRODUCER_HOST,
     );
-    eprintln!(
-        "VESPERA_ALLOC bidi producer 4x256KiB: allocs/op={} bytes/op={} (budget {BUDGET_PRODUCER} / {BUDGET_PRODUCER_BYTES} B)",
-        per(producer_allocs),
-        per(producer_bytes)
-    );
-    assert!(
-        inline_allocs <= BUDGET_INLINE * ITERS + SLACK,
-        "inline bidirectional allocations regressed: {} per op",
-        per(inline_allocs)
-    );
-    assert!(
-        inline_bytes <= BUDGET_INLINE_BYTES * ITERS + SLACK * 1024,
-        "inline bidirectional bytes regressed: {} per op",
-        per(inline_bytes)
-    );
-    assert!(
-        producer_allocs <= BUDGET_PRODUCER * ITERS + SLACK,
-        "producer bidirectional allocations regressed: {} per op",
-        per(producer_allocs)
-    );
-    assert!(
-        producer_bytes <= BUDGET_PRODUCER_BYTES * ITERS + SLACK * 1024,
-        "producer bidirectional bytes regressed: {} per op",
-        per(producer_bytes)
+    check(
+        "producer 4x256KiB other",
+        &producer,
+        |s| s.other,
+        &PRODUCER_OTHER,
     );
 }
 
-// Budgets per upload (debug test build).  `tracing` selects the workspace
-// column, as in `alloc_budget.rs` (more framework allocations there).
+// Per upload, debug test build. `tracing` selects the workspace figures, as
+// in `alloc_budget.rs` (more framework allocations there).
 //
-// Measured 2026-12 (local Windows), per upload:
+// * host — the `block_on` thread: request parse, routing, the handler and
+//   the inline pulls. The inline case runs ONLY there and is exact: every
+//   upload allocates the same (`extra` 0). The producer case adds what the
+//   host does while it waits: a host that finds the body or the producer
+//   join not ready yet parks, and when it waits on the bounded producer join
+//   it arms a timer (a `Sleep` / timer-wheel entry) — up to
+//   `PRODUCER_HOST.extra` more, only under scheduling pressure.
+// * other — the runtime workers and the producer's blocking thread. The
+//   producer floor is the producer's own work (its parker and the host
+//   chunk it pulls). The extras are the runtime's, never the dispatch's: a
+//   worker woken while the host thread waits may allocate a 32-byte
+//   scheduler node, and a producer that found no idle blocking thread
+//   spawns one (`IDLE_BLOCKING_THREADS` makes that rare).
 //
-// | case | before (r1) | `-p vespera_inprocess` | `-p ... --all-features` |
-// |------|-------------|------------------------|-------------------------|
-// | inline 1 x 64 B      | 26 allocs / 2329 B    | 20 / 1997 B    | 22 / 4101 B    |
-// | producer 4 x 256 KiB | 32 allocs / 1052675 B | 27 / 1052375 B | 29 / 1054479 B |
-//
-// (before: the inline budget was 2, so the producer case then ran 2 pulls
-// inline instead of 3.)  The workspace column (CI `Test` jobs: `tracing` on
-// through `examples/testkit`, more unified dependency features) measured
-// 22 / 4101 B and 29 / 1054479 B (`cargo test --workspace`, round 3: axum's
-// `original-uri` is no longer on) on Windows and Linux, the same as
-// `--all-features`; macOS CI counts one more allocation (64 bytes) in both, so
-// the workspace budget is the macOS figure.
-const fn budget(package: usize, workspace: usize) -> usize {
+// Measured 2026-12-21 (Windows, 100 runs x 200 uploads with every core
+// loaded): package host floors 20 / 1997 B (inline) and 25 / 790199 B
+// (producer, 3 chunks pulled inline), other floors 0 and 2 / 262176 B
+// (the 4th chunk); extras seen: host +6 / +719 B, other +2 / +64 B. Workspace
+// host floors (`cargo test --workspace`): 22 / 4101 B and 27 / 792303 B.
+const fn by_features(package: Bound, workspace: Bound) -> Bound {
     if cfg!(feature = "tracing") {
         workspace
     } else {
         package
     }
 }
-const BUDGET_INLINE: usize = budget(20, 23);
-const BUDGET_INLINE_BYTES: usize = budget(2_000, 4_170);
-const BUDGET_PRODUCER: usize = budget(27, 30);
-const BUDGET_PRODUCER_BYTES: usize = budget(1_052_380, 1_054_550);
-/// Allocations a runtime may make once in a while during the measured
-/// window (an occasional worker / timer bookkeeping allocation, not per
-/// upload): the totals may exceed `budget * ITERS` by at most this.
-const SLACK: usize = 8;
+const fn bound(floor: (usize, usize), extra: (usize, usize)) -> Bound {
+    Bound { floor, extra }
+}
+/// A workspace host floor measured on Windows and Linux, plus the one 64-byte
+/// allocation macOS CI counts on top of it in every upload.
+const fn on_macos(floor: (usize, usize)) -> (usize, usize) {
+    if cfg!(target_os = "macos") {
+        (floor.0 + 1, floor.1 + 64)
+    } else {
+        floor
+    }
+}
+const INLINE_HOST: Bound = by_features(
+    bound((20, 1_997), (0, 0)),
+    bound(on_macos((22, 4_101)), (0, 0)),
+);
+const INLINE_OTHER: Bound = bound((0, 0), (4, 256));
+const PRODUCER_HOST: Bound = by_features(
+    bound((25, 790_199), (12, 2_048)),
+    bound(on_macos((27, 792_303)), (12, 2_048)),
+);
+const PRODUCER_OTHER: Bound = bound((2, 262_176), (16, 4_096));
+/// Idle blocking threads made before the producer case.
+const IDLE_BLOCKING_THREADS: usize = 4;
