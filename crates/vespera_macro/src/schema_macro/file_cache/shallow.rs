@@ -7,6 +7,13 @@
 //! token group and replaced by an empty block — the same trick
 //! `route_impl::RouteFnHead` uses.  Every other item (inline modules
 //! included) is parsed in full.
+//!
+//! The body's leading INNER attributes are the exception (L6): `syn` keeps
+//! `fn f() { #![cfg(test)] //! doc .. }` as attributes of the item
+//! (`ItemFn::attrs`), and so does rustc, so they are parsed off the skipped
+//! body and joined to the outer ones. Every reader of a shallow file (the
+//! test-only verdict, the cfg predicates, the documented twin) then sees the
+//! attributes the full parse gives it.
 
 use syn::parse::{Parse, ParseStream};
 
@@ -33,11 +40,12 @@ impl Parse for ShallowFile {
 fn shallow_item(input: ParseStream<'_>) -> syn::Result<syn::Item> {
     let fork = input.fork();
     let head = (|| {
-        let attrs = fork.call(syn::Attribute::parse_outer)?;
+        let mut attrs = fork.call(syn::Attribute::parse_outer)?;
         let vis: syn::Visibility = fork.parse()?;
         let sig: syn::Signature = fork.parse()?;
         let body;
         let brace_token = syn::braced!(body in fork);
+        attrs.extend(body.call(syn::Attribute::parse_inner)?);
         body.parse::<proc_macro2::TokenStream>()?;
         Ok::<_, syn::Error>(syn::ItemFn {
             attrs,
@@ -80,7 +88,7 @@ mod tests {
     /// top-level function bodies.
     #[test]
     fn keeps_items_and_signatures() {
-        let source = "#![allow(dead_code)]\nuse crate::a::B;\n#[route(get)]\npub async fn list(q: Query<B>) -> Json<B> { let x = 1; todo!() }\nstruct S;\nmod inner { pub fn f() -> u8 { 1 } }\nmacro_rules! m { () => {} }\nconst fn c() {}\nextern \"C\" fn e() {}\nimpl S { fn g(&self) {} }\n";
+        let source = "#![allow(dead_code)]\nuse crate::a::B;\n#[route(get)]\npub async fn list(q: Query<B>) -> Json<B> { let x = 1; todo!() }\nstruct S;\nmod inner { pub fn f() -> u8 { 1 } }\nmacro_rules! m { () => {} }\nconst fn c() {}\nextern \"C\" fn e() {}\nimpl S { fn g(&self) {} }\n/// Outer.\n#[route(post)]\npub async fn gated() -> u8 {\n    #![cfg(feature = \"x\")]\n    //! Inner doc.\n    #![allow(unused)]\n    let y = 2;\n    y\n}\n";
         let shallow = parse_shallow(source).unwrap();
         let full = syn::parse_file(source).unwrap();
         assert_eq!(shallow.attrs.len(), 1);
@@ -91,6 +99,12 @@ mod tests {
                     let (a, b) = (&shallow.sig, &full.sig);
                     assert_eq!(quote::quote!(#a).to_string(), quote::quote!(#b).to_string());
                     assert_eq!(shallow.attrs.len(), full.attrs.len());
+                    // Inner attributes of the body included, in order (L6).
+                    let rendered = |function: &syn::ItemFn| -> Vec<String> {
+                        let attrs = function.attrs.iter();
+                        attrs.map(|attr| quote::quote!(#attr).to_string()).collect()
+                    };
+                    assert_eq!(rendered(shallow), rendered(full));
                     assert_eq!(shallow.block.stmts.len(), 0);
                 }
                 (shallow, full) => assert_eq!(
@@ -111,6 +125,9 @@ mod tests {
     // R51-SMB1-L1: a top-level fn body is skipped, so a syntax error in it is
     // not reported (the item still parses).
     #[case::broken_fn_body("fn a() { let x = ; }", Some(1))]
+    // L6: a body whose leading inner attribute does not parse is no fn head
+    // here, and no file for the full parse either.
+    #[case::broken_inner_attribute("fn a() { #![] }", None)]
     fn handles_prefixes_and_errors(#[case] source: &str, #[case] items: Option<usize>) {
         assert_eq!(parse_shallow(source).map(|file| file.items.len()), items);
     }

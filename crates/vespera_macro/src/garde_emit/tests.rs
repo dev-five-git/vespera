@@ -65,9 +65,10 @@ fn min_and_max_length_combined_in_single_call() {
 }
 
 #[test]
-fn invalid_pattern_emits_compile_error_not_runtime_panic() {
+fn invalid_pattern_emits_compile_error_not_a_runtime_failure() {
     // An unbalanced group is a regex SYNTAX error: it must be caught at
-    // macro expansion (compile_error!), not deferred to a runtime panic.
+    // macro expansion (compile_error!), not deferred to the first request
+    // (where the validator would reject every value of the field).
     let s: DeriveInput = parse_quote! {
         struct User {
             #[schema(pattern = "(")]

@@ -27,10 +27,10 @@ use vespera_core::{
 };
 
 use super::{
-    cache::path_fingerprint,
     openapi_io::{PreviousOutputs, vespera_dir, write_sidecar_if_changed},
     sidecar_write::{content_addressed_bin, prune_superseded},
     stable_hash::{StableHasher, feed_str},
+    stamps::{fingerprint_holds, note_fallback},
 };
 use crate::router_codegen::ProcessedVesperaInput;
 
@@ -118,6 +118,8 @@ pub(super) struct GzipWrite {
     pub(super) tokens: proc_macro2::TokenStream,
     pub(super) key: u64,
     pub(super) fingerprint: Option<u64>,
+    /// Content hash of the bundle (`crate::trust::content_hash`).
+    pub(super) hash: Option<u64>,
 }
 
 /// Write the bundle of `spec` (hash `spec_hash`) unless the previous cache
@@ -141,12 +143,15 @@ pub(super) fn write_docs_gzip(
             tokens: bundle_tokens(&path),
             key,
             fingerprint: Some(fingerprint),
+            hash: previous.gzip_hash,
         });
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let fingerprint = write_sidecar_if_changed(&path, docs.bundle(spec)).map_err(|e| {
+    let bundle = docs.bundle(spec);
+    let hash = Some(crate::trust::content_hash(&bundle));
+    let fingerprint = write_sidecar_if_changed(&path, bundle).map_err(|e| {
         syn::Error::new(
             Span::call_site(),
             format!(
@@ -160,6 +165,7 @@ pub(super) fn write_docs_gzip(
         tokens: bundle_tokens(&path),
         key,
         fingerprint,
+        hash,
     })
 }
 
@@ -169,8 +175,9 @@ pub(super) fn write_docs_gzip(
 pub(super) struct StaleBundle;
 
 /// The bundle tokens of a cache hit: `Ok(None)` when the invocation has no
-/// bundle, `Ok(Some(tokens))` when the recorded bundle still carries its
-/// fingerprint under the key recomputed from `spec_hash`.
+/// bundle, `Ok(Some(tokens))` when the bundle recorded (`recorded`: key,
+/// fingerprint, content hash) under the key recomputed from `spec_hash` still
+/// carries its fingerprint or, when that is unknown or changed, its content.
 ///
 /// # Errors
 ///
@@ -179,16 +186,19 @@ pub(super) fn load_docs_gzip(
     tag: &str,
     docs: Option<DocsGzip>,
     spec_hash: Option<u64>,
-    recorded: (Option<u64>, Option<u64>),
+    recorded: (Option<u64>, Option<u64>, Option<u64>),
 ) -> Result<Option<proc_macro2::TokenStream>, StaleBundle> {
     let Some(docs) = docs else {
         return Ok(None);
     };
     let key = docs.key(spec_hash.ok_or(StaleBundle)?);
     let path = bundle_path(tag, key);
-    let (recorded_key, fingerprint) = recorded;
+    let (recorded_key, fingerprint, hash) = recorded;
     let intact = recorded_key == Some(key)
-        && fingerprint.is_some_and(|fingerprint| path_fingerprint(&path) == Some(fingerprint));
+        && (fingerprint_holds(&path, fingerprint) || {
+            note_fallback();
+            hash.is_some() && crate::trust::file_content_hash(&path) == hash
+        });
     if intact {
         Ok(Some(bundle_tokens(&path)))
     } else {

@@ -28,6 +28,12 @@ cron-chrono = ["cron", "croner/chrono"]
 # chrono-tz embeds the whole tz database (~7 MB of generated source), so it
 # is opt-in: only crates that schedule jobs outside UTC pay for it.
 cron-tz = ["cron", "dep:chrono-tz"]
+# The builder of a `#[schema(pattern = "...")]` regex (`pattern::build`): the
+# ECMA-262 respelling plus the limits, called by BOTH the derive macro (at
+# expansion) and the generated validator (on first use), so the two compile
+# the same regex. Enabled by the `validation` feature of `vespera` /
+# `vespera_macro`.
+pattern = ["dep:regex", "dep:regex-syntax"]
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
@@ -37,6 +43,16 @@ chrono-tz = { version = "0.10", optional = true }
 # Deterministic gzip of the served documents (`gzip`): `vespera_macro`
 # compresses them at compile time, `vespera` a `merge = [...]` spec at runtime.
 # Pure Rust; deflate only (no zlib wrapper, so `adler2` is never called).
+# The engine a pattern is compiled with (`pattern` feature). Full Unicode
+# decides which patterns compile (`\p{..}`, `(?i)`); the cheap `perf-*` engines
+# are on, `perf-dfa` (the lazy DFA, a per-regex-per-thread cache) deliberately
+# not. `vespera` names the same crate with the same features for garde's rule.
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode", "perf-literal", "perf-onepass", "perf-backtrack", "perf-cache", "perf-inline"], optional = true }
+# The parser behind `regex` (already in the graph through it): its AST locates
+# `\d`, `\w`, `\s`, `\b` so they are compiled with the ECMA-262 meaning the
+# published JSON Schema `pattern` has. Only the AST parser is used, which
+# needs no Unicode table.
+regex-syntax = { version = "0.8.12", default-features = false, features = ["std"], optional = true }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]

@@ -113,10 +113,53 @@ fn bundle(slots: [&[u8]; 3]) -> &'static [u8] {
 
 #[test]
 fn precompressed_splits_the_three_slots() {
-    let parsed = Precompressed::parse(bundle([b"spec", b"", b"redoc!"]));
-    assert_eq!(parsed.spec, b"spec");
+    let (spec, redoc) = (gzip(b"spec"), gzip(b"redoc!"));
+    let parsed = Precompressed::parse(bundle([&spec, b"", &redoc]));
+    assert_eq!(parsed.spec, spec);
     assert_eq!(parsed.swagger_ui, b"");
-    assert_eq!(parsed.redoc, b"redoc!");
+    assert_eq!(parsed.redoc, redoc);
+}
+
+/// L7: a bundle whose slots are not what `vespera!` wrote is rejected (at
+/// compile time, in the generated `const`): no document at all (a zero-filled
+/// file), a slot that is no gzip member, a member cut short, and a trailer
+/// length no deflate stream of that size inflates to (or zero).
+#[rstest]
+#[case::no_document(bundle([b"", b"", b""]), "holds no document")]
+#[case::not_gzip(bundle([b"{\"openapi\":\"3.1.0\"} padded", b"", b""]), "not a gzip member")]
+#[case::too_short(bundle([&[0x1f, 0x8b, 8, 0], b"", b""]), "not a gzip member")]
+#[case::other_method(bundle([&with(&gzip(b"spec"), 2, 7), b"", b""]), "not a gzip member")]
+#[case::zero_length(bundle([b"", &with_size(&gzip(b"spec"), 0), b""]), "implausible length")]
+#[case::huge_length(bundle([b"", b"", &with_size(&gzip(b"spec"), u32::MAX)]), "implausible length")]
+fn corrupted_bundle_panics(#[case] bytes: &'static [u8], #[case] message: &str) {
+    let panic = std::panic::catch_unwind(|| Precompressed::parse(bytes)).unwrap_err();
+    let text = panic.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert!(text.contains(message), "{text}");
+}
+
+/// `member` with its byte at `index` replaced.
+fn with(member: &[u8], index: usize, byte: u8) -> Vec<u8> {
+    let mut member = member.to_vec();
+    member[index] = byte;
+    member
+}
+
+/// `member` with the `ISIZE` of its trailer replaced.
+fn with_size(member: &[u8], size: u32) -> Vec<u8> {
+    let mut member = member.to_vec();
+    let end = member.len();
+    member[end - 4..].copy_from_slice(&size.to_le_bytes());
+    member
+}
+
+/// A static slot that is empty although its document is served (nothing at
+/// compile time knows which slots a router serves) is compressed at runtime:
+/// an empty `Content-Encoding: gzip` body is never sent.
+#[test]
+fn an_empty_static_slot_is_compressed_at_runtime() {
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    let variant = DOCUMENT.gzip_variant(|| "hello".into(), Gzip::Static(b""));
+    assert_eq!(variant.body, gzip(b"hello"));
 }
 
 #[rstest]
@@ -220,4 +263,24 @@ fn prepare_leaves_the_other_documents_to_respond() {
 
     runtime.block_on(PANICKING.prepare(&request, || panic!("build failed"), Gzip::Lazy(gzip)));
     assert!(PANICKING.gzip.get().is_none() && PANICKING.identity.get().is_none());
+}
+
+/// A served document whose compile-time gzip slot is empty is compressed at
+/// run time: `prepare` does that on the blocking pool for a gzip request, and
+/// leaves the identity request (static text) to `respond`.
+#[tokio::test]
+async fn prepare_compresses_an_empty_compile_time_slot_on_the_blocking_pool() {
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    let build: fn() -> Cow<'static, str> = || "hello".into();
+    let plain = Request::new(Body::empty());
+    DOCUMENT.prepare(&plain, build, Gzip::Static(b"")).await;
+    assert!(DOCUMENT.identity.get().is_none() && DOCUMENT.gzip.get().is_none());
+
+    DOCUMENT
+        .prepare(&gzip_request(), build, Gzip::Static(b""))
+        .await;
+    let compressed = DOCUMENT.gzip.get().expect("built by prepare");
+    assert_eq!(&*compressed.body, gzip(b"hello").as_slice());
+    let response = DOCUMENT.respond(&gzip_request(), "text/plain", build, Gzip::Static(b""));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
 }

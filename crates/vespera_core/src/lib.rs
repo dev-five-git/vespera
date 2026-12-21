@@ -14,6 +14,7 @@ pub mod docs;
 mod extensions;
 pub mod gzip;
 pub mod openapi;
+pub mod pattern;
 pub mod route;
 pub mod schema;
 

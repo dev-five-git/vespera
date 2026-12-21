@@ -61,27 +61,49 @@ pub(super) fn write_atomic_in_stem(path: &Path, content: impl AsRef<[u8]>) -> io
     write_atomic_swept(path, content.as_ref(), false)
 }
 
-fn write_atomic_swept(path: &Path, content: &[u8], sweep: bool) -> io::Result<()> {
+/// Replace a build record (`routes-*.cache`, `*.verdicts`) with `content`
+/// atomically: the lib, bin and test builds of one package write the same
+/// record in parallel, and two plain writes of different lengths can
+/// interleave into a file that is neither. A record is rewritten because it
+/// changed, so it is not compared first (nor counted as an output write);
+/// best-effort like the record itself (a build that loses the rename to a
+/// reader holding the file open recomputes next time).
+pub(super) fn replace_record(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
+    let file_name = file_name_of(path);
+    let installed = install(path, content.as_ref(), &file_name);
+    prune_interrupted_temps(path, &file_name);
+    installed
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// Write `content` to a unique temp file beside `path` and rename it over
+/// `path`; the temp file never outlives a failure.
+fn install(path: &Path, content: &[u8], file_name: &str) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    if super::openapi_io::content_unchanged(path, content) {
-        return Ok(());
-    }
-    let file_name = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let temp = path.with_file_name(format!(
         ".{file_name}.{}-{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    super::profile::bump(super::profile::Counter::FileWrite);
-    if let Err(err) = std::fs::write(&temp, content) {
-        // A partial write (disk full, permissions) must not leave the temp file.
+    // A partial write (disk full, permissions) must not leave the temp file.
+    let installed = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, path));
+    if installed.is_err() {
         let _ = std::fs::remove_file(&temp);
-        return Err(err);
     }
-    if let Err(err) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
+    installed
+}
+
+fn write_atomic_swept(path: &Path, content: &[u8], sweep: bool) -> io::Result<()> {
+    if super::openapi_io::content_unchanged(path, content) {
+        return Ok(());
+    }
+    let file_name = file_name_of(path);
+    super::profile::bump(super::profile::Counter::FileWrite);
+    if let Err(err) = install(path, content, &file_name) {
         // A concurrent writer installed the same bytes first (Windows refuses
         // to replace a file another process holds open).
         if !super::openapi_io::content_unchanged(path, content) {

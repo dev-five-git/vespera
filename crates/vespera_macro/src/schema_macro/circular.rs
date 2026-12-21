@@ -4,7 +4,7 @@
 //! `SeaORM` models when generating schema types.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use proc_macro2::TokenStream;
@@ -129,16 +129,16 @@ fn reaches_module(
 /// (`file_cache::Tracked`): every analysis walks the relation chain, and each step
 /// was a cross-invocation path lookup plus a parse of the model's definition.
 fn fk_targets(module: &[String]) -> Rc<[Vec<String>]> {
-    use super::file_cache::Tracked;
+    use super::file_cache::{Tracked, TrackedMemo};
     type Key = (Option<super::crate_layout::CrateLayout>, Vec<String>);
-    type Memo = HashMap<Key, Tracked<Rc<[Vec<String>]>>>;
     thread_local! {
-        static TARGETS: RefCell<Memo> = RefCell::new(HashMap::new());
+        // Swept like every path-keyed cache (`file_cache::sweep`): a
+        // long-lived host keeps no module it stopped asking about.
+        static TARGETS: RefCell<TrackedMemo<Key, Rc<[Vec<String>]>>> =
+            RefCell::new(TrackedMemo::new());
     }
     let key: Key = (super::crate_layout::crate_layout(), module.to_vec());
-    if let Some(targets) =
-        TARGETS.with(|memo| memo.borrow_mut().get_mut(&key).and_then(Tracked::get))
-    {
+    if let Some(targets) = TARGETS.with(|memo| memo.borrow_mut().get(&key)) {
         return targets;
     }
     let entry = Tracked::compute(|| fk_targets_uncached(module));

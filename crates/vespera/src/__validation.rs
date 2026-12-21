@@ -97,8 +97,10 @@ pub fn report_error(
     report.append(path(), error);
 }
 
-// The regex of a `#[schema(pattern = "...")]` rule: ECMA-262 classes, and a
-// compile failure that neither panics nor poisons the emitted `LazyLock`.
+// The regex of a `#[schema(pattern = "...")]` rule: built by the builder the
+// macro checked it with (`vespera_core::pattern::build`: ECMA-262 classes,
+// shared limits), and a compile failure that neither panics nor poisons the
+// emitted `LazyLock`.
 mod pattern;
 pub use pattern::{PATTERN_DFA_SIZE_LIMIT, compile_pattern, ecma_pattern};
 

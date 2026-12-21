@@ -154,7 +154,8 @@ impl CachedDocument {
 
     /// Build the representation `request` selects on the blocking pool when
     /// it is a runtime-built one ([`Gzip::Lazy`]: merging the specs, rendering
-    /// the page and compressing it take milliseconds) that no request built
+    /// the page and compressing it take milliseconds; or the gzip of a served
+    /// document whose compile-time slot is empty) that no request built
     /// yet, so the [`Self::respond`] that follows finds it ready and the async
     /// worker never runs that build. Awaited once per representation per
     /// process; afterwards (and for a compile-time document, which
@@ -189,13 +190,21 @@ impl CachedDocument {
         build: fn() -> Cow<'static, str>,
         compressed: Gzip,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if matches!(compressed, Gzip::Static(_)) {
+        // A compile-time member is served from static data: nothing to build.
+        if matches!(compressed, Gzip::Static(bytes) if !bytes.is_empty()) {
             return None;
         }
         if self.identity.get().is_some() && self.gzip.get().is_some() {
             return None;
         }
         let gzipped = accepts_gzip(headers);
+        // An EMPTY compile-time slot of a served document is compressed at
+        // run time on its first gzip request (see `gzip_variant`): that one
+        // build belongs on the blocking pool like a `Lazy` one. Its identity
+        // representation is static text.
+        if !gzipped && matches!(compressed, Gzip::Static(_)) {
+            return None;
+        }
         let slot = if gzipped { &self.gzip } else { &self.identity };
         if slot.get().is_some() {
             return None;
@@ -237,7 +246,12 @@ impl CachedDocument {
     ) -> &'static Variant {
         self.gzip.get_or_init(|| {
             let body = match compressed {
-                Gzip::Static(bytes) => Cow::Borrowed(bytes),
+                Gzip::Static(bytes) if !bytes.is_empty() => Cow::Borrowed(bytes),
+                // An empty slot for a document that is served after all: the
+                // compile-time check of the bundle cannot see which slots a
+                // router serves, and an empty body with `Content-Encoding:
+                // gzip` is no document. Compressed here instead.
+                Gzip::Static(_) => Cow::Owned(gzip(&self.identity_variant(build).body)),
                 Gzip::Lazy(compress) => Cow::Owned(compress(&self.identity_variant(build).body)),
             };
             Variant::new(body, GZIP_TAG_SUFFIX)
@@ -270,9 +284,32 @@ impl Precompressed {
     /// Split `bundle` into its slots (evaluated at compile time by the
     /// generated `const`, so a malformed bundle is a compile error).
     ///
+    /// A bundle is written by `vespera!` into the build directory and read
+    /// back by `include_bytes!`: a file corrupted in between (a truncated
+    /// write, a zero-filled file after a crash, another tool's bytes under
+    /// the same name) must not become the body a client is sent. Every
+    /// non-empty slot is checked to be one gzip member (`member`), and a
+    /// bundle that serves no document at all is rejected: `vespera!` writes
+    /// none for a router without docs routes.
+    ///
+    /// A corrupted bundle does not compile (the generated item is a `const`):
+    ///
+    /// ```compile_fail
+    /// // A zero-filled file: three empty slots.
+    /// const BUNDLE: vespera::__docs::Precompressed =
+    ///     vespera::__docs::Precompressed::parse(&[0; 12]);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // A slot that is no gzip member.
+    /// const BUNDLE: vespera::__docs::Precompressed =
+    ///     vespera::__docs::Precompressed::parse(b"\x05\0\0\0hello\0\0\0\0\0\0\0\0");
+    /// ```
+    ///
     /// # Panics
     ///
-    /// When `bundle` is not exactly three length-prefixed slots.
+    /// When `bundle` is not exactly three length-prefixed slots, holds no
+    /// document, or a slot is not a plausible gzip member.
     #[must_use]
     pub const fn parse(bundle: &'static [u8]) -> Self {
         let (spec, rest) = slot(bundle);
@@ -282,12 +319,45 @@ impl Precompressed {
             rest.is_empty(),
             "vespera: trailing bytes in the gzip bundle"
         );
+        assert!(
+            !(spec.is_empty() && swagger_ui.is_empty() && redoc.is_empty()),
+            "vespera: the gzip bundle holds no document (corrupted build cache: delete target/vespera)"
+        );
         Self {
-            spec,
-            swagger_ui,
-            redoc,
+            spec: member(spec),
+            swagger_ui: member(swagger_ui),
+            redoc: member(redoc),
         }
     }
+}
+
+/// The shortest gzip member: a 10-byte header, an empty deflate stream (2
+/// bytes) and the 8-byte trailer.
+const MIN_MEMBER: usize = 20;
+
+/// The most bytes one compressed byte can inflate to (deflate's limit, 1032:1).
+const MAX_RATIO: usize = 1032;
+
+/// `slot` checked: empty (its document is not served) or one gzip member as
+/// `vespera_core::gzip` writes it — the magic and the deflate method, room for
+/// header and trailer, and a trailer `ISIZE` (the document's length) that is
+/// neither zero (no served document is empty) nor more than the compressed
+/// bytes can inflate to.
+const fn member(slot: &'static [u8]) -> &'static [u8] {
+    if slot.is_empty() {
+        return slot;
+    }
+    assert!(
+        slot.len() >= MIN_MEMBER && slot[0] == 0x1f && slot[1] == 0x8b && slot[2] == 8,
+        "vespera: a slot of the gzip bundle is not a gzip member (corrupted build cache: delete target/vespera)"
+    );
+    let end = slot.len();
+    let size = u32::from_le_bytes([slot[end - 4], slot[end - 3], slot[end - 2], slot[end - 1]]);
+    assert!(
+        size != 0 && size as usize / MAX_RATIO <= end,
+        "vespera: a gzip member of the bundle has an implausible length (corrupted build cache: delete target/vespera)"
+    );
+    slot
 }
 
 /// The first length-prefixed slot of `bytes` and what follows it.

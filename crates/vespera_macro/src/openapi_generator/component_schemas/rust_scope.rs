@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::schema_macro::cfg_eval::compiled_out;
+use crate::schema_macro::file_cache::is_file;
 
 /// The crate-relative module path and Rust ident of the type a derive source
 /// identity (`file::Ident@line:column`) names.
@@ -41,7 +42,7 @@ pub(super) fn crate_path(source_identity: &str) -> Option<(Vec<String>, String)>
 /// directory that happens to hold a module file named `main.rs` or `lib.rs`
 /// (`src/api/main.rs`, declared as `mod main;`) is not one.
 fn is_crate_root_dir(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|name| name == "src") || dir.join("Cargo.toml").is_file()
+    dir.file_name().is_some_and(|name| name == "src") || is_file(&dir.join("Cargo.toml"))
 }
 
 /// The modules a source file declares under its crate root: its path below
@@ -113,7 +114,7 @@ fn file_modules_from(file: &Path, cwd: &Path) -> Option<Vec<String>> {
     };
     let root = file.ancestors().skip(1).find(|dir| {
         !dir.as_os_str().is_empty()
-            && (dir.join("lib.rs").is_file() || dir.join("main.rs").is_file())
+            && (is_file(&dir.join("lib.rs")) || is_file(&dir.join("main.rs")))
             && is_crate_root_dir(dir)
     })?;
     let mut modules = Vec::new();
@@ -148,7 +149,7 @@ fn file_modules_from(file: &Path, cwd: &Path) -> Option<Vec<String>> {
 /// top-level `mod bin;`: its `src/bin/` files are then modules of the crate.
 fn root_declares_bin(root: &Path) -> bool {
     let lib = root.join("lib.rs");
-    let crate_root = if lib.is_file() {
+    let crate_root = if is_file(&lib) {
         lib
     } else {
         root.join("main.rs")

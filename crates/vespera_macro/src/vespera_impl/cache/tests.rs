@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use vespera_core::schema::SecuritySchemeType;
 
 use super::*;
+use crate::vespera_impl::stamps::path_fingerprint;
 
 fn base_processed() -> ProcessedVesperaInput {
     ProcessedVesperaInput {
@@ -264,7 +265,7 @@ fn fresh_cache() -> VesperaCache {
         cache_format: CACHE_FORMAT,
         macro_version: "9.9.9".to_string(),
         macro_dev_fingerprint: 11,
-        file_fingerprints: HashMap::from([("routes/users.rs".to_string(), 22u64)]),
+        files: HashMap::from([("routes/users.rs".to_string(), (Some(22u64), 99u64))]),
         schema_hash: 33,
         config_hash: 44,
         spec_json_hash: None,
@@ -275,7 +276,13 @@ fn fresh_cache() -> VesperaCache {
         include_fingerprint: None,
         docs_gzip_key: None,
         docs_gzip_fingerprint: None,
+        docs_gzip_hash: None,
     }
+}
+
+/// The scan [`fresh_cache`] was recorded for.
+fn scanned() -> HashMap<String, u64> {
+    HashMap::from([("routes/users.rs".to_string(), 22u64)])
 }
 
 /// A written cache reads back fresh with its metadata; a stale header, a
@@ -285,7 +292,7 @@ fn fresh_cache() -> VesperaCache {
 fn fresh_cache_reads_metadata_only_when_fresh() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("routes.cache");
-    let fingerprints = fresh_cache().file_fingerprints;
+    let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
     let mut metadata = CollectedMetadata::new();
     metadata.routes.push(
@@ -345,13 +352,13 @@ fn fresh_key(fingerprints: &HashMap<String, u64>) -> CacheKey<'_> {
 #[case::macro_version(|c: &mut VesperaCache| c.macro_version = "9.9.10".to_string())]
 #[case::macro_dev_fingerprint(|c: &mut VesperaCache| c.macro_dev_fingerprint = 12)]
 #[case::file_fingerprints(|c: &mut VesperaCache| {
-    c.file_fingerprints
-        .insert("routes/users.rs".to_string(), 23);
+    c.files
+        .insert("routes/users.rs".to_string(), (Some(23), 99));
 })]
 #[case::schema_hash(|c: &mut VesperaCache| c.schema_hash = 34)]
 #[case::config_hash(|c: &mut VesperaCache| c.config_hash = 45)]
 fn is_fresh_flips_on_each_invalidation_input(#[case] mutate: fn(&mut VesperaCache)) {
-    let fingerprints = fresh_cache().file_fingerprints;
+    let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
 
     let cache = fresh_cache();
@@ -367,17 +374,17 @@ fn is_fresh_flips_on_each_invalidation_input(#[case] mutate: fn(&mut VesperaCach
 
 #[test]
 fn is_fresh_detects_added_and_removed_route_files() {
-    let fingerprints = fresh_cache().file_fingerprints;
+    let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
 
     let mut extra_file = fresh_cache();
     extra_file
-        .file_fingerprints
-        .insert("routes/posts.rs".to_string(), 55);
+        .files
+        .insert("routes/posts.rs".to_string(), (Some(55), 99));
     assert!(!extra_file.is_fresh(&key));
 
     let mut no_files = fresh_cache();
-    no_files.file_fingerprints.clear();
+    no_files.files.clear();
     assert!(!no_files.is_fresh(&key));
 }
 
@@ -631,7 +638,7 @@ fn rs_fingerprints_skip_other_extensions_and_survive_nesting() {
     std::fs::write(temp.path().join("README.md"), "fixture").unwrap();
     std::fs::write(nested.join("users.rs"), "pub fn list() {}").unwrap();
 
-    let scanned = collect_files_with_mtimes(temp.path()).unwrap();
+    let scanned = collect_files_fingerprinted(temp.path(), metadata_fingerprint).unwrap();
     let rust_only: Vec<_> = scanned
         .iter()
         .filter(|(path, _)| path.extension().is_some_and(|e| e == "rs"))
@@ -785,4 +792,100 @@ fn child_specs_are_parsed_once_and_taken_out() {
         matches!(cache.take_child_spec(&missing), Err(ChildSpecError::Read(error)) if !error.is_empty())
     );
     assert!(cache.catch_all_markers(&missing).is_none());
+}
+
+/// L1: two builds writing the route cache at once (the lib and test targets
+/// of one package) never leave a header of one with the metadata of the
+/// other, nor a cut file: every read is one writer's whole cache.
+#[test]
+fn concurrent_writers_never_tear_the_cache() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("vespera").join("routes.cache");
+    let scan = scanned();
+    let key = fresh_key(&scan);
+    let small = CollectedMetadata::new();
+    let mut large = CollectedMetadata::new();
+    for index in 0..500 {
+        large.routes.push(
+            serde_json::from_value(serde_json::json!({
+                "method": "get", "path": format!("/r{index}"), "function_name": "handler",
+                "module_path": "routes", "file_path": "src/routes/a.rs",
+            }))
+            .unwrap(),
+        );
+    }
+    let texts = [&small, &large].map(|metadata| serde_json::to_string(metadata).unwrap());
+    write_cache(&path, &fresh_cache(), &texts[0]);
+    std::thread::scope(|scope| {
+        for text in &texts {
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    write_cache(&path, &fresh_cache(), text);
+                }
+            });
+        }
+        // A read that is no fresh cache is only a file that could not be
+        // opened mid-rename (Windows): read again, it is empty or whole.
+        let whole = |raw: String| raw.is_empty() || texts.iter().any(|text| raw.ends_with(text));
+        for _ in 0..200 {
+            let read = read_fresh_cache(&path, &key);
+            let routes = read.map(|read| read.metadata.routes.len());
+            let raw = || std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(routes.map_or_else(|| whole(raw()), |routes| matches!(routes, 0 | 500)));
+        }
+    });
+}
+
+/// A hit that verified files by content re-records the header in place: the
+/// metadata text is kept, an unchanged header writes nothing.
+#[test]
+fn a_restamped_header_keeps_the_metadata() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("routes.cache");
+    let route = dir.path().join("users.rs");
+    std::fs::write(&route, "fn a() {}").unwrap();
+    crate::trust::test_support::backdate(&route);
+    crate::schema_macro::file_cache::bump_epoch();
+    let name = route.display().to_string();
+    let fingerprint = path_fingerprint(&route).unwrap();
+    let scan = HashMap::from([(name.clone(), fingerprint)]);
+    let mut cache = fresh_cache();
+    // Recorded while the file was racy: no fingerprint, the content hash.
+    let hash = crate::trust::file_content_hash(&route).unwrap();
+    cache.files = HashMap::from([(name.clone(), (None, hash))]);
+    write_cache(&path, &cache, "{\"routes\":[],\"structs\":[]}");
+    let key = fresh_key(&scan);
+    let read = read_fresh_cache(&path, &key).expect("verified by content");
+
+    let restamped = read.header.restamped(&scan);
+    assert_eq!(
+        restamped.files[&name],
+        (Some(fingerprint), hash),
+        "aged: trusted"
+    );
+    assert_eq!(
+        restamped.restamped(&scan).files,
+        restamped.files,
+        "kept as recorded"
+    );
+    // A file that left the scan keeps its hash and loses its fingerprint.
+    assert_eq!(
+        restamped.restamped(&HashMap::new()).files[&name],
+        (None, hash)
+    );
+    // Content mode drops a fingerprint that was trusted.
+    {
+        let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
+        assert_eq!(restamped.restamped(&scan).files[&name], (None, hash));
+    }
+
+    read.text.rewrite(&path, &read.header, &read.header);
+    assert!(
+        std::fs::read_to_string(&path).unwrap().contains("[null,"),
+        "unchanged: not written"
+    );
+    read.text.rewrite(&path, &read.header, &restamped);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("[null,"), "{text}");
+    assert!(text.ends_with("\n{\"routes\":[],\"structs\":[]}"), "{text}");
 }

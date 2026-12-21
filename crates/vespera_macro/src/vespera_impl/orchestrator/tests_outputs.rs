@@ -34,6 +34,16 @@ fn expand(processed: &ProcessedVesperaInput) {
         .expect("vespera! expands");
 }
 
+/// The crate as a later build finds it: every file old enough for its metadata
+/// to be trusted, and one hit behind it that recorded the fingerprints the
+/// build that wrote the files could not trust yet (`crate::trust`).
+fn settle(dir: &TempDir, processed: &ProcessedVesperaInput) {
+    crate::trust::test_support::backdate_tree(dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    expand(processed);
+    crate::schema_macro::file_cache::bump_epoch();
+}
+
 /// The route cache file, marked so that a miss (which rewrites it) is told apart
 /// from a hit (which leaves it untouched).
 fn mark_cache(manifest: &Path) -> PathBuf {
@@ -66,6 +76,7 @@ fn intact_outputs_are_not_read_on_a_hit() {
     let (processed, openapi) = app(&dir);
     expand(&processed);
     let written = fs::read_to_string(&openapi).unwrap();
+    settle(&dir, &processed);
     let cache = mark_cache(dir.path());
     // Without the pretty sidecar a hit that read it would fall back to a miss.
     for sidecar in pretty_sidecars(dir.path()) {
@@ -124,6 +135,7 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
     };
     let first = tokens();
     let written = fs::read_to_string(&openapi).unwrap();
+    settle(&dir, &processed);
     let vespera_dir = crate::vespera_impl::path_utils::find_target_dir(dir.path()).join("vespera");
     let sidecars = || -> Vec<(PathBuf, std::time::SystemTime)> {
         let mut files: Vec<_> = fs::read_dir(&vespera_dir)

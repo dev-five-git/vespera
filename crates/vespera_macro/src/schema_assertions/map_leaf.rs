@@ -508,25 +508,32 @@ fn call_site_crate_aliases(site: Option<&DeriveSite>) -> Vec<(String, String)> {
     collector.crate_aliases(scopes.as_deref())
 }
 
-/// The memo's entry: a file, its fingerprint (modification time and length,
-/// as the file cache keys its own entries) and its parsed bindings.
-type CollectorMemo = Option<(
+/// One memo entry: a file, its fingerprint (as the file cache keys its own
+/// entries) and its parsed bindings.
+type CollectorEntry = (
     PathBuf,
     Option<file_cache::FileFingerprint>,
     Rc<UseCollector>,
-)>;
+);
+
+/// How many files' bindings the memo keeps (the most recently used last).
+const COLLECTOR_MEMO_FILES: usize = 8;
 
 thread_local! {
-    /// The last call-site file's bindings, with its path and fingerprint: the
-    /// conversion asks for the aliases on every multi-segment path, and a long-lived
-    /// proc-macro server may see the file edited.
-    static COLLECTOR_MEMO: RefCell<CollectorMemo> = const { RefCell::new(None) };
+    /// The bindings of the last few files asked about, each with its path and
+    /// fingerprint: the conversion asks for the aliases on every multi-segment
+    /// path, and a long-lived proc-macro server may see a file edited. More
+    /// than one file is kept: rustc does not expand a file's derives in one
+    /// run (an unresolved one is retried after other files'), and with a
+    /// single entry each switch back cost another fallback parse of the file.
+    static COLLECTOR_MEMO: RefCell<Vec<CollectorEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The bindings of the file at `path`, read once per path and file fingerprint
-/// (`None`: no file is known). The fingerprint is the file cache's own mtime +
-/// length pair, so an edit that keeps the mtime on a coarse-timestamp filesystem
-/// and changes the length is seen (R80-MR4-L1).
+/// (`None`: no file is known). The fingerprint is the file cache's own, so an
+/// edit that keeps the mtime on a coarse-timestamp filesystem and changes the
+/// length is seen (R80-MR4-L1). At most [`COLLECTOR_MEMO_FILES`] files are
+/// kept, the least recently used one making room.
 fn memoized_collector(path: Option<&Path>) -> Rc<UseCollector> {
     let Some(path) = path else {
         return Rc::default();
@@ -534,14 +541,25 @@ fn memoized_collector(path: Option<&Path>) -> Rc<UseCollector> {
     let fingerprint = file_cache::get_file_fingerprint(path);
     COLLECTOR_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if let Some((cached, cached_fingerprint, collector)) = memo.as_ref()
+        // The usual case: the file asked about last.
+        if let Some((cached, cached_fingerprint, collector)) = memo.last()
             && cached == path
             && *cached_fingerprint == fingerprint
         {
             return Rc::clone(collector);
         }
-        let collector = Rc::new(collector_at(path));
-        *memo = Some((path.to_path_buf(), fingerprint, Rc::clone(&collector)));
+        let kept = memo.iter().position(|(cached, _, _)| cached == path);
+        // Taken out either way: put back as the most recent, or replaced.
+        let current = kept
+            .map(|index| memo.remove(index))
+            .filter(|(_, cached, _)| *cached == fingerprint);
+        let entry = current
+            .unwrap_or_else(|| (path.to_path_buf(), fingerprint, Rc::new(collector_at(path))));
+        let collector = Rc::clone(&entry.2);
+        if memo.len() >= COLLECTOR_MEMO_FILES {
+            memo.remove(0);
+        }
+        memo.push(entry);
         collector
     })
 }
@@ -928,6 +946,8 @@ mod tests_block;
 mod tests_followed;
 #[cfg(test)]
 mod tests_glob_order;
+#[cfg(test)]
+mod tests_memo;
 #[cfg(test)]
 mod tests_oracle;
 #[cfg(test)]

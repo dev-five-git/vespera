@@ -432,19 +432,13 @@ fn emit_rule_blocks(
 
     // ── Pattern (pattern = "..." → static LazyLock<Regex>) ────────────
     if let Some(pattern) = &c.pattern {
-        // Validate the user-supplied regex at MACRO-EXPANSION time with
-        // `regex-syntax` (the exact parser `regex` uses), so an invalid
-        // pattern becomes a COMPILE error naming the field instead of a
-        // first-validation runtime panic. This parser has its default (full
-        // Unicode) features, and so does the runtime `regex` (vespera's own
-        // dependency turns `unicode` on: garde alone asks only for `std`), so
-        // every pattern accepted here compiles at runtime. The runtime panic in
-        // `compile_pattern` is left only for a valid pattern over `regex`'s
-        // compiled-size limit (which `regex-syntax` parsing does not enforce).
-        if let Err(__err) = regex_syntax::Parser::new().parse(pattern) {
-            let msg = format!(
-                "vespera: `#[schema(pattern = {pattern:?})]` on field `{field_name}` is not a valid regex: {__err}"
-            );
+        // Compile the user-supplied regex at MACRO-EXPANSION time with the
+        // builder the validator calls (`pattern::pattern_error` →
+        // `vespera_core::pattern::build`: ECMA-262 `\d` `\w` `\s` `\b`, same
+        // limits), so a pattern that is invalid, or valid but too large to
+        // compile, becomes a COMPILE error naming the field instead of a
+        // field whose validator rejects every value at run time.
+        if let Some(msg) = pattern::pattern_error(pattern, field_name) {
             blocks.push(quote! { ::std::compile_error!(#msg); });
         } else {
             // Sanitize the field name into a valid identifier fragment before
@@ -975,6 +969,8 @@ fn rust_numeric_kind(ty: &Type) -> Option<String> {
     .then_some(name)
 }
 
+#[cfg(feature = "validation")]
+mod pattern;
 #[cfg(feature = "validation")]
 mod range_unsatisfiable;
 #[cfg(feature = "validation")]

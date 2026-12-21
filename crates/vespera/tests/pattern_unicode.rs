@@ -1,6 +1,5 @@
 //! `#[schema(pattern = "...")]` with Unicode-aware syntax must compile and
-//! match at RUNTIME, not only pass the macro's compile-time `regex-syntax`
-//! check.
+//! match at RUNTIME, not only pass the macro's compile-time check.
 //!
 //! `garde` depends on `regex` with `default-features = false, features =
 //! ["std"]`: without vespera's own `regex` dependency (Unicode tables on), a
@@ -86,26 +85,16 @@ fn unicode_patterns_reject_non_matching_values(
     assert_eq!(paths, [field]);
 }
 
-#[derive(Schema, serde::Deserialize)]
-#[allow(dead_code)]
-struct Oversized {
-    /// Valid syntax (the macro's parse accepts it), but past `regex`'s
-    /// compiled-size limit.
-    #[schema(pattern = "^\\p{L}{5000}$")]
-    name: String,
-}
-
-/// A pattern the runtime cannot compile neither panics on the first request
-/// nor poisons the emitted `LazyLock` for the later ones: the field is
-/// rejected, every time.
+/// A pattern the validator cannot compile never reaches a derive: the macro
+/// compiles every pattern with the validator's own builder
+/// (`vespera_core::pattern::build`), so `^\p{L}{5000}$` is a compile error
+/// (`tests/ui/schema_pattern_too_large.rs`). Called by hand, the runtime
+/// neither panics nor changes its answer between calls: every value is
+/// rejected.
 #[test]
 fn oversized_pattern_rejects_without_panicking() {
     for _ in 0..3 {
-        let value = Oversized {
-            name: "a".repeat(5000),
-        };
-        let report = value.validate().expect_err("no value can match");
-        let paths: Vec<String> = report.iter().map(|(p, _)| p.to_string()).collect();
-        assert_eq!(paths, ["name"]);
+        let regex = ::vespera::__validation::compile_pattern("^\\p{L}{5000}$");
+        assert!(!regex.is_match(&"a".repeat(5000)));
     }
 }

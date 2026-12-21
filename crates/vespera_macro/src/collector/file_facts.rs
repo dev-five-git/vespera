@@ -112,8 +112,26 @@ enum Defs {
     Signed(Rc<SignedFns>),
 }
 
-/// [`FileFacts::fns`] with the signatures of the same-named fns filled in.
-struct SignedFns(Vec<FnDefinition>);
+/// [`FileFacts::fns`] with the signatures of the same-named fns filled in,
+/// and the environment their alias expansion was computed under (L4): the
+/// expansion reads the manifest directory, the binary and package being built
+/// and the working directory, none of which is a file the cache tracks.
+struct SignedFns {
+    stamp: crate::route_impl::EnvStamp,
+    fns: Vec<FnDefinition>,
+}
+
+impl SignedFns {
+    fn of(file: &Path, facts: &FileFacts, content: &str) -> Self {
+        Self {
+            stamp: crate::route_impl::env_stamp(),
+            fns: file_cache::parse_content_shallow(content).map_or_else(
+                || facts.fns.clone(),
+                |ast| signed_fns(file, &ast, facts.fns.clone()),
+            ),
+        }
+    }
+}
 
 impl std::ops::Deref for FnDefinitions {
     type Target = [FnDefinition];
@@ -121,7 +139,7 @@ impl std::ops::Deref for FnDefinitions {
     fn deref(&self) -> &[FnDefinition] {
         match &self.0 {
             Defs::Facts(facts) => facts.as_deref().map_or(&[], |facts| facts.fns.as_slice()),
-            Defs::Signed(signed) => &signed.0,
+            Defs::Signed(signed) => &signed.fns,
         }
     }
 }
@@ -138,13 +156,18 @@ pub fn fn_definitions(file: &Path) -> FnDefinitions {
     let Some(shared) = facts.as_ref().filter(|facts| has_shared_names(&facts.fns)) else {
         return FnDefinitions(Defs::Facts(facts));
     };
-    file_cache::derived(file, |content| {
-        SignedFns(file_cache::parse_content_shallow(content).map_or_else(
-            || shared.fns.clone(),
-            |ast| signed_fns(file, &ast, shared.fns.clone()),
-        ))
-    })
-    .map_or(FnDefinitions(Defs::Facts(None)), |signed| {
+    let cached = file_cache::derived(file, |content| SignedFns::of(file, shared, content));
+    // A value computed under another environment (a long-lived host serving
+    // another build of the same file) is not this build's: computed again,
+    // uncached, as `route_impl::signatures` does for its own stamp.
+    let signed = cached.and_then(|signed| {
+        if signed.stamp == crate::route_impl::env_stamp() {
+            return Some(signed);
+        }
+        let content = file_cache::get_file_content(file)?;
+        Some(Rc::new(SignedFns::of(file, shared, &content)))
+    });
+    signed.map_or(FnDefinitions(Defs::Facts(None)), |signed| {
         FnDefinitions(Defs::Signed(signed))
     })
 }
