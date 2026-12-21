@@ -751,3 +751,36 @@ fn settings_digest_is_pinned_to_the_fixed_fnv1a_stream() {
     hash_invocation_settings(&processed, &mut hasher);
     assert_eq!(std::hash::Hasher::finish(&hasher), 0x3ced_d982_3fc2_df18);
 }
+
+/// A child spec is read and deserialized once, however often it is asked
+/// for; the spec merge takes it out, and an unreadable or invalid sidecar
+/// says why.
+#[test]
+fn child_specs_are_parsed_once_and_taken_out() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let spec = dir.path().join("Child.openapi.json");
+    std::fs::write(
+        &spec,
+        r#"{"openapi":"3.1.0","info":{"title":"c","version":"1"},"paths":{}}"#,
+    )
+    .unwrap();
+    let mut cache = MergeSpecCache::with_call_site(None);
+    let _ = crate::vespera_impl::profile::take_summary();
+    assert!(cache.child_spec(&spec).is_some());
+    assert!(cache.child_spec(&spec).is_some());
+    assert!(crate::vespera_impl::profile::take_summary().contains("merge_parse=1"));
+    assert!(cache.take_child_spec(&spec).is_ok());
+
+    let invalid = dir.path().join("Invalid.openapi.json");
+    std::fs::write(&invalid, "{").unwrap();
+    assert!(cache.child_spec(&invalid).is_none());
+    assert!(matches!(
+        cache.take_child_spec(&invalid),
+        Err(ChildSpecError::Parse(_))
+    ));
+    let missing = dir.path().join("Missing.openapi.json");
+    assert!(
+        matches!(cache.take_child_spec(&missing), Err(ChildSpecError::Read(error)) if !error.is_empty())
+    );
+    assert!(cache.catch_all_markers(&missing).is_none());
+}

@@ -238,6 +238,8 @@ mod tests {
         // `struct S` without an end is an error in both parses.
         assert!(parse_summary("struct S").is_none());
         assert!(parse_summary("fn").is_none());
+        // An attribute that does not parse fails both parses.
+        assert!(parse_summary("#[] fn f() {}").is_none());
         // A syntax error inside a skipped body is not seen (the file fails to
         // compile anyway); the items around it are still summarised.
         assert_eq!(kept("struct S { x: } use a::b;"), ["use a :: b ;"]);
