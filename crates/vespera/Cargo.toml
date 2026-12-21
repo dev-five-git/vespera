@@ -47,15 +47,13 @@ default = [
 # `multipart/form-data` support: `vespera::multipart` (`TypedMultipart`,
 # `FieldData`, `NamedTempFile` uploads), `#[derive(Multipart)]` and
 # `schema_type!(..., multipart)`. Pulls in tempfile, axum's / axum-extra's
-# multer-based multipart extractors and tokio's fs / io-util. Without it, a
+# multer-based multipart extractors and tokio's `rt` (`spawn_blocking`). Without it, a
 # `#[derive(Multipart)]` (also emitted by `schema_type!(..., multipart)`) is a
 # compile error naming this feature.
 multipart = [
     "dep:tempfile",
     "axum/multipart",
     "axum-extra/multipart",
-    "tokio/fs",
-    "tokio/io-util",
     "tokio/rt",
 ]
 cron = ["tokio/rt", "tokio/sync", "vespera_core/cron-chrono", "vespera_macro/cron"]
@@ -119,9 +117,9 @@ serde_json = "1.0.157"
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
 # Used by the `Serve` extension trait to bind a TcpListener and drive
-# axum::serve.  The `multipart` feature adds `fs` + `io-util` + `rt` so the
-# multipart extractor keeps temp-file I/O off the async workers (tokio::fs
-# writes, spawn_blocking).  Always present because virtually every axum
+# axum::serve.  The `multipart` feature adds `rt` so the multipart extractor
+# keeps temp-file I/O off the async workers (`spawn_blocking` around std file
+# writes; no `tokio::fs` / `tokio::io`).  Always present because virtually every axum
 # user already has tokio in their dependency graph.
 tokio = { version = "1.55", features = ["net"] }
 vespera_inprocess = { workspace = true, optional = true }
