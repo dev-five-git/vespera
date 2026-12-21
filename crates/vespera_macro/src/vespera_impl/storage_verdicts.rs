@@ -4,8 +4,10 @@
 //! The storage part of the cache key (`cache::storage_hash`) folds in every
 //! test-only verdict the document depends on
 //! (`collector::test_scope::verdict_hash`), the hash of the route folder's
-//! `mod` table (`collector::module_table_hash`) and how the type names several
-//! documented types share resolve (`openapi_generator::shared_ident_key`). They
+//! `mod` table (`collector::module_table_hash`), how the type names several
+//! documented types share resolve (`openapi_generator::shared_ident_key`) and
+//! the alias-expanded signatures of the handlers `#[route]` has not stored yet
+//! (`route_impl::unstored_signatures`). They
 //! read most files of the crate: a fresh rustc process parsed every schema file and every declaring
 //! file again on each expansion, cache hits included.
 //!
@@ -28,7 +30,12 @@
 //! content, `VESPERA_CACHE_VERIFY=content`); a record verified by content is
 //! rewritten with the fingerprints it can trust now. Anything else recomputes
 //! the hash and rewrites the record. An input `file_cache` cannot express as
-//! plain data leaves the hash unrecorded.
+//! plain data leaves the hash unrecorded: so far only the alias names an
+//! unstored handler's expansion compares by value (`derived_cutoff`), in a
+//! crate whose `vespera!` is expanded before a route module this build
+//! documents. Such a crate
+//! computes the hash on every expansion; the signature expansions it asks for
+//! are the ones `#[route]` reuses a moment later in the same process.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -193,7 +200,25 @@ fn compute(
     // A type name several documented types share is resolved through the
     // imports of the file that writes it, which no stored definition shows.
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();
-    crate::openapi_generator::shared_ident_key(&structs, Some(route_files)).hash(&mut hasher);
+    crate::openapi_generator::shared_ident_key(&structs, Some((route_files, route_storage)))
+        .hash(&mut hasher);
+    // The handlers `#[route]` has not stored yet are documented from their
+    // files, their return-type aliases expanded through definitions outside
+    // the route folder (`route_impl::unstored_signatures`). Only a file this
+    // build documents from is asked: the alias lookup compares other files by
+    // value, which leaves the hash unrecorded (see the module docs), and a
+    // module behind a `cfg` that is off is unstored in every build.
+    let cwd = file_cache::current_dir();
+    let stored: std::collections::HashSet<String> = route_storage
+        .iter()
+        .filter_map(|route| route.file_path.as_deref())
+        .map(|file| crate::collector::route_file_key(Path::new(file), &cwd))
+        .collect();
+    crate::route_impl::unstored_signatures(route_files, |file| {
+        stored.contains(&crate::collector::route_file_key(file, &cwd))
+            || crate::collector::undocumented_route_file(folder_path, route_files, file)
+    })
+    .hash(&mut hasher);
     hasher.finish()
 }
 

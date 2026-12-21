@@ -708,6 +708,20 @@ fn unloadable_route_file(file: &Path) -> String {
     }
 }
 
+/// Whether this build documents nothing from the route file `file` (of the
+/// scan `files`) itself: it cannot be read, declares no `#[route]` fn, or its
+/// declaration chain or inner attributes carry a `#[cfg(..)]` the build
+/// cannot count on (its routes are mounted under that gate and never
+/// documented, see [`production_gated_route_file`]).
+pub fn undocumented_route_file(folder_path: &Path, files: &[&Path], file: &Path) -> bool {
+    let Some(facts) = file_facts::of(file).filter(|facts| !facts.route_fns.is_empty()) else {
+        return true;
+    };
+    let segments = file_to_segments(file.strip_prefix(folder_path).unwrap_or(file), folder_path);
+    let chain = module_tree::ModuleTable::shared(folder_path, files).cfg_predicates(&segments);
+    !module_scope::undecided_cfgs([chain, facts.inner_cfgs.clone()].concat()).is_empty()
+}
+
 /// The hash of the `mod` table of the route folder `folder_path` (see
 /// `ModuleTable::digest`) for the scanned `route_files`, which the route-cache
 /// key covers.
@@ -756,7 +770,7 @@ pub fn collect_metadata(
 /// file exists (`file_cache::canonicalize_cached`, memoised per invocation),
 /// else the lexical [`normalize_path_key`]. The stored `#[route]` path and the
 /// walked path may spell one file differently, so both sides go through here.
-fn route_file_key(path: &Path, cwd: &Path) -> String {
+pub fn route_file_key(path: &Path, cwd: &Path) -> String {
     let canonical = crate::schema_macro::file_cache::canonicalize_cached(path);
     normalize_path_key(&canonical.as_deref().unwrap_or(path).to_string_lossy(), cwd)
 }
