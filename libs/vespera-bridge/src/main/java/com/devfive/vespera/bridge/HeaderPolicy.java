@@ -87,7 +87,11 @@ final class HeaderPolicy {
         if (response instanceof ProxyServletResponse proxied) {
             headers.arraysAdopted = proxied.adoptWrittenStorage(
                     names, values, headers.pooled ? headers : null);
-            headers.adoptedCount = n;
+            if (headers.arraysAdopted) {
+                // Only then: arrays lent earlier in this request (a first
+                // header) come back with the count of THAT adoption.
+                headers.adoptedCount = n;
+            }
         }
         Set<String> tokens = headers.connectionTokens;
         for (int i = 0; i < n; i++) {
