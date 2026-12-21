@@ -394,8 +394,7 @@ public final class VesperaRequest {
      * read from it); a read still blocked in it then fails with that close,
      * which does not fail the send. Callers should not rely on the stream
      * staying open, and it can be sent once; {@link #sendAsync()} needs an
-     * {@link Executor}
-     * ({@link #sendAsync(Executor)}) because the call blocks.
+     * {@link Executor} ({@link #sendAsync(Executor)}) because the call blocks.
      *
      * @param contentType sent as {@code content-type}; {@code null} leaves the header alone
      */
@@ -467,6 +466,8 @@ public final class VesperaRequest {
      * {@link #sendAsync()} with the response decoded — and dependent stages
      * run — on {@code executor} instead of the Tokio worker. An
      * {@link InputStream} body runs the blocking {@link #send()} on it.
+     * When {@code executor} rejects the decode (a saturated bounded pool), the
+     * response is decoded on the completing thread: the handler already ran.
      */
     public CompletableFuture<VesperaResponse> sendAsync(Executor executor) {
         Objects.requireNonNull(executor, "executor");
@@ -537,9 +538,10 @@ public final class VesperaRequest {
             try {
                 executor.execute(this);
             } catch (Throwable rejected) {
-                // e.g. RejectedExecutionException: the decode never runs.
+                // e.g. RejectedExecutionException (a bounded pool): the handler RAN, so its
+                // response is decoded here, on the completing thread, never dropped.
                 wire = null;
-                super.completeExceptionally(rejected);
+                decodeInto(value);
             }
         }
 
@@ -645,8 +647,7 @@ public final class VesperaRequest {
         if (streamConsumed) {
             throw new IllegalStateException("the InputStream body was already sent");
         }
-        // Encode before marking the stream consumed: a failed encode never
-        // touched the body, so the caller may fix the request and send it again.
+        // Encode first: a failed encode never touched the body, so it may be sent again.
         byte[] header = encode(VesperaWireCodec.EMPTY_BODY);
         streamConsumed = true;
         ExposedOutput out = new ExposedOutput();
@@ -686,8 +687,7 @@ public final class VesperaRequest {
         }
         VesperaResponse head = decode(responseHeader);
         if (out.size() == 0) {
-            // Nothing streamed: either an empty body or an error wire that
-            // carries its own (small) body inline.
+            // Nothing streamed: an empty body, or an error wire carrying its own small body.
             return head;
         }
         DecodedResponse d = head.decoded();

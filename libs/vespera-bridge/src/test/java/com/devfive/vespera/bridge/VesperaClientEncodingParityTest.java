@@ -382,7 +382,7 @@ class VesperaClientEncodingParityTest {
     }
 
     @Test
-    void sendAsyncWithAnExecutorDecodesThereAndReportsARejection() throws Exception {
+    void sendAsyncWithAnExecutorDecodesThereAndSurvivesARejection() throws Exception {
         Recording t = new Recording();
         List<Runnable> queued = new ArrayList<>();
         CompletableFuture<VesperaResponse> out = new VesperaClient(t, null).get("/e").sendAsync(queued::add);
@@ -394,8 +394,9 @@ class VesperaClientEncodingParityTest {
         CompletableFuture<VesperaResponse> rejected = new VesperaClient(t, null).get("/e").sendAsync(task -> {
             throw new RejectedExecutionException("full");
         });
-        ExecutionException failure = assertThrows(ExecutionException.class, rejected::get);
-        assertInstanceOf(RejectedExecutionException.class, failure.getCause());
+        // The handler ran: its response is decoded inline, not replaced by the rejection
+        // (VesperaClientAsyncTest covers the bounded-pool shapes).
+        assertEquals(200, rejected.get().status());
 
         Recording pending = new Recording();
         pending.async = new CompletableFuture<>();
