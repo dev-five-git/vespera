@@ -566,3 +566,13 @@ fn a_cancelled_first_request_does_not_leave_the_document_unbuilt() {
     assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
     assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
 }
+
+/// The grace of a document is the default one unless a test sets its own
+/// (`with_grace` is otherwise only evaluated at compile time, in statics).
+#[test]
+fn a_document_waits_the_default_grace_for_a_queued_task() {
+    assert_eq!(CachedDocument::default().grace, QUEUE_GRACE);
+    let patient = CachedDocument::with_grace(Duration::MAX);
+    assert_eq!(patient.grace, Duration::MAX);
+    assert!(patient.identity.get().is_none() && patient.gzip.get().is_none());
+}
