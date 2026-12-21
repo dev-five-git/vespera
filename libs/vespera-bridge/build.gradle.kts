@@ -96,9 +96,9 @@ val micrometerVersion = "1.18.1"
 //   `testBoot3`         springdoc3Version            (Boot 3.5, swagger-core 2.2.x)
 // Keep springdocVersion on the last swagger-core-2.2.x release (3.2.0) while that
 // line is supported: bumping it to 3.2.1+ leaves only `testBoot3` on swagger-core 2.2.x.
-val springdocVersion = "3.2.0"
+val springdocVersion = "3.3.0"
 val springdocSwaggerCore3Version = "3.3.0"
-val springdoc3Version = "2.10.2"
+val springdoc3Version = "3.3.0"
 // Kotlin extensions: compiled against these, provided by the Kotlin app.
 // kotlinx-coroutines >= 1.7 carries `kotlinx.coroutines.future.await` in core.
 val kotlinVersion = "2.4.21"
