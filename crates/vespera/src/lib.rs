@@ -84,7 +84,9 @@
 //! | `inprocess` | no | `inprocess` — drive a `Router` in-process without a TCP socket |
 //! | `jni` | no | `jni`, `jni_app!` / `jni_apps!` — embed the app in a Java/Spring host |
 //! | `ffi` | no | `ffi_app!` / `ffi_apps!` + the C ABI (`inprocess::ffi`, header `vespera.h`) — embed the app in a C/C++, Go, Python, .NET or Node host |
-//! | `tracing` | no | `tracing` spans/events for in-process / JNI dispatch (`vespera.dispatch` span, error/panic events) cron diagnostics (target `vespera::cron`) instead of `eprintln!`, and multipart temp-file failure sources (target `vespera::multipart`) |
+//! | `tracing` | no | `tracing` spans/events for in-process / JNI dispatch (`vespera.dispatch` span, error/panic events) cron diagnostics (target `vespera::cron`) instead of `eprintln!`, and multipart temp-file failure sources (target `vespera::multipart`); with `inprocess` / `jni` it also turns on `matched-path` |
+//! | `matched-path` | no | axum's `MatchedPath` extractor (`axum::extract::MatchedPath`); axum then boxes it into every routed request |
+//! | `original-uri` | no | axum's `OriginalUri` extractor (`axum::extract::OriginalUri`); axum then clones the request URI into every request |
 //!
 //! See the [repository README](https://github.com/dev-five-git/vespera#readme)
 //! and the [documentation site](https://vespera.devfive.kr) for the full guide.

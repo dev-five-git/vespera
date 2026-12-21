@@ -93,11 +93,24 @@ mimalloc = ["vespera_jni?/mimalloc"]
 # `impl garde::Validate` and the `Validated<T>` extractor is enabled.
 # The `garde` crate is bundled internally and never named by user code.
 validation = ["dep:garde", "dep:regex", "dep:serde_path_to_error", "vespera_macro/validation"]
+# axum's `MatchedPath` extractor (`vespera::axum::extract::MatchedPath`, the
+# route template a request matched). Off by default: with it on, axum inserts
+# the extension into every routed request (a boxed `Arc<str>` clone), whether
+# a handler reads it or not. `tracing` with `inprocess` / `jni` turns it on (the
+# dispatch span's `route` field reads it).
+matched-path = ["axum/matched-path"]
+# axum's `OriginalUri` extractor (the URI before `Router::nest` stripped its
+# prefix). Off by default: with it on, axum clones the request `Uri` into a
+# boxed extension on every request.
+original-uri = ["axum/original-uri"]
 
 [dependencies]
 vespera_core = { workspace = true }
 vespera_macro = { workspace = true }
-axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "matched-path", "original-uri", "query", "tokio"] }
+# Not `matched-path` / `original-uri`: each makes axum box a request
+# extension on EVERY request (in-process / JNI dispatch included) that nothing
+# in vespera reads; opt in with the features of the same name.
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 axum-extra = { version = "0.12", default-features = false }
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
