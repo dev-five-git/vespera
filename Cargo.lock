@@ -3532,6 +3532,7 @@ dependencies = [
  "criterion",
  "futures-util",
  "garde",
+ "http-body",
  "insta",
  "miniz_oxide",
  "regex",

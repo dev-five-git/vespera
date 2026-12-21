@@ -22,6 +22,7 @@ use std::sync::{Mutex, PoisonError};
 use axum::extract::multipart::Field;
 use axum::extract::{FromRequest, Request};
 
+mod eof_guard;
 mod error;
 pub use error::TypedMultipartError;
 // Re-export the truncation helper so sibling modules (`scalar_parsers`, the
@@ -552,6 +553,10 @@ where
     T: TryFromMultipartWithState<S>,
     S: Send + Sync + 'static,
 {
+    // The body goes through `EofGuard` (see its module): multer 3.1 rejects
+    // a complete body whose data and end become ready between two polls of
+    // its first-boundary search.
+    let req = req.map(|body| axum::body::Body::new(eof_guard::EofGuard::new(body)));
     let mut multipart = axum::extract::Multipart::from_request(req, state)
         .await
         .map_err(TypedMultipartError::from)?;

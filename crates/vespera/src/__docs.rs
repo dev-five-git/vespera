@@ -32,7 +32,13 @@
 //! spec or page transfers no document bytes. A request without
 //! `Accept-Encoding` (an in-process JNI / FFI fetch) always gets identity.
 
-use std::{borrow::Cow, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{
     body::Body,
@@ -53,6 +59,9 @@ pub use vespera_core::gzip::gzip;
 pub struct CachedDocument {
     identity: OnceLock<Variant>,
     gzip: OnceLock<Variant>,
+    /// Set by the one [`Self::prepare`] that started the blocking-pool build
+    /// of the representation (identity, gzip); see `start_build`.
+    build_started: [AtomicBool; 2],
 }
 
 /// Where the gzip representation of a document comes from.
@@ -107,6 +116,7 @@ impl CachedDocument {
         Self {
             identity: OnceLock::new(),
             gzip: OnceLock::new(),
+            build_started: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
 
@@ -166,6 +176,16 @@ impl CachedDocument {
     /// panicked, or the runtime is shutting down), nothing is built here and
     /// [`Self::respond`] builds the representation in place as before.
     ///
+    /// Only the FIRST request for a representation starts a build task and
+    /// waits for it. Requests that arrive while it is queued or running skip
+    /// it: their [`Self::respond`] waits for the build in progress, or runs
+    /// it in place when the task has not started yet. So a burst of first
+    /// requests costs one blocking-pool thread, not one per request, and
+    /// while the blocking pool is saturated (every thread held by blocked
+    /// work, the build task queued behind it) only that first request waits
+    /// for the pool — the next one builds the document on its worker, as
+    /// every request did before the build moved to the pool.
+    ///
     /// The returned future does not borrow `request` (a `&Request` is not
     /// `Send`: the body is not `Sync`), so a handler awaiting it stays `Send`.
     pub fn prepare(
@@ -210,6 +230,11 @@ impl CachedDocument {
             return None;
         }
         let runtime = tokio::runtime::Handle::try_current().ok()?;
+        // One build task per representation (see `prepare`). Never reset: a
+        // task that was cancelled or panicked leaves the build to `respond`.
+        if self.build_started[usize::from(gzipped)].swap(true, Ordering::Relaxed) {
+            return None;
+        }
         Some(runtime.spawn_blocking(move || {
             self.variant(gzipped, build, compressed);
         }))
