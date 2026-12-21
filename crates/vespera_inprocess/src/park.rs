@@ -170,20 +170,24 @@ mod tests {
     #[test]
     fn park_spinning_consumes_a_pending_wake() {
         let parker = Parker::new();
-        parker.unpark();
-        parker.park_spinning(|| panic!("a pending wake is consumed before any spin"));
-        assert!(!parker.notified.load(Ordering::Acquire));
-        // A wake that lands while spinning is consumed without parking: the
-        // budget below never runs out (the test would hang in `park`).
-        let mut spins = 0;
-        parker.park_spinning(|| {
-            spins += 1;
-            if spins == 3 {
+        // An endless spin budget that wakes the parker on its third spin.
+        let spins = std::cell::Cell::new(0_u32);
+        let spin = || {
+            spins.set(spins.get() + 1);
+            if spins.get() == 3 {
                 parker.unpark();
             }
             true
-        });
-        assert_eq!(spins, 3);
+        };
+        // A pending wake is consumed before any spin.
+        parker.unpark();
+        parker.park_spinning(&spin);
+        assert!(!parker.notified.load(Ordering::Acquire));
+        assert_eq!(spins.get(), 0);
+        // A wake that lands while spinning is consumed without parking (the
+        // budget never runs out: the test would hang in `park`).
+        parker.park_spinning(&spin);
+        assert_eq!(spins.get(), 3);
     }
 
     /// Once the spins are used up the thread parks, and a later wake still
