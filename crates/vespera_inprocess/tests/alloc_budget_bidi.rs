@@ -178,7 +178,9 @@ fn bidirectional_allocation_budgets() {
 // inline instead of 3.)  The workspace column (CI `Test` jobs: `tracing` on
 // through `examples/testkit`, more unified dependency features) measured
 // 22 / 4101 B and 29 / 1054479 B (`cargo test --workspace`, round 3: axum's
-// `original-uri` is no longer on), the same as `--all-features`.
+// `original-uri` is no longer on) on Windows and Linux, the same as
+// `--all-features`; macOS CI counts one more allocation (64 bytes) in both, so
+// the workspace budget is the macOS figure.
 const fn budget(package: usize, workspace: usize) -> usize {
     if cfg!(feature = "tracing") {
         workspace
@@ -186,10 +188,10 @@ const fn budget(package: usize, workspace: usize) -> usize {
         package
     }
 }
-const BUDGET_INLINE: usize = budget(20, 22);
-const BUDGET_INLINE_BYTES: usize = budget(2_000, 4_105);
-const BUDGET_PRODUCER: usize = budget(27, 29);
-const BUDGET_PRODUCER_BYTES: usize = budget(1_052_380, 1_054_485);
+const BUDGET_INLINE: usize = budget(20, 23);
+const BUDGET_INLINE_BYTES: usize = budget(2_000, 4_170);
+const BUDGET_PRODUCER: usize = budget(27, 30);
+const BUDGET_PRODUCER_BYTES: usize = budget(1_052_380, 1_054_550);
 /// Allocations a runtime may make once in a while during the measured
 /// window (an occasional worker / timer bookkeeping allocation, not per
 /// upload): the totals may exceed `budget * ITERS` by at most this.
