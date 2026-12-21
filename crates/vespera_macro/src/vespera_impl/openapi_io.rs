@@ -14,9 +14,12 @@ use proc_macro2::Span;
 use syn::spanned::Spanned;
 
 use super::{
-    cache::{ChildSpecError, MergeSpecCache, path_fingerprint},
+    cache::{ChildSpecError, MergeSpecCache},
     path_utils::{find_target_dir, resolve_manifest_relative},
     schema_merge::SchemaMergeGuard,
+    stamps::{
+        fingerprint_holds, note_fallback, path_fingerprint, recordable_as, recordable_fingerprint,
+    },
 };
 
 pub(super) fn display_merge_path(path: &syn::Path) -> String {
@@ -42,7 +45,9 @@ pub struct OpenApiWriteResult {
 /// What a stale cache of this invocation recorded about the files a
 /// regeneration writes: when the new spec hashes the same and a file still has
 /// the fingerprint recorded for it, the file already holds that spec (the
-/// trust model of a cache hit) and is neither compared nor rewritten.
+/// trust model of a cache hit, `stamps`) and is neither compared nor
+/// rewritten. A file whose fingerprint is unknown or changed is compared with
+/// the new content by the write itself.
 #[derive(Default)]
 pub(super) struct PreviousOutputs<'a> {
     pub(super) pretty_hash: Option<u64>,
@@ -53,6 +58,8 @@ pub(super) struct PreviousOutputs<'a> {
     /// (`docs_gzip::write_docs_gzip`).
     pub(super) gzip_key: Option<u64>,
     pub(super) gzip_fingerprint: Option<u64>,
+    /// Content hash of that bundle, carried over while it is intact.
+    pub(super) gzip_hash: Option<u64>,
     pub(super) output_fingerprints: Option<&'a HashMap<String, u64>>,
 }
 
@@ -65,6 +72,7 @@ impl<'a> PreviousOutputs<'a> {
             json_fingerprint: cache.spec_json_fingerprint,
             gzip_key: cache.docs_gzip_key,
             gzip_fingerprint: cache.docs_gzip_fingerprint,
+            gzip_hash: cache.docs_gzip_hash,
             output_fingerprints: Some(&cache.openapi_file_fingerprints),
         }
     }
@@ -80,7 +88,7 @@ impl<'a> PreviousOutputs<'a> {
         (previous_hash == Some(hash))
             .then_some(fingerprint)
             .flatten()
-            .filter(|fingerprint| path_fingerprint(path) == Some(*fingerprint))
+            .filter(|fingerprint| fingerprint_holds(path, Some(*fingerprint)))
     }
 }
 
@@ -126,13 +134,15 @@ pub(super) fn content_unchanged(path: &Path, content: impl AsRef<[u8]>) -> bool 
 }
 
 /// Atomically replace `path` with `content` (no-op when identical) and
-/// return its metadata fingerprint.
+/// return the metadata fingerprint a record may keep for it
+/// (`stamps::recordable_fingerprint`: unknown for a file just written, whose
+/// content hash then decides until a later hit finds it old enough).
 pub(super) fn write_if_changed(
     path: &Path,
     content: impl AsRef<[u8]>,
 ) -> std::io::Result<Option<u64>> {
     super::sidecar_write::write_atomic(path, content)?;
-    Ok(path_fingerprint(path))
+    Ok(recordable_fingerprint(path))
 }
 
 /// [`write_if_changed`] of a content-addressed sidecar whose stem is pruned
@@ -142,7 +152,7 @@ pub(super) fn write_sidecar_if_changed(
     content: impl AsRef<[u8]>,
 ) -> std::io::Result<Option<u64>> {
     super::sidecar_write::write_atomic_in_stem(path, content)?;
-    Ok(path_fingerprint(path))
+    Ok(recordable_fingerprint(path))
 }
 
 /// Whether the router serves the spec at runtime (docs pages or `spec_url`),
@@ -396,7 +406,9 @@ fn output_key(openapi_file_name: &str) -> (std::path::PathBuf, String) {
 
 /// The metadata fingerprint of every `openapi.json` output that holds exactly
 /// `pretty` right after a full generation wrote it (unchanged across the read
-/// that compares it, so a concurrent writer's file is never recorded as ours).
+/// that compares it, so a concurrent writer's file is never recorded as ours;
+/// none for an output modified within the racy window, `crate::trust`: a hit
+/// compares that one by content until it has aged).
 pub(super) fn openapi_output_fingerprints(
     openapi_file_names: &[String],
     pretty: Option<&str>,
@@ -409,8 +421,10 @@ pub(super) fn openapi_output_fingerprints(
         .filter_map(|name| {
             let (path, key) = output_key(name);
             let before = path_fingerprint(&path)?;
-            (content_unchanged(&path, pretty) && path_fingerprint(&path) == Some(before))
-                .then_some((key, before))
+            content_unchanged(&path, pretty)
+                .then(|| recordable_as(&path, before))
+                .flatten()
+                .map(|fingerprint| (key, fingerprint))
         })
         .collect()
 }
@@ -427,9 +441,7 @@ pub(super) fn openapi_outputs_intact(
     !openapi_file_names.is_empty()
         && openapi_file_names.iter().all(|name| {
             let (path, key) = output_key(name);
-            stored
-                .get(&key)
-                .is_some_and(|fingerprint| path_fingerprint(&path) == Some(*fingerprint))
+            fingerprint_holds(&path, stored.get(&key).copied())
         })
 }
 
@@ -577,11 +589,11 @@ pub(super) fn load_validated_sidecar_specs_for(
             let path = pretty_sidecar_path(tag, expected_hash);
             super::profile::bump(super::profile::Counter::FileRead);
             let content = std::fs::read_to_string(&path).ok()?;
-            let fingerprint_matches = spec_pretty_fingerprint.is_some_and(|fingerprint| {
-                super::cache::path_fingerprint(&path) == Some(fingerprint)
-            });
-            if !fingerprint_matches && super::cache::hash_str(&content) != expected_hash {
-                return None;
+            if !fingerprint_holds(&path, spec_pretty_fingerprint) {
+                note_fallback();
+                if super::cache::hash_str(&content) != expected_hash {
+                    return None;
+                }
             }
             Some(content)
         }

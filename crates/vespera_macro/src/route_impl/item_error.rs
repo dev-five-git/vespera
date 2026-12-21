@@ -30,16 +30,45 @@ impl syn::parse::Parse for HeadOnly {
 /// parse, whose verdict and diagnostics stay the reference: when the split
 /// parse succeeds, the full one parses the same head tokens and then finds
 /// exactly one `{ .. }` group after them.
+///
+/// The body's leading inner attributes join the head's (L6, see
+/// [`RouteFnHead`]): only a body that starts with `#!` is looked into.
 pub(super) fn parse_route_fn(item: &TokenStream) -> syn::Result<RouteFnHead> {
     let mut trees: Vec<TokenTree> = item.clone().into_iter().collect();
-    if matches!(trees.last(), Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace)
-    {
+    let body = match trees.last() {
+        Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => Some(body.stream()),
+        _ => None,
+    };
+    if let Some(body) = body {
         trees.pop();
-        if let Ok(HeadOnly(head)) = syn::parse2(trees.into_iter().collect()) {
+        if let Ok(HeadOnly(mut head)) = syn::parse2(trees.into_iter().collect())
+            && let Ok(inner) = inner_attributes(body)
+        {
+            head.attrs.extend(inner);
             return Ok(head);
         }
     }
     syn::parse2(item.clone())
+}
+
+/// The leading inner attributes of a fn body (`#![..]`, `//!` docs), none for
+/// a body that does not start with one. An attribute that does not parse is an
+/// error: the full parse then reports it.
+fn inner_attributes(body: TokenStream) -> syn::Result<Vec<syn::Attribute>> {
+    let mut start = body.clone().into_iter();
+    let inner = matches!(start.next(), Some(TokenTree::Punct(hash)) if hash.as_char() == '#')
+        && matches!(start.next(), Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+    if !inner {
+        return Ok(Vec::new());
+    }
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream| {
+            let attrs = input.call(syn::Attribute::parse_inner)?;
+            input.parse::<TokenStream>()?;
+            Ok(attrs)
+        },
+        body,
+    )
 }
 
 /// The error for an item `#[route]` cannot parse as a function.

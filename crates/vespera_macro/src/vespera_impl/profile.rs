@@ -33,9 +33,12 @@ pub(super) enum Counter {
     CronParse,
     /// An `is_file` probe of the cron module-tree walk.
     CronProbe,
+    /// A recorded file verified by its content hash (its metadata was not
+    /// trusted or no longer matched).
+    ContentVerify,
 }
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     "merge_resolve",
     "merge_parse",
     "spec_serialize",
@@ -47,6 +50,7 @@ const NAMES: [&str; 11] = [
     "entry_stat",
     "cron_parse",
     "cron_probe",
+    "content_verify",
 ];
 
 thread_local! {

@@ -14,30 +14,39 @@
 //! - the key: the identities and route files it classifies, the route folder,
 //!   the manifest and working directories, the cfg feature set and the macro
 //!   build ([`record_key`]);
-//! - every file it read with that file's fingerprint (mtime + size, a missing
-//!   file as missing), every directory listing it read, and every path it
-//!   canonicalized with the answer (the inputs `file_cache` recorded for it).
+//! - every file it read, with that file's fingerprint and content hash (a
+//!   missing file as missing), every directory listing it read, and every path
+//!   it canonicalized with the answer (the inputs `file_cache` recorded for
+//!   it, whether it read them itself or was served a value that had).
 //!
 //! A later expansion reuses the hash only when the key is equal and every input
-//! still reads the same: the same trust model as every other build cache here
-//! (a same-mtime, same-size edit is the documented limit). Anything else
-//! recomputes it and rewrites the record. An input `file_cache` cannot express
-//! as plain data leaves the hash unrecorded.
+//! still reads the same. A file is compared by its fingerprint while that can
+//! be trusted, by its content hash otherwise (`crate::trust`: a file modified
+//! within the racy window of the read, a fingerprint that changed without the
+//! content, `VESPERA_CACHE_VERIFY=content`); a record verified by content is
+//! rewritten with the fingerprints it can trust now. Anything else recomputes
+//! the hash and rewrites the record. An input `file_cache` cannot express as
+//! plain data leaves the hash unrecorded.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::metadata::StructMetadata;
 use crate::route_impl::StoredRouteInfo;
-use crate::schema_macro::file_cache::{self, FileFingerprint, PlainDep, profile};
+use crate::schema_macro::file_cache::{self, FileFingerprint, Parts, PlainDep, profile};
 
 use super::stable_hash::{StableHasher, feed_str};
 
 /// On-disk layout version of the record.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
-/// A file input: its path and fingerprint parts (`None`: missing).
-type FileInput = (PathBuf, Option<(u64, u32, u64)>);
+/// What the record keeps of a file that existed: its fingerprint parts when
+/// its metadata could be trusted (`None`: unknown, the hash decides) and its
+/// content hash (`None`: nothing to read, a directory).
+type FileStamp = (Option<Parts>, Option<u64>);
+
+/// A file input: its path and stamp (`None`: missing).
+type FileInput = (PathBuf, Option<FileStamp>);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
@@ -49,29 +58,85 @@ struct Record {
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
+/// How a record's inputs read now.
+#[derive(Debug, PartialEq, Eq)]
+enum Inputs {
+    /// Every one by its recorded metadata.
+    Unchanged,
+    /// Some only by their content: the stamps to record instead.
+    Verified(Vec<FileInput>),
+    /// One reads differently.
+    Changed,
+}
+
+/// The stamp to record for a file that reads `fingerprint` with content
+/// `hash`: its metadata only when it can be trusted.
+fn stamp(fingerprint: FileFingerprint, hash: Option<u64>, content_mode: bool) -> FileStamp {
+    let trusted = !content_mode && !fingerprint.racy(file_cache::read_floor());
+    (trusted.then(|| fingerprint.to_parts()).flatten(), hash)
+}
+
 impl Record {
     /// Whether every input still reads the same (read through the file
     /// cache, so the stats are shared with whatever this expansion reads
     /// later).
-    fn inputs_unchanged(&self) -> bool {
-        let files = self.files.iter().map(|(path, parts)| {
-            parts
-                .map(FileFingerprint::from_parts)
-                .map_or(Some(None), |fingerprint| fingerprint.map(Some))
-                .map(|fingerprint| PlainDep::File(path.clone(), fingerprint))
-        });
-        let dirs = self
+    fn inputs(&self) -> Inputs {
+        let content_mode = crate::trust::verify_content();
+        let mut verified = false;
+        let mut files = Vec::with_capacity(self.files.len());
+        for (path, recorded) in &self.files {
+            let current = file_cache::get_file_fingerprint(path);
+            let stamp = match (recorded, current) {
+                (None, None) => None,
+                (Some((parts, hash)), Some(current)) => {
+                    let by_metadata = !content_mode
+                        && parts.and_then(FileFingerprint::from_parts) == Some(current);
+                    if by_metadata {
+                        Some((*parts, *hash))
+                    } else if hash.is_some() && crate::trust::file_content_hash(path) == *hash {
+                        verified = true;
+                        Some(stamp(current, *hash, content_mode))
+                    } else {
+                        return Inputs::Changed;
+                    }
+                }
+                _ => return Inputs::Changed,
+            };
+            files.push((path.clone(), stamp));
+        }
+        let others: Vec<PlainDep> = self
             .dirs
             .iter()
-            .map(|(path, listing)| Some(PlainDep::Dir(path.clone(), *listing)));
-        let Some(deps) = files.chain(dirs).collect::<Option<Vec<PlainDep>>>() else {
-            return false;
-        };
-        file_cache::plain_still_valid(&deps)
-            && self
-                .canonical
-                .iter()
-                .all(|(path, canonical)| file_cache::canonicalize_cached(path) == *canonical)
+            .map(|(path, listing)| PlainDep::Dir(path.clone(), *listing))
+            .chain(
+                self.canonical
+                    .iter()
+                    .map(|(path, canonical)| PlainDep::Canonical(path.clone(), canonical.clone())),
+            )
+            .collect();
+        if !file_cache::plain_still_valid(&others) {
+            return Inputs::Changed;
+        }
+        // Rewritten only when a stamp differs (a file still racy keeps its
+        // unknown fingerprint: nothing to write).
+        if verified && files != self.files {
+            Inputs::Verified(files)
+        } else {
+            Inputs::Unchanged
+        }
+    }
+}
+
+/// Write `record` to `record_path` (best-effort: a failed write costs a
+/// recomputation). Atomic: the lib, bin and test builds of one package expand
+/// the same invocation in parallel, and two plain writes can interleave into a
+/// file that parses as neither.
+fn write_record(record_path: &Path, record: &Record) {
+    if let Ok(json) = serde_json::to_string(record) {
+        if let Some(parent) = record_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = super::sidecar_write::replace_record(record_path, json);
     }
 }
 
@@ -89,28 +154,21 @@ pub(super) fn storage_verdicts(
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
         .filter(|record| record.format == FORMAT && record.key == key);
-    if let Some(record) = &stored
-        && record.inputs_unchanged()
-    {
-        profile::bump(profile::Counter::PersistedHit);
-        return record.value;
+    if let Some(mut record) = stored {
+        let inputs = record.inputs();
+        if inputs != Inputs::Changed {
+            profile::bump(profile::Counter::PersistedHit);
+            if let Inputs::Verified(files) = inputs {
+                record.files = files;
+                write_record(record_path, &record);
+            }
+            return record.value;
+        }
     }
     profile::bump(profile::Counter::PersistedMiss);
-    let ((value, deps), canonical) = file_cache::with_canonical_log(|| {
-        file_cache::tracked(|| compute(schema_storage, route_storage, folder_path))
-    });
-    if let Some(record) = deps
-        .plain()
-        .and_then(|deps| record_of(key, value, &deps, canonical))
-        && let Ok(json) = serde_json::to_string(&record)
-    {
-        // Plain write: one build variant's file (its tag) has one writer at a
-        // time (cargo's build-directory lock), and a torn record does not parse,
-        // so it is recomputed. It is no `include_str!` input either.
-        if let Some(parent) = record_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(record_path, json);
+    let (value, deps) = file_cache::tracked(|| compute(schema_storage, route_storage, folder_path));
+    if let Some(record) = deps.plain().and_then(|deps| record_of(key, value, &deps)) {
+        write_record(record_path, &record);
     }
     value
 }
@@ -127,30 +185,30 @@ fn compute(
     hasher.finish()
 }
 
-/// The record of `value`, read off `deps` and `canonical`; `None` when a
-/// fingerprint has no plain form (an mtime before the epoch).
-fn record_of(
-    key: u64,
-    value: u64,
-    deps: &[PlainDep],
-    mut canonical: Vec<(PathBuf, Option<PathBuf>)>,
-) -> Option<Record> {
+/// The record of `value`, read off `deps`; `None` when a file that exists can
+/// be recorded neither by metadata nor by content (an unreadable file with a
+/// racy or pre-epoch mtime): nothing would ever verify it.
+fn record_of(key: u64, value: u64, deps: &[PlainDep]) -> Option<Record> {
+    let content_mode = crate::trust::verify_content();
     let mut files = Vec::new();
     let mut dirs = Vec::new();
+    let mut canonical = Vec::new();
     for dep in deps {
         match dep {
-            PlainDep::File(path, fingerprint) => {
-                let parts = match fingerprint {
-                    Some(fingerprint) => Some(fingerprint.to_parts()?),
-                    None => None,
-                };
-                files.push((path.clone(), parts));
+            PlainDep::File(path, None) => files.push((path.clone(), None)),
+            PlainDep::File(path, Some(fingerprint)) => {
+                // The content this expansion read under that fingerprint.
+                let hash = file_cache::content_hash(path);
+                let stamp = stamp(*fingerprint, hash, content_mode);
+                if stamp == (None, None) {
+                    return None;
+                }
+                files.push((path.clone(), Some(stamp)));
             }
             PlainDep::Dir(path, listing) => dirs.push((path.clone(), *listing)),
+            PlainDep::Canonical(path, answer) => canonical.push((path.clone(), answer.clone())),
         }
     }
-    canonical.sort();
-    canonical.dedup();
     Some(Record {
         format: FORMAT,
         key,

@@ -99,7 +99,7 @@ pub(super) fn is_other_binary_root(path: &Path, src_dir: &Path) -> bool {
         // Beside a library the package's main.rs is a root of its own; in a
         // binary build it is another binary's root unless it is the one built.
         ["main.rs"] => built.as_deref().map_or_else(
-            || src_dir.join("lib.rs").is_file(),
+            || file_cache::is_file(&src_dir.join("lib.rs")),
             |bin| !is_built_main(src_dir, path, bin),
         ),
         ["bin", file] => !is_built_entry(src_dir, path, file) && !root_declares_bin(src_dir),
@@ -172,7 +172,7 @@ fn root_declares_bin(src_dir: &Path) -> bool {
     ["lib.rs", "main.rs"]
         .iter()
         .map(|name| src_dir.join(name))
-        .find(|root| root.is_file())
+        .find(|root| file_cache::is_file(root))
         .and_then(|root| file_cache::get_file_content(&root))
         .and_then(|content| syn::parse_file(&content).ok())
         .is_some_and(|file| {

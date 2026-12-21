@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use vespera_core::schema::SecurityScheme;
 
 use crate::{
-    file_utils::{collect_files_with_mtimes, file_fingerprint},
+    file_utils::{collect_files_fingerprinted, metadata_fingerprint},
     metadata::{CollectedMetadata, StructMetadata},
     router_codegen::ProcessedVesperaInput,
 };
@@ -20,7 +20,7 @@ use super::stable_hash::{feed_opt_str, feed_str, feed_strs};
 /// Current cache format. Bump when the on-disk layout changes —
 /// old caches deserialize with `cache_format: 0` (serde default) and
 /// are treated as a miss.
-pub(super) const CACHE_FORMAT: u32 = 3;
+pub(super) const CACHE_FORMAT: u32 = 4;
 
 /// Cache for avoiding redundant route scanning and OpenAPI generation.
 /// Persisted to `target/vespera/routes-<tag>.cache` across builds (one
@@ -37,7 +37,7 @@ pub(super) const CACHE_FORMAT: u32 = 3;
 /// stores their content hashes.  Embedding them inline as JSON strings
 /// doubled the cache size via escaping and dominated warm-rebuild
 /// `read_cache` time.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct VesperaCache {
     /// On-disk layout version — see [`CACHE_FORMAT`].
     #[serde(default)]
@@ -52,8 +52,11 @@ pub(super) struct VesperaCache {
     /// [`compute_macro_dev_fingerprint`].
     #[serde(default)]
     pub(super) macro_dev_fingerprint: u64,
-    /// File path → combined mtime (ns) + size fingerprint (`file_utils::file_fingerprint`)
-    pub(super) file_fingerprints: HashMap<String, u64>,
+    /// Route file path → its stamp: the metadata fingerprint
+    /// (`file_utils::file_fingerprint`) while that could be trusted, and the
+    /// content hash that decides otherwise (see `stamps`, `crate::trust`).
+    #[serde(default)]
+    pub(super) files: HashMap<String, super::stamps::FileStamp>,
     /// Hash of SCHEMA_STORAGE contents
     pub(super) schema_hash: u64,
     /// Hash of OpenAPI config (title, version, servers, docs_url, etc.)
@@ -95,9 +98,14 @@ pub(super) struct VesperaCache {
     #[serde(default)]
     pub(super) docs_gzip_key: Option<u64>,
     /// Metadata fingerprint (mtime + len) of that bundle: a hit whose bundle
-    /// no longer carries it is a miss (the bundle is rebuilt).
+    /// carries neither it nor the content of [`Self::docs_gzip_hash`] is a
+    /// miss (the bundle is rebuilt).
     #[serde(default)]
     pub(super) docs_gzip_fingerprint: Option<u64>,
+    /// Content hash (`crate::trust::content_hash`) of that bundle, compared
+    /// when its fingerprint is unknown or no longer its own.
+    #[serde(default)]
+    pub(super) docs_gzip_hash: Option<u64>,
 }
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared
@@ -128,30 +136,42 @@ impl VesperaCache {
         self.cache_format == CACHE_FORMAT
             && self.macro_version == key.macro_version
             && self.macro_dev_fingerprint == key.macro_dev_fingerprint
-            && &self.file_fingerprints == key.file_fingerprints
             && self.schema_hash == key.schema_hash
             && self.config_hash == key.config_hash
+            // Last: a file whose metadata is not trusted is read and hashed.
+            && super::stamps::files_unchanged(key.file_fingerprints, &self.files)
+    }
+
+    /// This header as a hit that verified files by their content re-records
+    /// it: each route file with the fingerprint that can be trusted now
+    /// (its content hash is the recorded one, which the hit verified).
+    pub(super) fn restamped(&self, scanned: &HashMap<String, u64>) -> Self {
+        // Under `VESPERA_CACHE_VERIFY=content` no fingerprint stays recorded.
+        let keep = !crate::trust::verify_content();
+        let files = self
+            .files
+            .iter()
+            .map(|(file, (recorded, hash))| {
+                let fingerprint = scanned.get(file).and_then(|scanned| {
+                    if keep && *recorded == Some(*scanned) {
+                        *recorded
+                    } else {
+                        super::stamps::recordable_as(Path::new(file), *scanned)
+                    }
+                });
+                (file.clone(), (fingerprint, *hash))
+            })
+            .collect();
+        Self {
+            files,
+            ..self.clone()
+        }
     }
 }
 
-/// Cheap metadata fingerprint for sidecar files.
-///
-/// Delegates to the canonical [`file_fingerprint`] mixing shared with
-/// route-file and macro-source fingerprinting — see that function for the
-/// rationale behind the nanosecond resolution and the size term.
-///
-/// `None` when the file is missing OR its mtime is unavailable: a
-/// mtime-less fingerprint would compare file sizes alone, and
-/// [`sidecar_matches`] treats `None` as "unknown" and falls back to the
-/// content hash, which stays correct.
-pub(super) fn path_fingerprint(path: &Path) -> Option<u64> {
-    let meta = std::fs::metadata(path).ok()?;
-    meta.modified().ok()?;
-    Some(file_fingerprint(&meta))
-}
-
 /// Validate a sidecar by cheap metadata first, falling back to content hash when
-/// the metadata fingerprint changed.
+/// the metadata fingerprint is unknown (`stamps::recordable_fingerprint`) or
+/// changed.
 pub(super) fn sidecar_matches(
     path: &Path,
     expected_hash: Option<u64>,
@@ -160,9 +180,10 @@ pub(super) fn sidecar_matches(
     let Some(hash) = expected_hash else {
         return false;
     };
-    if expected_fingerprint.is_some_and(|fingerprint| path_fingerprint(path) == Some(fingerprint)) {
+    if super::stamps::fingerprint_holds(path, expected_fingerprint) {
         return true;
     }
+    super::stamps::note_fallback();
     super::profile::bump(super::profile::Counter::FileRead);
     std::fs::read_to_string(path).is_ok_and(|content| hash_str(&content) == hash)
 }
@@ -681,15 +702,18 @@ fn macro_src_dirs(macro_manifest_dir: &Path) -> [PathBuf; 2] {
 /// Fingerprints only Rust files below the supplied directory, taking the root
 /// explicitly so callers and tests share identical ordering and hashing.
 fn fingerprint_rs_directory(macro_src: &Path) -> u64 {
-    collect_files_with_mtimes(macro_src).map_or(0, hash_rs_fingerprints)
+    collect_files_fingerprinted(macro_src, metadata_fingerprint).map_or(0, hash_rs_fingerprints)
 }
 
 /// Order-independent fingerprint over the `.rs` entries of a completed scan.
 ///
-/// The fingerprint is the canonical mtime+size [`file_fingerprint`] the scan
-/// already computed, so a timestamp-preserving edit to macro source (git
-/// checkout, `cp -p`, build-cache restore) invalidates downstream route caches
-/// instead of silently serving a stale spec.
+/// The fingerprint is the mtime+size [`metadata_fingerprint`] the scan already
+/// computed, so a timestamp-preserving edit to macro source that changes a
+/// file's size (git checkout, `cp -p`, build-cache restore) invalidates
+/// downstream route caches instead of silently serving a stale spec. The
+/// change time is deliberately not part of it: no content hash backs this
+/// fingerprint, so an identical restore (a CI cache of a git checkout) would
+/// miss every cache for nothing.
 fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
     let mut entries: Vec<(String, u64)> = files
         .into_iter()
@@ -709,6 +733,25 @@ fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
 pub(super) struct FreshCache {
     pub(super) header: VesperaCache,
     pub(super) metadata: CollectedMetadata,
+    /// The file as read: a hit that re-records its header writes the
+    /// metadata text back ([`CacheText::rewrite`]).
+    pub(super) text: CacheText,
+}
+
+/// A cache file as read, and where its metadata text starts.
+pub(super) struct CacheText {
+    raw: String,
+    metadata_at: usize,
+}
+
+impl CacheText {
+    /// Replace the header `read` of the cache at `cache_path` with `header`,
+    /// keeping the metadata (no-op when they are equal).
+    pub(super) fn rewrite(&self, cache_path: &Path, read: &VesperaCache, header: &VesperaCache) {
+        if header != read {
+            write_cache(cache_path, header, &self.raw[self.metadata_at..]);
+        }
+    }
 }
 
 impl std::ops::Deref for FreshCache {
@@ -760,18 +803,29 @@ pub(super) fn read_cache_for(
     super::profile::bump(super::profile::Counter::FileRead);
     let content = std::fs::read_to_string(cache_path).map_err(|_| None)?;
     let (header, metadata) = split_cache(&content);
+    let metadata_at = content.len() - metadata.len();
     let header: VesperaCache = serde_json::from_str(header).map_err(|_| None)?;
     if !header.is_fresh(key) {
         return Err(Some(Box::new(header)));
     }
     match serde_json::from_str(metadata) {
-        Ok(metadata) => Ok(FreshCache { header, metadata }),
+        Ok(metadata) => Ok(FreshCache {
+            header,
+            metadata,
+            text: CacheText {
+                raw: content,
+                metadata_at,
+            },
+        }),
         Err(_) => Err(Some(Box::new(header))),
     }
 }
 
 /// Write cache to disk: `cache`'s header line, then `metadata_json`.
-/// Failures are silently ignored (cache is best-effort).
+/// Failures are silently ignored (cache is best-effort). Atomic (temp file +
+/// rename): the lib, bin and test builds of one package write the same file
+/// in parallel, and two plain writes can interleave into a header of one and
+/// the metadata of the other.
 pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json: &str) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -779,7 +833,7 @@ pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json
     super::profile::bump(super::profile::Counter::SpecSerialize);
     // An unserializable header leaves an empty first line: a miss next time.
     let header = serde_json::to_string(cache).unwrap_or_default();
-    let _ = std::fs::write(cache_path, format!("{header}\n{metadata_json}"));
+    let _ = super::sidecar_write::replace_record(cache_path, format!("{header}\n{metadata_json}"));
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ proc-macro = true
 # the path; the user's `vespera = { features = ["validation"] }` is what
 # actually pulls in the runtime crate. `regex-syntax` is pulled in only
     # here, to validate `#[schema(pattern = "...")]` literals at compile time.
-    validation = ["dep:regex-syntax"]
+    validation = ["dep:regex-syntax", "dep:regex"]
     # Compile-time validation of `#[vespera::cron("...")]` expressions with the
     # SAME parser the runtime scheduler uses (`vespera_core::cron`), so a
     # malformed cron string becomes a compile error. Enabled transitively by
@@ -50,6 +50,13 @@ serde_json = "1.0.157"
 # instead of a first-validation runtime panic. Optional: pulled in only by
 # the `validation` feature, which is what emits the pattern validator.
 regex-syntax = { version = "0.8.12", optional = true }
+# The engine the generated validator compiles a pattern with, to compile it at
+# expansion time too: a valid pattern over the compiled-size limit (such as
+# `^\w{1,2000}$`) is then a compile error instead of a panic on the first
+# request. The feature list is `vespera`'s own (keep the two in step): full
+# Unicode decides which patterns compile, and with the same features cargo
+# builds the crate once for the macro and the runtime of a native build.
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode", "perf-literal", "perf-onepass", "perf-backtrack", "perf-cache", "perf-inline"], optional = true }
 
 [dev-dependencies]
 # Inflates the compile-time gzip bundle in `vespera_impl::docs_gzip`'s tests.

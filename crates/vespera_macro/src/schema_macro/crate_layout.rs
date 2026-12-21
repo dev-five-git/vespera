@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 
 use super::file_cache;
 use lib_mod::lib_declares_mod;
+/// The call-site file, pinned while the compiler cannot be asked.
+mod call_site;
+#[cfg(test)]
+pub use call_site::test_call_site;
+pub use call_site::{CallSitePin, call_site_file, install_call_site, pin_call_site};
 /// The memoised `mod` declarations of the library root.
 mod lib_mod;
 pub(super) use crate::cargo_bins::path_key;
@@ -159,19 +164,6 @@ pub fn crate_layout() -> Option<CrateLayout> {
     Some(layout)
 }
 
-/// The file of the macro call site (`Span::call_site().local_file()`), read
-/// through one seam so unit tests can name a call site (`src/bin/` entries
-/// need one; a fallback span has no file).
-pub fn call_site_file() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        if let Some(file) = test_call_site::get() {
-            return Some(file);
-        }
-    }
-    file_cache::profile::local_file()
-}
-
 /// The layout for a crate in `manifest_dir` whose macro call site is
 /// `call_site` (`None`: the library / main binary layout).
 ///
@@ -254,7 +246,7 @@ fn compiler_root_layout(call_site: &Path) -> Option<CrateLayout> {
     let root = crate::env_access::compiler_args()
         .iter()
         .map(PathBuf::from)
-        .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && arg.is_file())?;
+        .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && file_cache::is_file(arg))?;
     let module_dir = root.parent()?.to_path_buf();
     relative_to(call_site, &module_dir)?;
     Some(CrateLayout {
@@ -302,7 +294,7 @@ fn root_file_named(dir: &Path, names: impl Iterator<Item = String>) -> Option<Pa
                 dir.join(name).join("main.rs"),
             ]
         })
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| file_cache::is_file(candidate))
 }
 
 /// The layout of a custom target whose root file is `root`, modules in the
@@ -338,37 +330,6 @@ fn relative_to(file: &Path, dir: &Path) -> Option<String> {
     }
     let skip = names.len().checked_sub(count)?;
     Some(names[skip..].join("/"))
-}
-
-/// Unit-test override of [`call_site_file`] (per thread; cleared on drop).
-#[cfg(test)]
-pub mod test_call_site {
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-
-    thread_local! {
-        static OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    }
-
-    /// Clears the override when dropped.
-    pub struct Guard;
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            OVERRIDE.with(|value| *value.borrow_mut() = None);
-        }
-    }
-
-    /// Makes [`super::call_site_file`] answer `file` on this thread.
-    pub fn set(file: PathBuf) -> Guard {
-        OVERRIDE.with(|value| *value.borrow_mut() = Some(file));
-        Guard
-    }
-
-    /// The override, when one is set.
-    pub(super) fn get() -> Option<PathBuf> {
-        OVERRIDE.with(|value| value.borrow().clone())
-    }
 }
 
 #[cfg(test)]

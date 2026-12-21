@@ -41,6 +41,10 @@ fn ui_diagnostics() {
     // reports `AssertValidate`'s `#[diagnostic::on_unimplemented]` message.
     #[cfg(feature = "validation")]
     t.compile_fail("tests/ui/validated_payload_without_validate.rs");
+    // A valid `pattern` the validator cannot compile (over the size limit the
+    // macro and the runtime share): rejected at expansion, the field named.
+    #[cfg(feature = "validation")]
+    t.compile_fail("tests/ui/schema_pattern_too_large.rs");
     // Without the (default-on) `multipart` feature, `#[derive(Multipart)]`
     // resolves to a stand-in derive whose `compile_error!` names the feature.
     #[cfg(not(feature = "multipart"))]

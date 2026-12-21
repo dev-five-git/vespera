@@ -27,7 +27,7 @@
 //! build loads ([`Reach::OpenOnly`]).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use syn::Item;
@@ -323,15 +323,12 @@ pub(super) struct PathDecl {
 /// the collector, the documented view): it is kept while none of the files
 /// it read changed (`file_cache::Tracked`, confirmed once per epoch).
 pub(super) fn path_declarations(src_dir: &Path) -> std::rc::Rc<Vec<PathDecl>> {
-    type Memo = HashMap<PathBuf, file_cache::Tracked<std::rc::Rc<Vec<PathDecl>>>>;
+    type Memo = file_cache::TrackedMemo<PathBuf, std::rc::Rc<Vec<PathDecl>>>;
     thread_local! {
-        static MEMO: RefCell<Memo> = RefCell::new(HashMap::new());
+        // Swept like every path-keyed cache (`file_cache::sweep`).
+        static MEMO: RefCell<Memo> = RefCell::new(Memo::new());
     }
-    if let Some(decls) = MEMO.with(|memo| {
-        memo.borrow_mut()
-            .get_mut(src_dir)
-            .and_then(file_cache::Tracked::get)
-    }) {
+    if let Some(decls) = MEMO.with(|memo| memo.borrow_mut().get(src_dir)) {
         return decls;
     }
     let entry = file_cache::Tracked::compute(|| std::rc::Rc::new(walk_path_declarations(src_dir)));

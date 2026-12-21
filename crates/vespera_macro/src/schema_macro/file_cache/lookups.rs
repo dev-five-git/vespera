@@ -153,19 +153,19 @@ impl LookupTable for FkTable {
 }
 
 /// The entry of `key` that may be served: its dependencies and value, when it
-/// was computed for `layout` (`Some` layout: any layout; `None`: an entry
-/// already validated this epoch).
+/// was resolved for `layout` and, with `this_epoch`, already validated in the
+/// current epoch.
 fn candidate<L: LookupTable>(
     key: (&str, &str),
-    layout: Option<&Option<CrateLayout>>,
+    layout: Option<&CrateLayout>,
+    this_epoch: bool,
 ) -> Option<(tracked::Deps, L::Value, bool)> {
     FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let (epoch, stable) = (cache.epoch, cache.sources_stable);
         let entry = L::entry(&mut cache, key)?;
-        let usable = layout.map_or(entry.last_epoch_validated == epoch, |layout| {
-            entry.layout == *layout
-        });
+        let usable =
+            entry.layout.as_ref() == layout && (!this_epoch || entry.last_epoch_validated == epoch);
         usable.then(|| (entry.deps.clone(), entry.value.clone(), stable))
     })
 }
@@ -173,18 +173,22 @@ fn candidate<L: LookupTable>(
 /// Probe `key` (inside the caller's tracked frame, so a served entry's inputs
 /// and the probe's own reads reach the enclosing computation).
 ///
-/// * Validated this epoch → served as is.
+/// * Validated this epoch for the current layout → served as is. The layout
+///   is compared here too (L5, against the memoised `crate_layout`, no file is
+///   probed): an entry resolved for another target's layout in the same epoch
+///   is never served, whatever made the call site differ.
 /// * Otherwise, computed for the current layout and its inputs still read the
 ///   same → re-stamped and served. Under rustc ([`super::sources_stable`])
 ///   inputs cannot change: the layout match alone serves it (F5).
 fn probe<L: LookupTable>(key: (&str, &str)) -> Probe<L::Value> {
-    if let Some((deps, value, _)) = candidate::<L>(key, None) {
+    let memoised = crate::schema_macro::crate_layout::crate_layout();
+    if let Some((deps, value, _)) = candidate::<L>(key, memoised.as_ref(), true) {
         tracked::replay(&deps);
         return Probe::Hit(value);
     }
     // The layout first (no borrow held, R94-SMF-H1).
     let layout = probe_layout();
-    if let Some((deps, value, stable)) = candidate::<L>(key, Some(&layout))
+    if let Some((deps, value, stable)) = candidate::<L>(key, layout.as_ref(), false)
         && (stable || deps.still_valid())
     {
         FILE_CACHE.with(|cache| {
@@ -369,6 +373,43 @@ mod tests {
                     .is_none()
             );
         });
+    }
+
+    /// L5: within one epoch an entry is served only for the crate layout it
+    /// was resolved for. The same path asked from another target's call site
+    /// (here: the library, then an integration test) resolves again, in that
+    /// target's tree.
+    #[test]
+    fn same_epoch_lookups_never_cross_layouts() {
+        let temp = TempDir::new().unwrap();
+        for (file, content) in [
+            ("src/lib.rs", "pub mod models;"),
+            ("src/models.rs", "pub struct X { pub from_src: i32 }"),
+            ("tests/api.rs", "mod models;"),
+            ("tests/models.rs", "pub struct X { pub from_tests: i32 }"),
+        ] {
+            let path = temp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let _env_guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+        let _name = crate::env_access::test_env::set_var("CARGO_CRATE_NAME", "api");
+        bump_epoch();
+        let definition = || {
+            get_struct_from_schema_path("crate::models::X")
+                .expect("resolves")
+                .definition
+                .clone()
+        };
+        assert!(definition().contains("from_src"));
+        {
+            let _site = test_call_site::set(temp.path().join("tests/api.rs"));
+            assert!(
+                definition().contains("from_tests"),
+                "the test target's tree"
+            );
+        }
+        assert!(definition().contains("from_src"), "and back");
     }
 
     /// Unchanged sources: the struct and FK lookups resolve (the fixture's FK

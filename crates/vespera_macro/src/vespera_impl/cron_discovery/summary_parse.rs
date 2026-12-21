@@ -6,8 +6,10 @@
 //! model file (`#[derive(Schema)]` structs). Here a `struct`, `enum`, `trait`
 //! or `impl` item is skipped as tokens after its attributes and visibility, a
 //! top-level function keeps its signature with its body skipped (the
-//! `file_cache::shallow` trick), an inline `mod` is parsed the same way
-//! recursively, and every other item is parsed in full by `syn`.
+//! `file_cache::shallow` trick, the body's leading inner attributes joined to
+//! the item's like `syn::ItemFn` keeps them: a `#![cfg(..)]` there gates the
+//! job), an inline `mod` is parsed the same way recursively, and every other
+//! item is parsed in full by `syn`.
 //!
 //! A skipped item ends at its first top-level `;` or `{ .. }` group. A brace
 //! group can also sit inside a generic argument list (`impl Foo<{ N }> for
@@ -84,6 +86,8 @@ fn shape(input: ParseStream<'_>) -> Shape {
         let sig: syn::Signature = fork.parse()?;
         let body;
         let brace_token = syn::braced!(body in fork);
+        let mut attrs = attrs;
+        attrs.extend(body.call(syn::Attribute::parse_inner)?);
         body.parse::<proc_macro2::TokenStream>()?;
         Ok::<_, syn::Error>(syn::ItemFn {
             attrs,
@@ -212,6 +216,11 @@ mod tests {
     #[case::inline_mod_summarised(
         "mod a { #![cfg(test)] struct S { x: u8 } use super::*; fn f() { g() } }",
         &["mod a { # ! [cfg (test)] use super :: * ; fn f () { } }"]
+    )]
+    // L6: the body's leading inner attributes are the item's (as in `syn`).
+    #[case::fn_inner_attributes(
+        "#[job(\"* * * * * *\")] pub async fn tick() { #![cfg(feature = \"x\")] body(); }",
+        &["# [job (\"* * * * * *\")] pub async fn tick () { # ! [cfg (feature = \"x\")] }"]
     )]
     fn keeps_what_the_walk_reads(#[case] source: &str, #[case] expected: &[&str]) {
         assert_eq!(kept(source), expected);
