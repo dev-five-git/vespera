@@ -7,7 +7,7 @@ plugins {
     // JAR — no separate artifact. kotlin-stdlib / kotlinx-coroutines are
     // compileOnly (gradle.properties: kotlin.stdlib.default.dependency=false),
     // so the POM stays empty and Java users never load a Kotlin class.
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     jacoco
     id("com.vanniktech.maven.publish") version "0.37.0"
     // CycloneDX SBOM of the published JAR (see "SBOM" at the end of this file).
@@ -101,7 +101,7 @@ val springdocSwaggerCore3Version = "3.3.0"
 val springdoc3Version = "2.10.2"
 // Kotlin extensions: compiled against these, provided by the Kotlin app.
 // kotlinx-coroutines >= 1.7 carries `kotlinx.coroutines.future.await` in core.
-val kotlinVersion = "2.4.21"
+val kotlinVersion = "2.5.0"
 val coroutinesVersion = "1.11.0"
 
 dependencies {
