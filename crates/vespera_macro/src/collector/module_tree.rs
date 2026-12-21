@@ -24,7 +24,10 @@
 //! reach further than the folder's own: those are call paths from the crate
 //! root, not from the folder module ([`ModuleTable::crate_rooted`]). A crate
 //! whose route files are all loaded by the folder's declarers never pays for
-//! that second walk.
+//! that second walk, which reads every module file the crate root reaches. It
+//! is the walk of the crate the folder is in: a folder outside the crate being
+//! compiled has no root to be loaded from (the route folder of `vespera!` is
+//! always `<manifest dir>/src/<dir>`, see `route_dir`).
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -125,7 +128,10 @@ impl ModuleTable {
                     loaded.map_or(0, |(depth, _)| depth) < segments.len()
                 })
         });
-        if unloaded && let Some(layout) = crate::schema_macro::crate_layout::crate_layout() {
+        if unloaded
+            && in_the_crate(folder_path)
+            && let Some(layout) = crate::schema_macro::crate_layout::crate_layout()
+        {
             table.from_root = chains_from_root(&fold_dots(folder_path), &layout);
         }
         table
@@ -292,6 +298,13 @@ fn files_key(files: &[&Path]) -> u64 {
     let mut hasher = DefaultHasher::new();
     files.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Whether `folder` lies in the crate being compiled (below its manifest
+/// directory): only then can the crate root load one of its files.
+fn in_the_crate(folder: &Path) -> bool {
+    crate::schema_macro::file_cache::get_manifest_dir()
+        .is_some_and(|manifest| fold_dots(folder).starts_with(fold_dots(Path::new(&manifest))))
 }
 
 /// The chains from the crate root of `layout` to the route files of `folder`

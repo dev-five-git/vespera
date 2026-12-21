@@ -236,3 +236,21 @@ fn a_crate_without_a_root_keeps_the_folder_relative_path() {
     file_cache::bump_epoch();
     assert!(table(&dir, &["admin.rs"]).from_root.is_empty());
 }
+
+/// The walk belongs to the crate the folder is in: a folder outside the crate
+/// being compiled is not looked for in that crate's module tree (which would
+/// read every module file of an unrelated crate to find nothing).
+#[test]
+fn a_folder_outside_the_crate_is_not_walked_from_its_root() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = outside.path().join("routes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("admin.rs");
+    std::fs::write(&file, "").unwrap();
+    // The crate root does load the file: only the folder's place decides.
+    let root = format!("#[path = {:?}] mod admin;", file.display().to_string());
+    let (_dir, _manifest) = krate(&[("src/lib.rs", &root)]);
+    let table = ModuleTable::for_files(&folder, &[file.as_path()]);
+    assert!(table.from_root.is_empty());
+    assert!(!table.crate_rooted(&segs(&["admin"])));
+}
