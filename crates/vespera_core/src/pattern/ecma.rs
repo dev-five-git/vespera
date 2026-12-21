@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn ecma_space_is_spelled_with_escapes_only() {
         let ecma = ecma_pattern(r"\s\S");
-        assert_eq!(ecma, format!("[{space}][^{space}]", space = SPACE));
+        assert_eq!(ecma, format!("[{SPACE}][^{SPACE}]"));
         assert!(!ecma.contains(' '), "a literal space is ignored under (?x)");
     }
 
