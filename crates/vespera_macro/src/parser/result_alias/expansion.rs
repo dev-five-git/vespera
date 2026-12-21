@@ -5,6 +5,7 @@ use proc_macro2::Span;
 use syn::visit_mut::VisitMut;
 
 use super::imports::local_glob_supplies_result;
+use super::inline_modules::module_items;
 use super::names::AliasNames;
 use super::{
     DefinitionKey, FileRef, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
@@ -12,6 +13,7 @@ use super::{
     import_kind, is_external_path, source_key,
 };
 use crate::{
+    collector::test_scope::attrs_test_only,
     parser::schema::{
         const_argument_exprs, is_builtin_openapi_type, substitute_const_type, substitute_type,
     },
@@ -201,12 +203,29 @@ fn response_positions(ident: &syn::Ident, count: usize, body: bool) -> (Vec<usiz
 /// [`MAX_ALIAS_DEPTH`], and an alias that is already being expanded is not
 /// applied again, so a cyclic alias cannot recurse forever.
 ///
+/// `module` is the inline module the handler is declared in (its path from the
+/// outermost module; `None` or empty: the top level), known from the handler's
+/// position. Without it the handler is found by name, and the first same-named
+/// fn wins when two modules declare one (see [`handler_module`]).
+///
 /// Returns `true` when the return type changed.
 pub fn expand_return_type_alias(
     sig: &mut syn::Signature,
     same_path: Option<&Path>,
     same_file: Option<&syn::File>,
     src_dir: Option<&Path>,
+) -> bool {
+    expand_return_type_alias_in(sig, same_path, same_file, src_dir, None)
+}
+
+/// [`expand_return_type_alias`] for a handler declared in `module` (`None`:
+/// the file root).
+pub fn expand_return_type_alias_in(
+    sig: &mut syn::Signature,
+    same_path: Option<&Path>,
+    same_file: Option<&syn::File>,
+    src_dir: Option<&Path>,
+    module: Option<&[String]>,
 ) -> bool {
     let handler = ident_text(&sig.ident);
     // The handler's own type parameters name the parameter, not an alias, even
@@ -227,7 +246,7 @@ pub fn expand_return_type_alias(
     let before = quote::quote!(#ty).to_string();
     let handler_scope = same_file.map(|file| {
         NextScope::Ready(Scope {
-            module: fn_module(&file.items, &handler).unwrap_or_default(),
+            module: handler_module(&file.items, &handler, module),
             file: FileRef::Borrowed(file),
             path: same_path.map(source_key),
         })
@@ -237,6 +256,24 @@ pub fn expand_return_type_alias(
     expand_position(ty, handler_scope.as_ref(), src_dir, &names, 0, &[], false);
     rename_idents(ty, &placeholders, &params);
     quote::quote!(#ty).to_string() != before
+}
+
+/// The inline module the handler `handler` is declared in: `at` when that
+/// module declares a non-test fn of that name, else the module [`fn_module`]
+/// finds by name.
+fn handler_module(items: &[syn::Item], handler: &str, at: Option<&[String]>) -> Vec<String> {
+    at.filter(|path| {
+        module_items(items, path).is_some_and(|inner| {
+            inner.iter().any(|item| {
+                matches!(item, syn::Item::Fn(function)
+                    if !attrs_test_only(&function.attrs) && ident_is(&function.sig.ident, handler))
+            })
+        })
+    })
+    .map_or_else(
+        || fn_module(items, handler).unwrap_or_default(),
+        <[String]>::to_vec,
+    )
 }
 
 /// Renames the bare type paths `from[i]` (one segment, no arguments) in `ty`

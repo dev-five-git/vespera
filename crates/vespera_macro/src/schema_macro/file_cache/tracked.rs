@@ -26,6 +26,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::FileFingerprint;
 use super::profile::{self, Counter};
@@ -34,8 +35,11 @@ use super::profile::{self, Counter};
 /// a cached value's inputs into an enclosing computation copies no path.
 #[derive(Clone)]
 enum Dep {
-    /// A file's fingerprint (`None`: the file did not exist / was unreadable).
-    File(Rc<Path>, Option<FileFingerprint>),
+    /// A file's fingerprint (`None`: the file did not exist / was unreadable),
+    /// and the text the computation read under it when that fingerprint is
+    /// racy (see `contents`): such an input is valid while the file still reads
+    /// that text, not merely while its metadata matches.
+    File(Rc<Path>, Option<FileFingerprint>, Option<Arc<String>>),
     /// A directory's `.rs` listing fingerprint (see `ensure_file_list`).
     Dir(Rc<Path>, u64),
     /// The inputs of a [`tracked_group`] computation, as one shared input.
@@ -71,6 +75,9 @@ fn checked_once(checked: &Cell<(u64, bool)>, check: impl FnOnce() -> bool) -> bo
 struct Cutoff {
     path: Rc<Path>,
     type_id: std::any::TypeId,
+    /// The compute function's identity: two functions deriving different
+    /// values from one file are different inputs, even for one value type.
+    compute: usize,
     check: Box<dyn Fn() -> bool>,
     checked: Cell<(u64, bool)>,
 }
@@ -95,10 +102,10 @@ impl Dep {
     /// identity.
     fn key(&self) -> (u8, &Path, usize, Option<std::any::TypeId>) {
         match self {
-            Self::File(path, _) => (0, path, 0, None),
+            Self::File(path, _, _) => (0, path, 0, None),
             Self::Dir(path, _) => (1, path, 0, None),
             Self::Group(group) => (2, Path::new(""), Rc::as_ptr(group) as usize, None),
-            Self::Cutoff(cutoff) => (3, &cutoff.path, 0, Some(cutoff.type_id)),
+            Self::Cutoff(cutoff) => (3, &cutoff.path, cutoff.compute, Some(cutoff.type_id)),
             Self::Canonical(path, _) => (4, path, 0, None),
         }
     }
@@ -126,12 +133,14 @@ impl Deps {
 
     /// The inputs as plain, `Send` data (another thread, or a later process,
     /// can revalidate them with [`plain_still_valid`]); `None` when one is a
-    /// group or a cut-off, which only this thread can check.
+    /// group or a cut-off, which only this thread can check. A racy file's text
+    /// is not part of the plain form (its fingerprint is): a holder of the plain
+    /// form must judge that file itself ([`Self::plain_shareable`] does).
     pub fn plain(&self) -> Option<Vec<PlainDep>> {
         self.0
             .iter()
             .map(|dep| match dep {
-                Dep::File(path, fingerprint) => {
+                Dep::File(path, fingerprint, _) => {
                     Some(PlainDep::File(path.to_path_buf(), *fingerprint))
                 }
                 Dep::Dir(path, fingerprint) => {
@@ -146,12 +155,27 @@ impl Deps {
             .collect()
     }
 
+    /// [`Self::plain`] for a value shared process-wide: `None` also when a file
+    /// input is racy. Its fingerprint alone cannot vouch for the text read, and
+    /// the shared form does not carry that text, so the value is recomputed
+    /// instead of served on a metadata match.
+    pub fn plain_shareable(&self) -> Option<Vec<PlainDep>> {
+        let racy = self
+            .0
+            .iter()
+            .any(|dep| matches!(dep, Dep::File(_, _, Some(_))));
+        (!racy).then(|| self.plain()).flatten()
+    }
+
     /// Whether every recorded input still reads the same. A file or listing
     /// is re-read through the cache (recording it in an enclosing
     /// computation); a group is recorded as itself.
     pub fn still_valid(&self) -> bool {
         self.0.iter().all(|dep| match dep {
-            Dep::File(path, fingerprint) => super::get_file_fingerprint(path) == *fingerprint,
+            Dep::File(path, fingerprint, read) => {
+                super::get_file_fingerprint(path) == *fingerprint
+                    && text_unchanged(path, read.as_ref())
+            }
             Dep::Dir(path, fingerprint) => super::dir_fingerprint(path) == *fingerprint,
             Dep::Group(group) => {
                 let valid = group.still_valid();
@@ -182,6 +206,15 @@ pub enum PlainDep {
     Canonical(std::path::PathBuf, Option<std::path::PathBuf>),
 }
 
+/// Whether the file at `path` still reads `read`, the text a racy input was read
+/// as (`None`: no text was recorded, the fingerprint decided). Read through the
+/// file cache, which re-reads a racy entry once per epoch.
+fn text_unchanged(path: &Path, read: Option<&Arc<String>>) -> bool {
+    read.is_none_or(|read| {
+        super::get_file_content(path).is_some_and(|now| Arc::ptr_eq(&now, read) || *now == **read)
+    })
+}
+
 /// Whether every input of `deps` still reads the same on this thread. Each is
 /// read through the file cache, so an enclosing [`tracked`] computation
 /// records it as if it had read it itself.
@@ -193,10 +226,21 @@ pub fn plain_still_valid(deps: &[PlainDep]) -> bool {
     })
 }
 
-/// Sort and keep the first input of each key.
+/// Sort and keep one input of each key. A file read twice keeps the text of
+/// either read, so a racy input is still checked against the text it had.
 fn normalize(deps: &mut Vec<Dep>) {
     deps.sort_by(|a, b| a.key().cmp(&b.key()));
-    deps.dedup_by(|a, b| a.key() == b.key());
+    deps.dedup_by(|later, kept| {
+        if later.key() != kept.key() {
+            return false;
+        }
+        if let (Dep::File(_, _, kept_text), Dep::File(_, _, later_text)) = (kept, later)
+            && kept_text.is_none()
+        {
+            kept_text.clone_from(later_text);
+        }
+        true
+    });
 }
 
 thread_local! {
@@ -217,7 +261,26 @@ fn record_with(make: impl FnOnce() -> Dep) {
 
 /// Record a file fingerprint the cache served (no-op outside [`tracked`]).
 pub(super) fn record_file(path: &Path, fingerprint: Option<FileFingerprint>) {
-    record_with(|| Dep::File(Rc::from(path), fingerprint));
+    record_with(|| Dep::File(Rc::from(path), fingerprint, None));
+}
+
+/// Record the text the innermost computation read `path` as, for the file
+/// input the cache recorded last (the racy case: see [`Dep::File`]). A no-op
+/// outside [`tracked`] or when no input of `path` was recorded there.
+pub(super) fn attach_content(path: &Path, content: &Arc<String>) {
+    FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        let recorded = frame
+            .iter_mut()
+            .rev()
+            .find(|dep| matches!(dep, Dep::File(recorded, _, _) if **recorded == *path));
+        if let Some(Dep::File(_, _, text)) = recorded {
+            *text = Some(Arc::clone(content));
+        }
+    });
 }
 
 /// Record a directory listing the cache served (no-op outside [`tracked`]).
@@ -238,12 +301,14 @@ pub(super) fn record_canonical(path: &Path, canonical: Option<&Path>) {
 pub(super) fn record_cutoff(
     path: &Path,
     type_id: std::any::TypeId,
+    compute: usize,
     check: impl FnOnce() -> Box<dyn Fn() -> bool>,
 ) {
     record_with(|| {
         Dep::Cutoff(Rc::new(Cutoff {
             path: Rc::from(path),
             type_id,
+            compute,
             check: check(),
             checked: Cell::new((super::current_epoch(), true)),
         }))
@@ -531,6 +596,67 @@ mod tests {
         assert!(!plain_still_valid(&plain));
         assert!(!outer.still_valid());
         assert_eq!(memo.get(), None, "the path now has a canonical form");
+    }
+
+    /// A racy file input (its mtime inside the racy window) is valid while the
+    /// file still reads the text the computation saw: a same-length rewrite
+    /// with the mtime restored, invisible to the fingerprint, invalidates it,
+    /// and such a value is not shared (its plain form is `None`).
+    #[test]
+    fn racy_inputs_are_checked_by_text() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+        crate::trust::test_support::make_racy(&path);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        super::super::bump_epoch();
+        let (len, deps) = tracked(|| super::super::get_file_content(&path).map(|c| c.len()));
+        assert_eq!(len, Some(9));
+        assert!(
+            deps.plain_shareable().is_none(),
+            "a racy text is not shared"
+        );
+        assert!(
+            deps.plain().is_some(),
+            "the record form keeps the fingerprint"
+        );
+        assert!(deps.still_valid());
+
+        std::fs::write(&path, "fn b() {}").unwrap();
+        crate::trust::test_support::set_mtime(&path, modified);
+        super::super::bump_epoch();
+        assert!(!deps.still_valid(), "the text changed under the same stat");
+    }
+
+    /// Attaching the text of a file the computation recorded no input for is a
+    /// no-op: nothing is recorded, nothing is refreshed.
+    #[test]
+    fn attach_content_without_a_recorded_input_records_nothing() {
+        let content = Arc::new(String::from("fn a() {}"));
+        let ((), deps) = tracked(|| attach_content(Path::new("nowhere.rs"), &content));
+        assert_eq!(deps.count(), 0);
+    }
+
+    /// A computation that reads a racy file, then again in a later epoch (the
+    /// racy entry is no longer confirmed, so the file is read again), records
+    /// the text of each read: the second read refreshes the `Dep::File` the
+    /// first one recorded, and the computation is still valid against it.
+    #[test]
+    fn racy_text_is_refreshed_by_a_read_in_a_later_epoch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+        crate::trust::test_support::make_racy(&path);
+        super::super::bump_epoch();
+        let ((first, second), deps) = tracked(|| {
+            let first = super::super::get_file_content(&path).map(|c| c.len());
+            super::super::bump_epoch();
+            let second = super::super::get_file_content(&path).map(|c| c.len());
+            (first, second)
+        });
+        assert_eq!((first, second), (Some(9), Some(9)));
+        assert!(deps.plain_shareable().is_none(), "a racy text is not shared");
+        assert!(deps.still_valid());
     }
 
     #[test]

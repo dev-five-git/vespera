@@ -3615,7 +3615,6 @@ dependencies = [
  "prettyplease",
  "proc-macro2",
  "quote",
- "regex-syntax",
  "rstest",
  "serde",
  "serde_json",

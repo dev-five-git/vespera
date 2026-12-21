@@ -70,7 +70,7 @@ pub(in crate::schema_assertions) fn inherited_names(site: DeriveSite) -> Inherit
 }
 
 fn call_site_inherited(site: &DeriveSite) -> Vec<InheritedName> {
-    let file = proc_macro2::Span::call_site().local_file();
+    let file = crate::schema_macro::crate_layout::call_site_file();
     let collector = memoized_collector(file.as_deref());
     let scopes = collector.scopes_of(site).unwrap_or_default();
     collector

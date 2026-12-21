@@ -17,8 +17,9 @@
 //! and a `Plain` one `Other` in every build where the derive exists, or rustc
 //! rejects the case. A `Refused` case that rustc accepts with one meaning in every
 //! build is an over-refusal. An `Asserted` case that rustc accepts as `Serde` fails
-//! to compile (loud, counted as an over-refusal). Disagreements are minimised by
-//! greedy node deletion, one rustc batch per round.
+//! to compile (loud, counted as an over-refusal). Silent disagreements are minimised
+//! by greedy node deletion, one rustc batch per round; over-refusals are printed as
+//! generated (minimising them only costs time, they never fail the run).
 //!
 //! Runtime: `VESPERA_ORACLE_CASES` (default [`DEFAULT_CASES`]), `VESPERA_ORACLE_SEED`
 //! (decimal), `VESPERA_ORACLE_SKIP=1` (skip; without it a missing rustc
@@ -56,8 +57,10 @@ use crate::schema_assertions::{
 use generate::{Case, CaseLines, Rng};
 use rustc::{ErrorAt, Fakes};
 
-/// The cases of a default run (about 20 s on a laptop-class machine).
-const DEFAULT_CASES: u64 = 2500;
+/// The cases of a default run. Each case costs about 0.1 s of rustc time on the
+/// measured Windows host (2500 cases took 258-276 s there, which overran the CI
+/// budget), so the default is 500 (about 50 s); `VESPERA_ORACLE_CASES` runs more.
+const DEFAULT_CASES: u64 = 500;
 /// The seed of a default run.
 const DEFAULT_SEED: u64 = 0x5EED_0A1E;
 /// Cases per rustc batch.
@@ -492,6 +495,32 @@ struct Outcome {
     over_refusals: Vec<Disagreement>,
 }
 
+/// The case a finding reports: a silent disagreement is minimised (`minimise`
+/// runs rustc once per node deletion), an over-refusal is reported as generated.
+fn reported<C: Clone, R: Clone>(
+    is_silent: bool,
+    case: &C,
+    case_report: &R,
+    minimise: impl FnOnce() -> Result<(C, R), String>,
+) -> Result<(C, R), String> {
+    if is_silent {
+        minimise()
+    } else {
+        Ok((case.clone(), case_report.clone()))
+    }
+}
+
+/// [`reported`] of one finding, minimised through `oracle` when it is silent.
+fn reported_case(
+    oracle: &Oracle,
+    key: &str,
+    is_silent: bool,
+    case: &Case,
+    case_report: &CaseReport,
+) -> Result<(Case, CaseReport), String> {
+    reported(is_silent, case, case_report, || minimise(oracle, case, key))
+}
+
 fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
     let rustc = std::env::var_os("RUSTC").unwrap_or(OsString::from("rustc"));
     let nanos = SystemTime::now()
@@ -526,8 +555,11 @@ fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
     let mut over_refusals: Vec<Disagreement> = Vec::new();
     for (key, seen) in &representatives {
         let is_silent = findings_silent(key);
-        for (case, _) in seen.iter().take(if is_silent { PER_KEY } else { 3 }) {
-            let (minimal, report) = minimise(&oracle, case, key)?;
+        for (case, case_report) in seen.iter().take(if is_silent { PER_KEY } else { 3 }) {
+            // Only a silent disagreement fails the run, so only it is minimised
+            // (one rustc round per node deletion, several per representative). An
+            // over-refusal is printed as generated: the agreement check is the same.
+            let (minimal, report) = reported_case(&oracle, key, is_silent, case, case_report)?;
             let source = generate::render_case(&minimal, 0, true).join("\n");
             let found = Disagreement {
                 key: key.clone(),
@@ -649,4 +681,23 @@ fn both_renderings_of_a_batch_share_their_lines() {
                 .contains("derive(Schema)")
         );
     }
+}
+
+/// A silent disagreement is the one case minimised; an over-refusal keeps the
+/// case it was generated as, and the minimiser is never asked for it.
+#[test]
+fn only_a_silent_disagreement_is_minimised() {
+    use std::cell::Cell;
+    let asked = Cell::new(false);
+    let minimised = reported(true, &"generated", &1, || {
+        asked.set(true);
+        Ok(("minimal", 2))
+    });
+    assert_eq!(minimised, Ok(("minimal", 2)));
+    assert!(asked.get());
+
+    asked.set(false);
+    let kept = reported(false, &"generated", &1, || panic!("minimised"));
+    assert_eq!(kept, Ok(("generated", 1)));
+    assert!(!asked.get());
 }

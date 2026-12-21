@@ -16,12 +16,15 @@
 //! (bounded by [`MAX_ITEMS`]) and shared by its later conversions. A parse is
 //! a function of the definition text alone, so a kept entry is never stale.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// Entries a kept memo holds before it starts over.
 const MAX_ITEMS: usize = 1024;
 
-type Memo = HashMap<Box<str>, Option<syn::Item>>;
+/// The memo shares each parse: a hit is a reference-count bump, not a deep
+/// copy of the syntax tree (flatten classification reads the same item
+/// several times per member).
+type Memo = HashMap<Box<str>, Option<Rc<syn::Item>>>;
 
 thread_local! {
     static ITEMS: RefCell<Option<Memo>> = const { RefCell::new(None) };
@@ -66,8 +69,9 @@ pub(super) fn with_item_memo<T>(convert: impl FnOnce() -> T) -> T {
 }
 
 /// `syn::parse_str::<syn::Item>(definition)`, through the memo when one is
-/// installed (see the module docs).
-pub(super) fn parse_item(definition: &str) -> Option<syn::Item> {
+/// installed (see the module docs). The result is shared with the memo: read
+/// it through `&*`, do not expect to own it.
+pub(super) fn parse_item(definition: &str) -> Option<Rc<syn::Item>> {
     let hit = ITEMS.with(|items| {
         items
             .borrow()
@@ -76,10 +80,10 @@ pub(super) fn parse_item(definition: &str) -> Option<syn::Item> {
     });
     match hit {
         // No memo installed, or a miss: parse.
-        None => syn::parse_str::<syn::Item>(definition).ok(),
+        None => syn::parse_str::<syn::Item>(definition).ok().map(Rc::new),
         Some(Some(parsed)) => parsed,
         Some(None) => {
-            let parsed = syn::parse_str::<syn::Item>(definition).ok();
+            let parsed = syn::parse_str::<syn::Item>(definition).ok().map(Rc::new);
             // (The memo found above is still installed: parsing cannot drop it.)
             ITEMS.with(|items| {
                 items.borrow_mut().as_mut().map(|memo| {

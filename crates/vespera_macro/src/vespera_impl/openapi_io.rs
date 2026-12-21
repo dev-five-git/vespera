@@ -17,9 +17,7 @@ use super::{
     cache::{ChildSpecError, MergeSpecCache},
     path_utils::{find_target_dir, resolve_manifest_relative},
     schema_merge::SchemaMergeGuard,
-    stamps::{
-        fingerprint_holds, note_fallback, path_fingerprint, recordable_as, recordable_fingerprint,
-    },
+    stamps::{fingerprint_holds, note_fallback, path_fingerprint, recordable_fingerprint},
 };
 
 pub(super) fn display_merge_path(path: &syn::Path) -> String {
@@ -133,16 +131,49 @@ pub(super) fn content_unchanged(path: &Path, content: impl AsRef<[u8]>) -> bool 
     }
 }
 
+/// The metadata fingerprint a record may keep for the file at `path`, which
+/// must hold exactly `content`: `None` (unknown, the content hash decides
+/// later) unless the file is old enough to be trusted by its metadata
+/// (`stamps::recordable_fingerprint`) and it still holds `content`.
+///
+/// The fingerprint is taken before the content is compared and re-checked
+/// after, so a writer that replaced the file in between is never recorded as
+/// the content read. The check order is cheap first: a file just written is
+/// inside the racy window, so it is never read here.
+pub(super) fn verified_fingerprint(path: &Path, content: &[u8]) -> Option<u64> {
+    verified_fingerprint_between(path, content, || {})
+}
+
+/// [`verified_fingerprint`] with `between` run after the first stat and before
+/// the re-check: the window a concurrent writer can change the file in (the
+/// tests pass a writer; production passes nothing).
+fn verified_fingerprint_between(
+    path: &Path,
+    content: &[u8],
+    between: impl FnOnce(),
+) -> Option<u64> {
+    let before = path_fingerprint(path)?;
+    between();
+    if recordable_fingerprint(path)? != before {
+        return None;
+    }
+    content_unchanged(path, content)
+        .then(|| recordable_fingerprint(path))
+        .flatten()
+        .filter(|after| *after == before)
+}
+
 /// Atomically replace `path` with `content` (no-op when identical) and
 /// return the metadata fingerprint a record may keep for it
-/// (`stamps::recordable_fingerprint`: unknown for a file just written, whose
-/// content hash then decides until a later hit finds it old enough).
+/// ([`verified_fingerprint`]: unknown for a file just written, whose content
+/// hash then decides until a later hit finds it old enough).
 pub(super) fn write_if_changed(
     path: &Path,
     content: impl AsRef<[u8]>,
 ) -> std::io::Result<Option<u64>> {
+    let content = content.as_ref();
     super::sidecar_write::write_atomic(path, content)?;
-    Ok(recordable_fingerprint(path))
+    Ok(verified_fingerprint(path, content))
 }
 
 /// [`write_if_changed`] of a content-addressed sidecar whose stem is pruned
@@ -151,8 +182,9 @@ pub(super) fn write_sidecar_if_changed(
     path: &Path,
     content: impl AsRef<[u8]>,
 ) -> std::io::Result<Option<u64>> {
+    let content = content.as_ref();
     super::sidecar_write::write_atomic_in_stem(path, content)?;
-    Ok(recordable_fingerprint(path))
+    Ok(verified_fingerprint(path, content))
 }
 
 /// Whether the router serves the spec at runtime (docs pages or `spec_url`),
@@ -408,7 +440,8 @@ fn output_key(openapi_file_name: &str) -> (std::path::PathBuf, String) {
 /// `pretty` right after a full generation wrote it (unchanged across the read
 /// that compares it, so a concurrent writer's file is never recorded as ours;
 /// none for an output modified within the racy window, `crate::trust`: a hit
-/// compares that one by content until it has aged).
+/// compares that one by content until it has aged). An output just written is
+/// racy, so it is recorded without being read ([`verified_fingerprint`]).
 pub(super) fn openapi_output_fingerprints(
     openapi_file_names: &[String],
     pretty: Option<&str>,
@@ -420,11 +453,7 @@ pub(super) fn openapi_output_fingerprints(
         .iter()
         .filter_map(|name| {
             let (path, key) = output_key(name);
-            let before = path_fingerprint(&path)?;
-            content_unchanged(&path, pretty)
-                .then(|| recordable_as(&path, before))
-                .flatten()
-                .map(|fingerprint| (key, fingerprint))
+            verified_fingerprint(&path, pretty.as_bytes()).map(|fingerprint| (key, fingerprint))
         })
         .collect()
 }
@@ -680,3 +709,6 @@ mod tests_info;
 
 #[cfg(test)]
 mod tests_security;
+
+#[cfg(test)]
+mod tests_fingerprint;

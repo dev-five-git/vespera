@@ -12,6 +12,9 @@ pub use conversion::{
     parse_type_to_schema_ref,
 };
 pub(super) use conversion::{is_external_crate_path, is_external_json_value, scoped_component};
+pub(in crate::parser::schema) use conversion::{
+    one_level_deeper, recursion_limit_schema, resolve_definition,
+};
 
 #[cfg(test)]
 mod tests {

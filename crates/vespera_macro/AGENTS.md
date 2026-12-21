@@ -73,9 +73,10 @@ Where the macro keeps work between invocations (approximate line counts):
 
 | File | Lines | Role |
 |------|-------|------|
-| `trust.rs` | ~190 | When metadata may stand in for content: `racy` (git's racy-timestamp rule, 2 s), `change_stamp` (Unix ctime + inode), `verify_content` (`VESPERA_CACHE_VERIFY=content`), `content_hash` |
-| `schema_macro/file_cache.rs` | ~900 | Content + fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes), `read_floor`; module docs say which host keeps what (rust-analyzer expands each macro on a fresh thread: thread-locals start empty there) |
-| `schema_macro/file_cache/fingerprint.rs` | ~190 | `FileFingerprint` (mtime, length, change stamp, is-file; a directory has one fingerprint), its `Parts` for records, `is_file` / `content_hash` (tracked probes) |
+| `trust.rs` | ~200 | When metadata may stand in for content: `racy` (git's racy-timestamp rule, 2 s), `change_stamp` (Unix ctime + inode; Windows creation time, which NTFS may keep for a name recreated within ~15 s; FNV-1a 64, `| 1`), `verify_content` (`VESPERA_CACHE_VERIFY=content`), `content_hash` (FNV-1a 64: persisted, so not `DefaultHasher`) |
+| `schema_macro/file_cache.rs` | ~890 | Content + fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes), `read_floor`; module docs say which host keeps what (rust-analyzer expands each macro on a fresh thread: thread-locals start empty there) |
+| `schema_macro/file_cache/contents.rs` | ~260 | The content cache: a text read under a racy fingerprint (`fingerprint.racy(floor)`) is re-read once per epoch and compared, racy tracked inputs carry their text (`tracked::attach_content`), `get_file_content_source` gives the text with its read floor; negative cache keyed by the fingerprint refused |
+| `schema_macro/file_cache/fingerprint.rs` | ~190 | `FileFingerprint` (mtime, length, change stamp, is-file; a directory has one fingerprint; `racy(floor)`), its `Parts` for records, `is_file` / `content_hash` (tracked probes) |
 | `schema_macro/file_cache/derived.rs` | ~590 | `derived` (plain data per content version), `derived_cutoff` (early cut-off), `canonicalize_cached` (the answer is a tracked input), fallback forcing (`Forced` also pins the thread's call-site file) |
 | `schema_macro/crate_layout/call_site.rs` | ~100 | `call_site_file` and its pin: captured before proc-macro2's fallback is forced and installed on parallel workers, so `crate::` paths resolve in the invoking target's layout everywhere |
 | `schema_macro/file_cache/tracked.rs` | ~540 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, canonical answers, `PlainDep` (the `Send` form of file / listing / canonical inputs) |

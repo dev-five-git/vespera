@@ -265,6 +265,7 @@ fn fresh_cache() -> VesperaCache {
         cache_format: CACHE_FORMAT,
         macro_version: "9.9.9".to_string(),
         macro_dev_fingerprint: 11,
+        macro_dev_content: 12,
         files: HashMap::from([("routes/users.rs".to_string(), (Some(22u64), 99u64))]),
         schema_hash: 33,
         config_hash: 44,
@@ -888,4 +889,79 @@ fn a_restamped_header_keeps_the_metadata() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("[null,"), "{text}");
     assert!(text.ends_with("\n{\"routes\":[],\"structs\":[]}"), "{text}");
+}
+
+/// A header written from other macro sources (another fingerprint) stays fresh
+/// while its recorded source content is the current one, and a restamp records
+/// the current fingerprint so the next hit is `stat`-only again.
+#[test]
+fn a_macro_fingerprint_change_with_the_same_sources_stays_fresh() {
+    let fingerprints = scanned();
+    let key = CacheKey {
+        macro_dev_fingerprint: compute_macro_dev_fingerprint(),
+        ..fresh_key(&fingerprints)
+    };
+    let mut cache = fresh_cache();
+    cache.macro_dev_fingerprint = key.macro_dev_fingerprint.wrapping_add(1);
+    cache.macro_dev_content = 0;
+    assert!(!cache.is_fresh(&key), "no recorded content: a miss");
+    cache.macro_dev_content = macro_dev_content_hash();
+    assert!(cache.is_fresh(&key), "the same sources: a hit");
+    assert_eq!(
+        cache.restamped(&fingerprints).macro_dev_fingerprint,
+        key.macro_dev_fingerprint
+    );
+    cache.macro_dev_content = macro_dev_content_hash().wrapping_add(1);
+    assert!(!cache.is_fresh(&key), "other sources: a miss");
+}
+
+/// The macro source content hash follows the bytes, not the mtime, and is
+/// location independent (the paths hashed are relative to the source roots).
+#[test]
+fn macro_content_hash_follows_content_not_mtime() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let macro_dir = temp.path().join("macro");
+    std::fs::create_dir_all(macro_dir.join("src")).unwrap();
+    std::fs::create_dir_all(temp.path().join("vespera_core").join("src")).unwrap();
+    let file = macro_dir.join("src").join("lib.rs");
+    std::fs::write(&file, "pub fn a() {}").unwrap();
+    let before = macro_dev_content_for(&macro_dir);
+    assert_ne!(before, 0);
+    crate::trust::test_support::backdate(&file);
+    assert_eq!(
+        macro_dev_content_for(&macro_dir),
+        before,
+        "a restored mtime keeps the hash"
+    );
+    std::fs::write(&file, "pub fn b() {}").unwrap();
+    assert_ne!(macro_dev_content_for(&macro_dir), before);
+}
+
+/// A packaged macro (its `Cargo.toml.orig` is present) hashes as `0`: its
+/// sources are not the ones a header was written from.
+#[test]
+fn packaged_macro_has_no_content_hash() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let macro_dir = temp.path().join("macro");
+    std::fs::create_dir_all(macro_dir.join("src")).unwrap();
+    std::fs::write(macro_dir.join("src").join("lib.rs"), "pub fn a() {}").unwrap();
+    assert_ne!(macro_dev_content_for(&macro_dir), 0);
+    std::fs::write(macro_dir.join("Cargo.toml.orig"), "[package]\n").unwrap();
+    assert_eq!(macro_dev_content_for(&macro_dir), 0);
+}
+
+/// A stale cache returns its header and never reads its metadata line, which
+/// here is not JSON at all.
+#[test]
+fn a_stale_cache_returns_its_header_without_its_metadata() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("routes.cache");
+    let fingerprints = scanned();
+    let mut stale = fresh_cache();
+    stale.schema_hash = 0;
+    write_cache(&path, &stale, "{\"not\": json");
+    match read_cache_for(&path, &fresh_key(&fingerprints)) {
+        Err(Some(header)) => assert_eq!(header.schema_hash, 0),
+        _ => panic!("the stale header is returned"),
+    }
 }

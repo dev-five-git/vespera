@@ -2,4 +2,4 @@
 source: crates/vespera_macro/src/parser/schema/enum_schema/unit.rs
 expression: "schema_json(src, request)"
 ---
-{"type":"integer"}
+{"type":"integer","minimum":0,"maximum":255}

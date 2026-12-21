@@ -19,7 +19,8 @@ use super::super::super::generics::substitute_checked;
 /// macro" -> STATUS_STACK_BUFFER_OVERRUN).  Every AST returned here is therefore
 /// dropped within the same invocation that parsed it.
 pub(super) fn parse_schema_def(def: &str) -> Option<SchemaDef> {
-    match crate::parser::schema::item_memo::parse_item(def)? {
+    // Moves the parse out when the memo does not share it (a clone otherwise).
+    match std::rc::Rc::unwrap_or_clone(crate::parser::schema::item_memo::parse_item(def)?) {
         syn::Item::Struct(item) => Some(SchemaDef::Struct(item)),
         syn::Item::Enum(item) => Some(SchemaDef::Enum(item)),
         _ => None,
@@ -81,11 +82,11 @@ pub(super) fn schema_name_of(def: &str) -> Option<String> {
         |facts| &mut facts.name,
         // A struct / enum / union parses as an item with the attributes it
         // has as a derive input; any other text is neither.
-        |def| match crate::parser::schema::item_memo::parse_item(def)? {
+        |def| match &*crate::parser::schema::item_memo::parse_item(def)? {
             syn::Item::Struct(syn::ItemStruct { attrs, .. })
             | syn::Item::Enum(syn::ItemEnum { attrs, .. })
             | syn::Item::Union(syn::ItemUnion { attrs, .. }) => {
-                crate::schema_impl::extract_schema_name_attr(&attrs)
+                crate::schema_impl::extract_schema_name_attr(attrs)
             }
             _ => None,
         },

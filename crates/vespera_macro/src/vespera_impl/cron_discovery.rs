@@ -284,10 +284,10 @@ fn derived_module_path(
 /// `#[path]` module. A `#[path]` module may load a job from outside `src/`
 /// (`#[path = "../shared/jobs.rs"] mod jobs;`), which only the tree walk reads.
 fn has_scan_marker(src_dir: &Path) -> bool {
-    file_cache::list_rs_files(src_dir).iter().any(|path| {
-        file_cache::get_file_content(path).is_some_and(|content| {
-            content.contains(CRON_ATTR_MARKER) || declares_path_attribute(&content)
-        })
+    // Per-file verdicts are recorded (`marks`): a warm expansion of a crate
+    // without jobs reads only the files that changed.
+    marks::any_marked(src_dir, |content| {
+        content.contains(CRON_ATTR_MARKER) || declares_path_attribute(content)
     })
 }
 
@@ -708,6 +708,7 @@ fn cron_module_path(relative: &str) -> String {
 
 mod imports;
 mod index;
+mod marks;
 mod module_index;
 mod persist;
 mod summary;
@@ -726,5 +727,7 @@ mod tests_gate;
 mod tests_index;
 #[cfg(test)]
 mod tests_inline_path;
+#[cfg(test)]
+mod tests_marks;
 #[cfg(test)]
 mod tests_persist;

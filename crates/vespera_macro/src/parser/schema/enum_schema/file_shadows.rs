@@ -27,7 +27,7 @@ pub(super) fn shadowed_names(items: &[syn::Item]) -> HashSet<String> {
 /// The shadowed names of the file the derive is expanded in (empty when the
 /// call site has no file, as in unit tests).
 pub(super) fn call_site_file_shadows() -> HashSet<String> {
-    file_shadows_at(proc_macro2::Span::call_site().local_file().as_deref())
+    file_shadows_at(crate::schema_macro::crate_layout::call_site_file().as_deref())
 }
 
 /// [`call_site_file_shadows`] for the file at `path` (empty when it is absent

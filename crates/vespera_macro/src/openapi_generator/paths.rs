@@ -61,6 +61,8 @@ fn expanded_signature<'a>(
     let mut expanded = sig.clone();
     let file_path =
         Some(std::path::Path::new(file_path)).filter(|path| !path.as_os_str().is_empty());
+    // The route's stored signature is already expanded from the handler's own
+    // module by `#[route]`; a signature still naming an alias is looked up here.
     if crate::parser::expand_return_type_alias(&mut expanded, file_path, file_ast, src_dir) {
         std::borrow::Cow::Owned(expanded)
     } else {

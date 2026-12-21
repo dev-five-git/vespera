@@ -172,3 +172,21 @@ fn glob_of_a_raw_module_inherits_its_foreign_cron(#[case] declarations: &str) {
     let jobs = discover(&[], Some(&src), Some(&src.join("lib.rs")));
     assert!(jobs.is_empty(), "{jobs:?}");
 }
+
+/// A job named through its parent module's alias (`#[super::job(..)]` with the
+/// parent's `use vespera::cron as job;`) is found even when the file carrying
+/// the attribute has neither the name `cron` nor a `use`: the summary parses
+/// any file with an attribute.
+#[test]
+fn attribute_naming_a_parent_alias_is_found_without_cron_or_use() {
+    let child = "#[super::job(\"1 * * * * *\")]\npub async fn tick() {}\n";
+    let krate = crate_with(&[
+        ("lib.rs", "use vespera::cron as job;\nmod child;\n"),
+        ("child.rs", child),
+    ]);
+    crate::schema_macro::file_cache::bump_epoch();
+    let src = krate.path().join("src");
+    let jobs = discover(&[], Some(&src), Some(&src.join("lib.rs")));
+    assert_eq!(jobs.len(), 1, "the job is scheduled");
+    assert_eq!(jobs[0].function_name, "tick");
+}

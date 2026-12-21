@@ -44,6 +44,26 @@ fn members(bundle: &[u8]) -> Vec<Option<String>> {
     members
 }
 
+/// The memoised templates are the pages the key always rendered, so the key
+/// value (part of the expanded file name) is the one it had before the memo.
+#[test]
+fn memoised_templates_are_the_rendered_pages() {
+    let (swagger_ui, redoc) = page_templates();
+    assert_eq!(swagger_ui, &swagger_ui_html(""));
+    assert_eq!(redoc, &redoc_html(""));
+    assert_eq!(all().key(7), all().key(7), "stable across calls");
+    assert_ne!(all().key(7), all().key(8));
+}
+
+/// A slot the invocation does not serve is written as a zero length (the
+/// first slot here is the spec's, which is not served).
+#[test]
+fn empty_slots_are_zero_length() {
+    let only_redoc = DocsGzip::of(&input([false, true, false], false)).unwrap();
+    let bundle = only_redoc.bundle("{}").unwrap();
+    assert_eq!(&bundle[..4], &0u32.to_le_bytes(), "the spec slot is empty");
+}
+
 #[rstest::rstest]
 #[case::nothing_served(input([false, false, false], false), false)]
 #[case::merged_spec(input([true, true, true], true), false)]
@@ -63,7 +83,7 @@ fn only_a_served_unmerged_document_is_precompressed(
 fn bundle_slots_inflate_to_the_identity_documents() {
     let spec = r#"{"openapi":"3.1.0","info":{"title":"x</script>","version":"1"}}"#;
     assert_eq!(
-        members(&all().bundle(spec)),
+        members(&all().bundle(spec).unwrap()),
         [
             Some(spec.to_owned()),
             Some(swagger_ui_html(spec)),
@@ -72,7 +92,7 @@ fn bundle_slots_inflate_to_the_identity_documents() {
     );
     let redoc_only = DocsGzip::of(&input([false, true, false], false)).unwrap();
     assert_eq!(
-        members(&redoc_only.bundle(spec)),
+        members(&redoc_only.bundle(spec).unwrap()),
         [None, None, Some(redoc_html(spec))]
     );
 }
@@ -81,7 +101,7 @@ fn bundle_slots_inflate_to_the_identity_documents() {
 #[test]
 fn bundle_is_deterministic() {
     let spec = r#"{"openapi":"3.1.0"}"#;
-    assert_eq!(all().bundle(spec), all().bundle(spec));
+    assert_eq!(all().bundle(spec).unwrap(), all().bundle(spec).unwrap());
 }
 
 #[test]
@@ -103,7 +123,7 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     let docs = all();
     let written = write_docs_gzip("t", docs, spec, 7, &PreviousOutputs::default()).unwrap();
     let path = bundle_path("t", written.key);
-    assert_eq!(fs::read(&path).unwrap(), docs.bundle(spec));
+    assert_eq!(fs::read(&path).unwrap(), docs.bundle(spec).unwrap());
     assert!(written.tokens.to_string().contains("include_bytes"));
     assert_eq!(written.fingerprint, None, "just written: not trusted yet");
     let recorded = (Some(written.key), written.fingerprint, written.hash);
@@ -195,4 +215,18 @@ fn an_unwritable_bundle_is_a_compile_error() {
             .to_string()
             .contains("failed to write the gzip bundle")
     );
+}
+
+/// A member's length fits its `u32` slot up to `u32::MAX`; one byte more is
+/// the compile error naming the 4 GiB limit (checked without a 4 GiB member).
+#[test]
+fn a_member_of_four_gib_or_more_is_a_compile_error() {
+    assert_eq!(member_len(0).unwrap(), 0);
+    assert_eq!(member_len(u32::MAX as usize).unwrap(), u32::MAX);
+    #[cfg(target_pointer_width = "64")]
+    {
+        let error = member_len(u32::MAX as usize + 1).unwrap_err();
+        assert!(error.to_string().contains("4 GiB"), "{error}");
+        assert!(member_len(usize::MAX).is_err());
+    }
 }

@@ -436,7 +436,7 @@ fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
         assert!(Arc::ptr_eq(&first_content, &second_content));
         assert_eq!(cache.struct_definitions[&file].1.len(), 1);
         assert_eq!(
-            cache.file_contents[&file].1.as_str(),
+            cache.file_contents[&file].content.as_str(),
             "pub struct Model { pub id: i32 }"
         );
     });
@@ -533,6 +533,6 @@ fn readable_file_populates_content_and_all_struct_definition_caches() {
     FILE_CACHE.with(|cache| {
         let cache = cache.borrow();
         assert_eq!(cache.struct_definitions[&path].1.len(), 2);
-        assert!(cache.file_contents[&path].1.contains("struct Alpha"));
+        assert!(cache.file_contents[&path].content.contains("struct Alpha"));
     });
 }

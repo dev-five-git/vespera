@@ -48,6 +48,54 @@ fn inner_test_only(file: &Path) -> bool {
     file_facts::of(file).is_some_and(|facts| facts.inner_test_only)
 }
 
+/// Whether the route file `file` has a production `#[cfg(..)]` gate: its module
+/// declaration chain (`module_cfg`) or a top-level handler's own `#[cfg(..)]`.
+///
+/// Such a file never takes the stored fast path. The slow path sends every
+/// handler behind a production gate to `cfg_routes` (mounted under the gate,
+/// never documented), but a stored entry records neither the gate nor the
+/// handler's own `cfg`, so the fast path would document a route the cache miss
+/// leaves out. Test-only gates keep the fast path (`test_only_routes` and the
+/// test-twin rules): a file that is test-only as a whole is never gated here.
+///
+/// A handler whose name another top-level fn of the file shares is a twin, and
+/// twins are documented through the twin machinery (`documented_twins`), which
+/// reads the stored entries: such a handler does not gate the file.
+fn production_gated_route_file(
+    file: &Path,
+    module_cfg: &[String],
+    test_scope: &mut test_scope::TestScope,
+) -> bool {
+    if test_scope.file_test_only(file) || inner_test_only(file) {
+        return false;
+    }
+    if !module_cfg.is_empty() {
+        return true;
+    }
+    file_facts::of(file).is_some_and(|facts| {
+        facts.route_fns.iter().any(|route| {
+            let name = route.name.trim_start_matches("r#");
+            let twin = facts.fns.iter().filter(|def| def.name == name).count() > 1;
+            !route.test_only && !route.own_cfg.is_empty() && !twin
+        })
+    })
+}
+
+/// The stored routes of `file` for the fast path, or `None` when the slow path
+/// reads the file instead: no stored entry, or a production-gated file (see
+/// [`production_gated_route_file`]). A stored file's per-file invariants are
+/// CLONED for every non-last route and MOVED into the last one's push.
+fn fast_path_routes<'a, 'b>(
+    storage_by_file: &'a HashMap<String, Vec<&'b StoredRouteInfo>>,
+    file: &Path,
+    file_key: &str,
+    module_cfg: &[String],
+    test_scope: &mut test_scope::TestScope,
+) -> Option<&'a Vec<&'b StoredRouteInfo>> {
+    let stored = storage_by_file.get(file_key)?;
+    (!production_gated_route_file(file, module_cfg, test_scope)).then_some(stored)
+}
+
 /// Kebab-case a route path for the file-based routing convention
 /// (snake_case file / folder segments → kebab-case URL), but PRESERVE the
 /// contents of `{...}` path parameters verbatim.  Hyphenating a `{user_id}`
@@ -121,25 +169,19 @@ fn take_or_clone(
 }
 
 /// The `test_only_routes` entries of one route file's stored routes: the
-/// ones behind a test-only `#[cfg(..)]` (`file_test_only` for the whole file,
-/// else decided per route from the file's fns `defs`, see
-/// `test_scope::route_test_only`).
+/// ones behind a test-only `#[cfg(..)]`: `verdicts[i]` is the test-only verdict
+/// of `stored_routes[i]` (see [`record_test_only_routes`]).
 fn stored_test_only_routes(
     file_path: &str,
-    file_test_only: bool,
-    defs: &[test_scope::FnDefinition],
     stored_routes: &[&StoredRouteInfo],
+    verdicts: &[bool],
 ) -> Vec<crate::metadata::TestOnlyRoute> {
-    let verdicts: Vec<bool> = stored_routes
-        .iter()
-        .map(|stored| file_test_only || stored_is_test_only(defs, stored))
-        .collect();
     // `TestOnlyRoute` carries the method too, so a test-only twin that shares
     // its name with a production route of another method is recorded without
     // dropping that production route from the document.
     stored_routes
         .iter()
-        .zip(&verdicts)
+        .zip(verdicts)
         .filter(|(_, test_only)| **test_only)
         .map(|(stored, _)| crate::metadata::TestOnlyRoute {
             file_path: file_path.to_owned(),
@@ -167,20 +209,22 @@ fn record_test_only_routes(
     module_cfg: &[String],
 ) {
     let defs = test_scope::fn_definitions(file);
-    metadata.test_only_routes.extend(stored_test_only_routes(
-        file_path,
-        file_test_only,
-        &defs,
-        stored_routes,
-    ));
+    // One verdict per stored route, shared by the test-only record and the
+    // production twins (which need the same split).
+    let verdicts: Vec<bool> = stored_routes
+        .iter()
+        .map(|stored| file_test_only || stored_is_test_only(&defs, stored))
+        .collect();
+    metadata
+        .test_only_routes
+        .extend(stored_test_only_routes(file_path, stored_routes, &verdicts));
     if !file_test_only {
         metadata.documented_twins.extend(production_twin_routes(
             file,
-            file_path,
-            base_path,
-            module_path,
+            (file_path, base_path, module_path),
             &defs,
             stored_routes,
+            &verdicts,
         ));
     }
     metadata.documented_twins.extend(unstored_not_test_routes(
@@ -411,11 +455,10 @@ fn parsed_route_metadata(
 /// a twin needs nothing here.
 fn production_twin_routes(
     file: &Path,
-    file_path: &str,
-    base_path: &str,
-    module_path: &str,
+    (file_path, base_path, module_path): (&str, &str, &str),
     defs: &[test_scope::FnDefinition],
     stored_routes: &[&StoredRouteInfo],
+    verdicts: &[bool],
 ) -> Vec<RouteMetadata> {
     let twins: Vec<&StoredRouteInfo> = stored_routes
         .iter()
@@ -425,10 +468,13 @@ fn production_twin_routes(
     if twins.is_empty() {
         return Vec::new();
     }
+    // The compiled (non-test-only) stored routes, by the verdicts already taken.
     let compiled: Vec<&StoredRouteInfo> = stored_routes
         .iter()
         .copied()
-        .filter(|stored| !stored_is_test_only(defs, stored))
+        .zip(verdicts)
+        .filter(|(_, test_only)| !**test_only)
+        .map(|(stored, _)| stored)
         .collect();
     crate::schema_macro::file_cache::get_parsed_file(file).map_or_else(Vec::new, |file_ast| {
         twins
@@ -707,6 +753,9 @@ fn route_file_key(path: &Path, cwd: &Path) -> String {
 /// [`collect_metadata`] over a **pre-scanned** file list — lets
 /// `vespera!` reuse the single directory walk it already performed
 /// for cache fingerprinting instead of walking the folder twice.
+// One loop body holds both paths (fast and slow) of one file: splitting it
+// would pass the same per-file state through a dozen parameters.
+#[allow(clippy::too_many_lines)]
 pub fn collect_metadata_from_files<'a>(
     files: impl IntoIterator<Item = &'a Path>,
     folder_path: &Path,
@@ -787,20 +836,17 @@ pub fn collect_metadata_from_files<'a>(
 
         let base_path = format!("/{}", segments.join("/"));
 
-        // Fast path: ROUTE_STORAGE has entries for this file, so its routes come
-        // from storage; the test-scope check below reuses the file cache's parse
-        //
-        // Per-file invariants (`module_path`, `file_path`) are CLONED for
-        // every non-last route but MOVED into the last route's push —
-        // refcount-free amortization of two String allocations per file.
-        // The file's module declaration chain and inner `#![cfg(..)]`s. The
-        // only writer of ROUTE_STORAGE is `#[route]` expansion
-        // (`route_impl::register_route`), which runs only when the gate held
-        // in this rustc process: a stored entry implies the gate held, so its
-        // routes stay in `routes` (the slow path sends the handlers of a gated
-        // file it parses itself to `cfg_routes`).
+        // The file's module declaration chain and inner `#![cfg(..)]`s.
         let module_cfg = [modules.cfg_predicates(&segments), inner_cfgs(file)].concat();
-        if let Some(stored_routes) = storage_by_file.get(&file_key) {
+        // Fast path: the stored routes of this file (see `fast_path_routes`).
+        let stored_routes = fast_path_routes(
+            &storage_by_file,
+            file,
+            &file_key,
+            &module_cfg,
+            &mut test_scope,
+        );
+        if let Some(stored_routes) = stored_routes {
             reject_stored_inline_module(file, stored_routes, !module_cfg.is_empty())?;
             let file_test_only = test_scope.file_test_only(file) || inner_test_only(file);
             let twins_before = metadata.documented_twins.len();
@@ -887,6 +933,8 @@ pub fn collect_metadata_from_files<'a>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_gated_storage;
 #[cfg(test)]
 mod tests_inline_cfg;
 #[cfg(test)]

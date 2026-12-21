@@ -70,6 +70,7 @@ impl ModuleTable {
             by_segments: HashMap::new(),
             chain: Vec::new(),
             on_path: HashSet::new(),
+            budget: MODULE_VISIT_BUDGET,
         };
         walk.declarer(&folder.join("mod.rs"), &folder);
         walk.declarer(&sibling_rs_file(&folder), &folder);
@@ -190,7 +191,19 @@ struct Walk<'a> {
     chain: Vec<Step>,
     /// The declaring files on the current chain: a `#[path]` cycle ends there.
     on_path: HashSet<PathBuf>,
+    /// The `mod` declarations the walk may still read (see
+    /// [`MODULE_VISIT_BUDGET`]).
+    budget: usize,
 }
+
+/// How many `mod` declarations one [`ModuleTable::new`] walk reads. Each read
+/// records one chain, and a chain is the call path of a route file, so the
+/// count is bounded by the declarations a real crate writes. A `#[path]` that
+/// declares the same files again at every level multiplies the chains (2^depth
+/// for two declarations per level). Past this bound the walk skips the
+/// declarations it has not read, so their route files get no recorded chain
+/// and keep their own segments as call path (see [`ModuleTable::resolve`]).
+const MODULE_VISIT_BUDGET: usize = 4096;
 
 impl Walk<'_> {
     /// Reads the `mod`s `declarer` declares, whose children sit in `children_dir`.
@@ -218,6 +231,10 @@ impl Walk<'_> {
     /// route file segment (`mod.rs` of the folder, or an empty value) loads the
     /// module by its own name, as without one.
     fn module(&mut self, dir: &Path, children_dir: &Path, module: &DeclaredMod) {
+        if self.budget == 0 {
+            return;
+        }
+        self.budget -= 1;
         if let Some(content) = &module.inline {
             // An inline block loads no file itself: its `mod`s sit in the
             // directory it names (`#[path]`, else `<children_dir>/<name>`). An
@@ -427,3 +444,5 @@ fn fold_dots(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_budget;

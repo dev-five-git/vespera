@@ -9,38 +9,55 @@
 //! table keeps both, and a thread that misses its own memo takes the shared
 //! value once every input still reads the same on that thread (the per-epoch
 //! fingerprints a worker inherits from its caller, or a fresh stat). A value
-//! whose inputs are not plain (a group, a cut-off) is not shared.
+//! whose inputs are not plain (a group, a cut-off, a racy file read) is not
+//! shared.
 //!
 //! Every input that is not a file read must be part of the key (the crate
 //! layout, the cfg feature set, ...): two crates or configurations never share
 //! a value.
+//!
+//! **Bounded.** An entry records the epoch it was last used in. A table is
+//! swept at a sweep epoch ([`super::sweep::due`], never under rustc): entries
+//! no lookup has used for `STALE_AFTER` epochs are dropped, and a table that
+//! reaches [`CAP`] entries starts over.
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use super::profile::{self, Counter};
+use super::sweep;
 use super::tracked::{PlainDep, plain_still_valid, tracked};
 
 /// Entries one table keeps before it is cleared (a long-lived server may see
 /// many crates and edits; under rustc one crate has far fewer keys).
 const CAP: usize = 4096;
 
-/// A shared value and the inputs it was computed from.
-type Entry<V> = (V, Arc<[PlainDep]>);
+/// A shared value, the inputs it was computed from and the epoch it was last
+/// used in.
+type Entry<V> = (V, Arc<[PlainDep]>, u64);
 
-type Table<K, V> = Mutex<HashMap<K, Entry<V>>>;
+/// One table's entries and the last sweep epoch it ran at.
+struct Table<K, V> {
+    entries: HashMap<K, Entry<V>>,
+    swept: u64,
+}
 
 /// A process-wide table of tracked values (see the module docs).
-pub struct Shared<K, V>(LazyLock<Table<K, V>>);
+pub struct Shared<K, V>(LazyLock<Mutex<Table<K, V>>>);
 
 impl<K: Hash + Eq, V: Clone> Shared<K, V> {
     /// An empty table.
     pub const fn new() -> Self {
-        Self(LazyLock::new(|| Mutex::new(HashMap::new())))
+        Self(LazyLock::new(|| {
+            Mutex::new(Table {
+                entries: HashMap::new(),
+                swept: 0,
+            })
+        }))
     }
 
-    fn table(&self) -> MutexGuard<'_, HashMap<K, Entry<V>>> {
+    fn table(&self) -> MutexGuard<'_, Table<K, V>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -49,7 +66,17 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
     /// result). Every input read here is recorded in the enclosing tracked
     /// computation, exactly as `compute` itself would record them.
     pub fn get_or_compute(&self, key: K, compute: impl FnOnce() -> V) -> V {
-        let shared = self.table().get(&key).cloned();
+        let epoch = super::current_epoch();
+        let shared = {
+            let mut table = self.table();
+            if let Some(oldest) = sweep::due(&mut table.swept) {
+                table.entries.retain(|_, (_, _, used)| *used >= oldest);
+            }
+            table.entries.get_mut(&key).map(|entry| {
+                entry.2 = epoch;
+                (entry.0.clone(), Arc::clone(&entry.1))
+            })
+        };
         if let Some((value, deps)) = shared
             && plain_still_valid(&deps)
         {
@@ -58,23 +85,25 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
         }
         profile::bump(Counter::SharedCompute);
         let (value, deps) = tracked(compute);
-        if let Some(deps) = deps.plain() {
-            insert(&mut self.table(), key, (value.clone(), deps.into()));
+        if let Some(deps) = deps.plain_shareable() {
+            insert(&mut self.table(), key, (value.clone(), deps.into(), epoch));
         }
         value
     }
 }
 
 /// Store `entry`, starting the table over when it is full.
-fn insert<K: Hash + Eq, V>(table: &mut HashMap<K, Entry<V>>, key: K, entry: Entry<V>) {
-    if table.len() >= CAP {
-        table.clear();
+fn insert<K: Hash + Eq, V>(table: &mut Table<K, V>, key: K, entry: Entry<V>) {
+    if table.entries.len() >= CAP {
+        table.entries.clear();
     }
-    table.insert(key, entry);
+    table.entries.insert(key, entry);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::FILE_CACHE;
+    use super::sweep::{STALE_AFTER, SWEEP_EVERY};
     use super::*;
 
     static TABLE: Shared<String, Option<usize>> = Shared::new();
@@ -87,6 +116,9 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let file = temp.path().join("m.rs");
         std::fs::write(&file, "pub struct A;").unwrap();
+        // Aged out of the racy window: a file written just now is read by its
+        // content and not shared (see `Deps::plain`).
+        crate::trust::test_support::backdate(&file);
         let key = temp.path().display().to_string();
         super::super::bump_epoch();
         let read = || super::super::get_file_content(&file).map(|content| content.len());
@@ -146,10 +178,36 @@ mod tests {
         // A table built at run time (the statics are built at compile time).
         let runtime: Shared<u8, u8> = Shared::new();
         assert_eq!(runtime.get_or_compute(1, || 2), 2);
-        let mut table = HashMap::new();
+        let mut table = Table {
+            entries: HashMap::new(),
+            swept: 0,
+        };
         for index in 0..=CAP {
-            insert(&mut table, index, ((), Arc::from([])));
+            insert(&mut table, index, ((), Arc::from([]), 0));
         }
-        assert_eq!(table.len(), 1, "cleared when full, then inserted");
+        assert_eq!(table.entries.len(), 1, "cleared when full, then inserted");
+    }
+
+    /// An entry no lookup used for `STALE_AFTER` epochs is dropped by the
+    /// first lookup of a sweep epoch; one used since survives. Off-schedule
+    /// epochs sweep nothing.
+    #[test]
+    fn unused_entries_are_swept_by_epoch() {
+        let set_epoch = |epoch: u64| FILE_CACHE.with(|cache| cache.borrow_mut().epoch = epoch);
+        let table: Shared<u32, u32> = Shared::new();
+        let start = SWEEP_EVERY * 4;
+        set_epoch(start + 1);
+        table.get_or_compute(1, || 1);
+        set_epoch(start + 2);
+        table.get_or_compute(2, || 2);
+        set_epoch(start + 300);
+        table.get_or_compute(4, || 4);
+        assert_eq!(table.table().entries.len(), 3, "no sweep off schedule");
+
+        set_epoch(start + STALE_AFTER + SWEEP_EVERY);
+        assert_eq!(table.get_or_compute(3, || 3), 3);
+        let mut keys: Vec<u32> = table.table().entries.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [3, 4], "the stale ones are gone, the used one stays");
     }
 }

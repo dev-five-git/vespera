@@ -780,7 +780,7 @@ fn stored_test_only_routes_pick_the_registered_twin() {
     let production = [stored("list", "post", &defs[1].signature)];
     let refs: Vec<&StoredRouteInfo> = production.iter().collect();
     assert_eq!(
-        names(&stored_test_only_routes(&file_path, false, &defs, &refs)),
+        names(&test_only_of(&file_path, false, &defs, &refs)),
         Vec::<String>::new()
     );
 
@@ -791,7 +791,7 @@ fn stored_test_only_routes_pick_the_registered_twin() {
     ];
     let refs: Vec<&StoredRouteInfo> = test_build.iter().collect();
     assert_eq!(
-        names(&stored_test_only_routes(&file_path, false, &defs, &refs)),
+        names(&test_only_of(&file_path, false, &defs, &refs)),
         ["list", "debug"]
     );
 
@@ -803,14 +803,14 @@ fn stored_test_only_routes_pick_the_registered_twin() {
         stored("debug", "put", &defs[2].signature),
     ];
     let refs: Vec<&StoredRouteInfo> = both.iter().collect();
-    let recorded = stored_test_only_routes(&file_path, false, &defs, &refs);
+    let recorded = test_only_of(&file_path, false, &defs, &refs);
     assert_eq!(names(&recorded), ["list", "debug"]);
     assert_eq!(recorded[0].method, "get");
     assert_eq!(recorded[1].method, "put");
 
     // A file behind a test-only module is test-only as a whole.
     assert_eq!(
-        names(&stored_test_only_routes(&file_path, true, &defs, &refs)),
+        names(&test_only_of(&file_path, true, &defs, &refs)),
         ["list", "list", "debug"]
     );
 }
@@ -974,4 +974,19 @@ fn cfg_gated_path_loaded_route_file_in_subdirectory_is_called_through_its_declar
             &["feature = \"admin\"".to_string()][..]
         )]
     );
+}
+
+/// [`stored_test_only_routes`] with the verdicts `record_test_only_routes`
+/// takes for the stored routes of a file (`file_test_only` for the whole file).
+fn test_only_of(
+    file_path: &str,
+    file_test_only: bool,
+    defs: &[test_scope::FnDefinition],
+    stored_routes: &[&StoredRouteInfo],
+) -> Vec<crate::metadata::TestOnlyRoute> {
+    let verdicts: Vec<bool> = stored_routes
+        .iter()
+        .map(|stored| file_test_only || stored_is_test_only(defs, stored))
+        .collect();
+    stored_test_only_routes(file_path, stored_routes, &verdicts)
 }

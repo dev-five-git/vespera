@@ -1,0 +1,171 @@
+//! Handler names a file declares in more than one of its modules.
+//!
+//! A `#[route]` handler's return-type alias is looked up in the module the
+//! handler is declared in. The name of the handler does not say which module
+//! that is: `mod v1 { pub async fn list() }` and `mod v2 { pub async fn list() }`
+//! share it. [`ambiguous_names`] lists those names, so `#[route]` takes the
+//! handler's module from its position (`inline_module_of`) instead of the
+//! stored-signature cache, which is keyed by the signature's tokens alone.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::collector::test_scope::attrs_test_only;
+use crate::parser::ident_text;
+use crate::schema_macro::file_cache;
+
+/// The names of the `#[route]` fns of the file at `file` that more than one
+/// module of it declares (the top level counts as a module). Empty when the
+/// file cannot be read.
+pub fn ambiguous_names(file: &Path) -> HashSet<String> {
+    struct Names(HashSet<String>);
+    file_cache::derived(file, |content| {
+        Names(
+            file_cache::parse_content_shallow(content)
+                .map_or_else(HashSet::new, |ast| ambiguous(&ast.items)),
+        )
+    })
+    .map_or_else(HashSet::new, |names| names.0.clone())
+}
+
+/// [`ambiguous_names`] over parsed `items`.
+fn ambiguous(items: &[syn::Item]) -> HashSet<String> {
+    // Name -> the module paths declaring a route fn of that name.
+    let mut modules: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    collect(items, &mut Vec::new(), &mut modules);
+    modules
+        .into_iter()
+        .filter(|(_, declared)| declared.len() > 1)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn collect(
+    items: &[syn::Item],
+    path: &mut Vec<String>,
+    modules: &mut HashMap<String, Vec<Vec<String>>>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Fn(function)
+                if !attrs_test_only(&function.attrs) && has_route_attr(&function.attrs) =>
+            {
+                let declared = modules.entry(ident_text(&function.sig.ident)).or_default();
+                if !declared.contains(path) {
+                    declared.push(path.clone());
+                }
+            }
+            syn::Item::Mod(syn::ItemMod {
+                attrs,
+                ident,
+                content: Some((_, inner)),
+                ..
+            }) if !attrs_test_only(attrs) => {
+                path.push(ident_text(ident));
+                collect(inner, path, modules);
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `attrs` hold a `route` attribute (`#[route]`, `#[vespera::route]`).
+fn has_route_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "route")
+    })
+}
+
+/// The stored signature string of the handler `sig`, declared in the inline
+/// module `inline_module` (the path `inline_module_of` gives; `None` when it
+/// is unknown) of `source_file`. A handler whose name another module of the
+/// file declares too is expanded from its own module, not served from the
+/// file's signature cache (keyed by the tokens, which both share); every other
+/// handler takes the cache.
+pub(super) fn stored_signature_for_handler(
+    sig: &syn::Signature,
+    source_file: Option<&std::path::Path>,
+    inline_module: Option<&str>,
+) -> String {
+    let ambiguous = source_file.is_some_and(|file| {
+        crate::parser::needs_alias_expansion(sig)
+            && ambiguous_names(file).contains(&crate::parser::ident_text(&sig.ident))
+    });
+    if !ambiguous {
+        return super::signatures::stored_signature_string(sig, source_file);
+    }
+    let module: Option<Vec<String>> = inline_module.map(|path| {
+        path.split("::")
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let stored = super::stored_signature_at(sig, source_file, None, module.as_deref());
+    quote::quote!(#stored).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::sibling_modules(
+        "mod v1 { #[route(get)] pub async fn list() {} } mod v2 { #[route(get)] pub async fn list() {} }",
+        &["list"]
+    )]
+    #[case::top_level_and_inline(
+        "#[route(get)] pub async fn list() {} mod v2 { #[route(get)] pub async fn list() {} }",
+        &["list"]
+    )]
+    #[case::distinct_names("mod v1 { #[route(get)] pub async fn a() {} } mod v2 { #[route(get)] pub async fn b() {} }", &[])]
+    #[case::helper_is_not_a_route("mod v1 { pub fn list() {} } mod v2 { #[route(get)] pub async fn list() {} }", &[])]
+    #[case::test_only_twin("#[cfg(test)] mod t { #[route(get)] pub async fn list() {} } #[route(get)] pub async fn list() {}", &[])]
+    #[case::one_module_twice_is_one_declaration("#[route(get)] pub async fn list() {} #[route(post)] pub async fn list() {}", &[])]
+    fn names_declared_in_more_than_one_module(#[case] src: &str, #[case] expected: &[&str]) {
+        let file: syn::File = syn::parse_str(src).unwrap();
+        let mut names: Vec<String> = ambiguous(&file.items).into_iter().collect();
+        names.sort();
+        assert_eq!(names, expected);
+    }
+
+    /// The stored signature of each `list` takes its own module's alias, and the
+    /// top-level `list` is not served from the cache of the same tokens.
+    #[test]
+    fn each_same_named_handler_is_expanded_from_its_own_module() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("routes.rs");
+        let src = "mod v1 { pub type ApiResult<T> = Result<Json<T>, V1Err>; #[route(get)] pub async fn list() -> ApiResult<User> { todo!() } }\n\
+            mod v2 { pub type ApiResult<T> = Result<Json<T>, V2Err>; #[route(get)] pub async fn list() -> ApiResult<User> { todo!() } }\n";
+        std::fs::write(&path, src).unwrap();
+        let file: syn::File = syn::parse_str(src).unwrap();
+        let sig_of = |module: &str| {
+            file.items
+                .iter()
+                .find_map(|item| match item {
+                    syn::Item::Mod(m) if m.ident == module => {
+                        m.content.as_ref().and_then(|(_, items)| {
+                            items.iter().find_map(|item| match item {
+                                syn::Item::Fn(f) => Some(f.sig.clone()),
+                                _ => None,
+                            })
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (v1, v2) = (sig_of("v1"), sig_of("v2"));
+        assert!(
+            super::stored_signature_for_handler(&v1, Some(&path), Some("v1")).contains("V1Err")
+        );
+        assert!(
+            super::stored_signature_for_handler(&v2, Some(&path), Some("v2")).contains("V2Err")
+        );
+    }
+}

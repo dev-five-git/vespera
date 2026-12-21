@@ -26,10 +26,12 @@ impl DocsPage {
 /// adds a strong `ETag` per representation, answers a matching
 /// `If-None-Match` with `304`, and serves the `gzip` representation (a
 /// `vespera::__docs::Gzip`) to a client whose `Accept-Encoding` allows it.
-/// A representation that has to be built at run time (a `merge = [...]` spec
-/// and its gzip, or the gzip of an empty compile-time slot) is built on the
-/// blocking pool first (`CachedDocument::prepare`, a no-op once built and for
-/// compile-time documents), never on the worker polling the handler.
+/// A representation built at run time is built on the blocking pool first
+/// (`CachedDocument::prepare`), never on the worker polling the handler: every
+/// identity representation (a page is rendered from the spec on first use,
+/// and a spec is static text), the gzip of a `merge = [...]` spec, and the gzip
+/// of an empty compile-time slot. `prepare` is a no-op once built, and for a
+/// compile-time gzip (served from static data).
 fn cached_document_route(
     url: &str,
     content_type: &str,

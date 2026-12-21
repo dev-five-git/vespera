@@ -40,7 +40,9 @@ pub fn sweep_if_due(epoch: u64, stable: bool) {
         let mut cache = cache.borrow_mut();
         let cache = &mut *cache;
         cache.mtime_epoch_cache.retain(|_, (at, _)| kept(*at));
-        cache.missing_file_content_epoch.retain(|_, at| kept(*at));
+        cache
+            .missing_file_content_epoch
+            .retain(|_, (at, _)| kept(*at));
         cache
             .file_lists
             .retain(|_, entry| kept(entry.last_epoch_validated));

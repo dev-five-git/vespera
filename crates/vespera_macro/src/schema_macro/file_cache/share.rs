@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{DirEntry, FILE_CACHE, FileFingerprint};
+use super::{ContentEntry, DirEntry, FILE_CACHE, FileFingerprint};
 
 /// The caller's current-epoch file data, for [`install`] (see the module
 /// docs).
@@ -29,8 +29,8 @@ pub struct Snapshot {
     read_floor: std::time::SystemTime,
     manifest_dir: Option<String>,
     fingerprints: Vec<(PathBuf, Option<FileFingerprint>)>,
-    contents: Vec<(PathBuf, FileFingerprint, Arc<String>)>,
-    missing: Vec<PathBuf>,
+    contents: Vec<(PathBuf, ContentEntry)>,
+    missing: Vec<(PathBuf, Option<FileFingerprint>)>,
     lists: Vec<(PathBuf, u64, Arc<[PathBuf]>)>,
     /// The canonical forms asked this epoch (`derived::canonical_snapshot`).
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
@@ -53,19 +53,19 @@ pub fn snapshot() -> Arc<Snapshot> {
         let contents = cache
             .file_contents
             .iter()
-            .filter(|(path, (fingerprint, _))| {
+            .filter(|(path, entry)| {
                 cache
                     .mtime_epoch_cache
                     .get(*path)
-                    .is_some_and(|(at, current)| fresh(*at) && *current == Some(*fingerprint))
+                    .is_some_and(|(at, current)| fresh(*at) && *current == Some(entry.fingerprint))
             })
-            .map(|(path, (fingerprint, content))| (path.clone(), *fingerprint, Arc::clone(content)))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect();
         let missing = cache
             .missing_file_content_epoch
             .iter()
-            .filter(|(_, at)| fresh(**at))
-            .map(|(path, _)| path.clone())
+            .filter(|(_, (at, _))| fresh(*at))
+            .map(|(path, (_, fingerprint))| (path.clone(), *fingerprint))
             .collect();
         let lists = cache
             .file_lists
@@ -109,13 +109,16 @@ pub fn install(snapshot: &Snapshot) {
                 .mtime_epoch_cache
                 .insert(path.clone(), (epoch, *fingerprint));
         }
-        for (path, fingerprint, content) in &snapshot.contents {
-            cache
-                .file_contents
-                .insert(path.clone(), (*fingerprint, Arc::clone(content)));
+        // Entries keep their own confirmation epoch: the worker runs in the
+        // caller's epoch, so a racy one is re-read here exactly when it would
+        // be on the caller.
+        for (path, entry) in &snapshot.contents {
+            cache.file_contents.insert(path.clone(), entry.clone());
         }
-        for path in &snapshot.missing {
-            cache.missing_file_content_epoch.insert(path.clone(), epoch);
+        for (path, fingerprint) in &snapshot.missing {
+            cache
+                .missing_file_content_epoch
+                .insert(path.clone(), (epoch, *fingerprint));
         }
         for (dir, fingerprint, files) in &snapshot.lists {
             cache.file_lists.insert(
@@ -197,7 +200,9 @@ mod tests {
         bump_epoch();
         let snapshot = snapshot();
         assert!(!snapshot.fingerprints.iter().any(|(p, _)| *p == path));
-        assert!(!snapshot.contents.iter().any(|(p, _, _)| *p == path));
-        assert!(!snapshot.missing.iter().any(|p| p.starts_with(temp.path())));
+        assert!(!snapshot.contents.iter().any(|(p, _)| *p == path));
+        // The absent file was recorded in the first epoch: it must not be shared.
+        let gone_path = temp.path().join("gone.rs");
+        assert!(!snapshot.missing.iter().any(|(p, _)| *p == gone_path));
     }
 }

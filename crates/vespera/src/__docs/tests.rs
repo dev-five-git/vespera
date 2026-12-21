@@ -266,15 +266,16 @@ fn prepare_leaves_the_other_documents_to_respond() {
 }
 
 /// A served document whose compile-time gzip slot is empty is compressed at
-/// run time: `prepare` does that on the blocking pool for a gzip request, and
-/// leaves the identity request (static text) to `respond`.
+/// run time: `prepare` does that on the blocking pool for a gzip request. An
+/// identity request is built on the blocking pool as well (a page is rendered
+/// there), but it does not compress anything.
 #[tokio::test]
 async fn prepare_compresses_an_empty_compile_time_slot_on_the_blocking_pool() {
     static DOCUMENT: CachedDocument = CachedDocument::new();
     let build: fn() -> Cow<'static, str> = || "hello".into();
     let plain = Request::new(Body::empty());
     DOCUMENT.prepare(&plain, build, Gzip::Static(b"")).await;
-    assert!(DOCUMENT.identity.get().is_none() && DOCUMENT.gzip.get().is_none());
+    assert!(DOCUMENT.identity.get().is_some() && DOCUMENT.gzip.get().is_none());
 
     DOCUMENT
         .prepare(&gzip_request(), build, Gzip::Static(b""))
@@ -283,4 +284,39 @@ async fn prepare_compresses_an_empty_compile_time_slot_on_the_blocking_pool() {
     assert_eq!(&*compressed.body, gzip(b"hello").as_slice());
     let response = DOCUMENT.respond(&gzip_request(), "text/plain", build, Gzip::Static(b""));
     assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+}
+
+/// Concurrent first requests for one representation share ONE blocking build:
+/// the others wait for it and spawn no task of their own.
+#[tokio::test]
+async fn concurrent_prepares_share_one_blocking_build() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    fn build() -> Cow<'static, str> {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        // Long enough for the other requests to arrive while it runs.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        "hello".into()
+    }
+    let request = Request::new(Body::empty());
+    tokio::join!(
+        DOCUMENT.prepare(&request, build, Gzip::Static(b"")),
+        DOCUMENT.prepare(&request, build, Gzip::Static(b"")),
+        DOCUMENT.prepare(&request, build, Gzip::Static(b"")),
+        DOCUMENT.prepare(&request, build, Gzip::Static(b"")),
+    );
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+    assert!(DOCUMENT.identity.get().is_some());
+}
+
+/// A document built at run time starts with nothing built and no build in
+/// flight (a `static` one is const-evaluated, so this runs `new` itself).
+#[test]
+fn a_new_document_has_nothing_built_or_in_flight() {
+    let document = CachedDocument::new();
+    assert!(document.identity.get().is_none() && document.gzip.get().is_none());
+    assert!(document.identity_building.with_state(|state| !state.started));
+    assert!(document.gzip_building.with_state(|state| !state.finished));
 }

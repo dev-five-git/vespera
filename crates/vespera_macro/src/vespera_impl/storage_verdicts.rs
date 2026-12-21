@@ -58,6 +58,16 @@ struct Record {
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
+/// The format and key of a record: checked before the record is built, so a
+/// record of another key (or format) never allocates its file and directory
+/// lists. serde still skims the rest of the text, which is all it can skip
+/// without a separate header line.
+#[derive(serde::Deserialize)]
+struct Header {
+    format: u32,
+    key: u64,
+}
+
 /// How a record's inputs read now.
 #[derive(Debug, PartialEq, Eq)]
 enum Inputs {
@@ -152,8 +162,11 @@ pub(super) fn storage_verdicts(
     let key = record_key(schema_storage, route_storage, folder_path);
     let stored = std::fs::read(record_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
-        .filter(|record| record.format == FORMAT && record.key == key);
+        .filter(|bytes| {
+            serde_json::from_slice::<Header>(bytes)
+                .is_ok_and(|header| header.format == FORMAT && header.key == key)
+        })
+        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
     if let Some(mut record) = stored {
         let inputs = record.inputs();
         if inputs != Inputs::Changed {

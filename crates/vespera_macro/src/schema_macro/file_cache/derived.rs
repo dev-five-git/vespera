@@ -140,7 +140,7 @@ pub fn derived_cutoff<T: PartialEq + 'static>(
 ) -> Option<Rc<T>> {
     // The content read is replaced by the value: not recorded as such.
     let value = tracked::untracked(|| derived(path, compute));
-    tracked::record_cutoff(path, TypeId::of::<T>(), || {
+    tracked::record_cutoff(path, TypeId::of::<T>(), compute as usize, || {
         let path = path.to_path_buf();
         let read = value.clone();
         Box::new(move || {
@@ -317,10 +317,14 @@ fn set_fallback(forced: bool) {
 
 /// A hold of the forced fallback ([`force_fallback`]) and, with it, of the
 /// call-site file its thread answers meanwhile.
+///
+/// Not `Send`: the call-site pin is thread-local and released by the thread
+/// that took it, so the hold must end on that thread.
 pub struct Forced {
     // Dropped in this order: the force is released first, the pin after.
     _hold: ForceHold<'static>,
     _call_site: crate::schema_macro::crate_layout::CallSitePin,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 /// Force proc-macro2's fallback implementation (spans carry real positions)
@@ -336,6 +340,7 @@ pub fn force_fallback() -> Forced {
     Forced {
         _hold: FALLBACK_FORCE.hold(set_fallback),
         _call_site: call_site,
+        _not_send: std::marker::PhantomData,
     }
 }
 
@@ -562,6 +567,8 @@ mod tests {
         let gone = temp.path().join("gone");
         std::fs::write(&path, "x").unwrap();
         super::super::bump_epoch();
+        // Aged out of the racy window, so the value is plain (shareable).
+        crate::trust::test_support::backdate(&path);
         let compute = |_: &str| Canon(canonicalize_cached(&gone).is_some());
         assert!(!derived(&path, compute).unwrap().0);
         let (served, deps) = tracked::tracked(|| derived(&path, compute).unwrap().0);
@@ -583,5 +590,33 @@ mod tests {
                 .join()
                 .unwrap();
         });
+    }
+
+    fn len_of(content: &str) -> usize {
+        content.len()
+    }
+
+    fn words_of(content: &str) -> usize {
+        content.split_whitespace().count()
+    }
+
+    /// Two cut-offs of one file with one value type but different compute
+    /// functions are two inputs of the enclosing computation, not one (the
+    /// dedup key carries the function's identity). The checks never run here.
+    #[test]
+    fn cutoffs_with_different_functions_are_distinct_inputs() {
+        let path = Path::new("a.rs");
+        let len: fn(&str) -> usize = len_of;
+        let words: fn(&str) -> usize = words_of;
+        // The cut-off functions are what the two keys distinguish: call them
+        // once so each reads its content the way a real cut-off would.
+        assert_eq!(len("héllo"), 6);
+        assert_eq!(words(" a  b "), 2);
+        let ((), deps) = tracked::tracked(|| {
+            let check = || -> Box<dyn Fn() -> bool> { Box::new(|| true) };
+            tracked::record_cutoff(path, TypeId::of::<usize>(), len as usize, check);
+            tracked::record_cutoff(path, TypeId::of::<usize>(), words as usize, check);
+        });
+        assert_eq!(deps.count(), 2);
     }
 }

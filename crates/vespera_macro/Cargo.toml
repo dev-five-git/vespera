@@ -24,19 +24,20 @@ proc-macro = true
 # constraints into garde's runtime validators.  The proc-macro itself
 # does NOT depend on `garde` — it only emits token streams that reference
 # the path; the user's `vespera = { features = ["validation"] }` is what
-# actually pulls in the runtime crate. `regex-syntax` is pulled in only
-    # here, to validate `#[schema(pattern = "...")]` literals at compile time.
-    validation = ["dep:regex-syntax", "vespera_core/pattern"]
-    # Compile-time validation of `#[vespera::cron("...")]` expressions with the
-    # SAME parser the runtime scheduler uses (`vespera_core::cron`), so a
-    # malformed cron string becomes a compile error. Enabled transitively by
-    # `vespera`'s `cron` feature, so croner only compiles when a crate uses cron.
-    cron = ["vespera_core/cron"]
-    # Compile-time check of `#[vespera::cron("...", tz = "Asia/Seoul")]` time-zone
-    # names against the same IANA database the runtime uses. Enabled
-    # transitively by `vespera`'s `cron-tz` feature; without it, `tz = ...` is
-    # a compile error that names the feature.
-    cron-tz = ["cron", "vespera_core/cron-tz"]
+# actually pulls in the runtime crate. The `pattern` feature of `vespera_core`
+# (the regex engine behind `vespera_core::pattern::build`) is pulled in only
+# here, to validate `#[schema(pattern = "...")]` literals at compile time.
+validation = ["vespera_core/pattern"]
+# Compile-time validation of `#[vespera::cron("...")]` expressions with the
+# SAME parser the runtime scheduler uses (`vespera_core::cron`), so a
+# malformed cron string becomes a compile error. Enabled transitively by
+# `vespera`'s `cron` feature, so croner only compiles when a crate uses cron.
+cron = ["vespera_core/cron"]
+# Compile-time check of `#[vespera::cron("...", tz = "Asia/Seoul")]` time-zone
+# names against the same IANA database the runtime uses. Enabled
+# transitively by `vespera`'s `cron-tz` feature; without it, `tz = ...` is
+# a compile error that names the feature.
+cron-tz = ["cron", "vespera_core/cron-tz"]
 
 [dependencies]
 quote = "1.0.47"
@@ -45,15 +46,12 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 vespera_core = { workspace = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-# Compile-time validation of `#[schema(pattern = "...")]` regex literals
-# (the exact parser `regex` uses) so an invalid pattern is a compile error
-# instead of a validator that rejects every value. Optional: pulled in only by
-# the `validation` feature, which is what emits the pattern validator.
-regex-syntax = { version = "0.8.12", optional = true }
-# The pattern is then COMPILED at expansion time by `vespera_core::pattern::build`
-# (feature `vespera_core/pattern`), the one builder the generated validator
-# calls too: a valid pattern over the compiled-size limit (such as
-# `^\p{L}{5000}$`) is a compile error as well.
+# A `#[schema(pattern = "...")]` literal is COMPILED at expansion time by
+# `vespera_core::pattern::build` (feature `vespera_core/pattern`, enabled by
+# `validation`), the one builder the generated validator calls too: an invalid
+# pattern, or a valid one over the compiled-size limit (such as
+# `^\p{L}{5000}$`), is a compile error instead of a validator that rejects
+# every value.
 
 [dev-dependencies]
 # Inflates the compile-time gzip bundle in `vespera_impl::docs_gzip`'s tests.

@@ -32,7 +32,11 @@
 //! spec or page transfers no document bytes. A request without
 //! `Accept-Encoding` (an in-process JNI / FFI fetch) always gets identity.
 
-use std::{borrow::Cow, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{Mutex, OnceLock, PoisonError},
+    task::{Context, Poll, Waker},
+};
 
 use axum::{
     body::Body,
@@ -53,6 +57,80 @@ pub use vespera_core::gzip::gzip;
 pub struct CachedDocument {
     identity: OnceLock<Variant>,
     gzip: OnceLock<Variant>,
+    /// The blocking build of each representation, while one is in flight.
+    identity_building: Building,
+    gzip_building: Building,
+}
+
+/// The blocking-pool build of one representation, shared by the requests
+/// that find it not built yet: the first request starts one task, the others
+/// wait for that task (no task of their own, no thread parked on the async
+/// worker).
+struct Building {
+    state: Mutex<BuildState>,
+}
+
+#[derive(Default)]
+struct BuildState {
+    started: bool,
+    finished: bool,
+    /// The wakers of the requests waiting for the build to finish.
+    waiters: Vec<Waker>,
+}
+
+impl Building {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(BuildState {
+                started: false,
+                finished: false,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn with_state<T>(&self, f: impl FnOnce(&mut BuildState) -> T) -> T {
+        // The state is plain data: a poisoned lock still holds it consistently.
+        f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether the caller is the first request, and so starts the build.
+    fn claim(&self) -> bool {
+        self.with_state(|state| !std::mem::replace(&mut state.started, true))
+    }
+
+    /// Marks the build finished and wakes every request waiting for it.
+    fn finish(&self) {
+        let waiters = self.with_state(|state| {
+            state.finished = true;
+            std::mem::take(&mut state.waiters)
+        });
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    fn poll_finished(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.with_state(|state| {
+            if state.finished {
+                Poll::Ready(())
+            } else {
+                state.waiters.push(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
+}
+
+/// Finishes a [`Building`] when dropped, so the waiters wake even when the
+/// build panics or its task is dropped at runtime shutdown (the representation
+/// is then built in place by the request that finds it missing).
+struct Finish(&'static Building);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
 }
 
 /// Where the gzip representation of a document comes from.
@@ -107,6 +185,8 @@ impl CachedDocument {
         Self {
             identity: OnceLock::new(),
             gzip: OnceLock::new(),
+            identity_building: Building::new(),
+            gzip_building: Building::new(),
         }
     }
 
@@ -153,13 +233,17 @@ impl CachedDocument {
     }
 
     /// Build the representation `request` selects on the blocking pool when
-    /// it is a runtime-built one ([`Gzip::Lazy`]: merging the specs, rendering
-    /// the page and compressing it take milliseconds; or the gzip of a served
-    /// document whose compile-time slot is empty) that no request built
-    /// yet, so the [`Self::respond`] that follows finds it ready and the async
-    /// worker never runs that build. Awaited once per representation per
-    /// process; afterwards (and for a compile-time document, which
-    /// [`Self::respond`] builds in place from static data) it returns at once
+    /// it has to be built at run time and no request built it yet, so the
+    /// [`Self::respond`] that follows finds it ready and the async worker never
+    /// runs that build. A page is rendered from the spec at run time, so the
+    /// identity representation of every document is built this way; so is the
+    /// gzip of a runtime-merged document ([`Gzip::Lazy`]) or of an empty
+    /// compile-time slot. A compile-time gzip is served from static data and is
+    /// not built.
+    ///
+    /// Concurrent first requests for one representation share ONE blocking
+    /// task (see [`Building`]): the others wait for it, they spawn nothing.
+    /// Afterwards the representation is built and this returns at once
     /// without allocating.
     ///
     /// Outside a Tokio runtime, or when the build task does not finish (it
@@ -174,45 +258,43 @@ impl CachedDocument {
         build: fn() -> Cow<'static, str>,
         compressed: Gzip,
     ) -> impl Future<Output = ()> + Send + use<> {
-        let building = self.start_build(request.headers(), build, compressed);
+        let gzipped = accepts_gzip(request.headers());
+        let needed = self.needs_build(gzipped, compressed);
         async move {
-            if let Some(building) = building {
-                let _ = building.await;
+            if !needed {
+                return;
             }
+            let building: &'static Building = if gzipped {
+                &self.gzip_building
+            } else {
+                &self.identity_building
+            };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            if !building.claim() {
+                std::future::poll_fn(|cx| building.poll_finished(cx)).await;
+                return;
+            }
+            let task = runtime.spawn_blocking(move || {
+                let _finish = Finish(building);
+                self.variant(gzipped, build, compressed);
+            });
+            // A panicked build is reported by the join error; the waiters are
+            // woken by `Finish` either way.
+            let _ = task.await;
         }
     }
 
-    /// The blocking-pool task building the representation `headers` select,
-    /// when [`Self::prepare`] has one to wait for.
-    fn start_build(
-        &'static self,
-        headers: &HeaderMap,
-        build: fn() -> Cow<'static, str>,
-        compressed: Gzip,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        // A compile-time member is served from static data: nothing to build.
-        if matches!(compressed, Gzip::Static(bytes) if !bytes.is_empty()) {
-            return None;
-        }
-        if self.identity.get().is_some() && self.gzip.get().is_some() {
-            return None;
-        }
-        let gzipped = accepts_gzip(headers);
-        // An EMPTY compile-time slot of a served document is compressed at
-        // run time on its first gzip request (see `gzip_variant`): that one
-        // build belongs on the blocking pool like a `Lazy` one. Its identity
-        // representation is static text.
-        if !gzipped && matches!(compressed, Gzip::Static(_)) {
-            return None;
+    /// Whether the representation `gzipped` selects has to be built at run
+    /// time and is not built yet.
+    fn needs_build(&self, gzipped: bool, compressed: Gzip) -> bool {
+        // A compile-time gzip is served from static data.
+        if gzipped && matches!(compressed, Gzip::Static(bytes) if !bytes.is_empty()) {
+            return false;
         }
         let slot = if gzipped { &self.gzip } else { &self.identity };
-        if slot.get().is_some() {
-            return None;
-        }
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        Some(runtime.spawn_blocking(move || {
-            self.variant(gzipped, build, compressed);
-        }))
+        slot.get().is_none()
     }
 
     /// The gzip (`gzipped`) or identity representation, built on first use.

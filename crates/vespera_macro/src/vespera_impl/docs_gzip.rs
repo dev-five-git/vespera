@@ -12,13 +12,20 @@
 //! page templates — instead of the bytes themselves, so a regeneration whose
 //! spec did not change neither compresses nor rewrites anything (and a hit
 //! recomputes the key, so a `vespera_core` page-template change the cache key
-//! does not see still rebuilds the bundle). `vespera_core::gzip` is
-//! deterministic, so one key always names the same bytes. A merging
-//! `vespera!` has no bundle: its spec is only known at runtime, which
-//! compresses it once (`vespera::__docs::Gzip::Lazy`).
+//! does not see still rebuilds the bundle).
+//!
+//! The key names the *input* of the bytes, not the bytes: `vespera_core::gzip`
+//! is deterministic for one implementation, but a macro-only rebuild that
+//! changes that implementation keeps the bundle of the old one. The bundle is
+//! still the gzip of the same spec, so what it serves is not stale, only
+//! compressed by the earlier encoder. The key is not changed for this (it is
+//! part of the expanded tokens' file name). A merging `vespera!` has no bundle:
+//! its spec is only known at runtime, which compresses it once
+//! (`vespera::__docs::Gzip::Lazy`).
 
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use proc_macro2::Span;
 use vespera_core::{
@@ -32,7 +39,15 @@ use super::{
     stable_hash::{StableHasher, feed_str},
     stamps::{fingerprint_holds, note_fallback},
 };
+use crate::error::{MacroResult, err_call_site};
 use crate::router_codegen::ProcessedVesperaInput;
+
+/// The Swagger UI and ReDoc pages rendered with an empty spec: their text is
+/// constant, so the key renders each once per process, not on every hit.
+fn page_templates() -> &'static (String, String) {
+    static TEMPLATES: OnceLock<(String, String)> = OnceLock::new();
+    TEMPLATES.get_or_init(|| (swagger_ui_html(""), redoc_html("")))
+}
 
 /// Version of the bundle layout, part of every key.
 const BUNDLE_FORMAT: u32 = 1;
@@ -67,11 +82,12 @@ impl DocsGzip {
             u8::from(self.spec) | (u8::from(self.swagger_ui) << 1) | (u8::from(self.redoc) << 2),
         );
         hasher.write_u8(LEVEL);
+        let (swagger_ui, redoc) = page_templates();
         if self.swagger_ui {
-            feed_str(&mut hasher, &swagger_ui_html(""));
+            feed_str(&mut hasher, swagger_ui);
         }
         if self.redoc {
-            feed_str(&mut hasher, &redoc_html(""));
+            feed_str(&mut hasher, redoc);
         }
         hasher.finish()
     }
@@ -79,7 +95,11 @@ impl DocsGzip {
     /// The bundle of `spec` (the compact spec the generated `__VESPERA_SPEC`
     /// embeds, so each member inflates to exactly the identity document the
     /// runtime serves).
-    pub(super) fn bundle(self, spec: &str) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// A member of 4 GiB or more does not fit its `u32` length slot.
+    pub(super) fn bundle(self, spec: &str) -> MacroResult<Vec<u8>> {
         let members = [
             self.spec.then(|| gzip(spec.as_bytes())),
             self.swagger_ui
@@ -90,12 +110,26 @@ impl DocsGzip {
         let mut bundle = Vec::with_capacity(size);
         for member in members {
             let member = member.unwrap_or_default();
-            let len = u32::try_from(member.len()).expect("a gzip member under 4 GiB");
+            let len = member_len(member.len())?;
             bundle.extend_from_slice(&len.to_le_bytes());
             bundle.extend_from_slice(&member);
         }
-        bundle
+        Ok(bundle)
     }
+}
+
+/// A member's length as the `u32` its bundle slot holds.
+///
+/// # Errors
+///
+/// A member of 4 GiB or more.
+fn member_len(len: usize) -> MacroResult<u32> {
+    u32::try_from(len).map_err(|_| {
+        err_call_site(
+            "vespera! macro: a served document compresses to 4 GiB or more, \
+             which the gzip bundle cannot hold",
+        )
+    })
 }
 
 fn stem(tag: &str) -> String {
@@ -149,7 +183,7 @@ pub(super) fn write_docs_gzip(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let bundle = docs.bundle(spec);
+    let bundle = docs.bundle(spec)?;
     let hash = Some(crate::trust::content_hash(&bundle));
     let fingerprint = write_sidecar_if_changed(&path, bundle).map_err(|e| {
         syn::Error::new(
