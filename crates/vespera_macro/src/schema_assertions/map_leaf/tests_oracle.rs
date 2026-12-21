@@ -57,14 +57,17 @@ use crate::schema_assertions::{
 use generate::{Case, CaseLines, Rng};
 use rustc::{ErrorAt, Fakes};
 
-/// The cases of a default run: one rustc batch ([`BATCH`]). Each case costs
-/// about 0.1 s of rustc time on the measured Windows host (2500 cases took
-/// 258-276 s there), and `cargo test` runs this on every CI leg (three
-/// operating systems and the instrumented coverage run), so the default is a
-/// fixed-seed slice that every later batch repeats in kind. The whole hunt
-/// (`VESPERA_ORACLE_CASES=2500`) runs weekly and on demand in the `Fuzz`
-/// workflow, which gates nothing.
-const DEFAULT_CASES: u64 = 150;
+/// The cases of a default run. The seed is fixed ([`DEFAULT_SEED`]), so the
+/// run is the same on every machine: 400 cases (three rustc batches) are a
+/// slice of it that reaches every path of this file. The build in which no
+/// error of a batch can be trusted, so each case is judged alone, first
+/// appears in the third batch: 200 and 300 cases leave it unrun, which the
+/// 100 % line coverage gate does not accept. Measured on a 24-core Windows
+/// host: 3 s on its own, about 20 s when the whole unit-test binary runs
+/// beside it (its rustc batches then share the cores with 9000 tests). The
+/// whole hunt (`VESPERA_ORACLE_CASES=2500`) runs weekly and on demand in the
+/// `Fuzz` workflow, which gates nothing.
+const DEFAULT_CASES: u64 = 400;
 /// The seed of a default run.
 const DEFAULT_SEED: u64 = 0x5EED_0A1E;
 /// Cases per rustc batch.

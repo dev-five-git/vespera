@@ -77,9 +77,10 @@ jobs:
           if-no-files-found: ignore
 
   # The long run of the `map_leaf` rustc oracle (`vespera_macro`'s differential
-  # test against rustc itself). `cargo test` runs a short, fixed-seed slice of
-  # it on every PR (one rustc batch); the full 2500-case hunt takes minutes of
-  # rustc time, so it runs here, weekly and on demand, and is never a gate.
+  # test against rustc itself). `cargo test` runs a fixed-seed slice of it
+  # on every PR (400 cases, enough to reach every path of the test file);
+  # the full 2500-case hunt takes six times that in rustc time, so it runs
+  # here, weekly and on demand, and is never a gate.
   map-leaf-oracle:
     name: map_leaf rustc oracle (2500 cases)
     runs-on: ubuntu-latest

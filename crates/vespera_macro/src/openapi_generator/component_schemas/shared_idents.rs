@@ -183,15 +183,11 @@ impl SharedIdents {
     /// name one. `resolved` gives the definition as it reads once resolved
     /// (its file's imports decide, which the stored text does not show) and
     /// leaves out the ones nothing changes in; otherwise the stored text.
-    /// Empty for a crate without a shared ident.
     pub fn key_material<'a>(
         &self,
         structs: impl IntoIterator<Item = &'a StructMetadata>,
         resolved: bool,
     ) -> Vec<String> {
-        if self.is_empty() {
-            return Vec::new();
-        }
         let mut material: Vec<String> = self
             .paths
             .iter()
@@ -301,15 +297,20 @@ impl VisitMut for Qualify<'_> {
         let Some(path) = self.declaration(&ident_text(&node.path.segments[0].ident)) else {
             return;
         };
-        let arguments = std::mem::take(&mut node.path.segments[0].arguments);
-        let mut segments: syn::punctuated::Punctuated<syn::PathSegment, syn::Token![::]> = path
+        // The generic arguments stay with the type: on the last segment.
+        let mut arguments = std::mem::take(&mut node.path.segments[0].arguments);
+        let last = path.len() - 1;
+        node.path.segments = path
             .iter()
-            .map(|segment| syn::PathSegment::from(segment_ident(segment)))
+            .enumerate()
+            .map(|(index, segment)| {
+                let mut segment = syn::PathSegment::from(segment_ident(segment));
+                if index == last {
+                    segment.arguments = std::mem::take(&mut arguments);
+                }
+                segment
+            })
             .collect();
-        if let Some(last) = segments.last_mut() {
-            last.arguments = arguments;
-        }
-        node.path.segments = segments;
         self.changed = true;
     }
 }

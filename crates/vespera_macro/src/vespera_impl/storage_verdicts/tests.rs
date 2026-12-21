@@ -426,3 +426,38 @@ fn a_crate_root_path_declaration_is_an_input_and_the_scan_is_keyed() {
     let without_admin = [(krate.users.clone(), 0)];
     assert_ne!(verdicts(&without_admin), first);
 }
+
+/// Two documented types sharing a Rust name are part of the key (which of
+/// them a bare use means is part of the hash); a crate without such a pair
+/// keys nothing for it.
+#[test]
+fn the_key_covers_the_types_sharing_a_rust_name() {
+    let krate = new_crate();
+    let src = krate.folder.parent().unwrap();
+    let schema = |module: &str, name: &str| {
+        let file = src.join(format!("{module}.rs"));
+        fs::write(&file, "pub struct Page;\n").unwrap();
+        let mut meta = StructMetadata::new(name.to_string(), "pub struct Page ;".to_string())
+            .with_source_identity(format!("{}::Page@1:1", file.display()));
+        meta.rust_ident = (name != "Page").then(|| "Page".to_string());
+        (name.to_string(), meta)
+    };
+    bump_epoch();
+    let one: HashMap<String, StructMetadata> = HashMap::from([schema("a", "Page")]);
+    let two: HashMap<String, StructMetadata> =
+        HashMap::from([schema("a", "Page"), schema("b", "RowPage")]);
+    let key = |storage: &HashMap<String, StructMetadata>| {
+        // The identities are part of the key on their own: compare without them.
+        let mut plain = storage.clone();
+        for meta in plain.values_mut() {
+            meta.include_in_openapi = false;
+        }
+        record_key(&plain, &krate.routes, &krate.folder, &[])
+    };
+    assert_eq!(
+        key(&one),
+        key(&HashMap::new()),
+        "nothing shared: nothing keyed"
+    );
+    assert_ne!(key(&two), key(&one));
+}

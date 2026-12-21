@@ -772,9 +772,7 @@ fn recorded_content_hash(
     recorded.unwrap_or_else(|| {
         let hash = compute();
         if let Some(record) = record {
-            if let Some(parent) = record.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            let _ = record.parent().map(std::fs::create_dir_all);
             let _ = super::sidecar_write::replace_record(
                 record,
                 format!("{fingerprint:016x} {hash:016x}\n"),

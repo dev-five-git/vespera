@@ -719,7 +719,7 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 # Fuzz workflow (.github/workflows/fuzz.yml, weekly + workflow_dispatch, never a
 # gate): runs every fuzz/ target for a bounded time (default 600 s each) and
 # uploads crash reproducers; its `map-leaf-oracle` job runs the long (2500-case)
-# rustc oracle of `vespera_macro` (`cargo test` runs one fixed-seed batch of 150). Dependabot (.github/dependabot.yml): weekly grouped
+# rustc oracle of `vespera_macro` (`cargo test` runs a fixed-seed slice of 400). Dependabot (.github/dependabot.yml): weekly grouped
 # minor/patch PRs for cargo, the three Gradle builds, bun and github-actions
 # (dtolnay/rust-toolchain + changepacks/action are branch-pinned → ignored).
 # Third-party actions are pinned to commit SHAs, the tarpaulin container to
