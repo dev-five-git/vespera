@@ -787,6 +787,16 @@ with `/` and they must not share a path (both are compile errors).
   as `application/json` for client generators and API gateways. The docs pages
   keep embedding the spec rather than fetching `spec_url`, so they also work
   when the router is nested under a prefix.
+- All three answer with a strong `ETag` (`If-None-Match` → `304`) and, when
+  the request's `Accept-Encoding` prefers gzip (q-values honoured, `gzip;q=0`
+  refuses it), with `Content-Encoding: gzip` and a tag of its own; every
+  response carries `Vary: accept-encoding`. `vespera!` compresses the
+  documents **at compile time** (deterministic gzip embedded next to the spec,
+  so the binary compresses nothing at runtime; a 96 KB spec, such as
+  `axum-example`'s, adds about 14 KB of read-only data). With `merge = [...]`
+  the spec is only known at runtime and each document is compressed once, on its first gzip request. A
+  request without `Accept-Encoding` — such as the in-process JNI / C ABI
+  dispatch, or springdoc's in-process spec fetch — gets the plain document.
 
 ## `#[vespera::route]` Macro Reference
 
@@ -1464,6 +1474,11 @@ pub async fn me(principal: Principal) -> String { // 401 when anonymous; Option<
 }
 ```
 
+`Principal` is a shared handle (an `Arc` around `PrincipalData`, whose fields
+it derefs to): extracting it — as `Principal`, `Option<Principal>` or
+`Extension<Principal>` — copies nothing. Build one with
+`Principal::from(PrincipalData { name, authorities, attributes })`.
+
 ### Rust-side observability (`tracing` feature)
 
 ```toml
@@ -1483,7 +1498,22 @@ unwinds out of a dispatch. Install any subscriber (e.g.
 `tracing_subscriber::fmt().init()`) in your library's init code. Without the
 feature there is no `tracing` dependency and no instrumentation code. Multipart
 temp-file I/O failures (a full disk, for example) are an ERROR event on target
-`vespera::multipart`.
+`vespera::multipart`. With `inprocess` / `jni`, `tracing` turns on axum's
+`matched-path` (the `route` field reads it), so every routed request then
+carries a `MatchedPath` extension.
+
+### axum's `MatchedPath` / `OriginalUri`
+
+vespera builds axum without its `matched-path` and `original-uri` features:
+with either on, axum inserts a boxed request extension into every routed
+request (three allocations, about 128 bytes, per request together, measured on
+the in-process dispatch), whether a handler reads it or not. To extract
+`vespera::axum::extract::MatchedPath` or `OriginalUri`, enable the vespera
+feature of the same name:
+
+```toml
+vespera = { version = "0.9", features = ["matched-path", "original-uri"] }
+```
 
 See [`libs/vespera-bridge`](./libs/vespera-bridge/) for the Java library docs and [`examples/rust-jni-demo`](./examples/rust-jni-demo/) for a complete end-to-end demo.
 

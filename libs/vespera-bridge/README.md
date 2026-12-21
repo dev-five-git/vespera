@@ -1430,6 +1430,8 @@ strip = "debuginfo"
 
 **Do not set `panic = "abort"`** in the profile that builds the cdylib. A handler panic is normally caught at the JNI boundary (`catch_unwind`) and answered as a `500` with `"panicked":"true"` metadata; with `panic = "abort"` there is no unwinding, so `catch_unwind` cannot run and any panic in a handler, extractor or middleware aborts the whole host process, the JVM included. The same applies to the C ABI (`ffi_app!`).
 
+**Binary size: `regex` engines.** With the default `validation` feature, vespera depends on `regex` with its Unicode tables and the `perf-literal`, `perf-onepass`, `perf-backtrack`, `perf-cache` and `perf-inline` engines, chosen for `#[schema(pattern = "...")]` matching speed (the lazy DFA, `perf-dfa`, stays off). They are compiled into every build with `validation` and linked into a binary as soon as one schema uses `pattern` (the linker drops the regex code nothing calls). There is no knob to trade them for size: Cargo features are additive, so your `Cargo.toml` cannot turn off a feature vespera enables, and `lto` / `strip` / `opt-level = "s"` shrink but do not remove them. The only way out is `default-features = false` without `validation`, which also drops `Validated<T>` and the generated `garde::Validate` impls.
+
 ### mimalloc tuning (untested guidance)
 
 > **Untested guidance.** Nothing below is measured or exercised by vespera's CI; it lists knobs the bundled allocator already reads, for you to evaluate on your own workload.
