@@ -130,7 +130,10 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
             .unwrap()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext == "json" || ext == "bin")
+            })
             .map(|path| {
                 let modified = fs::metadata(&path).unwrap().modified().unwrap();
                 (path, modified)
@@ -140,7 +143,7 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
         files
     };
     let before = sidecars();
-    assert_eq!(before.len(), 2, "pretty + embed sidecars");
+    assert_eq!(before.len(), 3, "pretty + embed sidecars + gzip bundle");
     if edit_output {
         fs::write(&openapi, "{}").unwrap();
     }

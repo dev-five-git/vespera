@@ -1,0 +1,6 @@
+---
+source: crates/vespera_core/src/gzip.rs
+assertion_line: 115
+expression: hex
+---
+1f8b08000000000000ffedcab10900200c04c05dbe1651ecdcc642212026450a2164771dc0116c8f33b0f4d5845051628e0901b406a31a9474f6eb1beef6dff31d15f6893c40010000

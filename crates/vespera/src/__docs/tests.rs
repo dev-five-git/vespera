@@ -1,0 +1,158 @@
+use rstest::rstest;
+use vespera_core::gzip::crc32;
+
+use super::*;
+
+#[rstest]
+#[case::exact(r#""abc""#, true)]
+#[case::weak(r#"W/"abc""#, true)]
+#[case::star("*", true)]
+#[case::listed_later(r#""x", W/"y" ,"abc""#, true)]
+#[case::padded(" \t\"abc\" ", true)]
+#[case::other(r#""abd""#, false)]
+#[case::prefix_only(r#""ab""#, false)]
+#[case::empty("", false)]
+#[case::separators_only(" , ,", false)]
+#[case::unquoted("abc", false)]
+#[case::weak_unquoted("W/abc", false)]
+#[case::unterminated(r#""abc"#, false)]
+#[case::malformed_before_match(r#"abc, "abc""#, false)]
+fn if_none_match_lists(#[case] list: &str, #[case] matches: bool) {
+    assert_eq!(list_matches(list.as_bytes(), b"abc"), matches);
+}
+
+/// The published FNV-1a 64 test vectors.
+#[test]
+fn fnv1a64_matches_the_reference_vectors() {
+    assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+}
+
+/// `Accept-Encoding` negotiation (RFC 9110 §12.5.3): each case is the list of
+/// fields a request carries.
+#[rstest]
+#[case::absent(&[], false)]
+#[case::empty(&[""], false)]
+#[case::gzip(&["gzip"], true)]
+#[case::browser(&["gzip, deflate, br, zstd"], true)]
+#[case::upper_case(&["GZIP"], true)]
+#[case::x_gzip(&["x-gzip"], true)]
+#[case::padded(&[" deflate , gzip ; q=0.5 "], true)]
+#[case::upper_q(&["gzip;Q=0.2"], true)]
+#[case::other_parameter_first(&["gzip;level=9;q=0.3"], true)]
+#[case::parameter_without_value(&["gzip;fast"], true)]
+#[case::second_field(&["br", "gzip"], true)]
+#[case::other_codings_only(&["br, deflate"], false)]
+#[case::identity_only(&["identity"], false)]
+#[case::star(&["*"], true)]
+#[case::star_refused(&["*;q=0"], false)]
+#[case::gzip_refused(&["gzip;q=0"], false)]
+#[case::gzip_refused_zeros(&["gzip;q=0.000"], false)]
+#[case::gzip_refused_despite_star(&["gzip;q=0, *"], false)]
+#[case::refusal_wins_over_a_repeat(&["gzip", "gzip;q=0"], false)]
+#[case::star_covers_gzip(&["br, *;q=0.5"], true)]
+#[case::identity_preferred(&["gzip;q=0.5, identity"], false)]
+#[case::identity_tied(&["gzip;q=0.5, identity;q=0.5"], true)]
+#[case::identity_lower(&["gzip, identity;q=0.9"], true)]
+#[case::identity_refused(&["gzip, identity;q=0"], true)]
+#[case::star_ranks_identity(&["gzip;q=0.4, *;q=0.6"], false)]
+#[case::unlisted_identity(&["gzip;q=0.001"], true)]
+#[case::one_point(&["gzip;q=1."], true)]
+#[case::one_with_zeros(&["gzip;q=1.000"], true)]
+#[case::above_one(&["gzip;q=1.5"], false)]
+#[case::two(&["gzip;q=2"], false)]
+#[case::four_decimals(&["gzip;q=0.5000"], false)]
+#[case::not_a_number(&["gzip;q=abc"], false)]
+#[case::no_whole_part(&["gzip;q=.5"], false)]
+#[case::empty_q(&["gzip;q="], false)]
+#[case::malformed_q_is_ignored(&["gzip;q=x, gzip"], true)]
+fn negotiates_gzip(#[case] fields: &[&str], #[case] gzip: bool) {
+    let mut headers = HeaderMap::new();
+    for field in fields {
+        headers.append(ACCEPT_ENCODING, HeaderValue::from_str(field).unwrap());
+    }
+    assert_eq!(accepts_gzip(&headers), gzip, "{fields:?}");
+}
+
+#[test]
+fn opaque_field_is_skipped() {
+    let mut headers = HeaderMap::new();
+    headers.append(
+        ACCEPT_ENCODING,
+        HeaderValue::from_bytes(b"gz\xffip").unwrap(),
+    );
+    assert!(!accepts_gzip(&headers));
+    headers.append(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    assert!(accepts_gzip(&headers));
+}
+
+#[rstest]
+#[case::zero("0", Some(0))]
+#[case::zero_point("0.", Some(0))]
+#[case::half("0.5", Some(500))]
+#[case::three_digits("0.123", Some(123))]
+#[case::one("1", Some(1000))]
+#[case::one_zeros("1.00", Some(1000))]
+#[case::one_nonzero("1.01", None)]
+#[case::signed("-0", None)]
+#[case::digit_in_fraction("0.5a", None)]
+fn parses_qvalues(#[case] value: &str, #[case] expected: Option<u16>) {
+    let parameter = format!("q={value}");
+    assert_eq!(qvalue(std::iter::once(parameter.as_str())), expected);
+}
+
+fn bundle(slots: [&[u8]; 3]) -> &'static [u8] {
+    let mut bytes = Vec::new();
+    for slot in slots {
+        bytes.extend_from_slice(&u32::try_from(slot.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(slot);
+    }
+    bytes.leak()
+}
+
+#[test]
+fn precompressed_splits_the_three_slots() {
+    let parsed = Precompressed::parse(bundle([b"spec", b"", b"redoc!"]));
+    assert_eq!(parsed.spec, b"spec");
+    assert_eq!(parsed.swagger_ui, b"");
+    assert_eq!(parsed.redoc, b"redoc!");
+}
+
+#[rstest]
+#[case::empty(&[], "truncated gzip bundle")]
+#[case::short_prefix(&[1, 0, 0], "truncated gzip bundle")]
+#[case::short_slot(&[5, 0, 0, 0, b'a'], "truncated gzip bundle")]
+#[case::two_slots(&[0, 0, 0, 0, 0, 0, 0, 0], "truncated gzip bundle")]
+#[case::trailing(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9], "trailing bytes")]
+fn malformed_bundle_panics(#[case] bytes: &'static [u8], #[case] message: &str) {
+    let panic = std::panic::catch_unwind(|| Precompressed::parse(bytes)).unwrap_err();
+    let text = panic.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert!(text.contains(message), "{text}");
+}
+
+/// The lazy gzip representation is built from the identity document (built
+/// first when no identity request came yet) with the given compressor.
+#[test]
+fn lazy_gzip_compresses_the_identity_document() {
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    let variant = DOCUMENT.gzip_variant(|| "hello".into(), Gzip::Lazy(gzip));
+    let deflated = &variant.body[10..variant.body.len() - 8];
+    let data = miniz_oxide::inflate::decompress_to_vec(deflated).unwrap();
+    assert_eq!(data, b"hello");
+    assert_eq!(
+        variant.body[variant.body.len() - 8..][..4],
+        crc32(b"hello").to_le_bytes()
+    );
+    assert!(variant.etag.to_str().unwrap().ends_with("-gzip\""));
+    // The identity representation it was built from is kept, untouched.
+    assert_eq!(&*DOCUMENT.identity.get().unwrap().body, b"hello");
+}
+
+#[test]
+fn owned_identity_document_is_kept() {
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    let variant = DOCUMENT.identity_variant(|| String::from("owned").into());
+    assert_eq!(&*variant.body, b"owned");
+    assert_eq!(variant.etag, format!("\"{:016x}-5\"", fnv1a64(b"owned")));
+}

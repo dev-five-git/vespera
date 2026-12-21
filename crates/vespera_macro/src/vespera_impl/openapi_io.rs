@@ -49,6 +49,10 @@ pub(super) struct PreviousOutputs<'a> {
     pub(super) pretty_fingerprint: Option<u64>,
     pub(super) json_hash: Option<u64>,
     pub(super) json_fingerprint: Option<u64>,
+    /// Key and fingerprint of the compile-time gzip bundle
+    /// (`docs_gzip::write_docs_gzip`).
+    pub(super) gzip_key: Option<u64>,
+    pub(super) gzip_fingerprint: Option<u64>,
     pub(super) output_fingerprints: Option<&'a HashMap<String, u64>>,
 }
 
@@ -59,13 +63,19 @@ impl<'a> PreviousOutputs<'a> {
             pretty_fingerprint: cache.spec_pretty_fingerprint,
             json_hash: cache.spec_json_hash,
             json_fingerprint: cache.spec_json_fingerprint,
+            gzip_key: cache.docs_gzip_key,
+            gzip_fingerprint: cache.docs_gzip_fingerprint,
             output_fingerprints: Some(&cache.openapi_file_fingerprints),
         }
     }
 
     /// The fingerprint recorded for the sidecar at `path` of content `hash`,
     /// when it is still that file's fingerprint.
-    fn intact(path: &Path, hash: u64, previous: (Option<u64>, Option<u64>)) -> Option<u64> {
+    pub(super) fn intact(
+        path: &Path,
+        hash: u64,
+        previous: (Option<u64>, Option<u64>),
+    ) -> Option<u64> {
         let (previous_hash, fingerprint) = previous;
         (previous_hash == Some(hash))
             .then_some(fingerprint)
@@ -100,30 +110,37 @@ pub(super) struct EmbeddedSpecWrite {
 
 /// Whether `path` already holds exactly `content`.
 ///
-/// A cheap `metadata().len()` pre-check skips the full `read_to_string`
+/// A cheap `metadata().len()` pre-check skips the full read
 /// whenever the byte length alone proves the content changed (the common
 /// case when a regenerated spec differs) — only an exact length match
 /// falls back to the full read + compare.  Missing or unreadable files
 /// count as "changed", so the caller writes — exactly like the previous
 /// `read_to_string(...).map_or(true, |e| e != content)` this replaces.
-pub(super) fn content_unchanged(path: &Path, content: &str) -> bool {
+pub(super) fn content_unchanged(path: &Path, content: impl AsRef<[u8]>) -> bool {
+    let content = content.as_ref();
     super::profile::bump(super::profile::Counter::FileCompare);
     std::fs::metadata(path).is_ok_and(|m| m.len() == content.len() as u64) && {
         super::profile::bump(super::profile::Counter::FileRead);
-        std::fs::read_to_string(path).is_ok_and(|existing| existing == content)
+        std::fs::read(path).is_ok_and(|existing| existing == content)
     }
 }
 
 /// Atomically replace `path` with `content` (no-op when identical) and
 /// return its metadata fingerprint.
-pub(super) fn write_if_changed(path: &Path, content: &str) -> std::io::Result<Option<u64>> {
+pub(super) fn write_if_changed(
+    path: &Path,
+    content: impl AsRef<[u8]>,
+) -> std::io::Result<Option<u64>> {
     super::sidecar_write::write_atomic(path, content)?;
     Ok(path_fingerprint(path))
 }
 
 /// [`write_if_changed`] of a content-addressed sidecar whose stem is pruned
 /// right after (see `sidecar_write::write_atomic_in_stem`).
-pub(super) fn write_sidecar_if_changed(path: &Path, content: &str) -> std::io::Result<Option<u64>> {
+pub(super) fn write_sidecar_if_changed(
+    path: &Path,
+    content: impl AsRef<[u8]>,
+) -> std::io::Result<Option<u64>> {
     super::sidecar_write::write_atomic_in_stem(path, content)?;
     Ok(path_fingerprint(path))
 }
@@ -481,7 +498,7 @@ fn pretty_stem(tag: &str) -> String {
     format!("openapi_pretty-{tag}")
 }
 
-fn vespera_dir() -> std::path::PathBuf {
+pub(super) fn vespera_dir() -> std::path::PathBuf {
     let manifest_dir = crate::env_access::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     find_target_dir(Path::new(&manifest_dir)).join("vespera")
 }

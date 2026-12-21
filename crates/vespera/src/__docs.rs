@@ -1,12 +1,24 @@
 //! Runtime half of the `docs_url` / `redoc_url` / `spec_url` routes that
 //! `vespera!` emits (private: only generated code names it).
 //!
-//! Each route keeps its document in a `static` [`CachedDocument`](crate::__docs::CachedDocument): built on
-//! the first request (the Swagger UI / ReDoc page rendered from the spec, or
-//! the spec itself), then served for the rest of the process as a
-//! `&'static str` body with a strong `ETag`. A request whose `If-None-Match`
-//! names that tag (or `*`) gets `304 Not Modified` and no body, so a browser
-//! re-fetching an unchanged spec or page transfers no document bytes.
+//! Each route keeps its document in a `static` [`CachedDocument`](crate::__docs::CachedDocument) with two
+//! representations, each built once and then served for the rest of the
+//! process as a `&'static` body with its own strong `ETag`:
+//!
+//! * **identity** — the Swagger UI / ReDoc page rendered from the spec, or the
+//!   spec itself, built on the first request that wants it;
+//! * **gzip** (`Content-Encoding: gzip`) — chosen when the request's
+//!   `Accept-Encoding` allows it ([`accepts_gzip`](crate::__docs::accepts_gzip)). `vespera!` compresses the
+//!   document at compile time ([`Gzip::Static`](crate::__docs::Gzip::Static), a
+//!   [`Precompressed`](crate::__docs::Precompressed) bundle:
+//!   the binary compresses nothing); a `merge = [...]` spec, only known at
+//!   runtime, is compressed once on its first gzip request ([`Gzip::Lazy`](crate::__docs::Gzip::Lazy)).
+//!
+//! Every response carries `Vary: accept-encoding`. A request whose
+//! `If-None-Match` names the tag of the representation it would get (or `*`)
+//! gets `304 Not Modified` and no body, so a browser re-fetching an unchanged
+//! spec or page transfers no document bytes. A request without
+//! `Accept-Encoding` (an in-process JNI / FFI fetch) always gets identity.
 
 use std::{borrow::Cow, sync::OnceLock};
 
@@ -15,71 +27,138 @@ use axum::{
     extract::Request,
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+        header::{
+            ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+            VARY,
+        },
     },
     response::Response,
 };
+/// The compressor of [`Gzip::Lazy`] (deterministic: fixed level, no `MTIME`).
+pub use vespera_core::gzip::gzip;
 
 /// A document served by one generated docs route (see the module docs).
 pub struct CachedDocument {
-    entry: OnceLock<Entry>,
+    identity: OnceLock<Variant>,
+    gzip: OnceLock<Variant>,
 }
 
-struct Entry {
-    body: Cow<'static, str>,
-    /// `"<fnv1a-64 of the body, 16 hex digits>-<length, hex>"`.
+/// Where the gzip representation of a document comes from.
+#[derive(Clone, Copy)]
+pub enum Gzip {
+    /// Compressed by `vespera!` at compile time (a [`Precompressed`] slot).
+    Static(&'static [u8]),
+    /// Compressed from the identity document by this function on the first
+    /// gzip request (the runtime-merged spec and its pages).
+    Lazy(fn(&[u8]) -> Vec<u8>),
+}
+
+/// One representation: its body, strong `ETag` and `Content-Length`.
+struct Variant {
+    body: Cow<'static, [u8]>,
+    /// The body length, sent on `200` and `304` alike (RFC 9110 §8.6 allows it
+    /// on a `304` only with the value a `200` would carry; built once, so no
+    /// response formats it).
+    length: HeaderValue,
+    /// `"<fnv1a-64 of the body, 16 hex digits>-<length, hex><suffix>"`.
     etag: HeaderValue,
 }
 
-impl Entry {
-    fn new(body: Cow<'static, str>) -> Self {
-        let etag = format!("\"{:016x}-{:x}\"", fnv1a64(body.as_bytes()), body.len());
+impl Variant {
+    fn new(body: Cow<'static, [u8]>, suffix: &str) -> Self {
+        let etag = format!("\"{:016x}-{:x}{suffix}\"", fnv1a64(&body), body.len());
         Self {
             etag: HeaderValue::try_from(etag)
-                .expect("hex digits and quotes are a valid header value"),
+                .expect("hex digits, a fixed suffix and quotes are a valid header value"),
+            length: HeaderValue::from(body.len()),
             body,
         }
     }
 }
 
+/// Suffix of the gzip representation's `ETag`: the two tags of one document
+/// never compare equal, even under the weak comparison.
+const GZIP_TAG_SUFFIX: &str = "-gzip";
+
 impl CachedDocument {
-    /// An empty slot; the document is built by the first [`Self::respond`].
+    /// An empty slot; each representation is built by the first
+    /// [`Self::respond`] that selects it.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entry: OnceLock::new(),
+            identity: OnceLock::new(),
+            gzip: OnceLock::new(),
         }
     }
 
-    /// The response to `request`: `200` with the document (built by `build`
-    /// on the first call) as `content_type`, or `304` without a body when
-    /// `If-None-Match` matches. Both carry the `ETag`.
+    /// The response to `request`: `200` with the representation its
+    /// `Accept-Encoding` selects (the identity document built by `build` on
+    /// first use, or the gzip one from `compressed`) as `content_type`, or `304`
+    /// without a body when `If-None-Match` names that representation's tag.
+    /// All carry the `ETag`, `Vary: accept-encoding` and the representation's
+    /// `Content-Length` (`HEAD` keeps it; axum would format a length per
+    /// response, and `0` on a `304`).
     ///
     /// Takes the request by reference (the route's `Request` extractor moves
     /// it, so no header map is cloned) and allocates no more than a plain
-    /// `(headers, &'static str)` response does: the body and both header
-    /// values are shared, never copied.
+    /// `(headers, &'static str)` response does: the body and every header
+    /// value are shared, never copied.
     pub fn respond(
         &'static self,
         request: &Request,
         content_type: &'static str,
         build: fn() -> Cow<'static, str>,
+        compressed: Gzip,
     ) -> Response {
-        let entry: &'static Entry = self.entry.get_or_init(|| Entry::new(build()));
-        let mut response = if if_none_match(request.headers(), &entry.etag) {
+        let gzipped = accepts_gzip(request.headers());
+        let variant = if gzipped {
+            self.gzip_variant(build, compressed)
+        } else {
+            self.identity_variant(build)
+        };
+        let mut response = if if_none_match(request.headers(), &variant.etag) {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             response
         } else {
-            let body: &'static str = &entry.body;
+            let body: &'static [u8] = &variant.body;
             let mut response = Response::new(Body::from(body));
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if gzipped {
+                headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
             response
         };
-        response.headers_mut().insert(ETAG, entry.etag.clone());
+        let headers = response.headers_mut();
+        headers.insert(ETAG, variant.etag.clone());
+        headers.insert(CONTENT_LENGTH, variant.length.clone());
+        headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
         response
+    }
+
+    fn identity_variant(&'static self, build: fn() -> Cow<'static, str>) -> &'static Variant {
+        self.identity.get_or_init(|| {
+            let body = match build() {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            };
+            Variant::new(body, "")
+        })
+    }
+
+    fn gzip_variant(
+        &'static self,
+        build: fn() -> Cow<'static, str>,
+        compressed: Gzip,
+    ) -> &'static Variant {
+        self.gzip.get_or_init(|| {
+            let body = match compressed {
+                Gzip::Static(bytes) => Cow::Borrowed(bytes),
+                Gzip::Lazy(compress) => Cow::Owned(compress(&self.identity_variant(build).body)),
+            };
+            Variant::new(body, GZIP_TAG_SUFFIX)
+        })
     }
 }
 
@@ -89,12 +168,129 @@ impl Default for CachedDocument {
     }
 }
 
+/// The gzip members `vespera!` compressed at compile time, one per document
+/// (empty when the route is not configured).
+///
+/// The bundle file is three slots, each a little-endian `u32` length and that
+/// many bytes: the spec, the Swagger UI page, the ReDoc page.
+#[derive(Clone, Copy, Debug)]
+pub struct Precompressed {
+    /// The `spec_url` document.
+    pub spec: &'static [u8],
+    /// The `docs_url` page.
+    pub swagger_ui: &'static [u8],
+    /// The `redoc_url` page.
+    pub redoc: &'static [u8],
+}
+
+impl Precompressed {
+    /// Split `bundle` into its slots (evaluated at compile time by the
+    /// generated `const`, so a malformed bundle is a compile error).
+    ///
+    /// # Panics
+    ///
+    /// When `bundle` is not exactly three length-prefixed slots.
+    #[must_use]
+    pub const fn parse(bundle: &'static [u8]) -> Self {
+        let (spec, rest) = slot(bundle);
+        let (swagger_ui, rest) = slot(rest);
+        let (redoc, rest) = slot(rest);
+        assert!(
+            rest.is_empty(),
+            "vespera: trailing bytes in the gzip bundle"
+        );
+        Self {
+            spec,
+            swagger_ui,
+            redoc,
+        }
+    }
+}
+
+/// The first length-prefixed slot of `bytes` and what follows it.
+const fn slot(bytes: &'static [u8]) -> (&'static [u8], &'static [u8]) {
+    assert!(bytes.len() >= 4, "vespera: truncated gzip bundle");
+    let (len, rest) = bytes.split_at(4);
+    let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+    assert!(rest.len() >= len, "vespera: truncated gzip bundle");
+    rest.split_at(len)
+}
+
 /// 64-bit FNV-1a: stable across Rust releases and platforms, so the tag of an
 /// unchanged document survives a rebuild (a client keeps its cached copy).
 fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Whether the `Accept-Encoding` fields prefer gzip to identity
+/// (RFC 9110 §12.5.3).
+///
+/// gzip (or its alias `x-gzip`, else `*`) must carry a non-zero qvalue, and
+/// one at least as high as identity's when identity is listed (or covered by
+/// `*`); an unlisted identity stays acceptable without outranking gzip. A
+/// coding listed twice keeps its lowest qvalue, so a refusal always wins. No
+/// field, an empty field, an element with a malformed qvalue (ignored) or a
+/// field that is not visible ASCII (skipped) never selects gzip on its own.
+#[must_use]
+pub fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let (mut gzip, mut identity, mut any) = (None, None, None);
+    for field in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(field) = field.to_str() else {
+            continue;
+        };
+        for element in field.split(',') {
+            let mut parts = element.split(';');
+            let coding = parts.next().unwrap_or_default().trim();
+            let Some(q) = qvalue(parts) else {
+                continue;
+            };
+            let slot =
+                if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                    &mut gzip
+                } else if coding.eq_ignore_ascii_case("identity") {
+                    &mut identity
+                } else if coding == "*" {
+                    &mut any
+                } else {
+                    continue;
+                };
+            *slot = Some(slot.map_or(q, |old: u16| old.min(q)));
+        }
+    }
+    let gzip = gzip.or(any).unwrap_or(0);
+    gzip > 0 && identity.or(any).is_none_or(|identity| gzip >= identity)
+}
+
+/// The qvalue (in thousandths) among an element's `;`-separated parameters:
+/// `1000` without a `q`, `None` when a `q` is malformed (`qvalue = ( "0" [
+/// "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`).
+fn qvalue<'a>(parameters: impl Iterator<Item = &'a str>) -> Option<u16> {
+    for parameter in parameters {
+        let Some((name, value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("q") {
+            continue;
+        }
+        let value = value.trim();
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        if fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let thousandths = fraction
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .take(3)
+            .fold(0u16, |value, digit| value * 10 + u16::from(digit - b'0'));
+        return match whole {
+            "0" => Some(thousandths),
+            "1" if thousandths == 0 => Some(1000),
+            _ => None,
+        };
+    }
+    Some(1000)
 }
 
 /// Whether any `If-None-Match` field matches `etag` (RFC 9110 §13.1.2): `*`,
@@ -138,34 +334,4 @@ fn list_matches(mut list: &[u8], opaque: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::{fnv1a64, list_matches};
-
-    #[rstest]
-    #[case::exact(r#""abc""#, true)]
-    #[case::weak(r#"W/"abc""#, true)]
-    #[case::star("*", true)]
-    #[case::listed_later(r#""x", W/"y" ,"abc""#, true)]
-    #[case::padded(" \t\"abc\" ", true)]
-    #[case::other(r#""abd""#, false)]
-    #[case::prefix_only(r#""ab""#, false)]
-    #[case::empty("", false)]
-    #[case::separators_only(" , ,", false)]
-    #[case::unquoted("abc", false)]
-    #[case::weak_unquoted("W/abc", false)]
-    #[case::unterminated(r#""abc"#, false)]
-    #[case::malformed_before_match(r#"abc, "abc""#, false)]
-    fn if_none_match_lists(#[case] list: &str, #[case] matches: bool) {
-        assert_eq!(list_matches(list.as_bytes(), b"abc"), matches);
-    }
-
-    /// The published FNV-1a 64 test vectors.
-    #[test]
-    fn fnv1a64_matches_the_reference_vectors() {
-        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
-    }
-}
+mod tests;

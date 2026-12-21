@@ -10,8 +10,8 @@ use crate::{
     metadata::{CollectedMetadata, StructMetadata},
     route_impl::StoredRouteInfo,
     router_codegen::{
-        ProcessedVesperaInput, apply_export_prefix, generate_router_code, namespace_export_schemas,
-        schema_namespace_from_prefix,
+        EmbeddedDocs, ProcessedVesperaInput, apply_export_prefix, generate_router_code,
+        namespace_export_schemas, schema_namespace_from_prefix,
     },
 };
 
@@ -23,6 +23,7 @@ use super::{
         sidecar_matches, storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
+    docs_gzip::{DocsGzip, load_docs_gzip, write_docs_gzip},
     invocation::invocation_tag,
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
@@ -157,20 +158,26 @@ pub fn process_vespera_macro(
     // failure downgrades to a full regeneration, which rewrites the
     // sidecars: corruption self-heals on the next build. Outputs that still
     // carry the fingerprints recorded when they were written are not read.
+    let docs_gzip = DocsGzip::of(processed);
     let sidecars = cached.as_ref().and_then(|c| {
-        load_validated_sidecar_specs_for(
+        let specs = load_validated_sidecar_specs_for(
             &tag,
             c.spec_json_hash,
             c.spec_pretty_hash,
             c.spec_json_fingerprint,
             c.spec_pretty_fingerprint,
             openapi_outputs_intact(&processed.openapi_file_names, &c.openapi_file_fingerprints),
-        )
+        )?;
+        let recorded = (c.docs_gzip_key, c.docs_gzip_fingerprint);
+        let gzip = load_docs_gzip(&tag, docs_gzip, c.spec_json_hash, recorded).ok()?;
+        Some((specs, gzip))
     });
     stage("validate_sidecar_specs");
 
-    let (metadata, spec_tokens, gated_conflicts) = if let (Some(sidecars), Some(cache)) =
-        (sidecars, cached)
+    let (metadata, embedded, gated_conflicts) = if let (
+        Some((sidecars, gzip_tokens)),
+        Some(cache),
+    ) = (sidecars, cached)
     {
         let mut metadata = cache.metadata;
         finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
@@ -190,7 +197,11 @@ pub fn process_vespera_macro(
         ensure_openapi_files_from_cache(&processed.openapi_file_names, sidecars.pretty.as_deref())?;
         stage("ensure_openapi_files_from_cache");
 
-        (metadata, sidecars.spec_tokens, gated_conflicts)
+        let embedded = sidecars.spec_tokens.map(|spec| EmbeddedDocs {
+            spec,
+            gzip: gzip_tokens,
+        });
+        (metadata, embedded, gated_conflicts)
     } else {
         // Borrow the pre-scanned `(path, mtime)` pairs as `&Path` — no
         // PathBuf clone of the whole file list per cache-miss expansion.
@@ -252,10 +263,24 @@ pub fn process_vespera_macro(
             (json, hash)
         });
         let spec_json_hash = spec_json.as_ref().map(|(_, hash)| *hash);
+        let gzip = match (docs_gzip, spec_json.as_ref()) {
+            (Some(docs), Some((json, hash))) => {
+                Some(write_docs_gzip(&tag, docs, json, *hash, &previous)?)
+            }
+            _ => None,
+        };
+        stage("write_docs_gzip");
         let embed_spec = write_spec_for_embedding(&tag, spec_json, &previous)?;
         let (spec_tokens, spec_json_fingerprint) =
             embed_spec.map_or((None, None), |spec| (Some(spec.tokens), spec.fingerprint));
         stage("write_spec_for_embedding");
+        let (docs_gzip_key, docs_gzip_fingerprint) = gzip
+            .as_ref()
+            .map_or((None, None), |gzip| (Some(gzip.key), gzip.fingerprint));
+        let embedded = spec_tokens.map(|spec| EmbeddedDocs {
+            spec,
+            gzip: gzip.map(|gzip| gzip.tokens),
+        });
 
         // Persist cache (best-effort, failures are silent) — spec
         // contents live in the sidecar files; only hashes are cached.
@@ -274,12 +299,14 @@ pub fn process_vespera_macro(
                 spec_pretty_fingerprint: spec_pretty_hash.and(spec_pretty_fingerprint),
                 openapi_file_fingerprints,
                 include_fingerprint: None,
+                docs_gzip_key,
+                docs_gzip_fingerprint: docs_gzip_key.and(docs_gzip_fingerprint),
             },
             &cache_metadata,
         );
         stage("write_cache");
 
-        (metadata, spec_tokens, gated_conflicts)
+        (metadata, embedded, gated_conflicts)
     };
     let mut export_checks = merged_export_checks(&processed.merge, &merge_specs);
     export_checks.extend(gated_conflicts);
@@ -298,7 +325,7 @@ pub fn process_vespera_macro(
         processed.docs_url.as_deref(),
         processed.redoc_url.as_deref(),
         processed.spec_url.as_deref(),
-        spec_tokens,
+        embedded,
         &processed.merge,
         &cron_jobs,
     );
@@ -575,6 +602,8 @@ pub fn process_export_app(
                 spec_pretty_fingerprint: None,
                 openapi_file_fingerprints: HashMap::new(),
                 include_fingerprint,
+                docs_gzip_key: None,
+                docs_gzip_fingerprint: None,
             },
             &cache_metadata,
         );

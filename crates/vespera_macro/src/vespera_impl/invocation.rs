@@ -25,7 +25,8 @@ use super::{
 
 /// File-name tag (`<crate>-<16 hex>`) for one `vespera!` invocation's
 /// route cache (`routes-<tag>.cache`) and spec sidecars (content-addressed
-/// `vespera_spec-<tag>-<16 hex>.json`, `openapi_pretty-<tag>-<16 hex>.json`).
+/// `vespera_spec-<tag>-<16 hex>.json`, `openapi_pretty-<tag>-<16 hex>.json`,
+/// `vespera_gzip-<tag>-<16 hex>.bin`).
 ///
 /// Depends only on the macro arguments as written
 /// ([`ProcessedVesperaInput::literal_hash`]) — never on disk contents (merged

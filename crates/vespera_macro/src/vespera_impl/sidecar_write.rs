@@ -49,19 +49,19 @@ const SUPERSESSION_LOG_LIMIT: usize = 64;
 
 /// Replace `path` with `content` atomically, skipping the write when it
 /// already holds exactly that.
-pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    write_atomic_swept(path, content, true)
+pub(super) fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
+    write_atomic_swept(path, content.as_ref(), true)
 }
 
 /// [`write_atomic`] of a `<stem>-<16 hex>.json` sidecar or a `<stem>.selected`
 /// marker that [`prune_superseded`] of its stem runs after: that scan sweeps
 /// its interrupted temp files ([`is_temp_leftover`]), so the write does not
 /// scan the directory for them too.
-pub(super) fn write_atomic_in_stem(path: &Path, content: &str) -> io::Result<()> {
-    write_atomic_swept(path, content, false)
+pub(super) fn write_atomic_in_stem(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
+    write_atomic_swept(path, content.as_ref(), false)
 }
 
-fn write_atomic_swept(path: &Path, content: &str, sweep: bool) -> io::Result<()> {
+fn write_atomic_swept(path: &Path, content: &[u8], sweep: bool) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     if super::openapi_io::content_unchanged(path, content) {
         return Ok(());
@@ -128,12 +128,29 @@ fn is_aged(entry: &std::fs::DirEntry, now: SystemTime, age: Duration) -> bool {
         .is_ok_and(|modified| now.duration_since(modified).unwrap_or_default() >= age)
 }
 
+/// Extensions of content-addressed sidecars: `.json` for the spec texts the
+/// generated code `include_str!`s, `.bin` for binary ones it `include_bytes!`
+/// (the docs gzip bundle). A stem only ever uses one of them.
+pub(super) const SIDECAR_EXTENSIONS: [&str; 2] = [".json", ".bin"];
+
 /// `<dir>/<stem>-<hash>.json`, the content-addressed name for `content`.
 pub(super) fn content_addressed(dir: &Path, stem: &str, hash: u64) -> PathBuf {
     dir.join(format!("{stem}-{hash:016x}.json"))
 }
 
-/// Remove `<stem>-<16 hex>.json` siblings of `keep` that have been superseded
+/// `<dir>/<stem>-<hash>.bin`: [`content_addressed`] for binary content.
+pub(super) fn content_addressed_bin(dir: &Path, stem: &str, hash: u64) -> PathBuf {
+    dir.join(format!("{stem}-{hash:016x}.bin"))
+}
+
+/// `name` without its [`SIDECAR_EXTENSIONS`] suffix, if it has one.
+pub(super) fn strip_sidecar_extension(name: &str) -> Option<&str> {
+    SIDECAR_EXTENSIONS
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))
+}
+
+/// Remove `<stem>-<16 hex>.json` / `.bin` siblings of `keep` that have been superseded
 /// for at least [`PRUNE_AFTER`] (the age runs from the supersession time in the
 /// marker, not from the file's creation). Best-effort: failures only leave a
 /// stale file behind.
@@ -231,7 +248,7 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
     let times = supersession_times(&marker);
     let sibling = |name: &str| {
         name.strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(".json"))
+            .and_then(strip_sidecar_extension)
             .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
     };
     // A file the log does not name (an old marker, or a record dropped past
@@ -289,7 +306,11 @@ fn is_temp_leftover(name: &str, stem: &str) -> bool {
     };
     rest.get(..16)
         .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        && rest[16..].starts_with(".json.")
+        && SIDECAR_EXTENSIONS.iter().any(|extension| {
+            rest[16..]
+                .strip_prefix(extension)
+                .is_some_and(|tail| tail.starts_with('.'))
+        })
 }
 
 /// `<pid>-<n>`, the `process::id()` and counter `write_atomic` puts in a temp
@@ -410,6 +431,38 @@ mod tests {
         assert!(!leftover.exists());
         assert!(live.exists());
         assert!(other.exists());
+    }
+
+    /// A binary (`.bin`) stem prunes like a `.json` one: superseded siblings
+    /// and old interrupted temp files go, other names stay.
+    #[test]
+    fn prune_handles_binary_sidecars() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let stem = "vespera_gzip-app";
+        let keep = content_addressed_bin(dir, stem, 1);
+        let old = content_addressed_bin(dir, stem, 2);
+        let leftover = dir.join(format!(".{stem}-{:016x}.bin.123-4.tmp", 3));
+        let not_a_sidecar = dir.join(format!("{stem}-{:016x}.gz", 4));
+        let not_a_temp = dir.join(format!(".{stem}-{:016x}.binx.1-2.tmp", 5));
+        for path in [&keep, &old, &leftover, &not_a_sidecar, &not_a_temp] {
+            fs::write(path, "x").unwrap();
+            set_age(path, Duration::from_secs(60 * 60));
+        }
+        assert_eq!(
+            keep.file_name().unwrap(),
+            "vespera_gzip-app-0000000000000001.bin"
+        );
+
+        prune_superseded_older_than(&keep, stem, Duration::ZERO);
+        assert!(keep.exists());
+        assert!(!old.exists());
+        assert!(!leftover.exists());
+        assert!(not_a_sidecar.exists());
+        assert!(not_a_temp.exists());
+        assert_eq!(strip_sidecar_extension("a.json"), Some("a"));
+        assert_eq!(strip_sidecar_extension("a.bin"), Some("a"));
+        assert_eq!(strip_sidecar_extension("a.gz"), None);
     }
 
     /// R53-MR6-L1: the `<stem>.selected` marker is rewritten through

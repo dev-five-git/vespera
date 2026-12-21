@@ -155,6 +155,12 @@ impl TestResponse {
         &self.headers
     }
 
+    /// The raw body (a gzip member, an image, ...).
+    #[must_use]
+    pub const fn bytes(&self) -> &Bytes {
+        &self.body
+    }
+
     #[must_use]
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()

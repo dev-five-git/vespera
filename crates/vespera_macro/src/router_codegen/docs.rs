@@ -23,17 +23,20 @@ impl DocsPage {
 
 /// A `GET` route serving the document `build` returns (built once per
 /// process) as `content_type` through `vespera::__docs::CachedDocument`, which
-/// adds a strong `ETag` and answers a matching `If-None-Match` with `304`.
+/// adds a strong `ETag` per representation, answers a matching
+/// `If-None-Match` with `304`, and serves the `gzip` representation (a
+/// `vespera::__docs::Gzip`) to a client whose `Accept-Encoding` allows it.
 fn cached_document_route(
     url: &str,
     content_type: &str,
     build: &proc_macro2::TokenStream,
+    gzip: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let method_path = http_method_to_token_stream(HttpMethod::Get);
     quote!(
         .route(#url, #method_path(|__vespera_request: vespera::axum::extract::Request| async move {
             static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
-            DOCUMENT.respond(&__vespera_request, #content_type, || (#build).into())
+            DOCUMENT.respond(&__vespera_request, #content_type, || (#build).into(), #gzip)
         }))
     )
 }
@@ -46,12 +49,14 @@ pub(super) fn generate_docs_route_tokens(
     url: &str,
     page: DocsPage,
     spec_expr: &proc_macro2::TokenStream,
+    gzip: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let renderer = page.renderer();
     cached_document_route(
         url,
         "text/html; charset=utf-8",
         &quote!(#renderer(#spec_expr)),
+        gzip,
     )
 }
 
@@ -60,6 +65,7 @@ pub(super) fn generate_docs_route_tokens(
 pub(super) fn generate_spec_route_tokens(
     url: &str,
     spec_expr: &proc_macro2::TokenStream,
+    gzip: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    cached_document_route(url, "application/json", spec_expr)
+    cached_document_route(url, "application/json", spec_expr, gzip)
 }

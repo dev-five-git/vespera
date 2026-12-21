@@ -113,7 +113,8 @@ pub mod docs {
 }
 
 /// Runtime of the generated `docs_url` / `redoc_url` / `spec_url` routes
-/// (`ETag` / `304`). Not public API: only `vespera!` output names it.
+/// (gzip negotiation, `ETag` / `304`). Not public API: only `vespera!` output
+/// names it.
 #[doc(hidden)]
 pub mod __docs;
 

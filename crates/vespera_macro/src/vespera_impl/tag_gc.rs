@@ -3,7 +3,8 @@
 //! Every build file of a `vespera!` call is named by its invocation tag
 //! (`<crate tag>-<16 hex>`, see `super::invocation`): the route cache
 //! `routes-<tag>.cache` and the content-addressed sidecars
-//! `openapi_pretty-<tag>-<hash>.json` / `vespera_spec-<tag>-<hash>.json` with
+//! `openapi_pretty-<tag>-<hash>.json` / `vespera_spec-<tag>-<hash>.json` /
+//! `vespera_gzip-<tag>-<hash>.bin` with
 //! their `.selected` markers. Editing the macro's literal arguments gives the
 //! call a new tag, and `prune_superseded` only ever prunes within one stem, so
 //! the old tag's files stayed in `target/vespera` for good.
@@ -116,20 +117,22 @@ fn is_file_of(name: &str, tag: &str) -> bool {
     if name == format!("routes-{tag}.cache") {
         return true;
     }
-    ["openapi_pretty", "vespera_spec"].iter().any(|kind| {
-        name.strip_prefix(kind)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .and_then(|rest| rest.strip_prefix(tag))
-            .is_some_and(|rest| {
-                rest == ".selected"
-                    || rest
-                        .strip_prefix('-')
-                        .and_then(|rest| rest.strip_suffix(".json"))
-                        .is_some_and(|hash| {
-                            hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                        })
-            })
-    })
+    ["openapi_pretty", "vespera_spec", "vespera_gzip"]
+        .iter()
+        .any(|kind| {
+            name.strip_prefix(kind)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .and_then(|rest| rest.strip_prefix(tag))
+                .is_some_and(|rest| {
+                    rest == ".selected"
+                        || rest
+                            .strip_prefix('-')
+                            .and_then(super::sidecar_write::strip_sidecar_extension)
+                            .is_some_and(|hash| {
+                                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                })
+        })
 }
 
 #[cfg(test)]
@@ -148,6 +151,9 @@ mod tests {
             format!("openapi_pretty-{tag}-0123456789abcdef.json"),
             format!("vespera_spec-{tag}.selected"),
             format!("vespera_spec-{tag}-0123456789abcdef.json"),
+            format!("vespera_gzip-{tag}.selected"),
+            format!("vespera_gzip-{tag}-0123456789abcdef.bin"),
+            format!(".vespera_gzip-{tag}-0123456789abcdef.bin.12-3.tmp"),
             format!(".vespera_spec-{tag}-0123456789abcdef.json.12-3.tmp"),
             format!(".openapi_pretty-{tag}.selected.12-3.tmp"),
         ]

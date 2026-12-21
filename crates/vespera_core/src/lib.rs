@@ -12,6 +12,7 @@
 pub mod cron;
 pub mod docs;
 mod extensions;
+pub mod gzip;
 pub mod openapi;
 pub mod route;
 pub mod schema;
