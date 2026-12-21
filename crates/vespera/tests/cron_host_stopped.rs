@@ -45,7 +45,9 @@ fn a_stopped_host_runtime_is_not_a_runtime_to_start_jobs_on() {
     // Not host-loaded: the jobs run on the dedicated scheduler thread.
     vespera::cron::start_once(&STANDALONE, jobs());
     assert!(STANDALONE.is_completed());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The job is due every second; the bound only ends a run in which it
+    // never fires, so it is generous enough for a starved runner.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while TICKS.load(Ordering::SeqCst) == 0 {
         assert!(Instant::now() < deadline, "the job never ran");
         std::thread::sleep(Duration::from_millis(50));

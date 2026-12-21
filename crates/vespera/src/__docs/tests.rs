@@ -380,3 +380,46 @@ fn a_build_queued_at_shutdown_still_releases_the_request() {
     let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
     assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
 }
+
+/// The first request is cancelled (its client went away) while its build
+/// task is still queued: the task is not cancelled with it, so the document
+/// is built as soon as the pool frees up — and whichever comes first, that
+/// task or a later request's `respond`, the document is built once and no
+/// later `prepare` waits for anything.
+#[test]
+fn a_cancelled_first_request_does_not_leave_the_document_unbuilt() {
+    use futures_util::FutureExt;
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn build() -> Cow<'static, str> {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        "hello".into()
+    }
+    let runtime = one_blocking_thread();
+    let (release, holder) = hold_the_blocking_pool(&runtime);
+    let request = gzip_request();
+    let _context = runtime.enter();
+
+    let mut first = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    assert_eq!((&mut first).now_or_never(), None, "queued");
+    drop(first);
+    // A request right behind the cancelled one is not stalled either.
+    let later = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
+    assert_eq!(later.now_or_never(), Some(()));
+    assert!(DOCUMENT.gzip.get().is_none(), "nothing was built yet");
+
+    // The pool frees up: the queued task runs although nobody awaits it.
+    release.send(()).unwrap();
+    runtime.block_on(async {
+        holder.await.unwrap();
+        // The pool has one thread and runs its queue in order: this task
+        // ends after the build task did.
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+    });
+    assert!(DOCUMENT.gzip.get().is_some(), "built by the orphaned task");
+    let ready = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
+    assert_eq!(ready.now_or_never(), Some(()));
+    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+}
