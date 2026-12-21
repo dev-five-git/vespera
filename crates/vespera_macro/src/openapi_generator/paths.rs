@@ -585,7 +585,7 @@ pub(super) type OperationBuilder<'a> = dyn Fn(
 /// nested hold never releases the force this section still needs; the force
 /// is released even when a worker panics.
 struct FallbackGuard {
-    _hold: crate::schema_macro::file_cache::ForceHold<'static>,
+    _hold: crate::schema_macro::file_cache::Forced,
 }
 
 #[cfg(test)]
@@ -722,6 +722,10 @@ fn run_parallel<T: Sync, R: Send>(
     // file, so a snapshot taken afterwards is always `None` and every worker
     // would resolve types at the crate root.
     let call_site = crate::schema_macro::call_site_module_snapshot();
+    // So is the call-site FILE the crate layout is derived from: without it a
+    // worker resolved every `crate::` path in the `src/lib.rs` layout, whatever
+    // target the macro was invoked from.
+    let call_site_file = crate::schema_macro::crate_layout::call_site_file();
     let _guard = FallbackGuard::force();
     let chunk_size = jobs.len().div_ceil(workers);
     // Workers do not inherit the caller's thread-locals.
@@ -738,11 +742,13 @@ fn run_parallel<T: Sync, R: Send>(
             let stored_defaults = std::sync::Arc::clone(&stored_defaults);
             let files = std::sync::Arc::clone(&files);
             let call_site = call_site.clone();
+            let call_site_file = call_site_file.clone();
             handles.push(scope.spawn(move || {
                 request_view::install(input_names);
                 crate::env_access::test_env::install(test_env);
                 super::install_stored_defaults(stored_defaults);
                 crate::schema_macro::install_call_site_module(call_site);
+                crate::schema_macro::crate_layout::install_call_site(call_site_file);
                 crate::schema_macro::file_cache::share::install(&files);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let results: syn::Result<Vec<R>> =
@@ -809,3 +815,5 @@ fn worker_error(error: &syn::Error) -> syn::Error {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_call_site;

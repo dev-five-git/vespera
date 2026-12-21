@@ -84,7 +84,7 @@ mod lookups;
 pub use derived::derived_computes;
 pub use derived::derived_cutoff;
 pub use derived::{
-    ForceHold, canonicalize_cached, derived, force_fallback, with_fallback_parse,
+    Forced, canonicalize_cached, derived, force_fallback, with_fallback_parse,
 };
 /// Line-accurate per-file data, all from one fallback parse.
 mod facets;

@@ -315,11 +315,28 @@ fn set_fallback(forced: bool) {
     }
 }
 
+/// A hold of the forced fallback ([`force_fallback`]) and, with it, of the
+/// call-site file its thread answers meanwhile.
+pub struct Forced {
+    // Dropped in this order: the force is released first, the pin after.
+    _hold: ForceHold<'static>,
+    _call_site: crate::schema_macro::crate_layout::CallSitePin,
+}
+
 /// Force proc-macro2's fallback implementation (spans carry real positions)
 /// until the returned guard drops. Holds nest across threads: a worker's hold
 /// never releases the force of the thread that started the parallel section.
-pub fn force_fallback() -> ForceHold<'static> {
-    FALLBACK_FORCE.hold(set_fallback)
+///
+/// The thread's call-site file is pinned first (`crate_layout::pin_call_site`):
+/// under the forced fallback `Span::call_site()` has no file, and everything
+/// run meanwhile on this thread would resolve `crate::` paths in the
+/// `src/lib.rs` layout instead of the invoking target's.
+pub fn force_fallback() -> Forced {
+    let call_site = crate::schema_macro::crate_layout::pin_call_site();
+    Forced {
+        _hold: FALLBACK_FORCE.hold(set_fallback),
+        _call_site: call_site,
+    }
 }
 
 /// Parse `content` with proc-macro2's fallback implementation forced, so
