@@ -303,13 +303,12 @@ fn shared_names<'a>(
         .map(str::to_string)
         .collect();
     let responses = declared.map(|responses| {
-        responses
-            .iter()
-            .map(|(status, ty)| {
-                let named = shared.qualify_type(ty, &module);
-                (*status, named.unwrap_or_else(|| ty.clone()))
-            })
-            .collect()
+        let mut named = Vec::with_capacity(responses.len());
+        for (status, ty) in responses.iter() {
+            let resolved = shared.qualify_type(ty, &module);
+            named.push((*status, resolved.unwrap_or_else(|| ty.clone())));
+        }
+        Cow::Owned(named)
     });
     let sig = shared.qualify_signature(fn_sig, &module);
     (sig.map_or(Cow::Borrowed(fn_sig), Cow::Owned), responses)
