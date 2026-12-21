@@ -267,13 +267,63 @@ fn fresh_cache() -> VesperaCache {
         file_fingerprints: HashMap::from([("routes/users.rs".to_string(), 22u64)]),
         schema_hash: 33,
         config_hash: 44,
-        metadata: CollectedMetadata::new(),
         spec_json_hash: None,
         spec_pretty_hash: None,
         spec_json_fingerprint: None,
         spec_pretty_fingerprint: None,
         openapi_file_fingerprints: HashMap::new(),
+        include_fingerprint: None,
     }
+}
+
+/// A written cache reads back fresh with its metadata; a stale header, a
+/// missing or broken metadata line and a format-2 file (one JSON object with
+/// the metadata inside) are misses.
+#[test]
+fn fresh_cache_reads_metadata_only_when_fresh() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("routes.cache");
+    let fingerprints = fresh_cache().file_fingerprints;
+    let key = fresh_key(&fingerprints);
+    let mut metadata = CollectedMetadata::new();
+    metadata.routes.push(
+        serde_json::from_value(serde_json::json!({
+            "method": "get", "path": "/a", "function_name": "a",
+            "module_path": "routes", "file_path": "src/routes/a.rs",
+        }))
+        .unwrap(),
+    );
+    write_cache(
+        &path,
+        &fresh_cache(),
+        &serde_json::to_string(&metadata).unwrap(),
+    );
+    let read = read_fresh_cache(&path, &key).expect("fresh");
+    assert_eq!(read.metadata.routes.len(), 1);
+    assert_eq!(read.config_hash, 44);
+    assert_eq!(read_cache(&path).unwrap().schema_hash, 33);
+
+    let mut stale = fresh_cache();
+    stale.schema_hash = 0;
+    write_cache(&path, &stale, "not json");
+    assert!(read_fresh_cache(&path, &key).is_none());
+    write_cache(&path, &fresh_cache(), "not json");
+    assert!(read_fresh_cache(&path, &key).is_none());
+    let header = serde_json::to_string(&fresh_cache()).unwrap();
+    std::fs::write(&path, &header).unwrap();
+    assert!(read_fresh_cache(&path, &key).is_none(), "no metadata line");
+    std::fs::write(&path, "{broken\n{}").unwrap();
+    assert!(read_fresh_cache(&path, &key).is_none());
+    assert!(read_fresh_cache(&dir.path().join("absent"), &key).is_none());
+
+    let mut old = serde_json::to_value(fresh_cache()).unwrap();
+    old["cache_format"] = 2.into();
+    old["metadata"] = serde_json::to_value(&metadata).unwrap();
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert!(
+        read_fresh_cache(&path, &key).is_none(),
+        "format 2 is ignored"
+    );
 }
 
 fn fresh_key(fingerprints: &HashMap<String, u64>) -> CacheKey<'_> {
@@ -700,4 +750,37 @@ fn settings_digest_is_pinned_to_the_fixed_fnv1a_stream() {
     let mut hasher = crate::vespera_impl::stable_hash::StableHasher::new();
     hash_invocation_settings(&processed, &mut hasher);
     assert_eq!(std::hash::Hasher::finish(&hasher), 0x3ced_d982_3fc2_df18);
+}
+
+/// A child spec is read and deserialized once, however often it is asked
+/// for; the spec merge takes it out, and an unreadable or invalid sidecar
+/// says why.
+#[test]
+fn child_specs_are_parsed_once_and_taken_out() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let spec = dir.path().join("Child.openapi.json");
+    std::fs::write(
+        &spec,
+        r#"{"openapi":"3.1.0","info":{"title":"c","version":"1"},"paths":{}}"#,
+    )
+    .unwrap();
+    let mut cache = MergeSpecCache::with_call_site(None);
+    let _ = crate::vespera_impl::profile::take_summary();
+    assert!(cache.child_spec(&spec).is_some());
+    assert!(cache.child_spec(&spec).is_some());
+    assert!(crate::vespera_impl::profile::take_summary().contains("merge_parse=1"));
+    assert!(cache.take_child_spec(&spec).is_ok());
+
+    let invalid = dir.path().join("Invalid.openapi.json");
+    std::fs::write(&invalid, "{").unwrap();
+    assert!(cache.child_spec(&invalid).is_none());
+    assert!(matches!(
+        cache.take_child_spec(&invalid),
+        Err(ChildSpecError::Parse(_))
+    ));
+    let missing = dir.path().join("Missing.openapi.json");
+    assert!(
+        matches!(cache.take_child_spec(&missing), Err(ChildSpecError::Read(error)) if !error.is_empty())
+    );
+    assert!(cache.catch_all_markers(&missing).is_none());
 }

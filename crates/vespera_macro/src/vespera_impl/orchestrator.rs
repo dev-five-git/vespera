@@ -19,14 +19,15 @@ use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
         compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, read_cache, sidecar_matches, storage_hash, write_cache,
+        get_export_cache_path, hash_str, path_fingerprint, read_cache_for, read_fresh_cache,
+        sidecar_matches, storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
     invocation::invocation_tag,
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
-        ensure_openapi_files_from_cache, generate_and_write_openapi,
+        PreviousOutputs, compact_spec, ensure_openapi_files_from_cache, generate_openapi,
         load_validated_sidecar_specs_for, openapi_output_fingerprints, openapi_outputs_intact,
         write_pretty_sidecar, write_spec_for_embedding,
     },
@@ -72,6 +73,7 @@ pub fn process_vespera_macro(
 ) -> syn::Result<proc_macro2::TokenStream> {
     // Drop rust-analyzer leftovers of renamed / deleted handlers (see
     // `macro_storage::retain_declared`).
+    super::profile::start();
     let route_storage = crate::macro_storage::retain_declared(route_storage);
     let route_storage: &[StoredRouteInfo] = &route_storage;
     let profile_start = if crate::env_access::var("VESPERA_PROFILE").is_ok() {
@@ -117,15 +119,17 @@ pub fn process_vespera_macro(
     let scanned = crate::collector::scan_route_folder(&folder_path)
         .map_err(|e| syn::Error::new(Span::call_site(), format!("vespera! macro: {e}")))?;
     let fingerprints = crate::collector::fingerprints_from_scan(&folder_path, &scanned);
+    stage("scan + fingerprints");
     let schema_hash = storage_hash(
         schema_storage,
         route_storage,
         crate::collector::module_table_hash(&folder_path),
     );
+    stage("storage_hash");
     let mut merge_specs = MergeSpecCache::new();
     merge_specs.check_unambiguous(&processed.merge)?;
     let config_hash = compute_config_hash_with_merge_cache(processed, &mut merge_specs);
-    stage("fingerprints + hashes");
+    stage("config_hash");
 
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
     let macro_dev_fingerprint = compute_macro_dev_fingerprint();
@@ -143,7 +147,10 @@ pub fn process_vespera_macro(
         schema_hash,
         config_hash,
     };
-    let cached = read_cache(&cache_path).filter(|c| c.is_fresh(&cache_key));
+    let (cached, outdated) = match read_cache_for(&cache_path, &cache_key) {
+        Ok(fresh) => (Some(fresh), None),
+        Err(outdated) => (None, outdated),
+    };
     stage("read_cache");
     // Hash-validate the sidecar spec files (the cache only stores
     // hashes — content lives in `target/vespera/`).  Validation
@@ -177,6 +184,7 @@ pub fn process_vespera_macro(
             &processed.merge,
             &mut merge_specs,
         )?;
+        stage("merge_conflicts");
 
         // Ensure openapi.json files exist and are up-to-date from cache
         ensure_openapi_files_from_cache(&processed.openapi_file_names, sidecars.pretty.as_deref())?;
@@ -189,8 +197,9 @@ pub fn process_vespera_macro(
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, &processed.folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("vespera! macro: failed to scan route folder '{}'. Error: {}. Check that all .rs files have valid Rust syntax.", processed.folder_name, e)))?;
         stage("collect_metadata");
 
-        // Clone metadata before extending (cache stores file-only structs)
-        let cache_metadata = metadata.clone();
+        // Serialized before extending (the cache stores file-only structs);
+        // an unserializable one is stored empty, which misses next time.
+        let cache_metadata = serde_json::to_string(&metadata).unwrap_or_default();
         finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
         stage("metadata merge");
 
@@ -206,24 +215,44 @@ pub fn process_vespera_macro(
             &processed.merge,
             &mut merge_specs,
         )?;
+        stage("merge_conflicts");
 
-        let openapi = generate_and_write_openapi(
+        // A stale cache's record of the outputs: a regeneration that yields the
+        // same specs reads and rewrites none of the files that hold them.
+        let previous = outdated
+            .as_deref()
+            .map(PreviousOutputs::of)
+            .unwrap_or_default();
+        let openapi = generate_openapi(
             processed,
             &metadata,
             file_asts,
             route_storage,
             &mut merge_specs,
+            &previous,
         )?;
         stage("generate_and_write_openapi");
 
-        let spec_json_hash = openapi.spec_json.as_deref().map(hash_str);
-        let spec_pretty_hash = openapi.spec_pretty.as_deref().map(hash_str);
-        let spec_pretty_fingerprint = write_pretty_sidecar(&tag, openapi.spec_pretty.as_deref());
-        let openapi_file_fingerprints = openapi_output_fingerprints(
-            &processed.openapi_file_names,
-            openapi.spec_pretty.as_deref(),
-        );
-        let embed_spec = write_spec_for_embedding(&tag, openapi.spec_json)?;
+        // Everything that needs the pretty text runs before the compact one
+        // is serialized, so the two never coexist.
+        let pretty = openapi
+            .pretty
+            .as_ref()
+            .map(|(text, hash)| (text.as_str(), *hash));
+        let spec_pretty_hash = pretty.map(|(_, hash)| hash);
+        let spec_pretty_fingerprint = write_pretty_sidecar(&tag, pretty, &previous);
+        let openapi_file_fingerprints = openapi.intact_outputs.unwrap_or_else(|| {
+            openapi_output_fingerprints(&processed.openapi_file_names, pretty.map(|(text, _)| text))
+        });
+        drop(openapi.pretty);
+        let spec_json = openapi.doc.as_ref().map(compact_spec).transpose()?;
+        drop(openapi.doc);
+        let spec_json = spec_json.map(|json| {
+            let hash = hash_str(&json);
+            (json, hash)
+        });
+        let spec_json_hash = spec_json.as_ref().map(|(_, hash)| *hash);
+        let embed_spec = write_spec_for_embedding(&tag, spec_json, &previous)?;
         let (spec_tokens, spec_json_fingerprint) =
             embed_spec.map_or((None, None), |spec| (Some(spec.tokens), spec.fingerprint));
         stage("write_spec_for_embedding");
@@ -239,13 +268,14 @@ pub fn process_vespera_macro(
                 file_fingerprints: fingerprints,
                 schema_hash,
                 config_hash,
-                metadata: cache_metadata,
                 spec_json_hash,
                 spec_pretty_hash,
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: spec_pretty_hash.and(spec_pretty_fingerprint),
                 openapi_file_fingerprints,
+                include_fingerprint: None,
             },
+            &cache_metadata,
         );
         stage("write_cache");
 
@@ -253,8 +283,15 @@ pub fn process_vespera_macro(
     };
     let mut export_checks = merged_export_checks(&processed.merge, &merge_specs);
     export_checks.extend(gated_conflicts);
+    stage("merged_export_checks");
 
     let cron_jobs = current_crate_cron_jobs()?;
+    stage("cron_discovery");
+    // Abandoned tags of this crate (edited macro arguments) are collected.
+    if let (Some(vespera_dir), Some((crate_tag, _))) = (cache_path.parent(), tag.rsplit_once('-')) {
+        super::tag_gc::note_tag(vespera_dir, crate_tag, &tag);
+    }
+    stage("tag_gc");
 
     let router = generate_router_code(
         &metadata,
@@ -279,6 +316,7 @@ pub fn process_vespera_macro(
         );
         crate::schema_macro::print_profile_summary();
     }
+    super::profile::report(profile_start.is_some(), "vespera!");
 
     result
 }
@@ -353,7 +391,11 @@ fn export_include_matches(include: &Path, sidecar: &str) -> bool {
     let Some(at) = sidecar.rfind(&key) else {
         return false;
     };
-    std::fs::read_to_string(include).is_ok_and(|content| content == format!("{}}}", &sidecar[..at]))
+    super::profile::bump(super::profile::Counter::FileRead);
+    let spec = &sidecar[..at];
+    std::fs::read_to_string(include).is_ok_and(|content| {
+        content.len() == spec.len() + 1 && content.starts_with(spec) && content.ends_with('}')
+    })
 }
 
 fn finish_export_metadata(
@@ -380,12 +422,20 @@ pub fn process_export_app(
 ) -> syn::Result<proc_macro2::TokenStream> {
     // Drop rust-analyzer leftovers of renamed / deleted handlers (see
     // `macro_storage::retain_declared`).
+    super::profile::start();
     let route_storage = crate::macro_storage::retain_declared(route_storage);
     let route_storage: &[StoredRouteInfo] = &route_storage;
     let profile_start = if crate::env_access::var("VESPERA_PROFILE").is_ok() {
         Some(std::time::Instant::now())
     } else {
         None
+    };
+    let mut stage_start = std::time::Instant::now();
+    let mut stage = |name: &str| {
+        if profile_start.is_some() {
+            eprintln!("[vespera-profile]   {name}: {:?}", stage_start.elapsed());
+            stage_start = std::time::Instant::now();
+        }
     };
 
     // One sidecar / cache / key per `<crate>/<App>`: a second same-named
@@ -435,6 +485,7 @@ pub fn process_export_app(
         crate::collector::module_table_hash(&folder_path),
     );
     let config_hash = compute_export_config_hash(&app_name, folder_name, prefix);
+    stage("scan + hashes");
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
     let macro_dev_fingerprint = compute_macro_dev_fingerprint();
     let cache_key = CacheKey {
@@ -444,16 +495,22 @@ pub fn process_export_app(
         schema_hash,
         config_hash,
     };
-    let cached = read_cache(&cache_path);
+    let cached = read_fresh_cache(&cache_path, &cache_key);
     let cache_hit = cached.as_ref().is_some_and(|c| {
-        c.is_fresh(&cache_key)
-            && sidecar_matches(&spec_file, c.spec_json_hash, c.spec_json_fingerprint)
+        sidecar_matches(&spec_file, c.spec_json_hash, c.spec_json_fingerprint)
             && c.spec_json_hash.is_some_and(|hash| {
                 let include = content_addressed(&export_dir, &include_stem, hash);
-                std::fs::read_to_string(&spec_file)
-                    .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
+                // The copy written with this sidecar, untouched since: no read.
+                c.include_fingerprint
+                    .is_some_and(|fingerprint| path_fingerprint(&include) == Some(fingerprint))
+                    || {
+                        super::profile::bump(super::profile::Counter::FileRead);
+                        std::fs::read_to_string(&spec_file)
+                            .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
+                    }
             })
     });
+    stage("read_cache + validate_sidecars");
 
     // Build a single fully-extended `metadata` per branch — previously the
     // cache-miss path did extend+merge+check twice (once inside this `else`
@@ -469,7 +526,7 @@ pub fn process_export_app(
         )
     } else {
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to scan route folder '{folder_name}'. Error: {e}. Check that all .rs files have valid Rust syntax.")))?;
-        let cache_metadata = metadata.clone();
+        let cache_metadata = serde_json::to_string(&metadata).unwrap_or_default();
         metadata = finish_export_metadata(metadata, schema_storage, route_storage, prefix)?;
 
         // B2: same-file extractor structs without `#[derive(Schema)]` would be
@@ -500,7 +557,7 @@ pub fn process_export_app(
         let spec_json_fingerprint = super::openapi_io::write_if_changed(&spec_file, &sidecar_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", spec_file.display(), e)))?;
         let hash = hash_str(&sidecar_json);
         let include_file = content_addressed(&export_dir, &include_stem, hash);
-        super::openapi_io::write_if_changed(&include_file, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
+        let include_fingerprint = super::openapi_io::write_sidecar_if_changed(&include_file, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
         prune_superseded(&include_file, &include_stem);
         let spec_json_hash = Some(hash);
         write_cache(
@@ -512,16 +569,18 @@ pub fn process_export_app(
                 file_fingerprints: fingerprints,
                 schema_hash,
                 config_hash,
-                metadata: cache_metadata,
                 spec_json_hash,
                 spec_pretty_hash: None,
                 spec_json_fingerprint: spec_json_hash.and(spec_json_fingerprint),
                 spec_pretty_fingerprint: None,
                 openapi_file_fingerprints: HashMap::new(),
+                include_fingerprint,
             },
+            &cache_metadata,
         );
         (metadata, hash)
     };
+    stage("metadata + spec");
     let spec_path_str = crate::file_utils::path_to_include_str_literal(content_addressed(
         &export_dir,
         &include_stem,
@@ -529,6 +588,7 @@ pub fn process_export_app(
     ));
 
     let cron_jobs = current_crate_cron_jobs()?;
+    stage("cron_discovery");
     let router_code = generate_router_code(&metadata, None, None, None, None, &[], &cron_jobs);
 
     let result = Ok(quote! {
@@ -559,6 +619,7 @@ pub fn process_export_app(
         );
         crate::schema_macro::print_profile_summary();
     }
+    super::profile::report(profile_start.is_some(), "export_app!");
 
     result
 }

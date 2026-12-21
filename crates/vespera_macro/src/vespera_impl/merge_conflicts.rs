@@ -19,11 +19,7 @@
 
 use syn::spanned::Spanned;
 
-use super::{
-    cache::{MergeSpecCache, MergeSpecRead},
-    merge_lookup::{axum_path, catch_all_markers},
-    openapi_io::display_merge_path,
-};
+use super::{cache::MergeSpecCache, merge_lookup::axum_path, openapi_io::display_merge_path};
 use crate::{
     metadata::CollectedMetadata,
     openapi_generator::{RouteClaims, RouteConflict},
@@ -78,20 +74,20 @@ pub(super) fn check_merge_route_conflicts(
         })?;
     }
     let own = claims.clone();
+    let mut merged_any = false;
     for merge_path in merge {
         let Some((_, spec_file)) = merge_specs.spec_file_for(merge_path) else {
             continue;
         };
-        let MergeSpecRead::Present(content) = merge_specs.read(&spec_file) else {
+        // A spec with the catch-all marker says exactly which path-final
+        // parameters are catch-alls; an older one is claimed leniently.
+        let Some(markers) = merge_specs.catch_all_markers(&spec_file).cloned() else {
             continue;
         };
-        let Ok(spec) = serde_json::from_str::<vespera_core::openapi::OpenApi>(content) else {
+        let Some(spec) = merge_specs.child_spec(&spec_file) else {
             continue;
         };
         let origin = format!("merged app `{}`", display_merge_path(merge_path));
-        // A spec with the catch-all marker says exactly which path-final
-        // parameters are catch-alls; an older one is claimed leniently.
-        let markers = catch_all_markers(content);
         for (path, item) in &spec.paths {
             for (method, _) in item.operations() {
                 let method = method.to_string();
@@ -112,8 +108,14 @@ pub(super) fn check_merge_route_conflicts(
                         ),
                     )
                 })?;
+                merged_any = true;
             }
         }
+    }
+    // Without a merged route `claims` is `own`: no gated route can conflict,
+    // so the per-route claim checks below are skipped.
+    if !merged_any {
+        return Ok(Vec::new());
     }
     Ok(gated_child_conflicts(metadata, &own, &claims))
 }

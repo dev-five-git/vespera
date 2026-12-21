@@ -92,3 +92,60 @@ fn sidecar_marker_is_an_empty_object_without_catch_all_routes() {
     );
     assert!(!spec.contains(MARKER), "{spec}");
 }
+
+/// An export hit trusts the include copy's recorded fingerprint; a copy whose
+/// fingerprint moved is read and compared (same content: still a hit; edited:
+/// a miss that rewrites it).
+#[rstest::rstest]
+#[case::untouched(None, true)]
+#[case::rewritten_same(Some(false), true)]
+#[case::edited(Some(true), false)]
+fn export_hit_trusts_the_include_copy_fingerprint(
+    #[case] rewrite: Option<bool>,
+    #[case] hit: bool,
+) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let routes = temp.path().join("src/routes");
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(routes.join("mod.rs"), "// empty routes").unwrap();
+    let _env_guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+    let name: syn::Ident = syn::parse_quote!(IncludeApp);
+    let folder = routes.to_string_lossy().into_owned();
+    let expand = || {
+        process_export_app(
+            &name,
+            &folder,
+            &HashMap::new(),
+            &temp.path().to_string_lossy(),
+            &[],
+            "",
+            Span::call_site(),
+        )
+        .expect("export expands")
+        .to_string()
+    };
+    let first = expand();
+    let include = first
+        .split("include_str ! (\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(|path| PathBuf::from(path.replace("\\\\", "\\")))
+        .expect("the spec is embedded");
+    let content = std::fs::read_to_string(&include).unwrap();
+    let cache = get_export_cache_path("IncludeApp", &folder, "");
+    crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
+    match rewrite {
+        Some(true) => std::fs::write(&include, format!("{content} ")).unwrap(),
+        Some(false) => std::fs::write(&include, &content).unwrap(),
+        None => {}
+    }
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(expand(), first);
+    assert_eq!(
+        std::fs::read_to_string(&cache)
+            .unwrap()
+            .contains("hit_probe"),
+        hit
+    );
+    assert_eq!(std::fs::read_to_string(&include).unwrap(), content);
+}
