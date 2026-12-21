@@ -131,9 +131,9 @@ fn reaches_module(
 fn fk_targets(module: &[String]) -> Rc<[Vec<String>]> {
     use super::file_cache::Tracked;
     type Key = (Option<super::crate_layout::CrateLayout>, Vec<String>);
+    type Memo = HashMap<Key, Tracked<Rc<[Vec<String>]>>>;
     thread_local! {
-        static TARGETS: RefCell<HashMap<Key, Tracked<Rc<[Vec<String>]>>>> =
-            RefCell::new(HashMap::new());
+        static TARGETS: RefCell<Memo> = RefCell::new(HashMap::new());
     }
     let key: Key = (super::crate_layout::crate_layout(), module.to_vec());
     if let Some(targets) =
