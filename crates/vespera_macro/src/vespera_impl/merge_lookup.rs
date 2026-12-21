@@ -79,11 +79,40 @@ pub(super) fn catch_all_templates(routes: &[RouteMetadata]) -> BTreeMap<String, 
 
 /// The [`CATCH_ALL_KEY`] markers of an exported spec's `content`: `None` when
 /// the spec predates the marker (its paths are then read leniently).
+///
+/// Only the marker is materialised: every other top-level value is skipped
+/// without being built, but the whole text must still be one JSON object, and
+/// a repeated marker key keeps its last value, as a `serde_json::Value` parse
+/// of the document would.
 pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String>> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    struct MarkerVisitor;
+    impl<'de> serde::de::Visitor<'de> for MarkerVisitor {
+        type Value = Option<serde_json::Value>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an OpenAPI document object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut marker = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == CATCH_ALL_KEY {
+                    marker = Some(map.next_value()?);
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(marker)
+        }
+    }
+    super::profile::bump(super::profile::Counter::MergeParse);
+    let mut deserializer = serde_json::Deserializer::from_str(content);
+    let marker = serde::Deserializer::deserialize_map(&mut deserializer, MarkerVisitor).ok()?;
+    deserializer.end().ok()?;
     // A present but malformed marker reads leniently like an absent one: an
     // empty map would claim that no path-final parameter is a catch-all.
-    serde_json::from_value(value.get(CATCH_ALL_KEY)?.clone()).ok()
+    serde_json::from_value(marker?).ok()
 }
 
 /// The axum path a child's OpenAPI `template` stands for: a path-final
@@ -462,10 +491,10 @@ fn exporters_of(vespera_dir: &Path, app: &str) -> Vec<String> {
 /// misleading message), so the candidates are listed instead.
 pub(super) fn ambiguous_export_error(
     merge_path: &syn::Path,
-    aliases: &UseAliases,
+    resolved: Option<ResolvedExport>,
     vespera_dir: &Path,
 ) -> Option<String> {
-    let resolved = resolve_export(merge_path, aliases, vespera_dir)?;
+    let resolved = resolved?;
     if resolved.spec_file.is_file() {
         return None;
     }

@@ -50,7 +50,7 @@ use crate::vespera_impl::merge_lookup::extern_crates;
 /// The `use` items of one module that decide what a bare `#[cron]` in it
 /// names (see [`CronImports::foreign`]), and the local names vespera's `cron`
 /// and the vespera crate are bound to in it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct CronImports {
     /// `use other::cron;`, `use other::{cron};`, `use other::job as cron;`
@@ -116,7 +116,7 @@ pub(super) struct CronImports {
 }
 
 /// One `use <root>::cron as <local>;` import.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CronRename {
     /// `<root>`, the first segment of the path (empty without one).
     root: String,
@@ -183,7 +183,7 @@ impl NameScope {
 }
 
 /// One single-name `use super::X as Y;` / `use crate::X;` import.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct InheritedName {
     /// `X`, the name in the parent or the crate root.
     source: String,
@@ -679,7 +679,7 @@ fn collect(
 /// module's own items see, its private imports included), `public` only the
 /// items visible outside the module (what a glob of it from another module
 /// brings in, see `module_index`).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ModuleImports {
     pub(super) all: CronImports,
     pub(super) public: CronImports,
