@@ -148,11 +148,9 @@ fn emit_impl(input: &DeriveInput, field_constraints: &[SchemaConstraints]) -> To
         .iter()
         .filter_map(|(field, constraints)| {
             let ident = field.ident.as_ref()?;
-            // A field without a runtime rule emits no block (checked first:
-            // the serde attribute walks below are for ruled fields only).
             // serde never reads a skipped field (it holds its default): a
             // rule on it would reject every request.
-            if !constraints.has_runtime_rule() || skipped_on_read(field) {
+            if skipped_on_read(field) {
                 return None;
             }
             let wire_name = crate::parser::extract_field_rename_for(
@@ -168,12 +166,7 @@ fn emit_impl(input: &DeriveInput, field_constraints: &[SchemaConstraints]) -> To
             // A flattened field's keys sit at the parent's level on the
             // wire, so its errors keep the parent's path.
             let flatten = transparent || crate::parser::schema::extract_flatten(&field.attrs);
-            Some(emit_field_block(
-                ident,
-                (&wire_name, flatten),
-                field,
-                constraints,
-            ))
+            emit_field_block(ident, (&wire_name, flatten), field, constraints)
         })
         .collect();
     // Non-empty: the gate above found a field with a runtime rule that serde
@@ -220,7 +213,11 @@ fn emit_field_block(
     (field_name_str, flatten): (&str, bool),
     field: &syn::Field,
     c: &SchemaConstraints,
-) -> TokenStream {
+) -> Option<TokenStream> {
+    if !c.has_runtime_rule() {
+        return None;
+    }
+
     let field_ty = &field.ty;
     // Every `Option` layer: `Option<Option<i32>>` still ranges as an `i32`.
     let mut numeric_ty = field_ty;
@@ -275,7 +272,7 @@ fn emit_field_block(
         }
     };
 
-    block
+    Some(block)
 }
 
 /// Emit the `garde::Validate::validate_into` call for fields annotated

@@ -231,12 +231,8 @@ fn impl_generics(
             .push(syn::parse_quote!(#ident: Send));
     }
     let (_, ty_generics, _) = input.generics.split_for_impl();
-    // A struct without type parameters has no generic field type: no field is
-    // quoted to find out.
     let generic = |ty: &&syn::Type, seen: &mut std::collections::HashSet<String>| {
-        !type_params.is_empty()
-            && mentions_any(quote!(#ty), &type_params)
-            && seen.insert(quote!(#ty).to_string())
+        mentions_any(quote!(#ty), &type_params) && seen.insert(quote!(#ty).to_string())
     };
     let mut seen = std::collections::HashSet::new();
     for ty in cg.parsed_types.iter().filter(|ty| generic(ty, &mut seen)) {
