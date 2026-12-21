@@ -119,9 +119,11 @@ tower-service = "0.3.3"
 # Used by the `Serve` extension trait to bind a TcpListener and drive
 # axum::serve.  The `multipart` feature adds `rt` so the multipart extractor
 # keeps temp-file I/O off the async workers (`spawn_blocking` around std file
-# writes; no `tokio::fs` / `tokio::io`).  Always present because virtually every axum
+# writes; no `tokio::fs` / `tokio::io`).  `rt` itself is always on (axum's
+# `tokio` feature needs it too): the docs routes build a runtime-merged
+# document on the blocking pool.  Always present because virtually every axum
 # user already has tokio in their dependency graph.
-tokio = { version = "1.55", features = ["net"] }
+tokio = { version = "1.55", features = ["net", "rt"] }
 vespera_inprocess = { workspace = true, optional = true }
 vespera_jni = { workspace = true, optional = true }
 # Hidden behind `validation` feature; re-exported via the private

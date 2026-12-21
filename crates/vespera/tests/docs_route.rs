@@ -4,9 +4,10 @@
 //! `If-None-Match`, and no more allocations per request than the plain
 //! `(headers, &'static str)` handler it replaced.
 //!
-//! The routes below have exactly the shape `router_codegen/docs.rs` emits
-//! (the macro's own output is covered by `axum-example`'s
-//! `integration_docs.rs`).
+//! The routes below have the shape `router_codegen/docs.rs` emits (the
+//! macro's own output is covered by `axum-example`'s `integration_docs.rs`);
+//! the runtime-built one also awaits `CachedDocument::prepare` first, which
+//! moves its one-time build to the blocking pool.
 
 #[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -99,6 +100,16 @@ fn app() -> Router {
             "/docs",
             get(|request: Request| async move {
                 static DOCUMENT: CachedDocument = CachedDocument::new();
+                // A runtime-built document: built on the blocking pool by
+                // `prepare`, which costs a warm request nothing (the
+                // allocation test below counts this route too).
+                DOCUMENT
+                    .prepare(
+                        &request,
+                        || vespera::docs::swagger_ui_html(SPEC).into(),
+                        Gzip::Lazy(gzip),
+                    )
+                    .await;
                 DOCUMENT.respond(
                     &request,
                     "text/html; charset=utf-8",

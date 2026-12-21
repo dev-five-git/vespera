@@ -156,3 +156,68 @@ fn owned_identity_document_is_kept() {
     assert_eq!(&*variant.body, b"owned");
     assert_eq!(variant.etag, format!("\"{:016x}-5\"", fnv1a64(b"owned")));
 }
+
+fn gzip_request() -> Request {
+    Request::builder()
+        .header(ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// A runtime-built document is built on the blocking pool, once per
+/// representation: the one the request selects, and nothing when it is ready.
+#[tokio::test]
+async fn prepare_builds_a_runtime_document_on_the_blocking_pool() {
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    static BUILT_ON: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+        std::sync::Mutex::new(Vec::new());
+    fn build() -> Cow<'static, str> {
+        BUILT_ON.lock().unwrap().push(std::thread::current().id());
+        "hello".into()
+    }
+    let plain = Request::new(Body::empty());
+    for _ in 0..2 {
+        DOCUMENT.prepare(&plain, build, Gzip::Lazy(gzip)).await;
+        assert!(DOCUMENT.identity.get().is_some());
+        assert!(DOCUMENT.gzip.get().is_none(), "not asked for yet");
+    }
+    for _ in 0..2 {
+        DOCUMENT
+            .prepare(&gzip_request(), build, Gzip::Lazy(gzip))
+            .await;
+        assert!(DOCUMENT.gzip.get().is_some());
+    }
+    let built_on = BUILT_ON.lock().unwrap().clone();
+    assert_eq!(built_on.len(), 1, "the identity document is built once");
+    assert_ne!(built_on[0], std::thread::current().id());
+    // `respond` serves what `prepare` built.
+    let response = DOCUMENT.respond(&gzip_request(), "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    assert_eq!(BUILT_ON.lock().unwrap().len(), 1);
+}
+
+/// A compile-time document is left to `respond` (static data, built in
+/// place); so is any document outside a Tokio runtime, or one whose build
+/// task panics.
+#[test]
+fn prepare_leaves_the_other_documents_to_respond() {
+    use futures_util::FutureExt;
+    static COMPILE_TIME: CachedDocument = CachedDocument::new();
+    static NO_RUNTIME: CachedDocument = CachedDocument::new();
+    static PANICKING: CachedDocument = CachedDocument::new();
+    let request = gzip_request();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(COMPILE_TIME.prepare(&request, || "hello".into(), Gzip::Static(b"gz")));
+    assert!(COMPILE_TIME.gzip.get().is_none());
+
+    let prepared = NO_RUNTIME
+        .prepare(&request, || "hello".into(), Gzip::Lazy(gzip))
+        .now_or_never();
+    assert_eq!(prepared, Some(()));
+    assert!(NO_RUNTIME.gzip.get().is_none());
+
+    runtime.block_on(PANICKING.prepare(&request, || panic!("build failed"), Gzip::Lazy(gzip)));
+    assert!(PANICKING.gzip.get().is_none() && PANICKING.identity.get().is_none());
+}
