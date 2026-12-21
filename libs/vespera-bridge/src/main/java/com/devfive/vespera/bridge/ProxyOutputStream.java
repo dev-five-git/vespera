@@ -72,9 +72,20 @@ final class ProxyOutputStream extends ServletOutputStream {
      * {@link ServletByteBufferWrite#tryWrite} on the container stream:
      * {@code false} (nothing written) when it takes no buffer, so the caller
      * copies through {@link #write(byte[], int, int)} instead.
+     *
+     * <p>Declined as well for a body larger than the response buffer when the
+     * container may compress. Tomcat copies a body that fits its (empty)
+     * response buffer into that heap buffer, but passes a larger one to its
+     * output filters as direct slices of the caller's buffer, and its
+     * {@code GzipOutputFilter} allocates a {@code byte[]} per slice that has no
+     * backing array: about the whole body in garbage per response. The
+     * scratch copy hands the filters heap arrays and allocates nothing.
      */
     boolean tryWriteBuffer(ByteBuffer body) throws IOException {
         response.requireUsable();
+        if (response.containerMayCompress && body.remaining() > response.getBufferSize()) {
+            return false;
+        }
         try {
             return ServletByteBufferWrite.tryWrite(delegate, body);
         } catch (IOException failure) {

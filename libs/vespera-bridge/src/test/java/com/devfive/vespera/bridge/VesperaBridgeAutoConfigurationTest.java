@@ -235,6 +235,32 @@ class VesperaBridgeAutoConfigurationTest {
                 .run(ctx -> assertEquals(1, ctx.getBeansOfType(VesperaAsyncResponseBodyAdvice.class).size()));
     }
 
+    /**
+     * The proxy learns whether the container may compress: from the embedded
+     * server's own switch, unless {@code vespera.bridge.container-compression}
+     * says otherwise (compression configured on the container itself).
+     */
+    @Test
+    void containerCompressionFollowsTheServerSwitchUnlessSetExplicitly() {
+        runner.run(ctx -> assertFalse(mayCompress(ctx.getBean(VesperaProxyController.class))));
+        runner.withPropertyValues("server.compression.enabled=true")
+                .run(ctx -> assertTrue(mayCompress(ctx.getBean(VesperaProxyController.class))));
+        runner.withPropertyValues("server.compression.enabled=true", "vespera.bridge.container-compression=false")
+                .run(ctx -> assertFalse(mayCompress(ctx.getBean(VesperaProxyController.class))));
+        runner.withPropertyValues("vespera.bridge.container-compression=true")
+                .run(ctx -> assertTrue(mayCompress(ctx.getBean(VesperaProxyController.class))));
+    }
+
+    private static boolean mayCompress(VesperaProxyController controller) {
+        try {
+            java.lang.reflect.Field field = VesperaProxyController.class.getDeclaredField("containerMayCompress");
+            field.setAccessible(true);
+            return field.getBoolean(controller);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     @Test
     void directRetryOnOverflowDefaultsToTrueAndCanBeDisabled() {
         runner.run(ctx -> assertTrue(ctx.getBean(VesperaBridgeProperties.class).isDirectRetryOnOverflow()));

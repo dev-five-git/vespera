@@ -391,6 +391,64 @@ class VesperaStreamingExecutorTest {
     }
 
     /**
+     * One thread start fails while a worker is busy, then thread creation
+     * works again: the next stream must not merely start the thread that
+     * serves the stranded one and wait itself. The pool is below its thread
+     * limit, so both run at once.
+     */
+    @Test
+    void afterAFailedThreadStartThePoolCatchesUpInsteadOfStayingOneTaskBehind() throws Exception {
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger created = new AtomicInteger();
+        java.util.concurrent.ThreadFactory factory = runnable -> {
+            if (created.incrementAndGet() != 2) {
+                return new Thread(runnable);
+            }
+            return new Thread(runnable) {
+                @Override
+                public synchronized void start() {
+                    throw new OutOfMemoryError("unable to create native thread");
+                }
+            };
+        };
+        try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(
+                4, 4, TimeUnit.SECONDS.toNanos(60), factory)) {
+            CountDownLatch firstStarted = new CountDownLatch(1);
+            executor.tryReserve().executor().execute(() -> {
+                firstStarted.countDown();
+                try {
+                    releaseFirst.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+            // Its thread fails to start: it waits for a live worker.
+            CountDownLatch secondRan = new CountDownLatch(1);
+            CountDownLatch holdOthers = new CountDownLatch(1);
+            executor.tryReserve().executor().execute(() -> {
+                secondRan.countDown();
+                try {
+                    holdOthers.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertEquals(1, executor.queuedTaskCount());
+            // The next stream arrives; threads can be created again.
+            CountDownLatch thirdRan = new CountDownLatch(1);
+            executor.tryReserve().executor().execute(thirdRan::countDown);
+            assertTrue(secondRan.await(5, TimeUnit.SECONDS), "the stranded stream got a thread");
+            assertTrue(thirdRan.await(5, TimeUnit.SECONDS),
+                    "and so did the new one, while the first is still busy");
+            assertEquals(0, executor.queuedTaskCount());
+            holdOthers.countDown();
+            releaseFirst.countDown();
+            awaitCondition(() -> executor.inUse() == 0, "all streams ended");
+        }
+    }
+
+    /**
      * A task queued behind a thread start that then fails had no thread
      * left (round-14 L-1): it waited, holding its slot, until some later
      * stream happened to start a thread. Once no pool thread is left, every

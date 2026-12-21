@@ -281,6 +281,30 @@ class NativeJarsFunctionalTest {
         )
     }
 
+    /**
+     * The library check depends on the expected file name: after a rename the
+     * jar task must run again (and fail), not stay up to date and keep a jar
+     * without the library the application now loads.
+     */
+    @Test
+    fun aRenamedLibraryIsCheckedAgainInsteadOfLeavingTheJarUpToDate() {
+        prebuilt(mapOf("linux-x86_64" to "libdemo.so"))
+        setUp(
+            """
+                nativeJarsDir.set(layout.projectDirectory.dir("prebuilt"))
+                nativeJarPlatforms.add("linux-x86_64")
+            """,
+        )
+        run("nativeJars").build()
+
+        val script = File(dir, "build.gradle.kts")
+        script.writeText(script.readText().replace("crateName.set(\"demo\")", "crateName.set(\"renamed\")"))
+        val result = run("nativeJars").buildAndFail()
+
+        assertTrue(result.output.contains("Native jar 'linux-x86_64'"), result.output)
+        assertTrue(result.output.contains("librenamed.so"), result.output)
+    }
+
     @Test
     fun missingPlatformLibraryFailsWithItsPath() {
         prebuilt(mapOf("linux-x86_64" to "libdemo.so"))

@@ -48,8 +48,13 @@ final class ReactiveProxyResponse {
     private volatile boolean headerApplied;
     /** Set once a body buffer reached the response writer: the response is committed from then on. */
     private volatile boolean bodyEmitted;
-    /** Headers as they were before a streamed Rust header was applied ({@link #discardRustOutput}). */
-    private HttpHeaders beforeRust;
+    /** The applied Rust header (names and values), for {@link #discardRustOutput}. */
+    private HeaderPolicy.ResponseHeaderAccumulator applied;
+    /** Indices into {@link #applied} of forwarded entries that were not added; {@code null} when none. */
+    private int[] notAdded;
+    private int notAddedCount;
+    /** Filter-set CORS values a Rust value replaced ({@code cors=rust}); {@code null} when none. */
+    private HttpHeaders replaced;
 
     ReactiveProxyResponse(ServerHttpResponse response, String requestIdHeader, String requestId,
             CorsHandling cors) {
@@ -95,33 +100,22 @@ final class ReactiveProxyResponse {
     /**
      * Apply the wire header at {@code wire[off, off+len)}: status and filtered
      * headers. Returns the accumulator (status, declared content length).
+     * {@link #discardRustOutput} can undo it exactly while the response is
+     * uncommitted.
      */
     HeaderPolicy.ResponseHeaderAccumulator applyWireHeader(byte[] wire, int off, int len) {
-        return applyWireHeader(wire, off, len, false);
-    }
-
-    /**
-     * {@link #applyWireHeader(byte[], int, int)}; {@code resettable} makes
-     * {@link #discardRustOutput} restore the headers exactly as they were (a
-     * streamed body can still fail before the commit). The full snapshot is
-     * only taken when a Rust header would land on a name the response already
-     * carries (a filter's {@code Cache-Control}, a CORS header, ...): otherwise
-     * the headers before Rust are exactly the current ones minus the names
-     * Rust wrote, which is what the discard drops — no copy per stream.
-     */
-    HeaderPolicy.ResponseHeaderAccumulator applyWireHeader(byte[] wire, int off, int len,
-            boolean resettable) {
         HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
         acc.status = WireHeaderReader.apply(wire, off, len, acc);
-        if (resettable) {
-            beforeRust = landsOnExistingHeader(acc) ? copy(response.getHeaders(), null, 0) : null;
-        }
+        applied = acc;
+        notAdded = null;
+        notAddedCount = 0;
+        replaced = null;
         response.setStatusCode(HttpStatusCode.valueOf(acc.status));
         status = acc.status;
         for (int i = 0, n = acc.size(); i < n; i++) {
             String name = acc.name(i);
-            if (forwarded(name, acc)) {
-                addUpstreamHeader(name, acc.value(i));
+            if (forwarded(name, acc) && !addUpstreamHeader(name, acc.value(i))) {
+                markNotAdded(i);
             }
         }
         if (acc.panicked) {
@@ -134,6 +128,17 @@ final class ReactiveProxyResponse {
         return acc;
     }
 
+    /**
+     * {@link #applyWireHeader(byte[], int, int)}. {@code resettable} is kept
+     * for the callers that name their intent: every applied header can be
+     * discarded exactly, at no cost when it is not (no header snapshot, no
+     * lookup per header).
+     */
+    HeaderPolicy.ResponseHeaderAccumulator applyWireHeader(byte[] wire, int off, int len,
+            boolean resettable) {
+        return applyWireHeader(wire, off, len);
+    }
+
     /** Whether the Rust header {@code name} reaches the response (not hop-by-hop / proxy-owned). */
     private static boolean forwarded(String name, HeaderPolicy.ResponseHeaderAccumulator acc) {
         return !HeaderPolicy.isHopByHopResponseHeader(name)
@@ -141,26 +146,31 @@ final class ReactiveProxyResponse {
                 && !HeaderPolicy.isConnectionNominatedHeader(name, acc.connectionTokens);
     }
 
-    /**
-     * Whether a forwarded Rust header names a header the response already has
-     * (raw lines, so even a {@code null}-valued one counts). The request-id
-     * echo is not counted: the discard re-applies it.
-     */
-    private boolean landsOnExistingHeader(HeaderPolicy.ResponseHeaderAccumulator acc) {
-        HttpHeaders headers = response.getHeaders();
-        for (int i = 0, n = acc.size(); i < n; i++) {
-            String name = acc.name(i);
-            if (forwarded(name, acc)
-                    && (requestIdHeader == null || !requestIdHeader.equalsIgnoreCase(name))
-                    && !ReactiveHeaderLines.get(headers, name).isEmpty()) {
+    /** Entry {@code index} of {@link #applied} was forwarded but left out (Spring owns that CORS header). */
+    private void markNotAdded(int index) {
+        if (notAdded == null) {
+            notAdded = new int[4];
+        } else if (notAddedCount == notAdded.length) {
+            notAdded = Arrays.copyOf(notAdded, notAddedCount * 2);
+        }
+        notAdded[notAddedCount++] = index;
+    }
+
+    private boolean wasNotAdded(int index) {
+        for (int i = 0; i < notAddedCount; i++) {
+            if (notAdded[i] == index) {
                 return true;
             }
         }
         return false;
     }
 
-    /** Add one Rust response header, honouring the request-id echo and CORS ownership. */
-    void addUpstreamHeader(String name, String value) {
+    /**
+     * Add one Rust response header, honouring the request-id echo and CORS
+     * ownership. Returns whether the value went into the response
+     * ({@code false}: Spring owns that CORS header and Rust's copy is dropped).
+     */
+    boolean addUpstreamHeader(String name, String value) {
         HttpHeaders headers = response.getHeaders();
         String lower = name.toLowerCase(Locale.ROOT);
         if (requestIdHeader != null && requestIdHeader.equalsIgnoreCase(name) && !upstreamRequestId) {
@@ -168,21 +178,34 @@ final class ReactiveProxyResponse {
             upstreamRequestId = true;
             headers.set(name, value);
             markWritten(lower);
-            return;
+            return true;
         }
         if (cors != null && lower.startsWith(CORS_PREFIX)
                 && !wasWritten(lower) && headers.getFirst(name) != null) {
             // Spring (a CorsWebFilter, Spring Security cors()) or another filter
             // already set this header.
             if (cors == CorsHandling.SPRING) {
-                return; // Spring owns CORS: keep its value, drop Rust's.
+                return false; // Spring owns CORS: keep its value, drop Rust's.
             }
-            headers.set(name, value); // Rust owns CORS: its first value replaces.
+            // Rust owns CORS: its first value replaces. Keep what it replaces,
+            // for a proxy error that has to put it back.
+            if (replaced == null) {
+                replaced = new HttpHeaders();
+            }
+            HttpHeaders kept = replaced;
+            // Under the name the filter used (set() below stores Rust's spelling).
+            headers.forEach((existing, values) -> {
+                if (existing.equalsIgnoreCase(name)) {
+                    kept.addAll(existing, new ArrayList<>(values));
+                }
+            });
+            headers.set(name, value);
             markWritten(lower);
-            return;
+            return true;
         }
         headers.add(name, value);
         markWritten(lower);
+        return true;
     }
 
     /** Whether Rust already wrote the lower-case header {@code lower}. */
@@ -211,20 +234,27 @@ final class ReactiveProxyResponse {
 
     /**
      * Undo the applied Rust header on the still-uncommitted response, for a
-     * proxy-written error: restore the headers from before it (filter-set
-     * ones such as CORS, security headers and the request-id echo survive;
-     * Rust's {@code Set-Cookie}, {@code Cache-Control}, ... are dropped).
-     * Without a snapshot, the headers Rust wrote are removed by name.
+     * proxy-written error: the headers are again what they were before it
+     * (filter-set ones such as CORS, security headers and the request-id echo
+     * survive; Rust's {@code Set-Cookie}, {@code Cache-Control}, ... are
+     * dropped). Exact also when a Rust header shares its name with a header a
+     * filter set: only the values Rust added are taken out again (one
+     * occurrence each), and a filter's CORS value that a Rust value replaced
+     * ({@code cors=rust}) is put back. Nothing is recorded for this beyond what
+     * applying the header keeps anyway, so the common response pays nothing.
      */
     void discardRustOutput() {
         if (!headerApplied) {
             return;
         }
         HttpHeaders headers = response.getHeaders();
-        HttpHeaders restored = beforeRust != null ? beforeRust : copy(headers, written, writtenCount);
+        HttpHeaders restored = withoutRust(headers);
         headers.clear();
         restored.forEach(headers::addAll);
-        beforeRust = null;
+        applied = null;
+        notAdded = null;
+        notAddedCount = 0;
+        replaced = null;
         written = null;
         writtenCount = 0;
         if (upstreamRequestId) {
@@ -234,12 +264,43 @@ final class ReactiveProxyResponse {
         headerApplied = false;
     }
 
-    /** A copy of {@code headers}, minus the lower-case names {@code skip[0, skipCount)}. */
-    private static HttpHeaders copy(HttpHeaders headers, String[] skip, int skipCount) {
+    /** {@code headers} without what Rust wrote (see {@link #discardRustOutput}). */
+    private HttpHeaders withoutRust(HttpHeaders headers) {
         HttpHeaders copy = new HttpHeaders();
+        HeaderPolicy.ResponseHeaderAccumulator acc = applied;
+        HttpHeaders replacedByRust = replaced;
         headers.forEach((name, values) -> {
-            if (skipCount == 0 || !contains(skip, skipCount, name.toLowerCase(Locale.ROOT))) {
+            if (writtenCount == 0 || !contains(written, writtenCount, name.toLowerCase(Locale.ROOT))) {
                 copy.addAll(name, new ArrayList<>(values));
+                return;
+            }
+            if (replacedByRust != null) {
+                // Rust's first value replaced these: Rust's values go, these come
+                // back (under the name they had).
+                boolean[] restoredHere = {false};
+                replacedByRust.forEach((original, replacedValues) -> {
+                    if (original.equalsIgnoreCase(name)) {
+                        copy.addAll(original, new ArrayList<>(replacedValues));
+                        restoredHere[0] = true;
+                    }
+                });
+                if (restoredHere[0]) {
+                    return;
+                }
+            }
+            if (acc == null) {
+                // A header added outside applyWireHeader: dropped by name.
+                return;
+            }
+            ArrayList<String> kept = new ArrayList<>(values);
+            for (int i = 0, n = acc.size(); i < n; i++) {
+                String rustName = acc.name(i);
+                if (rustName.equalsIgnoreCase(name) && forwarded(rustName, acc) && !wasNotAdded(i)) {
+                    kept.remove(acc.value(i));
+                }
+            }
+            if (!kept.isEmpty()) {
+                copy.addAll(name, kept);
             }
         });
         return copy;

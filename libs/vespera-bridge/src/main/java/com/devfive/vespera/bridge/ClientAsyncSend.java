@@ -14,14 +14,33 @@ import org.jspecify.annotations.Nullable;
  * of the native future {@code raw}, decodes the wire response (inline, or on
  * {@code executor}), and completes with it or with the bare failure.
  *
+ * <p><strong>What runs on the completing thread</strong> (a Rust runtime
+ * worker, for a response that was not ready yet). Without an executor: the
+ * decode and every non-async dependent stage of this future. The decode reads
+ * the wire header only (status, headers, metadata and, for a {@code 422}, the
+ * hoisted validation errors, which the native side bounds at 64 KiB plus one
+ * body frame); the body is a view of the same array, never copied or
+ * charset-decoded here, so the cost does not grow with the response body.
+ * With an executor: one {@code execute} call. When that executor refuses the
+ * task, it goes to {@link CompletableFuture#defaultExecutor()} (the common
+ * pool), so the worker still only hands it over; the decode and the dependent
+ * stages run on the worker only if that executor refuses as well. An executor
+ * that runs tasks on the submitting thread ({@code Runnable::run}, a
+ * {@code CallerRunsPolicy} pool under saturation) runs them on the worker by
+ * its own choice.
+ *
  * <p>The bridge's own native future ({@link AsyncDispatch.ListeningFuture})
  * calls it directly; any other future (a test transport) through one
  * {@code whenComplete} stage.
  *
- * <p>Once it completes exceptionally (cancelled, {@code orTimeout},
- * {@code completeExceptionally}, {@code obtrudeException}) it cancels
- * {@code raw}, which aborts the native dispatch ({@code cancel0}); a no-op once
- * {@code raw} is done. Dependent stages are plain {@link CompletableFuture}s.
+ * <p>Once it is completed from outside — exceptionally (cancelled,
+ * {@code orTimeout}, {@code completeExceptionally}, {@code obtrudeException})
+ * or with a value ({@code completeOnTimeout}, {@code complete},
+ * {@code obtrudeValue}) — it cancels {@code raw}, which aborts the native
+ * dispatch ({@code cancel0}) and frees its {@code vespera.async.maxInFlight}
+ * slot; a no-op once {@code raw} is done. ({@code completeAsync} completes
+ * through JDK internals no subclass sees: a dispatch hidden that way runs to
+ * its end.) Dependent stages are plain {@link CompletableFuture}s.
  */
 final class ClientAsyncSend extends CompletableFuture<VesperaResponse>
         implements BiConsumer<byte[], Throwable>, Runnable {
@@ -73,9 +92,24 @@ final class ClientAsyncSend extends CompletableFuture<VesperaResponse>
         wire = value;
         try {
             executor.execute(this);
+            return;
         } catch (Throwable rejected) {
-            // e.g. RejectedExecutionException (a bounded pool): the handler RAN, so its
-            // response is decoded here, on the completing thread, never dropped.
+            // e.g. RejectedExecutionException (a saturated bounded pool). The
+            // handler RAN, so its response is never dropped; see below.
+        }
+        if (wire == null) {
+            // The executor ran the task and then threw: already decoded.
+            return;
+        }
+        // This thread is usually a Rust runtime worker, and completing the
+        // future here would run the caller's dependent stages on it, the very
+        // thing the executor was given to avoid, at the moment the application
+        // is overloaded. Hand the task to the JDK's default asynchronous
+        // executor instead; only when that refuses too is the response decoded
+        // on this thread.
+        try {
+            defaultExecutor().execute(this);
+        } catch (Throwable alsoRejected) {
             wire = null;
             decodeInto(value);
         }
@@ -101,6 +135,27 @@ final class ClientAsyncSend extends CompletableFuture<VesperaResponse>
             return;
         }
         super.complete(response);
+    }
+
+    /**
+     * A value from outside ({@code completeOnTimeout}, a caller's own
+     * {@code complete}): nobody will read the native result any more, so the
+     * dispatch is cancelled like on a failure. The decode completes through
+     * {@code super.complete}, never through here.
+     */
+    @Override
+    public boolean complete(VesperaResponse value) {
+        boolean transitioned = super.complete(value);
+        if (transitioned) {
+            raw.cancel(false);
+        }
+        return transitioned;
+    }
+
+    @Override
+    public void obtrudeValue(VesperaResponse value) {
+        super.obtrudeValue(value);
+        raw.cancel(false);
     }
 
     @Override

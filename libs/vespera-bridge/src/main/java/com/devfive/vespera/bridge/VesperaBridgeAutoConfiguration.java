@@ -305,11 +305,12 @@ public class VesperaBridgeAutoConfiguration {
             VesperaBridgeProperties props,
             VesperaBridgeNativeSettings nativeSettings,
             ObjectProvider<DispatchObserver> observers,
-            PrincipalResolver principalResolver) {
+            PrincipalResolver principalResolver,
+            org.springframework.core.env.Environment env) {
         // Fail at startup on a bad vespera.direct.oversize-policy, not on the
         // first oversized request.
         VesperaDirectBufferPool.validateOversizePolicy();
-        return new VesperaProxyController(
+        VesperaProxyController controller = new VesperaProxyController(
                 appResolver,
                 modeResolver,
                 VesperaAsyncResponseExecutor.unwrap(asyncResponseExecutor),
@@ -320,6 +321,13 @@ public class VesperaBridgeAutoConfiguration {
                 observers.orderedStream().toList(),
                 props.getCors(),
                 principalResolver);
+        // A compressing container copies every direct chunk of a large body
+        // into a fresh array (see ServletByteBufferWrite): such bodies then
+        // take the allocation-free scratch copy instead.
+        Boolean compression = props.getContainerCompression();
+        controller.containerMayCompress(compression != null ? compression
+                : env.getProperty("server.compression.enabled", Boolean.class, Boolean.FALSE));
+        return controller;
     }
 
     /**

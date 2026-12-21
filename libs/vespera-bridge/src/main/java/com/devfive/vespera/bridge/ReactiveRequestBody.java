@@ -56,37 +56,49 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
      * The body as a {@code byte[]}: the backing array of a bytes-backed body
      * (no copy), else a copy of the buffer, which is then released.
      */
-    synchronized byte[] toBytes() {
+    byte[] toBytes() {
         if (bytes != null) {
             return bytes;
         }
-        byte[] copy = new byte[length];
-        writeTo(copy, 0);
-        release();
-        return copy;
+        synchronized (this) {
+            byte[] copy = new byte[length];
+            writeTo(copy, 0);
+            release();
+            return copy;
+        }
     }
 
     /** Copies the body into {@code wire} at {@code offset}; the buffer is left to {@link #release()}. */
     @Override
-    public synchronized void writeTo(byte[] wire, int offset) {
+    public void writeTo(byte[] wire, int offset) {
         if (bytes != null) {
+            // Immutable and nothing to release: no lock. (EMPTY is one object for
+            // every bodyless request on every event loop; locking it here made
+            // them all take the same monitor.)
             System.arraycopy(bytes, 0, wire, offset, length);
             return;
         }
-        DataBuffer owned = buffer;
-        if (owned == null) {
-            throw new IllegalStateException("the request body was released before it was encoded");
+        synchronized (this) {
+            DataBuffer owned = buffer;
+            if (owned == null) {
+                throw new IllegalStateException("the request body was released before it was encoded");
+            }
+            // One copy, buffer → wire (advances the read position: the body is encoded once).
+            owned.read(wire, offset, length);
         }
-        // One copy, buffer → wire (advances the read position: the body is encoded once).
-        owned.read(wire, offset, length);
     }
 
     /** Releases the buffer, once; a bytes-backed body has nothing to release. */
-    synchronized void release() {
-        DataBuffer owned = buffer;
-        if (owned != null) {
-            buffer = null;
-            DataBufferUtils.release(owned);
+    void release() {
+        if (bytes != null) {
+            return;
+        }
+        synchronized (this) {
+            DataBuffer owned = buffer;
+            if (owned != null) {
+                buffer = null;
+                DataBufferUtils.release(owned);
+            }
         }
     }
 

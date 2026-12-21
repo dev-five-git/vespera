@@ -186,6 +186,7 @@ vespera:
     forward-principal: true      # forward the authenticated principal to Rust, see "Forwarded principal"
     multipart-passthrough: true  # proxied multipart bodies reach Rust raw, see "Multipart uploads"
     fast-handler-adapter: true   # call the proxy method without RequestMappingHandlerAdapter where provably equivalent (exact controller, built-in resolver, no @ModelAttribute advice, default adapter settings)
+    # container-compression: true # unset = follows server.compression.enabled; set true when the container compresses on its own (WAR): large DIRECT bodies then skip the direct-ByteBuffer write, which Tomcat's gzip filter would copy chunk by chunk into fresh arrays
     clear-threadlocals-after-request: false # clear per-thread direct buffers after every request (a filter; WAR redeploys)
     max-buffered-request-bytes: 67108864 # default 64 MiB; 0 = no configured cap (unknown-length bodies still bounded at 64 MiB, see below)
     max-buffered-response-bytes: 67108864 # SYNC/ASYNC response cap → 500 (default 64 MiB; 0 = unlimited)
@@ -973,8 +974,21 @@ servlet pool (e.g. 200 Tomcat threads) the steady-state cost is:
   its largest recent response rounded up to a power of two, plus the 16 KiB
   starting buffer kept as a spare (a later shrink back to it allocates
   nothing): 152 KiB for a 100 KiB response, at most
-  `maxRetainedBytes` + 24 KiB per buffer pair once things are quiet. A thread
-  that stops dispatching keeps what it has (nothing runs on an idle thread).
+  `maxRetainedBytes` + 24 KiB per buffer pair once things are quiet.
+  That rule runs on the thread's own dispatches, so it never reaches a thread
+  that **stopped** dispatching: after one burst of large responses, every
+  worker of a fixed-size pool would keep its grown buffers for good (measured:
+  16 idle threads that each served one 3 MiB response pin 64 MiB of direct
+  memory; 200 threads, about 800 MiB). A low-priority daemon thread
+  (`vespera-direct-sweep`, running only while some thread holds a grown
+  buffer) therefore gives the starting buffers back to a thread whose pooled
+  buffers went unused for `vespera.direct.idleReleaseMillis` (default 60 s;
+  `0` turns it off; a thread that needs the buffer again within a few idle
+  periods backs off, up to 16 min, so a large response every few minutes still
+  keeps its buffer). The released buffers are unreachable from then on and
+  their memory is returned by the next GC that processes them, like any direct
+  buffer. A thread at the starting sizes is never touched and pays nothing for
+  this; one holding a grown buffer pays one compare-and-set per dispatch.
   A response larger than the response buffer costs one native stash fetch,
   not a second handler run; if the grown buffer cannot be allocated (direct
   memory exhausted) the response is streamed from the stash instead of lost.
@@ -1028,8 +1042,8 @@ CompletableFuture<VesperaResponse> f = client.get("/x").sendAsync();
 | Call | Dispatch path |
 |---|---|
 | `send()` | SYNC `dispatchBytes`; on a virtual thread it polls the dispatch once inline and parks on a Tokio-completed future only when the handler waits (never pins the carrier across a wait) |
-| `sendAsync()` | ASYNC `dispatchAsync` (counts toward `vespera.async.maxInFlight` → `503`). The future completes on a Tokio worker: use `*Async` continuations for heavy work, or `sendAsync(executor)`. If that executor rejects the decode task (a bounded pool that is full), the response is decoded on the completing thread instead of being dropped — the handler already ran |
-| `body(InputStream, contentType)` + `send()` | bidirectional streaming: Rust pulls the request body chunk-by-chunk (capped by `maxStreamingRequestBytes`); the response is collected in memory. Sent once; async only via `sendAsync(executor)` |
+| `sendAsync()` | ASYNC `dispatchAsync` (counts toward `vespera.async.maxInFlight` → `503`). The future completes on a Tokio worker: use `*Async` continuations for heavy work, or `sendAsync(executor)`. If that executor rejects the decode task (a bounded pool that is full), the response is not dropped (the handler already ran): the decode and the dependent stages run on the JDK's default async executor (the common pool) instead, and on the completing Tokio worker only if that refuses too. The decode reads the wire header only (the body is a view, never copied), so it never holds a worker for long; a blocking dependent stage can — and an executor that runs tasks on the submitting thread (`CallerRunsPolicy`) runs them on the worker. Completing the future yourself (`completeOnTimeout`, `complete`, `cancel`, `orTimeout`) cancels the native dispatch and frees its in-flight slot |
+| `body(InputStream, contentType)` + `send()` | bidirectional streaming: Rust pulls the request body chunk-by-chunk (capped by `maxStreamingRequestBytes`); the response is collected in memory, up to the buffered-response cap (`vespera.limits.maxBufferedResponseBytes`, 256 MiB unless configured; a larger or endless response fails the send with `VesperaClientException`). Sent once — except that a stream the handler never read (a request answered up front, e.g. `401`) stays open and may be sent again; async only via `sendAsync(executor)` |
 
 - **No JSON mapping.** Bodies are raw bytes or strings; the bridge never
   parses domain JSON. Use your own mapper on `bodyString()` / `bodyBytes()`.

@@ -216,6 +216,85 @@ class ProxyContainerResponseTest {
         assertThrows(AsyncRequestNotUsableException.class, () -> ServletByteBufferWrite.tryWrite(out, again));
     }
 
+    /**
+     * With compression on, Tomcat hands a direct body larger than its response
+     * buffer to {@code GzipOutputFilter} as direct slices, which allocates a
+     * {@code byte[]} per slice. Such a body takes the scratch copy; one that
+     * fits the response buffer is still handed over (the container copies it
+     * into its own heap buffer once).
+     */
+    @Test
+    void aCompressingContainerGetsLargeDirectBodiesThroughTheScratch() throws IOException {
+        ContainerResponse container = new ContainerResponse();
+        int bufferSize = container.getBufferSize();
+        assertTrue(bufferSize > 0 && bufferSize < 64 * 1024, "the mock's response buffer: " + bufferSize);
+        ProxyServletResponse proxy = new ProxyServletResponse(container, null, null);
+        proxy.rawResponse = true;
+        proxy.containerMayCompress = true;
+        ServletOutputStream out = proxy.getOutputStream();
+        boolean servlet61 = ServletByteBufferWrite.available();
+
+        ByteBuffer small = ByteBuffer.allocateDirect(bufferSize);
+        VesperaDirectBufferPool.writeDirectBody(small, out, BridgeThreadState.current());
+        assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites, "fits the response buffer: handed over");
+
+        ByteBuffer large = ByteBuffer.allocateDirect(64 * 1024);
+        VesperaDirectBufferPool.writeDirectBody(large, out, BridgeThreadState.current());
+        assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
+                "larger than the response buffer: through the heap scratch, no direct chunk for the gzip filter");
+        assertEquals(bufferSize + 64 * 1024, container.stream.bytes.size());
+        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
+                VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+
+        // Without compression the large body goes straight to the container.
+        proxy.containerMayCompress = false;
+        large.clear();
+        VesperaDirectBufferPool.writeDirectBody(large, out, BridgeThreadState.current());
+        assertEquals(servlet61 ? 2 : 0, container.stream.byteBufferWrites);
+    }
+
+    /**
+     * An application's own response header names are not in the fixed
+     * canonical table; the per-thread reader learns them, so each is one
+     * String per thread instead of one per response.
+     */
+    @Test
+    void aCustomResponseHeaderNameIsAllocatedOncePerThread() {
+        byte[] header = ("{\"v\":1,\"status\":200,\"headers\":{\"content-type\":\"application/json\","
+                + "\"x-trace-span\":\"7f3a\",\"server-timing\":\"db;dur=1\"},\"metadata\":{}}")
+                .getBytes(StandardCharsets.UTF_8);
+        ByteBuffer wire = ByteBuffer.allocateDirect(4 + header.length);
+        wire.putInt(header.length).put(header).flip();
+        BridgeThreadState state = BridgeThreadState.current();
+        List<String> seen = new java.util.ArrayList<>();
+        for (int request = 0; request < 3; request++) {
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            WireResponseWriter.applyDirectHeaderAndPositionBody(wire.duplicate(), response, "GET", state);
+            assertEquals("7f3a", response.getHeader("x-trace-span"));
+            for (String name : response.getHeaderNames()) {
+                if (name.equals("x-trace-span") || name.equals("server-timing")) {
+                    seen.add(name);
+                }
+            }
+        }
+        assertEquals(6, seen.size());
+        assertSame(seen.get(0), seen.get(2), "the learned name, not a new String per response");
+        assertSame(seen.get(0), seen.get(4));
+        assertSame(seen.get(1), seen.get(5));
+
+        // Bounded: a long name is never kept, and the table is direct-mapped.
+        String[] table = new String[WireHeaderStringSupport.LEARNED_KEY_SLOTS];
+        byte[] longName = "x".repeat(WireHeaderStringSupport.LEARNED_KEY_MAX + 1).getBytes(StandardCharsets.US_ASCII);
+        String first = WireHeaderStringSupport.learnedKey(table, longName, 0, longName.length);
+        assertEquals(first, WireHeaderStringSupport.learnedKey(table, longName, 0, longName.length));
+        assertTrue(java.util.Arrays.stream(table).allMatch(java.util.Objects::isNull));
+        for (int i = 0; i < 1000; i++) {
+            byte[] name = ("x-" + i).getBytes(StandardCharsets.US_ASCII);
+            assertEquals("x-" + i, WireHeaderStringSupport.learnedKey(table, name, 0, name.length));
+        }
+        assertEquals(WireHeaderStringSupport.LEARNED_KEY_SLOTS, table.length, "never grows");
+    }
+
     @Test
     void anErrorStillCompletesTheExchangeAndIsRethrown() {
         List<DispatchEvent> events = new CopyOnWriteArrayList<>();
@@ -327,8 +406,10 @@ class ProxyContainerResponseTest {
 
     @Test
     void pooledHeaderArraysComeBackWhenTheRequestEnds() {
+        // transfer-encoding is replayed but not recorded (hop-by-hop): the entries
+        // after it are recorded one slot down, and the last slot keeps a stale pair.
         byte[] header = ("{\"v\":1,\"status\":200,\"headers\":{\"content-type\":\"application/json\","
-                + "\"x-a\":\"1\",\"x-b\":\"2\"},\"metadata\":{}}").getBytes(StandardCharsets.UTF_8);
+                + "\"transfer-encoding\":\"chunked\",\"x-a\":\"1\",\"x-b\":\"2\"},\"metadata\":{}}").getBytes(StandardCharsets.UTF_8);
         ByteBuffer wire = ByteBuffer.allocateDirect(4 + header.length);
         wire.putInt(header.length).put(header).flip();
         BridgeThreadState state = BridgeThreadState.current();

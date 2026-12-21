@@ -325,6 +325,77 @@ class NativeCacheSweepTest {
         assertEquals(0, NativeCacheSweep.sweepUnused(fresh, NOW + 365 * DAY), "no verified base to sweep");
     }
 
+    /**
+     * The extraction runs before the gate is taken: a sweep of another JVM may
+     * remove the old directory (or the temp file in it) underneath. That
+     * surfaces as {@code NoSuchFileException} and is answered by extracting
+     * once more, not by a failed {@code init}.
+     */
+    @Test
+    void anExtractionASweepPulledTheDirectoryFromIsRepeatedOnce() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        NativeCacheSweep.Extractor swept = () -> {
+            if (calls.incrementAndGet() == 1) {
+                throw new java.nio.file.NoSuchFileException(base.resolve("vespera-native-x/demo.dll.1.tmp").toString());
+            }
+            return VesperaNativeLoader.extractCopy("native/x/demo.dll", "demo.dll", base,
+                    () -> new ByteArrayInputStream(LIB));
+        };
+        VesperaNativeLoader.Extracted claimed = NativeCacheSweep.extractAndClaim(swept, NOW);
+        assertEquals(2, calls.get());
+        assertArrayEquals(LIB, Files.readAllBytes(claimed.library()));
+        assertTrue(NativeCacheSweep.heldByThisJvm(claimed.library().getParent()));
+
+        // Not a loop: a second miss is reported. Any other failure is not retried.
+        NativeCacheSweep.Extractor gone = () -> {
+            calls.incrementAndGet();
+            throw new java.nio.file.NoSuchFileException("gone");
+        };
+        org.junit.jupiter.api.Assertions.assertThrows(java.nio.file.NoSuchFileException.class,
+                () -> NativeCacheSweep.extractAndClaim(gone, NOW));
+        assertEquals(4, calls.get());
+        NativeCacheSweep.Extractor broken = () -> {
+            calls.incrementAndGet();
+            throw new IOException("disk full");
+        };
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                () -> NativeCacheSweep.extractAndClaim(broken, NOW));
+        assertEquals(5, calls.get());
+    }
+
+    /**
+     * Two class loaders of one JVM (two web applications with their own
+     * bridge) share the JVM's file locks: a claim must wait for a sweep the
+     * other one runs instead of skipping the gate and, on POSIX, dropping that
+     * sweep's locks when it closes its own channel. They share one monitor.
+     */
+    @Test
+    void claimsAndSweepsOfOneJvmAreSerialisedAcrossClassLoaders() throws Exception {
+        VesperaNativeLoader.Extracted first = VesperaNativeLoader.extractCopy("native/x/demo.dll", "demo.dll",
+                base, () -> new ByteArrayInputStream(LIB));
+        // What another class loader's copy of NativeCacheSweep would lock on.
+        Object jvmGate = "com.devfive.vespera.bridge.NativeCacheSweep.gate".intern();
+        java.util.concurrent.CompletableFuture<VesperaNativeLoader.Extracted> claim;
+        java.util.concurrent.CompletableFuture<Integer> sweep;
+        synchronized (jvmGate) {
+            claim = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try {
+                    return NativeCacheSweep.claim(first, () -> first, NOW);
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            });
+            sweep = java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> NativeCacheSweep.sweepUnused(base, NOW, me, UNUSED));
+            Thread.sleep(300);
+            assertFalse(claim.isDone(), "waits for the other loader's sweep");
+            assertFalse(sweep.isDone(), "waits for the other loader's claim");
+        }
+        assertSame(first, claim.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(0, sweep.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue(NativeCacheSweep.heldByThisJvm(first.library().getParent()));
+    }
+
     @Test
     void sweepAfterALoadUsesTheBaseOfTheLoadedCopyAndTheConfiguredAge() throws Exception {
         VesperaNativeLoader.Extracted loaded = VesperaNativeLoader.extractCopy("native/x/demo.dll", "demo.dll",

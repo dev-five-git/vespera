@@ -70,6 +70,16 @@ public final class VesperaClient {
          */
         byte[] dispatchStreaming(byte[] wireRequestHeader, InputStream in, OutputStream out)
                 throws IOException;
+
+        /**
+         * Most response-body bytes a streamed dispatch may write to its
+         * {@code out} before the client stops collecting ({@code 0} =
+         * unlimited): the bidirectional path streams, so the native
+         * buffered-response cap does not apply to it.
+         */
+        default long bufferedResponseCap() {
+            return 0;
+        }
     }
 
     /** The real JNI transport — checks {@link VesperaBridge#isInitialized()} first. */
@@ -92,6 +102,11 @@ public final class VesperaClient {
                 throws IOException {
             requireInitialized();
             return VesperaBridge.dispatchFullStreaming(wireRequestHeader, in, out);
+        }
+
+        @Override
+        public long bufferedResponseCap() {
+            return VesperaNativeConfig.bufferedResponseCap();
         }
 
         private void requireInitialized() {
