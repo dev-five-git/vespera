@@ -60,13 +60,25 @@ pub fn with_schema_lookups<R>(
 
 /// Clears the thread-local generation state (the `{Name}Input` request views
 /// and the stored `default = "fn"` values an `openapi` generation installs)
-/// when it is dropped, on success or on an error exit.
+/// when it is dropped, on success or on an error exit, and reports the types a
+/// conversion of the generation stopped at (`limits`).
 struct GenerationState;
+
+impl GenerationState {
+    /// Starts a generation from a clean slate: a previous expansion on this
+    /// thread may have left materialised generic instances and stopped types.
+    fn begin() -> Self {
+        crate::parser::schema::generic_instances::take_materialized();
+        crate::parser::schema::take_stopped();
+        Self
+    }
+}
 
 impl Drop for GenerationState {
     fn drop(&mut self) {
         crate::parser::schema::request_view::install(std::sync::Arc::default());
         install_stored_defaults(std::sync::Arc::default());
+        limits::warn_stopped();
     }
 }
 
@@ -146,13 +158,9 @@ pub fn try_generate_openapi_doc_with_metadata(
     // Every exit below (an `?` error included) clears the thread-local
     // generation state, so a failed generation never leaves its input names
     // or stored defaults for the next `schema!` / `schema_type!` expansion.
-    let _state = GenerationState;
     // Recursive generic instantiations materialise as components while the
-    // schemas and paths are built; start from a clean slate (a previous
-    // expansion on this thread may have left some behind).
-    crate::parser::schema::generic_instances::take_materialized();
-    // So do the types a conversion stopped at (reported below).
-    crate::parser::schema::take_stopped();
+    // schemas and paths are built: the generation starts from a clean slate.
+    let _state = GenerationState::begin();
     // Generic instances (`Tree_i32`) document the generic component's
     // `#[serde(default = "fn")]` values (installed for this generation only).
     install_stored_defaults(defaults::stored_defaults_of(metadata));
@@ -161,8 +169,7 @@ pub fn try_generate_openapi_doc_with_metadata(
     // A type name several documented types declare is named through the
     // imports of the struct that writes it (`shared_idents`); every later
     // step reads the definitions as resolved. Borrowed in the usual crate.
-    let resolved =
-        component_schemas::shared_idents::SharedIdents::of(&metadata.structs).qualified(metadata);
+    let resolved = component_schemas::shared_idents::resolved(metadata);
     let metadata = &*resolved;
     let scoped_rust_idents = component_schemas::scoped_rust_idents(metadata);
     let (known_schema_names, struct_definitions) =
@@ -223,7 +230,6 @@ pub fn try_generate_openapi_doc_with_metadata(
         &generated,
     )?;
     component_schemas::reject_internally_tagged_in_document(&schemas, &paths)?;
-    limits::warn_stopped();
     let security_config = security_config.unwrap_or_default();
     let tags = build_tags(all_tags, security_config.tag_descriptions.as_ref());
 

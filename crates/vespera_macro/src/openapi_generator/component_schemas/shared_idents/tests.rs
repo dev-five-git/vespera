@@ -317,7 +317,10 @@ fn key_material_follows_the_import() {
     assert!(moved.iter().any(|item| item.contains("crate :: b :: Item")));
 
     let one = [&structs[0]];
-    assert!(crate::openapi_generator::shared_ident_key(&one, true).is_empty());
+    assert_eq!(
+        crate::openapi_generator::shared_ident_key(&one, true),
+        Vec::<String>::new()
+    );
 }
 
 /// End to end: handlers importing `b::Page` / `b::Item` under their bare names
@@ -343,7 +346,13 @@ fn the_document_follows_each_use_sites_imports() {
         metadata.structs = krate.structs(vec![user, holder]);
         for (name, typed) in [
             ("one", None),
-            ("two", Some(vec![(404u16, "Item".to_string())])),
+            (
+                "two",
+                Some(vec![
+                    (404u16, "Item".to_string()),
+                    (409u16, "User".to_string()),
+                ]),
+            ),
         ] {
             let file = krate.temp.path().join(format!("src/routes/{name}.rs"));
             let mut route: crate::metadata::RouteMetadata = serde_json::from_value(serde_json::json!({
@@ -393,6 +402,7 @@ fn the_document_follows_each_use_sites_imports() {
         body("/two", "200")
     );
     assert_eq!(body("/two", "404")["$ref"], "#/components/schemas/RowItem");
+    assert_eq!(body("/two", "409")["$ref"], "#/components/schemas/User");
     assert_eq!(
         json["components"]["schemas"]["Holder"]["properties"]["item"]["$ref"],
         "#/components/schemas/RowItem"

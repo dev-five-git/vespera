@@ -84,7 +84,7 @@ fn production_gated_route_file(
             let own_cfg = module_scope::undecided_cfgs(route.own_cfg.clone());
             let name = route.name.trim_start_matches("r#");
             let twin = facts.fns.iter().filter(|def| def.name == name).count() > 1;
-            !route.test_only && !own_cfg.is_empty() && !(twin && only_outside_test(&own_cfg))
+            !(route.test_only || own_cfg.is_empty() || twin && only_outside_test(&own_cfg))
         })
     })
 }
@@ -842,8 +842,7 @@ pub fn collect_metadata_from_files<'a>(
         let declared = modules.declared_segments(&segments);
         // A file a declaration outside the folder loads (`#[path]` in the crate
         // root) is called from the crate root, not through the folder module.
-        let folder_module =
-            Some(folder_module.as_str()).filter(|_| !modules.crate_rooted(&segments));
+        let folder_module = (!modules.crate_rooted(&segments)).then_some(folder_module.as_str());
         let mut module_path = folder_module
             .into_iter()
             .chain(declared.iter().map(String::as_str))

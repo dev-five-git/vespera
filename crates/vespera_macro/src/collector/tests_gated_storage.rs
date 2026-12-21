@@ -3,6 +3,7 @@
 //! cache hit reads the same `cfg_routes` as a cache miss and documents nothing
 //! the miss does not.
 
+use std::fmt::Write as _;
 use std::{fs, path::Path};
 
 use tempfile::TempDir;
@@ -138,7 +139,7 @@ fn collected(dir: &TempDir, storage: &[crate::route_impl::StoredRouteInfo]) -> C
 fn rustc_with(features: &[&str]) -> crate::env_access::test_env::EnvGuard {
     let mut args = String::from("rustc\n--crate-name\napp");
     for feature in features {
-        args.push_str(&format!("\n--cfg\nfeature=\"{feature}\""));
+        let _ = write!(args, "\n--cfg\nfeature=\"{feature}\"");
     }
     crate::env_access::test_env::set_var(crate::env_access::COMPILER_ARGS_KEY, args)
 }
@@ -245,6 +246,6 @@ fn undecided_twins_stay_gated_on_both_paths() {
     let stored = collected(&temp_dir, &[stored(&file, "run", "get")]);
 
     assert_eq!(stored, walked);
-    assert!(walked.0.is_empty());
+    assert_eq!(walked.0, []);
     assert_eq!(walked.1.len(), 2);
 }

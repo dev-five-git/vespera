@@ -209,10 +209,6 @@ impl<'p> Incompatible<'p> {
 /// ECMA-262 (`None` for the escapes both read alike).
 fn literal_reason(literal: &ast::Literal) -> Option<&'static str> {
     match literal.kind {
-        // `\u{..}` is a code point in both: ECMA-262 reads it so in `u` mode, the
-        // mode a JSON Schema `pattern` is meant in (and the only spelling of a
-        // code point past U+FFFF there), as it reads `\p{..}`.
-        LiteralKind::HexBrace(HexLiteralKind::UnicodeShort) => None,
         LiteralKind::HexBrace(HexLiteralKind::X) => Some(
             "`\\x{..}` is a code point in `regex`, but an identity escape followed by a \
              quantifier in ECMA-262 (write `\\u{..}`)",
@@ -225,6 +221,10 @@ fn literal_reason(literal: &ast::Literal) -> Option<&'static str> {
             Some("`\\a` is the bell character in `regex`, but the letter `a` in ECMA-262")
         }
         // `\v` is the vertical tab in both (ECMA-262's ControlEscape `f n r t v`).
+        // `\u{..}` (`HexBrace(UnicodeShort)`) is a code point in both: ECMA-262
+        // reads it so in `u` mode, the mode a JSON Schema `pattern` is meant in
+        // (and the only spelling of a code point past U+FFFF there), as it
+        // reads `\p{..}`.
         _ => None,
     }
 }

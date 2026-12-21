@@ -154,12 +154,7 @@ pub(super) fn build_path_items(
     let mut ast_jobs: Vec<AstJob<'_>> = Vec::new();
     // A `(None, name)` storage entry does not name its file, so it is only
     // trusted for the sole route of its name (see the legacy branch below).
-    let mut routes_per_name: HashMap<&str, usize> = HashMap::new();
-    for route in &metadata.routes {
-        *routes_per_name
-            .entry(route.function_name.as_str())
-            .or_default() += 1;
-    }
+    let routes_per_name = routes_per_name(metadata);
     for (idx, route_meta) in metadata.routes.iter().enumerate() {
         // ROUTE_STORAGE first (avoids file_cache dependency for known
         // routes) — same priority order as the previous sequential code.
@@ -202,8 +197,6 @@ pub(super) fn build_path_items(
         }
     }
 
-    // A type name several documented types declare is named through the
-    // handler module's own imports (`shared_idents`); none in the usual crate.
     let shared = super::component_schemas::shared_idents::SharedIdents::of(&metadata.structs);
     let build_one = |route_meta: &crate::metadata::RouteMetadata,
                      fn_sig: &syn::Signature|
@@ -214,11 +207,7 @@ pub(super) fn build_path_items(
                 crate::method::unsupported_method_message(&route_meta.path, &route_meta.method),
             ));
         };
-        let named = (!shared.is_empty()).then(|| shared_names(&shared, route_meta, fn_sig));
-        let (fn_sig, typed_responses) = match &named {
-            Some((sig, responses)) => (sig.as_ref().unwrap_or(fn_sig), responses.as_deref()),
-            None => (fn_sig, route_meta.typed_responses.as_deref()),
-        };
+        let (fn_sig, typed_responses) = &shared_names(&shared, route_meta, fn_sig);
         check_route_status(route_meta, fn_sig, known_schema_names, struct_definitions)?;
         let mut operation = build_operation_from_function(
             fn_sig,
@@ -227,7 +216,7 @@ pub(super) fn build_path_items(
             struct_definitions,
             OperationRouteConfig {
                 error_status: route_meta.error_status.as_deref(),
-                typed_responses,
+                typed_responses: typed_responses.as_deref(),
                 success_status: route_meta.success_status,
                 tags: route_meta.tags.as_deref(),
                 security: route_meta.security.as_deref(),
@@ -275,21 +264,45 @@ pub(super) fn build_path_items(
     Ok((paths, all_tags))
 }
 
+/// How many routes each handler name has (a storage entry without a file is
+/// trusted only for the sole route of its name).
+fn routes_per_name(metadata: &CollectedMetadata) -> HashMap<&str, usize> {
+    let mut routes_per_name: HashMap<&str, usize> = HashMap::new();
+    for route in &metadata.routes {
+        *routes_per_name
+            .entry(route.function_name.as_str())
+            .or_default() += 1;
+    }
+    routes_per_name
+}
+
+/// A route's signature and `responses = [..]` types, as [`shared_names`]
+/// gives them.
+type NamedRoute<'a> = (
+    std::borrow::Cow<'a, syn::Signature>,
+    Option<std::borrow::Cow<'a, [(u16, String)]>>,
+);
+
 /// The signature and the `responses = [..]` types of `route_meta` with every
-/// shared type name resolved in the handler's module (`shared_idents`): the
-/// signature only when it changes, the responses as the route declares them
-/// otherwise.
-fn shared_names(
+/// type name several documented types declare resolved through the imports of
+/// the handler's module (`shared_idents`). Borrowed as they are in the usual
+/// crate, where no name is shared.
+fn shared_names<'a>(
     shared: &super::component_schemas::shared_idents::SharedIdents,
-    route_meta: &crate::metadata::RouteMetadata,
-    fn_sig: &syn::Signature,
-) -> (Option<syn::Signature>, Option<Vec<(u16, String)>>) {
+    route_meta: &'a crate::metadata::RouteMetadata,
+    fn_sig: &'a syn::Signature,
+) -> NamedRoute<'a> {
+    use std::borrow::Cow;
+    let declared = route_meta.typed_responses.as_deref().map(Cow::Borrowed);
+    if shared.is_empty() {
+        return (Cow::Borrowed(fn_sig), declared);
+    }
     let module: Vec<String> = std::iter::once("crate")
         .chain(route_meta.module_path.split("::"))
         .filter(|segment| !segment.is_empty())
         .map(str::to_string)
         .collect();
-    let responses = route_meta.typed_responses.as_ref().map(|responses| {
+    let responses = declared.map(|responses| {
         responses
             .iter()
             .map(|(status, ty)| {
@@ -298,7 +311,8 @@ fn shared_names(
             })
             .collect()
     });
-    (shared.qualify_signature(fn_sig, &module), responses)
+    let sig = shared.qualify_signature(fn_sig, &module);
+    (sig.map_or(Cow::Borrowed(fn_sig), Cow::Owned), responses)
 }
 
 /// Apply built operations to their `PathItem`s in route order, rejecting a

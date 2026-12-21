@@ -654,6 +654,9 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 #            hash-pinned cargo-cyclonedx; both Java libs via org.cyclonedx.bom
 #            `cyclonedxDirectBom`), uploaded as the `sbom` workflow artifact
 #   test-os  cargo test --workspace on windows-latest + macos-latest
+#   cache-differential (not a release gate) scripts/expand-diff.sh over the two
+#            example crates: cold, warm, mtime-reset and touched-file expansions
+#            must give the same tokens and the same openapi.json (hit == miss)
 #   semver   (PRs only, not a release gate) cargo-semver-checks per published
 #            crate; release type is read from .changepacks/changepack_log_*.json,
 #            so an intentional break must be declared as a Minor (0.x) / Major bump

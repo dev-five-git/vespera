@@ -1623,6 +1623,27 @@ expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
         }
       }
     },
+    "/path-module": {
+      "get": {
+        "operationId": "declared_outside_the_route_folder",
+        "tags": [
+          "path-module"
+        ],
+        "summary": "Served from a module declared outside the route folder.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/path/legacy/{id}/files/{rest}": {
       "get": {
         "operationId": "legacy_path_notation",
@@ -8067,6 +8088,9 @@ expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
     },
     {
       "name": "network"
+    },
+    {
+      "name": "path-module"
     },
     {
       "name": "terms"

@@ -198,6 +198,12 @@ impl SharedIdents {
     }
 }
 
+/// `metadata` with every struct definition's bare shared idents resolved (see
+/// [`SharedIdents::qualified`]); borrowed in the usual crate.
+pub fn resolved(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadata> {
+    SharedIdents::of(&metadata.structs).qualified(metadata)
+}
+
 /// Rewrites the bare shared idents of the types it visits (see the module
 /// docs).
 struct Qualify<'a> {
