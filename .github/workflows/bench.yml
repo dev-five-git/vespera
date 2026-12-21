@@ -68,7 +68,7 @@ permissions:
   contents: read
 
 env:
-  BENCH_FILTER: 'wire_path|headers_path|request_headers_path|resolve_path|dispatch_path'
+  BENCH_FILTER: 'wire_path|headers_path|request_headers_path|resolve_path|dispatch_path|streaming_path'
 
 jobs:
   bench:
