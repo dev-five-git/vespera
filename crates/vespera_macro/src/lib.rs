@@ -84,6 +84,8 @@ use crate::{
 #[cfg(not(tarpaulin_include))]
 #[proc_macro_attribute]
 pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let _timed =
+        schema_macro::file_cache::profile::time(schema_macro::file_cache::profile::Macro::Route);
     route_impl::route_attribute(attr.into(), item.into()).into()
 }
 
@@ -109,6 +111,8 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[cfg(not(tarpaulin_include))]
 #[proc_macro_attribute]
 pub fn cron(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let _timed =
+        schema_macro::file_cache::profile::time(schema_macro::file_cache::profile::Macro::Cron);
     cron_impl::cron_attribute(attr.into(), item.into()).into()
 }
 
@@ -143,6 +147,9 @@ pub fn cron_feature_disabled(_attr: TokenStream, item: TokenStream) -> TokenStre
 #[cfg(not(tarpaulin_include))]
 #[proc_macro_derive(Schema, attributes(schema, serde))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
+    let _timed = schema_macro::file_cache::profile::time(
+        schema_macro::file_cache::profile::Macro::DeriveSchema,
+    );
     schema_macro::file_cache::bump_epoch();
 
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
@@ -269,6 +276,8 @@ pub fn derive_multipart_feature_disabled(input: TokenStream) -> TokenStream {
 #[cfg(not(tarpaulin_include))]
 #[proc_macro]
 pub fn schema(input: TokenStream) -> TokenStream {
+    let _timed =
+        schema_macro::file_cache::profile::time(schema_macro::file_cache::profile::Macro::Schema);
     schema_macro::file_cache::bump_epoch();
 
     let input = syn::parse_macro_input!(input as schema_macro::SchemaInput);
@@ -345,6 +354,9 @@ pub fn schema(input: TokenStream) -> TokenStream {
 #[cfg(not(tarpaulin_include))]
 #[proc_macro]
 pub fn schema_type(input: TokenStream) -> TokenStream {
+    let _timed = schema_macro::file_cache::profile::time(
+        schema_macro::file_cache::profile::Macro::SchemaType,
+    );
     schema_macro::file_cache::bump_epoch();
 
     let input = syn::parse_macro_input!(input as schema_macro::SchemaTypeInput);
@@ -389,6 +401,8 @@ pub fn schema_type(input: TokenStream) -> TokenStream {
 #[cfg(not(tarpaulin_include))]
 #[proc_macro]
 pub fn vespera(input: TokenStream) -> TokenStream {
+    let _timed =
+        schema_macro::file_cache::profile::time(schema_macro::file_cache::profile::Macro::Vespera);
     schema_macro::file_cache::bump_epoch();
 
     let input = syn::parse_macro_input!(input as AutoRouterInput);
@@ -443,6 +457,9 @@ pub fn vespera(input: TokenStream) -> TokenStream {
 #[cfg(not(tarpaulin_include))]
 #[proc_macro]
 pub fn export_app(input: TokenStream) -> TokenStream {
+    let _timed = schema_macro::file_cache::profile::time(
+        schema_macro::file_cache::profile::Macro::ExportApp,
+    );
     schema_macro::file_cache::bump_epoch();
 
     let ExportAppInput { name, dir, prefix } = syn::parse_macro_input!(input as ExportAppInput);
