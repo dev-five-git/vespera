@@ -83,7 +83,8 @@ public final class VesperaClient {
         @Override
         public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
             requireInitialized();
-            return VesperaBridge.dispatch(wireRequest);
+            // The bridge future that calls the client's future itself (no whenComplete stage).
+            return AsyncDispatch.dispatchListening(wireRequest);
         }
 
         @Override
@@ -410,7 +411,61 @@ public final class VesperaClient {
         for (; i < end; i++) {
             bits |= dst[i];
         }
-        return (bits & 0x8080808080808080L) == 0;
+        return (bits & HIGH_BITS) == 0;
+    }
+
+    /** The sign bit of each of the eight bytes of a {@code long}. */
+    private static final long HIGH_BITS = 0x8080808080808080L;
+
+    /**
+     * {@code wire} is a frame whose body, {@code wire[off..]}, is what
+     * {@link #copyIfAscii} left for a string that is Latin-1 but not ASCII: one
+     * byte per char. Returns the frame with that body as UTF-8 (each byte
+     * {@code >= 0x80} becomes two), the prefix and header copied as they are:
+     * the header is not serialised a second time and the text is not scanned
+     * char by char (the bytes are counted and copied eight at a time).
+     *
+     * @throws IllegalArgumentException when the UTF-8 body or the frame exceeds 2 GiB
+     */
+    static byte[] latin1BodyToUtf8(byte[] wire, int off) {
+        int end = wire.length;
+        long high = 0;
+        int i = off;
+        for (; i + 8 <= end; i += 8) {
+            high += Long.bitCount((long) LONGS.get(wire, i) & HIGH_BITS);
+        }
+        for (; i < end; i++) {
+            high += wire[i] >>> 31; // 1 for a negative byte
+        }
+        long bodyLength = end - off + high;
+        if (bodyLength > VesperaWireCodec.MAX_WIRE_LENGTH) {
+            throw new IllegalArgumentException("request body of " + bodyLength
+                    + " UTF-8 bytes exceeds 2 GiB; use a streamed (InputStream) body for payloads this large");
+        }
+        byte[] out = new byte[VesperaWireCodec.wireTotalLength(off - 4, (int) bodyLength)];
+        System.arraycopy(wire, 0, out, 0, off);
+        int p = off;
+        i = off;
+        while (i < end) {
+            if (i + 8 <= end) {
+                long word = (long) LONGS.get(wire, i);
+                if ((word & HIGH_BITS) == 0) {
+                    // Eight ASCII bytes: at least eight output bytes remain for them.
+                    LONGS.set(out, p, word);
+                    i += 8;
+                    p += 8;
+                    continue;
+                }
+            }
+            byte b = wire[i++];
+            if (b >= 0) {
+                out[p++] = b;
+            } else {
+                out[p++] = (byte) (0xC0 | (b & 0xFF) >>> 6);
+                out[p++] = (byte) (0x80 | b & 0x3F);
+            }
+        }
+        return out;
     }
 
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();

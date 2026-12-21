@@ -120,7 +120,8 @@ public class VesperaBridgeProperties {
      *       they stream the response instead (the pooled buffers bind to
      *       the virtual thread; the parking SYNC alternative needs a custom
      *       resolver); small unsafe requests
-     *       (POST/PUT/PATCH/DELETE) take heap-buffered SYNC; everything else
+     *       (POST/PUT/PATCH/DELETE) take DIRECT too since 0.9.2
+     *       (heap-buffered SYNC on a virtual thread); everything else
      *       falls back to bidirectional streaming.  Measured 2.2 µs
      *       (DIRECT) / 3.2 µs (SYNC) vs 24.1 µs (bidirectional) on
      *       a small {@code GET /health} round-trip.  Trade-offs:
@@ -668,7 +669,7 @@ public class VesperaBridgeProperties {
 
         /**
          * DIRECT overflow stash: most finished responses kept for a later fetch
-         * at once (native default 4096; at least 1). Past it a fresh overflow
+         * at once (native default 4096; 1 - 1048576). Past it a fresh overflow
          * is answered {@code 500} with {@code handler_ran=true} metadata.
          */
         private Integer directStashMaxEntries;

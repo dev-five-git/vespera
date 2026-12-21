@@ -283,25 +283,39 @@ class VesperaBridgePlugin : Plugin<Project> {
         const val SIDECAR_SUFFIX = ".sha256"
 
         /**
-         * Write `<lib>.sha256` (`sha256sum` format: hex digest, two spaces,
-         * file name) next to every file under `nativeDir`. Static so the task
-         * action captures no plugin instance (configuration cache).
+         * Write `<lib>.sha256` next to every file under `nativeDir`: the
+         * `sha256sum` line (hex digest, two spaces, file name), then the
+         * comment line `# vespera-native size=<bytes> crc32=<8 hex>`. The
+         * bridge's loader compares that size and CRC-32 with what the JAR
+         * records for the library entry, so a library rewritten after this
+         * ran (code signing, strip, shading) is recognised as no longer
+         * matching the digest. Static so the task action captures no plugin
+         * instance (configuration cache).
          */
         fun writeDigestSidecars(nativeDir: File) {
             if (!nativeDir.isDirectory) return
             nativeDir.walk().filter { it.isFile && !it.name.endsWith(SIDECAR_SUFFIX) }.forEach { lib ->
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                lib.inputStream().use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        digest.update(buffer, 0, n)
-                    }
-                }
-                val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                File(lib.parentFile, lib.name + SIDECAR_SUFFIX).writeText("$hex  ${lib.name}\n", Charsets.US_ASCII)
+                File(lib.parentFile, lib.name + SIDECAR_SUFFIX).writeText(digestSidecar(lib), Charsets.US_ASCII)
             }
+        }
+
+        /** The sidecar text of `lib` (see [writeDigestSidecars]), from one pass over its bytes. */
+        fun digestSidecar(lib: File): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val crc = java.util.zip.CRC32()
+            var size = 0L
+            lib.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                    crc.update(buffer, 0, n)
+                    size += n
+                }
+            }
+            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            return "$hex  ${lib.name}\n# vespera-native size=$size crc32=${"%08x".format(crc.value)}\n"
         }
 
         /** Normalised absolute path: matches a planned library to the file Gradle copies. */

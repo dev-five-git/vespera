@@ -66,6 +66,25 @@ final class VesperaNativeConfig {
         private volatile Long pending;
         /** Last value the native side confirmed applying, or {@link Long#MIN_VALUE}. */
         private volatile long applied = Long.MIN_VALUE;
+        /** Range the native side clamps a set value to (see {@link #range}). */
+        private long min = Long.MIN_VALUE;
+        private long max = Long.MAX_VALUE;
+
+        /**
+         * Declare the range the native side clamps this knob to. A set value
+         * outside it is still handed over (the native clamp decides), but not
+         * silently: {@link #apply} logs a WARNING naming the value in effect.
+         */
+        Knob range(long min, long max) {
+            this.min = min;
+            this.max = max;
+            return this;
+        }
+
+        /** The value the native side uses for a set {@code value}. */
+        long clamped(long value) {
+            return Math.max(min, Math.min(max, value));
+        }
 
         Knob(String label, String property, long unset, LongConfigurator hook) {
             this(label, property, unset, hook, VesperaNativeConfig::longProperty);
@@ -117,7 +136,13 @@ final class VesperaNativeConfig {
                 if (!ok) {
                     warnNotApplied(label + "=" + value);
                 } else if (!isUnset(value)) {
-                    applied = value;
+                    long effective = clamped(value);
+                    applied = effective;
+                    if (effective != value) {
+                        LOG.log(Level.WARNING, "vespera: " + label + "=" + value + " is outside the"
+                                + " supported range " + min + ".." + max + "; " + effective
+                                + " is used instead (system property " + property + ")");
+                    }
                 }
                 return ok;
             } catch (UnsatisfiedLinkError olderNativeLibrary) {
@@ -227,16 +252,18 @@ final class VesperaNativeConfig {
 
     // DIRECT overflow stash ceilings (Rust vespera_inprocess::direct_stash_*):
     // negative = untouched (env VESPERA_DIRECT_STASH_* / default applies);
-    // Rust clamps entries to 1..2^20, bytes to >= 1, the TTL to 100 ms..10 min.
+    // Rust clamps entries to 1..2^20, bytes to >= 1, the TTL to 100 ms..10 min
+    // (crates/vespera_inprocess/src/config/direct_stash.rs); the same ranges
+    // are declared here so a clamped value is logged instead of applied silently.
     static final Knob DIRECT_STASH_MAX_ENTRIES = new Knob(
             "direct.stash.maxEntries", "vespera.direct.stash.maxEntries", -1,
-            VesperaNativeConfig::configureDirectStashMaxEntries0);
+            VesperaNativeConfig::configureDirectStashMaxEntries0).range(1, 1L << 20);
     static final Knob DIRECT_STASH_MAX_BYTES = new Knob(
             "direct.stash.maxBytes", "vespera.direct.stash.maxBytes", -1,
-            VesperaNativeConfig::configureDirectStashMaxBytes0);
+            VesperaNativeConfig::configureDirectStashMaxBytes0).range(1, Long.MAX_VALUE);
     static final Knob DIRECT_STASH_TTL_MILLIS = new Knob(
             "direct.stash.ttlMillis", "vespera.direct.stash.ttlMillis", -1,
-            VesperaNativeConfig::configureDirectStashTtlMillis0);
+            VesperaNativeConfig::configureDirectStashTtlMillis0).range(100, 10L * 60 * 1000);
 
     static native boolean configureDirectStashMaxEntries0(long maxEntries);
 

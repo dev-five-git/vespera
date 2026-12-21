@@ -48,6 +48,24 @@ import java.util.function.Consumer;
  * The public {@link VesperaBridge#dispatchDirect} keeps its
  * {@code ByteBuffer}-taking native (untrusted callers, full validation).
  *
+ * <p><strong>Trust boundary.</strong>  {@link #address0},
+ * {@link #dispatchResumableAt0} and {@link #fetchAt0} read and write raw
+ * memory at the addresses they are given, and nothing on the Rust side can
+ * tell a pooled buffer's address from any other number: they are an
+ * arbitrary native read/write primitive for whoever can call them.  They are
+ * therefore package-private members of this package-private class, called
+ * only from the two places above that uphold the contract, and must never be
+ * widened, re-exported through a public method that takes an address, or
+ * handed out as a method handle ({@code DirectStashVisibilityTest} locks the
+ * modifiers).  This is the same trust level as the rest of the process, not
+ * a sandbox: code that is already inside the JVM on the class path can load
+ * a native library of its own or reflect into this class, so the bridge does
+ * not claim to confine it.  The JAR is deliberately <em>not</em> sealed: that
+ * would not stop such code either (reflection ignores sealing), while it
+ * would break white-box tests that live in this package in another code
+ * source.  Run untrusted plugins in a separate process, not behind a package
+ * boundary.
+ *
  * <p>Retention: the native stash never evicts an entry before its expiry (a
  * handler already ran for it, so evicting it would fail a correct response).
  * Only a <em>fresh</em> overflow is refused, and only past the native ceilings

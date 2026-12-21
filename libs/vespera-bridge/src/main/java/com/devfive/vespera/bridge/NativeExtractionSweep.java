@@ -111,6 +111,51 @@ final class NativeExtractionSweep {
         }
     }
 
+    /** Name of the thread the start-up cleanup runs on. */
+    static final String THREAD_NAME = "vespera-native-sweep";
+
+    /**
+     * Run {@code cleanup} on a daemon thread of the lowest priority, so
+     * {@link VesperaBridge#init(String)} never waits for a listing of the
+     * (shared, often large) system temp directory or for file deletions.
+     * Whatever {@code cleanup} throws ends on that thread, and a thread that
+     * cannot be started is skipped: the library is loaded either way. Returns
+     * the started thread ({@code null} when none could be started).
+     */
+    static Thread startBackground(Runnable cleanup) {
+        try {
+            Thread thread = new Thread(() -> {
+                try {
+                    cleanup.run();
+                } catch (RuntimeException | LinkageError bestEffort) {
+                    // Cleanup is purely opportunistic.
+                }
+            }, THREAD_NAME);
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            thread.start();
+            return thread;
+        } catch (RuntimeException | OutOfMemoryError cannotStart) {
+            // No thread to spare ("unable to create native thread") or not permitted.
+            return null;
+        }
+    }
+
+    /**
+     * Everything swept after a load: the system temp directory {@code tmpDir}
+     * ({@link #cleanupTempDir}) and the cache directories next to
+     * {@code extracted} nothing used for a long time
+     * ({@link NativeCacheSweep#sweepUnused}). Never throws.
+     */
+    static void cleanupAfterLoad(String tmpDir, VesperaNativeLoader.Extracted extracted, long nowMillis) {
+        try {
+            cleanupTempDir(Path.of(tmpDir), nowMillis);
+        } catch (RuntimeException invalidPathOrDenied) {
+            // Best-effort cleanup; the library is already loaded.
+        }
+        NativeCacheSweep.sweepUnused(extracted, nowMillis);
+    }
+
     /** Prefix of every temp-directory entry either cleanup considers (legacy files, fresh directories). */
     static final String TMP_ENTRY_PREFIX = "vespera-";
 

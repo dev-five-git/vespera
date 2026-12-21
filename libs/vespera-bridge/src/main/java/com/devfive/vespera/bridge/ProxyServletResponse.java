@@ -1,8 +1,12 @@
 package com.devfive.vespera.bridge;
 
+import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletResponseWrapper;
 import org.springframework.http.HttpHeaders;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+
+import java.io.IOException;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -54,6 +58,22 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     private String[] writtenValues;
     private int writtenCount;
     /**
+     * The pooled accumulator whose arrays {@link #adoptWrittenStorage} took,
+     * so {@link #returnWrittenStorage()} can hand them back when the request
+     * ends; {@code null} when the arrays are this response's own.
+     */
+    private HeaderPolicy.ResponseHeaderAccumulator lender;
+    /**
+     * Set by {@link VesperaProxyHandlerAdapter}'s entry point: the wrapped
+     * response is the container's own (not Spring's lifecycle wrapper), so
+     * this wrapper reports I/O failures the way that wrapper would (see
+     * {@link ProxyOutputStream}).
+     */
+    boolean rawResponse;
+    private ProxyOutputStream stream;
+    /** A write / flush failed ({@link #rawResponse} only): the response is unusable. */
+    private boolean ioFailed;
+    /**
      * Values of filter-set {@code Access-Control-*} headers a Rust value
      * replaced ({@code cors=rust}), restored by {@link #resetProxyOutput()}.
      * Lazily created.
@@ -81,6 +101,50 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         this.requestIdHeader = requestId == null ? null : requestIdHeader;
         this.requestId = requestId;
         this.cors = cors;
+    }
+
+    @Override
+    public ServletOutputStream getOutputStream() throws IOException {
+        if (!rawResponse) {
+            return super.getOutputStream();
+        }
+        requireUsable();
+        ProxyOutputStream out = stream;
+        if (out == null) {
+            try {
+                out = stream = new ProxyOutputStream(super.getOutputStream(), this);
+            } catch (IOException failure) {
+                throw unusable(failure, "Failed to get ServletResponseOutput");
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public void flushBuffer() throws IOException {
+        if (!rawResponse) {
+            super.flushBuffer();
+            return;
+        }
+        requireUsable();
+        try {
+            super.flushBuffer();
+        } catch (IOException failure) {
+            throw unusable(failure, "ServletResponse failed to flushBuffer");
+        }
+    }
+
+    /** Spring's lifecycle wrapper refuses a response after an I/O failure; so does this one. */
+    void requireUsable() throws AsyncRequestNotUsableException {
+        if (ioFailed) {
+            throw new AsyncRequestNotUsableException("Response not usable after response errors.");
+        }
+    }
+
+    /** Record an I/O failure and return it as Spring's lifecycle wrapper reports it. */
+    AsyncRequestNotUsableException unusable(IOException failure, String what) {
+        ioFailed = true;
+        return new AsyncRequestNotUsableException(what + ": " + failure.getMessage(), failure);
     }
 
     /** Echo the resolved request id unless the Rust response sets its own. */
@@ -263,15 +327,41 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      * in order through {@link #addHeader}: each replayed entry is recorded at
      * an index no greater than its own, so it only ever overwrites entries the
      * caller already read. The arrays then belong to this response (returns
-     * whether it took them).
+     * whether it took them) until {@link #returnWrittenStorage()}, which hands
+     * them back to {@code pooled} (the pooled accumulator they came from, or
+     * {@code null} when they are not pooled).
      */
-    boolean adoptWrittenStorage(String[] names, String[] values) {
+    boolean adoptWrittenStorage(String[] names, String[] values,
+            HeaderPolicy.ResponseHeaderAccumulator pooled) {
         if (writtenCount != 0 || names.length == 0) {
             return false;
         }
         writtenNames = names;
         writtenValues = values;
+        lender = pooled;
         return true;
+    }
+
+    /**
+     * The request ended on the thread that dispatched it: give adopted pooled
+     * arrays back to their accumulator (cleared), so the next request does not
+     * allocate them again. This response must not record headers afterwards.
+     */
+    void returnWrittenStorage() {
+        HeaderPolicy.ResponseHeaderAccumulator pooled = lender;
+        if (pooled == null) {
+            return;
+        }
+        lender = null;
+        String[] names = writtenNames;
+        String[] values = writtenValues;
+        int count = writtenCount;
+        writtenNames = null;
+        writtenValues = null;
+        writtenCount = 0;
+        if (names != null) {
+            pooled.takeBack(names, values, count);
+        }
     }
 
     private void remember(String name, String value) {
@@ -366,6 +456,8 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     @Override
     public void reset() {
         super.reset();
+        // Borrowed pooled arrays go back now; the record restarts empty.
+        returnWrittenStorage();
         writtenNames = null;
         writtenValues = null;
         writtenCount = 0;

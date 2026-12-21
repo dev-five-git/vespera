@@ -74,8 +74,94 @@ class NativeJarsFunctionalTest {
     private fun fileEntries(jar: File): List<String> =
         ZipFile(jar).use { zip -> zip.entries().toList().filterNot { it.isDirectory }.map { it.name }.sorted() }
 
+    private fun entryText(jar: File, name: String): String =
+        ZipFile(jar).use { zip -> zip.getInputStream(zip.getEntry(name)).readBytes().toString(Charsets.US_ASCII) }
+
+    /** The sidecar the plugin writes for a library holding `text`: digest line + cross-check line. */
+    private fun sidecarOf(text: String, lib: String): String {
+        val bytes = text.toByteArray()
+        val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val crc = java.util.zip.CRC32().apply { update(bytes) }.value
+        return "$sha  $lib\n# vespera-native size=${bytes.size} crc32=${"%08x".format(crc)}\n"
+    }
+
+    /**
+     * A native jar carries a digest sidecar written from the library it
+     * packages: a `.sha256` shipped in the source directory (here one that
+     * describes another build) is never copied, and a rebuilt library gets a
+     * new sidecar.
+     */
+    @Test
+    fun nativeJarGeneratesItsSidecarAndNeverShipsAUserOne() {
+        write("prebuilt/native/linux-x86_64/libdemo.so", "first build")
+        write("prebuilt/native/linux-x86_64/libdemo.so.sha256", "0".repeat(64) + "  libdemo.so\n")
+        write("prebuilt/native/linux-x86_64/libhelper.so", "a second library")
+        setUp(
+            """
+                nativeJarsDir.set(layout.projectDirectory.dir("prebuilt"))
+                nativeJarPlatforms.add("linux-x86_64")
+            """,
+            plugins = "base",
+        )
+
+        val result = run("nativeJars").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":stageNativeJarLinuxX86_64")?.outcome)
+        val jar = File(dir, "build/libs/myapp-native-0.1.0-linux-x86_64.jar")
+        assertEquals(
+            listOf(
+                "META-INF/MANIFEST.MF",
+                "native/linux-x86_64/libdemo.so",
+                "native/linux-x86_64/libdemo.so.sha256",
+                "native/linux-x86_64/libhelper.so",
+                "native/linux-x86_64/libhelper.so.sha256",
+            ),
+            fileEntries(jar),
+        )
+        assertEquals("first build", entryText(jar, "native/linux-x86_64/libdemo.so"))
+        assertEquals(sidecarOf("first build", "libdemo.so"), entryText(jar, "native/linux-x86_64/libdemo.so.sha256"))
+        assertEquals(
+            sidecarOf("a second library", "libhelper.so"),
+            entryText(jar, "native/linux-x86_64/libhelper.so.sha256"),
+        )
+        // What the loader cross-checks: the recorded size / CRC-32 are the jar entry's own.
+        ZipFile(jar).use { zip ->
+            val entry = zip.getEntry("native/linux-x86_64/libdemo.so")
+            val meta = entryText(jar, "native/linux-x86_64/libdemo.so.sha256").lines()[1]
+            assertEquals("# vespera-native size=${entry.size} crc32=${"%08x".format(entry.crc)}", meta)
+        }
+
+        // A rebuilt library: the sidecar follows it.
+        write("prebuilt/native/linux-x86_64/libdemo.so", "second build!")
+        val again = run("nativeJars").build()
+        assertEquals(TaskOutcome.SUCCESS, again.task(":nativeJarLinuxX86_64")?.outcome)
+        assertEquals(
+            sidecarOf("second build!", "libdemo.so"),
+            entryText(jar, "native/linux-x86_64/libdemo.so.sha256"),
+        )
+        // Nothing changed: both tasks are up to date (the generated sidecars are no moving input).
+        val idle = run("nativeJars").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, idle.task(":stageNativeJarLinuxX86_64")?.outcome)
+        assertEquals(TaskOutcome.UP_TO_DATE, idle.task(":nativeJarLinuxX86_64")?.outcome)
+    }
+
+    @Test
+    fun digestSidecarIsTheSha256sumLinePlusTheCrossCheckLine() {
+        write("lib/libdemo.so", "some library bytes")
+        val text = VesperaBridgePlugin.digestSidecar(File(dir, "lib/libdemo.so"))
+        assertEquals(sidecarOf("some library bytes", "libdemo.so"), text)
+        val lines = text.split("\n")
+        assertEquals(3, lines.size, "two lines, each ended by a newline")
+        assertTrue(Regex("[0-9a-f]{64}  libdemo\\.so").matches(lines[0]), lines[0])
+        assertTrue(Regex("# vespera-native size=18 crc32=[0-9a-f]{8}").matches(lines[1]), lines[1])
+        // An empty file: size 0, CRC-32 0.
+        write("lib/empty.so", "")
+        assertTrue(VesperaBridgePlugin.digestSidecar(File(dir, "lib/empty.so")).endsWith("size=0 crc32=00000000\n"))
+    }
+
     @Test
     fun taskNamesAreCamelCasedPlatforms() {
+        assertEquals("stageNativeJarLinuxX86_64Musl", NativeJars.stageTaskName("linux-x86_64-musl"))
         assertEquals("nativeJarLinuxX86_64", NativeJars.taskName("linux-x86_64"))
         assertEquals("nativeJarLinuxAarch64Musl", NativeJars.taskName("linux-aarch64-musl"))
         assertEquals("nativeJarWindowsX86_64", NativeJars.taskName("windows-x86_64"))
@@ -117,7 +203,11 @@ class NativeJarsFunctionalTest {
             assertEquals(TaskOutcome.SUCCESS, result.task(":${NativeJars.taskName(platform)}")?.outcome)
             val jar = File(module, "myapp-native-0.1.0-$platform.jar")
             assertTrue(jar.isFile, "missing $jar")
-            assertEquals(listOf("META-INF/MANIFEST.MF", "native/$platform/$lib"), fileEntries(jar))
+            assertEquals(
+                listOf("META-INF/MANIFEST.MF", "native/$platform/$lib", "native/$platform/$lib.sha256"),
+                fileEntries(jar),
+            )
+            assertEquals(sidecarOf("lib for $platform", lib), entryText(jar, "native/$platform/$lib.sha256"))
         }
         // Classifier artifacts only: no main jar, pom packaging.
         assertFalse(File(module, "myapp-native-0.1.0.jar").exists())
@@ -142,7 +232,14 @@ class NativeJarsFunctionalTest {
         assertEquals(TaskOutcome.SUCCESS, result.task(":nativeJarMacosAarch64")?.outcome)
         assertNull(result.task(":bundleNativeLib"), "no java plugin: nothing is bundled")
         val jar = File(dir, "build/libs/myapp-native-0.1.0-macos-aarch64.jar")
-        assertEquals(listOf("META-INF/MANIFEST.MF", "native/macos-aarch64/libdemo.dylib"), fileEntries(jar))
+        assertEquals(
+            listOf(
+                "META-INF/MANIFEST.MF",
+                "native/macos-aarch64/libdemo.dylib",
+                "native/macos-aarch64/libdemo.dylib.sha256",
+            ),
+            fileEntries(jar),
+        )
     }
 
     @Test
@@ -174,7 +271,14 @@ class NativeJarsFunctionalTest {
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":nativeJarMacosAarch64")?.outcome)
         val jar = File(dir, "build/libs/myapp-native-0.1.0-macos-aarch64.jar")
-        assertEquals(listOf("META-INF/MANIFEST.MF", "native/macos-aarch64/libcustom.dylib"), fileEntries(jar))
+        assertEquals(
+            listOf(
+                "META-INF/MANIFEST.MF",
+                "native/macos-aarch64/libcustom.dylib",
+                "native/macos-aarch64/libcustom.dylib.sha256",
+            ),
+            fileEntries(jar),
+        )
     }
 
     @Test

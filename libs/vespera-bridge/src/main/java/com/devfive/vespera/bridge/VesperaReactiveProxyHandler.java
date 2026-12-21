@@ -387,6 +387,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         int bodyOff = 4 + headerLen;
         int bodyLen = wire.length - bodyOff;
         if (cap > 0 && bodyLen > cap) {
+            // Rust answered in full and the answer is dropped here: the handler ran (the WARN
+            // line says so for an unsafe method, like a wire flagged handler_ran).
+            px.handlerRan = true;
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
                     "buffered response body exceeds vespera.bridge.max-buffered-response-bytes="
                             + cap + " (actual " + bodyLen + " bytes)");
@@ -457,6 +460,15 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 gate.finish();
             } catch (IOException failure) {
                 throw new StreamAbort(failure);
+            } catch (Error fatal) {
+                // outputStreamPublisher only catches Exception: an Error (Netty's
+                // OutOfDirectMemoryError from a body write, ...) would leave this thread
+                // with the subscriber never terminated — the exchange would hang and no
+                // observer would run. The unchecked wrapper terminates the body (fail()
+                // answers 500 or aborts the connection); the Error itself is rethrown on
+                // this streaming thread once the publisher has signalled it.
+                slot.rethrowAfterRun(fatal);
+                throw new StreamFatal(fatal);
             }
         }, response.bufferFactory(), slot, PUBLISHER_BUFFER_BYTES);
         // Marks the body as delivered before any later failure reaches fail(): a buffer that
@@ -507,11 +519,31 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     }
 
     /**
+     * A {@link Error} ended the streamed body (thrown by the native dispatch, the
+     * header callback or a body write). Unchecked so that
+     * {@code outputStreamPublisher}, which only catches {@link Exception},
+     * terminates its subscriber; unwrapped again by {@link #fail}.
+     */
+    static final class StreamFatal extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        StreamFatal(Error cause) {
+            super(cause.toString(), cause, false, false);
+        }
+
+        @Override
+        public synchronized Error getCause() {
+            return (Error) super.getCause();
+        }
+    }
+
+    /**
      * Handle a failed request. While the response is uncommitted it becomes a
      * {@link ProxyErrors}-shaped response ({@link ResponseStatusException} →
      * its status, a post-header stream abort → {@code 500}
      * {@link ProxyErrors#RUST_PANIC} / {@link ProxyErrors#STREAM_ABORTED},
-     * anything else → {@code 500}), with an applied Rust header discarded
+     * anything else — a {@link StreamFatal} {@link Error} included — →
+     * {@code 500}), with an applied Rust header discarded
      * first (its status and headers never reach the client). Once committed
      * the error propagates, so the server aborts the connection: the client
      * sees a truncated transfer, never a cleanly completed short body. A
@@ -525,7 +557,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             out.markPanicked();
         }
         // The one WARN line of this request carries the cause.
-        Throwable cause = aborted != null ? aborted : failure;
+        Throwable cause = aborted != null ? aborted
+                : failure instanceof StreamFatal fatal ? fatal.getCause() : failure;
         if (out.response.isCommitted() || out.bodyEmitted()) {
             px.complete(out.status(), out.panicked(), cause);
             return Mono.error(cause);
@@ -545,8 +578,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         }
         // Reported whether the error body was written or the write failed (the client is
         // gone): the failure still reaches the observers and the one WARN line.
-        return out.writeError(status, message)
-                .doFinally(signal -> px.complete(status, out.panicked(), cause));
+        Mono<Void> written;
+        try {
+            written = out.writeError(status, message);
+        } catch (RuntimeException | Error unwritable) {
+            // The error body could not even be built (the failure that ended the request may
+            // still hold: no memory): report the outcome, never leave the exchange unreported.
+            px.complete(status, out.panicked(), cause);
+            return Mono.error(cause);
+        }
+        return written.doFinally(signal -> px.complete(status, out.panicked(), cause));
     }
 
     /** 503 for a missing native symbol; the error is the cause of the request's one WARN line. */
@@ -615,7 +656,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         /** Whether body bytes are still held back ({@code false} = pass-through). */
         private boolean holding = true;
         /** Held body bytes, allocated on the first held write. */
-        private java.io.ByteArrayOutputStream pending;
+        private HeldBytes pending;
 
         BodyGate(OutputStream delegate) {
             this.delegate = delegate;
@@ -636,7 +677,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         }
 
         private void release() throws IOException {
-            java.io.ByteArrayOutputStream bytes = pending;
+            HeldBytes bytes = pending;
             pending = null;
             holding = false;
             writeHeld(bytes, delegate);
@@ -661,7 +702,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 delegate.write(b, off, len);
                 return;
             }
-            pending = hold(pending, b, off, len, STREAM_CHUNK_BYTES);
+            pending = hold(pending, b, off, len, STREAM_CHUNK_BYTES, MIN_HOLD_BYTES);
             if (pending == null) {
                 // Past the limit: release what was held, then this write.
                 holding = false;
@@ -669,23 +710,27 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             }
         }
 
+        /** Smallest hold buffer (a first write below it leaves room for the next ones). */
+        static final int MIN_HOLD_BYTES = 256;
+
         /**
          * Append {@code b[off, off+len)} to {@code held} (allocated lazily,
-         * sized to the first write), or return {@code null} — after writing
+         * sized to the first write or to {@code capacity}, whichever is
+         * larger), or return {@code null} — after writing
          * the earlier held bytes to {@link #delegate}, with this write NOT
          * appended — when the held total would exceed {@code limit}: the
          * caller then writes {@code b} straight through (no copy of a large
          * first write into the hold buffer).
          */
-        final java.io.ByteArrayOutputStream hold(java.io.ByteArrayOutputStream held,
-                byte[] b, int off, int len, int limit) throws IOException {
+        final HeldBytes hold(HeldBytes held, byte[] b, int off, int len, int limit, int capacity)
+                throws IOException {
             int size = held == null ? 0 : held.size();
             if ((long) size + len > limit) {
                 writeHeld(held, delegate);
                 return null;
             }
             if (held == null) {
-                held = new java.io.ByteArrayOutputStream(Math.max(len, 256));
+                held = new HeldBytes(Math.max(len, capacity));
             }
             held.write(b, off, len);
             return held;
@@ -707,6 +752,17 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         @Override
         public void close() throws IOException {
             delegate.close();
+        }
+    }
+
+    /** A gate's held body bytes: a {@code ByteArrayOutputStream} that reports its capacity. */
+    static final class HeldBytes extends java.io.ByteArrayOutputStream {
+        HeldBytes(int capacity) {
+            super(capacity);
+        }
+
+        int capacity() {
+            return buf.length;
         }
     }
 
@@ -735,7 +791,13 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         /** Whether the body is still held back ({@code false} once spilled). */
         private boolean holding = true;
         /** Held body bytes, allocated on the first held write. */
-        private java.io.ByteArrayOutputStream held;
+        private HeldBytes held;
+        /**
+         * Initial size of the hold buffer: the Rust {@code Content-Length} when it is declared and
+         * fits the hold limit, so a body that arrives in several writes is copied into a buffer of
+         * its final size instead of one doubled from {@value BodyGate#MIN_HOLD_BYTES} bytes.
+         */
+        private int holdCapacity = MIN_HOLD_BYTES;
 
         SpillingGate(OutputStream delegate, ReactiveProxyResponse out, String method, int limit) {
             super(delegate);
@@ -757,6 +819,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                     return;
                 }
             }
+            long declared = acc.declaredContentLength();
+            if (declared > MIN_HOLD_BYTES && declared <= limit) {
+                holdCapacity = (int) declared;
+            }
+        }
+
+        /** Capacity of the hold buffer, {@code -1} while nothing is held (test hook). */
+        int heldCapacity() {
+            HeldBytes bytes = held;
+            return bytes == null ? -1 : bytes.capacity();
         }
 
         /** Whether the body is still held back (test hook). */
@@ -771,7 +843,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         }
 
         private void spill() throws IOException {
-            java.io.ByteArrayOutputStream bytes = held;
+            HeldBytes bytes = held;
             held = null;
             holding = false;
             writeHeld(bytes, delegate);
@@ -791,7 +863,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 delegate.write(b, off, len);
                 return;
             }
-            held = hold(held, b, off, len, limit);
+            held = hold(held, b, off, len, limit, holdCapacity);
             if (held == null) {
                 // Past the limit: spilled what was held, now this write.
                 holding = false;
@@ -811,7 +883,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             if (!holding) {
                 return;
             }
-            java.io.ByteArrayOutputStream bytes = held;
+            HeldBytes bytes = held;
             held = null;
             holding = false;
             int size = bytes == null ? 0 : bytes.size();

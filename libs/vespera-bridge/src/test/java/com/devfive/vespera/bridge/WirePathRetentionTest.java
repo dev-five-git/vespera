@@ -29,29 +29,49 @@ import org.springframework.mock.web.MockHttpServletResponse;
 class WirePathRetentionTest {
 
     @Test
-    void decayKeepsFloorsShrinksAfterEightQuarterUsesAndRoundsToTwiceTheHighWater() {
+    void decayKeepsFloorsShrinksAfterAQuietPeriodAndRoundsToTwiceTheHighWater() {
+        long[] now = {0};
+        java.util.function.LongSupplier clock = () -> now[0];
+        long quiet = BridgeThreadState.Decay.QUIET_NANOS;
+        int uses = BridgeThreadState.DECAY_DISPATCHES;
         BridgeThreadState.Decay decay = new BridgeThreadState.Decay();
-        // At or below the floor nothing ever changes.
-        for (int i = 0; i < 20; i++) {
-            assertEquals(1024, decay.observe(1024, 1, 1024, Integer.MAX_VALUE));
+        // At or below the floor nothing ever changes (and the clock is not read).
+        for (int i = 0; i < 200; i++) {
+            assertEquals(1024, decay.observe(1024, 1, 1024, Integer.MAX_VALUE, () -> {
+                throw new AssertionError("the clock is only read above the floor");
+            }));
         }
-        // Seven small uses keep a grown buffer, the eighth shrinks it.
-        for (int i = 0; i < 7; i++) {
-            assertEquals(64 * 1024, decay.observe(64 * 1024, 3000, 1024, Integer.MAX_VALUE));
+        // Small uses keep a grown buffer until the quiet period is over...
+        for (int i = 0; i < uses - 1; i++) {
+            assertEquals(64 * 1024, decay.observe(64 * 1024, 3000, 1024, Integer.MAX_VALUE, clock));
         }
-        assertEquals(8 * 1024, decay.observe(64 * 1024, 100, 1024, Integer.MAX_VALUE), "2 x 3000 -> 8 KiB");
-        // A use above a quarter restarts the streak.
-        for (int i = 0; i < 7; i++) {
-            decay.observe(64 * 1024, 1, 1024, Integer.MAX_VALUE);
+        now[0] += quiet - 1;
+        for (int i = 0; i < 4 * uses; i++) {
+            assertEquals(64 * 1024, decay.observe(64 * 1024, 100, 1024, Integer.MAX_VALUE, clock));
         }
-        assertEquals(64 * 1024, decay.observe(64 * 1024, 20_000, 1024, Integer.MAX_VALUE));
-        assertEquals(64 * 1024, decay.observe(64 * 1024, 1, 1024, Integer.MAX_VALUE));
+        // ...then it shrinks, at the next look at the clock (one per DECAY_DISPATCHES uses).
+        now[0] += 1;
+        int result = 64 * 1024;
+        for (int i = 0; i < uses && result == 64 * 1024; i++) {
+            result = decay.observe(64 * 1024, 100, 1024, Integer.MAX_VALUE, clock);
+        }
+        assertEquals(8 * 1024, result, "2 x 3000 -> 8 KiB");
+        // A use above a quarter restarts the period.
+        BridgeThreadState.Decay restarted = new BridgeThreadState.Decay();
+        restarted.observe(64 * 1024, 1, 1024, Integer.MAX_VALUE, clock);
+        now[0] += 10 * quiet;
+        assertEquals(64 * 1024, restarted.observe(64 * 1024, 20_000, 1024, Integer.MAX_VALUE, clock));
+        for (int i = 0; i < 4 * uses; i++) {
+            assertEquals(64 * 1024, restarted.observe(64 * 1024, 1, 1024, Integer.MAX_VALUE, clock));
+        }
         // Above the retain cap, uses up to the cap count as small, and the
         // shrink never ends above the cap.
         BridgeThreadState.Decay retained = new BridgeThreadState.Decay();
-        int result = 0;
-        for (int i = 0; i < 8; i++) {
-            result = retained.observe(8 << 20, 3 << 20, 16 * 1024, 4 << 20);
+        retained.observe(8 << 20, 3 << 20, 16 * 1024, 4 << 20, clock);
+        now[0] += quiet;
+        result = 8 << 20;
+        for (int i = 0; i < uses && result == 8 << 20; i++) {
+            result = retained.observe(8 << 20, 3 << 20, 16 * 1024, 4 << 20, clock);
         }
         assertEquals(4 << 20, result);
         assertEquals(1 << 30, BridgeThreadState.Decay.powerOfTwoAtLeast(Long.MAX_VALUE));
@@ -61,6 +81,8 @@ class WirePathRetentionTest {
     @Test
     void encodeBufferGrowsThenDecaysBackOnThePlatformThread() {
         BridgeThreadState.clear();
+        long[] now = {0};
+        BridgeThreadState.current().clock = () -> now[0];
         StringBuilder big = new StringBuilder();
         while (big.length() < 6000) {
             big.append("cookie-value-");
@@ -69,10 +91,16 @@ class WirePathRetentionTest {
         byte[] wire = VesperaWireCodec.encodeRequest(null, "GET", "/a", null, large, null);
         assertTrue(wire.length > 6000);
         assertEquals(8 * 1024, VesperaWireCodec.currentHeaderBufferCapacityForTest(), "grown to hold it");
+        for (int i = 0; i < 2 * BridgeThreadState.DECAY_DISPATCHES; i++) {
+            VesperaWireCodec.encodeRequest(null, "GET", "/a", null, Map.of("accept", "*/*"), null);
+        }
+        assertEquals(8 * 1024, VesperaWireCodec.currentHeaderBufferCapacityForTest(), "kept within the quiet period");
+        now[0] += BridgeThreadState.Decay.QUIET_NANOS;
         for (int i = 0; i < BridgeThreadState.DECAY_DISPATCHES; i++) {
             VesperaWireCodec.encodeRequest(null, "GET", "/a", null, Map.of("accept", "*/*"), null);
         }
         assertEquals(256, VesperaWireCodec.currentHeaderBufferCapacityForTest(), "back to the floor");
+        BridgeThreadState.clear();
     }
 
     @Test

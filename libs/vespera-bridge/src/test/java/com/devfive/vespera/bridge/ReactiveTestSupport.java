@@ -116,6 +116,9 @@ final class ReactiveTestSupport {
             if (streamFailure instanceof RuntimeException runtime) {
                 throw runtime;
             }
+            if (streamFailure instanceof Error error) {
+                throw error;
+            }
         }
 
         /** Whether the request's {@code Accept} asked for a stream (vs an implicitly streamed GET). */

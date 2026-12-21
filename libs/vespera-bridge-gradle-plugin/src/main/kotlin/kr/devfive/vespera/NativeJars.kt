@@ -5,6 +5,7 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.publish.PublishingExtension
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.jvm.tasks.Jar
 import java.io.File
@@ -13,6 +14,10 @@ import java.io.File
  * Per-platform native jars (`vespera.nativeJarPlatforms`): one classifier jar
  * per platform holding `native/<platform>/` of `vespera.nativeJarsDir`, plus
  * the `vesperaNative` Maven publication when `maven-publish` is applied.
+ *
+ * Each jar also carries a `<lib>.sha256` digest sidecar per library, written
+ * from the bytes being packaged (as `bundleNativeLib` does): a `.sha256` file
+ * found in the source directory is never copied, it may describe another build.
  */
 internal object NativeJars {
     /** Lifecycle task building every native jar. */
@@ -20,6 +25,9 @@ internal object NativeJars {
 
     /** Maven publication carrying the native jars as classifier artifacts. */
     const val PUBLICATION = "vesperaNative"
+
+    /** `linux-x86_64-musl` → `stageNativeJarLinuxX86_64Musl`: the staging task behind [taskName]. */
+    fun stageTaskName(platform: String): String = "stage" + taskName(platform).replaceFirstChar { it.uppercaseChar() }
 
     /** `linux-x86_64-musl` → `nativeJarLinuxX86_64Musl`. */
     fun taskName(platform: String): String =
@@ -66,6 +74,28 @@ internal object NativeJars {
         ext.nativeJarPlatforms.all(Action<String> {
             val platform = this
             val os = NativePlatform.osOfPlatformKey(platform, "vespera.nativeJarPlatforms entry")
+            // Stage the platform folder and write the digest sidecars there:
+            // the jar then packages libraries and sidecars that belong together.
+            val stage: TaskProvider<Sync> = project.tasks.register(
+                stageTaskName(platform), Sync::class.java, Action<Sync> {
+                    description = "Stage native/$platform/ and its digest sidecars for the '$platform' native jar."
+                    // Providers only, read when the task runs (configuration-cache
+                    // safe): an eager `tasks.withType<Jar> {}` above the
+                    // `vespera {}` block realises the jar task before nativeJarsDir /
+                    // crateName are set. Without a source directory there is
+                    // nothing to copy (an absent provider would fail while Gradle
+                    // resolves the copy sources, before requireLibrary could
+                    // explain why).
+                    from(sourceDir.map { listOf(it) }.orElse(emptyList())) {
+                        include("native/$platform/**")
+                        // Recomputed below from the staged bytes: a copied sidecar could be stale.
+                        exclude("**/*${VesperaBridgePlugin.SIDECAR_SUFFIX}")
+                    }
+                    into(project.layout.buildDirectory.dir("vespera/native-jars/$platform"))
+                    doLast(Action<Task> {
+                        VesperaBridgePlugin.writeDigestSidecars(File((this as Sync).destinationDir, "native"))
+                    })
+                })
             val jar: TaskProvider<Jar> = project.tasks.register(taskName(platform), Jar::class.java, Action<Jar> {
                 group = "vespera"
                 description = "Package native/$platform/ as the '$platform' native jar."
@@ -73,14 +103,7 @@ internal object NativeJars {
                 archiveVersion.convention(version)
                 archiveClassifier.set(platform)
                 destinationDirectory.convention(libsDir)
-                // Providers only, read when the task runs (configuration-cache
-                // safe): an eager `tasks.withType<Jar> {}` above the
-                // `vespera {}` block realises this task before nativeJarsDir /
-                // crateName are set. Without a source directory there is
-                // nothing to copy (an absent provider would fail while Gradle
-                // resolves the copy sources, before requireLibrary could
-                // explain why).
-                from(sourceDir.map { listOf(it) }.orElse(emptyList())) { include("native/$platform/**") }
+                from(stage)
                 val dirP = sourceDir.map { it.asFile }
                 val libFileP = ext.crateName.zip(ext.libName.orElse("")) { crate, lib ->
                     NativePlatform.mapLibraryName(os, NativePlatform.libraryStem(crate, lib.ifEmpty { null }))

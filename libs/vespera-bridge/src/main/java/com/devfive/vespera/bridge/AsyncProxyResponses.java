@@ -360,7 +360,7 @@ final class AsyncProxyResponses {
     static ResponseEntity<?> buildCappedAsyncResponseEntity(
             byte[] wire, String method, long maxBufferedResponseBytes,
             ProxyServletResponse response) {
-        VesperaProxyController.rejectOversizedBufferedResponse(wire, maxBufferedResponseBytes);
+        VesperaProxyController.rejectOversizedBufferedResponse(wire, maxBufferedResponseBytes, response);
         return WireResponseWriter.buildAsyncResponseEntityFromWire(wire, method, response);
     }
 }

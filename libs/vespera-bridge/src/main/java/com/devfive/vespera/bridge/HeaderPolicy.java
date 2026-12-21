@@ -73,7 +73,8 @@ final class HeaderPolicy {
      * Apply a Rust wire response header to the servlet response, dropping the
      * hop-by-hop / framing headers the proxy owns ({@link #isHopByHopResponseHeader}).
      * A {@link ProxyServletResponse} adopts the accumulator's arrays as its
-     * record of the headers it wrote (no copy).
+     * record of the headers it wrote (no copy); a pooled accumulator gets them
+     * back when the request ends ({@link ProxyServletResponse#returnWrittenStorage()}).
      */
     static void addServletResponseHeaders(
             HttpServletResponse response, ResponseHeaderAccumulator headers) {
@@ -84,7 +85,8 @@ final class HeaderPolicy {
         String[] names = headers.names;
         String[] values = headers.values;
         if (response instanceof ProxyServletResponse proxied) {
-            headers.arraysAdopted = proxied.adoptWrittenStorage(names, values);
+            headers.arraysAdopted = proxied.adoptWrittenStorage(
+                    names, values, headers.pooled ? headers : null);
         }
         Set<String> tokens = headers.connectionTokens;
         for (int i = 0; i < n; i++) {
@@ -134,6 +136,8 @@ final class HeaderPolicy {
 
         /** Whether a {@link ProxyServletResponse} adopted {@link #names} / {@link #values}. */
         private boolean arraysAdopted;
+        /** Whether this accumulator lives in a {@link BridgeThreadState} ({@link #borrow}). */
+        private boolean pooled;
 
         /** {@code state}'s pooled accumulator (lent until {@link #giveBack}), or a new one. */
         static ResponseHeaderAccumulator borrow(BridgeThreadState state) {
@@ -141,13 +145,33 @@ final class HeaderPolicy {
                 state.accumulator = null;
                 return pooled;
             }
-            return new ResponseHeaderAccumulator();
+            ResponseHeaderAccumulator fresh = new ResponseHeaderAccumulator();
+            fresh.pooled = true;
+            return fresh;
+        }
+
+        /**
+         * Arrays a response adopted come back at the end of its request
+         * ({@code count} entries used): cleared and kept for the next request,
+         * unless this accumulator already has arrays again or they grew large.
+         */
+        void takeBack(String[] returnedNames, String[] returnedValues, int used) {
+            if (names != NONE || count != 0 || returnedNames.length > 64
+                    || returnedNames.length != returnedValues.length) {
+                return;
+            }
+            int n = Math.min(used, returnedNames.length);
+            java.util.Arrays.fill(returnedNames, 0, n, null);
+            java.util.Arrays.fill(returnedValues, 0, n, null);
+            names = returnedNames;
+            values = returnedValues;
         }
 
         /**
          * Reset and return this accumulator to {@code state}'s pool: arrays a
-         * response adopted are let go, others are cleared (no response data
-         * is retained) and kept unless they grew large.
+         * response adopted are with that response until its request ends
+         * ({@link #takeBack}), others are cleared (no response data is
+         * retained) and kept unless they grew large.
          */
         void giveBack(BridgeThreadState state) {
             if (arraysAdopted || names.length > 64) {
