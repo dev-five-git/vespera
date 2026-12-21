@@ -25,13 +25,20 @@ use quote::quote;
 
 use super::file_cache;
 
+mod aliases;
 mod declared;
+mod file_lines;
 mod import_namespace;
 mod inline_chain;
 mod module_items;
 mod reroot;
 mod tokens;
+pub use aliases::{AliasTarget, SegmentArgs};
 pub use declared::declared_module_of;
+#[cfg(test)]
+pub use file_lines::item_module_chain;
+pub use file_lines::{FileLines, inline_chain_at, item_lines_in_chain, item_module_chain_cached};
+use file_lines::{InlineMod, file_lines};
 pub use inline_chain::inline_chain_in;
 use module_items::{extern_crate_import, item_attrs, item_ident};
 mod visibility;
@@ -51,8 +58,6 @@ struct Cursor {
     stem: String,
     /// Inline `mod x { .. }` components walked inside the current file.
     inline: Vec<String>,
-    /// The file the items come from.
-    file: PathBuf,
 }
 
 fn open_file(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
@@ -63,7 +68,6 @@ fn open_file(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
     // opened with `force_mod_rs`.
     let mod_rs = force_mod_rs || stem == "mod";
     Some(Cursor {
-        file: path.to_path_buf(),
         items: file.items,
         file_dir: path.parent()?.to_path_buf(),
         mod_rs,
@@ -203,33 +207,16 @@ pub fn fast_path_is_plain<S: AsRef<str>>(src: &Path, roots: &[PathBuf], segments
     })
 }
 
-/// Names of a file's top-level `mod`s declared inline or with `#[path]`
-/// (empty for a file that does not parse), kept while it is unchanged.
-struct Redirected(HashSet<String>);
-
-/// Whether `file` declares `segment` inline or with `#[path]`.
+/// Whether `file` declares `segment` inline or with `#[path]` (or an undecided
+/// `cfg_attr` path), cfg twins included; `false` for a file that does not
+/// parse. Read off the file's cached `mod` index ([`FileLines::decls`]).
 fn redirected(file: &Path, segment: &str) -> bool {
-    file_cache::derived(file, redirected_mods).is_some_and(|names| names.0.contains(segment))
-}
-
-fn redirected_mods(content: &str) -> Redirected {
-    let names = file_cache::with_fallback_parse(content, |file| {
-        file.items.iter().filter_map(redirected_name).collect()
-    });
-    Redirected(names.unwrap_or_default())
-}
-
-fn redirected_name(item: &syn::Item) -> Option<String> {
-    match item {
-        syn::Item::Mod(module)
-            if module.content.is_some()
-                || path_attr(&module.attrs).is_some()
-                || path_undecided(&module.attrs) =>
-        {
-            Some(ident_name(&module.ident))
-        }
-        _ => None,
-    }
+    file_lines(file).is_some_and(|lines| {
+        lines.decls.iter().any(|module| {
+            module.name == segment
+                && (module.inline.is_some() || module.path.is_some() || module.undecided)
+        })
+    })
 }
 
 /// The items of the module at `module_path` (`crate::a::b` or `a::b`).
@@ -286,234 +273,6 @@ pub fn struct_in_items(items: &[syn::Item], name: &str) -> Option<String> {
         }
         _ => None,
     })
-}
-
-/// The inline `mod` chain of the struct / enum `name` in `items`: the one
-/// whose ident starts at `line`, or the only one of that name when
-/// `line` is `0`; empty (the file's top level) otherwise. `items` alone
-/// cannot place a `schema_type!` DTO (its identity line is an invocation,
-/// see [`item_module_chain_cached`]).
-#[cfg(test)]
-pub fn item_module_chain(items: &[syn::Item], name: &str, line: usize) -> Vec<String> {
-    pick_chain(chain_candidates(items, name), line).unwrap_or_default()
-}
-
-/// [`item_module_chain`] for `file`, read off its cached line index: a
-/// repeated name is told apart by line, which only a parse with
-/// proc-macro2's fallback forced reports (inside the compiler every token of
-/// re-parsed text carries the call site's span).  Items inside fn bodies
-/// count (SM0-L3), with the inline modules around the fn. A `schema_type!`
-/// DTO has no declaration in the file, only its invocation line: when no
-/// declaration starts at `line`, the chain is the inline `mod`s enclosing
-/// `line` ([`inline_chain_at`]), whatever same-named declarations exist
-/// elsewhere. `None` when `file` cannot be read or parsed.
-pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<Vec<String>> {
-    let lines = file_lines(file)?;
-    let found = lines
-        .items
-        .iter()
-        .filter(|(item, ..)| item == name)
-        .map(|(_, at, chain)| (*at, chain.clone()))
-        .collect();
-    Some(pick_chain(found, line).unwrap_or_else(|| inline_chain_at(file, line)))
-}
-
-/// The lines the struct / enum `name` is declared on in the inline module
-/// `chain` of `file`, read off the same cached index as
-/// [`item_module_chain_cached`] (fn bodies included). `None` when `file`
-/// cannot be read or parsed.
-pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<Vec<usize>> {
-    let lines = file_lines(file)?;
-    Some(
-        lines
-            .items
-            .iter()
-            .filter(|(item, _, item_chain)| item == name && item_chain == chain)
-            .map(|(_, at, _)| *at)
-            .collect(),
-    )
-}
-
-/// Line-accurate plain data of one file, read off a parse with
-/// proc-macro2's fallback forced (inside the compiler every token of
-/// re-parsed text carries the call site's span) and kept while the file is
-/// unchanged (`file_cache::derived`).
-#[derive(Default)]
-struct FileLines {
-    /// Every struct / enum (inline modules included, in source order): its
-    /// name, ident line and inline `mod` chain (see [`chain_candidates`]).
-    items: Vec<(String, usize, Vec<String>)>,
-    /// The inline `mod { .. }` blocks: name, brace line range, children.
-    mods: Vec<InlineMod>,
-}
-
-struct InlineMod {
-    name: String,
-    lines: std::ops::RangeInclusive<usize>,
-    inner: Vec<Self>,
-}
-
-/// The cached [`FileLines`] of a file: `None` when it does not parse.
-struct CachedLines(Option<std::rc::Rc<FileLines>>);
-
-/// `file`'s [`FileLines`]; `None` when it cannot be read or parsed.
-fn file_lines(file: &Path) -> Option<std::rc::Rc<FileLines>> {
-    fn mods(items: &[syn::Item]) -> Vec<InlineMod> {
-        items
-            .iter()
-            .filter_map(|item| match item {
-                syn::Item::Mod(syn::ItemMod {
-                    ident,
-                    content: Some((brace, inner)),
-                    ..
-                }) => Some(InlineMod {
-                    name: ident_name(ident),
-                    lines: brace.span.open().start().line..=brace.span.close().end().line,
-                    inner: mods(inner),
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-    let cached = file_cache::derived(file, |content| {
-        CachedLines(
-            file_cache::with_fallback_parse(content, |parsed| FileLines {
-                items: all_chain_candidates(&parsed.items),
-                mods: mods(&parsed.items),
-            })
-            .map(std::rc::Rc::new),
-        )
-    })?;
-    cached.0.clone()
-}
-
-/// The inline `mod` chain whose braces enclose `line` of `file` — where a
-/// macro invoked on that line resolves its names (empty at the file's top
-/// level, for line `0` or an unreadable file).
-pub fn inline_chain_at(file: &Path, line: usize) -> Vec<String> {
-    fn enclosing(mods: &[InlineMod], line: usize, chain: &mut Vec<String>) {
-        if let Some(module) = mods.iter().find(|module| module.lines.contains(&line)) {
-            chain.push(module.name.clone());
-            enclosing(&module.inner, line, chain);
-        }
-    }
-    if line == 0
-        || !file_cache::get_file_content(file).is_some_and(|content| content.contains("mod"))
-    {
-        return Vec::new();
-    }
-    let mut chain = Vec::new();
-    if let Some(lines) = file_lines(file) {
-        enclosing(&lines.mods, line, &mut chain);
-    }
-    chain
-}
-
-/// The chain of the candidate whose ident is at `line`; with `line` `0` (no
-/// line known) the only candidate. `None` when no candidate is left to pick.
-fn pick_chain(mut found: Vec<(usize, Vec<String>)>, line: usize) -> Option<Vec<String>> {
-    if line != 0 || found.len() > 1 {
-        found.retain(|(found_line, _)| *found_line == line);
-    }
-    match found.as_mut_slice() {
-        [(_, chain)] => Some(std::mem::take(chain)),
-        _ => None,
-    }
-}
-
-/// Every struct / enum `name` in `items` (inline modules included): its
-/// ident's line and inline `mod` chain.
-#[cfg(test)]
-fn chain_candidates(items: &[syn::Item], name: &str) -> Vec<(usize, Vec<String>)> {
-    let mut found = Vec::new();
-    walk_chains(items, &mut Vec::new(), &mut |ident, chain| {
-        if ident_name(ident) == name {
-            found.push((ident.span().start().line, chain.to_vec()));
-        }
-    });
-    found
-}
-
-/// [`chain_candidates`] of every name at once: `(name, line, chain)`.
-fn all_chain_candidates(items: &[syn::Item]) -> Vec<(String, usize, Vec<String>)> {
-    let mut found = Vec::new();
-    walk_chains(items, &mut Vec::new(), &mut |ident, chain| {
-        found.push((ident_name(ident), ident.span().start().line, chain.to_vec()));
-    });
-    found
-}
-
-/// Visit every struct / enum ident of `items` (inline modules, fn bodies and
-/// the bodies of impl / trait methods included, in source order) with its
-/// inline `mod` chain. A body's items take the chain of the module the
-/// fn / impl / trait sits in (SM0-L3, R44-SM-L1).
-fn walk_chains(
-    items: &[syn::Item],
-    chain: &mut Vec<String>,
-    visit: &mut dyn FnMut(&syn::Ident, &[String]),
-) {
-    for item in items {
-        let ident = match item {
-            syn::Item::Struct(item) => &item.ident,
-            syn::Item::Enum(item) => &item.ident,
-            syn::Item::Mod(module) => {
-                if let Some((_, inner)) = &module.content {
-                    chain.push(ident_name(&module.ident));
-                    walk_chains(inner, chain, visit);
-                    chain.pop();
-                }
-                continue;
-            }
-            syn::Item::Fn(function) => {
-                walk_body(&function.block, chain, visit);
-                continue;
-            }
-            syn::Item::Impl(imp) => {
-                for method in &imp.items {
-                    if let syn::ImplItem::Fn(method) = method {
-                        walk_body(&method.block, chain, visit);
-                    }
-                }
-                continue;
-            }
-            syn::Item::Trait(tr) => {
-                for method in &tr.items {
-                    if let syn::TraitItem::Fn(syn::TraitItemFn {
-                        default: Some(block),
-                        ..
-                    }) = method
-                    {
-                        walk_body(block, chain, visit);
-                    }
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        visit(ident, chain);
-    }
-}
-
-/// [`walk_chains`] over the items a block declares.
-fn walk_body(
-    block: &syn::Block,
-    chain: &mut Vec<String>,
-    visit: &mut dyn FnMut(&syn::Ident, &[String]),
-) {
-    let mut body = BodyItems(Vec::new());
-    syn::visit::Visit::visit_block(&mut body, block);
-    walk_chains(&body.0, chain, visit);
-}
-
-/// The items a block declares, at any depth of its statements. Each item is
-/// taken whole (not descended into): [`walk_chains`] visits its own nested
-/// items.
-struct BodyItems(Vec<syn::Item>);
-
-impl<'ast> syn::visit::Visit<'ast> for BodyItems {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        self.0.push(item.clone());
-    }
 }
 
 /// The struct `name` defined anywhere in `items` (inline modules included)
@@ -585,6 +344,8 @@ pub struct ModuleScope {
     /// there never decides a module or type segment of the same name
     /// (R69-SM3-L1).
     value_read_scopes: HashMap<String, Option<Vec<String>>>,
+    /// The module's `type` aliases with a path target (`aliases.rs`).
+    type_aliases: HashMap<String, AliasTarget>,
 }
 
 impl ModuleScope {
@@ -595,6 +356,7 @@ impl ModuleScope {
             .iter()
             .filter(|item| !super::cfg_eval::compiled_out(item_attrs(item)))
             .collect();
+        scope.type_aliases = aliases::alias_targets(&items);
         for item in &items {
             let Some((ident, vis)) = item_ident(item) else {
                 continue;
@@ -792,6 +554,13 @@ thread_local! {
     static SCOPES: RefCell<ScopeCache> = RefCell::new(file_cache::TrackedMemo::new());
 }
 
+/// A scope shared across threads: crate layout, module path, feature set.
+type SharedScopeKey = (
+    Option<super::crate_layout::CrateLayout>,
+    Vec<String>,
+    Option<Vec<String>>,
+);
+
 /// The scope of the module at `module_path` (absolute, `crate::..`). `None`
 /// when the module is not found.
 ///
@@ -801,6 +570,10 @@ thread_local! {
 /// `schema_type!` otherwise re-parsed its source model's file, one more per
 /// relation and one per glob target.
 pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
+    // Another thread may have built it already (`file_cache::Shared`); the
+    // feature set `#[cfg]`s are read with is part of that key.
+    static SHARED: file_cache::Shared<SharedScopeKey, Option<Arc<ModuleScope>>> =
+        file_cache::Shared::new();
     if module_path.first().is_none_or(|first| first != "crate") {
         return None;
     }
@@ -809,14 +582,27 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     if let Some(scope) = cached {
         return scope;
     }
+    let shared_key = (key.0.clone(), key.1.clone(), super::cfg_eval::feature_set());
     let entry = file_cache::Tracked::compute(|| {
-        module_items(module_path).map(|items| Arc::new(ModuleScope::build(&items, module_path)))
+        SHARED.get_or_compute(shared_key, || {
+            module_items(module_path).map(|items| Arc::new(ModuleScope::build(&items, module_path)))
+        })
     });
     let scope = entry.peek().clone();
     SCOPES.with(|scopes| {
         scopes.borrow_mut().insert(key, entry);
     });
     scope
+}
+
+/// The target of the `type name = ..;` alias of the module at `module` (as
+/// [`module_items`] reads it: `crate::a::b` or `a::b`), read off its cached
+/// scope. `None` when the module cannot be found or declares no such alias.
+pub fn type_alias(module: &[String], name: &str) -> Option<AliasTarget> {
+    let path: Vec<String> = std::iter::once("crate".to_string())
+        .chain(crate_relative(module)?.iter().cloned())
+        .collect();
+    module_scope(&path)?.type_aliases.get(name).cloned()
 }
 
 /// What a name written inside a module refers to.

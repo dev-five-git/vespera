@@ -67,6 +67,35 @@ Files only, no line numbers (they drift with every edit; search for the name).
 | `collect_metadata_from_files()` | collector.rs | Scans collected files, extracts route/struct info |
 | `generate_router_code()` | router_codegen/generator.rs | Generates Axum Router TokenStream |
 
+## COMPILE-TIME CACHES AND INDEXES
+
+Where the macro keeps work between invocations (approximate line counts):
+
+| File | Lines | Role |
+|------|-------|------|
+| `schema_macro/file_cache.rs` | ~940 | Content + mtime/len fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes) |
+| `schema_macro/file_cache/derived.rs` | ~580 | `derived` (plain data per content version), `derived_cutoff` (early cut-off), `canonicalize_cached` + `with_canonical_log`, fallback forcing |
+| `schema_macro/file_cache/tracked.rs` | ~490 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, `PlainDep` (the `Send` form of file / listing inputs) |
+| `schema_macro/file_cache/shared.rs` | ~150 | `Shared`: tracked values shared across threads (module scopes, declared modules), revalidated by fingerprint on the reading thread |
+| `schema_macro/file_cache/facets.rs` | ~80 | One fallback parse per file content serves `FileLines` (module_scope), `FnIndex` (cron_impl) and `GatedItems` (collector::test_scope) |
+| `schema_macro/file_cache/share.rs` | ~190 | Snapshot of the caller's file data installed into parallel `vespera!` workers |
+| `schema_macro/file_cache/profile.rs` | ~220 | `VESPERA_PROFILE` counters and per-macro expansion totals (zero cost when off) |
+| `schema_macro/file_cache/{lookups,shallow,sweep}.rs` | ~750 / ~120 / ~150 | Struct / FK lookups, body-skipping parse, bounded memory under rust-analyzer |
+| `schema_macro/module_scope.rs` | ~780 | Module tree + `ModuleScope` (imports, locals, globs, visibility, `type` aliases), shared across threads |
+| `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
+| `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
+| `parser/result_alias/{names,item_index,parse_memo}.rs` | ~280 / ~160 / ~80 | Alias-name gate (`return_type_may_name_alias`), name index of memo-held items, per-resolution parse memo |
+| `parser/schema/item_memo.rs` | ~150 | One parse per stored definition per conversion |
+| `route_impl/signatures.rs` | ~280 | Stored `#[route]` signature strings per file content |
+| `openapi_generator/component_schemas/refs.rs` | ~330 | Typed reach / `$ref` walks of the document |
+| `vespera_impl/cron_discovery/{summary,summary_parse,persist}.rs` | ~300 / ~280 / ~170 | Per-file cron summaries, their partial parse, persisted to `target/vespera/cron-<crate tag>.cache` |
+| `vespera_impl/storage_verdicts.rs` | ~220 | Test-only verdicts + module table of the route-cache key, persisted to `routes-<tag>.verdicts` with every input's fingerprint |
+| `vespera_impl/tag_gc.rs` | ~240 | Deletes the build files of invocation tags unseen for 30 days |
+
+`VESPERA_PROFILE=1` prints `vespera!`'s stages and the process-wide counters
+at the end of each `vespera!`; `VESPERA_PROFILE=epoch` prints the counters at
+every epoch bump (the last block then covers the whole crate).
+
 ## CONVENTIONS
 
 - **syn/quote**: Standard proc-macro tooling

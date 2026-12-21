@@ -114,7 +114,7 @@ fn is_file_of(name: &str, tag: &str) -> bool {
         .and_then(|rest| rest.rsplit_once(".tmp").map(|(file, _)| file))
         .and_then(|file| file.rsplit_once('.').map(|(file, _)| file))
         .unwrap_or(name);
-    if name == format!("routes-{tag}.cache") {
+    if name == format!("routes-{tag}.cache") || name == format!("routes-{tag}.verdicts") {
         return true;
     }
     ["openapi_pretty", "vespera_spec", "vespera_gzip"]
@@ -147,6 +147,7 @@ mod tests {
     fn files_of(tag: &str) -> Vec<String> {
         vec![
             format!("routes-{tag}.cache"),
+            format!("routes-{tag}.verdicts"),
             format!("openapi_pretty-{tag}.selected"),
             format!("openapi_pretty-{tag}-0123456789abcdef.json"),
             format!("vespera_spec-{tag}.selected"),

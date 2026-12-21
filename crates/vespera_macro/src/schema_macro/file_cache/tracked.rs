@@ -119,6 +119,24 @@ impl Deps {
         self.0.len()
     }
 
+    /// The inputs as plain, `Send` data (another thread, or a later process,
+    /// can revalidate them with [`plain_still_valid`]); `None` when one is a
+    /// group or a cut-off, which only this thread can check.
+    pub fn plain(&self) -> Option<Vec<PlainDep>> {
+        self.0
+            .iter()
+            .map(|dep| match dep {
+                Dep::File(path, fingerprint) => {
+                    Some(PlainDep::File(path.to_path_buf(), *fingerprint))
+                }
+                Dep::Dir(path, fingerprint) => {
+                    Some(PlainDep::Dir(path.to_path_buf(), *fingerprint))
+                }
+                Dep::Group(_) | Dep::Cutoff(_) => None,
+            })
+            .collect()
+    }
+
     /// Whether every recorded input still reads the same. A file or listing
     /// is re-read through the cache (recording it in an enclosing
     /// computation); a group is recorded as itself.
@@ -138,6 +156,25 @@ impl Deps {
             }
         })
     }
+}
+
+/// One input of a tracked computation as plain data (see [`Deps::plain`]).
+#[derive(Clone, PartialEq, Eq)]
+pub enum PlainDep {
+    /// A file's fingerprint (`None`: missing or unreadable).
+    File(std::path::PathBuf, Option<FileFingerprint>),
+    /// A directory's `.rs` listing fingerprint.
+    Dir(std::path::PathBuf, u64),
+}
+
+/// Whether every input of `deps` still reads the same on this thread. Each is
+/// read through the file cache, so an enclosing [`tracked`] computation
+/// records it as if it had read it itself.
+pub fn plain_still_valid(deps: &[PlainDep]) -> bool {
+    deps.iter().all(|dep| match dep {
+        PlainDep::File(path, fingerprint) => super::get_file_fingerprint(path) == *fingerprint,
+        PlainDep::Dir(path, fingerprint) => super::dir_fingerprint(path) == *fingerprint,
+    })
 }
 
 /// Sort and keep the first input of each key.
@@ -324,9 +361,12 @@ impl<T: Clone> Tracked<T> {
     /// Confirming reads the inputs through the file cache, so an enclosing
     /// [`tracked`] computation records them.
     pub fn get(&mut self) -> Option<T> {
-        let epoch = super::current_epoch();
-        if self.validated_epoch == epoch {
-            // Same epoch: report the inputs to an enclosing computation.
+        let (epoch, stable) = super::epoch_and_stability();
+        // Same epoch, or sources that cannot change in this process (rustc:
+        // every input reads back the fingerprint it was recorded with, a
+        // group or cut-off found valid stays valid): only report the inputs
+        // to an enclosing computation.
+        if self.validated_epoch == epoch || stable {
             replay(&self.deps);
         } else {
             if !self.deps.still_valid() {

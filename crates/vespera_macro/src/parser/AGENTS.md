@@ -19,7 +19,7 @@ parser/
 │                                   #   tests_bare_path,tests_path_extractors,tests_request_shapes,tests_status,tests_validated}.rs
 ├── request_body.rs + request_body/ # Json<T> / Form<T> / TypedMultipart<T> / raw bodies → requestBody (request_body/tests_raw_idents.rs)
 ├── response.rs + response/         # Return type → responses (response/{tests,tests_names,tests_parts,tests_raw_idents}.rs)
-├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules,item_index,names}.rs + tests_*.rs; expansion/tests_arg_count.rs; names/tests.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan + memoised per-file module / test facts (`lookup_files`); inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins; names = the `type` / `use .. as` / `mod` name gate (a name no file declares is never looked up; `return_type_may_name_alias` for the `#[route]` caller); item_index = per-parse-memo name index of memo-held item lists)
+├── result_alias.rs + result_alias/ # Return-type alias expansion (type ApiResult<T> = ..; result_alias/{binary_roots,expansion,imports,inline_modules,item_index,names,parse_memo}.rs + tests_*.rs; expansion/tests_arg_count.rs; names/tests.rs; binary_roots = Cargo binary-root filter for the crate-wide alias scan + memoised per-file module / test facts (`lookup_files`); inline_modules = inline `mod` lookup skipping `#[cfg(test)]` twins; names = the `type` / `use .. as` / `mod` name gate (a name no file declares is never looked up; `return_type_may_name_alias` for the `#[route]` caller); item_index = per-parse-memo name index of memo-held item lists; parse_memo = `with_parse_memo`, one shallow parse per file per resolution, handed out as `Rc`)
 ├── path.rs                         # Path parameter extraction
 ├── extractors.rs                   # Validated<T> / Result / WithRejection / Cached unwrapping
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check
@@ -33,10 +33,12 @@ parser/
 ```
 parser/schema/
 ├── mod.rs                          # Re-exports the schema public API
+├── item_memo.rs                    # One parse per stored definition per conversion
+├── ident_text.rs                   # One `to_string` per ident (raw prefix stripped), shared with `parser`
 ├── type_schema.rs + type_schema/   # Type → SchemaRef
 │                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
 │                                   #   tests_groups,tests_instances,tests_path_keyword,tests_projection,tests_raw_idents,time_schemas,
-│                                   #   tuple_schema,unsigned_int}.rs, generic_instances.rs, nullable.rs}
+│                                   #   tuple_schema,unsigned_int,builtin_names}.rs, generic_instances.rs, nullable.rs}
 ├── struct_schema.rs + struct_schema/ # Struct → JSON Schema
 │                                   #   struct_schema/{flatten.rs + flatten/{combinators,keyed,leaving,tests,tests_leaving}.rs,
 │                                   #   tests, tests_option_output, tests_ref_escape, tests_self, tests_serde_fidelity,
@@ -44,7 +46,7 @@ parser/schema/
 ├── enum_schema.rs + enum_schema/   # Enum → JSON Schema
 │                                   #   enum_schema/{representations.rs + representations/
 │                                   #   {tests,tests_closed,tests_fidelity}.rs, unit.rs, variant.rs,
-│                                   #   tests_validate.rs, file_shadows.rs (bare std names the file rebinds)}
+│                                   #   tests_validate.rs, validate.rs (internally tagged checks), file_shadows.rs (bare std names the file rebinds)}
 ├── serde_attrs.rs + serde_attrs/   # Serde attribute extraction
 │                                   #   serde_attrs/{codec,common,enum_repr,extract,fallback,rename_case}.rs (fallback/tests.rs)
 ├── garde_rules.rs + garde_rules/   # #[garde(..)] rules → JSON Schema keywords (garde_rules/tests.rs)

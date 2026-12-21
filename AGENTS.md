@@ -101,15 +101,16 @@ vespera/
 
 | File | Lines | Role |
 |------|-------|------|
-| `crates/vespera_macro/src/lib.rs` | ~490 | Proc-macro entry points: `vespera!`, `export_app!`, `#[route]`, `#[derive(Schema)]` |
+| `crates/vespera_macro/src/lib.rs` | ~510 | Proc-macro entry points: `vespera!`, `export_app!`, `#[route]`, `#[derive(Schema)]` (each timed for `VESPERA_PROFILE`, see `schema_macro/file_cache/profile.rs`) |
 | `crates/vespera_macro/src/schema_macro/` | split modules | `schema_type!` macro, SeaORM relation handling |
 | `crates/vespera_macro/src/parser/schema/` | split modules | Rust struct/enum/type → JSON Schema conversion |
-| `crates/vespera_macro/src/parser/parameters.rs` | ~263 | Extract path/query/header params from handlers |
-| `crates/vespera_macro/src/openapi_generator.rs` | ~927 | OpenAPI doc assembly |
+| `crates/vespera_macro/src/parser/parameters.rs` | ~270 | Extract path/query/header params from handlers |
+| `crates/vespera_macro/src/openapi_generator.rs` | ~940 | OpenAPI doc assembly |
 | `crates/vespera_macro/src/vespera_impl/docs_gzip.rs` | ~190 | Compile-time gzip bundle of the served documents (`spec_url` spec, Swagger UI / ReDoc pages rendered with `vespera_core::docs`): `vespera_gzip-<tag>-<key>.bin` sidecar (3 length-prefixed slots), content-addressed by a key over the spec hash, served slots, gzip level and page templates; cache fields `docs_gzip_key` / `docs_gzip_fingerprint`; none for a merging `vespera!` |
 | `crates/vespera/src/__docs.rs` | ~330 | Runtime of the docs routes: `CachedDocument` (identity + gzip representation, strong `ETag` each, `If-None-Match` → `304`, `Vary: accept-encoding`, cached `Content-Length`), `accepts_gzip` (RFC 9110 q-values), `Precompressed::parse` (const), `Gzip::{Static,Lazy}` |
 | `crates/vespera_core/src/gzip.rs` | ~110 | Deterministic gzip (`miniz_oxide` deflate, level 6, `MTIME` 0, `OS` 255, own CRC-32) shared by the macro and the runtime |
-| `crates/vespera_macro/src/collector.rs` | ~820 | Filesystem route scanning |
+| `crates/vespera_macro/src/collector.rs` | ~900 | Filesystem route scanning (per-file facts: `collector/file_facts.rs`) |
+| `crates/vespera_macro/src/schema_macro/file_cache/` | split modules | Compile-time caches: content / fingerprint cache (`file_cache.rs`), `derived` per-content values, `tracked` dependency records, `shared` cross-thread values, `facets` (one fallback parse per file), worker snapshots (`share`), `sweep`, `profile` (`VESPERA_PROFILE` counters + per-macro totals); see `crates/vespera_macro/AGENTS.md` |
 | `crates/vespera/src/cron.rs` | ~850 | `#[vespera::cron]` scheduler: one task per job, UTC / `tz`, `Overlap::{Allow,Skip}`, supervised runs, in-flight counting for `shutdown` / `shutdown_and_wait` |
 | `crates/vespera_inprocess/src/lib.rs` | ~208 | Crate root: module wiring + public re-exports + `#[doc(hidden)]` `bench_support` (modularized — logic lives in the files below) |
 | `crates/vespera_inprocess/src/wire.rs` | ~724 | Binary wire frame split/parse + 422 validation-error hoisting; `parse_wire_header` / `write_wire_header_into{,_slice}` delegate to the hand-rolled `wire/` submodules (serde_json twins retained private as `*_serde` for the criterion A/B) |

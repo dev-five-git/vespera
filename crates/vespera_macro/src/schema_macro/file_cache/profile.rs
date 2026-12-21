@@ -52,6 +52,10 @@ counters! {
     PathLookupHit => "struct / FK lookup hits",
     PathLookupMiss => "struct / FK lookup misses",
     DepsReplayed => "tracked deps replayed / recorded",
+    SharedCompute => "shared tracked values computed (module scopes, declared modules)",
+    SharedHit => "shared tracked values served from another thread",
+    PersistedHit => "persisted storage verdicts reused",
+    PersistedMiss => "persisted storage verdicts recomputed",
 }
 
 const COUNT: usize = Counter::ALL.len();
@@ -80,13 +84,96 @@ pub fn local_file() -> Option<std::path::PathBuf> {
     proc_macro2::Span::call_site().local_file()
 }
 
-/// One report line per counter.
+/// One macro entry point whose expansions are timed ([`time`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Macro {
+    DeriveSchema,
+    Route,
+    SchemaType,
+    Schema,
+    Vespera,
+    ExportApp,
+    Cron,
+}
+
+impl Macro {
+    const ALL: [Self; 7] = [
+        Self::DeriveSchema,
+        Self::Route,
+        Self::SchemaType,
+        Self::Schema,
+        Self::Vespera,
+        Self::ExportApp,
+        Self::Cron,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::DeriveSchema => "#[derive(Schema)]",
+            Self::Route => "#[route]",
+            Self::SchemaType => "schema_type!",
+            Self::Schema => "schema!",
+            Self::Vespera => "vespera!",
+            Self::ExportApp => "export_app!",
+            Self::Cron => "#[cron]",
+        }
+    }
+}
+
+/// Per [`Macro`]: expansions and their summed wall time (nanoseconds).
+static EXPANSIONS: [(AtomicUsize, std::sync::atomic::AtomicU64); 7] =
+    [const { (AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(0)) }; 7];
+
+/// Whether `VESPERA_PROFILE` is set (read once per process outside tests).
+pub fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compute = || crate::env_access::var("VESPERA_PROFILE").is_ok();
+    cfg!(test)
+        .then(compute)
+        .unwrap_or_else(|| *ENABLED.get_or_init(compute))
+}
+
+/// Times one expansion of a macro until dropped (nothing when profiling is
+/// off: no clock read).
+pub struct Timed(Option<(Macro, std::time::Instant)>);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some((which, start)) = self.0.take() {
+            let (calls, nanos) = &EXPANSIONS[which as usize];
+            calls.fetch_add(1, Ordering::Relaxed);
+            let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            nanos.fetch_add(elapsed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Start timing one expansion of `which` (see [`Timed`]).
+pub fn time(which: Macro) -> Timed {
+    Timed(enabled().then(|| (which, std::time::Instant::now())))
+}
+
+/// One report line per counter, then the expansion totals per macro.
 pub fn report_lines() -> impl Iterator<Item = String> {
-    std::iter::once("[vespera-profile] Process-wide counters (all threads):".to_string()).chain(
-        Counter::ALL
-            .iter()
-            .map(|counter| format!("  {}: {}", counter.label(), get(*counter))),
-    )
+    std::iter::once("[vespera-profile] Process-wide counters (all threads):".to_string())
+        .chain(
+            Counter::ALL
+                .iter()
+                .map(|counter| format!("  {}: {}", counter.label(), get(*counter))),
+        )
+        .chain(std::iter::once(
+            "[vespera-profile] Macro expansions (calls, total wall ms):".to_string(),
+        ))
+        .chain(Macro::ALL.iter().map(|which| {
+            let (calls, nanos) = &EXPANSIONS[*which as usize];
+            #[allow(clippy::cast_precision_loss, reason = "a report figure")]
+            let millis = nanos.load(Ordering::Relaxed) as f64 / 1e6;
+            format!(
+                "  {}: {} calls, {millis:.1} ms",
+                which.label(),
+                calls.load(Ordering::Relaxed)
+            )
+        }))
 }
 
 #[cfg(test)]
@@ -102,7 +189,7 @@ mod tests {
             .unwrap();
         assert!(get(Counter::LayoutParse) >= before + 3);
         let lines: Vec<String> = report_lines().collect();
-        assert_eq!(lines.len(), COUNT + 1);
+        assert_eq!(lines.len(), COUNT + 2 + Macro::ALL.len());
         assert!(lines[0].starts_with("[vespera-profile] Process-wide"));
         assert!(
             lines
@@ -110,5 +197,28 @@ mod tests {
                 .any(|line| line.starts_with("  crate-root parses (lib_declares_mod): ")),
             "{lines:?}"
         );
+    }
+
+    /// An expansion is timed only while `VESPERA_PROFILE` is set, and every
+    /// macro gets a report line.
+    #[test]
+    fn expansions_are_timed_only_when_profiling() {
+        let calls = || EXPANSIONS[Macro::Cron as usize].0.load(Ordering::Relaxed);
+        let off = time(Macro::Cron);
+        assert!(off.0.is_none(), "no clock read when off");
+        drop(off);
+        let _profile = crate::env_access::test_env::set_var("VESPERA_PROFILE", "1");
+        let before = calls();
+        drop(time(Macro::Cron));
+        assert!(calls() > before);
+        let lines: Vec<String> = report_lines().collect();
+        for which in Macro::ALL {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("  {}: ", which.label()))),
+                "{lines:?}"
+            );
+        }
     }
 }

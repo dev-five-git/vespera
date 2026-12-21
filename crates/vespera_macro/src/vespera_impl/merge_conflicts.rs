@@ -133,18 +133,17 @@ fn gated_child_conflicts(
     metadata
         .cfg_routes
         .iter()
-        .filter(|route| own.clone().claim(&route.method, &route.path, "").is_ok())
+        .filter(|route| own.check(&route.method, &route.path).is_ok())
         .filter_map(|route| {
+            // `check` gives the verdict (and conflict) of a claim without
+            // recording it: no copy of the claims per gated route.
+            let conflict = all.check(&route.method, &route.path).err()?;
             let handler = if route.module_path.is_empty() {
                 route.function_name.clone()
             } else {
                 format!("{}::{}", route.module_path, route.function_name)
             };
             let owner = format!("`{handler}` (`#[cfg]`-gated route)");
-            let conflict = all
-                .clone()
-                .claim(&route.method, &route.path, &owner)
-                .err()?;
             let route_name = format!("{} {}", route.method.to_ascii_uppercase(), route.path);
             let message = format!(
                 "vespera! macro: {} — axum panics when merging overlapping routes; remove one \

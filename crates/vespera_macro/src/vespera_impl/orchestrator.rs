@@ -35,6 +35,7 @@ use super::{
     path_utils::{find_folder_path, find_target_dir},
     route_merge::merge_route_storage_data,
     sidecar_write::{content_addressed, prune_superseded},
+    storage_verdicts::storage_verdicts,
 };
 
 /// Fold the macro-invocation-local schema/route storage into a freshly
@@ -124,7 +125,12 @@ pub fn process_vespera_macro(
     let schema_hash = storage_hash(
         schema_storage,
         route_storage,
-        crate::collector::module_table_hash(&folder_path),
+        storage_verdicts(
+            &cache_path.with_extension("verdicts"),
+            schema_storage,
+            route_storage,
+            &folder_path,
+        ),
     );
     stage("storage_hash");
     let mut merge_specs = MergeSpecCache::new();
@@ -509,7 +515,12 @@ pub fn process_export_app(
     let schema_hash = storage_hash(
         schema_storage,
         route_storage,
-        crate::collector::module_table_hash(&folder_path),
+        storage_verdicts(
+            &cache_path.with_extension("verdicts"),
+            schema_storage,
+            route_storage,
+            &folder_path,
+        ),
     );
     let config_hash = compute_export_config_hash(&app_name, folder_name, prefix);
     stage("scan + hashes");
