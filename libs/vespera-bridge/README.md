@@ -196,6 +196,7 @@ vespera:
       dispatch-timeout: 30s                 # deadline → 504 (default: disabled); see below
       async-max-in-flight: 4096             # dispatchAsync concurrency cap → 503
       max-request-producers: 256            # concurrent bidirectional upload producers (0 = unlimited)
+      streaming-inline-pulls: 3             # inline request-body reads before the upload producer (0 = off; see the caveat)
       direct-stash-max-entries: 4096        # DIRECT overflow stash: responses kept for a fetch
       direct-stash-max-bytes: 268435456     # ... and their bytes (default 4 x the native response cap)
       direct-stash-ttl: 30s                 # ... and how long an unredeemed one is kept
@@ -1258,6 +1259,7 @@ runs. Configuration precedence (first hit wins, then cached):
 | Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 4 | 1 – 1024 |
 | Tokio worker threads | `vespera.runtime.workerThreads` | `VESPERA_RUNTIME_WORKERS` | logical CPUs | 1 – 1024 |
 | Concurrent upload producers (bidirectional streaming; further uploads wait for a slot) | `vespera.streaming.maxRequestProducers` | `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | `0` = unlimited |
+| Inline request-body reads before the upload producer starts (bidirectional streaming) | `vespera.streaming.inlinePulls` | `VESPERA_STREAMING_INLINE_PULLS` | 3 | `0` = off, up to 4096 (clamped with a WARNING); see the caveat below |
 | DIRECT overflow stash: responses kept | `vespera.direct.stash.maxEntries` | `VESPERA_DIRECT_STASH_MAX_ENTRIES` | 4096 | 1 – 2^20 (a value outside the range is clamped with a WARNING) |
 | DIRECT overflow stash: bytes kept | `vespera.direct.stash.maxBytes` | `VESPERA_DIRECT_STASH_MAX_BYTES` | 4 x the native buffered-response cap (1 GiB when unlimited) | >= 1 (clamped with a WARNING) |
 | DIRECT overflow stash: TTL of an unredeemed response | `vespera.direct.stash.ttlMillis` | `VESPERA_DIRECT_STASH_TTL_MS` | 30 000 | 100 – 600 000 (clamped with a WARNING) |
@@ -1268,6 +1270,8 @@ chunk every configured value up to 256 applies unchanged, but `configureStreamin
 runs with 8 slots, silently (no warning).
 
 `maxRequestProducers` is also set by `VesperaBridge.configureMaxRequestProducers(n)` and by the Spring property `vespera.bridge.native.max-request-producers`; the stash ceilings by `vespera.bridge.native.direct-stash-max-entries` / `direct-stash-max-bytes` / `direct-stash-ttl`.
+
+`streaming.inlinePulls` (default `3`) caps how many request-body reads of a bidirectional dispatch run inline on the calling thread before the upload producer takes over. The default covers a body of up to two chunks, so small uploads never start the producer. A higher value applies only to bodies that declare `Content-Length`, and `0` turns the inline path off. It is set by `VesperaBridge.configureStreamingInlinePulls(n)` (before or after `init`; negative = untouched), the system property `vespera.streaming.inlinePulls`, the environment variable `VESPERA_STREAMING_INLINE_PULLS`, or the Spring property `vespera.bridge.native.streaming-inline-pulls`. **Caveat:** an inline read blocks the calling thread inside the body read, so a timer the handler races against a body read (`tokio::time::timeout` around a read, a `select!` against a sleep) cannot fire while the host source blocks. Raise the cap only when handlers do not time their own body reads. A dispatch timeout turns inline reads off.
 
 Whether a non-empty request body without `Content-Type` is given `content-type: application/json` (default `true`) is set the same way: `VesperaBridge.configureDefaultJsonContentType(boolean)` > `-Dvespera.request.defaultJsonContentType=true|false` > `VESPERA_DEFAULT_JSON_CONTENT_TYPE` > `true`; Spring: `vespera.bridge.native.default-json-content-type`. Set it to `false` for browser-facing apps (see *Spring Security*, "`Json<T>` is no CSRF defence here").
 

@@ -856,6 +856,10 @@ final class VesperaDirectBufferPool {
         ResponseLostException(String message) {
             super(message);
         }
+
+        ResponseLostException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     /** Legacy overflow: re-run the dispatch into a grown buffer when permitted. */

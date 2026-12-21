@@ -234,6 +234,19 @@ final class VesperaNativeConfig {
 
     static native boolean configureMaxRequestProducers0(long maxProducers);
 
+    // Cap on inline request-body pulls of a bidirectional dispatch (Rust
+    // vespera_inprocess::set_streaming_inline_pulls, clamped to 0..=4096).
+    // `0` = the inline fast path is off (every pull goes through the producer);
+    // negative = untouched (env VESPERA_STREAMING_INLINE_PULLS / default 3).
+    // An inline pull blocks the driving thread, so a handler's own timer around
+    // a body read cannot fire while the host source blocks (see the Rust docs
+    // of `streaming_inline_pulls`); the cap is opt-in for that reason.
+    static final Knob STREAMING_INLINE_PULLS = new Knob(
+            "streaming.inlinePulls", "vespera.streaming.inlinePulls", -1,
+            v -> configureStreamingInlinePulls0(toInt(v))).range(0, 4096);
+
+    static native boolean configureStreamingInlinePulls0(int pulls);
+
     // Whether a non-empty request body without a Content-Type is given
     // `application/json` (Rust default: yes).  1 = yes, 0 = no, -1 = untouched
     // (env VESPERA_DEFAULT_JSON_CONTENT_TYPE / default applies); the system
@@ -307,6 +320,7 @@ final class VesperaNativeConfig {
         DISPATCH_TIMEOUT_MILLIS,
         ASYNC_MAX_IN_FLIGHT,
         MAX_REQUEST_PRODUCERS,
+        STREAMING_INLINE_PULLS,
         DEFAULT_JSON_CONTENT_TYPE,
         DIRECT_STASH_MAX_ENTRIES,
         DIRECT_STASH_MAX_BYTES,
