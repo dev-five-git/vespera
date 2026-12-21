@@ -127,3 +127,29 @@ fn cfg_attr_cron_twins_each_register_their_job(#[case] attrs: &str) {
         ]
     );
 }
+
+/// L6: an inner `#![cfg(..)]` at the top of a job's body is an attribute of
+/// the fn (for `syn` and for rustc): a statically false one drops the job
+/// like the same gate written outside, and a true one keeps it.
+#[test]
+fn an_inner_cfg_of_the_body_gates_the_job_like_an_outer_one() {
+    let krate = crate_with(&[
+        ("lib.rs", "mod inner;\nmod outer;\n"),
+        (
+            "inner.rs",
+            "#[cron(\"1 * * * * *\")]\npub async fn dead() {\n    #![cfg(any())]\n}\n\
+             #[cron(\"2 * * * * *\")]\npub async fn live() {\n    #![cfg(all())]\n    //! Runs.\n}\n",
+        ),
+        (
+            "outer.rs",
+            "#[cfg(any())]\n#[cron(\"1 * * * * *\")]\npub async fn dead() {}\n\
+             #[cfg(all())]\n#[cron(\"2 * * * * *\")]\npub async fn live() {}\n",
+        ),
+    ]);
+    crate::schema_macro::file_cache::bump_epoch();
+    let src = krate.path().join("src");
+    assert_eq!(
+        summary(&discover(&[], Some(&src), Some(&src.join("lib.rs")))),
+        rows(&[("inner", "live", "2 * * * * *"), ("outer", "live", "2 * * * * *")])
+    );
+}
