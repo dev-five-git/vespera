@@ -19,24 +19,55 @@ use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
         compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, path_fingerprint, read_cache_for, read_fresh_cache,
-        sidecar_matches, storage_hash, write_cache,
+        get_export_cache_path, hash_str, read_cache_for, read_fresh_cache, sidecar_matches,
+        storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
-    docs_gzip::{DocsGzip, load_docs_gzip, write_docs_gzip},
+    docs_gzip::{DocsGzip, bundle_path, load_docs_gzip, write_docs_gzip},
     invocation::invocation_tag,
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
-        PreviousOutputs, compact_spec, ensure_openapi_files_from_cache, generate_openapi,
-        load_validated_sidecar_specs_for, openapi_output_fingerprints, openapi_outputs_intact,
-        write_pretty_sidecar, write_spec_for_embedding,
+        PreviousOutputs, compact_spec, embed_spec_path, ensure_openapi_files_from_cache,
+        generate_openapi, load_validated_sidecar_specs_for, openapi_output_fingerprints,
+        openapi_outputs_intact, pretty_sidecar_path, write_pretty_sidecar,
+        write_spec_for_embedding,
     },
     path_utils::{find_folder_path, find_target_dir},
     route_merge::merge_route_storage_data,
     sidecar_write::{content_addressed, prune_superseded},
+    stamps::{file_stamps, fingerprint_holds, note_fallback, recordable_fingerprint, take_fallbacks},
     storage_verdicts::storage_verdicts,
 };
+
+/// The header a `vespera!` hit re-records once it had to verify a file by its
+/// content (`stamps`): every file the hit verified, by fingerprint or by
+/// content, with the fingerprint that can be trusted now, so the next hit
+/// reads none of them. `pretty` is the pretty spec when the hit read its
+/// sidecar and restored the outputs from it (they are left as recorded
+/// otherwise: nothing compared them).
+fn restamped_header(
+    header: &VesperaCache,
+    scanned: &HashMap<String, u64>,
+    tag: &str,
+    processed: &ProcessedVesperaInput,
+    pretty: Option<&str>,
+) -> VesperaCache {
+    let mut restamped = header.restamped(scanned);
+    if let Some(hash) = header.spec_json_hash {
+        restamped.spec_json_fingerprint = recordable_fingerprint(&embed_spec_path(tag, hash));
+        if let (Some(docs), Some(_)) = (DocsGzip::of(processed), header.docs_gzip_key) {
+            restamped.docs_gzip_fingerprint =
+                recordable_fingerprint(&bundle_path(tag, docs.key(hash)));
+        }
+    }
+    if let (Some(pretty), Some(hash)) = (pretty, header.spec_pretty_hash) {
+        restamped.spec_pretty_fingerprint = recordable_fingerprint(&pretty_sidecar_path(tag, hash));
+        restamped.openapi_file_fingerprints =
+            openapi_output_fingerprints(&processed.openapi_file_names, Some(pretty));
+    }
+    restamped
+}
 
 /// Fold the macro-invocation-local schema/route storage into a freshly
 /// obtained (cached or scanned) `metadata`, then reject duplicate schema
@@ -76,6 +107,7 @@ pub fn process_vespera_macro(
     // Drop rust-analyzer leftovers of renamed / deleted handlers (see
     // `macro_storage::retain_declared`).
     super::profile::start();
+    let _ = take_fallbacks();
     let route_storage = crate::macro_storage::retain_declared(route_storage);
     let route_storage: &[StoredRouteInfo] = &route_storage;
     let profile_start = if crate::env_access::var("VESPERA_PROFILE").is_ok() {
@@ -174,7 +206,7 @@ pub fn process_vespera_macro(
             c.spec_pretty_fingerprint,
             openapi_outputs_intact(&processed.openapi_file_names, &c.openapi_file_fingerprints),
         )?;
-        let recorded = (c.docs_gzip_key, c.docs_gzip_fingerprint);
+        let recorded = (c.docs_gzip_key, c.docs_gzip_fingerprint, c.docs_gzip_hash);
         let gzip = load_docs_gzip(&tag, docs_gzip, c.spec_json_hash, recorded).ok()?;
         Some((specs, gzip))
     });
@@ -202,6 +234,12 @@ pub fn process_vespera_macro(
         // Ensure openapi.json files exist and are up-to-date from cache
         ensure_openapi_files_from_cache(&processed.openapi_file_names, sidecars.pretty.as_deref())?;
         stage("ensure_openapi_files_from_cache");
+        if take_fallbacks() > 0 {
+            let pretty = sidecars.pretty.as_deref();
+            let restamped = restamped_header(&cache.header, &fingerprints, &tag, processed, pretty);
+            cache.text.rewrite(&cache_path, &cache.header, &restamped);
+            stage("restamp_cache");
+        }
 
         let embedded = sidecars.spec_tokens.map(|spec| EmbeddedDocs {
             spec,
@@ -280,9 +318,11 @@ pub fn process_vespera_macro(
         let (spec_tokens, spec_json_fingerprint) =
             embed_spec.map_or((None, None), |spec| (Some(spec.tokens), spec.fingerprint));
         stage("write_spec_for_embedding");
-        let (docs_gzip_key, docs_gzip_fingerprint) = gzip
+        let (docs_gzip_key, docs_gzip_fingerprint, docs_gzip_hash) = gzip
             .as_ref()
-            .map_or((None, None), |gzip| (Some(gzip.key), gzip.fingerprint));
+            .map_or((None, None, None), |gzip| {
+                (Some(gzip.key), gzip.fingerprint, gzip.hash)
+            });
         let embedded = spec_tokens.map(|spec| EmbeddedDocs {
             spec,
             gzip: gzip.map(|gzip| gzip.tokens),
@@ -296,7 +336,7 @@ pub fn process_vespera_macro(
                 cache_format: CACHE_FORMAT,
                 macro_version: macro_version.clone(),
                 macro_dev_fingerprint,
-                file_fingerprints: fingerprints,
+                files: file_stamps(&fingerprints),
                 schema_hash,
                 config_hash,
                 spec_json_hash,
@@ -307,6 +347,7 @@ pub fn process_vespera_macro(
                 include_fingerprint: None,
                 docs_gzip_key,
                 docs_gzip_fingerprint: docs_gzip_key.and(docs_gzip_fingerprint),
+                docs_gzip_hash: docs_gzip_key.and(docs_gzip_hash),
             },
             &cache_metadata,
         );
@@ -456,6 +497,7 @@ pub fn process_export_app(
     // Drop rust-analyzer leftovers of renamed / deleted handlers (see
     // `macro_storage::retain_declared`).
     super::profile::start();
+    let _ = take_fallbacks();
     let route_storage = crate::macro_storage::retain_declared(route_storage);
     let route_storage: &[StoredRouteInfo] = &route_storage;
     let profile_start = if crate::env_access::var("VESPERA_PROFILE").is_ok() {
@@ -539,9 +581,9 @@ pub fn process_export_app(
             && c.spec_json_hash.is_some_and(|hash| {
                 let include = content_addressed(&export_dir, &include_stem, hash);
                 // The copy written with this sidecar, untouched since: no read.
-                c.include_fingerprint
-                    .is_some_and(|fingerprint| path_fingerprint(&include) == Some(fingerprint))
+                fingerprint_holds(&include, c.include_fingerprint)
                     || {
+                        note_fallback();
                         super::profile::bump(super::profile::Counter::FileRead);
                         std::fs::read_to_string(&spec_file)
                             .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
@@ -558,6 +600,15 @@ pub fn process_export_app(
     // duplicated outer pass is removed.
     let (metadata, spec_hash) = if let (true, Some(cache)) = (cache_hit, cached) {
         let hash = cache.spec_json_hash.unwrap_or_default();
+        // A hit verified by content re-records the fingerprints it can trust
+        // now (see `restamped_header`).
+        if take_fallbacks() > 0 {
+            let mut restamped = cache.header.restamped(&fingerprints);
+            restamped.spec_json_fingerprint = recordable_fingerprint(&spec_file);
+            restamped.include_fingerprint =
+                recordable_fingerprint(&content_addressed(&export_dir, &include_stem, hash));
+            cache.text.rewrite(&cache_path, &cache.header, &restamped);
+        }
         (
             finish_export_metadata(cache.metadata, schema_storage, route_storage, prefix)?,
             hash,
@@ -604,7 +655,7 @@ pub fn process_export_app(
                 cache_format: CACHE_FORMAT,
                 macro_version: macro_version.clone(),
                 macro_dev_fingerprint,
-                file_fingerprints: fingerprints,
+                files: file_stamps(&fingerprints),
                 schema_hash,
                 config_hash,
                 spec_json_hash,
@@ -615,6 +666,7 @@ pub fn process_export_app(
                 include_fingerprint,
                 docs_gzip_key: None,
                 docs_gzip_fingerprint: None,
+                docs_gzip_hash: None,
             },
             &cache_metadata,
         );

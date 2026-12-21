@@ -43,6 +43,10 @@ enum Dep {
     /// A value derived from a file, compared instead of the file (early
     /// cut-off, see [`super::derived_cutoff`]).
     Cutoff(Rc<Cutoff>),
+    /// The canonical form [`super::canonicalize_cached`] answered for a path
+    /// (`None`: it has none). No file read tells a retargeted symlink or a
+    /// path that came into being, so the answer is an input of its own.
+    Canonical(Rc<Path>, Option<Rc<Path>>),
 }
 
 /// Run `check` at most once per epoch through `checked` (`(epoch, valid)`),
@@ -95,6 +99,7 @@ impl Dep {
             Self::Dir(path, _) => (1, path, 0, None),
             Self::Group(group) => (2, Path::new(""), Rc::as_ptr(group) as usize, None),
             Self::Cutoff(cutoff) => (3, &cutoff.path, 0, Some(cutoff.type_id)),
+            Self::Canonical(path, _) => (4, path, 0, None),
         }
     }
 }
@@ -132,6 +137,10 @@ impl Deps {
                 Dep::Dir(path, fingerprint) => {
                     Some(PlainDep::Dir(path.to_path_buf(), *fingerprint))
                 }
+                Dep::Canonical(path, canonical) => Some(PlainDep::Canonical(
+                    path.to_path_buf(),
+                    canonical.as_deref().map(Path::to_path_buf),
+                )),
                 Dep::Group(_) | Dep::Cutoff(_) => None,
             })
             .collect()
@@ -154,6 +163,10 @@ impl Deps {
                 record_with(|| dep.clone());
                 valid
             }
+            // Asking again records the answer in the enclosing computation.
+            Dep::Canonical(path, canonical) => {
+                super::canonicalize_cached(path).as_deref() == canonical.as_deref()
+            }
         })
     }
 }
@@ -165,6 +178,8 @@ pub enum PlainDep {
     File(std::path::PathBuf, Option<FileFingerprint>),
     /// A directory's `.rs` listing fingerprint.
     Dir(std::path::PathBuf, u64),
+    /// A path's canonical form (`None`: it has none).
+    Canonical(std::path::PathBuf, Option<std::path::PathBuf>),
 }
 
 /// Whether every input of `deps` still reads the same on this thread. Each is
@@ -174,6 +189,7 @@ pub fn plain_still_valid(deps: &[PlainDep]) -> bool {
     deps.iter().all(|dep| match dep {
         PlainDep::File(path, fingerprint) => super::get_file_fingerprint(path) == *fingerprint,
         PlainDep::Dir(path, fingerprint) => super::dir_fingerprint(path) == *fingerprint,
+        PlainDep::Canonical(path, canonical) => super::canonicalize_cached(path) == *canonical,
     })
 }
 
@@ -207,6 +223,13 @@ pub(super) fn record_file(path: &Path, fingerprint: Option<FileFingerprint>) {
 /// Record a directory listing the cache served (no-op outside [`tracked`]).
 pub(super) fn record_dir(path: &Path, fingerprint: u64) {
     record_with(|| Dep::Dir(Rc::from(path), fingerprint));
+}
+
+/// Record a canonical form the memo served (no-op outside [`tracked`]): a
+/// value served from any cache replays it with its other inputs, so a result
+/// built on a cached value depends on it like one that asked itself.
+pub(super) fn record_canonical(path: &Path, canonical: Option<&Path>) {
+    record_with(|| Dep::Canonical(Rc::from(path), canonical.map(Rc::from)));
 }
 
 /// Record that the enclosing computation read the `type_id` value derived
@@ -319,7 +342,11 @@ impl<K: std::hash::Hash + Eq, T: Clone> TrackedMemo<K, T> {
     }
 
     /// The value of `key` while its inputs are unchanged ([`Tracked::get`]).
-    pub fn get(&mut self, key: &K) -> Option<T> {
+    pub fn get<Q>(&mut self, key: &Q) -> Option<T>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.entries.get_mut(key).and_then(Tracked::get)
     }
 
@@ -471,6 +498,39 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         super::super::bump_epoch();
         assert!(group.still_valid());
+    }
+
+    /// L2: a canonical answer is an input like a file read. A value served
+    /// from a memo (no live `canonicalize` call) replays it into the enclosing
+    /// computation, it travels as plain data, and a path that comes into
+    /// being invalidates what asked about it.
+    #[test]
+    fn canonical_answers_are_inputs_replayed_by_cached_values() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let here = temp.path().to_path_buf();
+        let gone = here.join("gone.rs");
+        super::super::bump_epoch();
+        let mut memo = Tracked::compute(|| {
+            (
+                super::super::canonicalize_cached(&here).is_some(),
+                super::super::canonicalize_cached(&gone).is_some(),
+            )
+        });
+        // Served from the memo: nothing is canonicalized, both answers are
+        // still reported.
+        let (served, outer) = tracked(|| memo.get());
+        assert_eq!(served, Some((true, false)));
+        let plain = outer.plain().expect("plain inputs");
+        assert_eq!(plain.len(), 2);
+        assert!(plain.contains(&PlainDep::Canonical(gone.clone(), None)));
+        assert!(matches!(&plain[0], PlainDep::Canonical(path, Some(_)) if *path == here));
+        assert!(plain_still_valid(&plain));
+
+        std::fs::write(&gone, "").unwrap();
+        super::super::bump_epoch();
+        assert!(!plain_still_valid(&plain));
+        assert!(!outer.still_valid());
+        assert_eq!(memo.get(), None, "the path now has a canonical form");
     }
 
     #[test]

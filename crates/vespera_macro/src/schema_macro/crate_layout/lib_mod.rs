@@ -37,13 +37,13 @@ pub fn lib_declares_mod(lib: &Path, name: &str) -> bool {
     declared
 }
 
-/// [`lib_declares_mod`] computed: the file read directly (the file cache is
-/// borrowed while a module path is being computed) and parsed in full (a
-/// shallow parse would answer differently for a file with a syntax error in a
-/// function body).
+/// [`lib_declares_mod`] computed: the file read through the file cache (an
+/// input of an enclosing tracked computation, like every other read; no
+/// caller holds the cache borrowed, see `lookups::probe_layout`) and parsed in
+/// full (a shallow parse would answer differently for a file with a syntax
+/// error in a function body).
 fn parse_declares_mod(lib: &Path, name: &str) -> bool {
-    std::fs::read_to_string(lib)
-        .ok()
+    file_cache::get_file_content(lib)
         .and_then(|content| {
             file_cache::profile::bump(file_cache::profile::Counter::LayoutParse);
             syn::parse_file(&content).ok()
@@ -94,8 +94,8 @@ mod tests {
         std::fs::write(&lib, "pub mod other;").unwrap();
         assert!(lib_declares_mod(&lib, "main"), "same epoch: memoised");
         assert!(
-            lib_declares_mod(&lib, "other"),
-            "another name reads the file"
+            !lib_declares_mod(&lib, "other"),
+            "same epoch: another name is read off the file as first read"
         );
         file_cache::bump_epoch();
         assert_eq!(lib_declares_mod(&lib, "main"), !sees_edit);

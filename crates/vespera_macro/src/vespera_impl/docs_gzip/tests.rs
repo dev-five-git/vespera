@@ -105,9 +105,10 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     let path = bundle_path("t", written.key);
     assert_eq!(fs::read(&path).unwrap(), docs.bundle(spec));
     assert!(written.tokens.to_string().contains("include_bytes"));
-    let recorded = (Some(written.key), written.fingerprint);
+    assert_eq!(written.fingerprint, None, "just written: not trusted yet");
+    let recorded = (Some(written.key), written.fingerprint, written.hash);
 
-    // A hit: the recomputed key and the fingerprint still match.
+    // A hit: the recomputed key matches and the content hash verifies.
     let loaded = load_docs_gzip("t", Some(docs), Some(7), recorded).unwrap();
     assert_eq!(
         loaded.map(|tokens| tokens.to_string()),
@@ -115,14 +116,34 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     );
     // Nothing to compress: always valid.
     assert!(matches!(
-        load_docs_gzip("t", None, None, (None, None)),
+        load_docs_gzip("t", None, None, (None, None, None)),
         Ok(None)
     ));
     // A different spec, an unrecorded key or no fingerprint: a miss.
     assert!(load_docs_gzip("t", Some(docs), Some(8), recorded).is_err());
     assert!(load_docs_gzip("t", Some(docs), None, recorded).is_err());
-    assert!(load_docs_gzip("t", Some(docs), Some(7), (None, written.fingerprint)).is_err());
-    assert!(load_docs_gzip("t", Some(docs), Some(7), (Some(written.key), None)).is_err());
+    assert!(load_docs_gzip("t", Some(docs), Some(7), (None, None, written.hash)).is_err());
+    assert!(load_docs_gzip("t", Some(docs), Some(7), (Some(written.key), None, None)).is_err());
+    // An aged bundle is trusted by its fingerprint alone, until it is rewritten
+    // with the same length and its mtime restored inside the racy window of the
+    // record: then only the content can tell, and it does.
+    crate::trust::test_support::backdate(&path);
+    let aged = super::super::stamps::recordable_fingerprint(&path);
+    assert!(aged.is_some());
+    assert!(load_docs_gzip("t", Some(docs), Some(7), (Some(written.key), aged, None)).is_ok());
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut tampered = fs::read(&path).unwrap();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    crate::trust::test_support::set_mtime(&path, std::time::SystemTime::now());
+    fs::write(&path, &tampered).unwrap();
+    crate::trust::test_support::set_mtime(&path, modified);
+    assert!(load_docs_gzip("t", Some(docs), Some(7), recorded).is_err());
+    let _mode = test_env::set_var("VESPERA_CACHE_VERIFY", "content");
+    assert!(
+        load_docs_gzip("t", Some(docs), Some(7), (Some(written.key), aged, written.hash)).is_err(),
+        "content mode never trusts the fingerprint"
+    );
+    drop(_mode);
     // A deleted bundle loses its fingerprint: a miss, which rewrites it.
     fs::remove_file(&path).unwrap();
     assert!(load_docs_gzip("t", Some(docs), Some(7), recorded).is_err());
@@ -137,16 +158,19 @@ fn an_intact_recorded_bundle_is_reused() {
     let docs = all();
     let first = write_docs_gzip("t", docs, "{}", 3, &PreviousOutputs::default()).unwrap();
     let path = bundle_path("t", first.key);
+    // Recorded once the bundle is old enough for its metadata to be trusted.
+    crate::trust::test_support::backdate(&path);
     let previous = PreviousOutputs {
         gzip_key: Some(first.key),
-        gzip_fingerprint: first.fingerprint,
+        gzip_fingerprint: super::super::stamps::recordable_fingerprint(&path),
+        gzip_hash: first.hash,
         ..PreviousOutputs::default()
     };
-    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(previous.gzip_fingerprint.is_some());
+    // Removed: a rewrite would be seen (it is not rewritten, only trusted).
     let again = write_docs_gzip("t", docs, "{}", 3, &previous).unwrap();
-    assert_eq!(again.fingerprint, first.fingerprint);
-    assert_eq!(again.key, first.key);
-    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    assert_eq!(again.fingerprint, previous.gzip_fingerprint);
+    assert_eq!((again.key, again.hash), (first.key, first.hash));
 }
 
 #[test]

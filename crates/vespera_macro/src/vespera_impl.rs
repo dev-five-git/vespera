@@ -19,6 +19,7 @@ mod route_merge;
 mod schema_merge;
 mod sidecar_write;
 pub mod stable_hash;
+mod stamps;
 mod storage_verdicts;
 mod tag_gc;
 

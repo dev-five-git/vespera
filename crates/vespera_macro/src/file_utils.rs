@@ -166,11 +166,16 @@ pub fn combine_fingerprint(mtime: u64, len: u64) -> u64 {
 /// silently degrade back to mtime-only in one consumer while the others
 /// guard against timestamp-preserving edits. Costs no syscall: `len()` is
 /// materialised by the same `stat` as the mtime.
+///
+/// On Unix the change time and the inode are folded in as well
+/// ([`crate::trust::change_stamp`]): a rewrite that restores the mtime and
+/// keeps the length (`cp -p`, `rsync -t`, `touch -r`) still changes them.
 // `pub` (not `pub(crate)`) to match the rest of this private module — see
 // `clippy::redundant_pub_crate`; visibility is still crate-internal because
 // `mod file_utils` itself is private.
 pub fn file_fingerprint(meta: &std::fs::Metadata) -> u64 {
     combine_fingerprint(mtime_fingerprint(meta.modified().ok()), meta.len())
+        ^ crate::trust::change_stamp(meta).wrapping_mul(0xA24B_AED4_963E_E407)
 }
 
 /// [`file_fingerprint`] for a directory entry whose metadata lookup may have

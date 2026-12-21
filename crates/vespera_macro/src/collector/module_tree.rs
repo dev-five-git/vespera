@@ -47,15 +47,12 @@ impl ModuleTable {
     /// key and for the collection.
     pub(super) fn shared(folder_path: &Path) -> std::rc::Rc<Self> {
         type Memo =
-            HashMap<PathBuf, crate::schema_macro::file_cache::Tracked<std::rc::Rc<ModuleTable>>>;
+            crate::schema_macro::file_cache::TrackedMemo<PathBuf, std::rc::Rc<ModuleTable>>;
         thread_local! {
-            static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
+            // Swept like every path-keyed cache (`file_cache::sweep`).
+            static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::new());
         }
-        if let Some(table) = MEMO.with(|memo| {
-            memo.borrow_mut()
-                .get_mut(folder_path)
-                .and_then(crate::schema_macro::file_cache::Tracked::get)
-        }) {
+        if let Some(table) = MEMO.with(|memo| memo.borrow_mut().get(folder_path)) {
             return table;
         }
         let entry = crate::schema_macro::file_cache::Tracked::compute(|| {

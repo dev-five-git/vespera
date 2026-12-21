@@ -151,7 +151,7 @@ fn bad_cache_files_and_missing_files() {
     fs::write(&cache, "not json").unwrap();
     assert_eq!(expand(&krate, None), (vec![job("jobs", "tick")], 2));
     let text = fs::read_to_string(&cache).unwrap();
-    fs::write(&cache, text.replacen("\"format\":1", "\"format\":0", 1)).unwrap();
+    fs::write(&cache, text.replacen("\"format\":2", "\"format\":0", 1)).unwrap();
     assert_eq!(expand(&krate, None).1, 2);
 
     let src = krate.path().join("src");

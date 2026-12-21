@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use vespera_core::schema::SecuritySchemeType;
 
 use super::*;
+use crate::vespera_impl::stamps::path_fingerprint;
 
 fn base_processed() -> ProcessedVesperaInput {
     ProcessedVesperaInput {
@@ -264,7 +265,7 @@ fn fresh_cache() -> VesperaCache {
         cache_format: CACHE_FORMAT,
         macro_version: "9.9.9".to_string(),
         macro_dev_fingerprint: 11,
-        file_fingerprints: HashMap::from([("routes/users.rs".to_string(), 22u64)]),
+        files: HashMap::from([("routes/users.rs".to_string(), (Some(22u64), 99u64))]),
         schema_hash: 33,
         config_hash: 44,
         spec_json_hash: None,
@@ -275,7 +276,13 @@ fn fresh_cache() -> VesperaCache {
         include_fingerprint: None,
         docs_gzip_key: None,
         docs_gzip_fingerprint: None,
+        docs_gzip_hash: None,
     }
+}
+
+/// The scan [`fresh_cache`] was recorded for.
+fn scanned() -> HashMap<String, u64> {
+    HashMap::from([("routes/users.rs".to_string(), 22u64)])
 }
 
 /// A written cache reads back fresh with its metadata; a stale header, a
@@ -285,7 +292,7 @@ fn fresh_cache() -> VesperaCache {
 fn fresh_cache_reads_metadata_only_when_fresh() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("routes.cache");
-    let fingerprints = fresh_cache().file_fingerprints;
+    let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
     let mut metadata = CollectedMetadata::new();
     metadata.routes.push(
@@ -345,13 +352,13 @@ fn fresh_key(fingerprints: &HashMap<String, u64>) -> CacheKey<'_> {
 #[case::macro_version(|c: &mut VesperaCache| c.macro_version = "9.9.10".to_string())]
 #[case::macro_dev_fingerprint(|c: &mut VesperaCache| c.macro_dev_fingerprint = 12)]
 #[case::file_fingerprints(|c: &mut VesperaCache| {
-    c.file_fingerprints
-        .insert("routes/users.rs".to_string(), 23);
+    c.files
+        .insert("routes/users.rs".to_string(), (Some(23), 99));
 })]
 #[case::schema_hash(|c: &mut VesperaCache| c.schema_hash = 34)]
 #[case::config_hash(|c: &mut VesperaCache| c.config_hash = 45)]
 fn is_fresh_flips_on_each_invalidation_input(#[case] mutate: fn(&mut VesperaCache)) {
-    let fingerprints = fresh_cache().file_fingerprints;
+    let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
 
     let cache = fresh_cache();
@@ -367,17 +374,17 @@ fn is_fresh_flips_on_each_invalidation_input(#[case] mutate: fn(&mut VesperaCach
 
 #[test]
 fn is_fresh_detects_added_and_removed_route_files() {
-    let fingerprints = fresh_cache().file_fingerprints;
+    let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
 
     let mut extra_file = fresh_cache();
     extra_file
-        .file_fingerprints
-        .insert("routes/posts.rs".to_string(), 55);
+        .files
+        .insert("routes/posts.rs".to_string(), (Some(55), 99));
     assert!(!extra_file.is_fresh(&key));
 
     let mut no_files = fresh_cache();
-    no_files.file_fingerprints.clear();
+    no_files.files.clear();
     assert!(!no_files.is_fresh(&key));
 }
 

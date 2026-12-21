@@ -26,15 +26,19 @@ use super::{DirEntry, FILE_CACHE, FileFingerprint};
 pub struct Snapshot {
     epoch: u64,
     sources_stable: bool,
+    read_floor: std::time::SystemTime,
     manifest_dir: Option<String>,
     fingerprints: Vec<(PathBuf, Option<FileFingerprint>)>,
     contents: Vec<(PathBuf, FileFingerprint, Arc<String>)>,
     missing: Vec<PathBuf>,
     lists: Vec<(PathBuf, u64, Arc<[PathBuf]>)>,
+    /// The canonical forms asked this epoch (`derived::canonical_snapshot`).
+    canonical: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
 /// Snapshot this thread's file data validated in the current epoch.
 pub fn snapshot() -> Arc<Snapshot> {
+    let canonical = super::derived::canonical_snapshot();
     FILE_CACHE.with(|cache| {
         let cache = cache.borrow();
         let (epoch, stable) = (cache.epoch, cache.sources_stable);
@@ -76,22 +80,26 @@ pub fn snapshot() -> Arc<Snapshot> {
         Arc::new(Snapshot {
             epoch,
             sources_stable: stable,
+            read_floor: cache.read_floor,
             manifest_dir,
             fingerprints,
             contents,
             missing,
             lists,
+            canonical,
         })
     })
 }
 
 /// Seed this (worker) thread's file cache with `snapshot`, in its epoch.
 pub fn install(snapshot: &Snapshot) {
+    super::derived::install_canonical(snapshot.epoch, &snapshot.canonical);
     FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let epoch = snapshot.epoch;
         cache.epoch = epoch;
         cache.sources_stable = snapshot.sources_stable;
+        cache.read_floor = snapshot.read_floor;
         if let Some(dir) = &snapshot.manifest_dir {
             cache.manifest_dir = Some(dir.clone());
             cache.manifest_dir_epoch = epoch;
@@ -146,6 +154,8 @@ mod tests {
         let content = get_file_content(&read).unwrap();
         assert!(get_file_content(&missing).is_none());
         let listed = list_rs_files(temp.path());
+        let canonical = super::super::canonicalize_cached(&missing);
+        let floor = super::super::read_floor();
         assert!(get_manifest_dir().is_some());
         let snapshot = snapshot();
         let test_env = crate::env_access::test_env::snapshot();
@@ -160,6 +170,11 @@ mod tests {
                     assert!(get_file_content(&missing).is_none());
                     assert!(Arc::ptr_eq(&list_rs_files(temp.path()), &listed));
                     assert_eq!(get_manifest_dir().as_deref(), temp.path().to_str());
+                    assert_eq!(super::super::read_floor(), floor);
+                    std::fs::write(&missing, "").unwrap();
+                    // Served from the snapshot: the file system is not asked.
+                    assert_eq!(super::super::canonicalize_cached(&missing), canonical);
+                    std::fs::remove_file(&missing).unwrap();
                     assert_eq!((metadata_call_count(), read_attempt_count()), (0, 0));
                     assert!(get_file_content(&unread).is_some());
                     // Listing it read no fingerprint: the stat and the read are new.

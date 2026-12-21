@@ -71,6 +71,7 @@ mod schema_assertions;
 mod schema_impl;
 mod schema_macro;
 mod security;
+mod trust;
 mod vespera_impl;
 
 use proc_macro::TokenStream;

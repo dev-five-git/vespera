@@ -254,7 +254,7 @@ fn compiler_root_layout(call_site: &Path) -> Option<CrateLayout> {
     let root = crate::env_access::compiler_args()
         .iter()
         .map(PathBuf::from)
-        .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && arg.is_file())?;
+        .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && file_cache::is_file(arg))?;
     let module_dir = root.parent()?.to_path_buf();
     relative_to(call_site, &module_dir)?;
     Some(CrateLayout {
@@ -302,7 +302,7 @@ fn root_file_named(dir: &Path, names: impl Iterator<Item = String>) -> Option<Pa
                 dir.join(name).join("main.rs"),
             ]
         })
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| file_cache::is_file(candidate))
 }
 
 /// The layout of a custom target whose root file is `root`, modules in the

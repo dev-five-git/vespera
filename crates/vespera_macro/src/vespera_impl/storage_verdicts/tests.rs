@@ -36,9 +36,32 @@ fn new_crate() -> Crate {
 }
 
 impl Crate {
+    /// The verdicts as a later rustc process computes them: on a fresh thread
+    /// (no file read of an earlier one is cached), with the caller's
+    /// environment overrides.
     fn verdicts(&self) -> u64 {
-        bump_epoch();
-        storage_verdicts(&self.record, &HashMap::new(), &self.routes, &self.folder)
+        self.verdicts_and_reads().0
+    }
+
+    /// [`Self::verdicts`] with the number of files that process read.
+    fn verdicts_and_reads(&self) -> (u64, usize) {
+        let env = crate::env_access::test_env::snapshot();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::env_access::test_env::install(env);
+                    bump_epoch();
+                    let value = storage_verdicts(
+                        &self.record,
+                        &HashMap::new(),
+                        &self.routes,
+                        &self.folder,
+                    );
+                    (value, file_cache::read_attempt_count())
+                })
+                .join()
+                .unwrap()
+        })
     }
 
     /// Rewrite one field of the stored record.
@@ -90,13 +113,19 @@ fn the_record_is_reused_until_an_input_or_the_key_changes() {
     krate.verdicts();
     let mut record: serde_json::Value =
         serde_json::from_slice(&fs::read(&krate.record).unwrap()).unwrap();
-    record["files"][0][1] = serde_json::json!([0, 2_000_000_000u32, 0]);
+    let file = record["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|file| !file[1].is_null())
+        .expect("a file that exists");
+    record["files"][file][1] = serde_json::json!([[0, 2_000_000_000u32, 0, 0, true], null]);
     record["value"] = 42.into();
     fs::write(&krate.record, record.to_string()).unwrap();
     assert_eq!(
         krate.verdicts(),
         computed,
-        "a corrupt fingerprint: recomputed"
+        "a corrupt fingerprint and no content hash: recomputed"
     );
 
     let mut record: serde_json::Value =
@@ -151,10 +180,170 @@ fn the_key_covers_the_feature_set() {
     assert_ne!(key(), without);
 }
 
-/// A listing input is recorded with its fingerprint.
+/// A listing input is recorded with its fingerprint; a file that can be
+/// recorded neither by metadata nor by content leaves no record.
 #[test]
 fn listings_are_recorded() {
-    let record = record_of(1, 2, &[PlainDep::Dir(PathBuf::from("src"), 7)], Vec::new()).unwrap();
+    let record = record_of(1, 2, &[PlainDep::Dir(PathBuf::from("src"), 7)]).unwrap();
     assert_eq!(record.dirs, [(PathBuf::from("src"), 7)]);
     assert_eq!(record.files.len(), 0);
+
+    // A directory read as a file: racy by its own (fresh) mtime if it were a
+    // file, and nothing to hash. Its fingerprint holds no time, so it is
+    // recorded; a racy file that cannot be read is not.
+    let temp = tempfile::TempDir::new().unwrap();
+    bump_epoch();
+    let dir = file_cache::get_file_fingerprint(temp.path()).unwrap();
+    let deps = [PlainDep::File(temp.path().to_path_buf(), Some(dir))];
+    let record = record_of(1, 2, &deps).unwrap();
+    assert!(matches!(&record.files[0].1, Some((Some(_), None))));
+    let gone = temp.path().join("gone.rs");
+    fs::write(&gone, "x").unwrap();
+    let racy = file_cache::get_file_fingerprint(&gone).unwrap();
+    fs::remove_file(&gone).unwrap();
+    assert!(record_of(1, 2, &[PlainDep::File(gone, Some(racy))]).is_none());
+}
+
+/// Every file of the crate, dated an hour back (its metadata is then trusted
+/// by a record written now).
+fn backdate_all(krate: &Crate) {
+    let src = krate.folder.parent().unwrap();
+    for file in [src.join("lib.rs"), krate.folder.join("mod.rs"), krate.users.clone()] {
+        crate::trust::test_support::backdate(&file);
+    }
+}
+
+/// The stamp the stored record keeps for the route file.
+fn users_stamp(krate: &Crate) -> FileStamp {
+    let stored: Record = serde_json::from_slice(&fs::read(&krate.record).unwrap()).unwrap();
+    let (_, stamp) = stored
+        .files
+        .into_iter()
+        .find(|(path, _)| *path == krate.users)
+        .unwrap();
+    stamp.unwrap()
+}
+
+/// M1, racy window: a file modified right before the record was written is
+/// recorded without a fingerprint, so rewriting it with the same length and
+/// restoring its mtime — a stat that reads exactly as before — is still seen.
+#[test]
+fn a_same_length_rewrite_inside_the_racy_window_recomputes() {
+    let krate = new_crate();
+    let _manifest = crate::env_access::test_env::set_var(
+        "CARGO_MANIFEST_DIR",
+        krate.folder.parent().unwrap().parent().unwrap(),
+    );
+    let computed = krate.verdicts();
+    assert_eq!(users_stamp(&krate).0, None, "racy: no trusted fingerprint");
+    krate.plant("value", 42.into());
+    assert_eq!(krate.verdicts(), 42, "unchanged content: verified by hash");
+
+    let modified = fs::metadata(&krate.users).unwrap().modified().unwrap();
+    fs::write(&krate.users, "pub async fn LIST() {}\n").unwrap();
+    crate::trust::test_support::set_mtime(&krate.users, modified);
+    assert_eq!(krate.verdicts(), computed, "same stat, other content");
+}
+
+/// M1, outside the window: an aged file is trusted by its metadata (the hit
+/// reads nothing). A pure metadata change is verified by content and the
+/// record restamped, not recomputed. A same-length rewrite with the mtime
+/// restored is seen through the change time where the platform has one
+/// (Unix), and everywhere under `VESPERA_CACHE_VERIFY=content`.
+#[test]
+fn aged_files_are_trusted_by_metadata_and_verified_by_content_when_it_changes() {
+    let krate = new_crate();
+    let _manifest = crate::env_access::test_env::set_var(
+        "CARGO_MANIFEST_DIR",
+        krate.folder.parent().unwrap().parent().unwrap(),
+    );
+    backdate_all(&krate);
+    let computed = krate.verdicts();
+    let stamp = users_stamp(&krate);
+    assert!(stamp.0.is_some(), "aged: trusted fingerprint");
+    krate.plant("value", 42.into());
+    assert_eq!(krate.verdicts_and_reads(), (42, 0), "a stat-only hit");
+
+    // Touched: another mtime, the same content.
+    let aged = fs::metadata(&krate.users).unwrap().modified().unwrap();
+    let touched = aged - std::time::Duration::from_secs(60);
+    crate::trust::test_support::set_mtime(&krate.users, touched);
+    assert_eq!(krate.verdicts(), 42, "verified by content, not recomputed");
+    let restamped = users_stamp(&krate);
+    assert_ne!(restamped.0, stamp.0, "the record holds the new fingerprint");
+    assert_eq!(restamped.1, stamp.1);
+    assert_eq!(krate.verdicts_and_reads(), (42, 0), "stat-only again");
+
+    // Rewritten with the same length, the mtime restored.
+    fs::write(&krate.users, "pub async fn LIST() {}\n").unwrap();
+    crate::trust::test_support::set_mtime(&krate.users, touched);
+    assert_eq!(
+        krate.verdicts() == computed,
+        cfg!(unix),
+        "the change time tells where the platform exposes it"
+    );
+    let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
+    assert_eq!(krate.verdicts(), computed, "content mode reads every file");
+    assert_eq!(users_stamp(&krate).0, None, "and trusts no fingerprint");
+    krate.plant("value", 42.into());
+    assert_eq!(krate.verdicts(), 42, "unchanged content");
+}
+
+/// L2: a record built on a value an earlier computation of the process left
+/// in a `Tracked` memo (the path-declaration walk) lists the canonical answers
+/// that value depends on, not only the ones asked while it was written.
+#[test]
+fn a_record_built_on_a_cached_walk_keeps_its_canonical_answers() {
+    let krate = new_crate();
+    let _manifest = crate::env_access::test_env::set_var(
+        "CARGO_MANIFEST_DIR",
+        krate.folder.parent().unwrap().parent().unwrap(),
+    );
+    let read = || -> Record { serde_json::from_slice(&fs::read(&krate.record).unwrap()).unwrap() };
+    bump_epoch();
+    let compute =
+        || storage_verdicts(&krate.record, &HashMap::new(), &krate.routes, &krate.folder);
+    let computed = compute();
+    let first = read();
+    assert!(!first.canonical.is_empty());
+    // Same epoch: every memo of the first computation is served as is.
+    fs::remove_file(&krate.record).unwrap();
+    assert_eq!(compute(), computed);
+    assert_eq!(read().canonical, first.canonical);
+    assert_eq!(read().files.len(), first.files.len());
+}
+
+/// L1: two builds writing the record at once never leave a file that parses
+/// as neither (a plain write of two different lengths can interleave).
+#[test]
+fn concurrent_writers_never_tear_the_record() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("vespera").join("app.verdicts");
+    let record = |value: u64, files: usize| Record {
+        format: FORMAT,
+        key: 1,
+        value,
+        files: (0..files)
+            .map(|n| (PathBuf::from(format!("src/routes/file{n}.rs")), None))
+            .collect(),
+        dirs: Vec::new(),
+        canonical: Vec::new(),
+    };
+    let (small, large) = (record(1, 1), record(2, 2_000));
+    write_record(&path, &small);
+    std::thread::scope(|scope| {
+        for record in [&small, &large] {
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    write_record(&path, record);
+                }
+            });
+        }
+        for _ in 0..200 {
+            if let Ok(bytes) = fs::read(&path) {
+                let read: Record = serde_json::from_slice(&bytes).expect("a whole record");
+                assert!(read.files.len() == 1 || read.files.len() == 2_000);
+            }
+        }
+    });
 }

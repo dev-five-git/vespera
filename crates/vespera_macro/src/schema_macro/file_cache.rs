@@ -84,11 +84,13 @@ mod lookups;
 pub use derived::derived_computes;
 pub use derived::derived_cutoff;
 pub use derived::{
-    ForceHold, canonicalize_cached, derived, force_fallback, with_canonical_log,
-    with_fallback_parse,
+    ForceHold, canonicalize_cached, derived, force_fallback, with_fallback_parse,
 };
 /// Line-accurate per-file data, all from one fallback parse.
 mod facets;
+/// The metadata fingerprint the caches compare.
+mod fingerprint;
+pub use fingerprint::{FileFingerprint, Parts, content_hash, is_file, read_floor};
 /// Process-global profiling counters (`VESPERA_PROFILE=1`).
 pub mod profile;
 /// A file parse that skips the bodies of top-level functions.
@@ -108,42 +110,6 @@ pub use lookups::{
 };
 pub use shared::Shared;
 pub use tracked::{PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
-
-/// Combined per-file fingerprint: modification time **and** byte length,
-/// both read from a single `fs::metadata` call.
-///
-/// Pairing length with mtime catches a **timestamp-preserving edit that
-/// changes the file size** — a `git checkout`, a `cp -p`, or a build-cache
-/// restore that resets mtime — which a bare-`SystemTime` cache silently
-/// served stale. This matches the route-folder cache's mtime+size
-/// fingerprint, so every file cache in this module now shares the same
-/// (stronger) invalidation. A same-mtime *and* same-size edit remains
-/// undetectable — a fundamental mtime-cache limitation, not introduced here.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FileFingerprint {
-    mtime: SystemTime,
-    len: u64,
-}
-
-impl FileFingerprint {
-    /// The fingerprint as plain numbers, for a record kept on disk: the mtime
-    /// since the Unix epoch (seconds, nanoseconds) and the length. `None` for
-    /// an mtime before the epoch.
-    pub fn to_parts(self) -> Option<(u64, u32, u64)> {
-        let since = self.mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some((since.as_secs(), since.subsec_nanos(), self.len))
-    }
-
-    /// The fingerprint [`Self::to_parts`] gave `parts` for; `None` for parts
-    /// it never gives (a corrupt record).
-    pub fn from_parts((secs, nanos, len): (u64, u32, u64)) -> Option<Self> {
-        let since = (nanos < 1_000_000_000).then(|| std::time::Duration::new(secs, nanos))?;
-        Some(Self {
-            mtime: std::time::UNIX_EPOCH.checked_add(since)?,
-            len,
-        })
-    }
-}
 
 /// Cached directory walk for a single `src_dir`.
 ///
@@ -266,6 +232,12 @@ struct FileCache {
     /// Set by [`bump_epoch`] (see [`sources_stable`]): a fingerprint / file
     /// list validated in an earlier epoch is still valid.
     sources_stable: bool,
+    /// No file read still served on this thread is older than this: the
+    /// current epoch began then, or the thread's first one when the sources
+    /// are stable (a fingerprint and its content are then kept for the whole
+    /// process). The racy-timestamp floor of every record written from them
+    /// (see [`read_floor`]).
+    read_floor: SystemTime,
 }
 
 thread_local! {
@@ -290,6 +262,7 @@ thread_local! {
         epoch: 0,
         mtime_epoch_cache: HashMap::with_capacity(32),
         sources_stable: false,
+        read_floor: SystemTime::now(),
     });
 }
 
@@ -310,6 +283,9 @@ pub fn bump_epoch() {
         let mut cache = cache.borrow_mut();
         cache.epoch = cache.epoch.wrapping_add(1);
         cache.sources_stable = stable;
+        if !stable {
+            cache.read_floor = SystemTime::now();
+        }
         // Readable only within their epoch (a cycle check reads other
         // models from disk): dropped here, not kept forever.
         cache.circular_analysis.clear();
@@ -413,14 +389,9 @@ fn lookup_fingerprint(cache: &mut FileCache, path: &Path) -> Option<FileFingerpr
     #[cfg(test)]
     METADATA_CALL_COUNT.with(|c| c.set(c.get() + 1));
     profile::bump(profile::Counter::Stat);
-    let fingerprint = std::fs::metadata(path).ok().and_then(|m| {
-        // `len()` is already materialised in the same `Metadata`, so pairing
-        // it with mtime is free — no second syscall.
-        m.modified().ok().map(|mtime| FileFingerprint {
-            mtime,
-            len: m.len(),
-        })
-    });
+    let fingerprint = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| FileFingerprint::of(&meta));
     cache
         .mtime_epoch_cache
         .insert(path.to_path_buf(), (current_epoch, fingerprint));
@@ -869,19 +840,10 @@ fn retained_line(cache: &FileCache) -> String {
 pub fn inject_struct_definition_for_test(path: &std::path::Path, name: &str, definition: &str) {
     FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let fingerprint = std::fs::metadata(path).ok().map_or(
-            FileFingerprint {
-                mtime: std::time::SystemTime::UNIX_EPOCH,
-                len: 0,
-            },
-            |m| FileFingerprint {
-                mtime: m
-                    .modified()
-                    .ok()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                len: m.len(),
-            },
-        );
+        let fingerprint = std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| FileFingerprint::of(&meta))
+            .unwrap_or(FileFingerprint::stale_for_test(0));
         let entry = cache
             .struct_definitions
             .entry(path.to_path_buf())
@@ -907,32 +869,3 @@ pub fn fk_lookup_contains(schema_path: &str, via_rel: &str) -> bool {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-mod coverage_tests {
-    use super::*;
-
-    #[test]
-    fn readable_file_populates_content_and_all_struct_definition_caches() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let path = temp.path().join("models.rs");
-        std::fs::write(
-            &path,
-            "pub struct Alpha { pub id: i32 } pub struct Beta { pub name: String }",
-        )
-        .unwrap();
-        bump_epoch();
-
-        let alpha = get_struct_definition(std::hint::black_box(&path), "Alpha")
-            .expect("Alpha must be extracted from the readable file");
-        let beta = get_struct_definition(&path, "Beta")
-            .expect("Beta must be extracted by the same full-file parse");
-
-        assert!(alpha.contains("id : i32"));
-        assert!(beta.contains("name : String"));
-        FILE_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            assert_eq!(cache.struct_definitions[&path].1.len(), 2);
-            assert!(cache.file_contents[&path].1.contains("struct Alpha"));
-        });
-    }
-}
