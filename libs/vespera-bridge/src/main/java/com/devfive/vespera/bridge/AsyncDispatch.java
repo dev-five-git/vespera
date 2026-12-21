@@ -44,12 +44,14 @@ final class AsyncDispatch {
 
     /**
      * The future of {@link #dispatch(byte[])}: once linked to its native task
-     * token, an exceptional completion through {@link #cancel} or
-     * {@link #completeExceptionally} (which {@code orTimeout} uses) aborts the
-     * task. {@link #obtrudeException} does not: it forcibly overwrites the
-     * outcome without that hook (as it bypasses dependents' ordering), so a
-     * caller that obtrudes must cancel the dispatch some other way. Dependent
-     * stages are plain {@link CompletableFuture}s.
+     * token, an exceptional completion through {@link #cancel},
+     * {@link #completeExceptionally} (which {@code orTimeout} uses) or
+     * {@link #obtrudeException} aborts the task. An obtruded exception aborts
+     * it even when the future had already completed: the cancel of a finished
+     * task (an unknown token) is a no-op natively. {@link #obtrudeValue} does
+     * not cancel: like a {@code complete(value)} from outside, it only hides a
+     * result that still arrives. Dependent stages are plain
+     * {@link CompletableFuture}s.
      */
     static final class CancellingFuture extends CompletableFuture<byte[]> {
         private final LongPredicate canceller;
@@ -89,6 +91,13 @@ final class AsyncDispatch {
                 cancelTask();
             }
             return transitioned;
+        }
+
+        /** Forced failure: no transition to report, so the task is always cancelled. */
+        @Override
+        public void obtrudeException(Throwable ex) {
+            super.obtrudeException(ex);
+            cancelTask();
         }
 
         private void cancelTask() {

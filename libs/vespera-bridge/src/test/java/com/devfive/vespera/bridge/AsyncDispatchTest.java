@@ -84,6 +84,38 @@ class AsyncDispatchTest {
         assertEquals(List.of(TOKEN), cancelled);
     }
 
+    /** {@code obtrudeException} is an exceptional completion too: the bridge's own future cancels its task. */
+    @Test
+    void obtrudingAnExceptionCancelsTheNativeTask() {
+        AsyncDispatch.CancellingFuture pending = new AsyncDispatch.CancellingFuture(canceller);
+        pending.link(TOKEN);
+        pending.obtrudeException(new IllegalStateException("forced"));
+        assertEquals(List.of(TOKEN), cancelled);
+        assertTrue(pending.isCompletedExceptionally());
+
+        // Before the link (between the native spawn and link()): cancelled on link.
+        AsyncDispatch.CancellingFuture early = new AsyncDispatch.CancellingFuture(canceller);
+        early.obtrudeException(new IllegalStateException("forced early"));
+        assertEquals(List.of(TOKEN), cancelled, "no token yet");
+        early.link(TOKEN + 1);
+        assertEquals(List.of(TOKEN, TOKEN + 1), cancelled);
+
+        // Nothing spawned (token 0), or a value obtruded: no cancel.
+        AsyncDispatch.CancellingFuture unspawned = new AsyncDispatch.CancellingFuture(canceller);
+        unspawned.link(0);
+        unspawned.obtrudeException(new IllegalStateException("x"));
+        AsyncDispatch.CancellingFuture value = new AsyncDispatch.CancellingFuture(canceller);
+        value.link(TOKEN + 2);
+        value.obtrudeValue(new byte[0]);
+        assertEquals(List.of(TOKEN, TOKEN + 1), cancelled);
+
+        // A caller-supplied future is linked by a dependent stage, which obtrudeException fires.
+        CompletableFuture<byte[]> callers = new CompletableFuture<>();
+        AsyncDispatch.linkCancellation(callers, TOKEN + 3, canceller);
+        callers.obtrudeException(new IllegalStateException("y"));
+        assertEquals(List.of(TOKEN, TOKEN + 1, TOKEN + 3), cancelled);
+    }
+
     @Test
     void withoutTheNativeLibraryTheSymbolsAreMissing() {
         assertThrows(UnsatisfiedLinkError.class,
