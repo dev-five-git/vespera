@@ -16,8 +16,10 @@ name: JNI Bench Gate
 # target dir per side — then run 5 INTERLEAVED rounds (base,head / head,base /
 # ...), one fresh JVM per side per round. scripts/jni-bench-compare.ts pairs
 # round i of both sides (c_i = head_i / base_i - 1) and FAILS a mode when
-# median(c_i) > +30% AND every c_i > +20% — the exact rule of bench.yml, so a
+# median(c_i) > +10% AND every c_i > +5% — the exact rule of bench.yml, so a
 # single noisy round cannot trip the gate while a real slowdown still does.
+# Byte-identical cdylibs (one path remap + SOURCE_DATE_EPOCH for both builds)
+# with an unchanged libs/vespera-bridge are not timed at all.
 # The markdown table lands in the job summary.
 #
 # The nightly jni-bench.yml keeps recording the broader *BenchTest suite

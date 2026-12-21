@@ -13,17 +13,23 @@
 # measurements are seconds apart and see the same machine conditions, so the
 # PAIRED per-round change  c_i = head_mean_i / base_mean_i - 1  cancels drift.
 #
-# Decision per benchmark (the same thresholds as before, now on paired data):
-#   FAIL  iff  median(c_i) > REGRESS_MEAN (+30%)   -- the "mean change" estimate
-#         AND  min(c_i)    > REGRESS_LOWER (+20%)  -- the confidence lower bound
+# Decision per benchmark, on the paired data:
+#   FAIL  iff  median(c_i) > REGRESS_MEAN (+10%)   -- the "mean change" estimate
+#         AND  min(c_i)    > REGRESS_LOWER (+5%)   -- the confidence lower bound
 # min of N paired samples is the distribution-free lower confidence limit of
 # the median (one-sided sign test: 1 - 1/2^N, i.e. 96.875% for N=5): a
-# regression must show up in EVERY round, so one noisy round can no longer trip
-# the gate, while
-# a real >30% slowdown (present in every round) still does.
+# regression must show up in EVERY round, so one noisy round cannot trip the
+# gate. The limits were +30% / +20% until a +22.5% slowdown present in every
+# round (min +14.9%) passed. Over 61 gate runs (2026-12, 1098 paired benches)
+# the closest calls were median +5.8% with min +5.3% and median +17.2% with
+# min +0.5%; the only run past +10% / +5% was PR #900, whose .text matched its
+# base (a .rodata-only difference, like the C __TIME__ string that
+# SOURCE_DATE_EPOCH below now normalises).
+# Keep the defaults in sync with DEFAULT_THRESHOLDS in
+# scripts/jni-bench-compare.ts.
 #
-# Env: ROUNDS (5) WARMUP_SECS (1) MEASURE_SECS (2) REGRESS_MEAN (0.30)
-#      REGRESS_LOWER (0.20) WORK_DIR (mktemp)
+# Env: ROUNDS (5) WARMUP_SECS (1) MEASURE_SECS (2) REGRESS_MEAN (0.10)
+#      REGRESS_LOWER (0.05) WORK_DIR (mktemp)
 # Needs: git, cargo, jq, awk, sort. Exit 1 when any benchmark regresses, and
 # also when NO benchmark could be compared (a filter that matches nothing, a
 # renamed group, criterion output that did not parse): a gate that measured
@@ -32,7 +38,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-  sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 fi
 base_rev=$1
@@ -40,13 +46,13 @@ filter=${2:-${BENCH_FILTER:-}}
 rounds=${ROUNDS:-5}
 warmup=${WARMUP_SECS:-1}
 measure=${MEASURE_SECS:-2}
-limit_mean=${REGRESS_MEAN:-0.30}
-limit_lower=${REGRESS_LOWER:-0.20}
+limit_mean=${REGRESS_MEAN:-0.10}
+limit_lower=${REGRESS_LOWER:-0.05}
 # awk reads `30%` as 30 (= +3000%) and `abc` as 0: reject anything that is
 # not a plain non-negative fraction instead of gating on a nonsense limit.
 for limit in "$limit_mean" "$limit_lower"; do
   if ! [[ $limit =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-    echo "::error::REGRESS_MEAN / REGRESS_LOWER must be non-negative numbers (fractions, e.g. 0.30), got '$limit'" >&2
+    echo "::error::REGRESS_MEAN / REGRESS_LOWER must be non-negative numbers (fractions, e.g. 0.10), got '$limit'" >&2
     exit 2
   fi
 done
@@ -79,6 +85,52 @@ git -C "$repo" worktree add --detach "$base_tree" "$base_rev" >/dev/null
 # unsafe: cargo keys workspace members relative to the workspace root, so both
 # trees map to one fingerprint and the second build is judged "fresh" by mtime
 # -- silently benchmarking the same binary on both sides.
+#
+# Both builds see ONE set of rustc flags: the ambient ones plus a path remap
+# that maps either source tree and either target dir to the same virtual path,
+# so an absolute checkout / OUT_DIR path compiled into the binary (panic
+# locations of build-script-generated code, `env!` paths) would read the same
+# on both sides (none did in 2026-12; the remap keeps a future one from
+# silently disabling `same_code`, as the base tree and the checkout paths
+# differ in length). The flag list is identical for both builds, so cargo's
+# per-crate metadata hash stays equal between them. Twin of
+# `remap_rustflags` in scripts/jni-bench-interleaved.sh.
+native_path() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) cygpath -w "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+remap_rustflags() { # <tree-a> <tree-b> <target-a> <target-b>
+  local sep=$'\x1f' flags words from to
+  # cargo's own precedence: CARGO_ENCODED_RUSTFLAGS (0x1f-separated) over
+  # RUSTFLAGS (whitespace-separated).
+  if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    flags=$CARGO_ENCODED_RUSTFLAGS
+  else
+    read -r -a words <<<"${RUSTFLAGS:-}"
+    flags=$(IFS=$sep; printf '%s' "${words[*]:-}")
+  fi
+  # Later mappings win in rustc, so the target dirs (possibly inside a tree)
+  # come last.
+  for from in "$1" "$2" "$3" "$4"; do
+    if [ "$from" = "$1" ] || [ "$from" = "$2" ]; then to=/vespera-bench/src
+    else to=/vespera-bench/target; fi
+    flags+="${flags:+$sep}--remap-path-prefix=$(native_path "$from")=$to"
+  done
+  printf '%s' "$flags"
+}
+CARGO_ENCODED_RUSTFLAGS=$(remap_rustflags "$repo" "$base_tree" "$work/target-base" "$work/target-head")
+export CARGO_ENCODED_RUSTFLAGS
+unset RUSTFLAGS
+# C code built by dependency build scripts (cc) may embed __DATE__ / __TIME__:
+# on the Linux runner the two builds, minutes apart, carried different time
+# strings in .rodata (and so shifted RIP-relative offsets in .text), which
+# defeated the identical-build check on every PR. GCC and Clang take both
+# from SOURCE_DATE_EPOCH; one fixed value (the base commit's time) for both
+# sides makes them equal.
+SOURCE_DATE_EPOCH=$(git -C "$repo" log -1 --format=%ct "$base_rev")
+export SOURCE_DATE_EPOCH
 build_side() { # <source-tree> <target-dir>
   (cd "$1" && cargo bench -p vespera_inprocess --bench dispatch --no-run \
     --message-format=json --target-dir "$2" |
@@ -102,6 +154,27 @@ echo "head: $(git -C "$repo" rev-parse HEAD)  ($head_bin)"
 # data section matches there is nothing to measure: report it and pass. Needs
 # objcopy (binutils); without it, or on any difference, the gate runs. The
 # per-section result is printed either way.
+# Where two dumped sections differ: the size of each side, the number of
+# differing bytes and the first few differing regions (base / head, `od -c`),
+# so a build-environment difference that leaks into the binary is visible in
+# the log instead of silently disabling the identical-build skip.
+show_diff() { # <section>
+  local sizes n regions off
+  sizes="$(wc -c <"$work/sec-base") / $(wc -c <"$work/sec-head") bytes"
+  n=$(cmp -l "$work/sec-base" "$work/sec-head" 2>/dev/null | wc -l || true)
+  echo "::group::$1 differs: $sizes, $n differing bytes (in the common length)"
+  # First differing offset of each 256-byte window, at most 6 windows.
+  regions=$(cmp -l "$work/sec-base" "$work/sec-head" 2>/dev/null |
+    awk '{w=int(($1-1)/256); if (!(w in s)) {s[w]=1; print $1-1; if (++k==6) exit}}' || true)
+  for off in $regions; do
+    off=$(( off >= 32 ? off - 32 : 0 ))
+    echo "-- offset $off base"
+    od -A d -c -j "$off" -N 96 "$work/sec-base"
+    echo "-- offset $off head"
+    od -A d -c -j "$off" -N 96 "$work/sec-head"
+  done
+  echo "::endgroup::"
+}
 same_code() {
   command -v objcopy >/dev/null 2>&1 || return 1
   local sec side bin status="" same=1
@@ -121,6 +194,7 @@ same_code() {
     else
       status+=" $sec=differs"
       same=0
+      show_diff "$sec"
     fi
   done
   echo "binary sections:$status"

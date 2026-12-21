@@ -7,11 +7,14 @@ name: Bench
 #   dirs, one bench binary each), then measures them INTERLEAVED in this one job
 #   on this one runner: 5 rounds alternating base,head / head,base / ... with
 #   per-side CRITERION_HOME. The job FAILS when a bench's median PAIRED change
-#   (head/base - 1 within a round) exceeds +30% AND every one of the 5 paired
-#   rounds exceeds +20% (min of N paired samples = the one-sided sign-test
-#   lower confidence limit of the median, 96.875% for N=5). See the header of
-#   scripts/bench-interleaved.sh for the full method and why a shared/prebuilt
-#   target dir would silently benchmark one binary against itself.
+#   (head/base - 1 within a round) exceeds +10% AND every one of the 5 paired
+#   rounds exceeds +5% (min of N paired samples = the one-sided sign-test
+#   lower confidence limit of the median, 96.875% for N=5). Base and head
+#   binaries whose code and data sections are byte-identical (both built with
+#   one path remap and one SOURCE_DATE_EPOCH) are not timed at all. See the
+#   header of scripts/bench-interleaved.sh for the full method, the history
+#   behind the limits, and why a shared/prebuilt target dir would silently
+#   benchmark one binary against itself.
 # - Cargo.toml / Cargo.lock remain triggers so dependency/profile changes are
 #   covered, but a PR whose only relevant edits are version assignments (the
 #   workspace release version in Cargo.toml and the workspace members'
@@ -23,16 +26,21 @@ name: Bench
 # regressions (two back-to-back runs of PR #144, whose merge base and head hold
 # byte-identical Rust, swung -12.33%..+14.92% and tripped a DIFFERENT bench
 # each time). Pairing each head measurement with a base measurement taken
-# seconds apart cancels that drift, and requiring the +20% floor in every
-# round means one noisy round cannot trip the gate while a real >30% slowdown
-# (present in every round) still does. The thresholds are unchanged.
+# seconds apart cancels that drift, and requiring the +5% floor in every
+# round means one noisy round cannot trip the gate while a real slowdown
+# (present in every round) still does. The limits were +30% / +20% until a
+# consistent +22.5% slowdown of streaming_path/bidirectional_nolimit/1024
+# (min +14.9% over 6 rounds) passed unnoticed.
 #
 # Gated groups are the stable per-request paths (wire_path,
-# headers_path, request_headers_path, resolve_path, dispatch_path). The
-# streaming and contended groups are noisier (spawn_blocking / scheduler
-# timing) and the router_path setup micro-bench is low-signal, so those
-# are validated locally instead (`cargo bench -p vespera_inprocess --bench
-# dispatch -- <group>`).
+# headers_path, request_headers_path, resolve_path, dispatch_path) plus
+# streaming_path (response-only and bidirectional streaming through the
+# producer thread; an A/A run of identical code spread its rounds over
+# -5%..+12%, far from failing the every-round +5% floor). The other streaming
+# and the contended groups are noisier (spawn_blocking / scheduler timing)
+# and the router_path setup micro-bench is low-signal, so those are validated
+# locally instead (`cargo bench -p vespera_inprocess --bench dispatch --
+# <group>`).
 #
 # Small, deterministic ALLOCATION regressions are caught noise-free by the
 # `alloc_budget` integration test (a counting global allocator asserting exact
@@ -68,7 +76,7 @@ permissions:
   contents: read
 
 env:
-  BENCH_FILTER: 'wire_path|headers_path|request_headers_path|resolve_path|dispatch_path'
+  BENCH_FILTER: 'wire_path|headers_path|request_headers_path|resolve_path|dispatch_path|streaming_path'
 
 jobs:
   bench:
