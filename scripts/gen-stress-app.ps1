@@ -21,9 +21,11 @@
   `Envelope<Circle>`) as fields and an internally tagged enum with
   newtype-over-struct variants (an `x` after the output prefix: `rxN`).
   -Orm adds a sea-orm dependency and src/orm/: Routes/10 (min 6) SeaORM entity
-  models in a belongs_to / has_many chain, each with 6 `schema_type!` derivations
-  (name / pick / omit / partial / omit_default + add / rename_all), plus a
-  `#[serde(default)]`-heavy `Settings` struct with 3 more (output suffix `o`).
+  models in a belongs_to / has_many chain plus a has_one detail entity each, with
+  `schema_type!` derivations over them (name / pick / omit / partial / omit_default
+  + add / rename_all, the has_one, a picked has_many, a relation_adapters card, so
+  `from_model` too), plus a `#[serde(default)]`-heavy `Settings` struct with garde
+  rules and 4 more (partial / pick / omit / multipart) (output suffix `o`).
   Measure with scripts/measure-stress.ps1.
 #>
 param(
@@ -227,6 +229,34 @@ if ($Orm) {
   $ormMod = New-Object Text.StringBuilder
   for ($k = 0; $k -lt $models; $k++) {
     [void]$ormMod.AppendLine("pub mod e$k;")
+    [void]$ormMod.AppendLine("pub mod d$k;")
+    # A one-to-one detail row per model: the model's has_one, the detail's belongs_to.
+    $detail = @"
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "d$k")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    #[sea_orm(unique)]
+    pub owner_id: i32,
+    pub bio: String,
+    #[sea_orm(belongs_to, from = "owner_id", to = "id")]
+    pub owner: HasOne<super::e$k::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+
+vespera::schema_type!(Schema from Model, name = "D${k}Schema");
+vespera::schema_type!(D${k}Brief from Model, omit = ["owner"]);
+"@
+    [IO.File]::WriteAllText("$Out\src\orm\d$k.rs", $detail)
+    # Relation-shaped derivations: a relation_adapters card for the parent, and a
+    # picked has_many (its inline relation-free type).
+    $adapter = if ($k -gt 0) { "#[derive(Clone, Serialize, Deserialize, vespera::Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct ParentIn$k { pub id: i32, pub title: String }`nvespera::schema_type!(E${k}Card from Model, pick = [`"id`", `"title`", `"parent`"], relation_adapters = [(`"parent`", ParentIn$k)]);`n" } else { "" }
+    $tree = if ($k -lt $models - 1) { "vespera::schema_type!(E${k}Tree from Model, pick = [`"id`", `"title`", `"children`"]);`n" } else { "" }
     $parent = if ($k -gt 0) { "    pub parent_id: i32,`n    #[sea_orm(belongs_to, from = `"parent_id`", to = `"id`")]`n    pub parent: HasOne<super::e$($k - 1)::Entity>,`n" } else { "" }
     $child = if ($k -lt $models - 1) { "    #[sea_orm(has_many)]`n    pub children: HasMany<super::e$($k + 1)::Entity>,`n" } else { "" }
     $src = @"
@@ -248,6 +278,8 @@ pub struct Model {
     pub rank: i32,
     pub ratio: f64,
     pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(has_one)]
+    pub detail: HasOne<super::d$k::Entity>,
 $parent$child}
 
 impl ActiveModelBehavior for ActiveModel {}
@@ -256,10 +288,12 @@ impl ActiveModelBehavior for ActiveModel {}
 #[derive(Clone, Debug, Serialize, Deserialize, vespera::Schema)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings$k {
+    #[schema(min_length = 1, max_length = 64)]
     pub name: String,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
+    #[schema(minimum = 0, maximum = 1000)]
     pub count: i64,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -273,6 +307,7 @@ pub struct Settings$k {
 vespera::schema_type!(Settings${k}Patch from Settings$k, partial);
 vespera::schema_type!(Settings${k}Pick from Settings$k, pick = ["name", "note", "count"]);
 vespera::schema_type!(Settings${k}Omit from Settings$k, omit = ["ratio"]);
+vespera::schema_type!(Settings${k}Form from Settings$k, multipart, omit = ["ratio"]);
 
 vespera::schema_type!(Schema from Model, name = "E${k}Schema");
 vespera::schema_type!(E${k}Pick from Model, pick = ["id", "title", "note", "count"]);
@@ -280,6 +315,8 @@ vespera::schema_type!(E${k}Omit from Model, omit = ["created_at"]);
 vespera::schema_type!(E${k}Patch from Model, pick = ["title", "note", "label", "flag"], partial);
 vespera::schema_type!(E${k}Create from Model, omit_default, pick = ["title", "note", "count"], add = [("request_id": String)]);
 vespera::schema_type!(E${k}Snake from Model, pick = ["id", "count", "ratio"], rename_all = "snake_case");
+vespera::schema_type!(E${k}WithDetail from Model, pick = ["id", "title", "detail"]);
+$adapter$tree
 "@
     [IO.File]::WriteAllText("$Out\src\orm\e$k.rs", $src)
   }
