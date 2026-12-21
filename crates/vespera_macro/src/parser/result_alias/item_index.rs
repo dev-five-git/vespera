@@ -55,18 +55,20 @@ impl SliceNames {
     }
 }
 
-/// Item-list address → its names, built on first use.
-type Index = HashMap<usize, OnceCell<Rc<SliceNames>>>;
+/// Item list (address and length) → its names, built on first use.
+type Index = HashMap<(usize, usize), OnceCell<Rc<SliceNames>>>;
 
 thread_local! {
     /// `Some` while a parse memo scope is open.
     static INDEX: RefCell<Option<Index>> = const { RefCell::new(None) };
 }
 
-/// The key of an item list: the address of its first item (an empty list is
-/// never indexed, there is nothing to ask).
-fn key(items: &[syn::Item]) -> usize {
-    items.as_ptr() as usize
+/// The key of an item list: the address of its first item and its length (an
+/// empty list is never indexed, there is nothing to ask). The length is part
+/// of it: a prefix of a registered list starts at the same address and is
+/// another list, declaring fewer names.
+fn key(items: &[syn::Item]) -> (usize, usize) {
+    (items.as_ptr() as usize, items.len())
 }
 
 /// Opens (`true`) or closes (`false`) the index with its parse memo scope.
@@ -148,6 +150,8 @@ mod tests {
             .expect("inline module");
         assert!(names(inner).expect("inline list").aliases.contains("Inner"));
         assert!(names(&other.items).is_none(), "unregistered");
+        // A prefix of a registered list shares its address, not its names.
+        assert!(names(&file.items[..1]).is_none(), "a prefix is another list");
         set_open(false);
         assert!(names(&file.items).is_none(), "closed again");
         // Registering while closed is a no-op.
