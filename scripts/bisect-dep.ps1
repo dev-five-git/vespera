@@ -9,7 +9,7 @@
   For a perf regression make the probe fail when the number is too high, e.g. a
   script that runs `cargo bench ... -- --baseline main` and applies the same
   rule as scripts/bench-interleaved.sh: the median of the paired per-round
-  changes above +30%, with every round above +20%.
+  changes above +10%, with every round above +5%.
 
   - Candidate versions come from the crates.io API: non-yanked, non-prerelease
     releases between -Good and -Bad (inclusive), semver-sorted.

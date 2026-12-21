@@ -42,6 +42,8 @@ final class ReactiveProxyResponse {
     /** Status the proxy set (Rust's or its own), for observers. */
     private volatile int status = 200;
     private volatile boolean panicked;
+    /** The exchange a {@code handler_ran} flag is reported to ({@code null} in tests). */
+    ProxyExchange exchange;
     /** Whether a Rust wire header was applied (the response is Rust's from then on). */
     private volatile boolean headerApplied;
     /** Set once a body buffer reached the response writer: the response is committed from then on. */
@@ -124,6 +126,9 @@ final class ReactiveProxyResponse {
         }
         if (acc.panicked) {
             panicked = true;
+        }
+        if (acc.handlerRan && exchange != null) {
+            exchange.handlerRan = true;
         }
         headerApplied = true;
         return acc;

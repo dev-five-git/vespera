@@ -344,7 +344,14 @@ class VesperaClientEncodingParityTest {
                         () -> out.orTimeout(1, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS));
                 default -> out.obtrudeException(new IllegalStateException("y"));
             }
-            assertTrue(t.async.isCancelled(), how + " must cancel the native future (cancel0)");
+            // orTimeout completes `out` on CompletableFuture's Delayer thread, which
+            // publishes the completion (waking get() above) BEFORE it reaches
+            // AsyncSend's raw.cancel: the cancel arrives, just possibly after get()
+            // returned. Wait for it instead of sampling isCancelled() (a flake on
+            // JDK 25 CI); a cancel that never arrives still fails here (timeout).
+            assertThrows(CancellationException.class, () -> t.async.get(5, TimeUnit.SECONDS),
+                    how + " must cancel the native future (cancel0)");
+            assertTrue(t.async.isCancelled(), how);
         }
     }
 

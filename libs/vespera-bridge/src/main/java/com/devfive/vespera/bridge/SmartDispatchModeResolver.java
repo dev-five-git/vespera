@@ -43,7 +43,8 @@ import jakarta.servlet.http.HttpServletRequest;
  *       (since 0.9.2; SYNC before).  The proxy's pooled DIRECT path runs
  *       the handler exactly once for any method: an overflowing response
  *       is fetched or streamed from the native stash, never re-dispatched,
- *       and a stash that cannot take it answers a complete {@code 503}.</li>
+ *       and a stash that cannot take it answers a complete {@code 500}
+ *       flagged {@code handler_ran=true} (the handler ran: no blind retry).</li>
  *   <li>{@link DispatchMode#SYNC} — the same unsafe requests on a
  *       <em>virtual</em> thread, where SYNC parks instead of pinning
  *       ({@link ParkingDispatch}).  SYNC never re-runs the handler, but it

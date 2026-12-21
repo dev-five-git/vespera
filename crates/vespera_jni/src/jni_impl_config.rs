@@ -197,6 +197,62 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaNativeConfig_confi
     guarded_configure(|| vespera_inprocess::set_default_json_content_type(enabled != JNI_FALSE))
 }
 
+/// `com.devfive.vespera.bridge.VesperaNativeConfig.configureDirectStashMaxEntries0(long) -> boolean`
+///
+/// DIRECT overflow stash entry ceiling
+/// ([`vespera_inprocess::set_direct_stash_max_entries`], clamped to
+/// `1..=2^20`); negative = untouched.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaNativeConfig_configureDirectStashMaxEntries0<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    max_entries: jlong,
+) -> jboolean {
+    guarded_configure(|| {
+        apply_optional(max_entries, vespera_inprocess::set_direct_stash_max_entries)
+    })
+}
+
+/// `com.devfive.vespera.bridge.VesperaNativeConfig.configureDirectStashMaxBytes0(long) -> boolean`
+///
+/// DIRECT overflow stash byte ceiling
+/// ([`vespera_inprocess::set_direct_stash_max_bytes`], at least `1`);
+/// negative = untouched (default: 4 x the buffered-response cap).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaNativeConfig_configureDirectStashMaxBytes0<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    max_bytes: jlong,
+) -> jboolean {
+    guarded_configure(|| apply_optional(max_bytes, vespera_inprocess::set_direct_stash_max_bytes))
+}
+
+/// `com.devfive.vespera.bridge.VesperaNativeConfig.configureDirectStashTtlMillis0(long) -> boolean`
+///
+/// DIRECT overflow stash TTL in milliseconds
+/// ([`vespera_inprocess::set_direct_stash_ttl`], clamped to 100 ms – 10 min);
+/// negative = untouched.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaNativeConfig_configureDirectStashTtlMillis0<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ttl_millis: jlong,
+) -> jboolean {
+    guarded_configure(|| {
+        apply_optional(ttl_millis, |ms| {
+            vespera_inprocess::set_direct_stash_ttl(Duration::from_millis(
+                u64::try_from(ms).unwrap_or(u64::MAX),
+            ))
+        })
+    })
+}
+
 /// `com.devfive.vespera.bridge.VesperaNativeConfig.startRuntime0() -> boolean`
 ///
 /// Called by `VesperaBridge.init()` right after the runtime knobs were

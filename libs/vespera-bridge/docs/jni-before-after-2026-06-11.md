@@ -264,7 +264,8 @@ the criterion gate in `bench.yml`:
   `POST /echo`), `async_get` (`dispatchAsync` + blocking `get`) and `client_echo_text_16k`
   (`VesperaClient` `POST /echo` of a 16 KiB text body, decoded with `bodyString()`).
 - `scripts/jni-bench-compare.ts` pairs round *i* of the two sides. A mode **fails** when the
-  median paired change is above **+30%** **and** every round is above **+20%**.
+  median paired change is above **+30%** **and** every round is above **+20%** (tightened to
+  **+10%** / **+5%** in 2026-12, after a consistent +22.5% criterion regression passed).
 
 A local A/A run (merge base == head, Windows, JDK 17, `CARGO_JOBS=2`) passed. The head
 medians were sync 1,501 / direct 1,402 / streaming 1,796 / full-streaming-64k 26,320 /

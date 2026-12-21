@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
 
 import {
+  DEFAULT_THRESHOLDS,
   evaluate,
   incompleteModes,
   isRegression,
@@ -16,7 +17,7 @@ import {
   renderMarkdown,
 } from './jni-bench-compare'
 
-const T = { mean: 0.3, lower: 0.2 }
+const T = DEFAULT_THRESHOLDS
 
 describe('median', () => {
   it.each([
@@ -38,17 +39,23 @@ describe('pairedChanges', () => {
 
 describe('isRegression', () => {
   it.each<[string, number[], boolean]>([
-    ['every round well above both limits', [0.35, 0.4, 0.45, 0.32, 0.5], true],
+    ['every round well above both limits', [0.15, 0.2, 0.25, 0.12, 0.3], true],
     [
-      'median above +30% but one round below +20%',
-      [0.35, 0.4, 0.45, 0.1, 0.5],
+      'median above +10% but one round below +5%',
+      [0.15, 0.2, 0.25, 0.04, 0.3],
       false,
     ],
     [
-      'every round above +20% but median below +30%',
-      [0.21, 0.25, 0.28, 0.22, 0.4],
+      'every round above +5% but median below +10%',
+      [0.06, 0.08, 0.09, 0.07, 0.2],
       false,
     ],
+    // The criterion regression the old +30% / +20% rule let through
+    // (streaming_path/bidirectional_nolimit/1024, median +22.5%, min +14.9%).
+    ['consistent +22.5% regression', [0.149, 0.2, 0.225, 0.24, 0.26], true],
+    // The closest calls of the 2026-12 JNI gate history: both must pass.
+    ['history: direct_get', [0.072, 0.063, 0.066, 0.084, 0.081], false],
+    ['history: client_echo_text_16k', [0.12, 0.088, -0.003, 0.09, 0.1], false],
     ['improvement', [-0.2, -0.1, -0.3, -0.15, -0.05], false],
     ['no data', [], false],
   ])('%s', (_name, changes, expected) => {
@@ -57,19 +64,37 @@ describe('isRegression', () => {
 })
 
 describe('boundary at the limit', () => {
-  it('a head exactly +30% slower in every round does not fail', () => {
+  const old = { mean: 0.3, lower: 0.2 }
+  it('a head exactly +30% slower in every round does not fail a +30% limit', () => {
     const changes = pairedChanges(
       [1000, 1000, 1000, 1000, 1000],
       [1300, 1300, 1300, 1300, 1300],
     )
     expect(changes).toEqual([0.3, 0.3, 0.3, 0.3, 0.3])
-    expect(isRegression(changes, T)).toBe(false)
+    expect(isRegression(changes, old)).toBe(false)
   })
 
-  it('a head just above +30% still fails', () => {
+  it('a head just above +30% still fails a +30% limit', () => {
     const changes = pairedChanges(
       [1000, 1000, 1000, 1000, 1000],
       [1301, 1301, 1301, 1301, 1301],
+    )
+    expect(isRegression(changes, old)).toBe(true)
+  })
+
+  it('a head exactly +10% slower in every round passes the defaults', () => {
+    const changes = pairedChanges(
+      [1000, 1000, 1000, 1000, 1000],
+      [1100, 1100, 1100, 1100, 1100],
+    )
+    expect(changes).toEqual([0.1, 0.1, 0.1, 0.1, 0.1])
+    expect(isRegression(changes, T)).toBe(false)
+  })
+
+  it('a head just above +10% fails the defaults', () => {
+    const changes = pairedChanges(
+      [1000, 1000, 1000, 1000, 1000],
+      [1101, 1101, 1101, 1101, 1101],
     )
     expect(isRegression(changes, T)).toBe(true)
   })
@@ -183,6 +208,10 @@ describe('parseThreshold', () => {
 function runGate(
   sides: { base: string[]; head: string[] },
   summary?: string,
+  limits: Record<string, string> = {
+    REGRESS_MEAN: '0.3',
+    REGRESS_LOWER: '0.2',
+  },
 ): number {
   const dir = mkdtempSync(join(tmpdir(), 'jni-bench-compare-'))
   try {
@@ -197,9 +226,11 @@ function runGate(
     // (R97-MR8-L1); only an explicitly given summary path is written.
     const env: Record<string, string | undefined> = { ...process.env }
     delete env.GITHUB_STEP_SUMMARY
+    delete env.REGRESS_MEAN
+    delete env.REGRESS_LOWER
     if (summary) env.GITHUB_STEP_SUMMARY = summary
     const run = Bun.spawnSync([process.execPath, script, dir], {
-      env: { ...env, REGRESS_MEAN: '0.3', REGRESS_LOWER: '0.2' },
+      env: { ...env, ...limits },
       stdout: 'ignore',
       stderr: 'ignore',
     })
@@ -243,6 +274,20 @@ describe('gate exit codes', () => {
     const base = ['sync_get 1000\n', 'sync_get 1000\n']
     const head = ['sync_get 2000\n', 'sync_get 2000\n']
     expect(runGate({ base, head })).toBe(1)
+  })
+
+  it('applies the +10% / +5% defaults when no limit is set', () => {
+    const base = ['sync_get 1000\n', 'sync_get 1000\n']
+    const head = ['sync_get 1150\n', 'sync_get 1120\n']
+    expect(runGate({ base, head }, undefined, {})).toBe(1)
+    expect(runGate({ base, head })).toBe(0)
+  })
+
+  it('exits 2 on a limit that is not a fraction', () => {
+    const base = ['sync_get 1000\n']
+    expect(
+      runGate({ base, head: base }, undefined, { REGRESS_MEAN: '10%' }),
+    ).toBe(2)
   })
 
   it('exits 0 when nothing regresses', () => {

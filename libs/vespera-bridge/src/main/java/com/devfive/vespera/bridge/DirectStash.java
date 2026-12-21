@@ -1,7 +1,9 @@
 package com.devfive.vespera.bridge;
 
 import java.io.OutputStream;
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -9,30 +11,58 @@ import java.util.function.Consumer;
  * pooled direct out-buffer on the Rust side so it can be fetched or streamed
  * <strong>without re-running the handler</strong>.
  *
- * <p>{@link #dispatchResumable0} follows the {@code dispatchDirect} {@code int}
- * protocol ({@code >= 0} complete, {@code Integer.MIN_VALUE} unrepresentable)
- * except on overflow: it returns {@code -(required)} (exact only when
- * {@link #FLAG_EXACT} is set, otherwise a lower bound) and writes a
+ * <p>{@link #dispatchResumableAt0} follows the {@code dispatchDirect}
+ * {@code int} protocol ({@code >= 0} complete, {@code Integer.MIN_VALUE}
+ * unrepresentable) except on overflow: it returns {@code -(required)} (exact
+ * only when {@link #FLAG_EXACT} is set, otherwise a lower bound) and writes a
  * {@link #HANDLE_LEN}-byte handle into {@code out[0..9]} — an 8-byte
  * big-endian token followed by a flags byte.  The token is redeemed exactly
- * once by {@link #fetch0} (copy into a bigger buffer; an overflow keeps it
+ * once by {@link #fetchAt0} (copy into a bigger buffer; an overflow keeps it
  * stashed under the same token), {@link #stream0} (header-first streaming,
  * same contract as {@link VesperaBridge#dispatchStreamingWithHeader}) or
- * released by {@link #discard0}.  An unredeemed entry expires after 30 s.
+ * released by {@link #discard0}.  An unredeemed entry expires after the
+ * configured TTL ({@code vespera.direct.stash.ttlMillis}, default 30 s).
  *
- * <p>Retention: the native stash never evicts an entry before its 30 s expiry
- * (a handler already ran for it, so evicting it would fail a correct response).
- * Only a <em>fresh</em> overflow is refused, and only past the native hard
- * ceilings — 4096 held entries or 1 GiB held (one response larger than the
- * byte ceiling is kept alone when nothing else is held).  A refused overflow
- * is answered with a complete, retryable {@code 503} wire instead of a handle,
- * so a caller never receives a handle that cannot be redeemed.
+ * <p><strong>Addresses, not buffers.</strong>  The hot-path natives take the
+ * native address and length of the calling thread's pooled direct buffers
+ * instead of the {@code ByteBuffer}s, so the Rust side makes no JNI call to
+ * resolve them.  Each address is obtained once per buffer allocation through
+ * {@link #address0} and cached next to the buffer in {@link BridgeThreadState}.
+ * The safety contract the callers here uphold (the Rust side relies on it):
+ * <ol>
+ *   <li><em>ownership</em> — the memory is the native memory of a direct
+ *       buffer this thread owns ({@code ByteBuffer.allocateDirect}): never
+ *       moved by the GC, freed only by the buffer's cleaner once the buffer is
+ *       unreachable;</li>
+ *   <li><em>lifetime</em> — the buffer is held in a local variable and kept
+ *       reachable until the native call returned
+ *       ({@link Reference#reachabilityFence}); a cached address is used only
+ *       with the very buffer object it was resolved from (identity check), so
+ *       it never names freed memory;</li>
+ *   <li><em>bounds</em> — the input length is checked against the buffer's
+ *       capacity and the output length IS its capacity, so Rust never touches
+ *       memory outside the allocation;</li>
+ *   <li><em>exclusivity</em> — the buffers are thread-confined and the thread
+ *       is blocked in the call (the Rust side also rejects overlap).</li>
+ * </ol>
+ * The public {@link VesperaBridge#dispatchDirect} keeps its
+ * {@code ByteBuffer}-taking native (untrusted callers, full validation).
  *
- * <p>{@link #fetch0} returns {@code Integer.MIN_VALUE} (the
+ * <p>Retention: the native stash never evicts an entry before its expiry (a
+ * handler already ran for it, so evicting it would fail a correct response).
+ * Only a <em>fresh</em> overflow is refused, and only past the native ceilings
+ * ({@code vespera.direct.stash.maxEntries}, default 4096;
+ * {@code vespera.direct.stash.maxBytes}, default 4 &times; the buffered-response
+ * cap) — one response larger than the byte ceiling is kept alone when nothing
+ * else is held.  The handler has already run for a refused overflow, so it is
+ * answered with a complete {@code 500} wire flagged
+ * {@code "handler_ran":"true"} instead of a handle: never retry it blindly.
+ *
+ * <p>{@link #fetchAt0} returns {@code Integer.MIN_VALUE} (the
  * {@code dispatchDirect} "unrepresentable" sentinel) only while the runtime is
  * live and the token is unknown: it expired, was discarded, or was already
- * redeemed.  After runtime shutdown an unknown token answers the
- * runtime-unavailable {@code 503} wire instead.
+ * redeemed.  After runtime shutdown an unknown token answers the same
+ * {@code handler_ran} {@code 500} wire instead.
  */
 final class DirectStash {
     /** Bytes of the overflow handle written into {@code out}. */
@@ -44,17 +74,53 @@ final class DirectStash {
 
     private DirectStash() {}
 
-    /** Resumable {@code dispatchDirect}: buffers validated by the caller. */
-    static native int dispatchResumable0(ByteBuffer in, int inLen, ByteBuffer out);
+    /** Native address of a direct buffer ({@code GetDirectBufferAddress}); {@code 0} when not direct. */
+    static native long address0(ByteBuffer buf);
 
-    /** Continue stashed response {@code token} into {@code out} (see class docs). */
-    static native int fetch0(long token, ByteBuffer out);
+    /** Resumable {@code dispatchDirect} over pooled-buffer addresses (see class docs). */
+    static native int dispatchResumableAt0(long inAddr, int inLen, long outAddr, int outCap);
+
+    /** Continue stashed response {@code token} into the region at {@code outAddr} (see class docs). */
+    static native int fetchAt0(long token, long outAddr, int outCap);
 
     /** Stream stashed response {@code token}: header consumer first, then the body. */
     static native void stream0(long token, Consumer<byte[]> headerConsumer, OutputStream out);
 
     /** Drop stashed response {@code token} (no-op when unknown). */
     static native void discard0(long token);
+
+    /** {@link #address0}, rejecting a buffer without a native address. */
+    static long address(ByteBuffer buf) {
+        long address = address0(Objects.requireNonNull(buf, "buffer"));
+        if (address == 0) {
+            throw new IllegalArgumentException("not a direct ByteBuffer");
+        }
+        return address;
+    }
+
+    /**
+     * {@link #dispatchResumableAt0} over caller-supplied direct buffers whose
+     * addresses are resolved per call (tests, non-pooled callers); the caller
+     * validated them.
+     */
+    static int dispatchResumable0(ByteBuffer in, int inLen, ByteBuffer out) {
+        Objects.checkFromIndexSize(0, inLen, in.capacity());
+        try {
+            return dispatchResumableAt0(address(in), inLen, address(out), out.capacity());
+        } finally {
+            Reference.reachabilityFence(in);
+            Reference.reachabilityFence(out);
+        }
+    }
+
+    /** {@link #fetchAt0} into a caller-supplied direct buffer (address resolved per call). */
+    static int fetch0(long token, ByteBuffer out) {
+        try {
+            return fetchAt0(token, address(out), out.capacity());
+        } finally {
+            Reference.reachabilityFence(out);
+        }
+    }
 
     /** Token from an overflow handle in {@code out} ({@code 0} = none). */
     static long token(ByteBuffer out) {
@@ -66,15 +132,48 @@ final class DirectStash {
         return out.capacity() >= HANDLE_LEN ? out.get(8) & 0xFF : 0;
     }
 
-    /** {@link VesperaDirectBufferPool.DirectDispatcher} over the resumable symbol. */
+    /** {@link VesperaDirectBufferPool.DirectDispatcher} over the resumable symbol (validated). */
     static int dispatchResumable(ByteBuffer in, int inLen, ByteBuffer out) {
         BridgeInputChecks.requireDirectBuffers(in, inLen, out);
         return dispatchResumable0(in, inLen, out);
     }
 
+    /**
+     * The pooled resumable dispatcher: with the pool's {@link BridgeThreadState}
+     * the buffers' cached addresses are used (no per-dispatch JNI resolution);
+     * without it, {@link #dispatchResumable}.
+     */
+    static final VesperaDirectBufferPool.DirectDispatcher RESUMABLE =
+            new VesperaDirectBufferPool.DirectDispatcher() {
+                @Override
+                public int dispatch(ByteBuffer in, int inLen, ByteBuffer out) {
+                    return dispatchResumable(in, inLen, out);
+                }
+
+                @Override
+                public int dispatch(BridgeThreadState state, ByteBuffer in, int inLen, ByteBuffer out) {
+                    // Bounds (class docs, point 3): the request lies inside `in`.
+                    Objects.checkFromIndexSize(0, inLen, in.capacity());
+                    long inAddr = state.requestAddress(in);
+                    long outAddr = state.responseAddress(out);
+                    try {
+                        return dispatchResumableAt0(inAddr, inLen, outAddr, out.capacity());
+                    } finally {
+                        // Lifetime (point 2): both buffers outlive the call.
+                        Reference.reachabilityFence(in);
+                        Reference.reachabilityFence(out);
+                    }
+                }
+            };
+
     /** Operations on a stashed response; replaceable in tests. */
     interface Ops {
         int fetch(long token, ByteBuffer out);
+
+        /** {@link #fetch(long, ByteBuffer)} into {@code state}'s pooled response buffer {@code out}. */
+        default int fetch(BridgeThreadState state, long token, ByteBuffer out) {
+            return fetch(token, out);
+        }
 
         void stream(long token, Consumer<byte[]> headerConsumer, OutputStream out);
 
@@ -86,6 +185,16 @@ final class DirectStash {
         @Override
         public int fetch(long token, ByteBuffer out) {
             return fetch0(token, out);
+        }
+
+        @Override
+        public int fetch(BridgeThreadState state, long token, ByteBuffer out) {
+            long outAddr = state.responseAddress(out);
+            try {
+                return fetchAt0(token, outAddr, out.capacity());
+            } finally {
+                Reference.reachabilityFence(out);
+            }
         }
 
         @Override

@@ -123,7 +123,7 @@ tower-service = "0.3.3"
 # multipart extractor keeps temp-file I/O off the async workers (tokio::fs
 # writes, spawn_blocking).  Always present because virtually every axum
 # user already has tokio in their dependency graph.
-tokio = { version = "1.54", features = ["net"] }
+tokio = { version = "1.55", features = ["net"] }
 vespera_inprocess = { workspace = true, optional = true }
 vespera_jni = { workspace = true, optional = true }
 # Hidden behind `validation` feature; re-exported via the private
@@ -157,7 +157,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 # impls.  Not pulled into the production build.
 serde = { version = "1.0.230", features = ["derive"] }
 # `test-util`: paused-clock tests of the cron scheduler's sleep slicing.
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "test-util"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "test-util"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
 uuid = "1.29.3"
 tower = { version = "0.5.3", features = ["util"] }

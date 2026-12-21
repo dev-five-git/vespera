@@ -278,6 +278,18 @@ public final class ProxyPathBench {
         public void write(byte[] b, int off, int len) {
             count += len;
         }
+
+        /**
+         * Servlet 6.1 {@code write(ByteBuffer)} (an override there, a plain
+         * method on 6.0), consuming without copying like the byte[] overload:
+         * the container's own copy happens on both paths, so the A/B with
+         * {@code -Dvespera.direct.servletByteBufferWrite=false} measures the
+         * DIRECT body scratch copy alone.
+         */
+        public void write(java.nio.ByteBuffer b) {
+            count += b.remaining();
+            b.position(b.limit());
+        }
     }
 
     /** A servlet response that keeps nothing but the status (headers are dropped). */

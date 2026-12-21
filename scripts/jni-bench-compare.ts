@@ -11,12 +11,15 @@
  *
  * Decision per mode (the same rule as the Rust criterion gate,
  * `scripts/bench-interleaved.sh`):
- *   FAIL  iff  median(c_i) > REGRESS_MEAN  (default +30%)
- *         AND  min(c_i)    > REGRESS_LOWER (default +20%)
+ *   FAIL  iff  median(c_i) > REGRESS_MEAN  (default +10%)
+ *         AND  min(c_i)    > REGRESS_LOWER (default +5%)
  * The min of N paired samples is the distribution-free lower confidence limit
  * of the median (one-sided sign test: P(all N changes above the median) =
  * 1/2^N, so one-sided 96.875% for N = 5): a regression must show up in
- * EVERY round, so one noisy round cannot trip the gate.
+ * EVERY round, so one noisy round cannot trip the gate. The defaults were
+ * +30% / +20% until a consistent +22.5% (min +14.9%) criterion regression
+ * passed under them. Across 68 JNI gate runs (2026-12) the closest any mode
+ * came was median +7.2% with min +6.3%, or median +8.8% with min -0.3%.
  *
  * Prints a markdown report (also appended to `$GITHUB_STEP_SUMMARY` when set)
  * and exits 1 when any mode regresses, 2 on unusable input (no results, a
@@ -28,6 +31,16 @@ import { join } from 'node:path'
 export interface Thresholds {
   mean: number
   lower: number
+}
+
+/**
+ * Median paired change above +10% AND every round above +5%. Mirrored by
+ * REGRESS_MEAN / REGRESS_LOWER in scripts/bench-interleaved.sh: keep both in
+ * sync.
+ */
+export const DEFAULT_THRESHOLDS: Readonly<Thresholds> = {
+  mean: 0.1,
+  lower: 0.05,
 }
 
 export interface ModeVerdict {
@@ -215,11 +228,14 @@ function main(): number {
     console.error('usage: bun scripts/jni-bench-compare.ts <results-dir>')
     return 2
   }
-  const mean = parseThreshold(process.env.REGRESS_MEAN, 0.3)
-  const lower = parseThreshold(process.env.REGRESS_LOWER, 0.2)
+  const mean = parseThreshold(process.env.REGRESS_MEAN, DEFAULT_THRESHOLDS.mean)
+  const lower = parseThreshold(
+    process.env.REGRESS_LOWER,
+    DEFAULT_THRESHOLDS.lower,
+  )
   if (mean === undefined || lower === undefined) {
     console.error(
-      '::error::REGRESS_MEAN / REGRESS_LOWER must be non-negative numbers (fractions, e.g. 0.30).',
+      '::error::REGRESS_MEAN / REGRESS_LOWER must be non-negative numbers (fractions, e.g. 0.10).',
     )
     return 2
   }

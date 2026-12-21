@@ -10,7 +10,7 @@ import java.lang.System.Logger.Level;
  * lives in one place.  Most {@code configure*0} hooks stay declared in
  * {@link VesperaBridge}; the hooks declared in this class
  * ({@code configureMaxRequestProducers0}, {@code configureDefaultJsonContentType0},
- * {@code startRuntime0}) are bound to this class's JNI symbol names.  Every knob follows the same
+ * the {@code configureDirectStash*0} trio, {@code startRuntime0}) are bound to this class's JNI symbol names.  Every knob follows the same
  * <em>pending-config</em> pattern as {@code configureStreaming}: a value set
  * before {@link VesperaBridge#init(String)} is stored and applied right after
  * the native library loads (before any dispatch); a value set afterwards is
@@ -225,6 +225,46 @@ final class VesperaNativeConfig {
 
     static native boolean configureDefaultJsonContentType0(boolean enabled);
 
+    // DIRECT overflow stash ceilings (Rust vespera_inprocess::direct_stash_*):
+    // negative = untouched (env VESPERA_DIRECT_STASH_* / default applies);
+    // Rust clamps entries to 1..2^20, bytes to >= 1, the TTL to 100 ms..10 min.
+    static final Knob DIRECT_STASH_MAX_ENTRIES = new Knob(
+            "direct.stash.maxEntries", "vespera.direct.stash.maxEntries", -1,
+            VesperaNativeConfig::configureDirectStashMaxEntries0);
+    static final Knob DIRECT_STASH_MAX_BYTES = new Knob(
+            "direct.stash.maxBytes", "vespera.direct.stash.maxBytes", -1,
+            VesperaNativeConfig::configureDirectStashMaxBytes0);
+    static final Knob DIRECT_STASH_TTL_MILLIS = new Knob(
+            "direct.stash.ttlMillis", "vespera.direct.stash.ttlMillis", -1,
+            VesperaNativeConfig::configureDirectStashTtlMillis0);
+
+    static native boolean configureDirectStashMaxEntries0(long maxEntries);
+
+    static native boolean configureDirectStashMaxBytes0(long maxBytes);
+
+    static native boolean configureDirectStashTtlMillis0(long ttlMillis);
+
+    /**
+     * Configure the DIRECT overflow stash ceilings (pending-config pattern,
+     * see {@link VesperaBridge#configureStreaming}; negative = untouched).
+     * Used by {@code vespera.bridge.native.direct-stash-*}; outside Spring the
+     * system properties {@code vespera.direct.stash.maxEntries} /
+     * {@code maxBytes} / {@code ttlMillis} or the environment variables
+     * {@code VESPERA_DIRECT_STASH_MAX_ENTRIES} / {@code _MAX_BYTES} /
+     * {@code _TTL_MS} apply.
+     *
+     * @return {@code false} when a value could not be applied (logged)
+     */
+    static boolean configureDirectStash(long maxEntries, long maxBytes, long ttlMillis) {
+        synchronized (VesperaBridge.class) {
+            boolean loaded = VesperaBridge.nativeLoaded;
+            boolean entries = DIRECT_STASH_MAX_ENTRIES.set(maxEntries, loaded);
+            boolean bytes = DIRECT_STASH_MAX_BYTES.set(maxBytes, loaded);
+            boolean ttl = DIRECT_STASH_TTL_MILLIS.set(ttlMillis, loaded);
+            return entries && bytes && ttl;
+        }
+    }
+
     /**
      * Build the shared runtime now when native work waits for it (cron jobs
      * registered from {@code JNI_OnLoad}); a no-op otherwise.
@@ -241,6 +281,9 @@ final class VesperaNativeConfig {
         ASYNC_MAX_IN_FLIGHT,
         MAX_REQUEST_PRODUCERS,
         DEFAULT_JSON_CONTENT_TYPE,
+        DIRECT_STASH_MAX_ENTRIES,
+        DIRECT_STASH_MAX_BYTES,
+        DIRECT_STASH_TTL_MILLIS,
     };
 
     private static volatile Integer pendingChunkBytes = null;
