@@ -48,8 +48,43 @@ fn is_crate_root_dir(dir: &Path) -> bool {
 /// the root, with `mod.rs` naming its directory and `lib.rs` / `main.rs` at
 /// the root naming nothing. The root is the nearest ancestor that is a crate
 /// root by [`is_crate_root_dir`] and holds a `lib.rs` or `main.rs`.
+///
+/// Memoised per file: every struct of a file asks, on every `vespera!` and
+/// every `schema!`, and the answer probes up to three files per ancestor
+/// directory. The probes are not file-cache reads, so the memo lives for the
+/// current epoch only, or for the whole process when the sources are stable
+/// (`file_cache::sources_stable`: a compiler run, never rust-analyzer).
 fn file_modules(file: &Path) -> Option<Vec<String>> {
-    file_modules_with(file, || std::env::current_dir().ok())
+    type Memo = (
+        u64,
+        std::collections::HashMap<(PathBuf, Option<PathBuf>), Option<Vec<String>>>,
+    );
+    thread_local! {
+        static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+    }
+    use crate::schema_macro::file_cache;
+    // A relative file resolves against the working directory: part of the key.
+    let cwd = file
+        .is_relative()
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    let key = (file.to_path_buf(), cwd);
+    let epoch = file_cache::current_epoch();
+    let stable = file_cache::sources_stable();
+    let hit = MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.0 != epoch && !stable {
+            memo.1.clear();
+        }
+        memo.0 = epoch;
+        memo.1.get(&key).cloned()
+    });
+    if let Some(modules) = hit {
+        return modules;
+    }
+    let modules = file_modules_with(file, || key.1.clone());
+    MEMO.with(|memo| memo.borrow_mut().1.insert(key, modules.clone()));
+    modules
 }
 
 /// [`file_modules`] with the working directory supplied lazily: it is read
@@ -119,7 +154,7 @@ fn root_declares_bin(root: &Path) -> bool {
         root.join("main.rs")
     };
     crate::schema_macro::file_cache::get_file_content(&crate_root)
-        .and_then(|content| syn::parse_file(&content).ok())
+        .and_then(|content| crate::schema_macro::file_cache::parse_content(&content))
         .is_some_and(|file| {
             file.items
                 .iter()
@@ -438,6 +473,30 @@ fn broken( {
         for malformed in ["no-position", "Foo@1:2", "f.rs::Foo@x", "f.rs::Foo@x:1"] {
             assert_eq!(crate_path(malformed), None, "{malformed}");
         }
+    }
+
+    /// A file's module list is kept within an epoch (the second struct of a
+    /// file reuses it) and worked out again in the next one, where a crate
+    /// root created meanwhile is seen (rust-analyzer's long-lived server).
+    #[test]
+    fn file_modules_are_kept_for_one_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        fs::write(dir.path().join("lib.rs"), "").unwrap();
+        let nested = dir.path().join("api").join("v1");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("users.rs");
+        fs::write(&file, "").unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        let modules = || file_modules(&file).unwrap();
+        assert_eq!(modules(), ["api", "v1", "users"]);
+        // `api/` becomes a package of its own: the cached answer stands for
+        // the rest of this epoch only.
+        fs::write(dir.path().join("api").join("Cargo.toml"), "").unwrap();
+        fs::write(dir.path().join("api").join("lib.rs"), "").unwrap();
+        assert_eq!(modules(), ["api", "v1", "users"]);
+        crate::schema_macro::file_cache::bump_epoch();
+        assert_eq!(modules(), ["v1", "users"]);
     }
 
     /// A struct whose identity names no line (the token-hash form) may sit in

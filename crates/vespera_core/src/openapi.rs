@@ -491,6 +491,16 @@ fn has_operations(item: &mut PathItem) -> bool {
 /// own path-level values, the referencing item winning (a parameter on
 /// `name` + `in`, the server list as a whole).
 fn inline_path_item_ref(item: &mut PathItem, path_items: &BTreeMap<String, PathItem>) {
+    // No reference this document resolves: the loop below would leave the
+    // item as it is, so it is not copied first.
+    if !item
+        .ref_path
+        .as_deref()
+        .and_then(|r| r.strip_prefix("#/components/pathItems/"))
+        .is_some_and(|name| path_items.contains_key(name))
+    {
+        return;
+    }
     let original = item.clone();
     let mut visited: Vec<&str> = Vec::new();
     loop {

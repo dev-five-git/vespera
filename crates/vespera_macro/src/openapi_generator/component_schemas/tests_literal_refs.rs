@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::refs::{PathRefs, collect_component_refs, json_path_item_refs};
 use super::*;
 
 fn refs_of(value: &Value) -> Vec<String> {
@@ -77,11 +78,17 @@ fn path_item_refs_split_request_and_response_sides() {
         request: Vec::new(),
         other: Vec::new(),
     };
-    collect_path_item_refs(&item, &mut refs);
+    json_path_item_refs(&item, &mut refs);
     refs.request.sort();
     refs.other.sort();
     assert_eq!(refs.request, ["Body", "Query"]);
     assert_eq!(refs.other, ["Error", "Ok"]);
+    // The typed walk of the same item agrees.
+    let typed_item: vespera_core::route::PathItem = serde_json::from_value(item).unwrap();
+    let mut typed = path_refs(&BTreeMap::from([("/".to_owned(), typed_item)]));
+    typed.request.sort();
+    typed.other.sort();
+    assert_eq!((typed.request, typed.other), (refs.request, refs.other));
 }
 
 /// A `$ref` in an `example` is not a request-side reference, so the

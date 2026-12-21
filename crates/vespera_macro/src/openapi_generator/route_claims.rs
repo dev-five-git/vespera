@@ -205,11 +205,23 @@ pub struct RouteClaims {
     wildcards: HashMap<String, (WildcardKind, String, String, String)>,
 }
 
+/// A claim [`RouteClaims::check`] found free: what [`RouteClaims::commit`]
+/// records, computed once.
+struct ClaimPlan {
+    method: String,
+    shape: String,
+    names: Vec<String>,
+    positions: Vec<(String, WildcardKind)>,
+    template: String,
+}
+
 impl RouteClaims {
     /// Claim `method path` for `owner`; `path` is an axum path (catch-alls
     /// spelled `{*name}`).
     pub fn claim(&mut self, method: &str, path: &str, owner: &str) -> Result<(), RouteConflict> {
-        self.claim_inner(method, path, owner, false)
+        let plan = self.plan(method, path, false)?;
+        self.commit(plan, path, owner);
+        Ok(())
     }
 
     /// Claim an OpenAPI template from a merged child's spec: the template
@@ -221,16 +233,23 @@ impl RouteClaims {
         path: &str,
         owner: &str,
     ) -> Result<(), RouteConflict> {
-        self.claim_inner(method, path, owner, true)
+        let plan = self.plan(method, path, true)?;
+        self.commit(plan, path, owner);
+        Ok(())
     }
 
-    fn claim_inner(
-        &mut self,
-        method: &str,
-        path: &str,
-        owner: &str,
-        template: bool,
-    ) -> Result<(), RouteConflict> {
+    /// Whether [`claim`](Self::claim) would accept `method path`, without
+    /// claiming it: the same verdict (and the same conflict), the claims left
+    /// untouched. Checking a route against a set of claims no longer needs a
+    /// clone of the whole set per route.
+    pub fn check(&self, method: &str, path: &str) -> Result<(), RouteConflict> {
+        self.plan(method, path, false).map(drop)
+    }
+
+    /// The checks of a claim (`template`: a merged child's OpenAPI template);
+    /// nothing is recorded, so [`commit`](Self::commit) records a plan only
+    /// once every check passed.
+    fn plan(&self, method: &str, path: &str, template: bool) -> Result<ClaimPlan, RouteConflict> {
         let method = method.to_ascii_uppercase();
         let (shape, names) = path_shape(path);
         let positions =
@@ -280,6 +299,8 @@ impl RouteClaims {
                 template,
             });
         }
+        // The key is probed by reference: a free claim moves both parts into
+        // the plan.
         let key = (method, template);
         if let Some((previous_path, previous)) = self.exact.get(&key) {
             return Err(if previous_path == path {
@@ -295,8 +316,27 @@ impl RouteClaims {
                 }
             });
         }
+        let (method, template) = key;
+        Ok(ClaimPlan {
+            method,
+            shape,
+            names,
+            positions,
+            template,
+        })
+    }
+
+    /// Record the checked `plan` of `path` for `owner`.
+    fn commit(&mut self, plan: ClaimPlan, path: &str, owner: &str) {
+        let ClaimPlan {
+            method,
+            shape,
+            names,
+            positions,
+            template,
+        } = plan;
         self.templates
-            .entry(key.1.clone())
+            .entry(template.clone())
             .or_insert_with(|| (path.to_owned(), owner.to_owned()));
         for ((prefix, kind), name) in positions.into_iter().zip(&names) {
             let claim = || (kind, name.clone(), path.to_owned(), owner.to_owned());
@@ -308,8 +348,8 @@ impl RouteClaims {
         self.shapes
             .entry(shape)
             .or_insert_with(|| (path.to_owned(), names, owner.to_owned()));
-        self.exact.insert(key, (path.to_owned(), owner.to_owned()));
-        Ok(())
+        self.exact
+            .insert((method, template), (path.to_owned(), owner.to_owned()));
     }
 }
 
@@ -390,6 +430,14 @@ mod tests {
         let (method, path) = routes[0];
         claims.claim(method, path, "first").unwrap();
         let (method, path) = routes[1];
+        // `check` gives `claim`'s verdict without claiming anything: checking
+        // twice answers alike, and the claim that follows still decides.
+        let checked = claims
+            .check(method, path)
+            .err()
+            .map(|conflict| conflict.message(path, "second"));
+        assert_eq!(checked.as_deref(), expected);
+        assert_eq!(claims.check(method, path).is_ok(), expected.is_none());
         let got = claims
             .claim(method, path, "second")
             .err()
