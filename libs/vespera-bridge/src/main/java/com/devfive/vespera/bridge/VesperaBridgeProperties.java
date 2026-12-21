@@ -666,6 +666,56 @@ public class VesperaBridgeProperties {
          */
         private Boolean defaultJsonContentType;
 
+        /**
+         * DIRECT overflow stash: most finished responses kept for a later fetch
+         * at once (native default 4096; at least 1). Past it a fresh overflow
+         * is answered {@code 500} with {@code handler_ran=true} metadata.
+         */
+        private Integer directStashMaxEntries;
+
+        /**
+         * DIRECT overflow stash: most bytes the kept responses hold together
+         * (at least 1; native default 4 x the native buffered-response cap,
+         * 1 GiB when that cap is unlimited).
+         */
+        private Long directStashMaxBytes;
+
+        /** DIRECT overflow stash: how long an unredeemed response is kept (100 ms - 10 min, default 30 s). */
+        private Duration directStashTtl;
+
+        public Integer getDirectStashMaxEntries() {
+            return directStashMaxEntries;
+        }
+
+        public void setDirectStashMaxEntries(Integer directStashMaxEntries) {
+            requirePositive("direct-stash-max-entries", directStashMaxEntries);
+            this.directStashMaxEntries = directStashMaxEntries;
+        }
+
+        public Long getDirectStashMaxBytes() {
+            return directStashMaxBytes;
+        }
+
+        public void setDirectStashMaxBytes(Long directStashMaxBytes) {
+            requirePositive("direct-stash-max-bytes", directStashMaxBytes);
+            this.directStashMaxBytes = directStashMaxBytes;
+        }
+
+        public Duration getDirectStashTtl() {
+            return directStashTtl;
+        }
+
+        /**
+         * @throws IllegalArgumentException for a zero or negative duration
+         */
+        public void setDirectStashTtl(Duration directStashTtl) {
+            if (directStashTtl != null && (directStashTtl.isNegative() || directStashTtl.isZero())) {
+                throw new IllegalArgumentException(
+                        "vespera.bridge.native.direct-stash-ttl must be positive: " + directStashTtl);
+            }
+            this.directStashTtl = directStashTtl;
+        }
+
         public Boolean getDefaultJsonContentType() {
             return defaultJsonContentType;
         }
@@ -864,6 +914,12 @@ public class VesperaBridgeProperties {
             }
             if (defaultJsonContentType != null) {
                 VesperaBridge.configureDefaultJsonContentType(defaultJsonContentType);
+            }
+            if (directStashMaxEntries != null || directStashMaxBytes != null || directStashTtl != null) {
+                VesperaNativeConfig.configureDirectStash(
+                        directStashMaxEntries == null ? -1 : directStashMaxEntries,
+                        directStashMaxBytes == null ? -1 : directStashMaxBytes,
+                        directStashTtl == null ? -1 : dispatchTimeoutMillis(directStashTtl));
             }
         }
     }

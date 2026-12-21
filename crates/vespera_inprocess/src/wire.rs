@@ -51,6 +51,8 @@ use header_write::JsonSink;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_flags;
+#[cfg(test)]
 mod tests_principal;
 
 /// Wire format protocol version.  The JSON header's `v` field MUST
@@ -485,10 +487,32 @@ pub fn error_wire_untraced(status: u16, msg: &str) -> Vec<u8> {
 /// Java proxy logs it at WARN and reports it to its `DispatchObserver`s).
 #[must_use]
 pub fn panic_error_wire(msg: &str) -> Vec<u8> {
+    flagged_error_wire(500, msg, header_write::ErrorFlag::Panicked)
+}
+
+/// Build an error wire for a request whose **handler already ran** but whose
+/// response could not be delivered (the JNI DIRECT overflow stash refusing a
+/// finished response): the same plain-text shape as [`error_wire`], plus
+/// `"handler_ran":"true"` in the response `metadata`, so a host can tell the
+/// caller that the side effects happened and the request must not be retried
+/// blindly.  A `status` outside `100..=999` is answered as `500`.
+#[must_use]
+pub fn handler_ran_error_wire(status: u16, msg: &str) -> Vec<u8> {
+    #[cfg(feature = "tracing")]
+    crate::obs::error_response(error_status(status), msg);
+    flagged_error_wire(
+        error_status(status),
+        msg,
+        header_write::ErrorFlag::HandlerRan,
+    )
+}
+
+/// [`error_wire`]'s shape with a metadata flag (`status` already valid).
+fn flagged_error_wire(status: u16, msg: &str, flag: header_write::ErrorFlag) -> Vec<u8> {
     let body = msg.as_bytes();
     let mut out = Vec::with_capacity(4 + WIRE_HEADER_RESERVE + body.len());
     out.extend_from_slice(&[0u8; 4]);
-    header_write::write_panicked_response_header(&mut out, 500, &ERROR_WIRE_HEADERS);
+    header_write::write_flagged_response_header(&mut out, status, &ERROR_WIRE_HEADERS, flag);
     // A single `content-type` header: the length always fits in `u32`.
     let header_len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
     finish_wire_header(&mut out, 4, header_len);

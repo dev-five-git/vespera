@@ -78,7 +78,7 @@ final class DirectModeDispatcher {
                     state, appName, method, path, query, headers, body, retryOnOverflow,
                     currentThreadIsVirtual,
                     currentThreadIsVirtual ? ParkingDispatch::park : VesperaBridge::dispatchBytes,
-                    DirectStash::dispatchResumable, DirectStash.NATIVE, true);
+                    DirectStash.RESUMABLE, DirectStash.NATIVE, true);
         }
     };
 
@@ -195,7 +195,9 @@ final class DirectModeDispatcher {
         // (e.g. set-cookie).
         int bodyLen = WireResponseWriter.applyDirectHeaderAndPositionBody(wireResp, response, method, state);
 
-        // Stream the body region of the direct buffer with an explicit
+        // Stream the body region of the direct buffer: straight to the
+        // container through Servlet 6.1's write(ByteBuffer) when the stream
+        // overrides it (ServletByteBufferWrite), else through an explicit
         // per-thread heap scratch (Channels.newChannel(OutputStream) would
         // allocate its own temporary heap buffer per write).
         if (bodyLen > 0) {

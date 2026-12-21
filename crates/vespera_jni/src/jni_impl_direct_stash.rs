@@ -3,11 +3,14 @@
 //! handler**.
 //!
 //! The natives here are bound to the package-private Java class
-//! `com.devfive.vespera.bridge.DirectStash` (new symbols — the existing
+//! `com.devfive.vespera.bridge.DirectStash` (the public
 //! `VesperaBridge.dispatchDirect0` keeps its exact-size, discard-on-overflow
-//! contract).
+//! contract).  They take the native ADDRESSES of the calling thread's pooled
+//! direct buffers (`dispatchResumableAt0` / `fetchAt0`; see
+//! [`super::run_address_symbol`] for the safety argument), so the hot path
+//! makes no JNI call to resolve the buffers.
 //!
-//! # `dispatchResumable0` sentinel protocol
+//! # `dispatchResumableAt0` sentinel protocol
 //!
 //! Same `jint` protocol as `dispatchDirect0` — `>= 0` complete,
 //! `Integer.MIN_VALUE` unrepresentable — except for an overflow: it returns
@@ -19,16 +22,24 @@
 //! a handler panic's `500` wire is stashed like any response, so the handler
 //! never re-runs): an 8-byte big-endian token (never `0`) followed by a
 //! flags byte ([`FLAG_EXACT`], [`FLAG_STREAM`]).  The token is redeemed with
-//! `fetch0` (copy into a larger buffer), `stream0` (header-first streaming)
+//! `fetchAt0` (copy into a larger buffer), `stream0` (header-first streaming)
 //! or released with `discard0`.  An unredeemed entry is kept until it is
-//! redeemed or expires after [`STASH_TTL`] (swept on every stash access —
-//! put, fetch, stream, discard).  A live entry is never evicted early: the
-//! handler already ran for it, and evicting it would turn a correct response
-//! into a failed redemption.  Only a fresh stash is refused, and only past
-//! the hard ceilings [`MAX_STASHED`] / [`MAX_STASHED_BYTES`] (after the
-//! expired entries are swept); a refused overflow answers a retryable `503`
-//! wire.  One response larger than the byte ceiling is kept alone when the
-//! stash is empty.  An entry is counted at its full size when its length is
+//! redeemed or expires after the configured TTL
+//! ([`vespera_inprocess::direct_stash_ttl`], default 30 s): swept on every
+//! stash access (put, fetch, stream, discard) and, while the stash holds
+//! anything, by a sweeper task on the shared runtime that wakes at the
+//! oldest entry's expiry (see [`arm_sweeper`]), so an abandoned response
+//! does not wait for the next DIRECT overflow to be released.  A live entry
+//! is never evicted early: the handler already ran for it, and evicting it
+//! would turn a correct response into a failed redemption.  Only a fresh
+//! stash is refused, and only past the configured ceilings
+//! ([`vespera_inprocess::direct_stash_max_entries`] /
+//! [`vespera_inprocess::direct_stash_max_bytes`], after the expired entries
+//! are swept).  The handler has already run for a refused overflow, so it is
+//! answered with a `500` wire flagged `"handler_ran":"true"`
+//! ([`vespera_inprocess::handler_ran_error_wire`]): the request must not be
+//! retried blindly.  One response larger than the byte ceiling is kept alone
+//! when the stash is empty.  An entry is counted at its full size when its length is
 //! exact (an exact-length body may sit in memory unread), else at what it
 //! holds in memory (its header and the body bytes already read); see
 //! `stash_cost`.  Expiry pops the expired prefix of a time-ordered index, so
@@ -41,8 +52,8 @@
 //! drain is stashed normally (it still holds its lease).  Only the
 //! shutdown's cleanup ([`clear_stash`], run after the drain) closes the
 //! stash: it drops every entry and refuses later ones, so an overflow after
-//! it answers the retryable `503` wire instead of a handle nothing would
-//! release.
+//! it answers the `handler_ran` `500` wire instead of a handle nothing would
+//! release (the handler ran; its response is gone).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
@@ -51,17 +62,15 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use jni::EnvUnowned;
-use jni::objects::{JByteBuffer, JClass};
+use jni::objects::JClass;
 use jni::sys::{jint, jlong};
 use vespera_inprocess::{PendingDirectResponse, ResumableDirectWrite};
 
 use super::{
     DIRECT_UNREPRESENTABLE, block_on_shared_runtime, direct_complete_code, direct_overflow_code,
-    run_direct_symbol, undersized_out_code,
+    run_address_symbol, undersized_out_code,
 };
-use crate::jni_impl::{
-    guard_env_void_symbol, guard_void_symbol, panic_wire, runtime_unavailable_wire,
-};
+use crate::jni_impl::{guard_void_symbol, panic_wire};
 
 /// Bytes of the stash handle written into `out` on overflow.
 pub const STASH_HANDLE_LEN: usize = 9;
@@ -69,53 +78,84 @@ pub const STASH_HANDLE_LEN: usize = 9;
 pub const FLAG_EXACT: u8 = 1;
 /// Flag: the response is an event stream — deliver it with `stream0`.
 pub const FLAG_STREAM: u8 = 2;
-/// How long an unredeemed stash entry is kept.
-pub const STASH_TTL: Duration = Duration::from_secs(30);
-/// Hard ceiling on the number of stashed responses.  Live entries are never
-/// evicted early, so this only refuses a fresh stash (a retryable `503`);
-/// it is a memory ceiling, not a working budget.
-pub const MAX_STASHED: usize = 4096;
-/// Hard ceiling on the bytes the stash holds across its entries (see
-/// `stash_cost`: the full size of an exact-length response).  A fresh stash
-/// that would exceed it is refused, unless the stash is empty (then one
-/// response is kept alone: refusing it would force the handler to run again).
-pub const MAX_STASHED_BYTES: usize = 1024 * 1024 * 1024;
+/// The default TTL of an unredeemed stash entry (tests; production reads
+/// [`vespera_inprocess::direct_stash_ttl`]).
+#[cfg(test)]
+pub const STASH_TTL: Duration = vespera_inprocess::DEFAULT_DIRECT_STASH_TTL;
 
-/// The ceilings a fresh stash must fit under ([`MAX_STASHED`] /
-/// [`MAX_STASHED_BYTES`] in production; tests use small ones).
+/// The ceilings a fresh stash must fit under and the TTL of an entry: the
+/// configured ones in production ([`configured_limits`]), small ones in
+/// tests.  Live entries are never evicted early, so the ceilings only refuse
+/// a fresh stash; they are memory ceilings, not a working budget.  The byte
+/// ceiling counts `stash_cost` (the full size of an exact-length response);
+/// a fresh stash that would exceed it is refused unless the stash is empty
+/// (then one response is kept alone: refusing it would lose a finished
+/// response).
 #[derive(Clone, Copy)]
 struct Limits {
     entries: usize,
     bytes: usize,
+    ttl: Duration,
 }
 
-const HARD_LIMITS: Limits = Limits {
-    entries: MAX_STASHED,
-    bytes: MAX_STASHED_BYTES,
-};
+/// The process's configured stash limits (three `OnceLock` loads; read on
+/// the overflow / fetch paths only, never on a DIRECT dispatch that fits).
+fn configured_limits() -> Limits {
+    Limits {
+        entries: vespera_inprocess::direct_stash_max_entries(),
+        bytes: vespera_inprocess::direct_stash_max_bytes(),
+        ttl: vespera_inprocess::direct_stash_ttl(),
+    }
+}
 
-/// Why a stash was not stored.
+/// Why a stash was not stored.  Either way the handler already ran, so the
+/// overflow is answered with a `handler_ran` `500` (see [`refusal_wire`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
-    /// [`clear_stash`] closed the stash (shutdown): the retryable `503`
-    /// wire of [`runtime_unavailable_wire`].
+    /// [`clear_stash`] closed the stash (shutdown).
     Closed,
-    /// The hard ceilings are reached: a retryable `503` (overload).
+    /// The configured ceilings are reached (overload).
     Full,
+}
+
+/// The wire answering a refused (or, after shutdown, lost) stashed response:
+/// `500` with `"handler_ran":"true"` metadata — the request was executed, so
+/// a blind retry would repeat its side effects.
+fn refusal_wire(refusal: &Refusal) -> Vec<u8> {
+    vespera_inprocess::handler_ran_error_wire(
+        500,
+        match refusal {
+            Refusal::Full => {
+                "the request was executed but its response could not be kept \
+                 (DIRECT overflow stash full); do not retry it blindly"
+            }
+            Refusal::Closed => {
+                "the request was executed but its response could not be kept \
+                 (DIRECT overflow stash closed: the runtime is shutting down); \
+                 do not retry it blindly"
+            }
+        },
+    )
+}
+
+/// The closed [`refusal_wire`]: a stashed response the shutdown dropped
+/// (`DirectStash.stream0` after the shutdown).
+pub fn closed_refusal_wire() -> Vec<u8> {
+    refusal_wire(&Refusal::Closed)
 }
 
 /// One stashed response: when it was stashed, the response, and the bytes
 /// it was counted at (what [`Stash::held`] added for it).
 type Entry = (Instant, PendingDirectResponse, usize);
 
-/// The bytes a response is counted at against [`MAX_STASHED_BYTES`].
+/// The bytes a response is counted at against the byte ceiling.
 ///
 /// [`PendingDirectResponse::held_bytes`] covers only the header and the body
 /// bytes already read.  An exact-length body (a `Full` body, an explicit
 /// `Content-Length`) that cannot fit `out` overflows **before a single frame
 /// is read** (`finish_resumable`'s fast overflow), so a fully materialised
 /// multi-MiB `Full` body counted as its ~200-byte header: the byte ceiling
-/// then admitted up to `MAX_STASHED × max_buffered_response_bytes`.  For an
+/// then admitted up to `max entries × max_buffered_response_bytes`.  For an
 /// exact-length response the whole remaining size
 /// ([`PendingDirectResponse::required_bytes`]) is counted instead — exactly
 /// what it holds when the body is in memory, an over-count only for a lazily
@@ -150,6 +190,8 @@ struct Stash {
     /// Set by [`clear_stash`] (the shutdown's cleanup): no entry is taken
     /// after it, so nothing is stored that no cleanup would ever release.
     closed: bool,
+    /// Whether a sweeper task is running (see [`arm_sweeper`]).
+    sweeper: bool,
 }
 
 impl Stash {
@@ -195,7 +237,7 @@ impl Stash {
         if self.closed {
             return Err((Refusal::Closed, Box::new(pending)));
         }
-        self.sweep(now, evicted);
+        self.sweep(now, limits.ttl, evicted);
         let incoming = stash_cost(&pending);
         let token = if let Some(token) = token {
             // Take the live entry out first: the re-put replaces it.
@@ -245,13 +287,18 @@ impl Stash {
         self.checked_out_bytes -= bytes;
     }
 
-    /// Move every entry older than [`STASH_TTL`] into `evicted`: pops the
-    /// expired prefix of the time-ordered [`Stash::expiry`] index and stops
-    /// at the first live entry.  The only eviction: a live entry is never
-    /// dropped before its TTL.
-    fn sweep(&mut self, now: Instant, evicted: &mut Vec<(Instant, PendingDirectResponse)>) {
+    /// Move every entry older than `ttl` into `evicted`: pops the expired
+    /// prefix of the time-ordered [`Stash::expiry`] index and stops at the
+    /// first live entry.  The only eviction: a live entry is never dropped
+    /// before its TTL.
+    fn sweep(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+        evicted: &mut Vec<(Instant, PendingDirectResponse)>,
+    ) {
         while let Some(&(at, token)) = self.expiry.first() {
-            if now.saturating_duration_since(at) <= STASH_TTL {
+            if now.saturating_duration_since(at) <= ttl {
                 break;
             }
             self.expiry.pop_first();
@@ -288,6 +335,7 @@ static STASH: Mutex<Stash> = Mutex::new(Stash {
     checked_out: 0,
     checked_out_bytes: 0,
     closed: false,
+    sweeper: false,
 });
 
 /// An entry a fetch took out of the stash (see [`Stash::check_out`]).  Its
@@ -316,7 +364,7 @@ fn lock_stash() -> std::sync::MutexGuard<'static, Stash> {
 /// Swept and refused responses are dropped AFTER the lock is released
 /// (dropping a body may run arbitrary code).
 fn stash_put(token: Option<u64>, pending: PendingDirectResponse) -> Result<u64, Refusal> {
-    stash_put_within(token, pending, HARD_LIMITS)
+    stash_put_within(token, pending, configured_limits())
 }
 
 /// [`stash_put`] with explicit ceilings (tests use small ones).
@@ -326,19 +374,60 @@ fn stash_put_within(
     limits: Limits,
 ) -> Result<u64, Refusal> {
     let mut evicted = Vec::new();
-    let outcome = lock_stash().put(token, Instant::now(), pending, limits, &mut evicted);
+    let (outcome, arm) = {
+        let mut stash = lock_stash();
+        let outcome = stash.put(token, Instant::now(), pending, limits, &mut evicted);
+        // Claim the sweeper under the lock (at most one runs); spawned below.
+        let arm =
+            outcome.is_ok() && !stash.sweeper && tokio::runtime::Handle::try_current().is_ok();
+        stash.sweeper |= arm;
+        (outcome, arm)
+    };
     drop(evicted);
+    if arm {
+        arm_sweeper(limits.ttl);
+    }
     outcome.map_err(|(refusal, _refused)| refusal)
+}
+
+/// Spawn the stash sweeper on the current runtime (the shared runtime: every
+/// stash put runs inside a dispatch's `block_on`).  It sleeps until the
+/// oldest entry expires, sweeps, and repeats; it stops (and releases the
+/// `sweeper` claim under the lock, so the next put re-arms it) once the
+/// stash is empty.  Entries are always stashed with the current time, so a
+/// later put never expires before the entry the sweeper waits for.  A
+/// runtime shutdown drops the task; the stash is closed by then
+/// ([`clear_stash`]), so no entry is left without a sweep.
+fn arm_sweeper(ttl: Duration) {
+    drop(tokio::spawn(async move {
+        loop {
+            let wake = {
+                let mut stash = lock_stash();
+                let Some(&(oldest, _)) = stash.expiry.first() else {
+                    stash.sweeper = false;
+                    return;
+                };
+                // 1 ms past the expiry: `sweep` keeps an entry whose age is
+                // exactly `ttl`, and the timer has millisecond granularity.
+                oldest + ttl + Duration::from_millis(1)
+            };
+            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+            let mut evicted = Vec::new();
+            lock_stash().sweep(Instant::now(), ttl, &mut evicted);
+            drop(evicted);
+        }
+    }));
 }
 
 /// Remove `token`'s entry (if still live) and sweep expired ones, so an
 /// abandoned response (and the body / connection it holds) never outlives
-/// [`STASH_TTL`] past the next stash access.  Dropped after the lock.
+/// its TTL past the next stash access.  Dropped after the lock.
 fn stash_take(token: u64) -> Option<PendingDirectResponse> {
+    let ttl = vespera_inprocess::direct_stash_ttl();
     let mut evicted = Vec::new();
     let removed = {
         let mut stash = lock_stash();
-        stash.sweep(Instant::now(), &mut evicted);
+        stash.sweep(Instant::now(), ttl, &mut evicted);
         stash.remove(token)
     };
     drop(evicted);
@@ -350,15 +439,16 @@ pub fn take_stashed(token: jlong) -> Option<PendingDirectResponse> {
     u64::try_from(token).ok().and_then(stash_take)
 }
 
-/// Take a stashed response for a fetch (`fetch0`), sweeping expired entries
+/// Take a stashed response for a fetch (`fetchAt0`), sweeping expired entries
 /// first.  The entry keeps counting toward the ceilings until the returned
 /// [`CheckedOut`] is dropped (see [`Stash::check_out`]).
 fn check_out_stashed(token: jlong) -> Option<(CheckedOut, PendingDirectResponse)> {
     let token = u64::try_from(token).ok()?;
+    let ttl = vespera_inprocess::direct_stash_ttl();
     let mut evicted = Vec::new();
     let checked = {
         let mut stash = lock_stash();
-        stash.sweep(Instant::now(), &mut evicted);
+        stash.sweep(Instant::now(), ttl, &mut evicted);
         stash.check_out(token)
     };
     drop(evicted);
@@ -383,6 +473,8 @@ pub fn reset_stash() {
     let drained = {
         let mut stash = lock_stash();
         stash.closed = false;
+        // A sweeper of a runtime the test dropped never released its claim.
+        stash.sweeper = false;
         stash.drain()
     };
     drop(drained);
@@ -427,21 +519,15 @@ fn handle_flags(required: usize, exact: bool, prefers_streaming: bool) -> u8 {
     flags
 }
 
-/// `503` wire for an overflow the stash refused because it is full (every
-/// live entry is still awaiting redemption, so none is evicted).  Retryable.
-fn stash_full_wire() -> Vec<u8> {
-    vespera_inprocess::error_wire(503, "DIRECT overflow stash is full; retry the request")
-}
-
 /// Stash an overflowing response and write its handle into `out`.
 ///
 /// Called while the dispatch still holds its runtime lease (inside the
 /// `block_on` future), so a shutdown drains it before its `clear_stash`
 /// runs: the stash refuses entries only once that cleanup has closed it (see
 /// the module docs).  An overflow after that, from a dispatch whose drain
-/// timed out, is answered with the retryable `503` every other request gets,
-/// not a handle to a response nothing would ever release.  An overflow the
-/// full stash refuses (see the module docs) answers a `503` too.
+/// timed out, or one the full stash refuses, is answered with the
+/// [`refusal_wire`] (`500`, `"handler_ran":"true"`), not a handle to a
+/// response nothing would ever release: the handler has already run.
 pub fn stash_overflow(out: &mut [u8], pending: PendingDirectResponse) -> jint {
     let code = pending_code(&pending);
     let flags = pending_flags(&pending);
@@ -451,39 +537,49 @@ pub fn stash_overflow(out: &mut [u8], pending: PendingDirectResponse) -> jint {
     }
     let token = match stash_put(None, pending) {
         Ok(token) => token,
-        Err(Refusal::Closed) => return write_error_wire(out, &runtime_unavailable_wire()),
-        Err(Refusal::Full) => return write_error_wire(out, &stash_full_wire()),
+        Err(refusal) => return write_error_wire(out, &refusal_wire(&refusal)),
     };
     out[..8].copy_from_slice(&token.to_be_bytes());
     out[8] = flags;
     code
 }
 
-/// `com.devfive.vespera.bridge.DirectStash.dispatchResumable0(ByteBuffer, int, ByteBuffer) -> int`
+/// `com.devfive.vespera.bridge.DirectStash.dispatchResumableAt0(long, int, long, int) -> int`
 ///
-/// Resumable sibling of `VesperaBridge.dispatchDirect0` (same buffer
-/// contract and safety invariants, same caller-side validation): a
-/// response that overflows `out` is stashed instead of discarded — see the
-/// module docs for the handle protocol.
+/// Resumable sibling of `VesperaBridge.dispatchDirect0` over the native
+/// addresses of the calling thread's pooled direct buffers (resolved once per
+/// buffer by `DirectStash.address0` and cached by the Java caller): no JNI
+/// call on the success path.  A response that overflows `out` is stashed
+/// instead of discarded — see the module docs for the handle protocol, and
+/// [`super::run_address_symbol`] for the memory-safety argument (ownership,
+/// lifetime, bounds) the Java caller upholds.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_dispatchResumable0<'local>(
+pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_dispatchResumableAt0<'local>(
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
-    in_buf: JByteBuffer<'local>,
+    in_addr: jlong,
     in_len: jint,
-    out_buf: JByteBuffer<'local>,
+    out_addr: jlong,
+    out_cap: jint,
 ) -> jint {
-    run_direct_symbol(unowned_env, &in_buf, in_len, &out_buf, dispatch_resumable)
+    run_address_symbol(
+        unowned_env,
+        in_addr,
+        in_len,
+        out_addr,
+        out_cap,
+        dispatch_resumable,
+    )
 }
 
-/// The JVM-free body of `dispatchResumable0`: `None` when the runtime is
-/// unavailable (answered by `run_direct_symbol`).
+/// The JVM-free body of `dispatchResumableAt0`: `None` when the runtime is
+/// unavailable (answered by `dispatch_regions`).
 ///
 /// The same 1 KiB minimum as `dispatchDirect0` ([`undersized_out_code`]):
 /// an `out` below [`vespera_inprocess::MIN_DIRECT_OUT_BYTES`] asks for that
-/// size without dispatching (the input checks of `run_direct_symbol` run
-/// first).  Every synthesized wire (the `500` panic wire, `504`, the `503`
-/// of a refused stash, ...) fits that minimum, so an error wire never
+/// size without dispatching (the input checks of `dispatch_regions` run
+/// first).  Every synthesized wire (the `500` panic wire, `504`, the
+/// `handler_ran` `500` of a refused stash, ...) fits that minimum, so an error wire never
 /// overflows `out` after a handler ran.  Otherwise a retry would re-run the
 /// handler whose response was lost: that is why the minimum matters, and
 /// why the error-wire path ([`write_error_wire`]) is only a guard here.
@@ -516,15 +612,18 @@ fn dispatch_resumable(input: &[u8], out: &mut [u8]) -> Option<jint> {
     })
 }
 
-/// `com.devfive.vespera.bridge.DirectStash.fetch0(long, ByteBuffer) -> int`
+/// `com.devfive.vespera.bridge.DirectStash.fetchAt0(long, long, int) -> int`
 ///
-/// Continue the stashed response `token` into the direct buffer `out`:
+/// Continue the stashed response `token` into the calling thread's pooled
+/// direct buffer at `out_addr` (`out_cap` bytes; same caller contract as
+/// `dispatchResumableAt0`, see [`super::run_address_symbol`]):
 /// `>= 0` complete (the entry is consumed), `-(required)` still too large
 /// (the entry is kept under the same token, with more of the body read),
-/// `Integer.MIN_VALUE` when `out` is not a direct buffer or, while the
+/// `Integer.MIN_VALUE` when `out` is not a usable region or, while the
 /// runtime is live, the token is unknown (expired / evicted / already
 /// redeemed).  After runtime shutdown an unknown token instead answers the
-/// runtime-unavailable `503` wire, written into `out` like any other
+/// closed [`refusal_wire`] (`500`, `"handler_ran":"true"`: the shutdown
+/// dropped a response whose handler ran), written into `out` like any other
 /// response: `>= 0` its length, or `-(len)` when it does not fit (the handle
 /// area is then zeroed, so the caller retries with a larger buffer).  A
 /// configured dispatch timeout bounds the call (`504` wire).
@@ -535,32 +634,31 @@ fn dispatch_resumable(input: &[u8], out: &mut [u8]) -> Option<jint> {
 /// fits in `out` (it always does in practice), and otherwise — or for a
 /// panic outside that guard — throws `RuntimeException`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetch0<'local>(
+pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     token: jlong,
-    out_buf: JByteBuffer<'local>,
+    out_addr: jlong,
+    out_cap: jint,
 ) -> jint {
     let mut code = DIRECT_UNREPRESENTABLE;
     let mut fetch_panicked = false;
-    let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
-        if out_buf.is_null() {
-            return Ok(());
-        }
-        // Two raw JNI calls on the clean native-method entry (see
-        // `direct_region`).
-        let (out_addr, out_cap) = super::direct_region(env, &out_buf)?;
-        // SAFETY: `out_buf` is a live direct buffer (pinned by its local
-        // ref for the whole call) covering `out_cap` writable bytes —
-        // the Java caller only passes its own pooled direct buffers.
-        // The slice never escapes this synchronous `block_on`.
+    let panicked = guard_void_symbol(|| {
+        let Some((out_addr, out_cap)) = super::address_region(out_addr, out_cap) else {
+            return;
+        };
+        // SAFETY: the caller contract of `super::run_address_symbol`: the
+        // region is the native memory of the calling thread's pooled direct
+        // buffer, kept reachable by the Java caller for the whole call,
+        // `out_cap` (its capacity) writable bytes, used by nobody else
+        // while the thread is blocked here.  The slice never escapes this
+        // synchronous `block_on`.
         let out = unsafe { std::slice::from_raw_parts_mut(out_addr, out_cap) };
         let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fetch_into(token, &mut *out)
         }));
         fetch_panicked = fetched.is_err();
         code = fetched.unwrap_or_else(|_| write_complete_wire(out, &panic_wire()));
-        Ok(())
     });
     // A panic outside the fetch guard, or a panic wire that did not fit.
     if panicked || (fetch_panicked && code == DIRECT_UNREPRESENTABLE) {
@@ -575,15 +673,15 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetch0<'local
     code
 }
 
-/// Redeem stash entry `token` into `out` (the body of `fetch0`, run under
+/// Redeem stash entry `token` into `out` (the body of `fetchAt0`, run under
 /// its panic guard).
 pub fn fetch_into(token: jlong, out: &mut [u8]) -> jint {
     let Some((checked, pending)) = check_out_stashed(token) else {
         // `shutdown_runtime` clears the stash once it has drained the
-        // leases — possibly between `dispatchResumable0` and this fetch:
-        // answer the retryable `503` every other request gets, not "expired".
+        // leases — possibly between `dispatchResumableAt0` and this fetch: the
+        // handler ran and its response is gone, not "expired".
         if vespera_inprocess::runtime::runtime_shut_down() {
-            return write_error_wire(out, &runtime_unavailable_wire());
+            return write_error_wire(out, &refusal_wire(&Refusal::Closed));
         }
         return DIRECT_UNREPRESENTABLE;
     };
@@ -601,12 +699,12 @@ pub fn fetch_into(token: jlong, out: &mut [u8]) -> jint {
         }
     });
     drop(checked);
-    // No runtime (shut down, before or during the fetch): the stashed
-    // response is dropped; answer with the runtime-unavailable wire when it
-    // fits.
+    // No runtime (shut down, before or during the fetch) or a closed stash
+    // refusing the re-put: the stashed response is dropped after its handler
+    // ran; answer with the closed refusal wire when it fits.
     fetched
         .flatten()
-        .unwrap_or_else(|| write_error_wire(out, &runtime_unavailable_wire()))
+        .unwrap_or_else(|| write_error_wire(out, &refusal_wire(&Refusal::Closed)))
 }
 
 /// Copy a complete wire response into `out`: its length, or
@@ -637,11 +735,11 @@ fn write_error_wire(out: &mut [u8], wire: &[u8]) -> jint {
 ///
 /// Drop the stashed response `token` (no-op when unknown).
 ///
-/// A discard that races a `fetch0` on the same token is not applied: while a
+/// A discard that races a `fetchAt0` on the same token is not applied: while a
 /// fetch holds the entry checked out, the entry is not in the stash, so the
-/// discard finds nothing; the fetch re-stashes it and it expires after
-/// [`STASH_TTL`].  No Java caller issues that race: every `discard` on a
-/// token runs on the thread that just finished its `fetch0` (or owns the
+/// discard finds nothing; the fetch re-stashes it and it expires after its
+/// TTL.  No Java caller issues that race: every `discard` on a
+/// token runs on the thread that just finished its `fetchAt0` (or owns the
 /// [`StashedOverflowException`] the fetch raised), so the calls on one token
 /// are sequential.
 #[unsafe(no_mangle)]

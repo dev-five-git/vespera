@@ -77,7 +77,7 @@ public class VesperaBridge {
      */
     private static volatile boolean loaded = false;
     /** The cdylib is loaded (set before the pending configuration is applied); guarded by the class lock. */
-    private static boolean nativeLoaded = false;
+    static boolean nativeLoaded = false;
     private static volatile boolean shutDown = false;
     /** Library of the first successful {@link #init(String)}; a re-init with another name is rejected. */
     private static String loadedLibraryName;
@@ -411,7 +411,12 @@ public class VesperaBridge {
      * @param wireRequest length-prefixed binary wire request
      * @return length-prefixed binary wire response
      */
-    public static native byte[] dispatchBytes(byte[] wireRequest);
+    public static byte[] dispatchBytes(byte[] wireRequest) {
+        return dispatchBytes0(wireRequest, wireRequest == null ? 0 : wireRequest.length);
+    }
+
+    /** {@link #dispatchBytes}; {@code length} MUST be {@code wireRequest.length} (saves a JNI call). */
+    private static native byte[] dispatchBytes0(byte[] wireRequest, int length);
 
     /**
      * Asynchronous variant of {@link #dispatchBytes(byte[])}.  Returns

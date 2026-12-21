@@ -4,7 +4,7 @@ use std::sync::Arc;
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteArray, JClass, JObject};
-use jni::sys::jbyteArray;
+use jni::sys::{jbyteArray, jint};
 
 use crate::streaming_closures::{
     DynChunk, DynHeader, LocalEnv, LocalPush, close_on_finish, make_pull_closure,
@@ -250,6 +250,30 @@ pub fn read_request_byte_array(
     // `byte[]` local ref the JVM passed in, and `GetArrayLength` cannot throw
     // for a non-null array.
     let raw_len = unsafe { crate::raw_jni::array_length(env_ptr, array) };
+    // SAFETY: `raw_len` is the array's own length.
+    unsafe { read_request_byte_array_sized(env, request_bytes, raw_len) }
+}
+
+/// [`read_request_byte_array`] with the array length supplied by the caller
+/// (the private `VesperaBridge.dispatchBytes0` passes `wireRequest.length`,
+/// saving the `GetArrayLength` call).
+///
+/// # Safety
+///
+/// When `request_bytes` is non-null, `raw_len` is exactly its length: the
+/// region read is unchecked (a longer `raw_len` would leave bytes
+/// uninitialised behind a thrown `ArrayIndexOutOfBoundsException`).  Same
+/// `CLEAN` precondition as [`read_request_byte_array`].
+pub unsafe fn read_request_byte_array_sized(
+    env: &mut jni::Env<'_>,
+    request_bytes: &JByteArray<'_>,
+    raw_len: jint,
+) -> Result<Vec<u8>, Vec<u8>> {
+    if request_bytes.is_null() {
+        return Err(invalid_input_array_err("null"));
+    }
+    let env_ptr = env.get_raw();
+    let array = request_bytes.as_raw();
     let Ok(len) = usize::try_from(raw_len) else {
         return Err(invalid_input_array_err("length query failed"));
     };
@@ -454,7 +478,9 @@ use support::{
     throw_streaming_abort, track_pull,
 };
 
-/// `com.devfive.vespera.bridge.VesperaBridge.dispatchBytes(byte[]) -> byte[]`
+/// `com.devfive.vespera.bridge.VesperaBridge.dispatchBytes0(byte[], int) -> byte[]`
+/// (private native behind the public Java `dispatchBytes(byte[])`, which
+/// passes `wireRequest.length`: no `GetArrayLength` call here)
 ///
 /// **Synchronous** binary wire-format JNI entry point.  Blocks the
 /// calling thread until the Rust dispatch completes.  The request-array
@@ -473,26 +499,28 @@ use support::{
 /// default). Event streams belong on `dispatchStreaming` /
 /// `dispatchStreamingWithHeader`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchBytes<'local>(
+pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchBytes0<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     request_bytes: JByteArray<'local>,
+    request_len: jint,
 ) -> jbyteArray {
     guard_byte_array_symbol(&mut unowned_env, |env| {
         // Read + dispatch under ONE guard: a panic in the ingress read
         // (e.g. allocation failure for an unbounded request) now also
         // degrades to a wire `500` instead of a thrown Java exception.
-        let response =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || match read_request_byte_array(env, &request_bytes) {
-                    Ok(input) => {
-                        block_on_shared_runtime(vespera_inprocess::dispatch_from_bytes_async(input))
-                            .unwrap_or_else(runtime_unavailable_wire)
-                    }
-                    Err(err_wire) => err_wire,
-                },
-            ))
-            .unwrap_or_else(|_| panic_wire());
+        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            // SAFETY: the private Java caller passes the array's own
+            // length (`wireRequest.length`).
+            || match unsafe { read_request_byte_array_sized(env, &request_bytes, request_len) } {
+                Ok(input) => {
+                    block_on_shared_runtime(vespera_inprocess::dispatch_from_bytes_async(input))
+                        .unwrap_or_else(runtime_unavailable_wire)
+                }
+                Err(err_wire) => err_wire,
+            },
+        ))
+        .unwrap_or_else(|_| panic_wire());
 
         wire_byte_array(env, &response)
     })

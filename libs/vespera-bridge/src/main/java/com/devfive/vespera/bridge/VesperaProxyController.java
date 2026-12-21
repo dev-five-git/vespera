@@ -229,6 +229,7 @@ public class VesperaProxyController {
                 new ProxyServletResponse(servletResponse, requestIdHeader, requestId, cors);
         final ProxyExchange exchange =
                 new ProxyExchange(log, observers, appTags, request.getMethod(), requestId);
+        response.exchange = exchange;
         // Restored (not removed) afterwards: a filter that put its own id
         // logs with it after chain.doFilter.
         final String previousMdcId = requestId == null ? null : MDC.get(MDC_REQUEST_ID);

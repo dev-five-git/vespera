@@ -154,6 +154,9 @@ final class WireResponseWriter {
         if (acc.panicked) {
             ProxyServletResponse.markPanicked(response);
         }
+        if (acc.handlerRan) {
+            ProxyServletResponse.markHandlerRan(response);
+        }
         return acc;
     }
 
@@ -408,6 +411,9 @@ final class WireResponseWriter {
         if (proxied != null) {
             if (acc.panicked) {
                 proxied.markPanicked();
+            }
+            if (acc.handlerRan) {
+                proxied.markHandlerRan();
             }
             String idHeader = proxied.requestIdHeader();
             if (idHeader != null && httpHeaders.getFirst(idHeader) == null) {

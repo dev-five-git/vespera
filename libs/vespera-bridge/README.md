@@ -196,6 +196,9 @@ vespera:
       dispatch-timeout: 30s                 # deadline → 504 (default: disabled); see below
       async-max-in-flight: 4096             # dispatchAsync concurrency cap → 503
       max-request-producers: 256            # concurrent bidirectional upload producers (0 = unlimited)
+      direct-stash-max-entries: 4096        # DIRECT overflow stash: responses kept for a fetch
+      direct-stash-max-bytes: 268435456     # ... and their bytes (default 4 x the native response cap)
+      direct-stash-ttl: 30s                 # ... and how long an unredeemed one is kept
       default-json-content-type: false      # untyped request body NOT given application/json (default true); see "Spring Security"
       worker-threads: 8                     # shared Tokio runtime workers (default: CPUs)
       max-blocking-threads: 512             # shared runtime blocking pool
@@ -763,11 +766,18 @@ property, default 4 MiB) and returns a read-only view of the response
 valid until the next dispatch on the same thread.  On response
 overflow the finished response stays in a native stash and is copied into
 a grown pooled buffer — **the handler is not re-run**, whatever
-`retryOnOverflow` says.  The stash holds at most 4096 entries and 1 GiB
-(hard ceilings); an entry lives 30 s unless it is redeemed, and a live
-entry is never evicted early.  A fresh overflow past a ceiling is answered
-with a retryable `503` wire (the handler already ran for it, so the caller
-retries the whole request).  A response beyond the pool cap or a
+`retryOnOverflow` says.  The stash holds at most 4096 entries and 4 x the
+native buffered-response cap (1 GiB with the 256 MiB native default, 256 MiB
+under Spring's 64 MiB default; 1 GiB when that cap is unlimited); an entry
+lives 30 s unless it is redeemed, and a live entry is never evicted early (a
+sweeper task on the shared runtime releases expired entries without waiting
+for the next overflow).  The ceilings are configurable (see the table
+below: `vespera.direct.stash.*`).  A fresh overflow past a ceiling is
+answered with a complete `500` wire whose metadata carries
+`"handler_ran":"true"` (`VesperaResponse.handlerRan()`): the handler already
+ran, so the request must **not** be retried blindly.  The Spring proxy logs
+one WARN for it (worded "handler already ran (response lost; do not retry
+blindly)" for unsafe methods).  A response beyond the pool cap or a
 `text/event-stream` response is kept in the stash: the Spring proxy path
 (`keepStash`) throws `StashedOverflowException` (a `BufferTooSmallException`
 subclass, carrying `requiredSize`) and streams it from the stash.  Only the
@@ -1228,13 +1238,16 @@ runs. Configuration precedence (first hit wins, then cached):
 | Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 4 | 1 – 1024 |
 | Tokio worker threads | `vespera.runtime.workerThreads` | `VESPERA_RUNTIME_WORKERS` | logical CPUs | 1 – 1024 |
 | Concurrent upload producers (bidirectional streaming; further uploads wait for a slot) | `vespera.streaming.maxRequestProducers` | `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | `0` = unlimited |
+| DIRECT overflow stash: responses kept | `vespera.direct.stash.maxEntries` | `VESPERA_DIRECT_STASH_MAX_ENTRIES` | 4096 | 1 – 2^20 |
+| DIRECT overflow stash: bytes kept | `vespera.direct.stash.maxBytes` | `VESPERA_DIRECT_STASH_MAX_BYTES` | 4 x the native buffered-response cap (1 GiB when unlimited) | >= 1 |
+| DIRECT overflow stash: TTL of an unredeemed response | `vespera.direct.stash.ttlMillis` | `VESPERA_DIRECT_STASH_TTL_MS` | 30 000 | 100 – 600 000 |
 
 The slots actually used are further capped so that `chunkBytes x slots` stays at or below
 **64 MiB** of buffered request body per stream (at least 1 slot): with the default 256 KiB
 chunk every configured value up to 256 applies unchanged, but `configureStreaming(8 MiB, 32)`
 runs with 8 slots, silently (no warning).
 
-`maxRequestProducers` is also set by `VesperaBridge.configureMaxRequestProducers(n)` and by the Spring property `vespera.bridge.native.max-request-producers`.
+`maxRequestProducers` is also set by `VesperaBridge.configureMaxRequestProducers(n)` and by the Spring property `vespera.bridge.native.max-request-producers`; the stash ceilings by `vespera.bridge.native.direct-stash-max-entries` / `direct-stash-max-bytes` / `direct-stash-ttl`.
 
 Whether a non-empty request body without `Content-Type` is given `content-type: application/json` (default `true`) is set the same way: `VesperaBridge.configureDefaultJsonContentType(boolean)` > `-Dvespera.request.defaultJsonContentType=true|false` > `VESPERA_DEFAULT_JSON_CONTENT_TYPE` > `true`; Spring: `vespera.bridge.native.default-json-content-type`. Set it to `false` for browser-facing apps (see *Spring Security*, "`Json<T>` is no CSRF defence here").
 
