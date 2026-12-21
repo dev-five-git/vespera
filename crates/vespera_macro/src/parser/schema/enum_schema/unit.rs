@@ -147,7 +147,9 @@ pub fn derives_serde_repr(attrs: &[syn::Attribute], side: SerdeSide) -> bool {
 /// for the first). serde attributes (`rename`, `skip`) do not apply, except
 /// `#[serde(other)]`, which makes the request view accept any integer. A
 /// discriminant that is not an integer literal (`= BASE + 1`) cannot be
-/// evaluated here, so the schema is a plain `{type: integer}`.
+/// evaluated here, so the schema is `{type: integer}` bounded by the
+/// `#[repr(..)]` integer type: `Deserialize_repr` rejects every value outside
+/// it, and the bounds are a superset of the real discriminants.
 pub(super) fn parse_serde_repr_enum(
     enum_item: &syn::ItemEnum,
     description: Option<String>,
@@ -189,10 +191,53 @@ pub(super) fn parse_serde_repr_enum(
             _ => values = None,
         }
     }
+    // Without the discriminant list the `#[repr]` width is the only bound.
+    let bounds = if values.is_none() {
+        repr_range(&enum_item.attrs)
+    } else {
+        None
+    };
     Some(Schema {
         description,
         r#enum: values.filter(|values| !values.is_empty()),
+        minimum: bounds.map(|(low, _)| low),
+        maximum: bounds.map(|(_, high)| high),
         ..Schema::integer()
+    })
+}
+
+/// The range of the integer type named by a `#[repr(..)]` attribute, as
+/// `(minimum, maximum)`. `None` without one. The bounds are `f64` (the schema
+/// field's type): a 64-bit maximum rounds up, so the range stays a superset.
+fn repr_range(attrs: &[syn::Attribute]) -> Option<(f64, f64)> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("repr"))
+        .filter_map(|attr| attr.meta.require_list().ok())
+        .flat_map(|list| list.tokens.clone())
+        .find_map(|token| match token {
+            proc_macro2::TokenTree::Ident(ident) => integer_range(&ident.to_string()),
+            _ => None,
+        })
+}
+
+/// The bounds of a Rust integer type name (`usize` as 64-bit, the widest
+/// platform case). The `as f64` casts round the 64- and 128-bit limits, and
+/// the rounding only moves a maximum up, which is what a superset needs.
+#[allow(clippy::cast_precision_loss)]
+fn integer_range(name: &str) -> Option<(f64, f64)> {
+    Some(match name {
+        "u8" => (0.0, f64::from(u8::MAX)),
+        "u16" => (0.0, f64::from(u16::MAX)),
+        "u32" => (0.0, f64::from(u32::MAX)),
+        "u64" | "usize" => (0.0, u64::MAX as f64),
+        "u128" => (0.0, u128::MAX as f64),
+        "i8" => (f64::from(i8::MIN), f64::from(i8::MAX)),
+        "i16" => (f64::from(i16::MIN), f64::from(i16::MAX)),
+        "i32" => (f64::from(i32::MIN), f64::from(i32::MAX)),
+        "i64" | "isize" => (i64::MIN as f64, i64::MAX as f64),
+        "i128" => (i128::MIN as f64, i128::MAX as f64),
+        _ => return None,
     })
 }
 
@@ -299,6 +344,85 @@ mod tests {
     )]
     fn serde_repr_enums(#[case] snapshot: &str, #[case] src: &str, #[case] request: bool) {
         insta::assert_snapshot!(snapshot, schema_json(src, request));
+    }
+
+    /// A discriminant that is not a literal leaves the value list unknown, so
+    /// the `#[repr]` width bounds the schema (the derived `Deserialize_repr`
+    /// rejects anything outside it). Literal discriminants keep the list and
+    /// no bounds; a repr-less enum (not valid `serde_repr`) gets none either.
+    #[rstest]
+    #[case::one_computed_u8(
+        "#[derive(Serialize_repr)] #[repr(u8)] enum E { A = BASE, B = 3 }",
+        Some((0.0, 255.0))
+    )]
+    #[case::all_computed_u32(
+        "#[derive(Serialize_repr)] #[repr(u32)] enum E { A = X + 1, B = Y }",
+        Some((0.0, 4_294_967_295.0))
+    )]
+    #[case::computed_i16(
+        "#[derive(Serialize_repr)] #[repr(i16)] enum E { A = BASE, B }",
+        Some((-32_768.0, 32_767.0))
+    )]
+    #[case::computed_i64_maximum_rounds_up(
+        "#[derive(Serialize_repr)] #[repr(i64)] enum E { A = BASE }",
+        Some((-9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0))
+    )]
+    #[case::repr_among_other_attributes(
+        "#[derive(Serialize_repr)] #[repr(C, u8)] enum E { A = BASE }",
+        Some((0.0, 255.0))
+    )]
+    #[case::computed_u16(
+        "#[derive(Serialize_repr)] #[repr(u16)] enum E { A = BASE }",
+        Some((0.0, 65_535.0))
+    )]
+    #[case::computed_u64(
+        "#[derive(Serialize_repr)] #[repr(u64)] enum E { A = BASE }",
+        Some((0.0, 2f64.powi(64)))
+    )]
+    #[case::computed_usize_as_64_bit(
+        "#[derive(Serialize_repr)] #[repr(usize)] enum E { A = BASE }",
+        Some((0.0, 2f64.powi(64)))
+    )]
+    #[case::computed_u128(
+        "#[derive(Serialize_repr)] #[repr(u128)] enum E { A = BASE }",
+        Some((0.0, 2f64.powi(128)))
+    )]
+    #[case::computed_i8(
+        "#[derive(Serialize_repr)] #[repr(i8)] enum E { A = BASE }",
+        Some((-128.0, 127.0))
+    )]
+    #[case::computed_i32(
+        "#[derive(Serialize_repr)] #[repr(i32)] enum E { A = BASE }",
+        Some((-2_147_483_648.0, 2_147_483_647.0))
+    )]
+    #[case::computed_isize_as_64_bit(
+        "#[derive(Serialize_repr)] #[repr(isize)] enum E { A = BASE }",
+        Some((-2f64.powi(63), 2f64.powi(63)))
+    )]
+    #[case::computed_i128(
+        "#[derive(Serialize_repr)] #[repr(i128)] enum E { A = BASE }",
+        Some((-2f64.powi(127), 2f64.powi(127)))
+    )]
+    #[case::repr_of_a_non_integer_type_has_no_bounds(
+        "#[derive(Serialize_repr)] #[repr(char)] enum E { A = BASE }",
+        None
+    )]
+    #[case::literal_discriminants_keep_the_list(
+        "#[derive(Serialize_repr)] #[repr(u8)] enum E { A = 1, B }",
+        None
+    )]
+    #[case::no_repr_no_bounds("#[derive(Serialize_repr)] enum E { A = BASE }", None)]
+    fn non_literal_discriminants_are_bounded_by_the_repr(
+        #[case] src: &str,
+        #[case] bounds: Option<(f64, f64)>,
+    ) {
+        let item: syn::ItemEnum = syn::parse_str(src).unwrap();
+        let schema = parse_enum_to_schema(
+            &item,
+            &HashSet::<String>::new(),
+            &HashMap::<String, String>::new(),
+        );
+        assert_eq!(schema.minimum.zip(schema.maximum), bounds, "{src}");
     }
 
     /// Parenthesised and invisible-group (`macro_rules!` `$e:expr`)

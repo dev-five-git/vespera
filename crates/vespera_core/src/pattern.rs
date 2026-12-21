@@ -25,6 +25,17 @@
 //!
 //! The classes are rewritten inside a bracketed class too (`[\d.]`, `[^\s]`).
 //!
+//! # Rejected constructs
+//!
+//! A construct that `regex` reads with a different meaning than ECMA-262 is
+//! rejected, not compiled: [`ecma_incompatibility`] gives the reason, and
+//! [`build`] fails with it. Rejected: `\x{..}` / `\u{..}` / `\U....`, `\a`,
+//! `\v`, `\pL` without braces, `\p{^..}`, `\A` / `\z`, `\b{..}` / `\<` / `\>`,
+//! `(?P<..>)`, POSIX `[:alpha:]` classes, a class nested in a class,
+//! `&&` / `--` / `~~` class operations, the `(?s)`, `(?U)`, `(?x)` and `(?R)`
+//! flags, and multi-line `^` / `$` (`(?m)`, whose `regex` meaning stops at
+//! `\n`).
+//!
 //! # Remaining differences
 //!
 //! Everything else keeps the `regex` crate's meaning:
@@ -33,9 +44,8 @@
 //! * `(?i)` folds case by Unicode simple case folding, and under it a `\w`
 //!   inside a bracketed class (`(?i)[\w-]`) also matches `ſ` (U+017F) and the
 //!   Kelvin sign (U+212A), as it does in ECMA-262 only with the `u` flag;
-//! * `\p{..}`, `(?i)` and the other inline flags, `\b{start}` / `\<` and
-//!   `\A` / `\z` are `regex` syntax (ECMA-262 has `\p{..}` only with the `u`
-//!   flag and none of the others);
+//! * `\p{..}` is accepted with its `regex` names (ECMA-262 reads it only in
+//!   `u` mode, where a script name needs `Script=`);
 //! * look-around and back-references, which ECMA-262 has, are rejected at
 //!   compile time by the macro;
 //! * a pattern that turns Unicode off itself and still uses `\s`
@@ -60,7 +70,15 @@ pub const DFA_SIZE_LIMIT: usize = 256 * 1024;
 #[cfg(feature = "pattern")]
 mod ecma;
 #[cfg(feature = "pattern")]
-pub use ecma::{AGREEMENT_CASES, build, ecma_pattern};
+pub use ecma::{AGREEMENT_CASES, build, ecma_incompatibility, ecma_pattern};
+
+/// Whether the error [`build`] returned is the compiled-size limit (rather
+/// than a syntax fault, which `regex` reports as text).
+#[cfg(feature = "pattern")]
+#[must_use]
+pub const fn is_size_limit(error: &regex::Error) -> bool {
+    matches!(error, regex::Error::CompiledTooBig(_))
+}
 
 #[cfg(test)]
 mod tests {
@@ -72,5 +90,15 @@ mod tests {
     fn limits_are_pinned() {
         assert_eq!(SIZE_LIMIT, 10_485_760);
         assert_eq!(DFA_SIZE_LIMIT, 262_144);
+    }
+
+    /// An over-size program is the size limit; a syntax fault is not.
+    #[cfg(feature = "pattern")]
+    #[test]
+    fn is_size_limit_tells_the_size_limit_from_a_syntax_fault() {
+        let too_big = build(r"^\p{L}{5000}$").unwrap_err();
+        assert!(is_size_limit(&too_big), "{too_big}");
+        let syntax = build("(").unwrap_err();
+        assert!(!is_size_limit(&syntax), "{syntax}");
     }
 }

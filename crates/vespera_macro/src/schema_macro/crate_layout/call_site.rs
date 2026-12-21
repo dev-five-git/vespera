@@ -18,7 +18,44 @@ pub fn call_site_file() -> Option<PathBuf> {
     if let Pin::Set(pinned) = PINNED.with(|pinned| pinned.borrow().clone()) {
         return pinned;
     }
-    file_cache::profile::local_file()
+    unpinned_call_site_file()
+}
+
+thread_local! {
+    /// The compiler's answer for this thread, with the epoch it was asked in
+    /// (see [`unpinned_call_site_file`]).
+    static ASKED: std::cell::RefCell<Option<(u64, Option<PathBuf>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The compiler's call-site file on a thread that is not pinned, asked at most
+/// once per macro invocation (epoch): the call site is the invocation's own,
+/// and every `crate_layout` of the invocation would otherwise make one bridge
+/// round trip for it.
+fn unpinned_call_site_file() -> Option<PathBuf> {
+    let epoch = file_cache::current_epoch();
+    if let Some((at, file)) = ASKED.with(|asked| asked.borrow().clone())
+        && at == epoch
+    {
+        return file;
+    }
+    let file = file_cache::profile::local_file();
+    #[cfg(test)]
+    LOCAL_FILE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    ASKED.with(|asked| *asked.borrow_mut() = Some((epoch, file.clone())));
+    file
+}
+
+/// How many times this thread asked the compiler for its call-site file
+/// (tests).
+#[cfg(test)]
+pub fn local_file_calls() -> usize {
+    LOCAL_FILE_CALLS.with(std::cell::Cell::get)
 }
 
 /// What [`call_site_file`] answers on a thread that cannot ask the compiler.
@@ -57,6 +94,18 @@ impl Drop for CallSitePin {
 /// [`call_site_file`] answered `None`, and every `crate::` path resolved in
 /// the `src/lib.rs` layout — wrong for a `vespera!` invoked from `tests/`,
 /// `examples/`, `src/bin/` or a custom target.
+///
+/// The pin reads the file BEFORE it is set, so it can be `None` only when the
+/// compiler's answer is `None` or a fallback force is held process-wide by
+/// another thread at that moment. That second case cannot arise in a rustc
+/// expansion, which is why it is not handled: the force is held only by an
+/// expansion's own thread (it pins before forcing, see
+/// `file_cache::force_fallback`) and by the workers it installs (pinned with
+/// [`install_call_site`]); the spawning thread is blocked in the scope that joins
+/// them, so it cannot pin meanwhile. Threads outside the proc-macro bridge
+/// never see a call-site file anyway (their spans are fallback spans), so
+/// their `None` is the right answer, not a racy one. A host that expanded
+/// two invocations concurrently on two bridge threads would break this proof.
 pub fn pin_call_site() -> CallSitePin {
     if PINNED.with(|pinned| matches!(*pinned.borrow(), Pin::Set(_))) {
         return CallSitePin { set: false };
@@ -101,5 +150,23 @@ pub mod test_call_site {
     /// The override, when one is set.
     pub(in super::super) fn get() -> Option<PathBuf> {
         OVERRIDE.with(|value| value.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a thread that is not pinned the compiler is asked once per epoch.
+    #[test]
+    fn unpinned_answer_is_asked_once_per_epoch() {
+        file_cache::bump_epoch();
+        let before = local_file_calls();
+        let _ = call_site_file();
+        let _ = call_site_file();
+        assert_eq!(local_file_calls() - before, 1);
+        file_cache::bump_epoch();
+        let _ = call_site_file();
+        assert_eq!(local_file_calls() - before, 2);
     }
 }

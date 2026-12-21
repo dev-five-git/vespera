@@ -30,13 +30,16 @@ use crate::schema_macro::file_cache;
 /// directory source paths are normalized against.
 pub type EnvStamp = (Option<String>, Option<String>, Option<String>, PathBuf);
 
-/// The current [`EnvStamp`].
+/// The current [`EnvStamp`]. The manifest directory, the working directory and
+/// the two package variables are each read once per macro invocation (the
+/// per-epoch memos of the file cache and of `crate_layout::crate_var`), not
+/// once per handler and file.
 pub fn env_stamp() -> EnvStamp {
     (
         file_cache::get_manifest_dir(),
-        crate::env_access::var("CARGO_BIN_NAME").ok(),
-        crate::env_access::var("CARGO_PKG_NAME").ok(),
-        std::env::current_dir().unwrap_or_default(),
+        crate::schema_macro::crate_layout::crate_var("CARGO_BIN_NAME"),
+        crate::schema_macro::crate_layout::crate_var("CARGO_PKG_NAME"),
+        file_cache::current_dir().to_path_buf(),
     )
 }
 

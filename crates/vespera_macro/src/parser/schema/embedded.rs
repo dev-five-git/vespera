@@ -24,7 +24,9 @@ use std::{
 
 use vespera_core::schema::{AdditionalProperties, Reference, Schema, SchemaRef};
 
-use super::{enum_schema::single_entry_enum, struct_schema::resolve_reference};
+use super::{
+    enum_schema::single_entry_enum, struct_schema::resolve_reference, type_schema::one_level_deeper,
+};
 
 /// Whether `schema` constrains the keys it does not list itself.
 pub(super) fn constrains_unlisted(schema: &Schema) -> bool {
@@ -162,12 +164,20 @@ fn open_reference(
     // variant is its key (`{"A": null}`, that one key), never the string
     // `"A"`, and its `#[serde(other)]` catch-all also has the map form.
     let keyed = single_entry_enum(&resolved);
-    let opened = open(
-        keyed.as_ref().unwrap_or(&resolved),
-        reopen,
-        known_schemas,
-        struct_definitions,
-        opening,
+    // A chain of distinct components is bounded by the schema recursion limit
+    // too: past it the `$ref` is kept (`None`), as for a component already
+    // being opened.
+    let opened = one_level_deeper(
+        || {
+            open(
+                keyed.as_ref().unwrap_or(&resolved),
+                reopen,
+                known_schemas,
+                struct_definitions,
+                opening,
+            )
+        },
+        || None,
     )
     .or(keyed);
     opening.pop();

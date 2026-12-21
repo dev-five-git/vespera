@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    io::{BufRead as _, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -52,6 +53,12 @@ pub(super) struct VesperaCache {
     /// [`compute_macro_dev_fingerprint`].
     #[serde(default)]
     pub(super) macro_dev_fingerprint: u64,
+    /// Content hash of the same sources ([`macro_dev_content_hash`]), compared
+    /// when the metadata fingerprint differs: a CI cache restore or a checkout
+    /// resets every mtime, and an unchanged source must stay a hit. `0` in a
+    /// header written before it existed (never a match).
+    #[serde(default)]
+    pub(super) macro_dev_content: u64,
     /// Route file path → its stamp: the metadata fingerprint
     /// (`file_utils::file_fingerprint`) while that could be trusted, and the
     /// content hash that decides otherwise (see `stamps`, `crate::trust`).
@@ -135,16 +142,32 @@ impl VesperaCache {
     pub(super) fn is_fresh(&self, key: &CacheKey<'_>) -> bool {
         self.cache_format == CACHE_FORMAT
             && self.macro_version == key.macro_version
-            && self.macro_dev_fingerprint == key.macro_dev_fingerprint
+            && self.macro_dev_matches(key.macro_dev_fingerprint)
             && self.schema_hash == key.schema_hash
             && self.config_hash == key.config_hash
             // Last: a file whose metadata is not trusted is read and hashed.
             && super::stamps::files_unchanged(key.file_fingerprints, &self.files)
     }
 
+    /// Whether the macro sources this header was written from are the current
+    /// ones: the same metadata fingerprint, or else the same content. A
+    /// content match counts as a fallback, so the hit restamps the fingerprint
+    /// ([`Self::restamped`]) and the next one is `stat`-only again.
+    fn macro_dev_matches(&self, fingerprint: u64) -> bool {
+        if self.macro_dev_fingerprint == fingerprint {
+            return true;
+        }
+        if self.macro_dev_content == 0 {
+            return false;
+        }
+        super::stamps::note_fallback();
+        self.macro_dev_content == macro_dev_content_hash()
+    }
+
     /// This header as a hit that verified files by their content re-records
     /// it: each route file with the fingerprint that can be trusted now
-    /// (its content hash is the recorded one, which the hit verified).
+    /// (its content hash is the recorded one, which the hit verified), and the
+    /// macro fingerprint of the running build (equal, or matched by content).
     pub(super) fn restamped(&self, scanned: &HashMap<String, u64>) -> Self {
         // Under `VESPERA_CACHE_VERIFY=content` no fingerprint stays recorded.
         let keep = !crate::trust::verify_content();
@@ -156,7 +179,8 @@ impl VesperaCache {
                     if keep && *recorded == Some(*scanned) {
                         *recorded
                     } else {
-                        super::stamps::recordable_as(Path::new(file), *scanned)
+                        super::stamps::recordable_fingerprint(Path::new(file))
+                            .filter(|current| current == scanned)
                     }
                 });
                 (file.clone(), (fingerprint, *hash))
@@ -164,6 +188,7 @@ impl VesperaCache {
             .collect();
         Self {
             files,
+            macro_dev_fingerprint: compute_macro_dev_fingerprint(),
             ..self.clone()
         }
     }
@@ -699,6 +724,40 @@ fn macro_src_dirs(macro_manifest_dir: &Path) -> [PathBuf; 2] {
     ]
 }
 
+/// Content hash of the macro sources [`compute_macro_dev_fingerprint`] covers,
+/// the same files in the same order, each by its path relative to its source
+/// directory (so a checkout elsewhere still matches). `0` for a packaged macro.
+/// Memoized per proc-macro process like the fingerprint; read only when a
+/// header's fingerprint differs or a header is written.
+pub(super) fn macro_dev_content_hash() -> u64 {
+    static MEMO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MEMO.get_or_init(|| macro_dev_content_for(Path::new(env!("CARGO_MANIFEST_DIR"))))
+}
+
+/// [`macro_dev_content_hash`] of the macro crate at `macro_manifest_dir`.
+fn macro_dev_content_for(macro_manifest_dir: &Path) -> u64 {
+    if macro_manifest_dir.join("Cargo.toml.orig").exists() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for dir in macro_src_dirs(macro_manifest_dir) {
+        let mut files: Vec<PathBuf> = collect_files_fingerprinted(&dir, metadata_fingerprint)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        files.sort();
+        for file in files {
+            file.strip_prefix(&dir).unwrap_or(&file).hash(&mut hasher);
+            // An unreadable file hashes as empty, which only ever matches a
+            // source that is empty too.
+            std::fs::read(&file).unwrap_or_default().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// Fingerprints only Rust files below the supplied directory, taking the root
 /// explicitly so callers and tests share identical ordering and hashing.
 fn fingerprint_rs_directory(macro_src: &Path) -> u64 {
@@ -773,7 +832,10 @@ pub(super) fn mark_cache_hit_probe(path: &Path) {
     std::fs::write(path, format!("{header}\n{metadata}")).unwrap();
 }
 
-/// The header line and the metadata text of a cache file's `content`.
+/// The header line and the metadata text of a cache file's `content` (the
+/// read path reads the header line alone, see [`read_cache_for`]; this is the
+/// test helpers' split).
+#[cfg(test)]
 fn split_cache(content: &str) -> (&str, &str) {
     content.split_once('\n').unwrap_or((content, ""))
 }
@@ -801,14 +863,20 @@ pub(super) fn read_cache_for(
     key: &CacheKey<'_>,
 ) -> Result<FreshCache, Option<Box<VesperaCache>>> {
     super::profile::bump(super::profile::Counter::FileRead);
-    let content = std::fs::read_to_string(cache_path).map_err(|_| None)?;
-    let (header, metadata) = split_cache(&content);
-    let metadata_at = content.len() - metadata.len();
-    let header: VesperaCache = serde_json::from_str(header).map_err(|_| None)?;
+    // The header line is read first: a stale cache's metadata (the bulk of the
+    // file) is never read, and a fresh one's is read below, after the check.
+    let mut reader = std::io::BufReader::new(std::fs::File::open(cache_path).map_err(|_| None)?);
+    let mut content = String::new();
+    reader.read_line(&mut content).map_err(|_| None)?;
+    let header_text = content.strip_suffix('\n').unwrap_or(&content);
+    let header: VesperaCache = serde_json::from_str(header_text).map_err(|_| None)?;
     if !header.is_fresh(key) {
         return Err(Some(Box::new(header)));
     }
-    match serde_json::from_str(metadata) {
+    // Same text as `split_cache`: the metadata starts after the header's line.
+    let metadata_at = content.len();
+    reader.read_to_string(&mut content).map_err(|_| None)?;
+    match serde_json::from_str(&content[metadata_at..]) {
         Ok(metadata) => Ok(FreshCache {
             header,
             metadata,

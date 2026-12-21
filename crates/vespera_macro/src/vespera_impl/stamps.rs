@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::file_utils::file_fingerprint;
 use crate::schema_macro::file_cache;
@@ -51,25 +52,22 @@ pub(super) fn path_fingerprint(path: &Path) -> Option<u64> {
 /// this process's reads ([`crate::trust::racy`] against
 /// [`file_cache::read_floor`]) and under `VESPERA_CACHE_VERIFY=content`.
 pub(super) fn recordable_fingerprint(path: &Path) -> Option<u64> {
-    recordable_if(path, |_| true)
+    recordable_if(path, file_cache::read_floor(), |_| true)
 }
 
-/// [`recordable_fingerprint`], kept only when it is `expected` (the
-/// fingerprint the content was read under: a file that changed since is not
-/// recorded as the one that was read).
-pub(super) fn recordable_as(path: &Path, expected: u64) -> Option<u64> {
-    recordable_if(path, |fingerprint| fingerprint == expected)
-}
-
-fn recordable_if(path: &Path, keep: impl FnOnce(u64) -> bool) -> Option<u64> {
+/// `floor` is the read floor the racy window is judged by: the floor of the
+/// read that produced the content the record holds (see [`file_stamps`]), never
+/// a later one. `keep` admits the fingerprint only when it is the one the
+/// content was read under (a file that changed since is not recorded as the
+/// one that was read).
+fn recordable_if(path: &Path, floor: SystemTime, keep: impl FnOnce(u64) -> bool) -> Option<u64> {
     if crate::trust::verify_content() {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     let fingerprint = file_fingerprint(&meta);
-    (!crate::trust::racy(modified, file_cache::read_floor()) && keep(fingerprint))
-        .then_some(fingerprint)
+    (!crate::trust::racy(modified, floor) && keep(fingerprint)).then_some(fingerprint)
 }
 
 /// Whether the file at `path` still carries the fingerprint `recorded` for it
@@ -93,8 +91,22 @@ pub(super) fn file_stamps(scanned: &HashMap<String, u64>) -> HashMap<String, Fil
         .iter()
         .filter_map(|(file, fingerprint)| {
             let path = Path::new(file);
-            let hash = file_cache::content_hash(path)?;
-            Some((file.clone(), (recordable_as(path, *fingerprint), hash)))
+            // The hash and the racy judgement describe the same read: a text
+            // served from the cache was read at its own floor, which may be
+            // earlier than this epoch's (the fingerprint is judged by that).
+            let (hash, read_floor) = match file_cache::get_file_content_source(path) {
+                Some((content, source)) => (
+                    crate::trust::content_hash(content.as_bytes()),
+                    source.map(|(_, floor)| floor),
+                ),
+                None => (crate::trust::file_content_hash(path)?, None),
+            };
+            let now = file_cache::read_floor();
+            let floor = read_floor.map_or(now, |floor| floor.min(now));
+            Some((
+                file.clone(),
+                (recordable_if(path, floor, |fp| fp == *fingerprint), hash),
+            ))
         })
         .collect()
 }
@@ -166,7 +178,12 @@ mod tests {
         assert_eq!(take_fallbacks(), 0, "stat only");
         assert!(fingerprint_holds(&path, path_fingerprint(&path)));
         assert!(!fingerprint_holds(&path, None));
-        assert_eq!(recordable_as(&path, 7), None, "not the one that was read");
+        let now = file_cache::read_floor();
+        assert_eq!(
+            recordable_if(&path, now, |fingerprint| fingerprint == 7),
+            None,
+            "not the one that was read"
+        );
 
         let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
         assert!(!fingerprint_holds(&path, path_fingerprint(&path)));

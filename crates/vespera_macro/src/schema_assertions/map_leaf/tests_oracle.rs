@@ -17,8 +17,9 @@
 //! and a `Plain` one `Other` in every build where the derive exists, or rustc
 //! rejects the case. A `Refused` case that rustc accepts with one meaning in every
 //! build is an over-refusal. An `Asserted` case that rustc accepts as `Serde` fails
-//! to compile (loud, counted as an over-refusal). Disagreements are minimised by
-//! greedy node deletion, one rustc batch per round.
+//! to compile (loud, counted as an over-refusal). Silent disagreements are minimised
+//! by greedy node deletion, one rustc batch per round; over-refusals are printed as
+//! generated (minimising them only costs time, they never fail the run).
 //!
 //! Runtime: `VESPERA_ORACLE_CASES` (default [`DEFAULT_CASES`]), `VESPERA_ORACLE_SEED`
 //! (decimal), `VESPERA_ORACLE_SKIP=1` (skip; without it a missing rustc
@@ -56,8 +57,10 @@ use crate::schema_assertions::{
 use generate::{Case, CaseLines, Rng};
 use rustc::{ErrorAt, Fakes};
 
-/// The cases of a default run (about 20 s on a laptop-class machine).
-const DEFAULT_CASES: u64 = 2500;
+/// The cases of a default run. Each case costs about 0.1 s of rustc time on the
+/// measured Windows host (2500 cases took 258-276 s there, which overran the CI
+/// budget), so the default is 500 (about 50 s); `VESPERA_ORACLE_CASES` runs more.
+const DEFAULT_CASES: u64 = 500;
 /// The seed of a default run.
 const DEFAULT_SEED: u64 = 0x5EED_0A1E;
 /// Cases per rustc batch.
@@ -456,9 +459,15 @@ fn check_batch(oracle: &Oracle, cases: &[Case]) -> Result<Vec<CaseReport>, Strin
 
 /// Greedy minimisation: while some single node deletion keeps `key`, take the first
 /// one. Each round checks every deletion in one batch.
-fn minimise(oracle: &Oracle, case: &Case, key: &str) -> Result<(Case, CaseReport), String> {
+/// The batch checker is a parameter (a test seam: a passing run never has a silent
+/// disagreement to minimise, so the rustc-backed caller is never run by the tests).
+fn minimise_by(
+    case: &Case,
+    key: &str,
+    mut check: impl FnMut(&[Case]) -> Result<Vec<CaseReport>, String>,
+) -> Result<(Case, CaseReport), String> {
     let mut current = case.clone();
-    let mut report = check_batch(oracle, std::slice::from_ref(&current))?.remove(0);
+    let mut report = check(std::slice::from_ref(&current))?.remove(0);
     loop {
         let mut paths = Vec::new();
         generate::removal_paths(&current.root, &mut Vec::new(), &mut paths);
@@ -470,7 +479,7 @@ fn minimise(oracle: &Oracle, case: &Case, key: &str) -> Result<(Case, CaseReport
                 candidate
             })
             .collect();
-        let reports = check_batch(oracle, &candidates)?;
+        let reports = check(&candidates)?;
         let hit = reports
             .iter()
             .position(|candidate| findings(candidate).iter().any(|f| f.key == key));
@@ -490,6 +499,34 @@ struct Outcome {
     silent: Vec<Disagreement>,
     /// A few minimised over-refusals per key.
     over_refusals: Vec<Disagreement>,
+}
+
+/// The case a finding reports: a silent disagreement is minimised (`minimise`
+/// runs rustc once per node deletion), an over-refusal is reported as generated.
+fn reported<C: Clone, R: Clone>(
+    is_silent: bool,
+    case: &C,
+    case_report: &R,
+    minimise: impl FnOnce() -> Result<(C, R), String>,
+) -> Result<(C, R), String> {
+    if is_silent {
+        minimise()
+    } else {
+        Ok((case.clone(), case_report.clone()))
+    }
+}
+
+/// [`reported`] of one finding, minimised through `oracle` when it is silent.
+fn reported_case(
+    oracle: &Oracle,
+    key: &str,
+    is_silent: bool,
+    case: &Case,
+    case_report: &CaseReport,
+) -> Result<(Case, CaseReport), String> {
+    reported(is_silent, case, case_report, || {
+        minimise_by(case, key, |cases| check_batch(oracle, cases))
+    })
 }
 
 fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
@@ -526,8 +563,11 @@ fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
     let mut over_refusals: Vec<Disagreement> = Vec::new();
     for (key, seen) in &representatives {
         let is_silent = findings_silent(key);
-        for (case, _) in seen.iter().take(if is_silent { PER_KEY } else { 3 }) {
-            let (minimal, report) = minimise(&oracle, case, key)?;
+        for (case, case_report) in seen.iter().take(if is_silent { PER_KEY } else { 3 }) {
+            // Only a silent disagreement fails the run, so only it is minimised
+            // (one rustc round per node deletion, several per representative). An
+            // over-refusal is printed as generated: the agreement check is the same.
+            let (minimal, report) = reported_case(&oracle, key, is_silent, case, case_report)?;
             let source = generate::render_case(&minimal, 0, true).join("\n");
             let found = Disagreement {
                 key: key.clone(),
@@ -649,4 +689,116 @@ fn both_renderings_of_a_batch_share_their_lines() {
                 .contains("derive(Schema)")
         );
     }
+}
+
+/// A silent disagreement is the one case minimised; an over-refusal keeps the
+/// case it was generated as, and the minimiser is never asked for it.
+#[test]
+fn only_a_silent_disagreement_is_minimised() {
+    use std::cell::Cell;
+    let asked = Cell::new(false);
+    let minimised = reported(true, &"generated", &1, || {
+        asked.set(true);
+        Ok(("minimal", 2))
+    });
+    assert_eq!(minimised, Ok(("minimal", 2)));
+    assert!(asked.get());
+
+    asked.set(false);
+    let kept = reported(false, &"generated", &1, || panic!("minimised"));
+    assert_eq!(kept, Ok(("generated", 1)));
+    assert!(!asked.get());
+}
+
+/// Whether a line with `text` is in `nodes` (or in a nested scope of them).
+fn holds_line(nodes: &[generate::Node], text: &str) -> bool {
+    nodes.iter().any(|node| match node {
+        generate::Node::Line { text: line, .. } => *line == text,
+        generate::Node::Mod { body, .. } | generate::Node::Block { body, .. } => {
+            holds_line(body, text)
+        }
+        generate::Node::Derive { .. } => false,
+    })
+}
+
+/// The minimiser deletes every node whose deletion keeps the key, one batch per
+/// round, and stops at the first round where no single deletion keeps it. The
+/// fake checker keeps the key while the `JsonValue` line is in the case.
+#[test]
+fn minimise_deletes_every_node_that_keeps_the_key() {
+    use generate::{Field, Gate, Node};
+    const KEEP: &str = "pub struct JsonValue;";
+    let line = |text: &'static str, binds: &'static [&'static str]| Node::Line {
+        gate: Gate::Always,
+        text,
+        binds,
+        glob: false,
+    };
+    let case = Case {
+        field: Field::Json,
+        root: vec![
+            line("pub struct Map<K, V>(pub K, pub V);", &["Map"]),
+            Node::Mod {
+                gate: Gate::Always,
+                body: vec![line(KEEP, &["JsonValue"]), line("use self::inner::*;", &[])],
+            },
+            Node::Derive { gate: Gate::Always },
+        ],
+    };
+
+    let keeps = CaseReport {
+        verdict: Verdict::Exempt,
+        builds: [Some(Rv::Other), None],
+    };
+    let passes = CaseReport {
+        verdict: Verdict::Plain,
+        builds: [None, None],
+    };
+    let mut rounds = 0;
+    let (minimal, report) = minimise_by(&case, "exempt-but-other@test", |cases| {
+        rounds += 1;
+        Ok(cases
+            .iter()
+            .map(|candidate| {
+                if holds_line(&candidate.root, KEEP) {
+                    keeps.clone()
+                } else {
+                    passes.clone()
+                }
+            })
+            .collect())
+    })
+    .unwrap();
+
+    // Round 1 deletes the `Map` line (the first candidate that keeps the key), round 2
+    // the glob, round 3 finds no deletion that keeps it: the `Mod` with the
+    // `JsonValue` line and the derive remain.
+    assert_eq!(minimal.root.len(), 2);
+    assert!(matches!(&minimal.root[0], Node::Mod { body, .. } if body.len() == 1));
+    assert!(holds_line(&minimal.root, KEEP));
+    assert!(minimal.derive_active(true), "the derive is never deleted");
+    assert!(
+        findings(&report)
+            .iter()
+            .any(|f| f.key == "exempt-but-other@test" && f.silent)
+    );
+    assert_eq!(
+        rounds, 4,
+        "the case itself, then three rounds of candidates"
+    );
+}
+
+/// A checker error ends the minimisation with that error.
+#[test]
+fn minimise_reports_a_checker_failure() {
+    let case = Case {
+        field: generate::Field::Json,
+        root: vec![generate::Node::Derive {
+            gate: generate::Gate::Always,
+        }],
+    };
+    let failed = minimise_by(&case, "exempt-but-other@test", |_| {
+        Err("rustc missing".to_owned())
+    });
+    assert_eq!(failed.err().as_deref(), Some("rustc missing"));
 }

@@ -14,19 +14,35 @@
 //!    as they were. Such a file's metadata is never recorded as trusted: its
 //!    fingerprint is stored as unknown and every later check hashes it, until a
 //!    check finds it old enough and records the fingerprint.
-//! 2. **Change time and identity** ([`change_stamp`], Unix). `cp -p`,
-//!    `rsync -t`, `touch -r`, tar and mtime-normalising checkouts restore the
-//!    mtime, but cannot restore the inode's change time (and usually replace
-//!    the inode). Both are part of every fingerprint there. Windows keeps a
-//!    change time too, but std exposes neither it nor the file index without
-//!    unstable APIs, so on other targets the stamp is `0` and such a restore
-//!    with an equal length is only caught by condition 1 or 3.
+//! 2. **Change time and identity** ([`change_stamp`]). `cp -p`, `rsync -t`,
+//!    `touch -r`, tar and mtime-normalising checkouts restore the mtime, but
+//!    cannot restore the inode's change time (Unix; and they usually replace
+//!    the inode). Both are part of every fingerprint there. Windows has no
+//!    std-visible change time, so it uses the creation time, which a new file
+//!    gets (NTFS may keep it for a name recreated within ~15 s); an in-place
+//!    rewrite that restores the mtime and keeps the length is caught by
+//!    condition 1 or 3 only. Other targets use `0`.
 //! 3. **`VESPERA_CACHE_VERIFY=content`** ([`verify_content`]). Opt-in for CI and
 //!    build sandboxes that pin every mtime to a constant: no metadata is
 //!    trusted, every record is verified by content hash.
+//!
+//! The change stamp and the content hash are FNV-1a 64 (see [`fnv1a`]), not
+//! `DefaultHasher`: both are persisted, and std does not fix that algorithm.
 
-use std::hash::Hasher;
 use std::time::{Duration, SystemTime};
+
+/// FNV-1a 64 offset basis and prime (the published constants).
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a 64 of `bytes`, continuing from `state`. The algorithm is fixed by
+/// its specification, so a value stored in a record means the same on every
+/// toolchain (`DefaultHasher`'s algorithm is unspecified across Rust releases).
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
+}
 
 /// How close to its reader's start a modification must be for a later rewrite
 /// to be able to keep the mtime: the coarsest timestamp tick in common use
@@ -49,17 +65,29 @@ pub fn racy(modified: SystemTime, floor: SystemTime) -> bool {
 #[cfg(unix)]
 pub fn change_stamp(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write_i64(meta.ctime());
-    hasher.write_i64(meta.ctime_nsec());
-    hasher.write_u64(meta.ino());
-    hasher.write_u64(meta.dev());
+    let mut hash = fnv1a(FNV_OFFSET, &meta.ctime().to_le_bytes());
+    hash = fnv1a(hash, &meta.ctime_nsec().to_le_bytes());
+    hash = fnv1a(hash, &meta.ino().to_le_bytes());
+    hash = fnv1a(hash, &meta.dev().to_le_bytes());
     // `0` is "no stamp": never the stamp of a real file.
-    hasher.finish() | 1
+    hash | 1
 }
 
-/// See the Unix twin: nothing a restore cannot keep is readable here.
-#[cfg(not(unix))]
+/// Windows: the creation time, which a file replaced by a new one (an editor's
+/// save-by-rename, `rm` + write) gets afresh even when a tool restores its
+/// mtime. An in-place rewrite keeps it, so that case stays with conditions 1
+/// and 3 (std exposes no change time there). NTFS tunnelling keeps the
+/// creation time of a name recreated within about 15 s of its deletion, so a
+/// quick replacement is not told apart there: conditions 1 and 3 cover it.
+#[cfg(windows)]
+pub fn change_stamp(meta: &std::fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    // `| 1`: never the "no stamp" value `0`.
+    fnv1a(FNV_OFFSET, &meta.creation_time().to_le_bytes()) | 1
+}
+
+/// Other platforms: nothing a restore cannot keep is readable here.
+#[cfg(not(any(unix, windows)))]
 pub const fn change_stamp(_meta: &std::fs::Metadata) -> u64 {
     0
 }
@@ -71,14 +99,11 @@ pub fn verify_content() -> bool {
     crate::env_access::var("VESPERA_CACHE_VERIFY").is_ok_and(|value| value == "content")
 }
 
-/// The content hash a record keeps beside a file's metadata. It only ever
-/// compares the bytes of one path with what the same macro build recorded, so
-/// std's hasher (several times faster than FNV-1a over a megabyte spec) does;
-/// a record of another macro build is never read.
+/// The content hash a record keeps beside a file's metadata: FNV-1a 64 of the
+/// bytes. It is persisted (route, verdict, cron and sidecar records), so it
+/// must be the same algorithm on every toolchain.
 pub fn content_hash(bytes: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
+    fnv1a(FNV_OFFSET, bytes)
 }
 
 /// [`content_hash`] of the file at `path` as it reads now; `None` when it
@@ -150,6 +175,15 @@ mod tests {
         assert!(!verify_content());
     }
 
+    /// The persisted hashes are pinned to the published FNV-1a 64 vectors, so
+    /// a toolchain change cannot make every stored record a miss.
+    #[test]
+    fn content_hash_is_pinned_to_fnv1a() {
+        assert_eq!(content_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(content_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(content_hash(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
     #[test]
     fn hashes_follow_the_content() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -160,8 +194,10 @@ mod tests {
         assert_eq!(file_content_hash(&temp.path().join("gone")), None);
     }
 
-    /// A rewrite that restores the mtime and keeps the length still changes
-    /// the stamp where the platform can tell (Unix: change time / inode).
+    /// A file replaced by a new one, with the mtime restored and the length
+    /// kept, still changes the stamp on Unix (change time / inode). Windows is
+    /// not asserted: NTFS tunnelling keeps the creation time of a quickly
+    /// recreated name (see the Windows [`change_stamp`]).
     #[test]
     fn change_stamp_survives_no_timestamp_restore() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -169,6 +205,7 @@ mod tests {
         std::fs::write(&path, "abc").unwrap();
         let before = std::fs::metadata(&path).unwrap();
         std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "abd").unwrap();
         test_support::set_mtime(&path, before.modified().unwrap());
         let after = std::fs::metadata(&path).unwrap();

@@ -518,3 +518,38 @@ fn cyclic_wrapper_member_terminates_under_deny() {
     let json = serde_json::to_value(&schema).unwrap();
     assert!(json.to_string().contains("\"id\""), "{json}");
 }
+
+/// A chain of distinct structs, each flattening the next, is bounded: the
+/// recursion limit and the resolution budget stop it, so a chain four times the
+/// limit neither overflows the stack nor takes unbounded time (each level
+/// re-resolves the one below it, which is exponential without the budget). The
+/// output stays finite, and the far end (past the limit) never reaches it.
+#[test]
+fn flatten_chain_past_the_recursion_limit_stops() {
+    // Four times the recursion limit (`MAX_SCHEMA_RECURSION_DEPTH`, 32).
+    let links = 128;
+    let mut known = HashSet::new();
+    let mut definitions = HashMap::new();
+    for i in 0..links {
+        let next = i + 1;
+        known.insert(format!("Link{i}"));
+        definitions.insert(
+            format!("Link{i}"),
+            format!("struct Link{i} {{ v{i}: u8, #[serde(flatten)] next: Link{next} }}"),
+        );
+    }
+    known.insert(format!("Link{links}"));
+    definitions.insert(
+        format!("Link{links}"),
+        format!("struct Link{links} {{ end: u8 }}"),
+    );
+    let root: syn::ItemStruct =
+        syn::parse_str("struct Root { #[serde(flatten)] next: Link0 }").unwrap();
+    let json = request_view::with_request_view(|| {
+        serde_json::to_string(&parse_struct_to_schema(&root, &known, &definitions)).unwrap()
+    });
+    // The root refers to the first link; the far end, past the limit, is
+    // never resolved into the output.
+    assert!(json.contains("#/components/schemas/Link0"), "{json}");
+    assert!(!json.contains("\"end\""), "{json}");
+}

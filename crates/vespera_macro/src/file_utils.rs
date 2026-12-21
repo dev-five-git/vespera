@@ -646,11 +646,12 @@ mod tests {
         assert_ne!(entry_fingerprint(&fs::metadata(&file), file_fingerprint), 0);
         let vanished = Err(std::io::Error::other("metadata vanished mid-scan"));
         assert_eq!(entry_fingerprint(&vanished, metadata_fingerprint), 0);
-        // The change stamp (Unix) is the only difference between the two.
+        // The change stamp (Unix change time, Windows creation time) is the
+        // only difference between the two; other targets stamp nothing.
         let meta = fs::metadata(&file).expect("fixture metadata");
         assert_eq!(
             file_fingerprint(&meta) == metadata_fingerprint(&meta),
-            cfg!(not(unix))
+            cfg!(not(any(unix, windows)))
         );
     }
 

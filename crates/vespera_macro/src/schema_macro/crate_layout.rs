@@ -226,7 +226,7 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
         return rooted_at(dir, root);
     }
     let (lib, main) = (src.join("lib.rs"), src.join("main.rs"));
-    let roots = if crate::env_access::var("CARGO_BIN_NAME").is_ok() {
+    let roots = if crate_var("CARGO_BIN_NAME").is_some() {
         vec![main, lib]
     } else if lib_declares_mod(&lib, "main") {
         vec![lib]
@@ -263,8 +263,32 @@ fn is_default_src_root(roots: &[PathBuf], src: &Path) -> bool {
         .any(|root| same_path(root, &src.join("lib.rs")) || same_path(root, &src.join("main.rs")))
 }
 
-fn crate_var(name: &str) -> Option<String> {
-    crate::env_access::var(name).ok()
+/// The value of the environment variable `name`, read once per macro
+/// invocation (epoch): [`crate_layout`] and the layout probes ask for it on
+/// every lookup of a crate's paths, and the value cannot change within one
+/// invocation. A test override ([`crate::env_access::test_env`]) is a new
+/// override table, so an answer read under another table is not served.
+pub fn crate_var(name: &'static str) -> Option<String> {
+    type Asked = (u64, crate::env_access::test_env::Overrides, Option<String>);
+    thread_local! {
+        static VARS: std::cell::RefCell<std::collections::HashMap<&'static str, Asked>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let epoch = file_cache::current_epoch();
+    let overrides = crate::env_access::test_env::snapshot();
+    VARS.with(|vars| {
+        let mut vars = vars.borrow_mut();
+        match vars.get(name) {
+            Some((at, seen, value)) if *at == epoch && std::sync::Arc::ptr_eq(seen, &overrides) => {
+                value.clone()
+            }
+            _ => {
+                let value = crate::env_access::var(name).ok();
+                vars.insert(name, (epoch, overrides, value.clone()));
+                value
+            }
+        }
+    })
 }
 
 /// The root file of the target in `dir` (`tests/`, `src/bin/`, ...) named

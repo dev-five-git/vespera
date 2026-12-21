@@ -1,0 +1,132 @@
+//! The scan-marker pre-filter of the cron walk, remembered per file between
+//! rustc runs.
+//!
+//! `has_scan_marker` decides whether a crate can hold cron jobs at all, and a
+//! crate without any reads every `src` file for it on each `vespera!` /
+//! `export_app!` expansion, because no summary record exists for it. Here each
+//! file's verdict is kept in `target/vespera/cron-marks-<crate tag>.cache` with
+//! the file's fingerprint (when `crate::trust` lets its metadata stand in for
+//! the content) and its content hash, the same rule as the summary cache. A
+//! warm expansion therefore stats the files and reads only those that changed.
+//!
+//! The record is keyed by its format and the macro build: the verdict is a pure
+//! function of the file's content and the marker rule, which the macro build
+//! carries.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::schema_macro::file_cache::{self, FileFingerprint, Parts};
+
+/// On-disk layout version of the marks record.
+const FORMAT: u32 = 1;
+
+/// One file's entry: its fingerprint parts while they can be trusted, its
+/// content hash and whether it carries the marker.
+type Mark = (Option<Parts>, u64, bool);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MarksFile {
+    format: u32,
+    key: u64,
+    entries: HashMap<String, Mark>,
+}
+
+/// The record of the crate whose sources are in `src_dir` (its manifest's
+/// target directory, as the summary cache places its own record).
+pub(super) fn record_path(src_dir: &Path) -> PathBuf {
+    let manifest = src_dir.parent().unwrap_or(src_dir);
+    super::super::path_utils::find_target_dir(manifest)
+        .join("vespera")
+        .join(format!(
+            "cron-marks-{}.cache",
+            super::super::path_utils::current_crate_tag()
+        ))
+}
+
+fn key() -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = super::super::stable_hash::StableHasher::new();
+    hasher.write_u32(FORMAT);
+    hasher.write_u64(super::super::cache::compute_macro_dev_fingerprint());
+    hasher.finish()
+}
+
+/// Whether any `.rs` file under `src_dir` has its content marked by `marks`
+/// (the first marked one ends the scan; the record is then left as it was).
+/// Every other file's verdict is taken from the record while its fingerprint
+/// holds, else from its content: read only when its hash differs from the
+/// recorded one, or when nothing is recorded for it.
+pub(super) fn any_marked(src_dir: &Path, marks: impl Fn(&str) -> bool) -> bool {
+    let path = record_path(src_dir);
+    let key = key();
+    let content_mode = crate::trust::verify_content();
+    let loaded = read_record(&path, key);
+    let mut used = HashMap::new();
+    for file in file_cache::list_rs_files(src_dir).iter() {
+        let display = file.display().to_string();
+        let fingerprint = file_cache::get_file_fingerprint(file);
+        let stored = loaded.get(&display);
+        // The record is trusted only when its fingerprint is known and still the
+        // file's (never under content verification).
+        let trusted = stored
+            .filter(|_| !content_mode)
+            .and_then(|(parts, hash, marked)| {
+                let recorded = parts.and_then(FileFingerprint::from_parts)?;
+                (fingerprint == Some(recorded)).then_some((*parts, *hash, *marked))
+            });
+        let entry = if let Some(entry) = trusted {
+            entry
+        } else {
+            let Some(hash) = file_cache::content_hash(file) else {
+                continue;
+            };
+            let marked = match stored {
+                Some((_, recorded, marked)) if *recorded == hash => *marked,
+                _ => file_cache::get_file_content(file).is_some_and(|content| marks(&content)),
+            };
+            (parts_of(fingerprint, content_mode), hash, marked)
+        };
+        if entry.2 {
+            return true;
+        }
+        used.insert(display, entry);
+    }
+    if used != loaded {
+        write_record(&path, key, &used);
+    }
+    false
+}
+
+/// The parts to record for a file that reads `fingerprint`: only when its
+/// metadata can be trusted (not racy, not under `VESPERA_CACHE_VERIFY=content`).
+fn parts_of(fingerprint: Option<FileFingerprint>, content_mode: bool) -> Option<Parts> {
+    let fingerprint = fingerprint?;
+    (!content_mode && !fingerprint.racy(file_cache::read_floor()))
+        .then(|| fingerprint.to_parts())
+        .flatten()
+}
+
+/// The record at `path` when it is of `key` and this format; empty otherwise
+/// (a miss reads every file once, then records them).
+fn read_record(path: &Path, key: u64) -> HashMap<String, Mark> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<MarksFile>(&bytes).ok())
+        .filter(|file| file.format == FORMAT && file.key == key)
+        .map(|file| file.entries)
+        .unwrap_or_default()
+}
+
+/// Write the record (best-effort: a failed write costs a re-read next time).
+pub(super) fn write_record(path: &Path, key: u64, entries: &HashMap<String, Mark>) {
+    let file = MarksFile {
+        format: FORMAT,
+        key,
+        entries: entries.clone(),
+    };
+    if let (Ok(json), Some(parent)) = (serde_json::to_string(&file), path.parent()) {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = super::super::sidecar_write::write_atomic(path, json);
+    }
+}

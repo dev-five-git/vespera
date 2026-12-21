@@ -135,8 +135,12 @@ pub(super) fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
         // A file that imports a name (`use super::job;`, a glob, or a `use` split
         // over lines) may use a cron alias of its enclosing module without
         // spelling `cron` itself (see [`CronImports::inheriting`]), so every `use`
-        // keyword is parsed, whatever whitespace follows it (R55-MR5-L1).
-        let collect_jobs = content.contains(CRON_ATTR_MARKER) || content.contains("use");
+        // keyword is parsed, whatever whitespace follows it (R55-MR5-L1). An
+        // attribute may name a job the same way (`#[super::job("..")]` with the
+        // parent's `use vespera::cron as job;`), so any `#` (every attribute
+        // has one) also qualifies: the parse decides what is a job.
+        let collect_jobs =
+            content.contains(CRON_ATTR_MARKER) || content.contains("use") || content.contains('#');
         CachedSummary(
             (content.contains("mod") || collect_jobs)
                 .then(|| {

@@ -101,3 +101,31 @@ fn a_forced_fallback_keeps_the_callers_call_site() {
     .join()
     .unwrap();
 }
+
+/// A parallel worker resolves an aliased return-type name through the file its
+/// caller captured, as the sequential path does (a worker's own call site has
+/// no file, so the alias set it read was empty).
+#[test]
+fn parallel_workers_resolve_the_call_site_aliases_like_the_caller() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let file = temp.path().join("routes.rs");
+    fs::write(&file, "use std::collections::BTreeMap as Map;\n").unwrap();
+    let _site = test_call_site::set(file);
+    bump_epoch();
+    let jobs: Vec<usize> = (0..PARALLEL_THRESHOLD * 2).collect();
+    let probe = |_: &usize| -> syn::Result<Option<String>> {
+        let path: syn::Path = syn::parse_str("Map").unwrap();
+        let resolved = crate::schema_assertions::call_site_path(&path).into_owned();
+        Ok(Some(quote::quote!(#resolved).to_string()))
+    };
+
+    let sequential = parallel_filter_map_on(&jobs, &probe, 1).unwrap();
+    let parallel = parallel_filter_map_on(&jobs, &probe, 2).unwrap();
+
+    assert!(
+        sequential[0].contains("BTreeMap"),
+        "the alias resolves on the caller: {}",
+        sequential[0]
+    );
+    assert_eq!(parallel, sequential);
+}

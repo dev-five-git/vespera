@@ -68,9 +68,21 @@ pub(super) fn lookup_files(src_dir: &Path) -> Rc<[SourceFile]> {
             .collect()
     });
     let found = Rc::clone(entry.peek());
-    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
+    MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        // One entry per (crate, build): a long-lived proc-macro server building
+        // many crates or binaries starts the memo over instead of growing it
+        // without bound. A dropped entry is recomputed on its next ask.
+        if memo.len() >= MAX_LOOKUP_MEMO_ENTRIES {
+            memo.clear();
+        }
+        memo.insert(key, entry);
+    });
     found
 }
+
+/// How many (source directory, build identity) scans [`lookup_files`] keeps.
+const MAX_LOOKUP_MEMO_ENTRIES: usize = 16;
 
 /// A file that is a Cargo binary root is a crate of its own, not a module of
 /// the library: it is one only when it is the binary being built
@@ -167,19 +179,24 @@ fn relative_parts<'a>(path: &'a Path, src_dir: &Path) -> Vec<&'a str> {
 }
 
 /// Whether the crate root (`lib.rs`, else `main.rs`) of `src_dir` declares a
-/// top-level `mod bin;`.
+/// top-level `mod bin;`. Asked once per source file of the scan, so the root
+/// is parsed once per content version (`file_cache::derived`), not per file.
 fn root_declares_bin(src_dir: &Path) -> bool {
+    struct DeclaresBin(bool);
     ["lib.rs", "main.rs"]
         .iter()
         .map(|name| src_dir.join(name))
         .find(|root| file_cache::is_file(root))
-        .and_then(|root| file_cache::get_file_content(&root))
-        .and_then(|content| syn::parse_file(&content).ok())
-        .is_some_and(|file| {
-            file.items
-                .iter()
-                .any(|item| matches!(item, syn::Item::Mod(module) if module.ident == "bin"))
+        .and_then(|root| {
+            file_cache::derived(&root, |content| {
+                DeclaresBin(syn::parse_file(content).is_ok_and(|file| {
+                    file.items
+                        .iter()
+                        .any(|item| matches!(item, syn::Item::Mod(module) if module.ident == "bin"))
+                }))
+            })
         })
+        .is_some_and(|declares| declares.0)
 }
 
 /// The build identity the crate-wide scan depends on (`CARGO_BIN_NAME` picks
@@ -193,4 +210,69 @@ pub(super) fn build_identity() -> BuildIdentity {
         crate::env_access::var("CARGO_BIN_NAME").ok(),
         crate::env_access::var("CARGO_PKG_NAME").ok(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The crate root's `mod bin;` is read from its parsed content, and asking
+    /// again for the unchanged root parses nothing (`derived` keeps the answer).
+    #[test]
+    fn root_declares_bin_parses_the_root_once_per_content() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "pub mod routes;\nmod bin;\n").unwrap();
+        file_cache::bump_epoch();
+        assert!(root_declares_bin(&src));
+        let computes = file_cache::derived_computes();
+        assert!(root_declares_bin(&src));
+        assert_eq!(file_cache::derived_computes(), computes);
+        std::fs::write(src.join("lib.rs"), "pub mod routes;\n").unwrap();
+        file_cache::bump_epoch();
+        assert!(!root_declares_bin(&src));
+    }
+
+    /// Past [`MAX_LOOKUP_MEMO_ENTRIES`] builds the memo starts over: every
+    /// build still reads its own list, and a build whose entry was dropped is
+    /// recomputed to the same answer.
+    #[test]
+    fn lookup_memo_starts_over_past_its_cap() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("routes.rs"), "pub fn list() {}\n").unwrap();
+        let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "memo_cap");
+        let names_of = |files: &[SourceFile]| {
+            files
+                .iter()
+                .map(|file| {
+                    file.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        // One build more than the memo holds: the last insert starts it over.
+        for round in 0..=MAX_LOOKUP_MEMO_ENTRIES {
+            let _bin = crate::env_access::test_env::set_var(
+                "CARGO_BIN_NAME",
+                format!("memo_cap_bin{round}"),
+            );
+            file_cache::bump_epoch();
+            assert_eq!(
+                names_of(&lookup_files(&src)),
+                ["routes.rs"],
+                "round {round}"
+            );
+        }
+        // The first build's entry was dropped with the rest: asking again
+        // recomputes it, and the answer is unchanged.
+        let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", "memo_cap_bin0");
+        file_cache::bump_epoch();
+        assert_eq!(names_of(&lookup_files(&src)), ["routes.rs"]);
+    }
 }

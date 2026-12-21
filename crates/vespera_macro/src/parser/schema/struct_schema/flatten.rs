@@ -92,7 +92,7 @@ use super::{
         serde_attrs::{SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
         type_schema::{
             generic_instances, is_external_crate_path, is_external_json_value,
-            parse_type_to_schema_ref,
+            parse_type_to_schema_ref, recursion_limit_schema, resolve_definition,
         },
         wire_override::codec_applies,
     },
@@ -294,7 +294,7 @@ fn leaves_keys(
 fn local_item(
     path: &syn::Path,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> Option<syn::Item> {
+) -> Option<std::rc::Rc<syn::Item>> {
     let scoped =
         super::super::lookup_key(path).filter(|key| struct_definitions.contains_key(key.as_str()));
     let key = match scoped {
@@ -323,7 +323,7 @@ enum FlatEnum {
 fn flat_item(
     ty: &syn::Type,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> Option<syn::Item> {
+) -> Option<std::rc::Rc<syn::Item>> {
     let syn::Type::Path(type_path) = peel(ty) else {
         return None;
     };
@@ -343,7 +343,7 @@ fn flat_enum(
     depth: usize,
 ) -> Option<FlatEnum> {
     let item = flat_item(ty, struct_definitions)?;
-    match &item {
+    match &*item {
         syn::Item::Enum(item)
             if !item
                 .variants
@@ -528,22 +528,31 @@ fn resolve_name(
         return Some(Schema::object_empty());
     }
     let item = crate::parser::schema::item_memo::parse_item(definition.as_ref())?;
-    RESOLVING.with(|stack| stack.borrow_mut().push(name.to_string()));
-    let schema = match &item {
-        syn::Item::Struct(item) => Some(parse_struct_to_schema(
-            item,
-            known_schemas,
-            struct_definitions,
-        )),
-        syn::Item::Enum(item) => Some(parse_enum_to_schema(
-            item,
-            known_schemas,
-            struct_definitions,
-        )),
-        _ => None,
-    };
-    RESOLVING.with(|stack| stack.borrow_mut().pop());
-    schema
+    // Each definition resolved inside another one is a level of the recursion
+    // (a chain of structs that each flatten the next), and the resolutions of
+    // one conversion are budgeted: a flatten graph is otherwise re-resolved
+    // once per path to each definition.
+    resolve_definition(
+        || {
+            RESOLVING.with(|stack| stack.borrow_mut().push(name.to_string()));
+            let schema = match &*item {
+                syn::Item::Struct(item) => Some(parse_struct_to_schema(
+                    item,
+                    known_schemas,
+                    struct_definitions,
+                )),
+                syn::Item::Enum(item) => Some(parse_enum_to_schema(
+                    item,
+                    known_schemas,
+                    struct_definitions,
+                )),
+                _ => None,
+            };
+            RESOLVING.with(|stack| stack.borrow_mut().pop());
+            schema
+        },
+        || Some(recursion_limit_schema(name)),
+    )
 }
 
 /// The type a `#[serde(flatten)]` `field` is documented through — its

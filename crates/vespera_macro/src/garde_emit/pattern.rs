@@ -16,25 +16,31 @@
 //!   classes, so `^\w{1,2000}$` compiles.)
 
 /// Why `pattern` cannot be the regex of field `field_name`; `None` when the
-/// runtime compiles it.
+/// runtime compiles it. One build serves the check; the message says which of
+/// the three refusals applies (ECMA-262 meaning, size limit, syntax).
 pub(super) fn pattern_error(pattern: &str, field_name: &str) -> Option<String> {
-    if let Err(error) = regex_syntax::Parser::new().parse(pattern) {
+    let error = vespera_core::pattern::build(pattern).err()?;
+    let field = format!("`#[schema(pattern = {pattern:?})]` on field `{field_name}`");
+    if let Some(reason) = vespera_core::pattern::ecma_incompatibility(pattern) {
         return Some(format!(
-            "vespera: `#[schema(pattern = {pattern:?})]` on field `{field_name}` is not a valid regex: {error}"
+            "vespera: {field} is not an ECMA-262 pattern: {reason}. A published pattern must \
+             mean the same to the OpenAPI consumer (ECMA-262) as to the validator: write the \
+             ECMA-262 form of the expression."
         ));
     }
-    vespera_core::pattern::build(pattern).err().map(|error| {
+    if vespera_core::pattern::is_size_limit(&error) {
         // `regex` ends its message with a full stop of its own.
         let error = error.to_string();
         let error = error.trim_end_matches('.');
-        format!(
-            "vespera: `#[schema(pattern = {pattern:?})]` on field `{field_name}` cannot be compiled: {error}. \
+        return Some(format!(
+            "vespera: {field} cannot be compiled: {error}. \
              The validator compiles the pattern with a {} MiB size limit; a large bounded repetition of a \
              Unicode class is the usual cause (`\\p{{..}}` and `.` match Unicode; `\\w`, `\\d` and `\\s` are \
              the ASCII / ECMA-262 classes): lower the bound, or use an ASCII class such as `[A-Za-z]`.",
             vespera_core::pattern::SIZE_LIMIT >> 20
-        )
-    })
+        ));
+    }
+    Some(format!("vespera: {field} is not a valid regex: {error}"))
 }
 
 #[cfg(test)]

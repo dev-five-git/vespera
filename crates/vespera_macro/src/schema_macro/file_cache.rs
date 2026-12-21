@@ -56,8 +56,7 @@
 //!   tested, so such a host would be correct and bounded too.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, hash_map::DefaultHasher};
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -97,6 +96,10 @@ use crate::metadata::StructMetadata;
 /// A relation's FK columns: `from` and, when given, `to`.
 type FkColumns = (String, Option<String>);
 
+/// The file content cache and its racy-window rule (see the module docs there).
+mod contents;
+pub use contents::get_file_content_source;
+use contents::{ContentEntry, get_file_content_inner};
 /// Plain data derived from a file's content, reused while the content is.
 mod derived;
 /// Phase-4 path-string resolution caches (struct / FK / module-path / circular
@@ -174,21 +177,20 @@ struct FileCache {
     /// See [`DirEntry`] for the invalidation semantics.
     file_lists: HashMap<PathBuf, DirEntry>,
 
-    /// Cached file contents: file path → (fingerprint, content string).
-    /// The mtime+len [`FileFingerprint`] is checked to invalidate stale
-    /// entries in long-lived processes.
+    /// Cached file contents: file path → content version (see [`ContentEntry`]:
+    /// the text, the fingerprint it was read under, and its racy-window state).
     ///
     /// `Arc<String>` lets the cache hand out cheap pointer-clones instead of
-    /// copying the entire file body on every lookup.  The previous `String`
-    /// variant cloned `O(file_size)` bytes per cache hit and a second time
-    /// on insert; both become single-word `Arc::clone`s.
-    file_contents: HashMap<PathBuf, (FileFingerprint, Arc<String>)>,
+    /// copying the entire file body on every lookup.
+    file_contents: HashMap<PathBuf, ContentEntry>,
 
-    /// Epoch-scoped negative cache for paths whose metadata/content lookup
-    /// fails. Missing `{module}.rs` / `{module}/mod.rs` candidates are probed
-    /// repeatedly during path resolution; once a path is known absent in the
-    /// current macro invocation, avoid re-running `read_to_string` for it.
-    missing_file_content_epoch: HashMap<PathBuf, u64>,
+    /// Epoch-scoped negative cache for paths whose content read fails: a
+    /// missing file, a directory, a non-UTF-8 file. Missing `{module}.rs` /
+    /// `{module}/mod.rs` candidates are probed repeatedly during path
+    /// resolution; a path refused in the current epoch under the same
+    /// fingerprint is not read again (the epoch it was refused in, and the
+    /// fingerprint it was refused under).
+    missing_file_content_epoch: HashMap<PathBuf, (u64, Option<FileFingerprint>)>,
 
     // NOTE: We CANNOT cache `syn::File` or `syn::ItemStruct` across proc-macro
     // invocations. Both `syn` and `proc_macro2` types contain `proc_macro::Span`
@@ -536,22 +538,26 @@ fn parse_file_cached(cache: &mut FileCache, path: &Path) -> Option<syn::File> {
 
 /// Walk every `.rs` file under `dir` and fingerprint the sorted PATHS.
 ///
-/// The fingerprint is a `DefaultHasher` (SipHash) digest in path-sorted order,
-/// deterministic across runs. It changes iff a `.rs` file under `dir` is added,
-/// removed or renamed: a listing dependency is the set of files, never their
-/// content. A computation that reads a listed file records that file's own
-/// fingerprint (and the crate group records every file's), so an edit still
-/// invalidates what read the file, while one that only listed it (or read a
-/// value derived from it with early cut-off) survives. No `fs::metadata` per
-/// listed file.
+/// The fingerprint is the FNV-1a 64 ([`crate::trust::content_hash`]) of the
+/// paths' encoded bytes in path-sorted order, deterministic across runs and
+/// toolchains (it is persisted in verdict records). It changes iff a `.rs`
+/// file under `dir` is added, removed or renamed: a listing dependency is the
+/// set of files, never their content. A computation that reads a listed file
+/// records that file's own fingerprint (and the crate group records every
+/// file's), so an edit still invalidates what read the file, while one that
+/// only listed it (or read a value derived from it with early cut-off)
+/// survives. No `fs::metadata` per listed file.
 fn walk_and_fingerprint(dir: &Path) -> (Vec<PathBuf>, u64) {
     let mut files = Vec::new();
     collect_rs_files_recursive(dir, &mut files);
     files.sort();
 
-    let mut hasher = DefaultHasher::new();
-    files.hash(&mut hasher);
-    (files, hasher.finish())
+    let mut listing = Vec::new();
+    for file in &files {
+        listing.extend_from_slice(file.as_os_str().as_encoded_bytes());
+        listing.push(0xff);
+    }
+    (files, crate::trust::content_hash(&listing))
 }
 
 /// Validate (or build) the [`DirEntry`] for `src_dir` and return its file list.
@@ -688,55 +694,6 @@ pub fn get_struct_definition(path: &Path, struct_name: &str) -> Option<String> {
     })
 }
 
-/// Internal helper: get file content from cache or read from disk.
-/// Checks the mtime+len fingerprint for invalidation.
-///
-/// Returns `Arc<String>` so callers share a single allocation instead of
-/// cloning the whole file body per lookup.
-fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Option<Arc<String>> {
-    let current_fp = get_fingerprint_cached(cache, path);
-    let current_epoch = cache.epoch;
-
-    if let Some(fp) = current_fp
-        && let Some((cached_fp, content)) = cache.file_contents.get(path)
-        && *cached_fp == fp
-    {
-        cache.content_cache_hits += 1;
-        return Some(Arc::clone(content));
-    }
-
-    if current_fp.is_none()
-        && cache
-            .missing_file_content_epoch
-            .get(path)
-            .is_some_and(|epoch| *epoch == current_epoch || cache.sources_stable)
-    {
-        return None;
-    }
-
-    #[cfg(test)]
-    READ_ATTEMPT_COUNT.with(|c| c.set(c.get() + 1));
-    profile::bump(profile::Counter::Read);
-    let Some(content) = std::fs::read_to_string(path).ok().map(Arc::new) else {
-        if current_fp.is_none() {
-            cache
-                .missing_file_content_epoch
-                .insert(path.to_path_buf(), current_epoch);
-        }
-        return None;
-    };
-    cache.file_disk_reads += 1;
-
-    if let Some(fp) = current_fp {
-        cache.missing_file_content_epoch.remove(path);
-        cache
-            .file_contents
-            .insert(path.to_path_buf(), (fp, Arc::clone(&content)));
-    }
-
-    Some(content)
-}
-
 /// Parse a struct definition string via `syn::parse_str`.
 ///
 /// NOTE: Results are NOT cached across calls. `syn::ItemStruct` contains
@@ -831,7 +788,7 @@ fn profile_summary_report() -> Option<String> {
 /// What this thread's caches keep alive: content bytes, entry counts and the
 /// tracked dependencies stored with the path lookups.
 fn retained_line(cache: &FileCache) -> String {
-    let content_bytes: usize = cache.file_contents.values().map(|(_, c)| c.len()).sum();
+    let content_bytes: usize = cache.file_contents.values().map(|e| e.content.len()).sum();
     let definition_bytes: usize = cache
         .struct_definitions
         .values()

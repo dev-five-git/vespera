@@ -153,8 +153,8 @@ mod item_index;
 mod names;
 mod parse_memo;
 use binary_roots::{BuildIdentity, build_identity};
-pub use expansion::expand_return_type_alias;
 use expansion::has_alias_position;
+pub use expansion::{expand_return_type_alias, expand_return_type_alias_in};
 use imports::{
     Import, declares_mod, glob_declares_module, import_kind, imported_nominal, reexported_alias,
     renamed_import, renamed_module,
@@ -943,3 +943,6 @@ mod tests_result_arity;
 
 #[cfg(test)]
 mod tests_inline_super;
+
+#[cfg(test)]
+mod tests_handler_module;

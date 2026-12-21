@@ -186,6 +186,12 @@ pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
 
 /// The call-site file's aliases read by [`call_site_path`]: the file's own, or the
 /// unit test's injected ones ([`with_test_call_site_aliases`]).
+///
+/// The file comes from [`crate::schema_macro::crate_layout::call_site_file`]:
+/// on a parallel worker that is the file its caller captured, since the
+/// worker's own `Span::call_site()` is a fallback span with no file (reading
+/// it there gave an empty alias set, so an aliased return type resolved
+/// differently by core count).
 fn call_site_aliases() -> Vec<(String, String)> {
     #[cfg(test)]
     {
@@ -193,7 +199,7 @@ fn call_site_aliases() -> Vec<(String, String)> {
             return aliases;
         }
     }
-    let file = proc_macro2::Span::call_site().local_file();
+    let file = crate::schema_macro::crate_layout::call_site_file();
     memoized_collector(file.as_deref()).crate_aliases(None)
 }
 
@@ -357,7 +363,7 @@ impl FieldResolver {
     /// derive's type parameters `generics` (the derive's own assertions use it).
     pub(super) fn for_derive(generics: &HashSet<String>, site: &DeriveSite) -> Self {
         Self::new(
-            proc_macro2::Span::call_site().local_file(),
+            crate::schema_macro::crate_layout::call_site_file(),
             generics.iter().cloned().collect(),
             site.clone(),
         )
@@ -502,7 +508,7 @@ pub fn with_declaring_item<T>(ident: &str, convert: impl FnOnce() -> T) -> T {
 /// visible in the module declaring the derive `site`, or all of the file's when
 /// `site` is `None` (a `schema_type!` path has no derive scope).
 fn call_site_crate_aliases(site: Option<&DeriveSite>) -> Vec<(String, String)> {
-    let file = proc_macro2::Span::call_site().local_file();
+    let file = crate::schema_macro::crate_layout::call_site_file();
     let collector = memoized_collector(file.as_deref());
     let scopes = site.and_then(|site| collector.scopes_of(site));
     collector.crate_aliases(scopes.as_deref())
@@ -547,6 +553,13 @@ fn memoized_collector(path: Option<&Path>) -> Rc<UseCollector> {
             && *cached_fingerprint == fingerprint
         {
             return Rc::clone(collector);
+        }
+        // A racy fingerprint (the file was modified inside the racy window of
+        // this read, `trust::racy`) can keep its mtime and length through a
+        // rewrite within the same timestamp tick, so its bindings are never
+        // kept: they are read again on every ask, as the content cache does.
+        if fingerprint.is_some_and(|fp| fp.racy(file_cache::read_floor())) {
+            return Rc::new(collector_at(path));
         }
         let kept = memo.iter().position(|(cached, _, _)| cached == path);
         // Taken out either way: put back as the most recent, or replaced.
@@ -607,7 +620,7 @@ pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
 /// The bare names the file the derive `site` is expanded in imports from
 /// serde_json / SeaORM.
 fn call_site_bare_names(site: &DeriveSite) -> BareNames {
-    let file = proc_macro2::Span::call_site().local_file();
+    let file = crate::schema_macro::crate_layout::call_site_file();
     bare_names_at(file.as_deref(), Some(site))
 }
 

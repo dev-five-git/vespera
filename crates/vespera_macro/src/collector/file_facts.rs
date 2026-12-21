@@ -267,6 +267,9 @@ pub(super) struct RouteFn {
     pub(super) name: String,
     /// Its own `#[cfg(..)]` predicates.
     pub(super) own_cfg: Vec<String>,
+    /// Whether it is test-only (`#[cfg(test)]` and the like, see
+    /// [`test_scope::fn_test_only`]).
+    pub(super) test_only: bool,
     /// The `#[route(path = ..)]` suffix.
     pub(super) custom_path: Option<String>,
     /// Its route metadata, `path` / `module_path` / `file_path` left empty.
@@ -285,6 +288,7 @@ impl RouteFn {
         Some(Self {
             name: function.sig.ident.to_string(),
             own_cfg: module_scope::cfg_predicates(&function.attrs),
+            test_only: test_scope::fn_test_only(&function.attrs),
             custom_path,
             route: super::parsed_route_metadata(
                 function,
