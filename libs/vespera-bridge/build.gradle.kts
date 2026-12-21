@@ -7,7 +7,7 @@ plugins {
     // JAR — no separate artifact. kotlin-stdlib / kotlinx-coroutines are
     // compileOnly (gradle.properties: kotlin.stdlib.default.dependency=false),
     // so the POM stays empty and Java users never load a Kotlin class.
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     jacoco
     id("com.vanniktech.maven.publish") version "0.37.0"
     // CycloneDX SBOM of the published JAR (see "SBOM" at the end of this file).
