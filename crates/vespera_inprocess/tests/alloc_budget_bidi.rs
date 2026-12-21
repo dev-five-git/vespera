@@ -269,7 +269,8 @@ fn bidirectional_allocation_budgets() {
 // loaded): package host floors 20 / 1997 B (inline) and 25 / 790199 B
 // (producer, 3 chunks pulled inline), other floors 0 and 2 / 262176 B
 // (the 4th chunk); extras seen: host +6 / +719 B, other +2 / +64 B. Workspace
-// host floors (`cargo test --workspace`): 22 / 4101 B and 27 / 792303 B.
+// host floors (`cargo test --workspace`): 22 / 4101 B and 27 / 792303 B; macOS
+// CI: 23 / 4165 B and 30 / 792623 B, identical in every upload.
 const fn by_features(package: Bound, workspace: Bound) -> Bound {
     if cfg!(feature = "tracing") {
         workspace
@@ -280,23 +281,24 @@ const fn by_features(package: Bound, workspace: Bound) -> Bound {
 const fn bound(floor: (usize, usize), extra: (usize, usize)) -> Bound {
     Bound { floor, extra }
 }
-/// A workspace host floor measured on Windows and Linux, plus the one 64-byte
-/// allocation macOS CI counts on top of it in every upload.
-const fn on_macos(floor: (usize, usize)) -> (usize, usize) {
+/// A workspace host floor: as measured on Windows and Linux, or on macOS CI,
+/// whose host thread allocates a little more in every upload (the same count
+/// in each one, so still an exact floor).
+const fn per_os(windows_linux: (usize, usize), macos: (usize, usize)) -> (usize, usize) {
     if cfg!(target_os = "macos") {
-        (floor.0 + 1, floor.1 + 64)
+        macos
     } else {
-        floor
+        windows_linux
     }
 }
 const INLINE_HOST: Bound = by_features(
     bound((20, 1_997), (0, 0)),
-    bound(on_macos((22, 4_101)), (0, 0)),
+    bound(per_os((22, 4_101), (23, 4_165)), (0, 0)),
 );
 const INLINE_OTHER: Bound = bound((0, 0), (4, 256));
 const PRODUCER_HOST: Bound = by_features(
     bound((25, 790_199), (12, 2_048)),
-    bound(on_macos((27, 792_303)), (12, 2_048)),
+    bound(per_os((27, 792_303), (30, 792_623)), (12, 2_048)),
 );
 const PRODUCER_OTHER: Bound = bound((2, 262_176), (16, 4_096));
 /// Idle blocking threads made before the producer case.
