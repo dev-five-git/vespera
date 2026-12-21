@@ -12,6 +12,9 @@
 use std::path::{Path, PathBuf};
 
 use super::file_cache;
+use lib_mod::lib_declares_mod;
+/// The memoised `mod` declarations of the library root.
+mod lib_mod;
 pub(super) use crate::cargo_bins::path_key;
 use crate::cargo_bins::{is_built_bin_entry, same_path};
 
@@ -122,6 +125,7 @@ pub fn crate_layout() -> Option<CrateLayout> {
         static MEMO: std::cell::RefCell<Option<(Key, CrateLayout)>> =
             const { std::cell::RefCell::new(None) };
     }
+    file_cache::profile::bump(file_cache::profile::Counter::CrateLayout);
     let manifest_dir = file_cache::get_manifest_dir()?;
     let call_site = call_site_file();
     let key: Key = (
@@ -155,7 +159,7 @@ pub fn call_site_file() -> Option<PathBuf> {
             return Some(file);
         }
     }
-    proc_macro2::Span::call_site().local_file()
+    file_cache::profile::local_file()
 }
 
 /// The layout for a crate in `manifest_dir` whose macro call site is
@@ -169,6 +173,7 @@ pub fn call_site_file() -> Option<PathBuf> {
 /// `src/bin/` file that its `[[bin]]` table names (R87-SMB1-L1), see
 /// [`is_built_bin_entry`].
 pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout {
+    file_cache::profile::bump(file_cache::profile::Counter::LayoutFor);
     let src = manifest_dir.join("src");
     let relative = call_site.and_then(|file| relative_to(file, manifest_dir));
     let parts: Vec<&str> = relative
@@ -254,40 +259,6 @@ fn is_default_src_root(roots: &[PathBuf], src: &Path) -> bool {
     roots
         .iter()
         .any(|root| same_path(root, &src.join("lib.rs")) || same_path(root, &src.join("main.rs")))
-}
-
-/// Whether the library root `lib` declares a top-level `mod <name>;` the build
-/// compiles (a `src/main.rs` declared that way is a module, not a root). An
-/// inline `mod <name> { .. }` or a `#[path]` naming another file loads no
-/// `src/<name>.rs` (R90-SMA1-L1).
-fn lib_declares_mod(lib: &Path, name: &str) -> bool {
-    // Read directly: only a `src/main.rs` lookup asks, and the file cache is
-    // already borrowed while a module path is being computed.
-    std::fs::read_to_string(lib)
-        .ok()
-        .and_then(|content| syn::parse_file(&content).ok())
-        .is_some_and(|file| {
-            file.items.iter().any(|item| {
-                matches!(item, syn::Item::Mod(module)
-                    if module.ident == name
-                        && module.content.is_none()
-                        && loads_own_file(&module.attrs, name)
-                        && !super::cfg_eval::compiled_out(&module.attrs))
-            })
-        })
-}
-
-/// Whether a `mod <name>;` with these attributes loads `<name>.rs` beside the
-/// library root: no `#[path]`, or a `#[path]` naming that same file.
-fn loads_own_file(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("path"))
-        .all(|attr| {
-            matches!(&attr.meta, syn::Meta::NameValue(named)
-                if matches!(&named.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(path), .. })
-                    if path.value().trim_start_matches("./") == format!("{name}.rs")))
-        })
 }
 
 fn crate_var(name: &str) -> Option<String> {

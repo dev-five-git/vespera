@@ -82,7 +82,7 @@ fn test_print_profile_summary_with_profile_env() {
     let before = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert!(before.starts_with("[vespera-profile] File cache stats:\n"));
     assert!(before.contains("\n  struct parses: "));
-    assert!(before.contains("\n  module path: "));
+    assert!(before.contains("\n  struct definitions: "));
     parse_struct_cached("pub struct Probe;").expect("probe parses");
     let after = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert_ne!(before, after, "a struct parse must change the report");
@@ -97,6 +97,42 @@ fn test_print_profile_summary_without_profile_env() {
 
     assert!(profile_summary_report().is_none());
     print_profile_summary();
+}
+
+/// The current directory is read once per epoch and shared by every path key
+/// of the epoch.
+#[test]
+fn current_dir_is_read_once_per_epoch() {
+    use profile::Counter;
+    bump_epoch();
+    let first = current_dir();
+    let reads = profile::get(Counter::CurrentDir);
+    let second = current_dir();
+    assert!(std::rc::Rc::ptr_eq(&first, &second));
+    assert_eq!(&*first, std::env::current_dir().unwrap().as_path());
+    bump_epoch();
+    assert!(!std::rc::Rc::ptr_eq(&first, &current_dir()));
+    // Other test threads read too: the count only ever grows.
+    assert!(profile::get(Counter::CurrentDir) > reads);
+}
+
+/// `VESPERA_PROFILE=epoch` prints the report at every epoch bump (any other
+/// value only where `vespera!` prints it); the report carries the retained
+/// sizes and the process-wide counters.
+#[test]
+fn epoch_profile_prints_at_every_bump() {
+    let _env_guard = crate::env_access::test_env::set_var("VESPERA_PROFILE", "epoch");
+    assert!(profile_every_epoch());
+    bump_epoch();
+    let report = profile_summary_report().expect("VESPERA_PROFILE is set");
+    assert!(report.contains("\n  retained: "), "{report}");
+    assert!(report.contains("\n  retained derived: "), "{report}");
+    assert!(
+        report.contains("\n[vespera-profile] Process-wide counters"),
+        "{report}"
+    );
+    let _env_guard = crate::env_access::test_env::set_var("VESPERA_PROFILE", "1");
+    assert!(!profile_every_epoch());
 }
 
 /// Verify that within one epoch a path's mtime is checked via `fs::metadata`
@@ -177,6 +213,24 @@ fn test_missing_file_content_is_negative_cached_within_epoch() {
         1,
         "missing file should be read once in one epoch"
     );
+}
+
+/// Under rustc a missing file stays missing: it is not read again in later
+/// epochs (elsewhere every epoch re-reads it once, see above).
+#[test]
+fn stable_sources_keep_a_missing_file_missing() {
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp",
+    );
+    let temp_dir = TempDir::new().unwrap();
+    let missing_path = temp_dir.path().join("missing.rs");
+    bump_epoch();
+    let reads = read_attempt_count();
+    assert!(get_file_content(&missing_path).is_none());
+    bump_epoch();
+    assert!(get_file_content(&missing_path).is_none());
+    assert_eq!(read_attempt_count() - reads, 1);
 }
 
 /// Verify cross-entry invalidation semantics.

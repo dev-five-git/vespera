@@ -133,7 +133,7 @@ pub fn find_struct_from_path_detailed(
     ty: &Type,
     _schema_name_hint: Option<&str>,
 ) -> Result<(StructMetadata, Vec<String>), LookupError> {
-    let call_site = proc_macro2::Span::call_site().local_file();
+    let call_site = crate::schema_macro::file_cache::profile::local_file();
     find_struct_with_call_site(ty, call_site.as_deref(), call_site_line())
 }
 
@@ -742,8 +742,7 @@ pub fn call_site_module() -> Option<Vec<String>> {
     if let Some(module) = INHERITED_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
         return Some(module);
     }
-    proc_macro2::Span::call_site()
-        .local_file()
+    crate::schema_macro::file_cache::profile::local_file()
         .and_then(|file| call_site_module_at(file, call_site_line()))
 }
 
@@ -830,8 +829,7 @@ pub fn call_site_definition(
     source: &Type,
     _schema_name_hint: Option<&str>,
 ) -> Option<(StructMetadata, Vec<String>)> {
-    proc_macro2::Span::call_site()
-        .local_file()
+    crate::schema_macro::file_cache::profile::local_file()
         .and_then(|call_site| call_site_definition_in(stored, source, &call_site, call_site_line()))
 }
 

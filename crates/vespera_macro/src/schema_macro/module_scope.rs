@@ -783,13 +783,13 @@ fn normalize_use_path(path: &[String], module: &[String], locals: &HashSet<Strin
     }
 }
 
-type ScopeCache = HashMap<
+type ScopeCache = file_cache::TrackedMemo<
     (Option<super::crate_layout::CrateLayout>, Vec<String>),
-    file_cache::Tracked<Option<Arc<ModuleScope>>>,
+    Option<Arc<ModuleScope>>,
 >;
 
 thread_local! {
-    static SCOPES: RefCell<ScopeCache> = RefCell::new(HashMap::new());
+    static SCOPES: RefCell<ScopeCache> = RefCell::new(file_cache::TrackedMemo::new());
 }
 
 /// The scope of the module at `module_path` (absolute, `crate::..`). `None`
@@ -805,12 +805,7 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
         return None;
     }
     let key = (super::crate_layout::crate_layout(), module_path.to_vec());
-    let cached = SCOPES.with(|scopes| {
-        scopes
-            .borrow_mut()
-            .get_mut(&key)
-            .and_then(file_cache::Tracked::get)
-    });
+    let cached = SCOPES.with(|scopes| scopes.borrow_mut().get(&key));
     if let Some(scope) = cached {
         return scope;
     }

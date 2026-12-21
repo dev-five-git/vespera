@@ -203,6 +203,55 @@ mod tests {
         );
     }
 
+    /// Early cut-off: the cached signatures of a route file depend on the alias
+    /// NAMES of the other `src/` files, not on their content. A function-body
+    /// edit in an unrelated file keeps them cached; a new `type` alias there
+    /// invalidates them (it could now be the alias a handler names).
+    #[test]
+    fn unrelated_body_edits_keep_signatures_cached_new_aliases_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = dir.path().join("src/routes");
+        std::fs::create_dir_all(&routes).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub mod routes;\npub mod other;\n",
+        )
+        .unwrap();
+        std::fs::write(routes.join("mod.rs"), "pub mod users;\n").unwrap();
+        let file = routes.join("users.rs");
+        std::fs::write(&file, SOURCE).unwrap();
+        let other = dir.path().join("src/other.rs");
+        std::fs::write(&other, "pub fn helper() -> u8 { 1 }\n").unwrap();
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        let one = handlers(SOURCE)
+            .into_iter()
+            .find(|sig| sig.ident == "one")
+            .unwrap();
+        file_cache::bump_epoch();
+        let expected = stored_signature_string(&one, Some(&file));
+        let first = file_signatures(&file).unwrap();
+
+        std::fs::write(&other, "pub fn helper() -> u8 { 1 + 22 + 333 }\n").unwrap();
+        file_cache::bump_epoch();
+        assert_eq!(stored_signature_string(&one, Some(&file)), expected);
+        assert!(
+            Rc::ptr_eq(&first, &file_signatures(&file).unwrap()),
+            "a body edit elsewhere keeps the file's signatures"
+        );
+
+        std::fs::write(
+            &other,
+            "pub type Unrelated = u8;\npub fn helper() -> u8 { 1 + 22 + 333 }\n",
+        )
+        .unwrap();
+        file_cache::bump_epoch();
+        assert!(
+            !Rc::ptr_eq(&first, &file_signatures(&file).unwrap()),
+            "a new alias name elsewhere re-expands the file"
+        );
+        assert_eq!(stored_signature_string(&one, Some(&file)), expected);
+    }
+
     #[test]
     fn an_invisible_group_is_found_at_any_depth() {
         let plain: syn::Signature = syn::parse_quote!(fn f() -> Json<User>);

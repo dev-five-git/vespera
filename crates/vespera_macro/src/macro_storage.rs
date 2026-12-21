@@ -250,7 +250,7 @@ fn moved_away(content: &str, name: &str, scope: &str) -> bool {
 /// another module (R58-MR2-2). A `macro_rules!` definition there mentions
 /// names without invoking them, so it does not count (R98-MR2-L1).
 fn invoked_in_module(content: &str, name: &str, scope: &str) -> bool {
-    syn::parse_file(content).is_ok_and(|file| {
+    parse_counted(content).is_ok_and(|file| {
         let mut items: &[syn::Item] = &file.items;
         for segment in scope.split("::").filter(|segment| !segment.is_empty()) {
             items = inline_module_items(items, segment);
@@ -288,7 +288,7 @@ fn inline_module_items<'a>(items: &'a [syn::Item], segment: &str) -> &'a [syn::I
 /// module-level `fn name` of `content`; `None` when there is not exactly one
 /// or the text does not parse.
 fn declaring_module(content: &str, name: &str) -> Option<String> {
-    let file = syn::parse_file(content).ok()?;
+    let file = parse_counted(content).ok()?;
     let mut found = Vec::new();
     collect_fn_modules(&file.items, "", name, &mut found);
     let [module] = found.as_slice() else {
@@ -554,13 +554,20 @@ fn block_comment_end(chars: &[char], start: usize) -> usize {
     chars.len()
 }
 
+/// `syn::parse_file`, counted in the profile report.
+fn parse_counted(content: &str) -> syn::Result<syn::File> {
+    use crate::schema_macro::file_cache::profile;
+    profile::bump(profile::Counter::StorageParse);
+    syn::parse_file(content)
+}
+
 /// How many free `fn <name>` declarations `content` holds (R63-MR2-L1): its
 /// module-level fn items, inline modules included, plus the `fn <name>` text
 /// of a `macro_rules!` body, which may expand to a second declaration. An
 /// impl method, a trait item or a nested fn of the same name is not one of
 /// them. Textual ([`count_fn_declarations`]) when the text does not parse.
 fn count_free_fn_declarations(content: &str, name: &str) -> usize {
-    let Ok(file) = syn::parse_file(content) else {
+    let Ok(file) = parse_counted(content) else {
         return count_fn_declarations(content, name);
     };
     let mut found = Vec::new();

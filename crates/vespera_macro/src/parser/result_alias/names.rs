@@ -33,7 +33,7 @@ use super::binary_roots::{self, BuildIdentity, build_identity};
 use crate::{parser::ident_text, schema_macro::file_cache};
 
 /// The names one file's tokens may declare (see the module docs).
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct FileNames {
     /// `false` when the lexer rejects the file: it may then declare anything.
     lexed: bool,
@@ -98,8 +98,14 @@ impl FileNames {
 
 /// The [`FileNames`] of the file at `path` (once per content version); `None`
 /// when it cannot be read.
+///
+/// Recorded with early cut-off ([`file_cache::derived_cutoff`]): a computation
+/// that read these names (the crate-wide [`src_names`] scan, and through it
+/// every cached handler signature) depends on the NAMES, not on the file, so
+/// editing a function body anywhere under `src/` invalidates nothing, while a
+/// new `type`, `use .. as` or `mod` name does.
 pub(super) fn file_names(path: &Path) -> Option<Rc<FileNames>> {
-    file_cache::derived(path, FileNames::read)
+    file_cache::derived_cutoff(path, FileNames::read)
 }
 
 /// Whether the file at `path` may declare `mod <name>` (inline or file
