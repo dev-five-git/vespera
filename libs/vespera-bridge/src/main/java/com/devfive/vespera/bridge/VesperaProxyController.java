@@ -52,7 +52,7 @@ import java.util.function.BiConsumer;
  * <p>The autoconfigured defaults ({@link HeaderAppNameResolver} on
  * {@code X-Vespera-App} + {@link SmartDispatchModeResolver} since
  * 0.2.0) keep the proxy transparent for every payload size while
- * routing small bounded safe requests through the
+ * routing small bounded requests (safe, and since 0.9.2 unsafe) through the
  * direct-buffer fast path (DIRECT 2.2 µs / SYNC 3.2 µs vs streaming
  * 24.1 µs on a small {@code GET /health}).  Restore the pre-0.2.0
  * bidirectional default with
@@ -223,10 +223,29 @@ public class VesperaProxyController {
     @RequestMapping("/**")
     public Object proxy(HttpServletRequest request,
                         HttpServletResponse servletResponse) throws IOException {
+        return proxy(request, servletResponse, false);
+    }
+
+    /**
+     * {@link #proxy(HttpServletRequest, HttpServletResponse)} for
+     * {@link VesperaProxyHandlerAdapter}: {@code containerResponse} is the
+     * response the {@code DispatcherServlet} got, not Spring's lifecycle
+     * wrapper around it, so the proxy's own wrapper reports write failures as
+     * that wrapper would ({@link ProxyOutputStream}) and a direct-buffer body
+     * can reach a Servlet 6.1 container stream without a copy.
+     */
+    Object proxyContainerResponse(HttpServletRequest request,
+            HttpServletResponse containerResponse) throws IOException {
+        return proxy(request, containerResponse, true);
+    }
+
+    private Object proxy(HttpServletRequest request, HttpServletResponse servletResponse,
+            boolean containerResponse) throws IOException {
         final String requestId = requestIdHeader == null
                 ? null : resolveRequestId(request.getHeader(requestIdHeader));
         final ProxyServletResponse response =
                 new ProxyServletResponse(servletResponse, requestIdHeader, requestId, cors);
+        response.rawResponse = containerResponse;
         final ProxyExchange exchange =
                 new ProxyExchange(log, observers, appTags, request.getMethod(), requestId);
         response.exchange = exchange;
@@ -256,7 +275,18 @@ public class VesperaProxyController {
             exchange.complete(response.isCommitted() ? response.getStatus() : 500,
                     response.panicked(), failure);
             throw failure;
+        } catch (Error fatal) {
+            // OutOfMemoryError (heap, or direct memory), StackOverflowError,
+            // LinkageError...: nothing is answered here (the container does
+            // that), but the request is still reported once — its WARN line
+            // and the observers — before the Error goes on.
+            exchange.complete(response.isCommitted() ? response.getStatus() : 500,
+                    response.panicked(), fatal);
+            throw fatal;
         } finally {
+            // Pooled header arrays the response borrowed (DIRECT) go back to
+            // this thread's pool; a no-op for every other mode.
+            response.returnWrittenStorage();
             if (requestId != null) {
                 ProxyExchange.restoreMdc(previousMdcId);
             }
@@ -345,7 +375,7 @@ public class VesperaProxyController {
                 modeResolver.getClass() == SmartDispatchModeResolver.class
                         ? (SmartDispatchModeResolver) modeResolver : null;
         final RequestShape shape = smartResolver != null
-                ? RequestShape.from(request) : RequestShape.capture(request);
+                ? RequestShape.fresh(request) : RequestShape.capture(request);
         // Path RELATIVE to the servlet context: a Spring app deployed under
         // a non-root context (e.g. server.servlet.context-path=/api) must
         // still forward `/health` — not `/api/health` — so the Rust router
@@ -650,7 +680,7 @@ public class VesperaProxyController {
             long maxBufferedResponseBytes, boolean virtualThread) throws IOException {
         // Parks (instead of pinning the carrier) on a virtual thread.
         byte[] wireResp = ParkingDispatch.dispatchBytes(wireReq, virtualThread);
-        rejectOversizedBufferedResponse(wireResp, javaResponseCap(maxBufferedResponseBytes));
+        rejectOversizedBufferedResponse(wireResp, javaResponseCap(maxBufferedResponseBytes), response);
         WireResponseWriter.writeWireResponse(wireResp, response, method);
     }
 
@@ -672,6 +702,20 @@ public class VesperaProxyController {
      * what the handler produced — the same status the native cap answers),
      * never the request-size status {@code 413}.
      */
+    static void rejectOversizedBufferedResponse(byte[] wireResp, long maxBufferedResponseBytes,
+            HttpServletResponse response) {
+        try {
+            rejectOversizedBufferedResponse(wireResp, maxBufferedResponseBytes);
+        } catch (ResponseStatusException overCap) {
+            // The handler ran and its response is dropped here: flagged
+            // handler_ran, so the WARN for an unsafe method says "do not retry
+            // blindly".
+            ProxyServletResponse.markHandlerRan(response);
+            throw overCap;
+        }
+    }
+
+    /** The cap check itself: throws the {@code 500} for a body above {@code maxBufferedResponseBytes}. */
     static void rejectOversizedBufferedResponse(byte[] wireResp, long maxBufferedResponseBytes) {
         long cap = Math.max(0, maxBufferedResponseBytes);
         if (cap <= 0) {
@@ -835,10 +879,11 @@ public class VesperaProxyController {
      * runs the handler exactly once. Its pooled path keeps a response that
      * overflows the pooled buffer in the native stash and fetches it into a
      * grown buffer or streams it from there (any method); a stash that cannot
-     * take it answers a complete {@code 503}; the legacy re-dispatch it falls
-     * back to without a stash handle is only allowed for safe methods
-     * ({@link DirectModeDispatcher#shouldRetry}), so an unsafe request is
-     * never re-run — it gets an explicit {@code 500} instead.
+     * take it answers a complete {@code 500} flagged {@code handler_ran}; the
+     * legacy re-dispatch it falls back to without a stash handle is only
+     * allowed for safe methods ({@link DirectModeDispatcher#shouldRetry}), so
+     * an unsafe request is never re-run — it gets an explicit {@code 500}
+     * (also flagged {@code handler_ran}) instead.
      */
     void dispatchDirectMode(
             HttpServletResponse response,

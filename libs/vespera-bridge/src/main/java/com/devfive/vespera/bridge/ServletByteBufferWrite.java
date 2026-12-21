@@ -85,6 +85,10 @@ final class ServletByteBufferWrite {
      * written, {@code body} untouched) otherwise.
      */
     static boolean tryWrite(OutputStream out, ByteBuffer body) throws IOException {
+        if (out instanceof ProxyOutputStream proxied) {
+            // The fast handler adapter's stream: straight to the container's.
+            return proxied.tryWriteBuffer(body);
+        }
         MethodHandle write = WRITE;
         if (write == null || !SERVLET_OUTPUT_STREAM.isInstance(out) || !OVERRIDES.get(out.getClass())) {
             return false;
