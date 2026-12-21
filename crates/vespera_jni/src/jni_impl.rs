@@ -302,6 +302,17 @@ pub unsafe fn read_request_byte_array_sized(
     }
     let env_ptr = env.get_raw();
     let array = request_bytes.as_raw();
+    // The length is trusted (see `# Safety`): a release build never asks the
+    // JVM for it.  A debug build of the cdylib checks it against the array
+    // itself, so a Java caller passing anything but `array.length` is caught
+    // by any test run against such a build.
+    // SAFETY: `env_ptr` is the current thread's env, clean by the caller's
+    // contract; `array` is the non-null `byte[]` the JVM passed in.
+    debug_assert_eq!(
+        raw_len,
+        unsafe { crate::raw_jni::array_length(env_ptr, array) },
+        "the Java caller must pass the request array's own length"
+    );
     let Ok(len) = usize::try_from(raw_len) else {
         return Err(invalid_input_array_err("length query failed"));
     };

@@ -4,6 +4,41 @@
 //! `jni_impl.rs` to keep that file within the project's 1000-line
 //! source cap.  Semantics are unchanged; `block_on_shared_runtime` is
 //! reused from the parent module.
+//!
+//! # Trust boundary of the address natives
+//!
+//! Two kinds of entry point live here and in the stash child module:
+//!
+//! * **`dispatchDirect0(ByteBuffer, int, ByteBuffer)`** — the public path
+//!   (behind the validating `VesperaBridge.dispatchDirect`).  The native side
+//!   resolves address and capacity itself (`GetDirectBufferAddress` /
+//!   `GetDirectBufferCapacity`) and bounds every access by them, so a caller
+//!   can at worst corrupt the buffers it passed.
+//! * **`DirectStash.dispatchResumableAt0(long, int, long, int)` and
+//!   `DirectStash.fetchAt0(long, long, int)`** — the pooled hot path.  They
+//!   take raw `(address, length)` pairs and dereference them.  Nothing about
+//!   such a pair can be validated natively: an address is just a number, and
+//!   the only checks possible are the ones made (`0` / negative address,
+//!   negative length, overlap of the two regions).  **Their memory safety
+//!   rests entirely on the Java caller** (the five points on
+//!   [`run_address_symbol`]): whoever can call them can read and write
+//!   arbitrary memory of the process.
+//!
+//! The second kind is therefore not an API.  The natives are package-private
+//! `static native` members of the package-private, `final`
+//! `com.devfive.vespera.bridge.DirectStash`, called only by the bridge's own pooled-buffer code
+//! (`VesperaDirectBufferPool`, `BridgeThreadState`) with the addresses of buffers it allocated and
+//! keeps reachable.  Code that reaches them anyway — reflection with
+//! `setAccessible`, `MethodHandles.privateLookupIn`, a hand-written JNI
+//! `CallStatic*` — already holds a capability equivalent to arbitrary memory
+//! access (`Unsafe`, JNI), so they add nothing for it.  The one path that
+//! needs no such capability is a **split package**: on the class path, any
+//! JAR may define its own class in `com.devfive.vespera.bridge` and call the
+//! package-private natives directly.  The bridge JAR must therefore seal the
+//! package (`Sealed: true` in its manifest; on the module path strong
+//! encapsulation already closes it) — the JVM then refuses a class of that
+//! package from any other code source.  That manifest entry is part of this
+//! contract: without it the boundary is a convention, not an enforcement.
 
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -418,7 +453,7 @@ fn address_region(addr: jlong, len: jint) -> Option<(*mut u8, usize)> {
 }
 
 /// Shared body of the **address-taking** direct symbols
-/// (`DirectStash.dispatchResumableAddr0`): the same contract as
+/// (`DirectStash.dispatchResumableAt0`, `DirectStash.fetchAt0`): the same contract as
 /// [`run_direct_symbol`] over native addresses the trusted package-private
 /// Java caller resolved once per pooled buffer with `DirectStash.address0`
 /// and cached next to the buffer (`BridgeThreadState`).  The success path

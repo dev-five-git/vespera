@@ -7,8 +7,9 @@
 //! `VesperaBridge.dispatchDirect0` keeps its exact-size, discard-on-overflow
 //! contract).  They take the native ADDRESSES of the calling thread's pooled
 //! direct buffers (`dispatchResumableAt0` / `fetchAt0`; see
-//! [`super::run_address_symbol`] for the safety argument), so the hot path
-//! makes no JNI call to resolve the buffers.
+//! [`super::run_address_symbol`] for the safety argument, and the parent
+//! module's *Trust boundary of the address natives* for who may call them), so
+//! the hot path makes no JNI call to resolve the buffers.
 //!
 //! # `dispatchResumableAt0` sentinel protocol
 //!
