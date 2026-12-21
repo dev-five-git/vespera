@@ -1,0 +1,7 @@
+error: vespera: `#[schema(pattern = "^\\w{1,2000}$")]` on field `slug` cannot be compiled: Compiled regex exceeds size limit of 10485760 bytes. The validator compiles the pattern with a 10 MiB size limit; a large bounded repetition of a Unicode class is the usual cause (`\w`, `\d`, `\s` and `.` match Unicode by default): lower the bound, or make the class ASCII with `(?-u:\w)` / `[A-Za-z0-9_]`.
+ --> tests/ui/schema_pattern_too_large.rs:9:23
+  |
+9 | #[derive(Deserialize, Schema)]
+  |                       ^^^^^^
+  |
+  = note: this error originates in the derive macro `Schema` (in Nightly builds, run with -Z macro-backtrace for more info)
