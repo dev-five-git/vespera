@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import java.util.zip.CRC32;
 
 /**
  * Native library lookup/extraction helpers for {@link VesperaBridge}.
@@ -187,7 +188,7 @@ final class VesperaNativeLoader {
             // A bundled digest sidecar spares a warm start the inflate + hash of the resource.
             NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
                     loader::getResourceAsStream, resourcePath,
-                    NativeDigestSidecar.resourceSize(loader, resourcePath));
+                    NativeDigestSidecar.entryOf(loader, resourcePath));
             try {
                 extracted = extractCopy(resourcePath, filename, baseDir, opener, sidecar);
             } catch (IOException e) {
@@ -750,10 +751,12 @@ final class VesperaNativeLoader {
      * bundled resource's digest already known from its {@link NativeDigestSidecar}
      * sidecar ({@code null}: hash the resource first, as without one). With
      * it, a warm start never reads the resource: the cached copy is hashed
-     * against the sidecar digest (and its size checked against the jar
-     * entry's, when known), and a fresh extraction reads the resource once,
-     * hashing what it copies; a copy whose digest differs from the sidecar's
-     * fails like any other integrity mismatch.
+     * against the sidecar digest once its size equals the jar entry's, and a
+     * fresh extraction reads the resource once, hashing what it copies. A
+     * sidecar the bundled library does not match (the cached copy's CRC-32
+     * differs from the jar entry's, or the extracted bytes hash differently)
+     * is stale: it is logged and the extraction starts over without it, so the
+     * library the JAR really holds is the one loaded.
      */
     static Extracted extractCopy(String resourcePath, String filename, Path baseDir, ResourceOpener opener,
             NativeDigestSidecar.BundledDigest sidecar) throws IOException {
@@ -765,7 +768,7 @@ final class VesperaNativeLoader {
             resourceSize = sidecar.size();
         } else {
             try (InputStream in = opener.open()) {
-                resourceSize = digestStream(in, digest);
+                resourceSize = digestStream(in, digest, null);
                 resourceDigest = digest.digest();
             }
         }
@@ -777,8 +780,15 @@ final class VesperaNativeLoader {
 
         // Only a verified-private directory may serve a cached copy: nobody
         // but this user can replace the file between this check and load.
-        if (prepared.reusable() && isVerifiedCopy(target, resourceDigest, digest)
-                && hasExpectedSize(target, resourceSize)) {
+        CRC32 crc = new CRC32();
+        if (prepared.reusable() && verifiedCachedCopy(target, resourceSize, resourceDigest, digest, crc)) {
+            if (sidecar != null && sidecar.crc() >= 0 && sidecar.crc() != crc.getValue()) {
+                // The sidecar names this (older) copy; the JAR holds other bytes.
+                NativeDigestSidecar.warnStale(resourcePath, "the cached copy it names has crc32="
+                        + NativeDigestSidecar.crcHex(crc.getValue()) + " but the bundled library has crc32="
+                        + NativeDigestSidecar.crcHex(sidecar.crc()));
+                return extractCopy(resourcePath, filename, baseDir, opener, null);
+            }
             return new Extracted(target, true);
         }
         if (!prepared.reusable()) {
@@ -801,9 +811,11 @@ final class VesperaNativeLoader {
             requireMatchingSize(resourcePath, copiedBytes, Files.size(temp));
             byte[] copiedDigest = digest.digest();
             if (sidecar != null && !MessageDigest.isEqual(resourceDigest, copiedDigest)) {
-                throw new UnsatisfiedLinkError("Native library integrity check failed for " + resourcePath
-                        + ": the bundled resource does not match its " + NativeDigestSidecar.SIDECAR_SUFFIX
-                        + " sidecar (a modified or inconsistently repackaged JAR).");
+                // Nothing is published under the stale digest; the temp copy goes in `finally`.
+                NativeDigestSidecar.warnStale(resourcePath, "the bundled library hashes to "
+                        + HexFormat.of().formatHex(copiedDigest, 0, DIGEST_PREFIX_HEX / 2) + "..., not "
+                        + hex.substring(0, DIGEST_PREFIX_HEX) + "...");
+                return extractCopy(resourcePath, filename, baseDir, opener, null);
             }
             requireMatchingDigest(resourcePath, resourceDigest, copiedDigest);
             if (Boolean.getBoolean("vespera.native.verifyExtractedDigest")) {
@@ -836,7 +848,7 @@ final class VesperaNativeLoader {
         } catch (IOException moveFailure) {
             // Lost the race (target appeared) or Windows refuses to replace a
             // DLL another JVM has loaded: reuse that file if it is intact.
-            if (isVerifiedCopy(target, expected, digest)) {
+            if (isVerifiedCopy(target, expected, digest, null)) {
                 return false;
             }
             throw moveFailure;
@@ -852,6 +864,16 @@ final class VesperaNativeLoader {
         }
     }
 
+    /**
+     * Whether the cached {@code file} is the expected library: {@code size}
+     * bytes long and hashing to {@code expected}. The size is checked first,
+     * so a copy of another length is never read; {@code crc} receives the
+     * CRC-32 of a file that was hashed.
+     */
+    static boolean verifiedCachedCopy(Path file, long size, byte[] expected, MessageDigest digest, CRC32 crc) {
+        return hasExpectedSize(file, size) && isVerifiedCopy(file, expected, digest, crc);
+    }
+
     /** Whether {@code file} is {@code size} bytes long ({@code size < 0}: unknown, always true). */
     private static boolean hasExpectedSize(Path file, long size) {
         if (size < 0) {
@@ -864,13 +886,13 @@ final class VesperaNativeLoader {
         }
     }
 
-    /** Whether {@code file} exists and its SHA-256 equals {@code expected}. */
-    static boolean isVerifiedCopy(Path file, byte[] expected, MessageDigest digest) {
+    /** Whether {@code file} exists and its SHA-256 equals {@code expected}; its CRC-32 goes to {@code crc} if given. */
+    static boolean isVerifiedCopy(Path file, byte[] expected, MessageDigest digest, CRC32 crc) {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
         try {
-            return MessageDigest.isEqual(expected, digestOfFile(file, digest));
+            return MessageDigest.isEqual(expected, digestOfFile(file, digest, crc));
         } catch (IOException unreadable) {
             return false;
         }
@@ -913,21 +935,32 @@ final class VesperaNativeLoader {
         }
     }
 
-    private static long digestStream(InputStream in, MessageDigest digest) throws IOException {
+    /** Hash {@code in} into {@code digest} (and its CRC-32 into {@code crc} when given); returns the byte count. */
+    private static long digestStream(InputStream in, MessageDigest digest, CRC32 crc) throws IOException {
         digest.reset();
+        if (crc != null) {
+            crc.reset();
+        }
         byte[] buf = new byte[64 * 1024];
         long total = 0;
         int n;
         while ((n = in.read(buf)) != -1) {
             digest.update(buf, 0, n);
+            if (crc != null) {
+                crc.update(buf, 0, n);
+            }
             total += n;
         }
         return total;
     }
 
     private static byte[] digestOfFile(Path file, MessageDigest digest) throws IOException {
+        return digestOfFile(file, digest, null);
+    }
+
+    private static byte[] digestOfFile(Path file, MessageDigest digest, CRC32 crc) throws IOException {
         try (InputStream fin = Files.newInputStream(file)) {
-            digestStream(fin, digest);
+            digestStream(fin, digest, crc);
         }
         return digest.digest();
     }
