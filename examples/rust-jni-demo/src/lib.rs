@@ -509,11 +509,14 @@ mod tests {
     #[tokio::test]
     async fn principal_route_reads_the_trusted_principal() {
         let mut envelope = req("GET", "/headers/principal", "");
-        envelope.principal = Some(vespera::inprocess::Principal {
-            name: "alice".to_owned(),
-            authorities: vec!["ROLE_USER".to_owned(), "ROLE_ADMIN".to_owned()],
-            attributes: [("tenant".to_owned(), "acme".to_owned())].into(),
-        });
+        envelope.principal = Some(
+            vespera::inprocess::PrincipalData {
+                name: "alice".to_owned(),
+                authorities: vec!["ROLE_USER".to_owned(), "ROLE_ADMIN".to_owned()],
+                attributes: [("tenant".to_owned(), "acme".to_owned())].into(),
+            }
+            .into(),
+        );
         let v = parse(&dispatch(create_app(), &envelope).await);
         assert_eq!(v["status"], 200);
         assert_eq!(v["body"], "alice [ROLE_USER,ROLE_ADMIN] tenant=acme");

@@ -11,27 +11,49 @@
 //!
 //! Extract it with [`Principal`] itself (rejects with `401` when absent),
 //! `Option<Principal>` (never rejects), or plain
-//! `axum::Extension<Principal>`.
+//! `axum::Extension<Principal>`.  Every form hands out a shared handle (one
+//! atomic increment): the fields are parsed once and never copied again.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use http::request::Parts;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The authenticated principal a **trusted host** attached to a request (the
 /// `principal` wire-header field or [`crate::RequestEnvelope::principal`]).
 /// Only the host writes it, never derived from client headers, so a handler
 /// can trust it as far as it trusts the host.
 ///
+/// A cheap, immutable, shared handle: the request extension holds the parsed
+/// [`PrincipalData`] behind an [`Arc`], and every extraction (`Principal`,
+/// `Option<Principal>`, `Extension<Principal>`) clones the handle — one
+/// atomic increment, never a copy of the name, authorities or attributes.
+/// It [`Deref`]s to [`PrincipalData`], so `principal.name`,
+/// `principal.has_scope(..)` and `principal.require_scopes(..)` read straight
+/// through.  Build one with `Principal::from(PrincipalData { .. })` (or
+/// [`Principal::new`]); change a field with [`Principal::make_mut`]
+/// (clone-on-write when the handle is shared).
+///
 /// As an extractor it **fails closed**: a handler taking `Principal`
 /// answers `401 Unauthorized` ([`MissingPrincipal`]) when the host attached
 /// none, instead of the `500` an absent `Extension<Principal>` produces.
 /// Use `Option<Principal>` for routes that serve anonymous callers too.
+///
+/// Serializes and deserializes exactly like [`PrincipalData`] (the JSON
+/// object `{"name", "authorities"?, "attributes"?}`); equality compares the
+/// fields.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Principal(Arc<PrincipalData>);
+
+/// The fields of a [`Principal`]: what the trusted host sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Principal {
+pub struct PrincipalData {
     /// Principal name (`java.security.Principal#getName`, a user id, …).
     pub name: String,
     /// Granted authorities / roles, in host order (e.g. `ROLE_ADMIN`).
@@ -43,6 +65,67 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// Wrap `data` in a new shared handle.
+    #[must_use]
+    pub fn new(data: PrincipalData) -> Self {
+        Self(Arc::new(data))
+    }
+
+    /// Mutable access to the fields, cloning them first when another handle
+    /// shares them ([`Arc::make_mut`]).
+    pub fn make_mut(&mut self) -> &mut PrincipalData {
+        Arc::make_mut(&mut self.0)
+    }
+
+    /// The fields, moved out when this is the only handle, else cloned
+    /// ([`Arc::unwrap_or_clone`]).
+    #[must_use]
+    pub fn into_data(self) -> PrincipalData {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    /// Whether `a` and `b` are handles to the same allocation (no field
+    /// comparison).
+    #[must_use]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+}
+
+impl Deref for Principal {
+    type Target = PrincipalData;
+
+    fn deref(&self) -> &PrincipalData {
+        &self.0
+    }
+}
+
+impl From<PrincipalData> for Principal {
+    fn from(data: PrincipalData) -> Self {
+        Self::new(data)
+    }
+}
+
+/// Formats as the [`PrincipalData`] it shares.
+impl fmt::Debug for Principal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl Serialize for Principal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Principal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        PrincipalData::deserialize(deserializer).map(Self::new)
+    }
+}
+
+impl PrincipalData {
     /// Whether `authority` is one of [`Self::authorities`] (exact match).
     #[must_use]
     pub fn has_authority(&self, authority: &str) -> bool {
@@ -94,7 +177,7 @@ impl Principal {
 }
 
 /// Prefix Spring Security gives OAuth2 token scopes as authorities
-/// (`SCOPE_read:users`); [`Principal::has_scope`] accepts it.
+/// (`SCOPE_read:users`); [`PrincipalData::has_scope`] accepts it.
 pub const SPRING_SCOPE_PREFIX: &str = "SCOPE_";
 
 /// Rejection of the [`Principal`] extractor: the request carries no
@@ -118,10 +201,10 @@ impl IntoResponse for MissingPrincipal {
     }
 }
 
-/// Rejection of [`Principal::require_scopes`]: the principal lacks required
-/// scopes.  Responds `403 Forbidden` with a plain-text body and the RFC 6750
-/// §3.1 challenge `WWW-Authenticate: Bearer error="insufficient_scope",
-/// scope="<missing scopes>"`.
+/// Rejection of [`PrincipalData::require_scopes`]: the principal lacks
+/// required scopes.  Responds `403 Forbidden` with a plain-text body and the
+/// RFC 6750 §3.1 challenge `WWW-Authenticate: Bearer
+/// error="insufficient_scope", scope="<missing scopes>"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsufficientScope {
     /// The required scopes the principal does not hold.
@@ -187,21 +270,25 @@ mod tests {
 
     use super::*;
 
-    fn alice() -> Principal {
-        Principal {
+    fn alice_data() -> PrincipalData {
+        PrincipalData {
             name: "alice".to_owned(),
             authorities: vec!["ROLE_USER".to_owned()],
             attributes: BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
         }
     }
 
+    fn alice() -> Principal {
+        alice_data().into()
+    }
+
     async fn call(principal: Option<Principal>, path: &str) -> (StatusCode, String) {
         let app = crate::Router::new()
-            .route("/req", get(|p: Principal| async move { p.name }))
+            .route("/req", get(|p: Principal| async move { p.name.clone() }))
             .route(
                 "/opt",
                 get(|p: Option<Principal>| async move {
-                    p.map_or_else(|| "anonymous".to_owned(), |p| p.name)
+                    p.map_or_else(|| "anonymous".to_owned(), |p| p.name.clone())
                 }),
             );
         let mut request = Request::get(path).body(Body::empty()).unwrap();
@@ -229,6 +316,55 @@ mod tests {
         #[case] body: &str,
     ) {
         assert_eq!(call(principal, path).await, (status, body.to_owned()));
+    }
+
+    /// Both extractor forms hand out the extension's own allocation: the
+    /// fields are never copied.
+    #[tokio::test]
+    async fn extraction_shares_the_extension_without_copying() {
+        let mut parts = Request::get("/").body(()).unwrap().into_parts().0;
+        let principal = alice();
+        parts.extensions.insert(principal.clone());
+        let required = <Principal as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+            .await
+            .unwrap();
+        let optional =
+            <Principal as OptionalFromRequestParts<()>>::from_request_parts(&mut parts, &())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(Principal::ptr_eq(&required, &principal));
+        assert!(Principal::ptr_eq(&optional, &principal));
+    }
+
+    #[test]
+    fn handle_round_trips_its_data() {
+        let mut shared = alice();
+        let other = shared.clone();
+        // Clone-on-write: the second handle keeps the original fields.
+        shared.make_mut().name = "bob".to_owned();
+        assert_eq!(shared.name, "bob");
+        assert_eq!(other.name, "alice");
+        assert!(!Principal::ptr_eq(&shared, &other));
+        assert_eq!(other.clone().into_data(), alice_data(), "shared → cloned");
+        assert_eq!(other.into_data(), alice_data(), "unique → moved");
+        assert_eq!(Principal::new(alice_data()), alice());
+        assert_eq!(format!("{:?}", alice()), format!("{:?}", alice_data()));
+    }
+
+    #[test]
+    fn serde_matches_the_data_object() {
+        let json = serde_json::to_string(&alice()).unwrap();
+        assert_eq!(json, serde_json::to_string(&alice_data()).unwrap());
+        assert_eq!(serde_json::from_str::<Principal>(&json).unwrap(), alice());
+        assert_eq!(
+            serde_json::from_str::<Principal>(r#"{"name":"n"}"#).unwrap(),
+            Principal::from(PrincipalData {
+                name: "n".to_owned(),
+                ..PrincipalData::default()
+            })
+        );
+        assert!(serde_json::from_str::<Principal>("{}").is_err());
     }
 
     #[tokio::test]
@@ -259,10 +395,10 @@ mod tests {
 
     #[test]
     fn require_scopes_lists_every_missing_scope_in_order() {
-        let p = Principal {
+        let p = Principal::from(PrincipalData {
             authorities: vec!["read:users".to_owned(), "write:users".to_owned()],
-            ..alice()
-        };
+            ..alice_data()
+        });
         assert_eq!(p.require_scopes(&[]), Ok(()));
         assert_eq!(p.require_scopes(&["read:users", "write:users"]), Ok(()));
         assert_eq!(
@@ -277,10 +413,10 @@ mod tests {
     /// forwards them as is, so they satisfy the plain scope.
     #[test]
     fn spring_scope_authorities_satisfy_the_scope() {
-        let p = Principal {
+        let p = Principal::from(PrincipalData {
             authorities: vec!["SCOPE_read:users".to_owned(), "ROLE_USER".to_owned()],
-            ..alice()
-        };
+            ..alice_data()
+        });
         assert!(p.has_scope("read:users"));
         assert!(!p.has_scope("SCOPE_"));
         assert!(!p.has_scope("USER"));
@@ -297,10 +433,10 @@ mod tests {
     /// empty authority a host might forward.
     #[test]
     fn an_empty_scope_is_never_granted() {
-        let p = Principal {
+        let p = Principal::from(PrincipalData {
             authorities: vec!["SCOPE_".to_owned(), String::new()],
-            ..alice()
-        };
+            ..alice_data()
+        });
         assert!(!p.has_scope(""));
         assert_eq!(
             p.require_scopes(&[""]),

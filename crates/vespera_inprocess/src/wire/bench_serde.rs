@@ -213,21 +213,23 @@ impl<'de> serde::Deserialize<'de> for PrincipalObject {
                     }
                 }
                 // The twin borrows while it reads, then converts once.
-                Ok(PrincipalObject(crate::Principal {
-                    name: name
-                        .ok_or_else(|| A::Error::missing_field("name"))?
-                        .into_owned(),
-                    authorities: authorities
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Cow::into_owned)
-                        .collect(),
-                    attributes: attributes
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                        .collect(),
-                }))
+                Ok(PrincipalObject(crate::Principal::new(
+                    crate::PrincipalData {
+                        name: name
+                            .ok_or_else(|| A::Error::missing_field("name"))?
+                            .into_owned(),
+                        authorities: authorities
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(Cow::into_owned)
+                            .collect(),
+                        attributes: attributes
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .collect(),
+                    },
+                )))
             }
         }
         deserializer.deserialize_map(V)

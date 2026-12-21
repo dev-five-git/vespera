@@ -11,10 +11,10 @@ use axum::Extension;
 use axum::routing::get;
 use rstest::rstest;
 use vespera_inprocess::{
-    DirectWriteResult, MISSING_PRINCIPAL_MSG, Principal, RequestChunk, RequestEnvelope, Router,
-    dispatch_bidirectional_streaming_with_header, dispatch_from_bytes_async, dispatch_into_async,
-    dispatch_into_async_borrowed, dispatch_owned, dispatch_streaming_with_header_async,
-    register_app_named,
+    DirectWriteResult, MISSING_PRINCIPAL_MSG, Principal, PrincipalData, RequestChunk,
+    RequestEnvelope, Router, dispatch_bidirectional_streaming_with_header,
+    dispatch_from_bytes_async, dispatch_into_async, dispatch_into_async_borrowed, dispatch_owned,
+    dispatch_streaming_with_header_async, register_app_named,
 };
 
 const APP: &str = "principal_test";
@@ -34,11 +34,11 @@ async fn whoami(principal: Principal) -> String {
 }
 
 async fn maybe(principal: Option<Principal>) -> String {
-    principal.map_or_else(|| "anonymous".to_owned(), |p| p.name)
+    principal.map_or_else(|| "anonymous".to_owned(), |p| p.name.clone())
 }
 
 async fn via_extension(Extension(principal): Extension<Principal>) -> String {
-    principal.name
+    principal.name.clone()
 }
 
 fn router() -> Router {
@@ -158,11 +158,11 @@ async fn streaming_dispatch_inserts_principal() {
 
 #[rstest]
 #[case::present(
-    Some(Principal {
+    Some(Principal::from(PrincipalData {
         name: "carol".to_owned(),
         authorities: vec!["ROLE_X".to_owned()],
         attributes: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
-    }),
+    })),
     200,
     "carol|ROLE_X|k=v"
 )]
