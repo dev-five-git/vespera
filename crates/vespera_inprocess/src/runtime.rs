@@ -228,6 +228,39 @@ impl RuntimeLease {
         self.handle
     }
 
+    /// The shared runtime's context for a host thread that polls a future
+    /// itself once (the poll-first entry of a parked virtual thread,
+    /// `AsyncDispatch.dispatchPollFirst0`), with the same state
+    /// [`RuntimeLease::block_on`] keeps.
+    ///
+    /// A thread that already stays entered (it drove a dispatch before)
+    /// returns `None` without touching the runtime's reference count: the
+    /// per-call `enter()` clones the handle, and that clone is the one
+    /// contended word a poll-first host entry would otherwise pay on every
+    /// call (`hostpath` scaling, 16 threads: 34 M → 1.8 G ops/s for a
+    /// lease plus enter, against a lease alone).  A thread outside any
+    /// context enters once and stays entered, like `block_on`; a thread
+    /// inside another context, or inside its own drive, gets a guard as
+    /// before.  The guard, when returned, restores the previous context on
+    /// drop.
+    ///
+    /// Like `block_on`, on an entered thread this assumes the shared runtime
+    /// is the thread's current context, which holds unless another runtime's
+    /// `block_on` is active on the same thread (see [`RuntimeLease::block_on`]).
+    #[must_use = "the guard restores the previous context when dropped"]
+    pub fn enter_host(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        match HOST_THREAD.get() {
+            HostThread::Entered => None,
+            HostThread::Fresh if tokio::runtime::Handle::try_current().is_err() => {
+                // Entered for the rest of the thread's life; see `block_on`.
+                std::mem::forget(self.handle.enter());
+                HOST_THREAD.set(HostThread::Entered);
+                None
+            }
+            HostThread::Fresh | HostThread::Driving => Some(self.handle.enter()),
+        }
+    }
+
     /// Drive `future` to completion on the calling (host) thread, inside the
     /// shared runtime's context — the hot path of every synchronous host
     /// dispatch ([`block_on_shared_runtime`]).  Shadows
