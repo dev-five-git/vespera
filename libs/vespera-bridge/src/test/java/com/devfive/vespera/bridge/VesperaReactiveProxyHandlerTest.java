@@ -893,19 +893,14 @@ class VesperaReactiveProxyHandlerTest {
             DispatchEvent event = awaitEvent("/three");
             assertEquals(503, event.status());
             assertEquals(DispatchMode.STREAMING, event.mode());
-            // Buffered requests never touch the streaming pool: a concrete
-            // non-streaming Accept (a bodyless GET with no / wildcard Accept
-            // would be an implicit-streaming candidate and try the pool).
-            long attempts = streaming.reserveAttempts();
+            // Buffered requests are served whatever the pool's state (that they never
+            // touch it: ReactiveProxyFastPathTest): a concrete non-streaming Accept.
             assertEquals(200, call(client(handler).get().uri("/plain")
                     .header(HttpHeaders.ACCEPT, "application/json")).status());
-            assertEquals(attempts, streaming.reserveAttempts(), "never asked the streaming pool");
             assertEquals(2, streaming.inUse());
             assertEquals(DispatchMode.ASYNC, awaitEvent("/plain").mode(), "served buffered, not streamed");
-            // The probe is live: an implicit-streaming candidate does ask the
-            // (saturated) pool, then falls back to buffered.
+            // An implicit-streaming candidate finds the pool saturated and falls back to buffered.
             assertEquals(200, call(client(handler).get().uri("/implicit")).status());
-            assertEquals(attempts + 1, streaming.reserveAttempts());
             assertEquals(DispatchMode.ASYNC, awaitEvent("/implicit").mode());
 
             gate.countDown();

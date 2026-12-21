@@ -149,8 +149,9 @@ final class ReactiveProxyCall implements Function<Object, Mono<?>>, Consumer<Obj
 
     /**
      * The consumed-body checks (form recovery, multipart rejection, the
-     * short-body guard) once per body: a complete body continues
-     * synchronously; a short one goes through
+     * short-body guard) once per body: a complete body, and an empty one
+     * nothing could have consumed ({@link ReactiveRequestBody#consumedBodyCheckNeeded}),
+     * continues synchronously; a short one goes through
      * {@link VesperaReactiveProxyHandler#checkConsumedBody}. Without a
      * principal stage the checked body is then encoded; with one it is handed
      * to the {@code zip}.
@@ -158,7 +159,7 @@ final class ReactiveProxyCall implements Function<Object, Mono<?>>, Consumer<Obj
     private Mono<?> continueBody(ReactiveRequestBody read) {
         if (!bodyChecked) {
             bodyChecked = true;
-            if (ReactiveRequestBody.shortBody(read.length(), declared)) {
+            if (ReactiveRequestBody.consumedBodyCheckNeeded(exchange, read.length(), declared)) {
                 Mono<ReactiveRequestBody> checked =
                         ReactiveRequestBody.checkConsumedBody(exchange, read, declared);
                 return bodyOnly ? checked.flatMap(fn()) : checked;
