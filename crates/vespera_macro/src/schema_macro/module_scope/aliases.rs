@@ -135,4 +135,17 @@ mod tests {
         assert!(!targets.contains_key("T"));
         assert_eq!(targets.len(), 2);
     }
+
+    /// A path target without segments (only built by hand) names no target.
+    #[test]
+    fn a_target_without_segments_is_skipped() {
+        let mut alias: syn::ItemType = syn::parse_quote!(
+            type E = u8;
+        );
+        if let syn::Type::Path(target) = alias.ty.as_mut() {
+            target.path.segments.clear();
+        }
+        let item = syn::Item::Type(alias);
+        assert!(alias_targets(&[&item]).is_empty());
+    }
 }

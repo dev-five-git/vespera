@@ -143,6 +143,9 @@ mod tests {
             "not shared: recomputed"
         );
 
+        // A table built at run time (the statics are built at compile time).
+        let runtime: Shared<u8, u8> = Shared::new();
+        assert_eq!(runtime.get_or_compute(1, || 2), 2);
         let mut table = HashMap::new();
         for index in 0..=CAP {
             insert(&mut table, index, ((), Arc::from([])));

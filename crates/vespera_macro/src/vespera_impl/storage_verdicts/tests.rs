@@ -150,3 +150,11 @@ fn the_key_covers_the_feature_set() {
     );
     assert_ne!(key(), without);
 }
+
+/// A listing input is recorded with its fingerprint.
+#[test]
+fn listings_are_recorded() {
+    let record = record_of(1, 2, &[PlainDep::Dir(PathBuf::from("src"), 7)], Vec::new()).unwrap();
+    assert_eq!(record.dirs, [(PathBuf::from("src"), 7)]);
+    assert_eq!(record.files.len(), 0);
+}
