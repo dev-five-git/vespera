@@ -37,6 +37,13 @@ fn app() -> Router {
                 "slept"
             }),
         )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(FOREIGN_CONTEXT_PATIENCE * 2).await;
+                "slow"
+            }),
+        )
 }
 
 vespera_inprocess::ffi_app!(app);
@@ -173,6 +180,29 @@ fn an_entered_host_thread_under_foreign_runtimes_and_after_shutdown() {
     assert_eq!((refused.status, refused.panicked), (500, true));
     // The refused drive left the thread as a plain entered host thread.
     assert_eq!(call("/spawn").body, "spawned");
+    assert_eq!(Handle::current().id(), shared);
+
+    // A current-thread runtime this thread merely ENTERED (a guard, no
+    // `block_on`) is not blocked by the dispatch: another thread drives it,
+    // so a handler slower than the patience completes — its timer fires on
+    // that runtime — instead of being refused.
+    let driven = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(|| driven.block_on(stop_rx).unwrap());
+        {
+            let _guard = driven.enter();
+            let slow = call("/slow");
+            assert_eq!(
+                (slow.status, slow.panicked, slow.body.as_str()),
+                (200, false, "slow")
+            );
+        }
+        stop_tx.send(()).unwrap();
+    });
     assert_eq!(Handle::current().id(), shared);
 
     // Another thread shuts the runtime down while this one sits entered.

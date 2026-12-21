@@ -104,15 +104,25 @@ impl Waits {
     /// Wait for the next wake-up: park, after a bounded spin while the
     /// thread waits on a request producer ([`PRODUCER_WAIT_SPIN`]).
     fn wait(&mut self, parker: &Parker, shared: &Handle) {
+        self.wait_checking(parker, FOREIGN_CONTEXT_PATIENCE, || {
+            refuse_foreign_current_thread(shared);
+        });
+    }
+
+    /// [`Self::wait`] with its two parameters spelled out: the first wait of
+    /// the drive that lasts `patience` runs `check` once, then goes on
+    /// waiting.  (Tests pass a zero patience and a `check` of their own, so
+    /// none of them depends on how long a thread takes to get somewhere.)
+    fn wait_checking(&mut self, parker: &Parker, patience: Duration, check: impl FnOnce()) {
         if crate::park::spin_waits() && self.spin(parker) {
             return;
         }
         if self.context_checked {
             return parker.park();
         }
-        if !parker.park_timeout(FOREIGN_CONTEXT_PATIENCE) {
+        if !parker.park_timeout(patience) {
             self.context_checked = true;
-            refuse_foreign_current_thread(shared);
+            check();
             parker.park();
         }
     }
@@ -140,8 +150,8 @@ impl Waits {
     }
 }
 
-/// Panics when the thread's current Tokio context is another runtime of the
-/// current-thread flavor.
+/// Panics when this thread is inside the `block_on` of another runtime of
+/// the current-thread flavor.
 ///
 /// A host thread that stays entered ([`super::RuntimeLease::block_on`]) skips
 /// the look at its context, so a dispatch it makes from inside ANOTHER
@@ -151,13 +161,38 @@ impl Waits {
 /// this dispatch is blocking, so a wait on any of them never ends.  Tokio's
 /// own `block_on` refuses the nesting with a panic; this restores that
 /// outcome (a host's guard answers its `500` panic wire) for a dispatch that
-/// has been waiting for [`FOREIGN_CONTEXT_PATIENCE`], instead of a hang.  A
-/// multi-thread runtime is left alone: its workers keep it moving.
+/// has been waiting for [`FOREIGN_CONTEXT_PATIENCE`], instead of a hang.
+///
+/// Left alone, because the dispatch does not stop them:
+///
+/// * a multi-thread runtime — its workers keep it moving;
+/// * a current-thread runtime the thread merely ENTERED (it holds an
+///   `EnterGuard`, no `block_on`): whichever thread drives that runtime
+///   still does, so a handler that is simply slower than the patience
+///   completes ([`blocks_its_runtime`]).
 fn refuse_foreign_current_thread(shared: &Handle) {
     let foreign = Handle::try_current().is_ok_and(|current| {
         current.id() != shared.id() && current.runtime_flavor() == RuntimeFlavor::CurrentThread
     });
-    assert!(!foreign, "{FOREIGN_CURRENT_THREAD_MSG}");
+    assert!(
+        !(foreign && blocks_its_runtime()),
+        "{FOREIGN_CURRENT_THREAD_MSG}"
+    );
+}
+
+/// Whether this thread is inside a runtime section that must not block: the
+/// `block_on` of a current-thread runtime (`Runtime::block_on`, which is
+/// what drives it) or one of its tasks.
+///
+/// Tokio keeps that state private; the one public API that reports it is
+/// `block_in_place`, which runs its closure anywhere else (outside every
+/// runtime, under a bare `EnterGuard`, inside `Handle::block_on`) and
+/// panics there — documented behavior.  The probe panic goes through the
+/// panic hook like any other, right before this module's own refusal; it is
+/// reached at most once per drive, and only by a dispatch that is about to
+/// be refused.
+fn blocks_its_runtime() -> bool {
+    std::panic::catch_unwind(|| tokio::task::block_in_place(|| ())).is_err()
 }
 
 #[cfg(all(test, not(vespera_loom)))]
@@ -172,8 +207,8 @@ mod tests {
     }
 
     /// The host wait parks at once without a spin request, and with one
-    /// spins first: a pending wake is consumed either way, and a wake that
-    /// comes later than the spin still releases the parked thread.
+    /// spins first: a pending wake is consumed either way, and a spin that
+    /// caught nothing is followed by the park (which a later wake ends).
     #[test]
     fn host_wait_spins_only_while_a_producer_is_awaited() {
         std::thread::spawn(|| {
@@ -187,15 +222,19 @@ mod tests {
             host.waker.wake_by_ref();
             waits.wait(&host.parker, shared.handle());
             assert_eq!((waits.spin_misses, waits.spin_skips), (0, 0));
-            let late = host.waker.clone();
-            let waker = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                late.wake();
-            });
+            // No wake is pending: the spin runs out, the wait goes on to
+            // park, and the wake that ends it comes from the check (so it
+            // cannot land before the spin, however the threads are scheduled).
             let started = Instant::now();
-            waits.wait(&host.parker, shared.handle());
+            let mut checked = false;
+            waits.wait_checking(&host.parker, Duration::ZERO, || {
+                checked = true;
+                host.waker.wake_by_ref();
+            });
             assert!(started.elapsed() >= PRODUCER_WAIT_SPIN, "spun, then parked");
-            waker.join().unwrap();
+            assert!(checked && waits.context_checked);
+            assert_eq!((waits.spin_misses, waits.spin_skips), (1, 1));
+            crate::park::set_spin_waits(false);
         })
         .join()
         .unwrap();
@@ -230,36 +269,49 @@ mod tests {
         .unwrap();
     }
 
-    /// A long wait looks at the context once: nothing happens outside any
-    /// context, under the shared runtime, or under a foreign multi-thread
-    /// runtime, and later waits park without a timeout.
+    /// A wait that outlasts the patience runs the check once per drive and
+    /// then parks; a wait that is woken in time never runs it, and later
+    /// waits of the drive park without a timeout.
     #[test]
     fn a_long_wait_checks_the_context_once() {
         std::thread::spawn(|| {
-            let shared = multi_thread();
             let host = HostParker::new();
-            let wake_later = || {
-                let late = host.waker.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(FOREIGN_CONTEXT_PATIENCE + Duration::from_millis(50));
-                    late.wake();
-                })
-            };
             let mut waits = Waits::default();
-            let waker = wake_later();
-            waits.wait(&host.parker, shared.handle());
-            assert!(waits.context_checked, "no context at all is fine");
-            waker.join().unwrap();
+            // Woken before the patience is over (a pending wake): no check.
+            let mut checks = 0;
             host.waker.wake_by_ref();
-            waits.wait(&host.parker, shared.handle());
+            waits.wait_checking(&host.parker, Duration::ZERO, || checks += 1);
+            assert!(!waits.context_checked);
+            assert_eq!(checks, 0, "woken in time");
+            // Nothing pending: the patience (zero here) runs out, the check
+            // runs — and wakes the park that follows it.
+            waits.wait_checking(&host.parker, Duration::ZERO, || {
+                checks += 1;
+                host.waker.wake_by_ref();
+            });
+            assert!(waits.context_checked);
+            assert_eq!(checks, 1);
+            // Checked: the next wait parks straight away, whatever its patience.
+            host.waker.wake_by_ref();
+            waits.wait_checking(&host.parker, Duration::ZERO, || checks += 1);
+            assert_eq!(checks, 1, "checked once per drive");
 
+            // The real wait, with the real patience and the real check: no
+            // context at all, the shared runtime and a foreign multi-thread
+            // one are all left alone.  The wake is released by time alone,
+            // and the wait ends whether it lands before the patience is over
+            // (a stalled test thread) or after it.
+            let shared = multi_thread();
             let foreign = multi_thread();
-            for context in [&shared, &foreign] {
-                let _guard = context.enter();
+            for context in [None, Some(&shared), Some(&foreign)] {
+                let _guard = context.map(tokio::runtime::Runtime::enter);
                 let mut waits = Waits::default();
-                let waker = wake_later();
+                let late = host.waker.clone();
+                let waker = std::thread::spawn(move || {
+                    std::thread::sleep(FOREIGN_CONTEXT_PATIENCE * 2);
+                    late.wake();
+                });
                 waits.wait(&host.parker, shared.handle());
-                assert!(waits.context_checked);
                 waker.join().unwrap();
             }
         })
@@ -267,24 +319,44 @@ mod tests {
         .unwrap();
     }
 
-    /// Only a foreign current-thread context is refused.
+    /// Only the `block_on` of a foreign current-thread runtime is refused.
     #[test]
-    fn a_foreign_current_thread_context_is_refused() {
+    fn a_foreign_current_thread_block_on_is_refused() {
         let shared = multi_thread();
+        let other = multi_thread();
         let foreign = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         refuse_foreign_current_thread(shared.handle());
+        assert!(!blocks_its_runtime(), "no runtime at all");
         {
+            // Entered only: whoever drives that runtime is not blocked here.
             let _guard = foreign.enter();
+            assert!(!blocks_its_runtime());
+            refuse_foreign_current_thread(shared.handle());
             // The current-thread runtime IS the shared one here.
             refuse_foreign_current_thread(foreign.handle());
         }
-        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Inside its `block_on`, when it is the shared runtime itself…
+        foreign.block_on(async { refuse_foreign_current_thread(foreign.handle()) });
+        // …under a multi-thread runtime entered on top of it…
+        foreign.block_on(async {
+            let _guard = shared.enter();
+            refuse_foreign_current_thread(other.handle());
+        });
+        // …and inside a multi-thread runtime's `block_on` with the
+        // current-thread one merely entered: none of them is refused.
+        shared.block_on(async {
             let _guard = foreign.enter();
-            refuse_foreign_current_thread(shared.handle());
+            assert!(!blocks_its_runtime());
+        });
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            foreign.block_on(async { refuse_foreign_current_thread(shared.handle()) });
         }));
         let message = *refused.unwrap_err().downcast::<String>().unwrap();
         assert_eq!(message, FOREIGN_CURRENT_THREAD_MSG);
+        // The refusal left the thread outside every runtime again.
+        assert!(!blocks_its_runtime());
+        assert!(Handle::try_current().is_err());
     }
 }
