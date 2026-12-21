@@ -19,10 +19,9 @@ use std::{
     ops::Deref,
     pin::pin,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering, fence},
     },
-    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -31,7 +30,11 @@ use std::{
 mod gate;
 use gate::LeaseGate;
 
-use crate::park::Parker;
+// The driver loop of a host thread: its parker, the spinning wait and the
+// look at a foreign context.
+mod host;
+use host::HostParker;
+pub use host::{FOREIGN_CONTEXT_PATIENCE, FOREIGN_CURRENT_THREAD_MSG, PRODUCER_WAIT_SPIN};
 
 // The async-dispatch in-flight cap shared by JNI `dispatchAsync` and the C
 // ABI's `vespera_dispatch_async`, Tokio-free so loom can model-check it.
@@ -228,6 +231,39 @@ impl RuntimeLease {
         self.handle
     }
 
+    /// The shared runtime's context for a host thread that polls a future
+    /// itself once (the poll-first entry of a parked virtual thread,
+    /// `AsyncDispatch.dispatchPollFirst0`), with the same state
+    /// [`RuntimeLease::block_on`] keeps.
+    ///
+    /// A thread that already stays entered (it drove a dispatch before)
+    /// returns `None` without touching the runtime's reference count: the
+    /// per-call `enter()` clones the handle, and that clone is the one
+    /// contended word a poll-first host entry would otherwise pay on every
+    /// call (`hostpath` scaling, 16 threads: 34 M → 1.8 G ops/s for a
+    /// lease plus enter, against a lease alone).  A thread outside any
+    /// context enters once and stays entered, like `block_on`; a thread
+    /// inside another context, or inside its own drive, gets a guard as
+    /// before.  The guard, when returned, restores the previous context on
+    /// drop.
+    ///
+    /// Like `block_on`, on an entered thread this assumes the shared runtime
+    /// is the thread's current context, which holds unless another runtime's
+    /// `block_on` is active on the same thread (see [`RuntimeLease::block_on`]).
+    #[must_use = "the guard restores the previous context when dropped"]
+    pub fn enter_host(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        match HOST_THREAD.get() {
+            HostThread::Entered => None,
+            HostThread::Fresh if tokio::runtime::Handle::try_current().is_err() => {
+                // Entered for the rest of the thread's life; see `block_on`.
+                std::mem::forget(self.handle.enter());
+                HOST_THREAD.set(HostThread::Entered);
+                None
+            }
+            HostThread::Fresh | HostThread::Driving => Some(self.handle.enter()),
+        }
+    }
+
     /// Drive `future` to completion on the calling (host) thread, inside the
     /// shared runtime's context — the hot path of every synchronous host
     /// dispatch ([`block_on_shared_runtime`]).  Shadows
@@ -272,7 +308,10 @@ impl RuntimeLease {
     /// it waits for a request producer it started (a streamed upload past the
     /// inline budget) it first spins for up to [`PRODUCER_WAIT_SPIN`]: the
     /// next chunk is then usually microseconds away, and a chunk that arrives
-    /// within the spin costs neither thread a system call.
+    /// within the spin costs neither thread a system call.  Spins that catch
+    /// nothing back off exponentially within the dispatch (the next 1, 3, 7,
+    /// … up to 63 waits park at once), so an upload fed slower than the spin
+    /// — a producer blocked on the network — does not burn it on every chunk.
     ///
     /// **The host thread stays entered.**  The first such dispatch of a
     /// thread enters the shared runtime's context
@@ -297,9 +336,20 @@ impl RuntimeLease {
     /// * a dispatch made from that thread while one of those is active (a
     ///   frame below it holds another runtime's guard) is polled under THAT
     ///   context, because looking at the current handle is the very clone
-    ///   this avoids.  Only a thread that had already dispatched outside any
-    ///   context can get there; a thread whose first dispatch is made inside
-    ///   a Tokio context takes the path below, as before;
+    ///   this avoids: what the handler spawns, its timers and the dispatch
+    ///   deadline belong to that runtime.  Under a multi-thread runtime that
+    ///   still completes.  Under a current-thread one nothing of it can
+    ///   advance while the dispatch blocks the thread, so a dispatch that
+    ///   has waited [`FOREIGN_CONTEXT_PATIENCE`] looks at the context once
+    ///   and panics ([`FOREIGN_CURRENT_THREAD_MSG`]; a host's guard answers
+    ///   its `500` panic wire) — the refusal Tokio's `block_on` gives there
+    ///   at once, instead of a wait that never ends.  Only a thread that had
+    ///   already dispatched outside any context can get there; a thread
+    ///   whose first dispatch is made inside a Tokio context takes the path
+    ///   below, as before;
+    /// * `vespera::cron` jobs started from such a thread after
+    ///   [`shutdown_runtime`] are refused like on any other host thread
+    ///   ([`is_shared_runtime`]), not spawned onto the stopped runtime;
     /// * the handle each such thread holds keeps the runtime's shared state
     ///   allocated after [`shutdown_runtime`] until the thread exits.
     ///
@@ -331,64 +381,7 @@ impl RuntimeLease {
         // `Handle::block_on` (whose parker is a thread-local too), a dispatch
         // from a thread-local destructor after this one was torn down
         // panics; a host guard answers its panic wire.
-        HOST_PARKER.with(|host| host.drive(future.as_mut()))
-    }
-}
-
-/// How long a host thread waiting for a request producer it started spins
-/// before it parks (see [`RuntimeLease::block_on`] and
-/// `park::set_spin_waits`).
-///
-/// Long enough to cover a chunk read that is already running on the producer
-/// thread (copying 256 KiB takes 10–20 µs), short enough that an upload
-/// waiting on the network burns at most this much CPU per chunk before it
-/// sleeps.  Measured on the `hostpath` bench (1 MiB upload, 4 chunks, 5
-/// interleaved rounds): parks per dispatch 1.0 → 0.01 and the dispatch
-/// 20 µs → 12 µs.
-pub const PRODUCER_WAIT_SPIN: Duration = Duration::from_micros(50);
-
-/// Spin hints between two looks at the clock while spinning.
-const SPINS_PER_CLOCK_READ: u32 = 64;
-
-/// A host thread's wake-up flag and the [`Waker`] over it.
-struct HostParker {
-    parker: Arc<Parker>,
-    waker: Waker,
-}
-
-impl HostParker {
-    fn new() -> Self {
-        let parker = Arc::new(Parker::new());
-        let waker = Waker::from(Arc::clone(&parker));
-        Self { parker, waker }
-    }
-
-    /// Poll `future` to completion on this thread, waiting on the parker
-    /// between polls.
-    fn drive<F: Future>(&self, mut future: std::pin::Pin<&mut F>) -> F::Output {
-        let mut cx = Context::from_waker(&self.waker);
-        // A spin request left by an earlier dispatch on this thread.
-        crate::park::set_spin_waits(false);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return output;
-            }
-            self.wait();
-        }
-    }
-
-    /// Wait for the next wake-up: park, after a bounded spin while the
-    /// thread waits on a request producer ([`PRODUCER_WAIT_SPIN`]).
-    fn wait(&self) {
-        if !crate::park::spin_waits() {
-            return self.parker.park();
-        }
-        let started = Instant::now();
-        let mut spins = 0_u32;
-        self.parker.park_spinning(|| {
-            spins = spins.wrapping_add(1);
-            !spins.is_multiple_of(SPINS_PER_CLOCK_READ) || started.elapsed() < PRODUCER_WAIT_SPIN
-        });
+        HOST_PARKER.with(|host| host.drive(self.handle, future.as_mut()))
     }
 }
 
@@ -490,6 +483,20 @@ pub fn runtime_built() -> bool {
         .get()
         .and_then(Option::as_ref)
         .is_some_and(|shared| shared.runtime.lock().is_ok_and(|runtime| runtime.is_some()))
+}
+
+/// Whether `handle` belongs to the shared runtime — running, or already
+/// stopped by [`shutdown_runtime`].  A host thread that stays entered
+/// ([`RuntimeLease::block_on`]) finds this handle through
+/// `Handle::try_current()` for the rest of its life, so code that would
+/// spawn on "the current runtime" (`vespera::cron`) uses this together with
+/// [`runtime_shut_down`] to tell a stopped host runtime from a live one.
+#[must_use]
+pub fn is_shared_runtime(handle: &tokio::runtime::Handle) -> bool {
+    RUNTIME
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|shared| shared.handle.id() == handle.id())
 }
 
 /// Wire response for a dispatch that found no runtime: `503` after
@@ -765,31 +772,47 @@ pub fn host_loaded() -> bool {
 mod tests {
     use super::*;
 
-    /// The host wait parks at once without a spin request, and with one
-    /// spins first: a pending wake is consumed either way, and a wake that
-    /// comes later than the spin still releases the parked thread.
+    /// A host thread that entered the shared context for good exits: Tokio's
+    /// per-thread context drops the handle the forgotten guard left there,
+    /// the thread-local parker goes with the thread, and a clone of the
+    /// driver's waker that outlived both is still safe to wake (Miri checks
+    /// the destructors and the late wake).
     #[test]
-    fn host_wait_spins_only_while_a_producer_is_awaited() {
-        std::thread::spawn(|| {
-            let host = HostParker::new();
-            host.waker.wake_by_ref();
-            host.wait();
-
-            crate::park::set_spin_waits(true);
-            host.waker.wake_by_ref();
-            host.wait();
-            let late = host.waker.clone();
-            let waker = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                late.wake();
+    fn an_entered_host_thread_exits_and_its_waker_outlives_it() {
+        let (waker_tx, waker_rx) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            let joined = block_on_shared_runtime(async move {
+                std::future::poll_fn(|cx| {
+                    waker_tx.send(cx.waker().clone()).unwrap();
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                // A real wait: a worker wakes this thread through the waker.
+                tokio::spawn(async { 5 }).await.unwrap()
             });
-            let started = Instant::now();
-            host.wait();
-            assert!(started.elapsed() >= PRODUCER_WAIT_SPIN, "spun, then parked");
-            waker.join().unwrap();
-        })
-        .join()
-        .unwrap();
+            assert_eq!(joined, Some(5));
+            assert!(HOST_THREAD.get() == HostThread::Entered);
+            let current = tokio::runtime::Handle::try_current().expect("entered");
+            assert!(is_shared_runtime(&current));
+            assert!(lease_for_test().enter_host().is_none(), "already entered");
+        });
+        host.join().unwrap();
+        let waker = waker_rx.recv().unwrap();
+        waker.wake_by_ref();
+        waker.wake();
+        let foreign = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(!is_shared_runtime(foreign.handle()));
+        // Miri runs one process per test and refuses to exit while the
+        // runtime's workers live; elsewhere the runtime is shared with the
+        // other tests of this binary and must keep running.
+        #[cfg(miri)]
+        assert!(shutdown_runtime(Duration::from_secs(60)));
+    }
+
+    fn lease_for_test() -> RuntimeLease {
+        runtime().expect("the shared runtime")
     }
 
     #[test]

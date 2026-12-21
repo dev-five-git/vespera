@@ -383,6 +383,10 @@ pub const AGREEMENT_CASES: &[(&str, bool)] = &[
     (r"^(?-u:\w){1,2000}$", true),
     // Compiled as written (the ECMA `\s` class needs Unicode).
     (r"(?-u)^\s$", true),
+    (r"(?-u)^[\s.]+$", true),
+    (r"^(?-u:\s\d)\w$", true),
+    // Neither spelling compiles (a non-Unicode `\S` matches invalid UTF-8).
+    (r"(?-u)^\S$", false),
     (r"(?i)^[\w-]+\b$", true),
     // Same meaning in both dialects: identity escapes, `\x`/`\u` with fixed
     // digits, `\p{..}`, negated `(?-s)`, `(?m)` without anchors.
@@ -415,6 +419,9 @@ pub const AGREEMENT_CASES: &[(&str, bool)] = &[
     ("(", false),
     (r"[a-", false),
 ];
+
+#[cfg(test)]
+mod tests_oracle;
 
 #[cfg(test)]
 mod tests {

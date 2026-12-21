@@ -1,5 +1,7 @@
 package com.devfive.vespera.bridge;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 
 /**
@@ -21,6 +23,11 @@ import java.nio.ByteBuffer;
  * small ones keeps its grown buffer instead of reallocating per large
  * response. The floor-sized direct buffers are kept as spares, so shrinking
  * back to the floor allocates nothing.
+ *
+ * <p>The decay runs on the owning thread's dispatches, so on its own it never
+ * reaches a thread that stopped dispatching. {@link DirectIdleSweep} covers
+ * that case from a background thread, through the {@link #lease} /
+ * {@link #park} hand-over described at {@link #gate}.
  *
  * <p>Virtual threads never create one (the callers check first): a
  * {@code ThreadLocal} binds to the virtual thread, so each would get its own
@@ -102,6 +109,194 @@ final class BridgeThreadState {
     private long responseAddress;
 
     private BridgeThreadState() {}
+
+    // ── Hand-over of idle grown direct buffers (DirectIdleSweep) ──────────
+
+    private static final VarHandle GATE;
+
+    static {
+        try {
+            GATE = MethodHandles.lookup().findVarHandle(BridgeThreadState.class, "gate", long.class);
+        } catch (ReflectiveOperationException impossible) {
+            throw new ExceptionInInitializerError(impossible);
+        }
+    }
+
+    /** {@link #gate} value while the sweeper replaces this thread's grown buffers. */
+    private static final long SWEEPING = -1L;
+
+    /**
+     * Who may touch {@link #pool}'s entries and the address cache: {@code 0} —
+     * the owning thread (the sweeper keeps out); a positive <em>stamp</em> —
+     * nobody is using them and the sweeper may claim them; {@link #SWEEPING} —
+     * the sweeper is replacing them.
+     *
+     * <p><strong>Protocol.</strong> The owner {@linkplain #lease() leases} the
+     * buffers before it reads the pool for a dispatch and {@linkplain #park()
+     * parks} them when the pooled dispatch is over, and parks only while a
+     * buffer is above its floor: a thread at the floors (the common case)
+     * never writes this field and pays one read of the owner-only
+     * {@link #parkedStamp} per dispatch. A thread with a grown buffer pays one
+     * uncontended compare-and-set (lease) and one ordered store (park) per
+     * dispatch.
+     * <ul>
+     *   <li>park: {@code gate = ++parks}, a stamp no earlier park of this
+     *       thread used;</li>
+     *   <li>lease: {@code compareAndSet(stamp, 0)}. It fails only when the
+     *       sweeper claimed the stamp; the owner then takes this object's
+     *       monitor, which the sweeper holds for its whole claim, and sets
+     *       {@code 0} itself;</li>
+     *   <li>sweep ({@link #releaseIfParked}): under this object's monitor,
+     *       {@code compareAndSet(stamp, SWEEPING)} with a stamp the sweeper saw
+     *       unchanged for the whole idle period, swap the floor spares in,
+     *       {@code gate = 0}.</li>
+     * </ul>
+     *
+     * <p><strong>Why no buffer is released under a thread that uses it.</strong>
+     * Lease and claim are compare-and-sets on the same stamp, so exactly one
+     * wins: either the owner holds the buffers until its next park and the
+     * sweeper (whose claim failed, or will fail: the stamp is gone for good)
+     * leaves them alone, or the sweeper swaps them and the owner cannot leave
+     * {@code lease} before the swap is complete. The compare-and-set / monitor
+     * also orders the two threads' plain accesses to {@link #pool}'s entries
+     * and the address cache, so the owner reads either the buffers it parked
+     * or the complete swap. Every read of the pool's entries for a dispatch and every
+     * use of a cached native address ({@code dispatchResumableAt0},
+     * {@code fetchAt0}) lies between a lease and the following park.
+     *
+     * <p>Parking does not end the use of the <em>response</em>: the proxy
+     * still writes the body out of the buffer the dispatch returned, and a
+     * caller of the public pooled API holds a read-only view of it. Both hold
+     * the buffer (the view through the buffer it was derived from) in a local
+     * variable and read it through the {@code ByteBuffer} API, never through
+     * a cached address, so a sweep at that point only drops the pool's
+     * reference: the memory is freed by the buffer's cleaner once those
+     * readers are done and it is unreachable, as for any direct buffer.
+     */
+    @SuppressWarnings("unused") // read and written through GATE
+    private volatile long gate;
+
+    /** Owner-only: the stamp of this thread's current park, {@code 0} while it holds the lease. */
+    private long parkedStamp;
+    /** Owner-only: parks so far (the last stamp). */
+    private long parks;
+    /**
+     * Owner-only: set while a pooled dispatch runs on this thread. Only the
+     * outermost one parks, so a dispatch nested inside another (a test seam or
+     * a future callback) never hands over buffers its caller is still using.
+     */
+    boolean dispatching;
+    /**
+     * Whether {@link #sweepEntry} is registered with {@link DirectIdleSweep}.
+     * Read and written by the lease holder (owner or sweeper).
+     */
+    private boolean watched;
+    /** This state's registry entry, created at its first park and kept (it carries the back-off). */
+    private DirectIdleSweep.Entry sweepEntry;
+
+    /**
+     * Take the pooled direct buffers for a dispatch (see {@link #gate}). Must
+     * precede every read of {@link #pool}'s entries; a second call is a no-op.
+     */
+    void lease() {
+        long stamp = parkedStamp;
+        if (stamp != 0) {
+            reclaim(stamp);
+        }
+    }
+
+    private void reclaim(long stamp) {
+        parkedStamp = 0;
+        if (!GATE.compareAndSet(this, stamp, 0L)) {
+            // The sweeper claimed this park. It holds the monitor until the
+            // swap is complete; whatever it left, the buffers are ours again.
+            synchronized (this) {
+                GATE.setVolatile(this, 0L);
+            }
+        }
+    }
+
+    /**
+     * Hand the pooled direct buffers to the sweeper until the next
+     * {@link #lease} (see {@link #gate}): called by the lease holder when a
+     * pooled dispatch ended with a buffer above its floor.
+     */
+    void park() {
+        if (!watched) {
+            DirectIdleSweep.Entry entry = sweepEntry;
+            if (entry == null) {
+                entry = sweepEntry = new DirectIdleSweep.Entry(this);
+            }
+            if (!DirectIdleSweep.watch(entry)) {
+                // No sweeper thread could be started: stay leased (as before
+                // the sweeper existed) and try again at the next dispatch.
+                return;
+            }
+            watched = true;
+        }
+        long stamp = ++parks;
+        parkedStamp = stamp;
+        // Ordered, not volatile: the sweeper may see it late, never wrongly.
+        GATE.setRelease(this, stamp);
+    }
+
+    /**
+     * The owner is back at the floors with nothing for the sweeper to release:
+     * stop being watched. Called by the lease holder.
+     */
+    void unwatch() {
+        watched = false;
+        DirectIdleSweep.forget(sweepEntry);
+    }
+
+    /** Whether this state is registered with the sweeper. Lease holder only. */
+    boolean watched() {
+        return watched;
+    }
+
+    /** The park stamp the sweeper may claim, {@code <= 0} when there is none. */
+    long parkedStampForSweep() {
+        return (long) GATE.getVolatile(this);
+    }
+
+    /**
+     * Sweeper thread: if this thread is still parked at {@code stamp}, replace
+     * every pooled direct buffer above its floor by the floor spare, drop the
+     * cached addresses of the replaced ones and stop watching the state.
+     *
+     * @return the bytes of direct buffer capacity released, {@code -1} when the
+     *         owner leased the buffers first (nothing was touched)
+     */
+    long releaseIfParked(long stamp) {
+        synchronized (this) {
+            if (stamp <= 0 || !GATE.compareAndSet(this, stamp, SWEEPING)) {
+                return -1;
+            }
+            long released = 0;
+            try {
+                ByteBuffer[] p = pool;
+                if (p != null) {
+                    released += swapFloorSpare(p, 0, requestFloorSpare);
+                    released += swapFloorSpare(p, 1, responseFloorSpare);
+                }
+                watched = false;
+                DirectIdleSweep.forget(sweepEntry);
+            } finally {
+                GATE.setVolatile(this, 0L);
+            }
+            return released;
+        }
+    }
+
+    private long swapFloorSpare(ByteBuffer[] p, int index, ByteBuffer spare) {
+        ByteBuffer current = p[index];
+        if (spare == null || current == spare) {
+            return 0;
+        }
+        forgetAddress(current);
+        p[index] = spare;
+        return (long) current.capacity() - spare.capacity();
+    }
 
     /** The native address of {@code buf} (the pooled request buffer), cached per buffer. */
     long requestAddress(ByteBuffer buf) {

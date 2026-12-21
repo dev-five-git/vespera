@@ -88,8 +88,51 @@ final class ClientStreamedBody {
         /** Unused capacity a finished response may keep; beyond it the body is copied to its exact size. */
         static final int MAX_RETAINED_WASTE = 64 * 1024;
 
+        /** Most body bytes this response may collect; {@code 0} = unlimited. */
+        private final long limit;
+        /** Set once a write was refused because of {@link #limit}. */
+        boolean overflowed;
+
         ExposedOutput() {
-            super(8192);
+            this(0);
+        }
+
+        /**
+         * @param limit the buffered-response cap: the bidirectional native path
+         *              streams, so it applies no cap of its own, and without
+         *              this one a large (or endless, e.g. an event stream)
+         *              response would be collected until the heap is exhausted
+         */
+        ExposedOutput(long limit) {
+            // Empty until the first chunk: a bodyless response allocates nothing.
+            super(0);
+            this.limit = limit;
+        }
+
+        private void admit(int more) {
+            if (limit > 0 && (long) count + more > limit) {
+                overflowed = true;
+                // Reaches the native sink as a failed write: it stops pulling
+                // the response body and the dispatch ends.
+                throw new java.io.UncheckedIOException(new IOException(
+                        "response body exceeds the buffered-response cap of " + limit + " bytes"));
+            }
+        }
+
+        @Override
+        public synchronized void write(int b) {
+            admit(1);
+            super.write(b);
+        }
+
+        @Override
+        public synchronized void write(byte[] b, int off, int len) {
+            admit(len);
+            super.write(b, off, len);
+        }
+
+        long limit() {
+            return limit;
         }
 
         /**

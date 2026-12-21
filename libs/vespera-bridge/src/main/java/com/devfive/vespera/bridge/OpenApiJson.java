@@ -261,6 +261,8 @@ final class OpenApiJson {
     private static final class Utf8Sink {
         private byte[] bytes = new byte[8192];
         private int size;
+        /** Chars of a string value whose worst-case bytes are reserved at once. */
+        private static final int STRING_BLOCK = 1024;
 
         private void ensure(int more) {
             if (size + more > bytes.length) {
@@ -284,12 +286,20 @@ final class OpenApiJson {
         /** {@code text} as a JSON string, escaped exactly like {@link #writeString}. */
         void string(String text) {
             int length = text.length();
-            // Worst case per char: a 6-byte \\uXXXX escape.
-            ensure(Math.addExact(2, Math.multiplyExact(6, length)));
+            // Worst case per char: a 6-byte \\uXXXX escape. Reserved for a
+            // block of chars at a time, not for the whole string: one large
+            // value (an embedded example of a few megabytes) would otherwise
+            // make the buffer six times its length.
+            ensure(2 + 6 * Math.min(length, STRING_BLOCK));
             byte[] b = bytes;
             int n = size;
             b[n++] = '"';
             for (int i = 0; i < length; i++) {
+                if (i != 0 && i % STRING_BLOCK == 0) {
+                    size = n;
+                    ensure(1 + 6 * Math.min(length - i, STRING_BLOCK));
+                    b = bytes;
+                }
                 char c = text.charAt(i);
                 if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
                     b[n++] = (byte) c;

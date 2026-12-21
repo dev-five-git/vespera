@@ -22,7 +22,7 @@
 //! # Task context of the first poll
 //!
 //! The first poll runs on the Java caller thread with the shared runtime's
-//! context entered (`runtime.enter()`, a no-op waker), **outside any Tokio
+//! context entered (`RuntimeLease::enter_host`, a no-op waker), **outside any Tokio
 //! task and outside `block_on`**; only a `Pending` remainder becomes a task.
 //! So, in this mode only, one request can observe two task contexts:
 //!
@@ -130,7 +130,7 @@ fn poll_first(
     // The no-op waker is never relied on: a `Pending` future is spawned, and
     // the task's first poll re-registers every wake-up with the real waker.
     let first = {
-        let _context = runtime.enter();
+        let _context = runtime.enter_host();
         dispatch
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

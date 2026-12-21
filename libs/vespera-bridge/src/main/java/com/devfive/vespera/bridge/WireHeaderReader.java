@@ -48,6 +48,8 @@ final class WireHeaderReader {
     private byte[] directScratch;
     /** Set while a pooled reader parses (a re-entrant parse gets a fresh reader). */
     private boolean inUse;
+    /** Non-canonical keys a pooled reader has seen ({@link WireHeaderStringSupport#learnedKey}). */
+    private String[] learned;
 
     private WireHeaderReader(ByteBuffer buf, int off, int len) {
         this.buf = buf;
@@ -381,7 +383,14 @@ final class WireHeaderReader {
         }
         String canon = canonicalKey(start, len);
         pos = start + len + 1;
-        return canon != null ? canon : readAsciiString(start, len);
+        if (canon != null || !inUse || array == null) {
+            return canon != null ? canon : readAsciiString(start, len);
+        }
+        // A pooled (per-thread) reader: an application's own header names repeat.
+        if (learned == null) {
+            learned = new String[WireHeaderStringSupport.LEARNED_KEY_SLOTS];
+        }
+        return WireHeaderStringSupport.learnedKey(learned, array, start, len);
     }
 
     /**

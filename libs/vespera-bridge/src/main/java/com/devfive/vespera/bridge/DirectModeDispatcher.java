@@ -39,6 +39,12 @@ final class DirectModeDispatcher {
     private final DirectOverflowMemory overflowMemory = new DirectOverflowMemory();
     private final boolean retryOnOverflow;
     private final PooledDispatch pooled;
+    /**
+     * The proxy's {@code max-buffered-response-bytes} ({@code 0} = none), set by
+     * the controller: the fallback cap for a response that came back through
+     * the heap fallback (see {@link #dispatch}).
+     */
+    long maxBufferedResponseBytes;
 
     /** The pooled native dispatch, a seam so tests can stand in for the native call. */
     @FunctionalInterface
@@ -151,7 +157,23 @@ final class DirectModeDispatcher {
             // front next time.
             overflowMemory.recordOverflow(appName, method, path, query);
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
-            StreamSink sink = new StreamSink(response, method, null, stashed);
+            StreamSink sink;
+            try {
+                sink = new StreamSink(response, method, null, stashed);
+            } catch (IOException | RuntimeException | Error noStream) {
+                // The response stream cannot be had (a filter already took
+                // the writer, the client is gone): nobody will stream this
+                // entry, so free the finished response natively now instead
+                // of holding it, counted against the stash ceilings, until
+                // its TTL. The handler ran and its response is lost.
+                try {
+                    stashed.discard();
+                } catch (Throwable discardFailure) {
+                    noStream.addSuppressed(discardFailure);
+                }
+                markHandlerRan(exchange, response);
+                throw noStream;
+            }
             streamHeaderFirst(response, exchange, sink, sink);
             return;
         } catch (VesperaDirectBufferPool.PooledFallbackRejectedException rejected) {
@@ -195,6 +217,16 @@ final class DirectModeDispatcher {
             throw new VesperaBridge.BufferTooSmallException(overflow.requiredSize(),
                     "vespera DIRECT overflow: response needs " + overflow.requiredSize()
                     + " bytes; route this request via BIDIRECTIONAL_STREAMING");
+        }
+
+        if (maxBufferedResponseBytes > 0 && wireResp.hasArray()) {
+            // The heap fallback (a virtual thread, or a request beyond the pool
+            // cap): a whole buffered response in a byte[], like SYNC, so it
+            // gets SYNC's fallback cap when the native one is not known to be
+            // at least as strict. The pooled path needs none: it is bounded by
+            // the pool cap, and what exceeds that is streamed from the stash.
+            VesperaProxyController.rejectOversizedBufferedResponse(wireResp.array(),
+                    VesperaProxyController.javaResponseCap(maxBufferedResponseBytes), response);
         }
 
         // Commit status + headers parsed straight from the direct buffer —

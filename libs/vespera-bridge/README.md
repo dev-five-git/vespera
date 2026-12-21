@@ -186,6 +186,7 @@ vespera:
     forward-principal: true      # forward the authenticated principal to Rust, see "Forwarded principal"
     multipart-passthrough: true  # proxied multipart bodies reach Rust raw, see "Multipart uploads"
     fast-handler-adapter: true   # call the proxy method without RequestMappingHandlerAdapter where provably equivalent (exact controller, built-in resolver, no @ModelAttribute advice, default adapter settings)
+    # container-compression: true # unset = follows server.compression.enabled; set true when the container compresses on its own (WAR): large DIRECT bodies then skip the direct-ByteBuffer write, which Tomcat's gzip filter would copy chunk by chunk into fresh arrays
     clear-threadlocals-after-request: false # clear per-thread direct buffers after every request (a filter; WAR redeploys)
     max-buffered-request-bytes: 67108864 # default 64 MiB; 0 = no configured cap (unknown-length bodies still bounded at 64 MiB, see below)
     max-buffered-response-bytes: 67108864 # SYNC/ASYNC response cap → 500 (default 64 MiB; 0 = unlimited)
@@ -196,6 +197,7 @@ vespera:
       dispatch-timeout: 30s                 # deadline → 504 (default: disabled); see below
       async-max-in-flight: 4096             # dispatchAsync concurrency cap → 503
       max-request-producers: 256            # concurrent bidirectional upload producers (0 = unlimited)
+      streaming-inline-pulls: 3             # inline request-body reads before the upload producer (0 = off; see the caveat)
       direct-stash-max-entries: 4096        # DIRECT overflow stash: responses kept for a fetch
       direct-stash-max-bytes: 268435456     # ... and their bytes (default 4 x the native response cap)
       direct-stash-ttl: 30s                 # ... and how long an unredeemed one is kept
@@ -972,8 +974,21 @@ servlet pool (e.g. 200 Tomcat threads) the steady-state cost is:
   its largest recent response rounded up to a power of two, plus the 16 KiB
   starting buffer kept as a spare (a later shrink back to it allocates
   nothing): 152 KiB for a 100 KiB response, at most
-  `maxRetainedBytes` + 24 KiB per buffer pair once things are quiet. A thread
-  that stops dispatching keeps what it has (nothing runs on an idle thread).
+  `maxRetainedBytes` + 24 KiB per buffer pair once things are quiet.
+  That rule runs on the thread's own dispatches, so it never reaches a thread
+  that **stopped** dispatching: after one burst of large responses, every
+  worker of a fixed-size pool would keep its grown buffers for good (measured:
+  16 idle threads that each served one 3 MiB response pin 64 MiB of direct
+  memory; 200 threads, about 800 MiB). A low-priority daemon thread
+  (`vespera-direct-sweep`, running only while some thread holds a grown
+  buffer) therefore gives the starting buffers back to a thread whose pooled
+  buffers went unused for `vespera.direct.idleReleaseMillis` (default 60 s;
+  `0` turns it off; a thread that needs the buffer again within a few idle
+  periods backs off, up to 16 min, so a large response every few minutes still
+  keeps its buffer). The released buffers are unreachable from then on and
+  their memory is returned by the next GC that processes them, like any direct
+  buffer. A thread at the starting sizes is never touched and pays nothing for
+  this; one holding a grown buffer pays one compare-and-set per dispatch.
   A response larger than the response buffer costs one native stash fetch,
   not a second handler run; if the grown buffer cannot be allocated (direct
   memory exhausted) the response is streamed from the stash instead of lost.
@@ -1027,8 +1042,8 @@ CompletableFuture<VesperaResponse> f = client.get("/x").sendAsync();
 | Call | Dispatch path |
 |---|---|
 | `send()` | SYNC `dispatchBytes`; on a virtual thread it polls the dispatch once inline and parks on a Tokio-completed future only when the handler waits (never pins the carrier across a wait) |
-| `sendAsync()` | ASYNC `dispatchAsync` (counts toward `vespera.async.maxInFlight` → `503`). The future completes on a Tokio worker: use `*Async` continuations for heavy work, or `sendAsync(executor)`. If that executor rejects the decode task (a bounded pool that is full), the response is decoded on the completing thread instead of being dropped — the handler already ran |
-| `body(InputStream, contentType)` + `send()` | bidirectional streaming: Rust pulls the request body chunk-by-chunk (capped by `maxStreamingRequestBytes`); the response is collected in memory. Sent once; async only via `sendAsync(executor)` |
+| `sendAsync()` | ASYNC `dispatchAsync` (counts toward `vespera.async.maxInFlight` → `503`). The future completes on a Tokio worker: use `*Async` continuations for heavy work, or `sendAsync(executor)`. If that executor rejects the decode task (a bounded pool that is full), the response is not dropped (the handler already ran): the decode and the dependent stages run on the JDK's default async executor (the common pool) instead, and on the completing Tokio worker only if that refuses too. The decode reads the wire header only (the body is a view, never copied), so it never holds a worker for long; a blocking dependent stage can — and an executor that runs tasks on the submitting thread (`CallerRunsPolicy`) runs them on the worker. Completing the future yourself (`completeOnTimeout`, `complete`, `cancel`, `orTimeout`) cancels the native dispatch and frees its in-flight slot |
+| `body(InputStream, contentType)` + `send()` | bidirectional streaming: Rust pulls the request body chunk-by-chunk (capped by `maxStreamingRequestBytes`); the response is collected in memory, up to the buffered-response cap (`vespera.limits.maxBufferedResponseBytes`, 256 MiB unless configured; a larger or endless response fails the send with `VesperaClientException`). Sent once — except that a stream the handler never read (a request answered up front, e.g. `401`) stays open and may be sent again; async only via `sendAsync(executor)` |
 
 - **No JSON mapping.** Bodies are raw bytes or strings; the bridge never
   parses domain JSON. Use your own mapper on `bodyString()` / `bodyBytes()`.
@@ -1258,6 +1273,7 @@ runs. Configuration precedence (first hit wins, then cached):
 | Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 4 | 1 – 1024 |
 | Tokio worker threads | `vespera.runtime.workerThreads` | `VESPERA_RUNTIME_WORKERS` | logical CPUs | 1 – 1024 |
 | Concurrent upload producers (bidirectional streaming; further uploads wait for a slot) | `vespera.streaming.maxRequestProducers` | `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | `0` = unlimited |
+| Inline request-body reads before the upload producer starts (bidirectional streaming) | `vespera.streaming.inlinePulls` | `VESPERA_STREAMING_INLINE_PULLS` | 3 | `0` = off, up to 4096 (clamped with a WARNING); see the caveat below |
 | DIRECT overflow stash: responses kept | `vespera.direct.stash.maxEntries` | `VESPERA_DIRECT_STASH_MAX_ENTRIES` | 4096 | 1 – 2^20 (a value outside the range is clamped with a WARNING) |
 | DIRECT overflow stash: bytes kept | `vespera.direct.stash.maxBytes` | `VESPERA_DIRECT_STASH_MAX_BYTES` | 4 x the native buffered-response cap (1 GiB when unlimited) | >= 1 (clamped with a WARNING) |
 | DIRECT overflow stash: TTL of an unredeemed response | `vespera.direct.stash.ttlMillis` | `VESPERA_DIRECT_STASH_TTL_MS` | 30 000 | 100 – 600 000 (clamped with a WARNING) |
@@ -1268,6 +1284,8 @@ chunk every configured value up to 256 applies unchanged, but `configureStreamin
 runs with 8 slots, silently (no warning).
 
 `maxRequestProducers` is also set by `VesperaBridge.configureMaxRequestProducers(n)` and by the Spring property `vespera.bridge.native.max-request-producers`; the stash ceilings by `vespera.bridge.native.direct-stash-max-entries` / `direct-stash-max-bytes` / `direct-stash-ttl`.
+
+`streaming.inlinePulls` (default `3`) caps how many request-body reads of a bidirectional dispatch run inline on the calling thread before the upload producer takes over. The default covers a body of up to two chunks, so small uploads never start the producer. A higher value applies only to bodies that declare `Content-Length`, and `0` turns the inline path off. It is set by `VesperaBridge.configureStreamingInlinePulls(n)` (before or after `init`; negative = untouched), the system property `vespera.streaming.inlinePulls`, the environment variable `VESPERA_STREAMING_INLINE_PULLS`, or the Spring property `vespera.bridge.native.streaming-inline-pulls`. **Caveat:** an inline read blocks the calling thread inside the body read, so a timer the handler races against a body read (`tokio::time::timeout` around a read, a `select!` against a sleep) cannot fire while the host source blocks. Raise the cap only when handlers do not time their own body reads. A dispatch timeout turns inline reads off.
 
 Whether a non-empty request body without `Content-Type` is given `content-type: application/json` (default `true`) is set the same way: `VesperaBridge.configureDefaultJsonContentType(boolean)` > `-Dvespera.request.defaultJsonContentType=true|false` > `VESPERA_DEFAULT_JSON_CONTENT_TYPE` > `true`; Spring: `vespera.bridge.native.default-json-content-type`. Set it to `false` for browser-facing apps (see *Spring Security*, "`Json<T>` is no CSRF defence here").
 

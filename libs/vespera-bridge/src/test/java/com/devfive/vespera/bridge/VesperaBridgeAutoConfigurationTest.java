@@ -235,6 +235,32 @@ class VesperaBridgeAutoConfigurationTest {
                 .run(ctx -> assertEquals(1, ctx.getBeansOfType(VesperaAsyncResponseBodyAdvice.class).size()));
     }
 
+    /**
+     * The proxy learns whether the container may compress: from the embedded
+     * server's own switch, unless {@code vespera.bridge.container-compression}
+     * says otherwise (compression configured on the container itself).
+     */
+    @Test
+    void containerCompressionFollowsTheServerSwitchUnlessSetExplicitly() {
+        runner.run(ctx -> assertFalse(mayCompress(ctx.getBean(VesperaProxyController.class))));
+        runner.withPropertyValues("server.compression.enabled=true")
+                .run(ctx -> assertTrue(mayCompress(ctx.getBean(VesperaProxyController.class))));
+        runner.withPropertyValues("server.compression.enabled=true", "vespera.bridge.container-compression=false")
+                .run(ctx -> assertFalse(mayCompress(ctx.getBean(VesperaProxyController.class))));
+        runner.withPropertyValues("vespera.bridge.container-compression=true")
+                .run(ctx -> assertTrue(mayCompress(ctx.getBean(VesperaProxyController.class))));
+    }
+
+    private static boolean mayCompress(VesperaProxyController controller) {
+        try {
+            java.lang.reflect.Field field = VesperaProxyController.class.getDeclaredField("containerMayCompress");
+            field.setAccessible(true);
+            return field.getBoolean(controller);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     @Test
     void directRetryOnOverflowDefaultsToTrueAndCanBeDisabled() {
         runner.run(ctx -> assertTrue(ctx.getBean(VesperaBridgeProperties.class).isDirectRetryOnOverflow()));
@@ -507,6 +533,7 @@ class VesperaBridgeAutoConfigurationTest {
                             "vespera.bridge.native.dispatch-timeout=30s",
                             "vespera.bridge.native.async-max-in-flight=128",
                             "vespera.bridge.native.max-request-producers=32",
+                            "vespera.bridge.native.streaming-inline-pulls=0",
                             "vespera.bridge.native.default-json-content-type=false")
                     .run(ctx -> {
                         // Every knob is forwarded (pending until the library loads).
@@ -518,6 +545,8 @@ class VesperaBridgeAutoConfigurationTest {
                         assertEquals(30_000L, pendingValue(VesperaNativeConfig.DISPATCH_TIMEOUT_MILLIS));
                         assertEquals(128L, pendingValue(VesperaNativeConfig.ASYNC_MAX_IN_FLIGHT));
                         assertEquals(32L, pendingValue(VesperaNativeConfig.MAX_REQUEST_PRODUCERS));
+                        // 0 is a real value here (inline reads off), not the unset sentinel.
+                        assertEquals(0L, pendingValue(VesperaNativeConfig.STREAMING_INLINE_PULLS));
                         assertEquals(0L, pendingValue(VesperaNativeConfig.DEFAULT_JSON_CONTENT_TYPE));
                         assertTrue(ctx.containsBean("vesperaBridgeNativeSettings"));
                         // "Before the controller": the controller is created

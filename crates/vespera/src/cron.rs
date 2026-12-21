@@ -306,7 +306,9 @@ fn start_crate_jobs(
 ///
 /// Uses the current Tokio runtime when there is one (with or without its
 /// time driver: the schedulers sleep on vespera's own timer thread, see
-/// `timer`); in a host-loaded (JNI / C ABI)
+/// `timer`) — unless that is the shared host runtime after its shutdown,
+/// which a host thread that dispatched earlier still finds as its current
+/// one; in a host-loaded (JNI / C ABI)
 /// library the jobs wait for the shared host runtime; otherwise starts a
 /// dedicated `vespera-cron` thread running a current-thread runtime, so this
 /// never panics outside a runtime.  Every call starts a new set of
@@ -323,7 +325,9 @@ pub fn start(jobs: impl IntoIterator<Item = CronJob>) {
 /// a host-loaded library's shared runtime was unavailable (shut down, or its
 /// build failed).
 fn start_jobs(jobs: Vec<CronJob>) -> bool {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && !is_stopped_host_runtime(&handle)
+    {
         for job in jobs {
             handle.spawn(run_job(job, &CONTROLLER));
         }
@@ -334,6 +338,25 @@ fn start_jobs(jobs: Vec<CronJob>) -> bool {
         return hand_to_host_runtime(jobs, vespera_inprocess::runtime::try_on_shared_runtime);
     }
     spawn_scheduler_thread(jobs, build_scheduler_runtime, spawn_os_thread)
+}
+
+/// Whether `handle` is the shared host runtime after its shutdown.
+///
+/// A host thread that drove a dispatch stays entered in that runtime's
+/// context for the rest of its life (`RuntimeLease::block_on`), so
+/// `Handle::try_current()` keeps answering it once it was stopped.  A job
+/// spawned there would be cancelled on the spot and reported as started;
+/// [`start_jobs`] treats the thread as having no runtime instead.
+#[cfg(any(feature = "jni", feature = "ffi"))]
+fn is_stopped_host_runtime(handle: &tokio::runtime::Handle) -> bool {
+    vespera_inprocess::runtime::runtime_shut_down()
+        && vespera_inprocess::runtime::is_shared_runtime(handle)
+}
+
+/// Without a host runtime there is none to have been stopped.
+#[cfg(not(any(feature = "jni", feature = "ffi")))]
+const fn is_stopped_host_runtime(_handle: &tokio::runtime::Handle) -> bool {
+    false
 }
 
 /// Hands `jobs` to the host runtime through `accept` (in production

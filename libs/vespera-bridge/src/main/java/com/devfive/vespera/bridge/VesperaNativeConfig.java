@@ -161,9 +161,10 @@ final class VesperaNativeConfig {
          * Whether a value was configured explicitly: a programmatic value is
          * pending, the native side already confirmed applying one (a
          * {@code configure*} call after {@link VesperaBridge#init(String)}),
-         * or the system property holds a value {@link #longProperty} accepts.
-         * A malformed or blank property is ignored (with its WARN), so it does
-         * not count as configured.
+         * or the system property holds a value {@link #longProperty} accepts
+         * that is not {@linkplain #isUnset unset}. A malformed or blank
+         * property is ignored (with its WARN) and an unset one leaves the
+         * native default in place, so neither counts as configured.
          */
         boolean explicitlyConfigured() {
             return pending != null || applied != Long.MIN_VALUE || propertyParses();
@@ -180,8 +181,10 @@ final class VesperaNativeConfig {
                 return false;
             }
             try {
-                parseIntegerProperty(raw.trim());
-                return true;
+                // An unset value (-1, or 0 for a runtime knob) is handed to
+                // the native side, which leaves its own default in place:
+                // nothing was configured.
+                return !isUnset(parseIntegerProperty(raw.trim()));
             } catch (NumberFormatException malformed) {
                 return false;
             }
@@ -233,6 +236,19 @@ final class VesperaNativeConfig {
             VesperaNativeConfig::configureMaxRequestProducers0);
 
     static native boolean configureMaxRequestProducers0(long maxProducers);
+
+    // Cap on inline request-body pulls of a bidirectional dispatch (Rust
+    // vespera_inprocess::set_streaming_inline_pulls, clamped to 0..=4096).
+    // `0` = the inline fast path is off (every pull goes through the producer);
+    // negative = untouched (env VESPERA_STREAMING_INLINE_PULLS / default 3).
+    // An inline pull blocks the driving thread, so a handler's own timer around
+    // a body read cannot fire while the host source blocks (see the Rust docs
+    // of `streaming_inline_pulls`); the cap is opt-in for that reason.
+    static final Knob STREAMING_INLINE_PULLS = new Knob(
+            "streaming.inlinePulls", "vespera.streaming.inlinePulls", -1,
+            v -> configureStreamingInlinePulls0(toInt(v))).range(0, 4096);
+
+    static native boolean configureStreamingInlinePulls0(int pulls);
 
     // Whether a non-empty request body without a Content-Type is given
     // `application/json` (Rust default: yes).  1 = yes, 0 = no, -1 = untouched
@@ -298,6 +314,46 @@ final class VesperaNativeConfig {
      */
     static native boolean startRuntime0();
 
+    /** The native default of {@link #MAX_BUFFERED_RESPONSE_BYTES} ({@code vespera_inprocess}): 256 MiB. */
+    static final long DEFAULT_MAX_BUFFERED_RESPONSE_BYTES = 256L * 1024 * 1024;
+
+    /**
+     * The response-body cap the native buffered paths enforce, as far as the
+     * Java side can tell ({@code 0} = unlimited): the value the native side
+     * confirmed, else the pending programmatic one or the system property,
+     * else the {@code VESPERA_MAX_BUFFERED_RESPONSE_BYTES} variable, else the
+     * native default. For Java-side collectors of a streamed response (the
+     * client's {@code InputStream}-body send), which the native cap does not
+     * cover.
+     */
+    static long bufferedResponseCap() {
+        return bufferedResponseCap(System::getenv);
+    }
+
+    static long bufferedResponseCap(java.util.function.UnaryOperator<String> env) {
+        Knob knob = MAX_BUFFERED_RESPONSE_BYTES;
+        long applied = knob.applied;
+        if (applied != Long.MIN_VALUE) {
+            return applied;
+        }
+        long resolved = knob.resolve();
+        if (!knob.isUnset(resolved)) {
+            return knob.clamped(resolved);
+        }
+        try {
+            String raw = env.apply("VESPERA_MAX_BUFFERED_RESPONSE_BYTES");
+            if (raw != null) {
+                long value = Long.parseLong(raw.trim());
+                if (value >= 0) {
+                    return value;
+                }
+            }
+        } catch (NumberFormatException | SecurityException ignoredLikeTheNativeSide) {
+            // Falls through to the default, as the native side does.
+        }
+        return DEFAULT_MAX_BUFFERED_RESPONSE_BYTES;
+    }
+
     private static final Knob[] ALL = {
         RUNTIME_WORKER_THREADS,
         RUNTIME_MAX_BLOCKING_THREADS,
@@ -307,6 +363,7 @@ final class VesperaNativeConfig {
         DISPATCH_TIMEOUT_MILLIS,
         ASYNC_MAX_IN_FLIGHT,
         MAX_REQUEST_PRODUCERS,
+        STREAMING_INLINE_PULLS,
         DEFAULT_JSON_CONTENT_TYPE,
         DIRECT_STASH_MAX_ENTRIES,
         DIRECT_STASH_MAX_BYTES,

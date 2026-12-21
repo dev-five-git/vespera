@@ -57,6 +57,37 @@ fn exact_flag_only_for_an_unclamped_size() {
     assert_eq!(handle_flags(10, false, true), FLAG_STREAM);
 }
 
+/// An overflow stashed before a panic that the symbol's outer guard catches
+/// (part of [`stash_handle_protocol_and_eviction`]: the stash is global).
+fn orphaned_entry_is_released() {
+    // The handle is withdrawn (zeroed, `RuntimeException`), so the
+    // entry is released at once instead of sitting there until its TTL.
+    let stashed = Cell::new(0);
+    let mut out = vec![0u8; 64];
+    assert!(stash_overflow_noting(&mut out, pending(), &stashed) < 0);
+    assert_eq!(
+        stashed.get(),
+        u64::from_be_bytes(out[..8].try_into().unwrap()),
+        "the call noted the token it wrote into the handle"
+    );
+    assert_eq!(stashed_count(), 1);
+    discard_orphan(&stashed);
+    assert_eq!(stashed_count(), 0, "released by the panic path");
+    assert_eq!(stashed_bytes(), 0);
+    assert_eq!(stashed.get(), 0);
+    // Nothing noted (no overflow, or a refused one): a no-op that leaves
+    // every other entry alone.
+    let other = put(None, pending());
+    discard_orphan(&stashed);
+    assert_eq!(stashed_count(), 1);
+    assert!(stash_take(other).is_some());
+    // No room for a handle: nothing stored, nothing noted.
+    let mut tiny = vec![0u8; 4];
+    assert!(stash_overflow_noting(&mut tiny, pending(), &stashed) < 0);
+    assert_eq!(stashed.get(), 0);
+    reset_stash();
+}
+
 /// One test: the stash is process-global, so the scenarios must not
 /// interleave with each other.
 #[test]
@@ -86,6 +117,8 @@ fn stash_handle_protocol_and_eviction() {
     assert_eq!(tiny, [0xAA; 4]);
     assert!(lock_stash().entries.is_empty());
     reset_stash();
+
+    orphaned_entry_is_released();
 
     // Live entries are never evicted early.  At the entry ceiling a fresh
     // overflow is refused — the handler ran, so with a `500` flagged

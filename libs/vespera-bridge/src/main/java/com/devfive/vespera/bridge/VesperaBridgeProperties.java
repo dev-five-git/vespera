@@ -129,8 +129,9 @@ public class VesperaBridgeProperties {
      *       ({@code vespera.direct.maxBufferBytes}, default 4 MiB) is
      *       kept on the Rust side and fetched into a grown buffer, or
      *       streamed from there beyond the cap; the handler runs once
-     *       (only the rare stash-less fallback re-runs it, which is why
-     *       DIRECT stays limited to safe requests); SYNC fully buffers
+     *       (only the rare stash-less fallback re-runs it, and only for a
+     *       safe request: an unsafe one is answered {@code 500} flagged
+     *       {@code handler_ran} instead); SYNC fully buffers
      *       the response on the JVM heap.</li>
      *   <li>{@code bidirectional-streaming} — opt-out, restores the
      *       pre-0.2.0 default: every request that may carry a body
@@ -196,6 +197,21 @@ public class VesperaBridgeProperties {
      * adapter.
      */
     private boolean fastHandlerAdapter = true;
+
+    /**
+     * Servlet proxy only: whether the servlet container may compress responses
+     * (gzip).  A DIRECT response body normally goes to the container as a
+     * direct {@code ByteBuffer} (Servlet 6.1, no copy); Tomcat's compression
+     * filter, however, copies every direct chunk into a fresh array, so with
+     * compression on a body larger than the response buffer would allocate
+     * about its own size per response.  When {@code true}, such bodies are
+     * copied through the proxy's per-thread scratch instead (no allocation);
+     * bodies that fit the response buffer still go straight to the container.
+     * Unset (the default) follows {@code server.compression.enabled}; set it
+     * to {@code true} when compression is configured on the container itself
+     * (a WAR deployment, a customizer).
+     */
+    private Boolean containerCompression;
 
     /**
      * Maximum request-body bytes the Spring proxy may buffer for
@@ -377,6 +393,14 @@ public class VesperaBridgeProperties {
 
     public void setFastHandlerAdapter(boolean fastHandlerAdapter) {
         this.fastHandlerAdapter = fastHandlerAdapter;
+    }
+
+    public Boolean getContainerCompression() {
+        return containerCompression;
+    }
+
+    public void setContainerCompression(Boolean containerCompression) {
+        this.containerCompression = containerCompression;
     }
 
     public long getMaxBufferedRequestBytes() {
@@ -659,6 +683,18 @@ public class VesperaBridgeProperties {
         private Integer maxRequestProducers;
 
         /**
+         * Inline request-body reads of a bidirectional-streaming dispatch before
+         * the producer takes over (native default 3; {@code 0} = off; clamped to
+         * 4096). Above the default it applies to bodies that declare their
+         * {@code Content-Length}. An inline read blocks the calling thread, so a
+         * handler's own timer around a body read cannot fire while the host source
+         * blocks: raise it only when handlers do not time their own body reads.
+         * Outside Spring the system property {@code vespera.streaming.inlinePulls}
+         * and {@code VESPERA_STREAMING_INLINE_PULLS} apply.
+         */
+        private Integer streamingInlinePulls;
+
+        /**
          * Whether Rust gives a non-empty request body without a Content-Type the
          * header {@code content-type: application/json} (native default
          * {@code true}). Set {@code false} for browser-facing apps: a browser can
@@ -732,6 +768,15 @@ public class VesperaBridgeProperties {
         public void setMaxRequestProducers(Integer maxRequestProducers) {
             requireNonNegative("max-request-producers", maxRequestProducers);
             this.maxRequestProducers = maxRequestProducers;
+        }
+
+        public Integer getStreamingInlinePulls() {
+            return streamingInlinePulls;
+        }
+
+        public void setStreamingInlinePulls(Integer streamingInlinePulls) {
+            requireNonNegative("streaming-inline-pulls", streamingInlinePulls);
+            this.streamingInlinePulls = streamingInlinePulls;
         }
 
         public Integer getWorkerThreads() {
@@ -912,6 +957,9 @@ public class VesperaBridgeProperties {
             }
             if (maxRequestProducers != null) {
                 VesperaBridge.configureMaxRequestProducers(maxRequestProducers);
+            }
+            if (streamingInlinePulls != null) {
+                VesperaBridge.configureStreamingInlinePulls(streamingInlinePulls);
             }
             if (defaultJsonContentType != null) {
                 VesperaBridge.configureDefaultJsonContentType(defaultJsonContentType);

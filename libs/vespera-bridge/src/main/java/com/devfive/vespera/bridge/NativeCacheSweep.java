@@ -7,6 +7,7 @@ import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -27,7 +28,10 @@ import java.util.regex.Pattern;
  * <p><strong>In use.</strong> A JVM that loads a library from a cache directory
  * {@linkplain #claim claims} it first: it creates {@value #IN_USE_FILE} there,
  * sets that file's modification time to now (the directory's "last used"
- * time) and holds a shared file lock on it until the JVM exits.
+ * time) and holds a shared file lock on it until the JVM exits (or the class
+ * loader that claimed it is unloaded: its channel goes with it, and from then
+ * on only the "last used" time protects the directory, for
+ * {@value #UNUSED_DAYS_PROPERTY} days after the last load from it).
  *
  * <p><strong>Unused.</strong> {@link #sweepUnused} removes a cache directory
  * only when all of this holds: its name is a cache directory's; it is a real
@@ -72,6 +76,18 @@ final class NativeCacheSweep {
     private NativeCacheSweep() {
     }
 
+    /**
+     * Serialises every use of the gate and marker files within this JVM,
+     * across class loaders (an interned string is the one object all copies of
+     * this class share). File locks belong to the whole JVM: a second channel
+     * on a locked file gets {@code OverlappingFileLockException} instead of
+     * waiting, and on POSIX closing it drops the lock the first one holds. So
+     * without this, a web application claiming its library while another one's
+     * sweep thread works in the same JVM would skip the gate and, on closing
+     * its own channel, take the gate (or a marker lock) away from that sweep.
+     */
+    private static final Object JVM_GATE = "com.devfive.vespera.bridge.NativeCacheSweep.gate".intern();
+
     /** Extracts the library again (a sweep removed it while this JVM waited). */
     @FunctionalInterface
     interface Extractor {
@@ -93,20 +109,39 @@ final class NativeCacheSweep {
             return extracted;
         }
         Path base = extracted.library().getParent().getParent();
-        FileChannel gate = openQuietly(base.resolve(GATE_FILE));
-        try {
-            lockShared(gate, GATE_WAIT_MILLIS);
-            VesperaNativeLoader.Extracted current = extracted;
-            if (!Files.isRegularFile(current.library(), LinkOption.NOFOLLOW_LINKS)) {
-                current = again.extract();
+        synchronized (JVM_GATE) {
+            FileChannel gate = openQuietly(base.resolve(GATE_FILE));
+            try {
+                lockShared(gate, GATE_WAIT_MILLIS);
+                VesperaNativeLoader.Extracted current = extracted;
+                if (!Files.isRegularFile(current.library(), LinkOption.NOFOLLOW_LINKS)) {
+                    current = again.extract();
+                }
+                if (current.reusable()) {
+                    hold(current.library().getParent(), nowMillis);
+                }
+                return current;
+            } finally {
+                closeQuietly(gate); // releases the gate lock
             }
-            if (current.reusable()) {
-                hold(current.library().getParent(), nowMillis);
-            }
-            return current;
-        } finally {
-            closeQuietly(gate); // releases the gate lock
         }
+    }
+
+    /**
+     * Extract with {@code extractor}, then {@link #claim} the result. The
+     * extraction runs before the gate is taken, so another JVM's sweep may
+     * remove an old cache directory without a valid library (or the temporary
+     * file just created in it) underneath it: that shows as a
+     * {@link NoSuchFileException} and is answered by extracting once more.
+     */
+    static VesperaNativeLoader.Extracted extractAndClaim(Extractor extractor, long nowMillis) throws IOException {
+        VesperaNativeLoader.Extracted first;
+        try {
+            first = extractor.extract();
+        } catch (NoSuchFileException sweptUnderneath) {
+            first = extractor.extract();
+        }
+        return claim(first, extractor, nowMillis);
     }
 
     /**
@@ -279,6 +314,12 @@ final class NativeCacheSweep {
         if (unusedMillis <= 0) {
             return 0;
         }
+        synchronized (JVM_GATE) {
+            return sweepUnusedGated(base, nowMillis, me, unusedMillis);
+        }
+    }
+
+    private static int sweepUnusedGated(Path base, long nowMillis, UserPrincipal me, long unusedMillis) {
         FileChannel gate = openQuietly(base.resolve(GATE_FILE));
         if (gate == null) {
             return 0;

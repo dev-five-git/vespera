@@ -332,25 +332,31 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         }
 
         void execute(Task task) {
-            boolean spawn;
+            int spawn;
             lock.lock();
             try {
                 if (shutdown) {
                     throw new RejectedExecutionException("vespera streaming executor is closed");
                 }
                 queue.addLast(task);
-                // An idle thread not yet claimed by an earlier queued task takes it.
-                spawn = queue.size() > idle + starting && threads < maxThreads;
-                if (spawn) {
-                    threads++;
-                    starting++;
+                // An idle thread not yet claimed by an earlier queued task takes
+                // it. Otherwise start a thread for it, and one more when an
+                // earlier task is still waiting for a thread that failed to
+                // start (its own start was the only one ever tried for it):
+                // without the second one the pool would stay one task behind,
+                // each new stream starting the thread that serves the previous
+                // one, although it is below maxThreads.
+                spawn = Math.max(0, Math.min(Math.min(queue.size() - idle - starting, maxThreads - threads), 2));
+                if (spawn > 0) {
+                    threads += spawn;
+                    starting += spawn;
                 } else {
                     available.signal();
                 }
             } finally {
                 lock.unlock();
             }
-            if (spawn) {
+            for (int i = 0; i < spawn; i++) {
                 startThread();
             }
         }

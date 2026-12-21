@@ -449,6 +449,21 @@ fn bench_scaling(_c: &mut Criterion) {
     });
     let post = wire("POST", "/sink");
     scaling("bidi_inline_64b", &|| upload(&post, 64, CHUNK));
+    // The poll-first host entry's own cost: a lease plus its context guard,
+    // against the lease alone.  `lease_and_enter` is the former per-call
+    // `enter()` (a handle clone per call); `lease_and_enter_host` is the
+    // once-per-thread `enter_host()` the poll-first entry uses now.
+    scaling("lease_only", &|| {
+        drop(runtime().expect("rt"));
+    });
+    scaling("lease_and_enter", &|| {
+        let lease = runtime().expect("rt");
+        let _context = lease.enter();
+    });
+    scaling("lease_and_enter_host", &|| {
+        let lease = runtime().expect("rt");
+        let _context = lease.enter_host();
+    });
 }
 
 criterion_group!(

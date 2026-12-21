@@ -47,10 +47,12 @@ default = [
 # `multipart/form-data` support: `vespera::multipart` (`TypedMultipart`,
 # `FieldData`, `NamedTempFile` uploads), `#[derive(Multipart)]` and
 # `schema_type!(..., multipart)`. Pulls in tempfile, axum's / axum-extra's
-# multer-based multipart extractors and tokio's `rt` (`spawn_blocking`). Without it, a
+# multer-based multipart extractors, `http-body` (already in axum's tree) and
+# tokio's `rt` (`spawn_blocking`). Without it, a
 # `#[derive(Multipart)]` (also emitted by `schema_type!(..., multipart)`) is a
 # compile error naming this feature.
 multipart = [
+    "dep:http-body",
     "dep:tempfile",
     "axum/multipart",
     "axum-extra/multipart",
@@ -112,6 +114,9 @@ axum = { version = "0.8.9", default-features = false, features = ["form", "http1
 axum-extra = { version = "0.12", default-features = false }
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
+# `http_body::Frame`, to name the frame type in the multipart extractor's body
+# adapter (`multipart/eof_guard.rs`). Already compiled for axum: no new crate.
+http-body = { version = "1", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tower-layer = "0.3.3"

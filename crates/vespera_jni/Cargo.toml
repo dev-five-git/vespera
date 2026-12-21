@@ -27,7 +27,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Vectorised substring search for the per-dispatch `content-length` scan of
 # the request wire header (`jni_impl_streaming_buffer.rs`).  Already in the
 # dependency tree (tokio / axum / regex), so no new crate is built.
-memchr = "2.7"
+memchr = "2.8"
 # Optional high-performance global allocator for the final cdylib.
 # Opt-in because #[global_allocator] is process-wide and must be the
 # embedding crate's decision.

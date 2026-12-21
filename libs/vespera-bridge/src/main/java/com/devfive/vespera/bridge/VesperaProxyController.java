@@ -241,6 +241,7 @@ public class VesperaProxyController {
         this.direct = direct;
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
+        direct.maxBufferedResponseBytes = this.maxBufferedResponseBytes;
         this.appSelectionHeader = appResolver.selectionHeaderName();
         this.appTags = AppTags.forResolver(appResolver);
     }
@@ -271,6 +272,7 @@ public class VesperaProxyController {
         final ProxyServletResponse response =
                 new ProxyServletResponse(servletResponse, requestIdHeader, requestId, cors);
         response.rawResponse = containerResponse;
+        response.containerMayCompress = containerMayCompress;
         final ProxyExchange exchange =
                 new ProxyExchange(log, observers, appTags, request.getMethod(), requestId);
         response.exchange = exchange;
@@ -346,10 +348,12 @@ public class VesperaProxyController {
         boolean written;
         try {
             written = ProxyErrors.write(response, status, message);
-        } catch (IOException clientGone) {
-            // Writing the error failed (client disconnected): still report the
-            // request — the sibling catch (IOException) of proxy() never sees
-            // an exception thrown from another catch clause.
+        } catch (IOException | RuntimeException clientGone) {
+            // Writing the error failed (client disconnected, or the response
+            // stream cannot be had: IllegalStateException when a filter already
+            // took the writer): still report the request — the sibling catches
+            // of proxy() never see an exception thrown from another catch
+            // clause, so without this no observer and no WARN line would run.
             exchange.complete(response.isCommitted() ? response.getStatus() : status,
                     response.panicked(), failure);
             throw clientGone;
@@ -360,6 +364,18 @@ public class VesperaProxyController {
         }
         exchange.complete(status, response.panicked(), failure);
     }
+
+    /**
+     * Whether the servlet container may compress responses: a DIRECT body
+     * larger than the response buffer is then not handed to it as a direct
+     * {@code ByteBuffer} (see {@link ProxyOutputStream#tryWriteBuffer}). Set
+     * once by the autoconfiguration, before the first request.
+     */
+    void containerMayCompress(boolean mayCompress) {
+        this.containerMayCompress = mayCompress;
+    }
+
+    private boolean containerMayCompress;
 
     /**
      * Whether {@link #proxy} provably never returns an async result: the

@@ -445,9 +445,12 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             // The pool dropped the queued task unrun (no thread could start) and ran
             // it only to fail this body: saturation handling (onErrorResume below).
             slot.throwIfRejected();
-            OutputStream chunks = new ChunkedSink(sink);
-            BodyGate gate = implicit ? new SpillingGate(chunks, out, method, (int) cap) : new BodyGate(chunks);
+            ChunkedSink chunks = null;
             try {
+                // Allocated inside the try: an OutOfMemoryError here must end
+                // the body like any other Error (see the catch below).
+                chunks = new ChunkedSink(sink);
+                BodyGate gate = implicit ? new SpillingGate(chunks, out, method, (int) cap) : new BodyGate(chunks);
                 // Only a task that runs reaches Rust: one cancelled while queued never sets this.
                 px.reachedRust = true;
                 transport.dispatchStreaming(wire, headerBytes -> ProxyExchange.withMdc(px.requestId, () -> {
@@ -459,6 +462,14 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 }), gate);
                 gate.finish();
             } catch (IOException failure) {
+                Error sinkFatal = chunks == null ? null : chunks.fatal;
+                if (sinkFatal != null) {
+                    // A body write died of an Error inside the native call. The
+                    // native side cleared it and reported a plain abort: bring
+                    // the Error back, as if it had been thrown here.
+                    slot.rethrowAfterRun(sinkFatal);
+                    throw new StreamFatal(sinkFatal);
+                }
                 throw new StreamAbort(failure);
             } catch (Error fatal) {
                 // outputStreamPublisher only catches Exception: an Error (Netty's
@@ -476,7 +487,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         Flux<DataBuffer> emitted = Flux.from(body).doOnNext(buffer -> out.markBodyEmitted());
         // Only an implicit stream needs the wire again (its saturation fallback buffers it).
         byte[] fallbackWire = implicit ? wire : null;
-        return response.writeAndFlushWith(emitted.map(Mono::just))
+        // One flush group per buffer; a group nobody subscribes (queued behind a
+        // slow client when the write is cancelled or fails) releases its buffer.
+        ReactiveBodyGroups groups = new ReactiveBodyGroups();
+        return response.writeAndFlushWith(emitted.map(groups::group)
+                        // The writer stops taking groups exactly when it cancels this
+                        // subscription (the client is gone) or the body fails; it then
+                        // drops its queued groups. Not tied to the write Mono: a writer
+                        // may complete that before it reads the body.
+                        .doOnCancel(groups::close)
+                        .doOnError(failure -> groups.close()))
                 .doOnSuccess(ignored -> px.complete(out.status(), out.panicked()))
                 // Cancelled / failed before the pool ran the task (never
                 // submitted, or still queued): free the slot and drop the
@@ -563,7 +583,6 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             px.complete(out.status(), out.panicked(), cause);
             return Mono.error(cause);
         }
-        out.discardRustOutput();
         int status;
         String message;
         if (aborted != null) {
@@ -580,6 +599,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         // gone): the failure still reaches the observers and the one WARN line.
         Mono<Void> written;
         try {
+            // Inside the guard as well: restoring the pre-Rust headers allocates.
+            out.discardRustOutput();
             written = out.writeError(status, message);
         } catch (RuntimeException | Error unwritable) {
             // The error body could not even be built (the failure that ended the request may
@@ -606,31 +627,57 @@ public class VesperaReactiveProxyHandler implements WebHandler {
      */
     static final class ChunkedSink extends OutputStream {
         private final OutputStream sink;
+        /**
+         * The first {@link Error} a write or flush died of (Netty's
+         * {@code OutOfDirectMemoryError} allocating a body buffer, ...). The
+         * native side calls this stream, clears whatever it throws and reports
+         * a plain stream abort, so the Error is kept here for the caller.
+         */
+        Error fatal;
 
         ChunkedSink(OutputStream sink) {
             this.sink = sink;
         }
 
+        private Error remember(Error error) {
+            if (fatal == null) {
+                fatal = error;
+            }
+            return error;
+        }
+
         @Override
         public void write(int b) throws IOException {
-            sink.write(b);
+            try {
+                sink.write(b);
+            } catch (Error error) {
+                throw remember(error);
+            }
         }
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            while (len > STREAM_CHUNK_BYTES) {
-                sink.write(b, off, STREAM_CHUNK_BYTES);
-                off += STREAM_CHUNK_BYTES;
-                len -= STREAM_CHUNK_BYTES;
-            }
-            if (len > 0) {
-                sink.write(b, off, len);
+            try {
+                while (len > STREAM_CHUNK_BYTES) {
+                    sink.write(b, off, STREAM_CHUNK_BYTES);
+                    off += STREAM_CHUNK_BYTES;
+                    len -= STREAM_CHUNK_BYTES;
+                }
+                if (len > 0) {
+                    sink.write(b, off, len);
+                }
+            } catch (Error error) {
+                throw remember(error);
             }
         }
 
         @Override
         public void flush() throws IOException {
-            sink.flush();
+            try {
+                sink.flush();
+            } catch (Error error) {
+                throw remember(error);
+            }
         }
 
         @Override

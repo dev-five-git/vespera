@@ -145,7 +145,8 @@ public final class VesperaRequest {
     private StringBuilder nextQueryPart() {
         StringBuilder q = query;
         if (q == null) {
-            q = new StringBuilder();
+            // Room for a few parameters: the default 16 chars regrow on the second one.
+            q = new StringBuilder(64);
             query = q;
         } else if (q.length() > 0) {
             q.append('&');
@@ -400,11 +401,17 @@ public final class VesperaRequest {
      * Streamed request body: pulled chunk-by-chunk by Rust through the
      * bidirectional streaming path (no full copy in memory; capped by
      * {@code vespera.limits.maxStreamingRequestBytes}). The response is
-     * still collected in memory. The native side closes the stream once the
-     * dispatch is done with it (after the response drained, when the handler
-     * read from it); a read still blocked in it then fails with that close,
-     * which does not fail the send. Callers should not rely on the stream
-     * staying open, and it can be sent once; {@link #sendAsync()} needs an
+     * still collected in memory, up to the buffered-response cap
+     * ({@code vespera.limits.maxBufferedResponseBytes}, 256 MiB unless
+     * configured; a larger or endless response fails the send with a
+     * {@link VesperaClientException} after the handler ran). The native side
+     * closes the stream once the dispatch is done with it (after the response
+     * drained) when the handler read from it; a read still blocked in it then
+     * fails with that close, which does not fail the send. A stream the
+     * handler never read (a request answered up front, e.g. {@code 401}) is
+     * left open and untouched: closing it stays with the caller, and the
+     * request may be sent again. Otherwise callers should not rely on the
+     * stream staying open, and it can be sent once; {@link #sendAsync()} needs an
      * {@link Executor} ({@link #sendAsync(Executor)}) because the call blocks.
      *
      * @param contentType sent as {@code content-type}; {@code null} leaves the header alone
@@ -478,7 +485,13 @@ public final class VesperaRequest {
      * run — on {@code executor} instead of the Tokio worker. An
      * {@link InputStream} body runs the blocking {@link #send()} on it.
      * When {@code executor} rejects the decode (a saturated bounded pool), the
-     * response is decoded on the completing thread: the handler already ran.
+     * handler already ran, so the response is not dropped: the decode and the
+     * dependent stages run on {@link CompletableFuture#defaultExecutor()} (the
+     * common pool) instead, and on the completing Tokio worker only if that
+     * refuses the task as well. The decode itself reads the wire header only
+     * (no body copy), so it never holds a worker for long; a dependent stage
+     * can. An executor that runs tasks on the submitting thread (a
+     * {@code CallerRunsPolicy} pool under saturation) runs them on the worker.
      */
     public CompletableFuture<VesperaResponse> sendAsync(Executor executor) {
         Objects.requireNonNull(executor, "executor");
@@ -514,7 +527,8 @@ public final class VesperaRequest {
         // Encode first: a failed encode never touched the body, so it may be sent again.
         byte[] header = encode(VesperaWireCodec.EMPTY_BODY);
         streamConsumed = true;
-        ClientStreamedBody.ExposedOutput out = new ClientStreamedBody.ExposedOutput();
+        ClientStreamedBody.ExposedOutput out =
+                new ClientStreamedBody.ExposedOutput(transport.bufferedResponseCap());
         ClientStreamedBody.ReadTracking tracked = new ClientStreamedBody.ReadTracking(bodyStream);
         byte[] responseHeader;
         try {
@@ -524,6 +538,9 @@ public final class VesperaRequest {
             // before the request body was read leaves it sendable again (unless
             // the native side closed it, see releaseUnreadStream).
             releaseUnreadStream(tracked);
+            if (out.overflowed) {
+                throw responseOverCap(out, e);
+            }
             VesperaClientException failure = new VesperaClientException(
                     "streamed response failed "
                             + (out.size() > 0 ? "after body bytes were written"
@@ -540,7 +557,19 @@ public final class VesperaRequest {
             // e.g. "native library is not initialized": thrown before the
             // body was touched, so the same request may be sent again.
             releaseUnreadStream(tracked);
+            if (out.overflowed) {
+                throw responseOverCap(out, e);
+            }
             throw e;
+        }
+        // A response that came back without the handler reading the body
+        // (a 401 / 404 answered up front) leaves the stream untouched and open:
+        // it may be sent again, and closing it stays with the caller.
+        releaseUnreadStream(tracked);
+        if (out.overflowed) {
+            // The refused write was the first one: the native side returned
+            // the header without a body instead of aborting.
+            throw responseOverCap(out, null);
         }
         Exception readFailure = tracked.readFailure;
         if (readFailure != null) {
@@ -672,6 +701,13 @@ public final class VesperaRequest {
         } catch (RuntimeException e) {
             throw new VesperaClientException("malformed wire response (" + wire.length + " bytes)", e);
         }
+    }
+
+    private static VesperaClientException responseOverCap(
+            ClientStreamedBody.ExposedOutput out, @Nullable Throwable cause) {
+        return new VesperaClientException("the response to a streamed (InputStream) request is collected in"
+                + " memory and exceeded the buffered-response cap of " + out.limit()
+                + " bytes (vespera.limits.maxBufferedResponseBytes); the handler ran", cause);
     }
 
     /**

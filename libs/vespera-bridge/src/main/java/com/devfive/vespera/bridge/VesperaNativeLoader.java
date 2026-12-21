@@ -192,8 +192,7 @@ final class VesperaNativeLoader {
                     NativeDigestSidecar.entryOf(loader, resourcePath));
             try {
                 // Claimed before the load: no sweep of unused cache directories removes it.
-                extracted = NativeCacheSweep.claim(
-                        extractCopy(resourcePath, filename, baseDir, opener, sidecar),
+                extracted = NativeCacheSweep.extractAndClaim(
                         () -> extractCopy(resourcePath, filename, baseDir, opener, sidecar),
                         System.currentTimeMillis());
             } catch (IOException e) {
