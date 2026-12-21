@@ -7,10 +7,11 @@ use std::{
     hash::Hash,
 };
 
-use syn::{Type, ext::IdentExt};
+use syn::Type;
 use vespera_core::schema::AdditionalProperties;
 
 use super::parse_type_to_schema_ref;
+use crate::parser::schema::ident_text::{ident_is, ident_text};
 use crate::schema_macro::is_crate_local_root;
 
 /// Whether a `krate` segment qualifies `path` (one before its last segment). A
@@ -29,7 +30,7 @@ fn through_crate(path: &syn::Path, krate: &str) -> bool {
             .iter()
             .rev()
             .skip(1)
-            .any(|segment| segment.ident.unraw() == krate)
+            .any(|segment| ident_is(&segment.ident, krate))
 }
 
 fn through_serde_json(path: &syn::Path) -> bool {
@@ -60,13 +61,10 @@ fn through_sea_orm(path: &syn::Path) -> bool {
 /// does not import from serde_json.
 pub(super) fn is_serde_json_map_path(
     path: &syn::Path,
+    last_ident: &str,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
-    if path
-        .segments
-        .last()
-        .is_none_or(|last| last.ident.unraw() != "Map")
-    {
+    if last_ident != "Map" {
         return false;
     }
     if path.segments.len() == 1 {
@@ -88,16 +86,15 @@ pub(super) fn is_serde_json_map_path(
 pub(super) fn is_json_value_path(
     path: &syn::Path,
     last: &syn::PathSegment,
+    last_ident: &str,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
-    let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
-    if !(alias || last.ident.unraw() == "Value") || !last.arguments.is_none() {
+    let alias = last_ident == "Json" || last_ident == "JsonValue";
+    if !(alias || last_ident == "Value") || !last.arguments.is_none() {
         return false;
     }
     let qualified = through_serde_json(path) || (alias && through_sea_orm(path));
-    qualified
-        || ((alias || path.segments.len() == 1)
-            && !known_schemas.contains(last.ident.unraw().to_string().as_str()))
+    qualified || ((alias || path.segments.len() == 1) && !known_schemas.contains(last_ident))
 }
 
 /// Whether `path` names `serde_json::Value` (or SeaORM's `Json` / `JsonValue`)
@@ -108,8 +105,9 @@ pub(super) fn is_json_value_path(
 /// flattened `Value` leaves its keys for the outer `deny_unknown_fields`.
 pub(in crate::parser::schema) fn is_external_json_value(path: &syn::Path) -> bool {
     path.segments.last().is_some_and(|last| {
-        let alias = last.ident.unraw() == "Json" || last.ident.unraw() == "JsonValue";
-        (alias || last.ident.unraw() == "Value")
+        let ident = ident_text(&last.ident);
+        let alias = ident == "Json" || ident == "JsonValue";
+        (alias || ident == "Value")
             && last.arguments.is_none()
             && (through_serde_json(path) || (alias && through_sea_orm(path)))
     })
@@ -145,11 +143,14 @@ pub(super) fn serde_json_map_members(
 /// Whether `ty` (written through any groups) names `serde_json::Value`.
 fn is_json_value_type(ty: &Type, known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>) -> bool {
     match crate::parser::type_groups::strip_type_groups(ty) {
-        Type::Path(type_path) => type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|last| is_json_value_path(&type_path.path, last, known_schemas)),
+        Type::Path(type_path) => type_path.path.segments.last().is_some_and(|last| {
+            is_json_value_path(
+                &type_path.path,
+                last,
+                &ident_text(&last.ident),
+                known_schemas,
+            )
+        }),
         _ => false,
     }
 }

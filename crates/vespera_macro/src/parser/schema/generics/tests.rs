@@ -392,6 +392,15 @@ fn unknown_bounds_may_declare_the_projection_silently(#[case] src: &str, #[case]
     );
 }
 
+/// A definition without type parameters projects nothing: `T::Out` is an
+/// ordinary path there, never an error (the early return agrees with the walk).
+#[test]
+fn no_parameters_declare_no_projection() {
+    let ty: Type = syn::parse_str("T::Out").unwrap();
+    assert!(declared_projection_error(&ty, &[], &[], &[]).is_none());
+    assert!(substitute_checked(&ty, &[], &[], &[]).1.is_none());
+}
+
 #[rstest]
 #[case("$invalid", "String")]
 fn verbatim_type_passes_through_unchanged(#[case] invalid: &str, #[case] concrete_src: &str) {

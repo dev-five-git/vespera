@@ -37,10 +37,13 @@ use std::{
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
-use syn::{Type, ext::IdentExt};
+use syn::Type;
 use vespera_core::schema::{Reference, Schema, SchemaRef};
 
-use crate::parser::{schema::substitute_type, type_groups::strip_expr_groups};
+use crate::parser::{
+    schema::{ident_text::ident_text, substitute_type},
+    type_groups::strip_expr_groups,
+};
 
 thread_local! {
     /// Instantiation names currently being inlined (outermost first).
@@ -227,7 +230,7 @@ fn path_spelling(path: &syn::Path, component: &dyn Fn(&syn::Path) -> Option<Stri
     path.segments
         .iter()
         .skip(skip)
-        .map(|segment| escape_name(&segment.ident.unraw().to_string()))
+        .map(|segment| escape_name(&ident_text(&segment.ident)))
         .collect::<Vec<_>>()
         .join(".p")
 }
@@ -352,24 +355,28 @@ pub fn with_definition<R>(
     let literals = PENDING_LITERALS
         .with(|pending| pending.borrow_mut().take())
         .unwrap_or_default();
+    // A non-generic definition names no instance of its own, and with no
+    // literals of its own its frame shadows nothing: such a frame can never
+    // match (`inline_or_reference` reads only `instances` and `literals`), so
+    // none is pushed (and its component name is never spelled).
+    if literals.is_empty()
+        && generics.type_params().next().is_none()
+        && generics.const_params().next().is_none()
+    {
+        return build();
+    }
     let params: Vec<Type> = generics
         .type_params()
-        .map(|param| {
-            let ident = &param.ident;
-            syn::parse_quote!(#ident)
-        })
+        .map(|param| ident_type(&param.ident))
         .collect();
     // A const parameter is spelled by its argument expression (`N`), as a
     // const argument of an instantiation is ([`push_const_segments`]).
     let consts: Vec<syn::Expr> = generics
         .const_params()
-        .map(|param| {
-            let ident = &param.ident;
-            syn::parse_quote!(#ident)
-        })
+        .map(|param| ident_expr(&param.ident))
         .collect();
-    let component = crate::schema_impl::extract_schema_name_attr(attrs)
-        .unwrap_or_else(|| ident.unraw().to_string());
+    let component =
+        crate::schema_impl::extract_schema_name_attr(attrs).unwrap_or_else(|| ident_text(ident));
     // A self-reference may omit a defaulted parameter (`Tree<T>` inside
     // `Tree<T, M = Meta>` means `Tree<T, Meta>`): it names the same component
     // as the parameters spelled out (`Tree<T, M>`). The same holds for a
@@ -410,7 +417,7 @@ fn definition_instance(
 fn default_filled_params(generics: &syn::Generics, params: &[Type]) -> Vec<Type> {
     let names: Vec<String> = generics
         .type_params()
-        .map(|param| param.ident.unraw().to_string())
+        .map(|param| ident_text(&param.ident))
         .collect();
     let mut filled: Vec<Type> = Vec::with_capacity(params.len());
     for (index, (param, own)) in generics.type_params().zip(params).enumerate() {
@@ -484,7 +491,7 @@ fn token_identifiers(tokens: TokenStream, idents: &mut BTreeSet<String>) {
     for tree in tokens {
         match tree {
             TokenTree::Ident(ident) => {
-                idents.insert(ident.unraw().to_string());
+                idents.insert(ident_text(&ident));
             }
             TokenTree::Group(group) => token_identifiers(group.stream(), idents),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
@@ -502,10 +509,27 @@ fn default_filled_consts(generics: &syn::Generics) -> Vec<syn::Expr> {
             if let Some((_, default)) = &param.default {
                 return default.clone();
             }
-            let ident = &param.ident;
-            syn::parse_quote!(#ident)
+            ident_expr(&param.ident)
         })
         .collect()
+}
+
+/// The type path `ident` (what `parse_quote!(#ident)` builds, without a parse).
+fn ident_type(ident: &syn::Ident) -> Type {
+    Type::Path(syn::TypePath {
+        attrs: Vec::new(),
+        qself: None,
+        path: ident.clone().into(),
+    })
+}
+
+/// The path expression `ident` (what `parse_quote!(#ident)` builds).
+fn ident_expr(ident: &syn::Ident) -> syn::Expr {
+    syn::Expr::Path(syn::ExprPath {
+        attrs: Vec::new(),
+        qself: None,
+        path: ident.clone().into(),
+    })
 }
 
 /// The component materialised on this thread under `name`, if any.
@@ -640,6 +664,18 @@ mod tests {
             instance_name("My_Tree", [&i32_ty]),
             instance_name("My-Tree", [&i32_ty])
         );
+    }
+
+    /// The parameter type / expression built directly equals the parsed one.
+    #[rstest]
+    #[case::plain("T")]
+    #[case::raw("r#type")]
+    fn parameter_paths_match_parse_quote(#[case] name: &str) {
+        let ident: syn::Ident = syn::parse_str(name).unwrap();
+        let ty: Type = syn::parse_quote!(#ident);
+        let expr: syn::Expr = syn::parse_quote!(#ident);
+        assert_eq!(ident_type(&ident), ty);
+        assert_eq!(ident_expr(&ident), expr);
     }
 
     #[test]
