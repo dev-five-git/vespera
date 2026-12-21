@@ -66,30 +66,30 @@ pub fn shutdown_runtime(timeout: std::time::Duration) -> bool {
 /// Check-and-clear the pending Java exception, reporting whether one
 /// was pending (and therefore cleared).
 ///
-/// This is the shared check-and-clear helper of the JNI symbol modules:
-/// [`clear_pending_exception`] below (used by the direct-buffer, park,
-/// streaming-header and async symbols) and the streaming closures in
-/// `crate::streaming_closures` route through it, so a policy change
-/// (e.g. logging the exception before clearing, or `exception_describe()`
-/// in debug builds) made here reaches all of them.  It is NOT the only
-/// site: three low-level spots clear directly and must be updated by
-/// hand for such a change — the daemon-attach scrub in `daemon_env.rs`,
-/// the `GetByteArrayRegion` check in `jni_buf.rs`, and the typed-throw
-/// fallback in `jni_impl_support::throw_streaming_abort`.
+/// This is the check-and-clear helper of the code that holds a `jni::Env`
+/// — the COLD paths: [`clear_pending_exception`] below (setup failures of
+/// the direct-buffer, park, streaming and async symbols, the method-cache
+/// resolution, the local-reference fallbacks `call_header_consumer_local` /
+/// `write_output_local` / `complete_future_local` in
+/// `crate::streaming_closures`).  A policy change made here (logging the
+/// exception before clearing, `exception_describe()` in debug builds)
+/// reaches those.
 ///
-/// The `bool` exists because every cached-`JMethodID` call site
-/// (`call_input_stream_read`, `call_output_stream_write`,
-/// `call_consumer_accept`) uses `call_method_unchecked` on the fast
-/// path, which (jni 0.22) post-checks and reports a thrown Java exception
-/// as `Err(JavaException)` but leaves it PENDING on the thread — as does
-/// the checked fallback — so the caller must still clear it before its
-/// next JNI call.  The three streaming closures
-/// (`make_pull_closure`, `make_push_closure`, `call_header_consumer`)
-/// convert that pending exception into an abort with per-caller-specific
-/// return values (`RequestChunk::Error` for pull; `JavaException` `Err`
-/// for push / header-consumer), so they share the check-clear preamble
-/// while keeping their return type distinct.  `#[inline]` folds it back
-/// into each caller so codegen matches the previous inline expression.
+/// It is NOT the only site.  The hot callbacks hold a raw `JNIEnv` and go
+/// through [`crate::raw_jni`] instead, whose `CLEAN` invariant clears a
+/// thrown exception right after the one `ExceptionCheck` that follows a Java
+/// upcall ([`crate::raw_jni::take_exception`]): the request pull
+/// (`make_pull_closure`), the response sink (`LocalPush`), the header
+/// callback (`deliver_header_local`), the `InputStream.close()` and the
+/// async completion (`complete_future`).  Three more spots clear directly:
+/// the unwind scrub of `daemon_env::with_cached_daemon_raw_env`, the
+/// by-name fallbacks' `fallback_result` in `streaming_closures.rs`, and the
+/// typed-throw fallback in `jni_impl_support::throw_streaming_abort`.  All
+/// of them must be updated by hand for such a policy change.
+///
+/// The `bool` reports whether an exception was pending, for a caller that
+/// turns it into its own failure value.  `#[inline]` folds it into each
+/// caller.
 #[inline]
 pub fn take_pending_exception(env: &mut jni::Env<'_>) -> bool {
     if env.exception_check() {
