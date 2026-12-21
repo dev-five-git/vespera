@@ -328,15 +328,7 @@ pub fn stored_signature_in(
     same_file: Option<&syn::File>,
 ) -> syn::Signature {
     let mut sig = sig.clone();
-    if let Some((file, src_dir)) = source_file
-        .filter(|_| crate::parser::needs_alias_expansion(&sig))
-        .map(|file| (file, alias_src_dir()))
-        // No name the return type could expand is an alias anywhere it looks:
-        // the expansion would leave `sig` as written (no parse needed).
-        .filter(|(file, src_dir)| {
-            crate::parser::return_type_may_name_alias(&sig, file, src_dir.as_deref())
-        })
-    {
+    if let Some(file) = source_file.filter(|_| crate::parser::needs_alias_expansion(&sig)) {
         use crate::schema_macro::file_cache;
         // Only item names, `use` trees and inline modules are read: the
         // handler bodies are skipped.
@@ -344,6 +336,8 @@ pub fn stored_signature_in(
             Some(_) => None,
             None => file_cache::get_shallow_parsed_file(file),
         };
+        let src_dir =
+            file_cache::get_manifest_dir().map(|dir| std::path::PathBuf::from(dir).join("src"));
         // The resolution reads the same `src/` files repeatedly: one parse each.
         crate::parser::with_parse_memo(|| {
             crate::parser::expand_return_type_alias(
@@ -355,12 +349,6 @@ pub fn stored_signature_in(
         });
     }
     sig
-}
-
-/// The crate's `src/` directory, where a return-type alias may be declared.
-pub fn alias_src_dir() -> Option<std::path::PathBuf> {
-    crate::schema_macro::file_cache::get_manifest_dir()
-        .map(|dir| std::path::PathBuf::from(dir).join("src"))
 }
 
 /// A `#[route]` handler parsed only as far as route registration needs it:
