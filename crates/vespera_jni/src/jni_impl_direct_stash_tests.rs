@@ -657,3 +657,85 @@ fn sweeper_releases_an_abandoned_entry_without_another_access() {
     });
     reset_stash();
 }
+
+/// Records, when dropped, whether a Tokio context was entered.
+struct ContextProbe(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ContextProbe {
+    fn drop(&mut self) {
+        self.0.store(
+            tokio::runtime::Handle::try_current().is_ok(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+/// A stashed response dropped by a redemption native (a bare Java thread) is
+/// dropped inside the shared runtime's context, so a body whose `Drop` needs
+/// one (`tokio::spawn`, a timer) does not panic.  The runtime is never built
+/// for it, and after the shutdown there is no context left to give.
+///
+/// Runs in a child process: it builds and shuts down the process-global
+/// shared runtime, which the other unit tests of this binary share.
+#[test]
+fn a_stashed_response_is_dropped_inside_the_runtime_context() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CHILD_ENV: &str = "VESPERA_JNI_STASH_DROP_CONTEXT_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("current unit-test executable"),
+        )
+        .args([
+            "--exact",
+            "jni_impl::direct::stash::tests::a_stashed_response_is_dropped_inside_the_runtime_context",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("run the isolated drop-context child test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated drop-context test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let seen = Arc::new(AtomicBool::new(true));
+    let probe = || ContextProbe(Arc::clone(&seen));
+
+    // Never built: dropped bare, and the drop does not build the runtime.
+    drop_in_runtime(probe());
+    assert!(!seen.load(Ordering::SeqCst));
+    assert!(!vespera_inprocess::runtime::runtime_built());
+
+    // Built (a dispatch ran): a bare thread drops inside its context ...
+    drop(crate::jni_impl::runtime().expect("the shared runtime builds"));
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    drop_in_runtime(probe());
+    assert!(seen.load(Ordering::SeqCst));
+    // ... and leaves the thread outside it again.
+    assert!(tokio::runtime::Handle::try_current().is_err());
+
+    // The after-the-lock guard of the sweeps does the same.
+    seen.store(false, Ordering::SeqCst);
+    drop(InRuntime(vec![probe()]));
+    assert!(seen.load(Ordering::SeqCst));
+    drop(InRuntime::<ContextProbe>(Vec::new()));
+
+    // Already inside a context (a dispatch's `block_on`): dropped there.
+    seen.store(false, Ordering::SeqCst);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(async { drop_in_runtime(probe()) });
+    assert!(seen.load(Ordering::SeqCst));
+
+    // Shut down: no context is left, the value is still dropped.
+    assert!(crate::jni_impl::shutdown_runtime(Duration::from_secs(5)));
+    drop_in_runtime(probe());
+    assert!(!seen.load(Ordering::SeqCst));
+}

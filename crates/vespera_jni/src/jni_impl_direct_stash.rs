@@ -352,6 +352,45 @@ impl Drop for CheckedOut {
     }
 }
 
+/// Drop `value` (stashed responses) inside the shared runtime's context.
+///
+/// A stashed response owns the handler's body, and a body's `Drop` may need
+/// a Tokio context — a pooled connection returning itself with
+/// `tokio::spawn`, a timer deregistering.  Inside a dispatch (`block_on`) or
+/// the sweeper task the context is already there; the redemption natives
+/// (`fetchAt0`'s sweep, `stream0`'s sweep, `discard0`) run on a bare Java
+/// thread, where such a `Drop` would panic ("there is no reactor running").
+/// So the drop takes a lease and enters the runtime first.
+///
+/// The runtime is never built for this (a stashed response implies a
+/// dispatch ran on it; the probe keeps JVM-free tests from building it), and
+/// once it is shut down there is no context to give: the value is dropped
+/// bare (see [`clear_stash`]).
+fn drop_in_runtime<T>(value: T) {
+    if tokio::runtime::Handle::try_current().is_err()
+        && vespera_inprocess::runtime::runtime_built()
+        && let Some(lease) = crate::jni_impl::runtime()
+    {
+        let _context = lease.enter();
+        drop(value);
+        return;
+    }
+    drop(value);
+}
+
+/// Stash entries taken out under the lock, dropped after it through
+/// [`drop_in_runtime`] (also when the holder unwinds).  An empty one costs
+/// nothing: no lease is taken.
+struct InRuntime<T>(Vec<T>);
+
+impl<T> Drop for InRuntime<T> {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            drop_in_runtime(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 fn lock_stash() -> std::sync::MutexGuard<'static, Stash> {
     STASH
         .lock()
@@ -373,21 +412,25 @@ fn stash_put_within(
     pending: PendingDirectResponse,
     limits: Limits,
 ) -> Result<u64, Refusal> {
-    let mut evicted = Vec::new();
+    let mut evicted = InRuntime(Vec::new());
     let (outcome, arm) = {
         let mut stash = lock_stash();
-        let outcome = stash.put(token, Instant::now(), pending, limits, &mut evicted);
+        let outcome = stash.put(token, Instant::now(), pending, limits, &mut evicted.0);
         // Claim the sweeper under the lock (at most one runs); spawned below.
         let arm =
             outcome.is_ok() && !stash.sweeper && tokio::runtime::Handle::try_current().is_ok();
         stash.sweeper |= arm;
         (outcome, arm)
     };
-    drop(evicted);
     if arm {
         arm_sweeper(limits.ttl);
     }
-    outcome.map_err(|(refusal, _refused)| refusal)
+    outcome.map_err(|(refusal, refused)| {
+        evicted.0.push((Instant::now(), *refused));
+        refusal
+    })
+    // `evicted` (with the refused response) is dropped here, after the lock,
+    // by its guard.
 }
 
 /// Spawn the stash sweeper on the current runtime (the shared runtime: every
@@ -412,6 +455,7 @@ fn arm_sweeper(ttl: Duration) {
                 oldest + ttl + Duration::from_millis(1)
             };
             tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+            // Inside the sweeper task: the runtime context is entered.
             let mut evicted = Vec::new();
             lock_stash().sweep(Instant::now(), ttl, &mut evicted);
             drop(evicted);
@@ -424,10 +468,10 @@ fn arm_sweeper(ttl: Duration) {
 /// its TTL past the next stash access.  Dropped after the lock.
 fn stash_take(token: u64) -> Option<PendingDirectResponse> {
     let ttl = vespera_inprocess::direct_stash_ttl();
-    let mut evicted = Vec::new();
+    let mut evicted = InRuntime(Vec::new());
     let removed = {
         let mut stash = lock_stash();
-        stash.sweep(Instant::now(), ttl, &mut evicted);
+        stash.sweep(Instant::now(), ttl, &mut evicted.0);
         stash.remove(token)
     };
     drop(evicted);
@@ -445,10 +489,10 @@ pub fn take_stashed(token: jlong) -> Option<PendingDirectResponse> {
 fn check_out_stashed(token: jlong) -> Option<(CheckedOut, PendingDirectResponse)> {
     let token = u64::try_from(token).ok()?;
     let ttl = vespera_inprocess::direct_stash_ttl();
-    let mut evicted = Vec::new();
+    let mut evicted = InRuntime(Vec::new());
     let checked = {
         let mut stash = lock_stash();
-        stash.sweep(Instant::now(), ttl, &mut evicted);
+        stash.sweep(Instant::now(), ttl, &mut evicted.0);
         stash.check_out(token)
     };
     drop(evicted);
@@ -457,13 +501,21 @@ fn check_out_stashed(token: jlong) -> Option<(CheckedOut, PendingDirectResponse)
 
 /// Drop every stashed response and close the stash (the runtime shutdown's
 /// cleanup, run after its drain): later [`stash_put`]s are refused.
+///
+/// The runtime is already down here, so these responses are the one case
+/// dropped with no runtime context ([`drop_in_runtime`] finds no lease): a
+/// body whose `Drop` needs one fails as it would in any task the shutdown
+/// itself dropped.  A panic of such a `Drop` is contained so the shutdown
+/// still completes.
 pub fn clear_stash() {
     let drained = {
         let mut stash = lock_stash();
         stash.closed = true;
         stash.drain()
     };
-    drop(drained);
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| drop_in_runtime(drained))) {
+        crate::jni_impl::discard_panic_payload(payload);
+    }
 }
 
 /// Empty the stash and reopen it (tests only: several unit tests share the
@@ -748,7 +800,13 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_discard0<'loc
     _class: JClass<'local>,
     token: jlong,
 ) {
-    let _ = guard_void_symbol(|| drop(take_stashed(token)));
+    // The response (and whatever its body holds) is dropped inside the
+    // runtime context, like one a dispatch drops.
+    let _ = guard_void_symbol(|| {
+        if let Some(pending) = take_stashed(token) {
+            drop_in_runtime(pending);
+        }
+    });
 }
 
 #[cfg(test)]
