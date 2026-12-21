@@ -370,7 +370,7 @@ class VesperaOpenApiMergerTest {
     /**
      * A linkage failure (an incompatible swagger-core / Jackson, as springdoc 3.2.1's
      * swagger-core 3 was for the Jackson-2-linked merger) skips that app's merge
-     * instead of failing springdoc's whole document; a VM error still propagates.
+     * instead of failing springdoc's whole document; a VM error (out of memory) still propagates.
      */
     @Test
     void linkageErrorsSkipTheMergeButVirtualMachineErrorsPropagate() {
@@ -388,7 +388,8 @@ class VesperaOpenApiMergerTest {
             throw new OutOfMemoryError("test");
         }, List.of("_default"));
         org.junit.jupiter.api.Assertions.assertThrows(OutOfMemoryError.class, () -> oom.customise(other));
-        assertTrue(VesperaOpenApiMerger.isFatal(new StackOverflowError()));
+        // A StackOverflowError is skipped like a failure (VesperaSpringdocMergeRobustnessTest).
+        assertFalse(VesperaOpenApiMerger.isFatal(new StackOverflowError()));
         assertFalse(VesperaOpenApiMerger.isFatal(new NoClassDefFoundError()));
     }
 

@@ -117,11 +117,17 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     }
 
     /**
-     * Errors that must propagate: a {@link VirtualMachineError} (out of memory, stack
-     * overflow, ...) and {@code ThreadDeath} (matched by name: deprecated for removal).
+     * Errors that must propagate: a {@link VirtualMachineError} (out of memory, ...) and
+     * {@code ThreadDeath} (matched by name: deprecated for removal).
+     *
+     * <p>A {@link StackOverflowError} is not one of them. {@link OpenApiJson#MAX_DEPTH} bounds
+     * the nesting, yet the recursive passes (swagger's mapper above all) can still exhaust a
+     * small stack. The stack has unwound by the time the error is caught here, and
+     * {@link #merge} changes springdoc's document only after its last recursive pass, so
+     * skipping that app's document leaves springdoc's own intact.
      */
     static boolean isFatal(Throwable failure) {
-        return failure instanceof VirtualMachineError
+        return failure instanceof VirtualMachineError && !(failure instanceof StackOverflowError)
                 || "java.lang.ThreadDeath".equals(failure.getClass().getName());
     }
 
@@ -153,6 +159,8 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         // putIfAbsent below drops them again, so the merged result is the same.
         byte[] merged = refRenames.isEmpty() && !prepared ? json : OpenApiJson.writeUtf8(spec);
         OpenAPI vespera = SwaggerJson31.read(merged, OpenAPI.class);
+        // Everything above only read `openApi`, and every recursive pass is above: a failure
+        // there (also a StackOverflowError, see isFatal) leaves springdoc's document as it was.
         if (vespera.getComponents() != null) {
             if (openApi.getComponents() == null) {
                 openApi.setComponents(existing);
@@ -183,7 +191,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             this.entries = entries;
             this.name = name;
             this.existing = existing;
-            collectRefs(entries.get(name), refs, false);
+            collectRefs(entries.get(name), refs, KEYWORDS);
         }
 
         /** Whether a rename made since the last comparison can change its outcome. */
@@ -244,7 +252,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                     continue;
                 }
                 clash.checkedAt = renamed.size();
-                if (equalAfterRenames(clash.entries.get(clash.name), clash.existing, refRenames, false)) {
+                if (equalAfterRenames(clash.entries.get(clash.name), clash.existing, refRenames)) {
                     continue; // identical (so far): reuse springdoc's component
                 }
                 clash.renamedTo = freeName(clash, clashes, section(existing, clash.section), label);
@@ -294,10 +302,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     /**
      * Rewrite the renamed pointers in place: the value of each {@code $ref} key and
      * each {@code discriminator.mapping} value. Any other string that merely equals
-     * a pointer (an example, a default, an enum member, a description) is left alone.
+     * a pointer (an example, a default, an enum member, a description, a constant in a
+     * Link Object's {@code parameters} or {@code requestBody}) is left alone.
      */
     static void rewriteRefs(Object node, Map<String, String> renames) {
-        rewriteRefs(node, renames, false);
+        rewriteRefs(node, renames, KEYWORDS);
     }
 
     /**
@@ -307,21 +316,59 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      */
     private static final Set<String> NAME_MAPS = Set.of("properties", "patternProperties", "dependentSchemas",
             "dependencies", "$defs", "definitions", "schemas", "responses", "parameters", "examples", "requestBodies",
-            "headers", "securitySchemes", "links", "callbacks", "pathItems", "paths", "webhooks", "content",
+            "headers", "securitySchemes", "callbacks", "pathItems", "paths", "webhooks", "content",
             "encoding");
+
+    /** Walk mode: the keys of the object are the keywords of a schema-like object. */
+    private static final int KEYWORDS = 0;
+    /** Walk mode: the keys are names (a {@link #NAME_MAPS name map}); each value is walked as {@link #KEYWORDS}. */
+    private static final int NAMES = 1;
+    /** Walk mode: the keys are link names (a {@code links} map); each value is a Link Object ({@link #LINK}). */
+    private static final int LINK_NAMES = 2;
+    /**
+     * Walk mode: the keys are the fields of a Link Object. Its {@code parameters} (a map of
+     * parameter name to a constant or a runtime expression) and its {@code requestBody} (a
+     * constant or a runtime expression) are data: a constant there may be any JSON, also an
+     * object with a {@code $ref} member, which is not a Reference Object.
+     */
+    private static final int LINK = 3;
+
+    /** Whether the keys of an object walked as {@code mode} are names, not keywords. */
+    private static boolean keysAreNames(int mode) {
+        return mode == NAMES || mode == LINK_NAMES;
+    }
+
+    /** The mode the value of {@code key} is walked in, {@code key} being in an object walked as {@code mode}. */
+    private static int valueMode(int mode, String key) {
+        if (mode == NAMES) {
+            return KEYWORDS;
+        }
+        if (mode == LINK_NAMES) {
+            return LINK;
+        }
+        // "links" of a Response Object or of components; never a property name (those are NAMES keys).
+        if ("links".equals(key)) {
+            return LINK_NAMES;
+        }
+        return NAME_MAPS.contains(key) ? NAMES : KEYWORDS;
+    }
 
     /**
      * Keys whose value is data (an example, a default, an enum or const member, an
      * extension): nothing inside them is a pointer. {@code examples} is data only as
      * an array (a JSON Schema list); as an object it is a {@link #NAME_MAPS name map}.
+     * In a Link Object ({@link #LINK}) {@code parameters} and {@code requestBody} are data too.
      */
-    private static boolean isDataKeyword(String key, Object value) {
+    private static boolean isDataKeyword(int mode, String key, Object value) {
+        if (mode == LINK && ("parameters".equals(key) || "requestBody".equals(key))) {
+            return true;
+        }
         return "example".equals(key) || "default".equals(key) || "enum".equals(key) || "const".equals(key)
                 || "value".equals(key) || key.startsWith("x-")
                 || ("examples".equals(key) && value instanceof List);
     }
 
-    private static void rewriteRefs(Object node, Map<String, String> renames, boolean keysAreNames) {
+    private static void rewriteRefs(Object node, Map<String, String> renames, int mode) {
         Map<String, Object> object = asObject(node);
         List<Object> array = asArray(node);
         if (object != null) {
@@ -330,8 +377,8 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 Object value = entry.getValue();
                 Map<String, Object> mapping = "discriminator".equals(key) && asObject(value) != null
                         ? asObject(asObject(value).get("mapping")) : null;
-                if (keysAreNames) {
-                    rewriteRefs(value, renames, false);
+                if (keysAreNames(mode)) {
+                    rewriteRefs(value, renames, valueMode(mode, key));
                 } else if (value instanceof String pointer && "$ref".equals(key)) {
                     entry.setValue(renamedPointer(pointer, renames));
                 } else if (mapping != null) {
@@ -340,13 +387,13 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                             target.setValue(renamedPointer(pointer, renames));
                         }
                     }
-                } else if (!isDataKeyword(key, value)) {
-                    rewriteRefs(value, renames, NAME_MAPS.contains(key));
+                } else if (!isDataKeyword(mode, key, value)) {
+                    rewriteRefs(value, renames, valueMode(mode, key));
                 }
             }
         } else if (array != null) {
             for (Object element : array) {
-                rewriteRefs(element, renames, false);
+                rewriteRefs(element, renames, KEYWORDS);
             }
         }
     }
@@ -356,8 +403,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * ({@link Object#equals}), without copying or changing {@code node}: the same walk, the
      * same pointer positions ({@code $ref} values, {@code discriminator.mapping} values).
      */
-    static boolean equalAfterRenames(Object node, Object other, Map<String, String> renames,
-                                     boolean keysAreNames) {
+    static boolean equalAfterRenames(Object node, Object other, Map<String, String> renames) {
+        return equalAfterRenames(node, other, renames, KEYWORDS);
+    }
+
+    private static boolean equalAfterRenames(Object node, Object other, Map<String, String> renames, int mode) {
         Map<String, Object> object = asObject(node);
         if (object != null) {
             Map<String, Object> that = asObject(other);
@@ -370,7 +420,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 if (theirs == null && !that.containsKey(key)) {
                     return false;
                 }
-                if (!entryEqualAfterRenames(key, entry.getValue(), theirs, renames, keysAreNames)) {
+                if (!entryEqualAfterRenames(key, entry.getValue(), theirs, renames, mode)) {
                     return false;
                 }
             }
@@ -383,7 +433,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 return false;
             }
             for (int i = 0; i < array.size(); i++) {
-                if (!equalAfterRenames(array.get(i), that.get(i), renames, false)) {
+                if (!equalAfterRenames(array.get(i), that.get(i), renames, KEYWORDS)) {
                     return false;
                 }
             }
@@ -394,9 +444,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
 
     /** One object entry of {@link #equalAfterRenames}, branching exactly like {@link #rewriteRefs}. */
     private static boolean entryEqualAfterRenames(String key, Object value, Object theirs,
-                                                  Map<String, String> renames, boolean keysAreNames) {
-        if (keysAreNames) {
-            return equalAfterRenames(value, theirs, renames, false);
+                                                  Map<String, String> renames, int mode) {
+        if (keysAreNames(mode)) {
+            return equalAfterRenames(value, theirs, renames, valueMode(mode, key));
         }
         if (value instanceof String pointer && "$ref".equals(key)) {
             return renamedPointer(pointer, renames).equals(theirs);
@@ -423,10 +473,10 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             }
             return true;
         }
-        if (isDataKeyword(key, value)) {
+        if (isDataKeyword(mode, key, value)) {
             return Objects.equals(value, theirs);
         }
-        return equalAfterRenames(value, theirs, renames, NAME_MAPS.contains(key));
+        return equalAfterRenames(value, theirs, renames, valueMode(mode, key));
     }
 
     private static boolean mappingEqualAfterRenames(Map<String, Object> mapping, Object theirs,
@@ -450,7 +500,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     }
 
     /** The component keys of every pointer {@link #rewriteRefs} would rewrite in {@code node}. */
-    private static void collectRefs(Object node, Set<String> out, boolean keysAreNames) {
+    private static void collectRefs(Object node, Set<String> out, int mode) {
         Map<String, Object> object = asObject(node);
         List<Object> array = asArray(node);
         if (object != null) {
@@ -459,8 +509,8 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 Object value = entry.getValue();
                 Map<String, Object> mapping = "discriminator".equals(key) && asObject(value) != null
                         ? asObject(asObject(value).get("mapping")) : null;
-                if (keysAreNames) {
-                    collectRefs(value, out, false);
+                if (keysAreNames(mode)) {
+                    collectRefs(value, out, valueMode(mode, key));
                 } else if (value instanceof String pointer && "$ref".equals(key)) {
                     addComponentKey(pointer, out);
                 } else if (mapping != null) {
@@ -469,13 +519,13 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                             addComponentKey(pointer, out);
                         }
                     }
-                } else if (!isDataKeyword(key, value)) {
-                    collectRefs(value, out, NAME_MAPS.contains(key));
+                } else if (!isDataKeyword(mode, key, value)) {
+                    collectRefs(value, out, valueMode(mode, key));
                 }
             }
         } else if (array != null) {
             for (Object element : array) {
-                collectRefs(element, out, false);
+                collectRefs(element, out, KEYWORDS);
             }
         }
     }

@@ -196,8 +196,50 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
      * client port ({@code 0}, or negative). An unknown port is never sent as
      * {@code :0}: that names a port the client never had, so the whole
      * {@code remote_addr} is omitted instead (the servlet source does the same).
+     *
+     * <p>The text of a resolved address is remembered ({@link #REMOTE_ADDRS}):
+     * a keep-alive connection hands every request the same address, and
+     * formatting it ({@code InetAddress.getHostAddress()} plus the
+     * concatenation) allocated two strings per request.
      */
     static String remoteAddr(InetSocketAddress address) {
+        if (address == null || address.getPort() <= 0) {
+            return null;
+        }
+        // Only the JDK class itself (a subclass could answer differently per call), and only
+        // a resolved address: its text depends on nothing but what equals() compares (address
+        // bytes + port; an IPv6 scope id is dropped from the text). An unresolved host name is
+        // forwarded as spelled, while equals() ignores its case.
+        if (address.getClass() != InetSocketAddress.class || address.getAddress() == null) {
+            return formatRemoteAddr(address);
+        }
+        RemoteAddr[] cache = REMOTE_ADDRS;
+        int slot = (address.hashCode() * 0x9E3779B9) >>> (Integer.SIZE - REMOTE_ADDR_SLOT_BITS);
+        RemoteAddr cached = cache[slot];
+        if (cached != null && (cached.address == address || cached.address.equals(address))) {
+            return cached.text;
+        }
+        String text = formatRemoteAddr(address);
+        if (text != null) {
+            cache[slot] = new RemoteAddr(address, text);
+        }
+        return text;
+    }
+
+    static final int REMOTE_ADDR_SLOT_BITS = 10;
+
+    /**
+     * Direct-mapped cache of {@link #remoteAddr} texts, one entry per slot (a
+     * newer address replaces the older one): bounded, lock-free, no eviction
+     * bookkeeping. Entries are immutable, so the unsynchronised reads and
+     * writes are safe (a lost write only costs one more formatting).
+     */
+    private static final RemoteAddr[] REMOTE_ADDRS = new RemoteAddr[1 << REMOTE_ADDR_SLOT_BITS];
+
+    private record RemoteAddr(InetSocketAddress address, String text) {}
+
+    /** {@link #remoteAddr} without the cache. */
+    static String formatRemoteAddr(InetSocketAddress address) {
         if (address == null || address.getPort() <= 0) {
             return null;
         }

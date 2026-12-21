@@ -212,7 +212,8 @@ class VesperaProxyHandlerAdapterTest {
 
     /**
      * A failed write surfaces as Spring's AsyncRequestNotUsableException in both
-     * modes: the proxy gets the same lifecycle response wrapper.
+     * modes: through Spring's lifecycle response wrapper without the shortcut,
+     * through the proxy's own {@link ProxyOutputStream} with it.
      */
     @Test
     void exceptionHandlerSeesTheSameFailure() throws Exception {
@@ -296,6 +297,75 @@ class VesperaProxyHandlerAdapterTest {
             assertFalse(VesperaProxyHandlerAdapter.hasDefaultSettings(adapter));
         }
         assertSame(Boolean.FALSE, VesperaProxyHandlerAdapter.synchronizeOnSession(new RequestMappingHandlerAdapter()));
+    }
+
+    /** A user's adapter subclass (tenant context, auditing around the invocation) is never bypassed. */
+    static class AuditingHandlerAdapter extends RequestMappingHandlerAdapter {
+        @Override
+        protected ModelAndView invokeHandlerMethod(HttpServletRequest request,
+                HttpServletResponse response, HandlerMethod handlerMethod) throws Exception {
+            SEEN.add("audited " + handlerMethod.getMethod().getName());
+            return super.invokeHandlerMethod(request, response, handlerMethod);
+        }
+    }
+
+    @Test
+    void disabledByAHandlerAdapterSubclassBeanWhichThenStillRuns() throws Exception {
+        GenericWebApplicationContext context = context(true, new SmartDispatchModeResolver(),
+                ErrorAdvice.class, c -> c.registerBean("auditingAdapter", AuditingHandlerAdapter.class,
+                        () -> {
+                            AuditingHandlerAdapter auditing = new AuditingHandlerAdapter();
+                            auditing.setOrder(-1);
+                            return auditing;
+                        }));
+        VesperaProxyHandlerAdapter adapter = context.getBean(VesperaProxyHandlerAdapter.class);
+        assertFalse(adapter.enabled());
+        String refusal = adapter.refusal(context.getBean(VesperaProxyController.class));
+        assertTrue(refusal.contains("is a subclass") && refusal.contains("AuditingHandlerAdapter"), refusal);
+        MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).build();
+        SEEN.clear();
+        assertEquals(503, mvc.perform(get("/health")).andReturn().getResponse().getStatus());
+        assertTrue(SEEN.contains("audited proxy"), SEEN.toString());
+    }
+
+    @Test
+    void disabledWhenTheProxyArgumentsAreNotResolvedBySpringsOwnResolvers() {
+        GenericWebApplicationContext context = context(true);
+        VesperaProxyHandlerAdapter adapter = context.getBean(VesperaProxyHandlerAdapter.class);
+        VesperaProxyController proxy = context.getBean(VesperaProxyController.class);
+        RequestMappingHandlerAdapter standard = context.getBean(RequestMappingHandlerAdapter.class);
+        assertTrue(adapter.resolvesProxyArgumentsLikeSpring(standard, proxy));
+
+        // Custom resolvers a user ADDS come after Spring's: still equivalent.
+        org.springframework.web.method.support.HandlerMethodArgumentResolver wrapping =
+                new org.springframework.web.method.support.HandlerMethodArgumentResolver() {
+                    @Override
+                    public boolean supportsParameter(org.springframework.core.MethodParameter parameter) {
+                        return true;
+                    }
+
+                    @Override
+                    public Object resolveArgument(org.springframework.core.MethodParameter parameter,
+                            org.springframework.web.method.support.ModelAndViewContainer mav,
+                            org.springframework.web.context.request.NativeWebRequest webRequest,
+                            org.springframework.web.bind.support.WebDataBinderFactory binderFactory) {
+                        return null;
+                    }
+                };
+        RequestMappingHandlerAdapter added = new RequestMappingHandlerAdapter();
+        added.setCustomArgumentResolvers(List.of(wrapping));
+        added.setApplicationContext(context);
+        added.afterPropertiesSet();
+        assertTrue(adapter.resolvesProxyArgumentsLikeSpring(added, proxy));
+
+        // A REPLACED list may hand the proxy something else: not equivalent.
+        RequestMappingHandlerAdapter replaced = new RequestMappingHandlerAdapter();
+        replaced.setArgumentResolvers(List.of(wrapping));
+        replaced.setApplicationContext(context);
+        replaced.afterPropertiesSet();
+        assertFalse(adapter.resolvesProxyArgumentsLikeSpring(replaced, proxy));
+        // Not initialised yet (no resolver list): not provably equivalent.
+        assertFalse(adapter.resolvesProxyArgumentsLikeSpring(new RequestMappingHandlerAdapter(), proxy));
     }
 
     @Test

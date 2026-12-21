@@ -50,6 +50,15 @@ final class RequestShape {
         return existing instanceof RequestShape shape ? shape : compute(request);
     }
 
+    /**
+     * A fresh shape, without looking for a stored one: the proxy's
+     * built-in-resolver path, where nothing ever stores one ({@link #capture}
+     * runs only for a custom resolver).
+     */
+    static RequestShape fresh(HttpServletRequest request) {
+        return compute(request);
+    }
+
     private static RequestShape compute(HttpServletRequest request) {
         String method = request.getMethod();
         long contentLength = request.getContentLengthLong();

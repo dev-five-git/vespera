@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -105,7 +106,7 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
      */
     static Mono<ReactiveRequestBody> checkConsumedBody(
             ServerWebExchange exchange, ReactiveRequestBody read, long declared) {
-        if (!shortBody(read.length(), declared)) {
+        if (!consumedBodyCheckNeeded(exchange, read.length(), declared)) {
             return Mono.just(read);
         }
         byte[] bytes = read.toBytes();
@@ -118,6 +119,24 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
     /** A body shorter than declared, or empty when the length is not declared as {@code 0}. */
     static boolean shortBody(int length, long declared) {
         return declared != 0 && (length == 0 || (declared > 0 && length < declared));
+    }
+
+    /**
+     * Whether the consumed-body checks can act on a body of {@code length} bytes:
+     * a {@link #shortBody short} one, unless it is an empty body of undeclared
+     * length on a request without {@code Content-Type}. That one is the common
+     * bodyless request the proxy still had to read (an HTTP/2 {@code GET}
+     * without a length, a {@code DELETE} without a body): no check applies (form
+     * recovery needs a form {@code Content-Type}, the multipart rejection and the
+     * short-body guard a declared length), so it is forwarded as read, without
+     * building the recovery chain.
+     */
+    static boolean consumedBodyCheckNeeded(ServerWebExchange exchange, int length, long declared) {
+        if (!shortBody(length, declared)) {
+            return false;
+        }
+        // declared < 0 here means the body is empty.
+        return declared > 0 || exchange.getRequest().getHeaders().getFirst(HttpHeaders.CONTENT_TYPE) != null;
     }
 
     /**

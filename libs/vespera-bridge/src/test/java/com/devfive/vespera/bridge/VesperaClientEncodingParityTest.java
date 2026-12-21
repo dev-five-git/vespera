@@ -346,7 +346,7 @@ class VesperaClientEncodingParityTest {
             }
             // orTimeout completes `out` on CompletableFuture's Delayer thread, which
             // publishes the completion (waking get() above) BEFORE it reaches
-            // AsyncSend's raw.cancel: the cancel arrives, just possibly after get()
+            // ClientAsyncSend's raw.cancel: the cancel arrives, just possibly after get()
             // returned. Wait for it instead of sampling isCancelled() (a flake on
             // JDK 25 CI); a cancel that never arrives still fails here (timeout).
             assertThrows(CancellationException.class, () -> t.async.get(5, TimeUnit.SECONDS),
@@ -382,7 +382,7 @@ class VesperaClientEncodingParityTest {
     }
 
     @Test
-    void sendAsyncWithAnExecutorDecodesThereAndReportsARejection() throws Exception {
+    void sendAsyncWithAnExecutorDecodesThereAndSurvivesARejection() throws Exception {
         Recording t = new Recording();
         List<Runnable> queued = new ArrayList<>();
         CompletableFuture<VesperaResponse> out = new VesperaClient(t, null).get("/e").sendAsync(queued::add);
@@ -394,8 +394,9 @@ class VesperaClientEncodingParityTest {
         CompletableFuture<VesperaResponse> rejected = new VesperaClient(t, null).get("/e").sendAsync(task -> {
             throw new RejectedExecutionException("full");
         });
-        ExecutionException failure = assertThrows(ExecutionException.class, rejected::get);
-        assertInstanceOf(RejectedExecutionException.class, failure.getCause());
+        // The handler ran: its response is decoded inline, not replaced by the rejection
+        // (VesperaClientAsyncTest covers the bounded-pool shapes).
+        assertEquals(200, rejected.get().status());
 
         Recording pending = new Recording();
         pending.async = new CompletableFuture<>();
@@ -404,6 +405,121 @@ class VesperaClientEncodingParityTest {
         cancelled.cancel(false);
         assertTrue(pending.async.isCancelled());
         assertThrows(CancellationException.class, cancelled::join);
+    }
+
+    // ── Latin-1 text bodies: one header, the copied bytes re-encoded ────
+
+    private static byte[] bodyOf(byte[] wire) {
+        int headerLen = ByteBuffer.wrap(wire).getInt();
+        return java.util.Arrays.copyOfRange(wire, 4 + headerLen, wire.length);
+    }
+
+    @Test
+    void latin1TextBodiesAreTheirUtf8BytesAtEveryLengthAndPosition() {
+        Random random = new Random(7);
+        List<String> texts = new ArrayList<>();
+        for (int len = 1; len <= 40; len++) {
+            for (int at = 0; at < len; at++) {
+                // One non-ASCII char at every position of every length (the 8-byte steps and tails).
+                texts.add("a".repeat(at) + (char) (0x80 + (at * 7 + len) % 0x80) + "b".repeat(len - at - 1));
+            }
+            texts.add("\u00ff".repeat(len));
+            texts.add("\u0080".repeat(len));
+        }
+        for (int i = 0; i < 300; i++) {
+            StringBuilder sb = new StringBuilder();
+            int len = random.nextInt(3000);
+            int density = 1 + random.nextInt(40);
+            for (int j = 0; j < len; j++) {
+                sb.append((char) (random.nextInt(density) == 0 ? 0x80 + random.nextInt(0x80) : 0x20 + random.nextInt(0x5f)));
+            }
+            texts.add(sb.append('\u00e9').toString());
+        }
+        for (String text : texts) {
+            assertTrue(VesperaClient.allLatin1(text));
+            Recording viaText = new Recording();
+            Recording viaBytes = new Recording();
+            new VesperaClient(viaText, null).post("/l?q=1").header("x-a", "b").json(text).send();
+            new VesperaClient(viaBytes, null).post("/l?q=1").header("x-a", "b").json(VesperaClient.utf8(text)).send();
+            assertArrayEquals(viaBytes.requests.get(0), viaText.requests.get(0), () -> escape(text));
+            assertArrayEquals(text.getBytes(StandardCharsets.UTF_8), bodyOf(viaText.requests.get(0)));
+        }
+        // The same request sent again builds the same wire (nothing of the first send is kept).
+        Recording twice = new Recording();
+        VesperaRequest request = new VesperaClient(twice, null).put("/again").text("d\u00e9j\u00e0 vu");
+        request.send();
+        request.send();
+        assertArrayEquals(twice.requests.get(0), twice.requests.get(1));
+        assertArrayEquals("d\u00e9j\u00e0 vu".getBytes(StandardCharsets.UTF_8), bodyOf(twice.requests.get(1)));
+    }
+
+    // ── text(): constant content type, no charset lookup ────────────────
+
+    @Test
+    void textIsBodyWithTheUtf8TextPlainContentType() {
+        for (String text : List.of("", "plain", "caf\u00e9", "\u20ac \ud83d\ude00", "lone \ud800")) {
+            Recording viaText = new Recording();
+            Recording viaBody = new Recording();
+            new VesperaClient(viaText, null).post("/t").text(text).send();
+            new VesperaClient(viaBody, null).post("/t").body(VesperaClient.utf8(text), "text/plain; charset=utf-8").send();
+            assertArrayEquals(viaBody.requests.get(0), viaText.requests.get(0), () -> escape(text));
+        }
+        VesperaRequest request = new VesperaClient(new Recording(), null).post("/t");
+        assertEquals("text/plain; charset=utf-8", request.text("x").headerValue("Content-Type"));
+        assertThrows(NullPointerException.class, () -> request.text(null));
+    }
+
+    @Test
+    void utf8OrNoCharsetMatchesTheCharsetParameterOverACorpus() {
+        String[] parts = {"text/plain", " charset=utf-8", "charset=UTF-8", "charset=\"Utf-8\"", "charset=utf8",
+            "CHARSET=\"iso-8859-1\"", " charset = utf-8", "charset=", "charset=\"\"", "charset=utf-8x", "foo=bar", "",
+            "charset=utf-16", "charset=\"utf-8", "\tcharset=\t\"utf-8\"\t"};
+        List<String> types = new ArrayList<>();
+        types.add(null);
+        for (String a : parts) {
+            types.add(a);
+            for (String b : parts) {
+                types.add(a + ";" + b);
+            }
+        }
+        for (String type : types) {
+            String name = referenceCharsetParameter(type);
+            assertEquals(name == null || name.equalsIgnoreCase("utf-8"), VesperaResponse.declaresUtf8OrNoCharset(type),
+                    () -> "content type " + escape(String.valueOf(type)));
+        }
+        // The fast path and the looked-up path send the same bytes; an alias still resolves.
+        for (String type : List.of("text/plain", "text/plain; charset=UTF-8", "text/plain;charset=utf8",
+                "text/plain; charset=\"utf-8\"")) {
+            Recording t = new Recording();
+            new VesperaClient(t, null).post("/c").body("caf\u00e9 \ud800", type).send();
+            assertArrayEquals(VesperaClient.utf8("caf\u00e9 \ud800"), bodyOf(t.requests.get(0)), type);
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> new VesperaClient(new Recording(), null).post("/c").body("x", "text/plain; charset=x-no-such"));
+    }
+
+    // ── The query builder is made on demand ─────────────────────────────
+
+    @Test
+    void theQueryIsBuiltOnDemandInOrder() {
+        VesperaClient client = new VesperaClient(new Recording(), null);
+        assertEquals("", client.get("/a").queryString());
+        assertEquals("", client.get("/a?").queryString());
+        assertEquals("", client.get("/a").rawQuery("").queryString());
+        assertEquals("x=1", client.get("/a?").query("x", 1).queryString());
+        assertEquals("b&c=d&e=f%20g&h", client.get("/a?b").rawQuery("c=d").query("e", "f g").query("h", null)
+                .queryString());
+        assertEquals("k=v&raw", client.get("/a").query(Map.of("k", "v")).rawQuery("raw").queryString());
+        assertEquals("/a", client.get("/a?b=c").path());
+
+        Recording none = new Recording();
+        Recording some = new Recording();
+        new VesperaClient(none, null).get("/q?").send();
+        new VesperaClient(some, null).get("/q?").query("p", "1 2").send();
+        String headerNone = new String(none.requests.get(0), 4, none.requests.get(0).length - 4, StandardCharsets.UTF_8);
+        String headerSome = new String(some.requests.get(0), 4, some.requests.get(0).length - 4, StandardCharsets.UTF_8);
+        assertFalse(headerNone.contains("?"), headerNone);
+        assertTrue(headerSome.contains("/q?p=1%202"), headerSome);
     }
 
     // ── C7: streamed responses keep no oversized buffer ─────────────────

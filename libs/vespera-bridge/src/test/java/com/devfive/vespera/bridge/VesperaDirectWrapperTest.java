@@ -135,18 +135,32 @@ class VesperaDirectWrapperTest {
         assertEquals(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR, pool[1].capacity(), "never below the floor");
     }
 
+    /** A quiet period on this thread's state: `uses` small dispatches, the clock `nanos` later. */
+    private static void quietPeriod(ByteBuffer[] pool, long[] now, long nanos, int responseLen) {
+        VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, responseLen);
+        now[0] += nanos;
+        for (int i = 0; i < BridgeThreadState.DECAY_DISPATCHES; i++) {
+            VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, responseLen);
+        }
+    }
+
+    private static long[] testClock() {
+        long[] now = {0};
+        BridgeThreadState.current().clock = () -> now[0];
+        return now;
+    }
+
     @Test
-    void directPoolShrinksGrownBuffersAfterIdleStreak() {
+    void directPoolShrinksGrownBuffersAfterAQuietPeriod() {
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        long[] now = testClock();
         ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
         pool[0] = ByteBuffer.allocateDirect(3 * 1024 * 1024);
         pool[1] = ByteBuffer.allocateDirect(3 * 1024 * 1024);
 
-        for (int i = 0; i < 7; i++) {
-            VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, 1);
-            assertEquals(3 * 1024 * 1024, pool[1].capacity(), "kept for 7 small dispatches");
-        }
-        VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, 1);
+        quietPeriod(pool, now, BridgeThreadState.Decay.QUIET_NANOS - 1, 1);
+        assertEquals(3 * 1024 * 1024, pool[1].capacity(), "kept until the quiet period is over");
+        quietPeriod(pool, now, 1, 1);
 
         assertTrue(VesperaDirectBufferPool.directPoolPresentForTest());
         assertEquals(VesperaDirectBufferPool.DIRECT_REQUEST_FLOOR, pool[0].capacity());
@@ -154,14 +168,13 @@ class VesperaDirectWrapperTest {
     }
 
     @Test
-    void directPoolRetainsMediumResponseUnderRetainCapAfterIdleStreak() {
+    void directPoolRetainsMediumResponseUnderRetainCapAfterAQuietPeriod() {
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        long[] now = testClock();
         ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
         pool[1] = ByteBuffer.allocateDirect(1024 * 1024);
 
-        for (int i = 0; i < 9; i++) {
-            VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, 1024 * 1024);
-        }
+        quietPeriod(pool, now, 10 * BridgeThreadState.Decay.QUIET_NANOS, 1024 * 1024);
 
         assertTrue(VesperaDirectBufferPool.directPoolPresentForTest());
         assertEquals(VesperaDirectBufferPool.DIRECT_REQUEST_FLOOR, pool[0].capacity());
@@ -171,17 +184,18 @@ class VesperaDirectWrapperTest {
     @Test
     void anyGrownBufferDecaysToTwiceItsLargestRecentUse() {
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        long[] now = testClock();
         ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
         // Grown by one large response, well under the 2 MiB retain cap.
         pool[1] = ByteBuffer.allocateDirect(1024 * 1024);
-        for (int i = 0; i < 8; i++) {
-            // Uses of at most a quarter (here 100 KiB of 1 MiB) count as small.
-            VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, i == 3 ? 100 * 1024 : 20 * 1024);
-        }
+        // Uses of at most a quarter (here 100 KiB of 1 MiB) count as small.
+        VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, 100 * 1024);
+        quietPeriod(pool, now, BridgeThreadState.Decay.QUIET_NANOS, 20 * 1024);
         assertEquals(256 * 1024, pool[1].capacity(), "power of two >= 2 x 100 KiB");
 
-        // A use above a quarter restarts the streak: no further shrink.
-        for (int i = 0; i < 16; i++) {
+        // A use above a quarter restarts the period: no further shrink.
+        for (int i = 0; i < 4 * BridgeThreadState.DECAY_DISPATCHES; i++) {
+            now[0] += BridgeThreadState.Decay.QUIET_NANOS / 8;
             VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 1, i % 4 == 0 ? 100 * 1024 : 1);
         }
         assertEquals(256 * 1024, pool[1].capacity());
@@ -195,10 +209,11 @@ class VesperaDirectWrapperTest {
         assertTrue(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR >= 4 * 1024);
         Runnable maximalDecay = () -> {
             VesperaDirectBufferPool.clearCurrentThreadBuffers();
+            long[] now = testClock();
             ByteBuffer[] pool = VesperaDirectBufferPool.directPoolForTest();
             pool[1] = ByteBuffer.allocateDirect(8 * 1024 * 1024);
-            for (int i = 0; i < 10 * BridgeThreadState.DECAY_DISPATCHES; i++) {
-                VesperaDirectBufferPool.recordDirectPoolUseForTest(pool, 0, 0);
+            for (int i = 0; i < 10; i++) {
+                quietPeriod(pool, now, 100 * BridgeThreadState.Decay.QUIET_NANOS, 0);
             }
             assertEquals(VesperaDirectBufferPool.DIRECT_RESPONSE_FLOOR, pool[1].capacity());
             VesperaDirectBufferPool.clearCurrentThreadBuffers();

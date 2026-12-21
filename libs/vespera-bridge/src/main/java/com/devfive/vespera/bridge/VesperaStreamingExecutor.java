@@ -10,7 +10,6 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -51,8 +50,6 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
     private final Workers pool;
     /** One permit per admitted stream (running or queued). */
     private final Semaphore permits;
-    /** {@link #tryReserve()} calls, admitted or not (test probe; streams only). */
-    private final AtomicLong reserveAttempts = new AtomicLong();
 
     /**
      * @param maxThreads concurrent streams; {@code <= 0} = {@link #defaultMaxThreads()}
@@ -102,11 +99,6 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         return capacity(maxThreads, maxQueued) - permits.availablePermits();
     }
 
-    /** How many times {@link #tryReserve()} was called (admitted or refused). */
-    long reserveAttempts() {
-        return reserveAttempts.get();
-    }
-
     /** Live pool threads (test probe). */
     int threadCount() {
         return pool.threadCount();
@@ -129,10 +121,11 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
 
     /**
      * Admit one stream, or {@code null} when {@code maxThreads + maxQueued}
-     * streams are already admitted (or the pool is closed).
+     * streams are already admitted (or the pool is closed). Lock-free: one
+     * volatile read and one semaphore CAS (every implicitly streamed GET of
+     * the WebFlux proxy passes here).
      */
     Reservation tryReserve() {
-        reserveAttempts.incrementAndGet();
         if (pool.isShutdown() || !permits.tryAcquire()) {
             return null;
         }
@@ -169,8 +162,10 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         private static final int RESERVED = 0;
         private static final int QUEUED = 1;
         private static final int RUNNING = 2;
-        /** Terminal: the permit was released (task ended, cancelled or rejected). */
+        /** Terminal: the task never ran (cancelled or rejected) and its permit was released. */
         private static final int RELEASED = 3;
+        /** Terminal: the task ended (or the closed pool refused it) and its permit was released. */
+        private static final int DONE = 4;
 
         private static final AtomicIntegerFieldUpdater<Reservation> STATE =
                 AtomicIntegerFieldUpdater.newUpdater(Reservation.class, "state");
@@ -179,6 +174,8 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         /** The submitted task (set before it is published to the pool). */
         private volatile Runnable task;
         private volatile RejectedExecutionException rejection;
+        /** An {@link Error} the running task caught to end its stream; rethrown when it returns (pool thread only). */
+        private Error fatal;
 
         /** Whether the pool refused the task (closed, or dropped it unrun): its slot is already free. */
         boolean wasRejected() {
@@ -191,6 +188,17 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             if (refused != null) {
                 throw refused;
             }
+        }
+
+        /**
+         * Called by the running task (on its pool thread) for an {@link Error}
+         * it had to catch so its stream could be terminated: the pool rethrows
+         * it as soon as the task returns, so the thread sees the Error exactly
+         * as if the task had let it through (reported to the thread's uncaught
+         * exception handler; the slot is freed first).
+         */
+        void rethrowAfterRun(Error error) {
+            fatal = error;
         }
 
         /** This stream's executor (itself): runs the (single) task on the pool; later tasks are ignored. */
@@ -217,7 +225,8 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             // cancel() may have run between the claim and the submit (it
             // found nothing to remove yet): drop the queued task now. A
             // worker that already took it skips it (QUEUED -> RUNNING
-            // fails), so the native dispatch still never runs.
+            // fails), so the native dispatch still never runs. A task that
+            // already ran to its end (DONE) is not in the queue: no lock.
             if (state == RELEASED) {
                 pool.remove(this);
             }
@@ -244,7 +253,7 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         }
 
         private void release() {
-            if (STATE.getAndSet(this, RELEASED) != RELEASED) {
+            if (STATE.getAndSet(this, DONE) < RELEASED) {
                 permits.release();
             }
         }
@@ -259,6 +268,11 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
                 task.run();
             } finally {
                 release();
+            }
+            Error rethrown = fatal;
+            if (rethrown != null) {
+                fatal = null;
+                throw rethrown;
             }
         }
 
@@ -308,7 +322,8 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         /** Threads counted in {@link #threads} that have not entered {@link #work()} yet. */
         private int starting;
         private int idle;
-        private boolean shutdown;
+        /** Written under the lock; volatile so {@link #isShutdown()} reads it without the lock. */
+        private volatile boolean shutdown;
 
         Workers(int maxThreads, long keepAliveNanos, ThreadFactory threadFactory) {
             this.maxThreads = maxThreads;
@@ -401,12 +416,7 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         }
 
         boolean isShutdown() {
-            lock.lock();
-            try {
-                return shutdown;
-            } finally {
-                lock.unlock();
-            }
+            return shutdown;
         }
 
         int threadCount() {

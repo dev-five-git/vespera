@@ -21,10 +21,13 @@ import java.util.function.Consumer;
  * response streaming ({@code direct-retry-on-overflow}), which runs the
  * handler a second time.
  *
- * <p>Only <em>safe</em> methods reach {@link #dispatch}: the controller
- * downgrades every other method to {@code SYNC} first, because of that
- * legacy re-run.  A request served through another path is recorded on the
- * {@link ProxyExchange} ({@link DispatchEvent#mode()}).
+ * <p>Every method reaches {@link #dispatch}: the built-in
+ * {@link SmartDispatchModeResolver} sends small safe <em>and</em> (since
+ * 0.9.2) small unsafe requests here on a platform thread. The handler runs
+ * once; an unsafe request whose response could not be delivered (no stash
+ * handle, or an expired entry) is answered {@code 500} and flagged
+ * {@code handler_ran} instead of being re-run.  A request served through another path is
+ * recorded on the {@link ProxyExchange} ({@link DispatchEvent#mode()}).
  */
 final class DirectModeDispatcher {
 
@@ -160,6 +163,9 @@ final class DirectModeDispatcher {
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
             streamResponse(response, appName, method, path, query, headers, body, exchange);
             return;
+        } catch (VesperaDirectBufferPool.ResponseLostException lost) {
+            markHandlerRan(exchange, response);
+            throw lost;
         } catch (VesperaBridge.BufferTooSmallException overflow) {
             // The first dispatch already ran; its oversized result was discarded.
             if (retry) {
@@ -183,6 +189,9 @@ final class DirectModeDispatcher {
             // so fail instead of double-executing. The throw reaches the
             // controller's failure path: the client gets the generic 500 body,
             // and the size and mode hint ride along as the cause of the WARN.
+            // The handler ran and its response is gone: the WARN says so for
+            // an unsafe method (no blind retry).
+            markHandlerRan(exchange, response);
             throw new VesperaBridge.BufferTooSmallException(overflow.requiredSize(),
                     "vespera DIRECT overflow: response needs " + overflow.requiredSize()
                     + " bytes; route this request via BIDIRECTIONAL_STREAMING");
@@ -201,11 +210,19 @@ final class DirectModeDispatcher {
         // per-thread heap scratch (Channels.newChannel(OutputStream) would
         // allocate its own temporary heap buffer per write).
         if (bodyLen > 0) {
-            if (state != null) {
-                VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream(), state);
-            } else {
-                VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream());
-            }
+            // state is null on a virtual thread, which never gets one: a heap
+            // response is written from its array, anything else through a
+            // scratch of its own.
+            VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream(), state);
+        }
+    }
+
+    /** Flag the request as {@code handler_ran} on whichever of the two is at hand. */
+    private static void markHandlerRan(ProxyExchange exchange, HttpServletResponse response) {
+        if (exchange != null) {
+            exchange.handlerRan = true;
+        } else {
+            ProxyServletResponse.markHandlerRan(response);
         }
     }
 

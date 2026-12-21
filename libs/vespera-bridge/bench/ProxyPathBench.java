@@ -345,6 +345,8 @@ public final class ProxyPathBench {
             VesperaBridge.HeaderSource headers = new ProxyHeaderSource(
                     request, APP_HEADER, null, REQUEST_ID_HEADER, requestId, null);
             dispatcher.dispatch(response, null, method, path, null, headers, body, Boolean.FALSE, null);
+            // As VesperaProxyController.proxy does when the request ends.
+            response.returnWrittenStorage();
             return servlet.status;
         };
     }

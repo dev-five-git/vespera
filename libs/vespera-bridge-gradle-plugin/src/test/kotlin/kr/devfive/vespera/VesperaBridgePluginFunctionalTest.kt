@@ -115,11 +115,17 @@ class VesperaBridgePluginFunctionalTest {
         assertFalse(File(dir, "build/resources/main/README.txt").exists())
         // Every bundled library gets a `sha256sum`-format digest sidecar for the loader;
         // a sidecar shipped in extraNativeLibs is recomputed, never copied.
-        assertEquals("${sha256Hex("host")}  $hostLib\n", resource("$host/$hostLib.sha256").readText())
-        assertEquals("${sha256Hex("cross")}  libdemo.so\n", resource("$crossPlatform/libdemo.so.sha256").readText())
-        assertEquals("${sha256Hex("extra")}  libdemo.dylib\n",
+        assertEquals(sidecarOf("host", hostLib), resource("$host/$hostLib.sha256").readText())
+        assertEquals(sidecarOf("cross", "libdemo.so"), resource("$crossPlatform/libdemo.so.sha256").readText())
+        assertEquals(sidecarOf("extra", "libdemo.dylib"),
             resource("$extraPlatform/libdemo.dylib.sha256").readText())
         assertFalse(resource("$extraPlatform/libdemo.dylib.sha256.sha256").exists())
+    }
+
+    /** The plugin's sidecar for a library holding `text`: `sha256sum` line + size / CRC-32 line. */
+    private fun sidecarOf(text: String, lib: String): String {
+        val crc = java.util.zip.CRC32().apply { update(text.toByteArray()) }.value
+        return "${sha256Hex(text)}  $lib\n# vespera-native size=${text.toByteArray().size} crc32=${"%08x".format(crc)}\n"
     }
 
     private fun sha256Hex(text: String): String =

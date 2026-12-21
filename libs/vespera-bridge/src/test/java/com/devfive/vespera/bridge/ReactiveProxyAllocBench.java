@@ -48,6 +48,9 @@ class ReactiveProxyAllocBench {
     private static final int WARMUP = 3_000;
     private static final int MEASURE = 10_000;
     private static final int SSE_EVENTS = 100;
+    private static final int MULTI_BYTES = 64 * 1024;
+    private static final int MULTI_PART_BYTES = 4 * 1024;
+    private static final int BIG_CHUNKS = 64;
 
     @Configuration(proxyBeanMethods = false)
     @EnableWebFlux
@@ -60,6 +63,18 @@ class ReactiveProxyAllocBench {
                 "{\"id\":42,\"name\":\"vespera\",\"tags\":[\"a\",\"b\",\"c\"]}");
         final byte[] sseHeader = responseWire(200, "{\"content-type\":\"text/event-stream\"}", "");
         final byte[] event = "data: {\"n\":12345}\n\n".getBytes(StandardCharsets.UTF_8);
+        /** An implicit GET whose 64 KiB body (declared Content-Length) arrives in 4 KiB writes. */
+        final byte[] multiHeader = responseWire(200,
+                "{\"content-type\":\"application/json\",\"content-length\":\"" + MULTI_BYTES + "\"}", "");
+        final byte[] multiPart = new byte[MULTI_PART_BYTES];
+        final byte[] ndjsonHeader = responseWire(200, "{\"content-type\":\"application/x-ndjson\"}", "");
+        /** One native streaming chunk (the default 256 KiB). */
+        final byte[] bigChunk = new byte[256 * 1024];
+
+        CannedTransport() {
+            java.util.Arrays.fill(multiPart, (byte) 'x');
+            java.util.Arrays.fill(bigChunk, (byte) 'y');
+        }
 
         @Override
         public boolean isInitialized() {
@@ -74,6 +89,21 @@ class ReactiveProxyAllocBench {
         @Override
         public void dispatchStreaming(byte[] wireRequest, Consumer<byte[]> headerConsumer, OutputStream body)
                 throws IOException {
+            if (indexOf(wireRequest, "/api/big") >= 0) {
+                // A large explicit stream: ready 256 KiB chunks, no flush hint between them.
+                headerConsumer.accept(ndjsonHeader);
+                for (int i = 0; i < BIG_CHUNKS; i++) {
+                    body.write(bigChunk);
+                }
+                return;
+            }
+            if (indexOf(wireRequest, "/api/multi") >= 0) {
+                headerConsumer.accept(multiHeader);
+                for (int i = 0; i < MULTI_BYTES / MULTI_PART_BYTES; i++) {
+                    body.write(multiPart);
+                }
+                return;
+            }
             if (wireRequest.length > 0 && indexOf(wireRequest, "event-stream") >= 0) {
                 headerConsumer.accept(sseHeader);
                 for (int i = 0; i < SSE_EVENTS; i++) {
@@ -181,27 +211,51 @@ class ReactiveProxyAllocBench {
                 + "Accept: text/event-stream\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
     }
 
+    @Test
+    void deleteWithoutBody() throws Exception {
+        // No Content-Length on an unsafe method: the body is read (and comes back empty), the
+        // path an HTTP/2 GET without a length takes too.
+        run("DELETE no body (body read, empty)", ("DELETE /api/users/42 HTTP/1.1\r\n" + BROWSER_HEADERS
+                + "Accept: application/json\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    void implicitGetInManyWrites() throws Exception {
+        run("GET implicit 64 KiB in 4 KiB writes", ("GET /api/multi HTTP/1.1\r\n" + BROWSER_HEADERS
+                + "\r\n").getBytes(StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    void ndjson16MiB() throws Exception {
+        run("NDJSON 16 MiB in 256 KiB chunks", ("GET /api/big HTTP/1.1\r\n" + BROWSER_HEADERS
+                + "Accept: application/x-ndjson\r\n\r\n").getBytes(StandardCharsets.US_ASCII), 30, 150);
+    }
+
     private static void run(String label, byte[] request) throws Exception {
+        run(label, request, WARMUP, MEASURE);
+    }
+
+    private static void run(String label, byte[] request, int warmup, int measure) throws Exception {
         ThreadMXBean tmx = threadMx();
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.port())) {
             socket.setTcpNoDelay(true);
             OutputStream out = socket.getOutputStream();
             InputStream in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
-            for (int i = 0; i < WARMUP; i++) {
+            for (int i = 0; i < warmup; i++) {
                 assertEquals(200, roundTrip(out, in, request));
             }
             System.gc();
             Thread.sleep(200);
             long before = serverAllocated(tmx);
             long start = System.nanoTime();
-            for (int i = 0; i < MEASURE; i++) {
+            for (int i = 0; i < measure; i++) {
                 roundTrip(out, in, request);
             }
             long nanos = System.nanoTime() - start;
             Thread.sleep(100); // let completions (doFinally, observers) settle
             long bytes = serverAllocated(tmx) - before;
             System.out.printf("VESPERA_REACTIVE_ALLOC %-42s bytes/op=%8d  ns/op=%8d%n",
-                    label, bytes / MEASURE, nanos / MEASURE);
+                    label, bytes / measure, nanos / measure);
         }
     }
 
