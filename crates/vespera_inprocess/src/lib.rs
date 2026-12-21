@@ -175,6 +175,9 @@ pub use config::{
     direct_stash_max_entries, direct_stash_ttl, set_direct_stash_max_bytes,
     set_direct_stash_max_entries, set_direct_stash_ttl,
 };
+pub use config::{
+    DEFAULT_STREAMING_INLINE_PULLS, set_streaming_inline_pulls, streaming_inline_pulls,
+};
 pub use direct::{
     DirectWriteResult, MIN_DIRECT_OUT_BYTES, PendingDirectResponse, ResumableDirectWrite,
     resumable_from_wire,

@@ -463,23 +463,34 @@ fn build_axum_request_inner<'h>(
     Ok(request)
 }
 
-/// Whether `headers` declare an EMPTY request body: at least one
-/// `Content-Length` and every one of them `0`.  The bidirectional path
-/// cannot see its streamed body up front; it skips the `application/json`
-/// default when this holds, matching the buffered paths (which never default
-/// an empty body).  A body without `Content-Length` (chunked) still defaults.
-pub fn declares_empty_body<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> bool {
-    let mut seen = false;
+/// The request body length `headers` declare: `Some(n)` when there is at
+/// least one `Content-Length`, every one is a plain decimal number (optional
+/// surrounding spaces / tabs, no sign) and they all agree; `None` otherwise
+/// (absent, malformed, conflicting, or too large for a `u64`).
+///
+/// The bidirectional path cannot see its streamed body up front, so this
+/// steers its two defaults: the `application/json` content type is skipped
+/// for a declared `0` (an EMPTY body, matching the buffered paths, which
+/// never default an empty body; a body without `Content-Length` — chunked —
+/// still defaults), and the inline-pull budget follows the length
+/// ([`crate::streaming_inline_pulls`]).  It never decides how many bytes are
+/// read: the streamed body ends when the host source ends.
+pub fn declared_body_len<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Option<u64> {
+    let mut declared = None;
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("content-length") {
             let value = value.trim_matches([' ', '\t']);
-            if value.is_empty() || value.bytes().any(|b| b != b'0') {
-                return false;
+            if value.is_empty() || value.bytes().any(|b| !b.is_ascii_digit()) {
+                return None;
             }
-            seen = true;
+            let len = value.parse::<u64>().ok()?;
+            if declared.is_some_and(|seen| seen != len) {
+                return None;
+            }
+            declared = Some(len);
         }
     }
-    seen
+    declared
 }
 
 /// Build the axum request for the buffered [`dispatch_parts`] path, which
@@ -771,7 +782,7 @@ pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
 /// content-type detection each caller used to run as a separate pre-scan.
 /// Callers that know the body is non-empty pass `!body.is_empty()`;
 /// the bidirectional caller, whose body emptiness is unknowable up front,
-/// passes `!declares_empty_body(headers)`.
+/// passes `declared_body_len(headers) != Some(0)`.
 // 9 params: the request line (method / path / query / path_bytes /
 // header_bytes_owner), the borrowed header iterator, the body, the
 // content-type-default flag and the connection facts are each distinct

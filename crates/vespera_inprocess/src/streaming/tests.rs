@@ -241,7 +241,7 @@ fn body_with<P>(pull: P, max_bytes: usize, shared: Arc<BidiShared>) -> ChannelBo
 where
     P: FnMut() -> crate::RequestChunk + Send + 'static,
 {
-    ChannelBody::new(Box::new(pull), max_bytes, shared)
+    ChannelBody::new(Box::new(pull), max_bytes, 3, shared)
 }
 
 /// While the producer has not sent anything, the body reports `Pending` (the

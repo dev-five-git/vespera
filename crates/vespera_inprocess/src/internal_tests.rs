@@ -115,19 +115,24 @@ fn connection_info_parses_or_ignores_wire_values(
 }
 
 #[rstest::rstest]
-#[case::no_content_length(&[("content-type", "text/plain")], false)]
-#[case::zero(&[("content-length", "0")], true)]
-#[case::zero_padded_mixed_case(&[("Content-Length", " 00\t")], true)]
-#[case::non_zero(&[("content-length", "10")], false)]
-#[case::blank(&[("content-length", " ")], false)]
-#[case::duplicate_zeros(&[("content-length", "0"), ("content-length", "0")], true)]
-#[case::zero_then_non_zero(&[("content-length", "0"), ("content-length", "1")], false)]
-fn declares_empty_body_needs_every_content_length_zero(
+#[case::no_content_length(&[("content-type", "text/plain")], None)]
+#[case::zero(&[("content-length", "0")], Some(0))]
+#[case::zero_padded_mixed_case(&[("Content-Length", " 00\t")], Some(0))]
+#[case::non_zero(&[("content-length", "10")], Some(10))]
+#[case::blank(&[("content-length", " ")], None)]
+#[case::signed(&[("content-length", "+5")], None)]
+#[case::list_value(&[("content-length", "5, 5")], None)]
+#[case::overflowing(&[("content-length", "99999999999999999999999")], None)]
+#[case::duplicate_zeros(&[("content-length", "0"), ("content-length", "0")], Some(0))]
+#[case::duplicates_agree(&[("content-length", "7"), ("x", "y"), ("CONTENT-LENGTH", "07")], Some(7))]
+#[case::zero_then_non_zero(&[("content-length", "0"), ("content-length", "1")], None)]
+#[case::valid_then_malformed(&[("content-length", "3"), ("content-length", "x")], None)]
+fn declared_body_len_needs_every_content_length_to_agree(
     #[case] headers: &[(&str, &str)],
-    #[case] expected: bool,
+    #[case] expected: Option<u64>,
 ) {
     assert_eq!(
-        declares_empty_body(headers.iter().map(|&(n, v)| (n, v))),
+        declared_body_len(headers.iter().map(|&(n, v)| (n, v))),
         expected
     );
 }

@@ -167,7 +167,7 @@ pub struct ChannelBody<P> {
     pub(super) permit_wait: Option<PermitFuture>,
     /// Inline pulls left before the producer takes over (see
     /// `inline_pull.rs`).
-    pub(super) inline_budget: u8,
+    pub(super) inline_budget: u16,
     /// Rest of an inline host chunk that was larger than the streaming chunk
     /// size, split like the producer splits it (`inline_pull.rs`). Drained
     /// before the next pull; empty in every other case.
@@ -187,7 +187,14 @@ impl<P> ChannelBody<P>
 where
     P: FnMut() -> RequestChunk + Send + 'static,
 {
-    pub fn new(pull_chunk: P, max_bytes: usize, shared: Arc<BidiShared>) -> Self {
+    /// `inline_budget`: the inline pulls this body may take
+    /// ([`crate::config::inline_pull_budget`]).
+    pub fn new(
+        pull_chunk: P,
+        max_bytes: usize,
+        inline_budget: u16,
+        shared: Arc<BidiShared>,
+    ) -> Self {
         Self {
             rx: None,
             pull_chunk: Some(pull_chunk),
@@ -196,7 +203,7 @@ where
             received: 0,
             slots: None,
             permit_wait: None,
-            inline_budget: super::inline_pull::INLINE_PULL_BUDGET,
+            inline_budget,
             inline_pending: Bytes::new(),
             shared,
             failed: false,

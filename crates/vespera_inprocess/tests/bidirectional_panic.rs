@@ -147,7 +147,7 @@ fn dispatch(path: &str, chunks: usize) -> Observed {
 }
 
 /// Request bodies: one chunk (both pulls, the chunk and the EOF, run inline on
-/// the `block_on` thread) and eight chunks (exactly `INLINE_PULL_BUDGET` = 3
+/// the `block_on` thread) and eight chunks (exactly the default inline budget, 3
 /// pulls run inline, the producer takes the other six).
 #[rstest]
 #[case::inline_pull(1, 2)]

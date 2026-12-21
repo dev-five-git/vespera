@@ -10,11 +10,20 @@
 //! When the dispatch future is driven **directly on a thread that may block**
 //! — a multi-thread `Runtime::block_on`, or the shared runtime's
 //! `RuntimeLease::block_on` (no Tokio task id — the JNI symbols and other
-//! blocking FFI callers) — the first [`INLINE_PULL_BUDGET`] pulls run right
-//! there inside `poll_frame`.  A
-//! body that ends within the budget never starts the producer at all; a
-//! longer one falls back to the spawned producer for the rest, which keeps
-//! pulling from the same closure (no chunk is lost or reordered).
+//! blocking FFI callers) — the first pulls run right there inside
+//! `poll_frame`, up to the body's **inline budget**.  A body that ends within
+//! the budget never starts the producer at all; a longer one falls back to
+//! the spawned producer for the rest, which keeps pulling from the same
+//! closure (no chunk is lost or reordered).
+//!
+//! The budget ([`crate::config::inline_pull_budget`]) is 3 by default — the
+//! first chunk, the probe that observes `End` for a one-chunk body, and one
+//! more so a body of two chunks (up to twice [`crate::streaming_chunk_bytes`],
+//! 512 KiB by default) also ends inline instead of starting the whole
+//! producer only to observe its `End`.  With a raised
+//! [`crate::streaming_inline_pulls`] cap, a body that declares its
+//! `Content-Length` gets one pull per chunk plus the `End` probe (up to the
+//! cap), so it is read inline whole; `0` turns the fast path off.
 //!
 //! Inline pulls are only taken while they cannot change observable
 //! behaviour beyond latency:
@@ -41,12 +50,15 @@
 //! a body read (`tokio::time::timeout(d, body.frame())`, a `select!` against
 //! a `sleep`) cannot fire while that read blocks: the timer is only looked at
 //! after the poll returns, i.e. once the host source delivered a chunk, `End`
-//! or an error.  This affects at most the first [`INLINE_PULL_BUDGET`] reads
-//! of a request.  A handler that must bound those reads with its own timer
-//! should either read the body inside a spawned task (a task id disables the
-//! fast path, the producer then blocks a `spawn_blocking` thread instead) or
-//! rely on [`crate::dispatch_timeout`], which disables the fast path for the
-//! whole process.
+//! or an error.  This affects at most the reads inside the inline budget: the
+//! first three of a request by default, and every read of a body that
+//! declares its length once [`crate::streaming_inline_pulls`] is raised far
+//! enough to cover it (which is why that cap is opt-in).  A handler that must
+//! bound those reads with its own timer should either read the body inside a
+//! spawned task (a task id disables the fast path, the producer then blocks a
+//! `spawn_blocking` thread instead), set [`crate::streaming_inline_pulls`] to
+//! `0`, or rely on [`crate::dispatch_timeout`], which disables the fast path
+//! for the whole process.
 //!
 //! Backpressure is trivially preserved (a pull happens only when the
 //! handler asks for a frame), the [`crate::max_streaming_request_bytes`]
@@ -65,14 +77,6 @@ use super::producer::ChannelBody;
 #[cfg(doc)]
 use super::shared::BidiShared;
 use super::{RequestChunk, StreamAbort};
-
-/// Inline pulls allowed per request body: the first chunk plus the probe
-/// that observes `End` for a one-chunk body, plus one more so a body of two
-/// chunks (up to twice [`crate::streaming_chunk_bytes`], 512 KiB by default)
-/// also ends inline instead of starting the whole producer (blocking thread,
-/// channel, producer slot) only to observe its `End`.  Further pulls go
-/// through the spawned producer.
-pub(super) const INLINE_PULL_BUDGET: u8 = 3;
 
 /// One inline poll result: `None` = fall back to the producer.
 type InlineFrame = Option<Option<Result<Frame<Bytes>, StreamAbort>>>;
