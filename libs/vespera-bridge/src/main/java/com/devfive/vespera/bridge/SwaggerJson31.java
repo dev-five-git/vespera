@@ -17,11 +17,29 @@ import java.util.List;
  * {@code NoSuchMethodError} on the other, so the three method handles
  * ({@code Json31.mapper()}, {@code ObjectMapper#readValue(byte[], Class)},
  * {@code ObjectMapper#writeValueAsString(Object)}, present with these signatures
- * in both lines) are resolved once, from the type {@code mapper()} actually
- * returns. {@code Json31.mapper()} itself is called per use, so a mapper an
- * application installs with {@code Json31.mapper(ObjectMapper)} is honoured.
+ * in both lines) are resolved from the type the no-argument {@code mapper()}
+ * declares, once, on the first {@link #read} or {@link #write} (not when this
+ * class loads).
  *
- * <p>GraalVM: {@link VesperaSpringdocRuntimeHints} registers these methods.
+ * <p>{@code Json31.mapper()} itself is called per use. In swagger-core 2.2.x
+ * that is always the one mapper {@code Json31} builds (it has no setter); in
+ * swagger-core 3 an application can replace it ({@code Json31.mapper(ObjectMapper)},
+ * {@code configure}, {@code addModule}, {@code reset}), and the replacement
+ * is the mapper used from then on.
+ *
+ * <p>Failures: when the handles cannot be resolved (no usable {@code Json31}),
+ * every call throws the same {@link IllegalStateException} naming the cause.
+ * A checked exception of the mapper (Jackson 2's {@code IOException} family)
+ * is wrapped in an {@link IllegalArgumentException}; unchecked ones (every
+ * Jackson 3 failure) and errors propagate as thrown. The merger logs either
+ * and skips that app's document.
+ *
+ * <p>{@link #read} takes UTF-8 bytes (the merged document, or the fetched one
+ * when the merge changed nothing); {@link #write} returns a {@code String}
+ * (springdoc's own component, to compare a clashing one with).
+ *
+ * <p>GraalVM: {@link VesperaSpringdocRuntimeHints} registers the three
+ * methods for reflection, for each Jackson line on the classpath.
  */
 final class SwaggerJson31 {
 
