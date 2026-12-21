@@ -259,3 +259,49 @@ fn only_a_truncation_after_delivery_aborts() {
     assert!(super::stream_aborts(StreamOutcome::SinkStopped, true));
     assert!(super::stream_aborts(StreamOutcome::BodyError, true));
 }
+
+/// A response no Java `byte[]` can hold is answered with a `500` wire that
+/// says the handler ran, instead of a thrown exception; anything a `byte[]`
+/// can hold passes through untouched.
+#[rstest::rstest]
+#[case::empty(0, false)]
+#[case::typical(64 * 1024, false)]
+#[case::largest_array(i32::MAX as usize, false)]
+#[case::one_past(i32::MAX as usize + 1, true)]
+#[case::huge(usize::MAX, true)]
+fn only_a_response_past_the_java_array_limit_is_replaced(
+    #[case] len: usize,
+    #[case] replaced: bool,
+) {
+    let wire = super::oversized_response_wire(len);
+    assert_eq!(wire.is_some(), replaced);
+    if let Some(wire) = wire {
+        let header_len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&wire[4..4 + header_len]).unwrap();
+        assert!(header.contains(r#""status":500"#), "{header}");
+        assert!(header.contains(r#""handler_ran":"true""#), "{header}");
+        assert!(!header.contains("panicked"), "{header}");
+        let body = std::str::from_utf8(&wire[4 + header_len..]).unwrap();
+        assert!(body.contains(&len.to_string()), "{body}");
+        // The replacement itself always fits a `byte[]` (and DIRECT's minimum).
+        assert!(wire.len() <= vespera_inprocess::MIN_DIRECT_OUT_BYTES);
+    }
+}
+
+/// A panic payload whose own `Drop` panics is contained: nothing unwinds out
+/// of the landing pad of a JNI symbol.
+#[test]
+fn a_panicking_panic_payload_is_contained() {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            // Not while unwinding: a double panic would abort the test.
+            assert!(std::thread::panicking(), "payload drop panics");
+        }
+    }
+    let payload = std::panic::catch_unwind(|| std::panic::panic_any(Bomb)).unwrap_err();
+    super::discard_panic_payload(payload);
+    // And through the void-symbol guard, which reports the panic.
+    assert!(super::guard_void_symbol(|| std::panic::panic_any(Bomb)));
+    assert!(!super::guard_void_symbol(|| {}));
+}

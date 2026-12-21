@@ -154,10 +154,18 @@ fn invalid_input_array_err(detail: &str) -> Vec<u8> {
 /// `byte_array_from_slice`.  A failed allocation leaves the
 /// `OutOfMemoryError` pending and returns `Err(JavaException)`, exactly like
 /// the `jni` call it replaces, so the enclosing guard's policy is unchanged.
+///
+/// A wire longer than a Java array can be (`> i32::MAX` bytes: a buffered
+/// response under a `maxBufferedResponseBytes` raised past 2 GiB) is NOT an
+/// `Err` — that surfaced as a thrown `RuntimeException`, the one failure of
+/// the buffered symbols that was not a wire.  It is answered with
+/// [`oversized_response_wire`] instead.
 fn wire_byte_array<'local>(
     env: &mut jni::Env<'local>,
     bytes: &[u8],
 ) -> jni::errors::Result<JObject<'local>> {
+    let oversized = oversized_response_wire(bytes.len());
+    let bytes = oversized.as_deref().unwrap_or(bytes);
     // SAFETY: `env` is the current thread's env (a `jni::Env` handed to a
     // native-method body).  `CLEAN`: every caller reaches this with no
     // pending exception — the native method was entered clean, and each JNI
@@ -170,6 +178,26 @@ fn wire_byte_array<'local>(
         let array = crate::raw_jni::byte_array_from_slice(env.get_raw(), bytes)?;
         Ok(JObject::from_raw(env, array))
     }
+}
+
+/// The `500` wire answering a response of `len` bytes that cannot be handed
+/// to Java as one `byte[]` (`len > i32::MAX`), `None` when it fits.
+///
+/// Only a handler's own response can be that large (every synthesized wire is
+/// a few hundred bytes), so the handler ran: the wire carries
+/// `"handler_ran":"true"` ([`vespera_inprocess::handler_ran_error_wire`]) and
+/// the request must not be retried blindly.  Such a response belongs on a
+/// streaming dispatch mode.
+pub fn oversized_response_wire(len: usize) -> Option<Vec<u8>> {
+    jni::sys::jsize::try_from(len).is_err().then(|| {
+        vespera_inprocess::handler_ran_error_wire(
+            500,
+            &format!(
+                "the request was executed but its {len}-byte response exceeds the largest \
+                 Java byte[] (2 GiB); use a streaming dispatch mode and do not retry it blindly"
+            ),
+        )
+    })
 }
 
 /// The final header `byte[]` of a streaming symbol whose response bytes may
