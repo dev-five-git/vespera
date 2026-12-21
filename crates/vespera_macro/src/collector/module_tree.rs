@@ -14,6 +14,17 @@
 //! too: their `mod`s load files under `<dir>/name/` (or the `#[path]` of the
 //! block), carrying the block's own `#[cfg(..)]` chain. Only `mod` items of a
 //! declarer's top level and of such blocks count.
+//!
+//! A route file the folder's declarers do not load may still be part of the
+//! crate: `#[path = "routes/admin.rs"] mod admin;` in `src/lib.rs` makes
+//! `routes/admin.rs` the module `crate::admin`. When some route file of the
+//! scan is left without a chain down to itself, [`ModuleTable::for_files`]
+//! walks the declarations again from the crate root of the target being
+//! compiled (`crate_layout`), with the same rules, and keeps the chains that
+//! reach further than the folder's own: those are call paths from the crate
+//! root, not from the folder module ([`ModuleTable::crate_rooted`]). A crate
+//! whose route files are all loaded by the folder's declarers never pays for
+//! that second walk.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -37,46 +48,95 @@ struct Step {
 /// folder's declarers down to the file, in order; a file several declarations
 /// load (cfg-disjoint twins) has several chains.
 pub(super) struct ModuleTable {
-    by_segments: HashMap<Vec<String>, Vec<Vec<Step>>>,
+    by_segments: Chains,
+    /// The chains from the crate root (see the module docs): empty unless a
+    /// route file of the scan was left unloaded by the folder's declarers.
+    from_root: Chains,
+}
+
+/// The `mod` chains loading each route file, by the file's segments.
+type Chains = HashMap<Vec<String>, Vec<Vec<Step>>>;
+
+/// The chains loading one route file and where they start.
+struct Loaded<'a> {
+    /// How many leading segments of the file the chains load.
+    depth: usize,
+    chains: &'a Vec<Vec<Step>>,
+    /// Whether the chains start at the crate root (else at the folder module).
+    crate_rooted: bool,
+}
+
+/// The longest leading run of `segments` some declaration of `table` loads
+/// (the file itself, or the module above it) with the chains loading it.
+fn loaded_in<'a>(table: &'a Chains, segments: &[String]) -> Option<(usize, &'a Vec<Vec<Step>>)> {
+    (1..=segments.len())
+        .rev()
+        .find_map(|depth| table.get(&segments[..depth]).map(|chains| (depth, chains)))
 }
 
 impl ModuleTable {
-    /// The table of the route folder `folder_path`, kept while none of the
-    /// files its walk read changed (`file_cache::Tracked`, confirmed once per
-    /// epoch): a `vespera!` cache miss asks for it twice, for the route-cache
-    /// key and for the collection.
-    pub(super) fn shared(folder_path: &Path) -> std::rc::Rc<Self> {
-        type Memo = crate::schema_macro::file_cache::TrackedMemo<PathBuf, std::rc::Rc<ModuleTable>>;
+    /// The table of the route folder `folder_path` for the scanned route
+    /// `files`, kept while none of the files its walk read changed
+    /// (`file_cache::Tracked`, confirmed once per epoch) and the scan lists
+    /// the same files: a `vespera!` cache miss asks for it twice, for the
+    /// route-cache key and for the collection.
+    pub(super) fn shared(folder_path: &Path, files: &[&Path]) -> std::rc::Rc<Self> {
+        type Key = (PathBuf, u64);
+        type Memo = crate::schema_macro::file_cache::TrackedMemo<Key, std::rc::Rc<ModuleTable>>;
         thread_local! {
             // Swept like every path-keyed cache (`file_cache::sweep`).
             static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::new());
         }
-        if let Some(table) = MEMO.with(|memo| memo.borrow_mut().get(folder_path)) {
+        let key = (folder_path.to_path_buf(), files_key(files));
+        if let Some(table) = MEMO.with(|memo| memo.borrow_mut().get(&key)) {
             return table;
         }
         let entry = crate::schema_macro::file_cache::Tracked::compute(|| {
-            std::rc::Rc::new(Self::new(folder_path))
+            std::rc::Rc::new(Self::for_files(folder_path, files))
         });
         let table = std::rc::Rc::clone(entry.peek());
-        MEMO.with(|memo| memo.borrow_mut().insert(folder_path.to_path_buf(), entry));
+        MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
         table
     }
 
-    /// The table of the route folder `folder_path`.
+    /// The table of the route folder `folder_path`, read off the folder's own
+    /// declarers.
     pub(super) fn new(folder_path: &Path) -> Self {
         let folder = fold_dots(folder_path);
-        let mut walk = Walk {
-            folder: &folder,
-            by_segments: HashMap::new(),
-            chain: Vec::new(),
-            on_path: HashSet::new(),
-            budget: MODULE_VISIT_BUDGET,
-        };
+        let mut walk = Walk::of(&folder);
         walk.declarer(&folder.join("mod.rs"), &folder);
         walk.declarer(&sibling_rs_file(&folder), &folder);
         Self {
             by_segments: walk.by_segments,
+            from_root: HashMap::new(),
         }
+    }
+
+    /// [`Self::new`], then the walk from the crate root when one of the
+    /// scanned route `files` is not loaded down to itself by the folder's
+    /// declarers (see the module docs).
+    pub(super) fn for_files(folder_path: &Path, files: &[&Path]) -> Self {
+        let mut table = Self::new(folder_path);
+        let unloaded = files.iter().any(|file| {
+            file.extension().is_some_and(|extension| extension == "rs")
+                && file.strip_prefix(folder_path).is_ok_and(|relative| {
+                    let segments = file_to_segments(relative, folder_path);
+                    let loaded = loaded_in(&table.by_segments, &segments);
+                    loaded.map_or(0, |(depth, _)| depth) < segments.len()
+                })
+        });
+        if unloaded && let Some(layout) = crate::schema_macro::crate_layout::crate_layout() {
+            table.from_root = chains_from_root(&fold_dots(folder_path), &layout);
+        }
+        table
+    }
+
+    /// Whether the call path of the route file `segments` starts at the crate
+    /// root: a declaration outside the folder loads it (see the module docs).
+    /// Otherwise [`Self::declared_segments`] is relative to the folder module.
+    pub(super) fn crate_rooted(&self, segments: &[String]) -> bool {
+        self.loaded_chains(segments)
+            .is_some_and(|loaded| loaded.crate_rooted)
     }
 
     /// The names the route file with `segments` (relative to the folder) is
@@ -102,7 +162,7 @@ impl ModuleTable {
     /// build under its own name, so it is the call path and nothing conflicts
     /// (`pub mod shared;` beside an ungated `#[path]` twin).
     pub(super) fn name_conflict(&self, segments: &[String]) -> Option<(String, String)> {
-        let (_, chains) = self.loaded_chains(segments)?;
+        let chains = self.loaded_chains(segments)?.chains;
         if chains.iter().any(|chain| ungated(chain)) {
             return None;
         }
@@ -126,30 +186,35 @@ impl ModuleTable {
     /// that changes a route file's module chain or predicates invalidates the
     /// cached router, even though no fingerprinted file changed.
     pub(super) fn digest(&self) -> u64 {
-        let mut entries: Vec<(&Vec<String>, &Vec<Vec<Step>>)> = self.by_segments.iter().collect();
-        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
         let mut hasher = DefaultHasher::new();
-        for (segments, chains) in entries {
-            segments.hash(&mut hasher);
-            chains.len().hash(&mut hasher);
-            for chain in chains {
-                chain.len().hash(&mut hasher);
-                for step in chain {
-                    step.name.hash(&mut hasher);
-                    step.cfgs.hash(&mut hasher);
-                }
-            }
+        hash_chains(&self.by_segments, &mut hasher);
+        // Hashed only when the crate root was walked: a crate that never needs
+        // it keeps the digest it had before that walk existed.
+        if !self.from_root.is_empty() {
+            hash_chains(&self.from_root, &mut hasher);
         }
         hasher.finish()
     }
 
-    /// The longest leading run of `segments` some declaration loads (the file
-    /// itself, or the module above it) with the chains loading it.
-    fn loaded_chains(&self, segments: &[String]) -> Option<(usize, &Vec<Vec<Step>>)> {
-        (1..=segments.len()).rev().find_map(|depth| {
-            self.by_segments
-                .get(&segments[..depth])
-                .map(|chains| (depth, chains))
+    /// The chains loading the route file `segments`: the folder declarers'
+    /// own, unless a declaration outside the folder loads more of it (the
+    /// file itself where the folder only loads a module above it, or nothing).
+    fn loaded_chains(&self, segments: &[String]) -> Option<Loaded<'_>> {
+        let folder = loaded_in(&self.by_segments, segments);
+        let folder_depth = folder.map_or(0, |(depth, _)| depth);
+        let rooted = loaded_in(&self.from_root, segments)
+            .filter(|(depth, _)| *depth > folder_depth)
+            .map(|(depth, chains)| Loaded {
+                depth,
+                chains,
+                crate_rooted: true,
+            });
+        rooted.or_else(|| {
+            folder.map(|(depth, chains)| Loaded {
+                depth,
+                chains,
+                crate_rooted: false,
+            })
         })
     }
 
@@ -159,7 +224,7 @@ impl ModuleTable {
         // sit inside the loaded module (a file no `mod` names under a gated
         // module is still that module's child), so they carry its predicates:
         // a route file the walk cannot see is compiled out with its parent.
-        let Some((depth, chains)) = self.loaded_chains(segments) else {
+        let Some(Loaded { depth, chains, .. }) = self.loaded_chains(segments) else {
             return (segments.to_vec(), Vec::new());
         };
         // The call path is an ungated chain's name when one exists (it loads
@@ -204,6 +269,61 @@ struct Walk<'a> {
 /// declarations it has not read, so their route files get no recorded chain
 /// and keep their own segments as call path (see [`ModuleTable::resolve`]).
 const MODULE_VISIT_BUDGET: usize = 4096;
+
+/// Feed `table` to `hasher`, in segment order.
+fn hash_chains(table: &Chains, hasher: &mut DefaultHasher) {
+    let mut entries: Vec<(&Vec<String>, &Vec<Vec<Step>>)> = table.iter().collect();
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    for (segments, chains) in entries {
+        segments.hash(hasher);
+        chains.len().hash(hasher);
+        for chain in chains {
+            chain.len().hash(hasher);
+            for step in chain {
+                step.name.hash(hasher);
+                step.cfgs.hash(hasher);
+            }
+        }
+    }
+}
+
+/// A hash of the scanned route file list (in scan order).
+fn files_key(files: &[&Path]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    files.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The chains from the crate root of `layout` to the route files of `folder`
+/// (already folded): the walk of the first root file that exists, with the
+/// rules of the folder walk. Empty when the crate has no root on disk.
+fn chains_from_root(
+    folder: &Path,
+    layout: &crate::schema_macro::crate_layout::CrateLayout,
+) -> Chains {
+    let mut walk = Walk::of(folder);
+    let root = layout
+        .roots
+        .iter()
+        .find(|root| crate::schema_macro::file_cache::is_file(root));
+    if let Some(root) = root {
+        walk.declarer(&fold_dots(root), &fold_dots(&layout.module_dir));
+    }
+    walk.by_segments
+}
+
+impl<'a> Walk<'a> {
+    /// A walk recording the chains of the route files of `folder`.
+    fn of(folder: &'a Path) -> Self {
+        Self {
+            folder,
+            by_segments: HashMap::new(),
+            chain: Vec::new(),
+            on_path: HashSet::new(),
+            budget: MODULE_VISIT_BUDGET,
+        }
+    }
+}
 
 impl Walk<'_> {
     /// Reads the `mod`s `declarer` declares, whose children sit in `children_dir`.
@@ -446,3 +566,5 @@ fn fold_dots(path: &Path) -> PathBuf {
 mod tests;
 #[cfg(test)]
 mod tests_budget;
+#[cfg(test)]
+mod tests_crate_root;

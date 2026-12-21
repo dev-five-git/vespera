@@ -697,9 +697,9 @@ fn directory_symlink_loop_terminates() {
 fn shared_table_is_kept_until_a_declarer_changes() {
     let dir = tree(&[("routes/mod.rs", "mod admin;\n"), ("routes/admin.rs", "")]);
     let folder = dir.path().join("routes");
-    let first = ModuleTable::shared(&folder);
+    let first = ModuleTable::shared(&folder, &[]);
     file_cache::bump_epoch();
-    let again = ModuleTable::shared(&folder);
+    let again = ModuleTable::shared(&folder, &[]);
     assert!(
         std::rc::Rc::ptr_eq(&first, &again),
         "unchanged declarers: kept"
@@ -710,6 +710,6 @@ fn shared_table_is_kept_until_a_declarer_changes() {
     );
     std::fs::write(folder.join("mod.rs"), "#[cfg(unix)]\nmod admin;\n").unwrap();
     file_cache::bump_epoch();
-    let edited = ModuleTable::shared(&folder);
+    let edited = ModuleTable::shared(&folder, &[]);
     assert_eq!(edited.cfg_predicates(&segs(&["admin"])), ["unix"]);
 }

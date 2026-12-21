@@ -56,6 +56,21 @@ pub(super) fn is_cfg_gated(attrs: &[syn::Attribute]) -> bool {
     !cfg_predicates(attrs).is_empty()
 }
 
+/// The predicates of `cfgs` (token text) this build cannot count on. One that
+/// is known to hold (`all()`, `true`, an enabled `feature = ".."` inside rustc,
+/// see `cfg_eval`) gates nothing in this build and is dropped: the item is
+/// compiled in, so it is collected like an ungated one whether or not
+/// `#[route]` registered it before `vespera!` ran. A predicate that is known to
+/// be false or cannot be decided (`unix`, `test`, a custom cfg, any feature
+/// outside rustc) stays, and the compiler decides under the same `#[cfg(..)]`.
+pub(super) fn undecided_cfgs(mut cfgs: Vec<String>) -> Vec<String> {
+    use crate::schema_macro::cfg_eval::{Predicate, statically_active};
+    cfgs.retain(|cfg| {
+        !syn::parse_str::<Predicate>(cfg).is_ok_and(|predicate| statically_active(&predicate))
+    });
+    cfgs
+}
+
 /// The predicates (token text) under which an item carrying `attrs` is
 /// compiled: its `#[cfg(..)]`s, and the `cfg(q)`s of its `cfg_attr(p, ..)`s
 /// as `any(not(p), q)` (the compiler keeps the item under that; a statically

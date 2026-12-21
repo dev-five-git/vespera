@@ -106,6 +106,19 @@ pub fn generate_openapi_doc_with_metadata(
     .expect("vespera: OpenAPI generation failed")
 }
 
+/// What the route-cache key covers of the shared type names of `structs`
+/// (`component_schemas::shared_idents`): with `resolved`, each definition as
+/// its own file's imports resolve it (read through the file cache, so a
+/// tracked computation records those files); without, the stored text only.
+/// Empty for a crate in which no two documented types share a Rust name.
+pub fn shared_ident_key(
+    structs: &[&crate::metadata::StructMetadata],
+    resolved: bool,
+) -> Vec<String> {
+    component_schemas::shared_idents::SharedIdents::of(structs.iter().copied())
+        .key_material(structs.iter().copied(), resolved)
+}
+
 /// Fallible OpenAPI document generation used by proc-macro entry points so
 /// worker diagnostics become compile errors instead of panics.
 pub fn try_generate_openapi_doc_with_metadata(
@@ -140,11 +153,17 @@ pub fn try_generate_openapi_doc_with_metadata(
     // Generic instances (`Tree_i32`) document the generic component's
     // `#[serde(default = "fn")]` values (installed for this generation only).
     install_stored_defaults(defaults::stored_defaults_of(metadata));
+    let file_cache = file_cache.unwrap_or_else(|| build_file_cache(metadata));
+    component_schemas::check_ambiguous_aliases(metadata, &file_cache, route_storage)?;
+    // A type name several documented types declare is named through the
+    // imports of the struct that writes it (`shared_idents`); every later
+    // step reads the definitions as resolved. Borrowed in the usual crate.
+    let resolved =
+        component_schemas::shared_idents::SharedIdents::of(&metadata.structs).qualified(metadata);
+    let metadata = &*resolved;
     let scoped_rust_idents = component_schemas::scoped_rust_idents(metadata);
     let (known_schema_names, struct_definitions) =
         build_schema_lookups(metadata, &scoped_rust_idents);
-    let file_cache = file_cache.unwrap_or_else(|| build_file_cache(metadata));
-    component_schemas::check_ambiguous_aliases(metadata, &file_cache, route_storage)?;
     let struct_file_index = build_struct_file_index(&file_cache);
     stage("lookups + file index");
     // `{Name}Input` request views (installed for this generation only). A

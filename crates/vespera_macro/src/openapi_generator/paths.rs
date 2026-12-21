@@ -202,6 +202,9 @@ pub(super) fn build_path_items(
         }
     }
 
+    // A type name several documented types declare is named through the
+    // handler module's own imports (`shared_idents`); none in the usual crate.
+    let shared = super::component_schemas::shared_idents::SharedIdents::of(&metadata.structs);
     let build_one = |route_meta: &crate::metadata::RouteMetadata,
                      fn_sig: &syn::Signature|
      -> syn::Result<Option<(HttpMethod, vespera_core::route::Operation)>> {
@@ -211,6 +214,11 @@ pub(super) fn build_path_items(
                 crate::method::unsupported_method_message(&route_meta.path, &route_meta.method),
             ));
         };
+        let named = (!shared.is_empty()).then(|| shared_names(&shared, route_meta, fn_sig));
+        let (fn_sig, typed_responses) = match &named {
+            Some((sig, responses)) => (sig.as_ref().unwrap_or(fn_sig), responses.as_deref()),
+            None => (fn_sig, route_meta.typed_responses.as_deref()),
+        };
         check_route_status(route_meta, fn_sig, known_schema_names, struct_definitions)?;
         let mut operation = build_operation_from_function(
             fn_sig,
@@ -219,7 +227,7 @@ pub(super) fn build_path_items(
             struct_definitions,
             OperationRouteConfig {
                 error_status: route_meta.error_status.as_deref(),
-                typed_responses: route_meta.typed_responses.as_deref(),
+                typed_responses,
                 success_status: route_meta.success_status,
                 tags: route_meta.tags.as_deref(),
                 security: route_meta.security.as_deref(),
@@ -265,6 +273,32 @@ pub(super) fn build_path_items(
     assemble_path_items(results, metadata, &mut paths, &mut all_tags)?;
 
     Ok((paths, all_tags))
+}
+
+/// The signature and the `responses = [..]` types of `route_meta` with every
+/// shared type name resolved in the handler's module (`shared_idents`): the
+/// signature only when it changes, the responses as the route declares them
+/// otherwise.
+fn shared_names(
+    shared: &super::component_schemas::shared_idents::SharedIdents,
+    route_meta: &crate::metadata::RouteMetadata,
+    fn_sig: &syn::Signature,
+) -> (Option<syn::Signature>, Option<Vec<(u16, String)>>) {
+    let module: Vec<String> = std::iter::once("crate")
+        .chain(route_meta.module_path.split("::"))
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    let responses = route_meta.typed_responses.as_ref().map(|responses| {
+        responses
+            .iter()
+            .map(|(status, ty)| {
+                let named = shared.qualify_type(ty, &module);
+                (*status, named.unwrap_or_else(|| ty.clone()))
+            })
+            .collect()
+    });
+    (shared.qualify_signature(fn_sig, &module), responses)
 }
 
 /// Apply built operations to their `PathItem`s in route order, rejecting a
