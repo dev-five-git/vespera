@@ -360,7 +360,8 @@ pub fn stored_signature_in(
 /// re-emitted verbatim), and building the statement/expression tree of every
 /// handler body was the bulk of `#[route]`'s expansion time. A syntax error
 /// inside the body is still reported by rustc when it parses the re-emitted
-/// item.
+/// item. The body's leading inner attributes (`#![cfg(..)]`, `//!` docs) are
+/// attributes of the fn, as `syn::ItemFn` keeps them: they join `attrs` (L6).
 pub struct RouteFnHead {
     pub attrs: Vec<syn::Attribute>,
     pub vis: syn::Visibility,
@@ -369,11 +370,12 @@ pub struct RouteFnHead {
 
 impl syn::parse::Parse for RouteFnHead {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let attrs = input.call(syn::Attribute::parse_outer)?;
+        let mut attrs = input.call(syn::Attribute::parse_outer)?;
         let vis = input.parse()?;
         let sig = input.parse()?;
         let body;
         syn::braced!(body in input);
+        attrs.extend(body.call(syn::Attribute::parse_inner)?);
         body.parse::<proc_macro2::TokenStream>()?;
         Ok(Self { attrs, vis, sig })
     }

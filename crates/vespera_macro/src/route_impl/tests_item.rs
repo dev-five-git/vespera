@@ -50,6 +50,10 @@ fn name_value_route_argument_is_rejected_at_expansion() {
 #[rstest]
 #[case::plain(quote!(#[doc = "x"] pub async fn list(a: u8) -> Json<Vec<u8>> where u8: Copy { body(); }))]
 #[case::braced_generic_argument(quote!(pub async fn f() -> Foo<{ 1 + 1 }> { Foo }))]
+// L6: the body's leading inner attributes are the fn's, in both parses.
+#[case::inner_attributes(quote!(#[doc = "x"] pub async fn list() { #![cfg(not(test))] #![doc = "Inner."] body(); }))]
+#[case::broken_inner_attribute(quote!(pub async fn list() { #![] }))]
+#[case::hash_without_bang(quote!(pub async fn list() { # }))]
 #[case::bodyless(quote!(pub async fn list();))]
 #[case::trailing_token(quote!(pub async fn list() {} extra))]
 #[case::broken_head(quote!(pub async fn broken(a: u8 b: u8) {}))]
@@ -86,4 +90,29 @@ fn split_head_parse_matches_full_parse(#[case] item: TokenStream) {
             );
         }
     }
+}
+
+/// L6: a handler documented and gated by inner attributes at the top of its
+/// body is stored like one that carries them outside: the description is the
+/// `//!` text, and the inner `#![cfg(test)]` makes the entry test-only.
+#[test]
+fn inner_attributes_of_the_body_reach_the_stored_route() {
+    let inner: TokenStream = "pub async fn l6_inner_documented() -> String {\n    //! Lists everything.\n    #![cfg(test)]\n    String::new()\n}"
+        .parse()
+        .unwrap();
+    let outer = quote!(
+        /// Lists everything.
+        #[cfg(test)]
+        pub async fn l6_outer_documented() -> String {
+            String::new()
+        }
+    );
+    process_route_attribute(quote!(get), inner).unwrap();
+    process_route_attribute(quote!(get), outer).unwrap();
+    let storage = current_crate_routes();
+    let stored = |name: &str| storage.iter().find(|stored| stored.fn_name == name).unwrap();
+    let (inner, outer) = (stored("l6_inner_documented"), stored("l6_outer_documented"));
+    assert_eq!(inner.summary.as_deref().or(inner.description.as_deref()), Some("Lists everything."));
+    assert_eq!((&inner.summary, &inner.description), (&outer.summary, &outer.description));
+    assert!(inner.own_test_only && outer.own_test_only);
 }
