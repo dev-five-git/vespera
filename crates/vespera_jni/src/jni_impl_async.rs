@@ -346,7 +346,10 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_cancel0<'lo
     token: jlong,
 ) -> jboolean {
     std::panic::catch_unwind(|| u64::try_from(token).is_ok_and(vespera_inprocess::cancel))
-        .unwrap_or(false)
+        .unwrap_or_else(|payload| {
+            super::discard_panic_payload(payload);
+            false
+        })
 }
 
 /// Completes a `dispatchAsync` `CompletableFuture` exactly once — with the

@@ -11,7 +11,8 @@ use jni::objects::{JByteBuffer, JClass};
 use jni::sys::{jint, jlong};
 
 use super::{
-    block_on_shared_runtime, clear_pending_exception, panic_wire, runtime_unavailable_wire,
+    block_on_shared_runtime, clear_pending_exception, discard_panic_payload, panic_wire,
+    runtime_unavailable_wire, streaming_buffer::drain_graveyard,
 };
 
 // Overflow stash + the resumable / fetch / discard symbols bound to
@@ -270,6 +271,7 @@ fn run_direct_symbol<'local>(
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         unowned_env
             .with_env(|env| -> jni::errors::Result<jint> {
+                drain_graveyard();
                 if in_buf.is_null() || out_buf.is_null() {
                     let _ = env.throw_new(
                         jni::jni_str!("java/lang/IllegalArgumentException"),
@@ -310,7 +312,10 @@ fn run_direct_symbol<'local>(
             })
             .resolve::<ThrowRuntimeExAndDefault>()
     }));
-    guarded.unwrap_or(DIRECT_UNREPRESENTABLE)
+    guarded.unwrap_or_else(|payload| {
+        discard_panic_payload(payload);
+        DIRECT_UNREPRESENTABLE
+    })
 }
 
 /// The JNI-free body of every direct symbol (buffer- and address-taking):
@@ -390,7 +395,11 @@ unsafe fn dispatch_regions(
             unsafe { write_error_to_out(out_addr, out_cap, &err) }
         })
     }));
-    guarded.unwrap_or_else(|_| {
+    // Not itself guarded: both callers run this under their own outer
+    // `catch_unwind`, which is what catches a panic of this landing pad (the
+    // panic wire's allocation).
+    guarded.unwrap_or_else(|payload| {
+        discard_panic_payload(payload);
         let err = panic_wire();
         // SAFETY: the caller's contract on `out`; `err` is a Rust-owned Vec
         // that cannot alias that memory.
@@ -457,9 +466,34 @@ fn run_address_symbol(
     // The input region is `in_len` long: the caller proves `in_len <=
     // capacity` (point 3), so nothing past the request is ever read.
     let input = address_region(in_addr, in_len).map(|(addr, len)| (addr.cast_const(), len));
-    // SAFETY: points 1–5 above: the output region is writable, live and
-    // unshared for the whole call; the input region is readable and live.
-    unsafe { dispatch_regions(input, in_len, out_ptr, out_len, dispatch) }
+    // The outer panic guard of this `extern "system"` symbol:
+    // `dispatch_regions` catches a panic of the dispatch itself, but its own
+    // landing pad (building the panic wire) and the graveyard drain run
+    // outside that guard, and nothing may unwind into the JVM.
+    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drain_graveyard();
+        // SAFETY: points 1–5 above: the output region is writable, live and
+        // unshared for the whole call; the input region is readable and live.
+        unsafe { dispatch_regions(input, in_len, out_ptr, out_len, dispatch) }
+    }));
+    guarded.unwrap_or_else(|payload| {
+        discard_panic_payload(payload);
+        // No wire could be written: report it the way `fetchAt0` does (an
+        // exception, not `Integer.MIN_VALUE` alone, which reads as "larger
+        // than 2 GiB").  The handle area is zeroed first so a caller that
+        // ignored the exception never reads a stale stash token.
+        // SAFETY: `min(out_len, STASH_HANDLE_LEN)` bytes of the writable
+        // `out` region (points 1–5 above).
+        unsafe { std::ptr::write_bytes(out_ptr, 0, out_len.min(stash::STASH_HANDLE_LEN)) };
+        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+            let _ = env.throw_new(
+                jni::jni_str!("java/lang/RuntimeException"),
+                jni::jni_str!("panic in Rust engine during a DIRECT dispatch"),
+            );
+            Ok(())
+        });
+        DIRECT_UNREPRESENTABLE
+    })
 }
 
 /// `com.devfive.vespera.bridge.DirectStash.address0(ByteBuffer) -> long`

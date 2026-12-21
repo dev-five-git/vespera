@@ -317,7 +317,27 @@ pub unsafe fn read_request_byte_array_sized(
 /// the whole-body guard already used by `configureRuntime0` /
 /// `configureStreaming0`.
 pub fn guard_void_symbol(body: impl FnOnce()) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err()
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(()) => false,
+        Err(payload) => {
+            discard_panic_payload(payload);
+            true
+        }
+    }
+}
+
+/// Drop a caught panic payload so that nothing can unwind out of the drop.
+///
+/// A payload is an arbitrary `Box<dyn Any + Send>` (`std::panic::panic_any`):
+/// its own `Drop` may panic.  Every outer landing pad of a JNI symbol drops
+/// the payload it caught OUTSIDE its `catch_unwind`, so such a second panic
+/// would unwind out of the `extern "system"` function and abort the JVM.  It
+/// is caught here instead; the second payload is leaked rather than dropped
+/// (it could panic again).
+pub fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
+    }
 }
 
 /// Run a **void** JNI symbol's `body` through `EnvUnowned::with_env` under
@@ -397,7 +417,8 @@ where
             .resolve::<ThrowRuntimeExAndDefault>()
             .into_raw()
     }));
-    guarded.unwrap_or_else(|_| {
+    guarded.unwrap_or_else(|payload| {
+        discard_panic_payload(payload);
         unowned_env
             .with_env(|env| -> jni::errors::Result<JObject<'local>> {
                 byte_array_or_empty(env, &panic_wire())
