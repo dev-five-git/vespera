@@ -669,7 +669,7 @@ public class VesperaBridgeProperties {
 
         /**
          * DIRECT overflow stash: most finished responses kept for a later fetch
-         * at once (native default 4096; at least 1). Past it a fresh overflow
+         * at once (native default 4096; 1 - 1048576). Past it a fresh overflow
          * is answered {@code 500} with {@code handler_ran=true} metadata.
          */
         private Integer directStashMaxEntries;
