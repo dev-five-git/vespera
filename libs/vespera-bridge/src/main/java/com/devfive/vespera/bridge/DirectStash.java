@@ -107,6 +107,44 @@ final class DirectStash {
     /** Drop stashed response {@code token} (no-op when unknown). */
     static native void discard0(long token);
 
+    /**
+     * {@link #dispatchResumableAt0} as the Java callers see it.  A Rust panic
+     * that escaped the dispatch's own guards is thrown as a
+     * {@code RuntimeException} and its {@code out} handle is zeroed, so no stash
+     * entry is named.  The handler may already have run, so the failure is
+     * reported as a {@link VesperaDirectBufferPool.ResponseLostException}: the
+     * proxy answers {@code 500} flagged {@code handler_ran} and never retries
+     * it blindly.  Only the native call is wrapped; argument checks stay outside.
+     */
+    static int resumableAt(long inAddr, int inLen, long outAddr, int outCap) {
+        try {
+            return dispatchResumableAt0(inAddr, inLen, outAddr, outCap);
+        } catch (RuntimeException failure) {
+            throw engineFailure("dispatch", failure);
+        }
+    }
+
+    /**
+     * {@link #fetchAt0} with the mapping of {@link #resumableAt}: a Rust panic
+     * while a stashed body is read means the handler ran and its response is
+     * lost.  The caller discards the stash entry.
+     */
+    static int fetchAt(long token, long outAddr, int outCap) {
+        try {
+            return fetchAt0(token, outAddr, outCap);
+        } catch (RuntimeException failure) {
+            throw engineFailure("fetch of a stashed response", failure);
+        }
+    }
+
+    /** The {@link VesperaDirectBufferPool.ResponseLostException} for a native {@code RuntimeException}. */
+    static VesperaDirectBufferPool.ResponseLostException engineFailure(
+            String operation, RuntimeException cause) {
+        return new VesperaDirectBufferPool.ResponseLostException(
+                "panic in the Rust engine during a DIRECT " + operation
+                + ": the handler may have run and its response is lost", cause);
+    }
+
     /** {@link #address0}, rejecting a buffer without a native address. */
     static long address(ByteBuffer buf) {
         long address = address0(Objects.requireNonNull(buf, "buffer"));
@@ -124,7 +162,7 @@ final class DirectStash {
     static int dispatchResumable0(ByteBuffer in, int inLen, ByteBuffer out) {
         Objects.checkFromIndexSize(0, inLen, in.capacity());
         try {
-            return dispatchResumableAt0(address(in), inLen, address(out), out.capacity());
+            return resumableAt(address(in), inLen, address(out), out.capacity());
         } finally {
             Reference.reachabilityFence(in);
             Reference.reachabilityFence(out);
@@ -134,7 +172,7 @@ final class DirectStash {
     /** {@link #fetchAt0} into a caller-supplied direct buffer (address resolved per call). */
     static int fetch0(long token, ByteBuffer out) {
         try {
-            return fetchAt0(token, address(out), out.capacity());
+            return fetchAt(token, address(out), out.capacity());
         } finally {
             Reference.reachabilityFence(out);
         }
@@ -175,7 +213,7 @@ final class DirectStash {
                     long inAddr = state.requestAddress(in);
                     long outAddr = state.responseAddress(out);
                     try {
-                        return dispatchResumableAt0(inAddr, inLen, outAddr, out.capacity());
+                        return resumableAt(inAddr, inLen, outAddr, out.capacity());
                     } finally {
                         // Lifetime (point 2): both buffers outlive the call.
                         Reference.reachabilityFence(in);
@@ -209,7 +247,7 @@ final class DirectStash {
         public int fetch(BridgeThreadState state, long token, ByteBuffer out) {
             long outAddr = state.responseAddress(out);
             try {
-                return fetchAt0(token, outAddr, out.capacity());
+                return fetchAt(token, outAddr, out.capacity());
             } finally {
                 Reference.reachabilityFence(out);
             }

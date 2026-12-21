@@ -507,6 +507,7 @@ class VesperaBridgeAutoConfigurationTest {
                             "vespera.bridge.native.dispatch-timeout=30s",
                             "vespera.bridge.native.async-max-in-flight=128",
                             "vespera.bridge.native.max-request-producers=32",
+                            "vespera.bridge.native.streaming-inline-pulls=0",
                             "vespera.bridge.native.default-json-content-type=false")
                     .run(ctx -> {
                         // Every knob is forwarded (pending until the library loads).
@@ -518,6 +519,8 @@ class VesperaBridgeAutoConfigurationTest {
                         assertEquals(30_000L, pendingValue(VesperaNativeConfig.DISPATCH_TIMEOUT_MILLIS));
                         assertEquals(128L, pendingValue(VesperaNativeConfig.ASYNC_MAX_IN_FLIGHT));
                         assertEquals(32L, pendingValue(VesperaNativeConfig.MAX_REQUEST_PRODUCERS));
+                        // 0 is a real value here (inline reads off), not the unset sentinel.
+                        assertEquals(0L, pendingValue(VesperaNativeConfig.STREAMING_INLINE_PULLS));
                         assertEquals(0L, pendingValue(VesperaNativeConfig.DEFAULT_JSON_CONTENT_TYPE));
                         assertTrue(ctx.containsBean("vesperaBridgeNativeSettings"));
                         // "Before the controller": the controller is created

@@ -659,6 +659,18 @@ public class VesperaBridgeProperties {
         private Integer maxRequestProducers;
 
         /**
+         * Inline request-body reads of a bidirectional-streaming dispatch before
+         * the producer takes over (native default 3; {@code 0} = off; clamped to
+         * 4096). Above the default it applies to bodies that declare their
+         * {@code Content-Length}. An inline read blocks the calling thread, so a
+         * handler's own timer around a body read cannot fire while the host source
+         * blocks: raise it only when handlers do not time their own body reads.
+         * Outside Spring the system property {@code vespera.streaming.inlinePulls}
+         * and {@code VESPERA_STREAMING_INLINE_PULLS} apply.
+         */
+        private Integer streamingInlinePulls;
+
+        /**
          * Whether Rust gives a non-empty request body without a Content-Type the
          * header {@code content-type: application/json} (native default
          * {@code true}). Set {@code false} for browser-facing apps: a browser can
@@ -732,6 +744,15 @@ public class VesperaBridgeProperties {
         public void setMaxRequestProducers(Integer maxRequestProducers) {
             requireNonNegative("max-request-producers", maxRequestProducers);
             this.maxRequestProducers = maxRequestProducers;
+        }
+
+        public Integer getStreamingInlinePulls() {
+            return streamingInlinePulls;
+        }
+
+        public void setStreamingInlinePulls(Integer streamingInlinePulls) {
+            requireNonNegative("streaming-inline-pulls", streamingInlinePulls);
+            this.streamingInlinePulls = streamingInlinePulls;
         }
 
         public Integer getWorkerThreads() {
@@ -912,6 +933,9 @@ public class VesperaBridgeProperties {
             }
             if (maxRequestProducers != null) {
                 VesperaBridge.configureMaxRequestProducers(maxRequestProducers);
+            }
+            if (streamingInlinePulls != null) {
+                VesperaBridge.configureStreamingInlinePulls(streamingInlinePulls);
             }
             if (defaultJsonContentType != null) {
                 VesperaBridge.configureDefaultJsonContentType(defaultJsonContentType);
