@@ -108,6 +108,12 @@ pub mod test_support {
         set_mtime(path, SystemTime::now() - Duration::from_secs(3600));
     }
 
+    /// Date `path` a minute ahead: inside the racy window of whatever reads
+    /// it next, however long the test is stalled before that read.
+    pub fn make_racy(path: &Path) {
+        set_mtime(path, SystemTime::now() + Duration::from_secs(60));
+    }
+
     /// [`backdate`] every file below `dir`: a build tree as a later build
     /// finds it, long after it was written.
     pub fn backdate_tree(dir: &Path) {

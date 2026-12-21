@@ -730,3 +730,6 @@ mod tests_export_sidecar;
 
 #[cfg(test)]
 mod tests_outputs;
+
+#[cfg(test)]
+mod tests_trust;

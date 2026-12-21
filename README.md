@@ -343,7 +343,7 @@ pub async fn create_user(
 | `#[schema(...)]` key | OpenAPI | Runtime check |
 |---|---|---|
 | `min_length` / `max_length` | `minLength` / `maxLength` | yes |
-| `pattern = "..."` | `pattern` (regex checked at compile time) | yes |
+| `pattern = "..."` | `pattern` (regex compiled at compile time with the validator's limits: an invalid pattern, or one too large to compile such as `^\w{1,2000}$`, is a compile error) | yes |
 | `format = "email"` / `"url"` / `"uri"` / `"ipv4"` / `"ipv6"` / `"ip"` | `format` | yes |
 | `minimum` / `maximum` | `minimum` / `maximum` | yes (inclusive) |
 | `min_items` / `max_items` | `minItems` / `maxItems` | yes |
@@ -1327,6 +1327,22 @@ let app = vespera!(
 ```
 
 Relative paths resolve against the crate's `CARGO_MANIFEST_DIR` (the directory holding its `Cargo.toml`), so workspace members write next to their own manifest. vespera's build cache lives under the target directory of the running cargo build (read off rustc's `--out-dir`, so dependencies and a relative `CARGO_TARGET_DIR` agree with the parent crate); set `VESPERA_TARGET_DIR` to override it. The OpenAPI document never describes `#[cfg(test)]`-only routes or schemas, so `cargo build`, `cargo test` and rust-analyzer write the same file for those items. The exception is `#[cfg(not(test))]` code: a `#[cfg(not(test))]` schema, and the production twin of a `#[cfg(test)]` route, do not exist in the test build, so its document can differ from the one `cargo build` writes.
+
+#### Build cache and file timestamps (`VESPERA_CACHE_VERIFY`)
+
+To keep warm rebuilds fast, vespera's build cache does not read a file whose metadata still matches what it recorded (modification time, length and, on Unix, the change time and inode). Metadata alone is not trusted where it could hide an edit:
+
+- a file modified within 2 seconds of the build that read it is recorded as *unverified* and compared by **content hash** on later builds, until one of them finds it old enough (the same rule git uses for its index: two writes within one timestamp tick of a FAT or network filesystem look identical otherwise);
+- a file whose metadata changed while its content did not (`touch`, a restore) is verified by content hash and keeps its cache entry;
+- on Unix, a rewrite that restores the old modification time (`cp -p`, `rsync -t`, `touch -r`, tar) still changes the change time, so it is seen. Windows exposes no such stamp to stable Rust.
+
+What metadata cannot tell on any platform is a tool that pins **every** timestamp to a constant (some build sandboxes and reproducible-build setups), or — on Windows — a same-length rewrite whose modification time is restored long after the build. For those, set
+
+```bash
+VESPERA_CACHE_VERIFY=content cargo build
+```
+
+and every cache entry is verified by content hash on every build (each route, schema and module file is read once per build; nothing is trusted by metadata). Deleting `target/vespera` resets the cache at any time.
 
 ### Custom Route Folder
 

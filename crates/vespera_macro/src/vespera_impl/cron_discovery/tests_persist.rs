@@ -163,3 +163,78 @@ fn bad_cache_files_and_missing_files() {
     assert!(persist::summary(&src.join("jobs.rs"), "jobs").is_some());
     persist::finish();
 }
+
+/// PERF: the key covers what the walk reads off the command line (the `--cfg`
+/// set, `--test`, the crate name, the `--extern` crate names), not the whole
+/// argv: `cargo check` and `cargo build` of one crate differ in `--emit`,
+/// `-C metadata` and the `--extern` file names (`.rmeta` / `.rlib`), and
+/// alternating them no longer discards every summary.
+#[test]
+fn check_and_build_share_the_stored_summaries() {
+    let krate = crate_with(&[("lib.rs", "mod jobs;"), ("jobs.rs", TICK)]);
+    let check = "rustc\n--crate-name\napp\n--emit=dep-info,metadata\n-C\nmetadata=1111\n--out-dir\n/t/debug/deps\n--extern\nother=/t/debug/deps/libother-aaaa.rmeta";
+    let build = "rustc\n--crate-name\napp\n--emit=dep-info,link\n-C\nmetadata=2222\n-C\nextra-filename=-2222\n--out-dir\n/t/debug/deps\n--extern\nother=/t/debug/deps/libother-bbbb.rlib";
+    assert_eq!(expand(&krate, Some(check)), (vec![job("jobs", "tick")], 2));
+    assert_eq!(expand(&krate, Some(build)).1, 0, "the same key");
+    assert_eq!(expand(&krate, Some(check)).1, 0);
+    // What the walk does read still separates the keys.
+    let harness = format!("{check}\n--test");
+    let renamed = check.replace("--crate-name\napp", "--crate-name\nother_app");
+    let cfg = format!("{check}\n--cfg\ntokio_unstable");
+    for args in [&harness, &renamed, &cfg] {
+        assert_eq!(expand(&krate, Some(args)).1, 2, "{args}");
+    }
+}
+
+/// M1: a summary read back is the file's only while the file is the one it
+/// was computed from. A job rewritten with the same length and its mtime
+/// restored (inside the racy window of the record, or — where the platform
+/// has a change time — long after) is summarised again; a touched file is
+/// verified by content and not parsed; `VESPERA_CACHE_VERIFY=content` reads
+/// every file.
+#[test]
+fn a_same_length_rewrite_with_the_mtime_restored_is_summarised_again() {
+    use crate::trust::test_support::{backdate, set_mtime};
+    let krate = crate_with(&[("lib.rs", "mod jobs;"), ("jobs.rs", TICK)]);
+    let jobs = krate.path().join("src").join("jobs.rs");
+    let rewritten = TICK.replace("1 * * * * *", "5 * * * * *");
+    let expect = |expr: &str| vec![("jobs".to_owned(), "tick".to_owned(), expr.to_owned())];
+    crate::trust::test_support::make_racy(&jobs);
+    assert_eq!(expand(&krate, None), (expect("1 * * * * *"), 2));
+
+    // Inside the racy window: the stat reads as before, the content does not.
+    let modified = fs::metadata(&jobs).unwrap().modified().unwrap();
+    fs::write(&jobs, &rewritten).unwrap();
+    set_mtime(&jobs, modified);
+    assert_eq!(expand(&krate, None), (expect("5 * * * * *"), 1));
+
+    // Aged files are trusted by their metadata: nothing is parsed, and a
+    // touch (another mtime, the same content) parses nothing either.
+    backdate(&jobs);
+    backdate(&krate.path().join("src").join("lib.rs"));
+    assert_eq!(expand(&krate, None).1, 0);
+    let aged = fs::metadata(&jobs).unwrap().modified().unwrap();
+    set_mtime(&jobs, aged - std::time::Duration::from_secs(60));
+    assert_eq!(expand(&krate, None), (expect("5 * * * * *"), 0));
+
+    // Outside the window, the mtime restored: seen through the change time.
+    let touched = fs::metadata(&jobs).unwrap().modified().unwrap();
+    fs::write(&jobs, TICK).unwrap();
+    set_mtime(&jobs, touched);
+    let (found, parsed) = expand(&krate, None);
+    assert_eq!(found == expect("1 * * * * *"), cfg!(unix), "{found:?}");
+    assert_eq!(parsed, u64::from(cfg!(unix)));
+    // Opt-in content verification sees it on every platform.
+    let content = || {
+        let jobs = krate.path().join("src");
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
+                summary(&discover_cron_jobs(&[], Some(&jobs), Some(&jobs.join("lib.rs"))).unwrap())
+            });
+            run.join().unwrap()
+        })
+    };
+    assert_eq!(content(), expect("1 * * * * *"));
+    assert_eq!(content(), expect("1 * * * * *"), "and keeps verifying");
+}

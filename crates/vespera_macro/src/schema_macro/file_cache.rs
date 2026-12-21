@@ -29,6 +29,31 @@
 //!
 //! Across epochs the full mtime check still runs, preserving the existing
 //! invalidation semantics (important for rust-analyzer's long-lived server).
+//!
+//! ## Which host keeps what
+//!
+//! Everything here is `thread_local!`, so what survives from one expansion to
+//! the next depends on whether the host expands on the same thread:
+//!
+//! * **rustc** expands every macro of a crate on one thread of one process:
+//!   the caches live for the whole compilation, and the sources cannot change
+//!   meanwhile ([`sources_stable`]), so nothing is revalidated or swept.
+//! * **rust-analyzer's proc-macro server** is one long-lived process, but it
+//!   runs EACH expansion on a fresh thread (`proc-macro-srv`,
+//!   `ProcMacroSrv::expand`: `thread::scope` + `Builder::spawn_scoped`, "so
+//!   that thread locals allocation don't accumulate"; checked against
+//!   rust-lang/rust-analyzer master of 2026-11-23). Every thread-local cache
+//!   of this crate therefore starts empty for each expansion there: an edit
+//!   is always seen, nothing accumulates, and the cross-epoch reuse, the
+//!   per-epoch revalidation and the sweep (`sweep`) neither help nor cost
+//!   anything. What does persist in that
+//!   process is `static` state only: the `Shared` tables (bounded,
+//!   revalidated per use), the process-wide profile counters and
+//!   `macro_storage`'s storages (which is why those are filtered against the
+//!   source on every use).
+//! * A host that did reuse one thread across expansions (none known today)
+//!   is what the epoch revalidation and the sweep are for; they are kept, and
+//!   tested, so such a host would be correct and bounded too.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, hash_map::DefaultHasher};

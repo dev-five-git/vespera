@@ -193,7 +193,10 @@ mod tests {
         let path = temp.path().join("a.rs");
         std::fs::write(&path, "abc").unwrap();
         let of = || FileFingerprint::of(&std::fs::metadata(&path).unwrap()).unwrap();
-        assert!(of().racy(SystemTime::now()));
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(of().racy(modified), "read in the tick it was written in");
+        assert!(of().racy(modified + std::time::Duration::from_secs(1)));
+        assert!(!of().racy(modified + std::time::Duration::from_secs(3)));
         crate::trust::test_support::backdate(&path);
         assert!(!of().racy(SystemTime::now()));
         assert_ne!(FileFingerprint::stale_for_test(3), of());

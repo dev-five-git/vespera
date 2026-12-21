@@ -73,9 +73,12 @@ Where the macro keeps work between invocations (approximate line counts):
 
 | File | Lines | Role |
 |------|-------|------|
-| `schema_macro/file_cache.rs` | ~940 | Content + mtime/len fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes) |
-| `schema_macro/file_cache/derived.rs` | ~580 | `derived` (plain data per content version), `derived_cutoff` (early cut-off), `canonicalize_cached` + `with_canonical_log`, fallback forcing |
-| `schema_macro/file_cache/tracked.rs` | ~490 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, `PlainDep` (the `Send` form of file / listing inputs) |
+| `trust.rs` | ~190 | When metadata may stand in for content: `racy` (git's racy-timestamp rule, 2 s), `change_stamp` (Unix ctime + inode), `verify_content` (`VESPERA_CACHE_VERIFY=content`), `content_hash` |
+| `schema_macro/file_cache.rs` | ~900 | Content + fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes), `read_floor`; module docs say which host keeps what (rust-analyzer expands each macro on a fresh thread: thread-locals start empty there) |
+| `schema_macro/file_cache/fingerprint.rs` | ~190 | `FileFingerprint` (mtime, length, change stamp, is-file; a directory has one fingerprint), its `Parts` for records, `is_file` / `content_hash` (tracked probes) |
+| `schema_macro/file_cache/derived.rs` | ~590 | `derived` (plain data per content version), `derived_cutoff` (early cut-off), `canonicalize_cached` (the answer is a tracked input), fallback forcing (`Forced` also pins the thread's call-site file) |
+| `schema_macro/crate_layout/call_site.rs` | ~100 | `call_site_file` and its pin: captured before proc-macro2's fallback is forced and installed on parallel workers, so `crate::` paths resolve in the invoking target's layout everywhere |
+| `schema_macro/file_cache/tracked.rs` | ~540 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, canonical answers, `PlainDep` (the `Send` form of file / listing / canonical inputs) |
 | `schema_macro/file_cache/shared.rs` | ~150 | `Shared`: tracked values shared across threads (module scopes, declared modules), revalidated by fingerprint on the reading thread |
 | `schema_macro/file_cache/facets.rs` | ~80 | One fallback parse per file content serves `FileLines` (module_scope), `FnIndex` (cron_impl) and `GatedItems` (collector::test_scope) |
 | `schema_macro/file_cache/share.rs` | ~190 | Snapshot of the caller's file data installed into parallel `vespera!` workers |
@@ -88,8 +91,9 @@ Where the macro keeps work between invocations (approximate line counts):
 | `parser/schema/item_memo.rs` | ~150 | One parse per stored definition per conversion |
 | `route_impl/signatures.rs` | ~280 | Stored `#[route]` signature strings per file content |
 | `openapi_generator/component_schemas/refs.rs` | ~330 | Typed reach / `$ref` walks of the document |
-| `vespera_impl/cron_discovery/{summary,summary_parse,persist}.rs` | ~300 / ~280 / ~170 | Per-file cron summaries, their partial parse, persisted to `target/vespera/cron-<crate tag>.cache` |
-| `vespera_impl/storage_verdicts.rs` | ~220 | Test-only verdicts + module table of the route-cache key, persisted to `routes-<tag>.verdicts` with every input's fingerprint |
+| `vespera_impl/cron_discovery/{summary,summary_parse,persist}.rs` | ~300 / ~290 / ~240 | Per-file cron summaries, their partial parse, persisted to `target/vespera/cron-<crate tag>.cache` (fingerprint + content hash per file; keyed by the `--cfg` set, `--test`, the crate name and the `--extern` names, not the whole argv) |
+| `vespera_impl/storage_verdicts.rs` | ~280 | Test-only verdicts + module table of the route-cache key, persisted to `routes-<tag>.verdicts` with every input's fingerprint and content hash |
+| `vespera_impl/stamps.rs` | ~210 | Recording / checking the fingerprints of files read with plain `std::fs` (route files, sidecars, `openapi.json`): `recordable_fingerprint` (unknown inside the racy window), `fingerprint_holds`, `FileStamp`, the fallback counter behind a hit's restamp |
 | `vespera_impl/tag_gc.rs` | ~240 | Deletes the build files of invocation tags unseen for 30 days |
 
 `VESPERA_PROFILE=1` prints `vespera!`'s stages and the process-wide counters
@@ -131,5 +135,12 @@ cargo insta review
 ## GOTCHAS
 
 - `CARGO_MANIFEST_DIR` is user's project, not this crate
+- Records kept across rustc processes never trust mtime + length alone
+  (`trust.rs`): a file modified within 2 s of its reader is stored with an
+  unknown fingerprint and compared by content hash, a fingerprint that changed
+  without the content restamps the record instead of recomputing it, and a hit
+  that fell back to content rewrites its record so the next one is `stat`-only.
+  Tests that want the metadata fast path date their files back
+  (`trust::test_support::backdate`).
 - Schema storage is process-global via LazyLock<Mutex<>>
 - Filesystem I/O happens at compile time (can affect IDE)

@@ -793,3 +793,80 @@ fn child_specs_are_parsed_once_and_taken_out() {
     );
     assert!(cache.catch_all_markers(&missing).is_none());
 }
+
+/// L1: two builds writing the route cache at once (the lib and test targets
+/// of one package) never leave a header of one with the metadata of the
+/// other, nor a cut file: every read is one writer's whole cache.
+#[test]
+fn concurrent_writers_never_tear_the_cache() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("vespera").join("routes.cache");
+    let scan = scanned();
+    let key = fresh_key(&scan);
+    let small = CollectedMetadata::new();
+    let mut large = CollectedMetadata::new();
+    for index in 0..500 {
+        large.routes.push(
+            serde_json::from_value(serde_json::json!({
+                "method": "get", "path": format!("/r{index}"), "function_name": "handler",
+                "module_path": "routes", "file_path": "src/routes/a.rs",
+            }))
+            .unwrap(),
+        );
+    }
+    let texts = [&small, &large].map(|metadata| serde_json::to_string(metadata).unwrap());
+    write_cache(&path, &fresh_cache(), &texts[0]);
+    std::thread::scope(|scope| {
+        for text in &texts {
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    write_cache(&path, &fresh_cache(), text);
+                }
+            });
+        }
+        for _ in 0..200 {
+            if let Some(read) = read_fresh_cache(&path, &key) {
+                assert!(matches!(read.metadata.routes.len(), 0 | 500));
+            } else {
+                // Only a file that could not be opened mid-rename is a miss.
+                let raw = std::fs::read_to_string(&path).unwrap_or_default();
+                assert!(raw.is_empty() || raw.ends_with(&texts[0]) || raw.ends_with(&texts[1]));
+            }
+        }
+    });
+}
+
+/// A hit that verified files by content re-records the header in place: the
+/// metadata text is kept, an unchanged header writes nothing.
+#[test]
+fn a_restamped_header_keeps_the_metadata() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("routes.cache");
+    let route = dir.path().join("users.rs");
+    std::fs::write(&route, "fn a() {}").unwrap();
+    crate::trust::test_support::backdate(&route);
+    crate::schema_macro::file_cache::bump_epoch();
+    let name = route.display().to_string();
+    let fingerprint = path_fingerprint(&route).unwrap();
+    let scan = HashMap::from([(name.clone(), fingerprint)]);
+    let mut cache = fresh_cache();
+    // Recorded while the file was racy: no fingerprint, the content hash.
+    let hash = crate::trust::file_content_hash(&route).unwrap();
+    cache.files = HashMap::from([(name.clone(), (None, hash))]);
+    write_cache(&path, &cache, "{\"routes\":[],\"structs\":[]}");
+    let key = fresh_key(&scan);
+    let read = read_fresh_cache(&path, &key).expect("verified by content");
+
+    let restamped = read.header.restamped(&scan);
+    assert_eq!(restamped.files[&name], (Some(fingerprint), hash), "aged: trusted");
+    assert_eq!(restamped.restamped(&scan).files, restamped.files, "kept as recorded");
+    // A file that left the scan keeps its hash and loses its fingerprint.
+    assert_eq!(restamped.restamped(&HashMap::new()).files[&name], (None, hash));
+
+    read.text.rewrite(&path, &read.header, &read.header);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("[null,"), "unchanged: not written");
+    read.text.rewrite(&path, &read.header, &restamped);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("[null,"), "{text}");
+    assert!(text.ends_with("\n{\"routes\":[],\"structs\":[]}"), "{text}");
+}

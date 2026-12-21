@@ -137,6 +137,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let path = temp.path().join("users.rs");
         std::fs::write(&path, "fn a() {}").unwrap();
+        crate::trust::test_support::make_racy(&path);
         file_cache::bump_epoch();
         let _ = take_fallbacks();
         assert_eq!(recordable_fingerprint(&path), None, "just written: racy");

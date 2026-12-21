@@ -234,6 +234,7 @@ fn a_same_length_rewrite_inside_the_racy_window_recomputes() {
         "CARGO_MANIFEST_DIR",
         krate.folder.parent().unwrap().parent().unwrap(),
     );
+    crate::trust::test_support::make_racy(&krate.users);
     let computed = krate.verdicts();
     assert_eq!(users_stamp(&krate).0, None, "racy: no trusted fingerprint");
     krate.plant("value", 42.into());
