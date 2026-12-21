@@ -179,6 +179,8 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         /** The submitted task (set before it is published to the pool). */
         private volatile Runnable task;
         private volatile RejectedExecutionException rejection;
+        /** An {@link Error} the running task caught to end its stream; rethrown when it returns (pool thread only). */
+        private Error fatal;
 
         /** Whether the pool refused the task (closed, or dropped it unrun): its slot is already free. */
         boolean wasRejected() {
@@ -191,6 +193,17 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             if (refused != null) {
                 throw refused;
             }
+        }
+
+        /**
+         * Called by the running task (on its pool thread) for an {@link Error}
+         * it had to catch so its stream could be terminated: the pool rethrows
+         * it as soon as the task returns, so the thread sees the Error exactly
+         * as if the task had let it through (reported to the thread's uncaught
+         * exception handler; the slot is freed first).
+         */
+        void rethrowAfterRun(Error error) {
+            fatal = error;
         }
 
         /** This stream's executor (itself): runs the (single) task on the pool; later tasks are ignored. */
@@ -259,6 +272,11 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
                 task.run();
             } finally {
                 release();
+            }
+            Error rethrown = fatal;
+            if (rethrown != null) {
+                fatal = null;
+                throw rethrown;
             }
         }
 

@@ -387,6 +387,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         int bodyOff = 4 + headerLen;
         int bodyLen = wire.length - bodyOff;
         if (cap > 0 && bodyLen > cap) {
+            // Rust answered in full and the answer is dropped here: the handler ran (the WARN
+            // line says so for an unsafe method, like a wire flagged handler_ran).
+            px.handlerRan = true;
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
                     "buffered response body exceeds vespera.bridge.max-buffered-response-bytes="
                             + cap + " (actual " + bodyLen + " bytes)");
@@ -457,6 +460,15 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 gate.finish();
             } catch (IOException failure) {
                 throw new StreamAbort(failure);
+            } catch (Error fatal) {
+                // outputStreamPublisher only catches Exception: an Error (Netty's
+                // OutOfDirectMemoryError from a body write, ...) would leave this thread
+                // with the subscriber never terminated — the exchange would hang and no
+                // observer would run. The unchecked wrapper terminates the body (fail()
+                // answers 500 or aborts the connection); the Error itself is rethrown on
+                // this streaming thread once the publisher has signalled it.
+                slot.rethrowAfterRun(fatal);
+                throw new StreamFatal(fatal);
             }
         }, response.bufferFactory(), slot, PUBLISHER_BUFFER_BYTES);
         // Marks the body as delivered before any later failure reaches fail(): a buffer that
@@ -507,11 +519,31 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     }
 
     /**
+     * A {@link Error} ended the streamed body (thrown by the native dispatch, the
+     * header callback or a body write). Unchecked so that
+     * {@code outputStreamPublisher}, which only catches {@link Exception},
+     * terminates its subscriber; unwrapped again by {@link #fail}.
+     */
+    static final class StreamFatal extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        StreamFatal(Error cause) {
+            super(cause.toString(), cause, false, false);
+        }
+
+        @Override
+        public synchronized Error getCause() {
+            return (Error) super.getCause();
+        }
+    }
+
+    /**
      * Handle a failed request. While the response is uncommitted it becomes a
      * {@link ProxyErrors}-shaped response ({@link ResponseStatusException} →
      * its status, a post-header stream abort → {@code 500}
      * {@link ProxyErrors#RUST_PANIC} / {@link ProxyErrors#STREAM_ABORTED},
-     * anything else → {@code 500}), with an applied Rust header discarded
+     * anything else — a {@link StreamFatal} {@link Error} included — →
+     * {@code 500}), with an applied Rust header discarded
      * first (its status and headers never reach the client). Once committed
      * the error propagates, so the server aborts the connection: the client
      * sees a truncated transfer, never a cleanly completed short body. A
@@ -525,7 +557,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             out.markPanicked();
         }
         // The one WARN line of this request carries the cause.
-        Throwable cause = aborted != null ? aborted : failure;
+        Throwable cause = aborted != null ? aborted
+                : failure instanceof StreamFatal fatal ? fatal.getCause() : failure;
         if (out.response.isCommitted() || out.bodyEmitted()) {
             px.complete(out.status(), out.panicked(), cause);
             return Mono.error(cause);
@@ -545,8 +578,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         }
         // Reported whether the error body was written or the write failed (the client is
         // gone): the failure still reaches the observers and the one WARN line.
-        return out.writeError(status, message)
-                .doFinally(signal -> px.complete(status, out.panicked(), cause));
+        Mono<Void> written;
+        try {
+            written = out.writeError(status, message);
+        } catch (RuntimeException | Error unwritable) {
+            // The error body could not even be built (the failure that ended the request may
+            // still hold: no memory): report the outcome, never leave the exchange unreported.
+            px.complete(status, out.panicked(), cause);
+            return Mono.error(cause);
+        }
+        return written.doFinally(signal -> px.complete(status, out.panicked(), cause));
     }
 
     /** 503 for a missing native symbol; the error is the cause of the request's one WARN line. */
