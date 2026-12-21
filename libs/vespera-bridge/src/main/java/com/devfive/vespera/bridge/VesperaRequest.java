@@ -47,7 +47,8 @@ public final class VesperaRequest {
     private final VesperaClient.Transport transport;
     private final String method;
     private final String path;
-    private final StringBuilder query = new StringBuilder();
+    /** The encoded query, made by the first query part (most requests carry none); {@code null} = none. */
+    private @Nullable StringBuilder query;
     /**
      * Headers in insertion order (lower-case names, one joined value each):
      * two parallel arrays, allocated on the first header, instead of a
@@ -83,7 +84,9 @@ public final class VesperaRequest {
         int q = path.indexOf('?');
         if (q >= 0) {
             this.path = path.substring(0, q);
-            query.append(path, q + 1, path.length());
+            if (q + 1 < path.length()) {
+                query = new StringBuilder(path.length() - q + 15).append(path, q + 1, path.length());
+            }
         } else {
             this.path = path;
         }
@@ -107,10 +110,10 @@ public final class VesperaRequest {
      */
     public VesperaRequest query(String name, @Nullable Object value) {
         Objects.requireNonNull(name, "name");
-        appendQuerySeparator();
-        VesperaClient.percentEncodeTo(query, name);
+        StringBuilder q = nextQueryPart();
+        VesperaClient.percentEncodeTo(q, name);
         if (value != null) {
-            VesperaClient.percentEncodeTo(query.append('='), String.valueOf(value));
+            VesperaClient.percentEncodeTo(q.append('='), String.valueOf(value));
         }
         return this;
     }
@@ -133,16 +136,21 @@ public final class VesperaRequest {
             throw new IllegalArgumentException("query must not contain a fragment ('#'): " + encodedQuery);
         }
         if (!encodedQuery.isEmpty()) {
-            appendQuerySeparator();
-            query.append(encodedQuery);
+            nextQueryPart().append(encodedQuery);
         }
         return this;
     }
 
-    private void appendQuerySeparator() {
-        if (query.length() > 0) {
-            query.append('&');
+    /** The query builder, ready for one more part: created on the first, {@code '&'} appended after an earlier one. */
+    private StringBuilder nextQueryPart() {
+        StringBuilder q = query;
+        if (q == null) {
+            q = new StringBuilder();
+            query = q;
+        } else if (q.length() > 0) {
+            q.append('&');
         }
+        return q;
     }
 
     // ── Headers ──────────────────────────────────────────────────────
@@ -277,7 +285,8 @@ public final class VesperaRequest {
 
     /** UTF-8 text with {@code content-type: text/plain; charset=utf-8}. */
     public VesperaRequest text(String text) {
-        return body(text, "text/plain; charset=utf-8");
+        // The charset is known: no content-type parse, no charset lookup.
+        return bodyText(Objects.requireNonNull(text, "text"), "text/plain; charset=utf-8");
     }
 
     /**
@@ -314,6 +323,10 @@ public final class VesperaRequest {
      */
     public VesperaRequest body(String text, @Nullable String contentType) {
         Objects.requireNonNull(text, "text");
+        if (VesperaResponse.declaresUtf8OrNoCharset(contentType)) {
+            // No charset parameter, or "utf-8" itself: nothing to look up (no substring either).
+            return bodyText(text, contentType);
+        }
         String declared = VesperaResponse.charsetParameter(contentType);
         java.nio.charset.Charset charset = StandardCharsets.UTF_8;
         if (declared != null) {
@@ -570,10 +583,9 @@ public final class VesperaRequest {
             view.textLength = -1;
             byte[] wire = VesperaWireCodec.encodeRequest(
                     appName, method, path, queryOrNull(), view, text.length(), view);
-            if (view.asciiVerified) {
-                return wire;
-            }
-            // Latin-1 but not ASCII: that wire is discarded and the exact encoding follows.
+            // Latin-1 but not ASCII: the header just built and the bytes just copied are
+            // reused (no second header, no char-by-char pass over the text).
+            return view.asciiVerified ? wire : VesperaClient.latin1BodyToUtf8(wire, wire.length - text.length());
         }
         long length = VesperaClient.utf8Length(text);
         if (length > VesperaWireCodec.MAX_WIRE_LENGTH) {
@@ -587,7 +599,8 @@ public final class VesperaRequest {
 
     private @Nullable CharSequence queryOrNull() {
         // The codec escapes the builder's chars directly: no copy per encode.
-        return query.length() == 0 ? null : query;
+        StringBuilder q = query;
+        return q == null || q.length() == 0 ? null : q;
     }
 
     private WireView wireView() {
@@ -733,7 +746,7 @@ public final class VesperaRequest {
 
     /** Encoded query string ({@code ""} when none). */
     public String queryString() {
-        return query.toString();
+        return query == null ? "" : query.toString();
     }
 
     /** Target app name, or {@code null} for the default app. */

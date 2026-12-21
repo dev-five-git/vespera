@@ -224,6 +224,19 @@ public final class VesperaResponse {
         }
     }
 
+    /**
+     * Whether {@code contentType} names no charset at all, or exactly {@code utf-8} (any
+     * case): the two cases a UTF-8 body needs no charset lookup for (and no substring).
+     */
+    static boolean declaresUtf8OrNoCharset(@Nullable String contentType) {
+        long range = charsetRange(contentType);
+        if (range < 0) {
+            return true;
+        }
+        int start = (int) (range >>> 32);
+        return (int) range - start == 5 && contentType.regionMatches(true, start, "utf-8", 0, 5);
+    }
+
     /** The raw (unquoted) {@code charset=} parameter of a media type, or {@code null} when absent. */
     @Nullable
     static String charsetParameter(@Nullable String contentType) {
