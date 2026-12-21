@@ -9,8 +9,7 @@ use crate::trust::test_support::backdate;
 /// Switching between files does not parse either again; an edited file is
 /// parsed again; the least recently used file makes room for a new one.
 ///
-/// The files are dated back: a file written inside the racy window is never
-/// kept (its fingerprint may hide a rewrite), which is not what this checks.
+/// The files are dated back, so the content cache trusts their metadata.
 #[test]
 fn keeps_the_last_few_files() {
     let temp = tempfile::TempDir::new().unwrap();
@@ -56,19 +55,65 @@ fn keeps_the_last_few_files() {
     assert!(memoized_collector(None).declarations.is_none());
 }
 
-/// A file written inside the racy window of its read is not kept: a rewrite
-/// within the same timestamp tick could keep its fingerprint, so each ask reads
-/// it again. Once it is old enough its bindings are kept again.
+/// A file written inside the racy window of its read (saved a moment before
+/// the build) is parsed once, not on every ask: its bindings are kept while the
+/// content cache hands out the same text. A rewrite within the same timestamp
+/// tick keeps the fingerprint, not the text: the next invocation reads the
+/// file again and its bindings are parsed anew.
 #[test]
-fn a_racy_file_is_read_again_until_it_is_old_enough() {
+fn a_racy_file_is_parsed_once_per_content() {
     let temp = tempfile::TempDir::new().unwrap();
     let path = temp.path().join("racy.rs");
     std::fs::write(&path, "pub struct Racy;").unwrap();
+    crate::trust::test_support::make_racy(&path);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
     bump_epoch();
     let first = memoized_collector(Some(&path));
-    assert!(!Rc::ptr_eq(&first, &memoized_collector(Some(&path))));
-    backdate(&path);
+    assert!(Rc::ptr_eq(&first, &memoized_collector(Some(&path))));
     bump_epoch();
-    let kept = memoized_collector(Some(&path));
-    assert!(Rc::ptr_eq(&kept, &memoized_collector(Some(&path))));
+    assert!(
+        Rc::ptr_eq(&first, &memoized_collector(Some(&path))),
+        "unchanged text: kept across invocations"
+    );
+
+    // The same length, the mtime restored: only the text tells.
+    std::fs::write(&path, "pub struct Edit;").unwrap();
+    crate::trust::test_support::set_mtime(&path, modified);
+    bump_epoch();
+    let edited = memoized_collector(Some(&path));
+    assert!(!Rc::ptr_eq(&first, &edited));
+    assert!(Rc::ptr_eq(&edited, &memoized_collector(Some(&path))));
+
+    // A file that cannot be read has no bindings, and that answer is kept.
+    let gone = temp.path().join("gone.rs");
+    let none = memoized_collector(Some(&gone));
+    assert!(none.declarations.is_none());
+    assert!(Rc::ptr_eq(&none, &memoized_collector(Some(&gone))));
+    std::fs::write(&gone, "pub struct Now;").unwrap();
+    bump_epoch();
+    assert!(memoized_collector(Some(&gone)).declarations.is_some());
+}
+
+/// The call-site aliases are built once per macro invocation and file.
+#[test]
+fn call_site_aliases_are_built_once_per_invocation() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("lib.rs");
+    std::fs::write(&path, "use vespera::serde_json as sj;").unwrap();
+    backdate(&path);
+    let _site = crate::schema_macro::crate_layout::test_call_site::set(path.clone());
+    bump_epoch();
+    let first = super::collector_memo::call_site_file_aliases();
+    assert_eq!(
+        &*first,
+        [("sj".to_string(), "vespera::serde_json".to_string())]
+    );
+    assert!(Rc::ptr_eq(
+        &first,
+        &super::collector_memo::call_site_file_aliases()
+    ));
+    bump_epoch();
+    let next = super::collector_memo::call_site_file_aliases();
+    assert!(!Rc::ptr_eq(&first, &next), "a new invocation asks again");
+    assert_eq!(first, next);
 }

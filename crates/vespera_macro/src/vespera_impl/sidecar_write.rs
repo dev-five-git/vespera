@@ -31,14 +31,17 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// The temp file of an atomic write: its name, creation and rename.
+mod temp;
+use temp::install;
+#[cfg(test)]
+use temp::{create_temp, process_token, rename_over, rename_retrying};
 
 /// How long a superseded content-addressed file is kept for a parallel
 /// compilation that may still `include_str!` it.
@@ -81,91 +84,6 @@ pub(super) fn replace_record(path: &Path, content: impl AsRef<[u8]>) -> io::Resu
 fn file_name_of(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-}
-
-/// How many fresh names [`create_temp`] tries when one is already taken.
-const TEMP_ATTEMPTS: u32 = 8;
-
-/// Renames [`rename_over`] makes before giving up: a reader that holds the
-/// target open (Windows std opens without `FILE_SHARE_DELETE`) fails a rename
-/// only for that moment.
-const RENAME_ATTEMPTS: u32 = 5;
-
-/// A per-process token in every temp file name, computed once: the process id
-/// alone repeats across containers or hosts sharing one target volume, so two
-/// rustc processes with the same pid could otherwise pick the same name. The
-/// std hasher's random keys and the clock make it differ per process.
-fn process_token() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    static TOKEN: OnceLock<u64> = OnceLock::new();
-    *TOKEN.get_or_init(|| {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u32(std::process::id());
-        hasher.write_u128(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        );
-        hasher.finish()
-    })
-}
-
-/// Create a new temp file beside `path` (`.<file_name>.<pid>-<token>-<n>.tmp`,
-/// see [`is_pid_and_counter`]), exclusively: a name another writer holds is
-/// never truncated, the next one is tried.
-fn create_temp(path: &Path, file_name: &str) -> io::Result<(PathBuf, std::fs::File)> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let token = process_token();
-    let mut last = None;
-    for _ in 0..TEMP_ATTEMPTS {
-        let temp = path.with_file_name(format!(
-            ".{file_name}.{}-{token:016x}-{}.tmp",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(file) => return Ok((temp, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = Some(err),
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last.unwrap_or_else(|| io::Error::other("no free temp file name")))
-}
-
-/// `rename(from, to)`, retried briefly: another process may hold `to` open for
-/// a moment (see [`RENAME_ATTEMPTS`]). The last failure is returned, so a
-/// target that is really not replaceable still fails the write.
-fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
-    let mut attempt = 1;
-    loop {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err) if attempt >= RENAME_ATTEMPTS => return Err(err),
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
-                attempt += 1;
-            }
-        }
-    }
-}
-
-/// Write `content` to a unique temp file beside `path` and rename it over
-/// `path`; the temp file never outlives a failure.
-fn install(path: &Path, content: &[u8], file_name: &str) -> io::Result<()> {
-    let (temp, mut file) = create_temp(path, file_name)?;
-    // A partial write (disk full, permissions) must not leave the temp file.
-    let written = file.write_all(content);
-    drop(file);
-    let installed = written.and_then(|()| rename_over(&temp, path));
-    if installed.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    installed
 }
 
 fn write_atomic_swept(path: &Path, content: &[u8], sweep: bool) -> io::Result<()> {

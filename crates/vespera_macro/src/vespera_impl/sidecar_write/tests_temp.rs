@@ -55,6 +55,30 @@ fn a_rename_that_keeps_failing_is_reported() {
     assert!(to.join("inner").exists());
 }
 
+/// A failure that can pass is retried for every attempt, then reported; one
+/// that cannot is reported at once, without the waits (100 ms in all).
+#[test]
+fn only_a_failure_that_can_pass_is_retried() {
+    let temp = TempDir::new().unwrap();
+    let from = temp.path().join("from");
+    let to = temp.path().join("to");
+    fs::write(&from, "x").unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(to.join("inner"), "").unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(rename_retrying(&from, &to, |_| true).is_err());
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "every attempt was made"
+    );
+
+    let started = std::time::Instant::now();
+    assert!(rename_retrying(&from, &to, |_| false).is_err());
+    assert!(started.elapsed() < Duration::from_millis(100), "no wait");
+    assert!(from.exists() && to.join("inner").exists());
+}
+
 /// The sweep of a target runs once per process: the second call on the same
 /// target is refused, another target is not.
 #[test]

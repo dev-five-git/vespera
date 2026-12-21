@@ -14,7 +14,9 @@ use syn::visit_mut::{self, VisitMut};
 
 use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
-use crate::schema_macro::{file_cache, is_crate_local_root};
+#[cfg(test)]
+use crate::schema_macro::file_cache;
+use crate::schema_macro::is_crate_local_root;
 use use_tree::{chain, crate_rooted, derives_schema, flatten_use_tree, module_of};
 
 /// The derived item the call-site file is read for: its name and, when the
@@ -192,15 +194,15 @@ pub fn call_site_path(path: &syn::Path) -> Cow<'_, syn::Path> {
 /// worker's own `Span::call_site()` is a fallback span with no file (reading
 /// it there gave an empty alias set, so an aliased return type resolved
 /// differently by core count).
-fn call_site_aliases() -> Vec<(String, String)> {
+fn call_site_aliases() -> Rc<[(String, String)]> {
     #[cfg(test)]
     {
         if let Some(aliases) = TEST_CALL_SITE_ALIASES.with(|set| set.borrow().clone()) {
-            return aliases;
+            return aliases.into();
         }
     }
-    let file = crate::schema_macro::crate_layout::call_site_file();
-    memoized_collector(file.as_deref()).crate_aliases(None)
+    // Built once per macro invocation, not once per type path converted.
+    collector_memo::call_site_file_aliases()
 }
 
 #[cfg(test)]
@@ -227,7 +229,7 @@ pub fn with_test_call_site_aliases<T>(
 /// is read only outside a stored item.
 fn call_site_path_with(
     path: &syn::Path,
-    aliases: impl FnOnce() -> Vec<(String, String)>,
+    aliases: impl FnOnce() -> Rc<[(String, String)]>,
 ) -> Cow<'_, syn::Path> {
     // The text of a stored derive item was resolved in its own module when it
     // derived (`resolve_file_aliases`), wherever the `vespera!` call sits, so no
@@ -512,86 +514,6 @@ fn call_site_crate_aliases(site: Option<&DeriveSite>) -> Vec<(String, String)> {
     let collector = memoized_collector(file.as_deref());
     let scopes = site.and_then(|site| collector.scopes_of(site));
     collector.crate_aliases(scopes.as_deref())
-}
-
-/// One memo entry: a file, its fingerprint (as the file cache keys its own
-/// entries) and its parsed bindings.
-type CollectorEntry = (
-    PathBuf,
-    Option<file_cache::FileFingerprint>,
-    Rc<UseCollector>,
-);
-
-/// How many files' bindings the memo keeps (the most recently used last).
-const COLLECTOR_MEMO_FILES: usize = 8;
-
-thread_local! {
-    /// The bindings of the last few files asked about, each with its path and
-    /// fingerprint: the conversion asks for the aliases on every multi-segment
-    /// path, and a long-lived proc-macro server may see a file edited. More
-    /// than one file is kept: rustc does not expand a file's derives in one
-    /// run (an unresolved one is retried after other files'), and with a
-    /// single entry each switch back cost another fallback parse of the file.
-    static COLLECTOR_MEMO: RefCell<Vec<CollectorEntry>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The bindings of the file at `path`, read once per path and file fingerprint
-/// (`None`: no file is known). The fingerprint is the file cache's own, so an
-/// edit that keeps the mtime on a coarse-timestamp filesystem and changes the
-/// length is seen (R80-MR4-L1). At most [`COLLECTOR_MEMO_FILES`] files are
-/// kept, the least recently used one making room.
-fn memoized_collector(path: Option<&Path>) -> Rc<UseCollector> {
-    let Some(path) = path else {
-        return Rc::default();
-    };
-    let fingerprint = file_cache::get_file_fingerprint(path);
-    COLLECTOR_MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        // The usual case: the file asked about last.
-        if let Some((cached, cached_fingerprint, collector)) = memo.last()
-            && cached == path
-            && *cached_fingerprint == fingerprint
-        {
-            return Rc::clone(collector);
-        }
-        // A racy fingerprint (the file was modified inside the racy window of
-        // this read, `trust::racy`) can keep its mtime and length through a
-        // rewrite within the same timestamp tick, so its bindings are never
-        // kept: they are read again on every ask, as the content cache does.
-        if fingerprint.is_some_and(|fp| fp.racy(file_cache::read_floor())) {
-            return Rc::new(collector_at(path));
-        }
-        let kept = memo.iter().position(|(cached, _, _)| cached == path);
-        // Taken out either way: put back as the most recent, or replaced.
-        let current = kept
-            .map(|index| memo.remove(index))
-            .filter(|(_, cached, _)| *cached == fingerprint);
-        let entry = current
-            .unwrap_or_else(|| (path.to_path_buf(), fingerprint, Rc::new(collector_at(path))));
-        let collector = Rc::clone(&entry.2);
-        if memo.len() >= COLLECTOR_MEMO_FILES {
-            memo.remove(0);
-        }
-        memo.push(entry);
-        collector
-    })
-}
-
-/// The bindings of the file at `path` (empty when it cannot be read). Parsed with
-/// the fallback forced, so each item's name carries its real position.
-fn collector_at(path: &Path) -> UseCollector {
-    let mut collector = UseCollector::default();
-    if let Some(content) = file_cache::get_file_content(path) {
-        let text = content.as_str();
-        file_cache::with_fallback_parse(text.strip_prefix('\u{feff}').unwrap_or(text), |file| {
-            collector.visit_file(file);
-            // The same parse indexes the file's enum / struct declarations (`serde_repr`).
-            collector.declarations = Some(Rc::new(
-                crate::schema_impl::serde_repr::declarations_of(file),
-            ));
-        });
-    }
-    collector
 }
 
 /// The enum / struct declarations of the file at `path` (see
@@ -941,9 +863,13 @@ impl UseCollector {
 }
 
 mod bare_map;
+mod collector_memo;
 mod inherited;
 mod scoped;
 mod use_tree;
+use collector_memo::memoized_collector;
+#[cfg(test)]
+use collector_memo::{COLLECTOR_MEMO, COLLECTOR_MEMO_FILES, collector_at};
 use inherited::ScopeMemo;
 #[cfg(test)]
 pub(super) use inherited::inherited_names_of;

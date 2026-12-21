@@ -29,8 +29,8 @@
 //!
 //! A construct that `regex` reads with a different meaning than ECMA-262 is
 //! rejected, not compiled: [`ecma_incompatibility`] gives the reason, and
-//! [`build`] fails with it. Rejected: `\x{..}` / `\u{..}` / `\U....`, `\a`,
-//! `\v`, `\pL` without braces, `\p{^..}`, `\A` / `\z`, `\b{..}` / `\<` / `\>`,
+//! [`build`] fails with it. Rejected: `\x{..}` / `\U....`, `\a`, `\pL` without
+//! braces, `\p{^..}`, `\A` / `\z`, `\b{..}` / `\<` / `\>`,
 //! `(?P<..>)`, POSIX `[:alpha:]` classes, a class nested in a class,
 //! `&&` / `--` / `~~` class operations, the `(?s)`, `(?U)`, `(?x)` and `(?R)`
 //! flags, and multi-line `^` / `$` (`(?m)`, whose `regex` meaning stops at
@@ -46,6 +46,8 @@
 //!   Kelvin sign (U+212A), as it does in ECMA-262 only with the `u` flag;
 //! * `\p{..}` is accepted with its `regex` names (ECMA-262 reads it only in
 //!   `u` mode, where a script name needs `Script=`);
+//! * `\u{..}` is accepted as the code point it names in both (ECMA-262 reads it
+//!   so in `u` mode, the mode JSON Schema asks a `pattern` to be read in);
 //! * look-around and back-references, which ECMA-262 has, are rejected at
 //!   compile time by the macro;
 //! * a pattern that turns Unicode off itself and still uses `\s`

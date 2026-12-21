@@ -87,14 +87,14 @@ pub fn ecma_pattern(pattern: &str) -> Cow<'_, str> {
 ///
 /// [`build`] rejects such a pattern, so the derive macro (which compiles it at
 /// expansion) and the runtime validator refuse it with this reason. Rejected:
-/// the `regex`-only spellings `\x{..}` / `\u{..}` / `\U....`, `\a`, `\v`, `\pL`
+/// the `regex`-only spellings `\x{..}` / `\U....`, `\a`, `\pL`
 /// (no braces), `\p{^..}`, `\A` / `\z`, `\b{..}` / `\<` / `\>`, `(?P<..>)`,
 /// POSIX `[:alpha:]` classes, nested classes and class set operations
 /// (`&&`, `--`, `~~`), the `(?s)` / `(?U)` / `(?x)` / `(?R)` flags, and
 /// multi-line `^` / `$` (`(?m)`). Accepted with the same meaning in both: `\-`
 /// and the other identity escapes, `(?i)` (Unicode case folding is the one
-/// documented difference), `(?-u)`, `(?-s)`, `\p{..}` (ECMA-262 `u` mode),
-/// `\xHH` and `\uHHHH`.
+/// documented difference), `(?-u)`, `(?-s)`, `\p{..}` and `\u{..}` (ECMA-262 `u`
+/// mode, which a JSON Schema `pattern` is read in), `\v`, `\xHH` and `\uHHHH`.
 #[must_use]
 pub fn ecma_incompatibility(pattern: &str) -> Option<&'static str> {
     incompatibility(pattern, &parse(pattern)?)
@@ -209,11 +209,16 @@ impl<'p> Incompatible<'p> {
 /// ECMA-262 (`None` for the escapes both read alike).
 fn literal_reason(literal: &ast::Literal) -> Option<&'static str> {
     match literal.kind {
-        LiteralKind::HexBrace(_) => Some(
-            "`\\x{..}` and `\\u{..}` are code points in `regex`, but an identity escape \
-             followed by a quantifier in ECMA-262",
+        // `\u{..}` is a code point in both: ECMA-262 reads it so in `u` mode, the
+        // mode a JSON Schema `pattern` is meant in (and the only spelling of a
+        // code point past U+FFFF there), as it reads `\p{..}`.
+        LiteralKind::HexBrace(HexLiteralKind::UnicodeShort) => None,
+        LiteralKind::HexBrace(HexLiteralKind::X) => Some(
+            "`\\x{..}` is a code point in `regex`, but an identity escape followed by a \
+             quantifier in ECMA-262 (write `\\u{..}`)",
         ),
-        LiteralKind::HexFixed(HexLiteralKind::UnicodeLong) => {
+        LiteralKind::HexBrace(HexLiteralKind::UnicodeLong)
+        | LiteralKind::HexFixed(HexLiteralKind::UnicodeLong) => {
             Some("`\\UHHHHHHHH` is a code point in `regex`; ECMA-262 has no `\\U` escape")
         }
         LiteralKind::Special(SpecialLiteralKind::Bell) => {
@@ -396,7 +401,9 @@ pub const AGREEMENT_CASES: &[(&str, bool)] = &[
     // `ecma_incompatibility`).
     (r"^[[:alpha:]]+$", false),
     (r"^\x{41}$", false),
-    (r"^\u{41}$", false),
+    (r"^\u{41}$", true),
+    (r"^[\u{1F300}-\u{1FAFF}]+$", true),
+    (r"^\U{41}$", false),
     (r"^\U00000041$", false),
     (r"^\a$", false),
     (r"^\v$", true),
@@ -420,6 +427,8 @@ pub const AGREEMENT_CASES: &[(&str, bool)] = &[
     (r"[a-", false),
 ];
 
+#[cfg(test)]
+mod tests_corpus;
 #[cfg(test)]
 mod tests_oracle;
 
@@ -524,7 +533,7 @@ mod tests {
     #[rstest]
     #[case::posix_class(r"[[:alpha:]]", "POSIX")]
     #[case::hex_brace(r"\x{41}", r"`\x{..}`")]
-    #[case::unicode_brace(r"\u{41}", r"`\x{..}` and `\u{..}`")]
+    #[case::unicode_long_brace(r"\U{41}", r"`\UHHHHHHHH`")]
     #[case::unicode_long(r"\U00000041", r"`\UHHHHHHHH`")]
     #[case::bell(r"\a", "bell")]
     #[case::one_letter_property(r"\pL", r"`\pL`")]
@@ -558,6 +567,8 @@ mod tests {
     #[rstest]
     #[case::identity_escape(r"^\-\.\~$")]
     #[case::hex_and_unicode(r"^\x41\u0041$")]
+    #[case::unicode_brace(r"^\u{41}[\u{1F300}-\u{1FAFF}]$")]
+    #[case::vertical_tab(r"[^ \t\n\r\f\v]")]
     #[case::braced_property(r"^\p{L}\P{Lu}$")]
     #[case::caseless(r"(?i)^émile$")]
     #[case::unicode_off(r"(?-u)^\w$")]

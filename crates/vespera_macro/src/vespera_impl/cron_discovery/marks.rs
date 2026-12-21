@@ -9,9 +9,13 @@
 //! the content) and its content hash, the same rule as the summary cache. A
 //! warm expansion therefore stats the files and reads only those that changed.
 //!
-//! The record is keyed by its format and the macro build: the verdict is a pure
+//! The record is keyed by its format and the macro build (its version, and the
+//! source fingerprint of a macro built from a checkout): the verdict is a pure
 //! function of the file's content and the marker rule, which the macro build
-//! carries.
+//! carries. The version is part of the key because a packaged macro has no
+//! source fingerprint: a release that changed the rule would otherwise trust
+//! the "no marker" verdicts of the one before it, and skip the cron walk of a
+//! crate whose jobs only the new rule sees.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +52,7 @@ fn key() -> u64 {
     use std::hash::Hasher as _;
     let mut hasher = super::super::stable_hash::StableHasher::new();
     hasher.write_u32(FORMAT);
+    super::super::stable_hash::feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
     hasher.write_u64(super::super::cache::compute_macro_dev_fingerprint());
     hasher.finish()
 }

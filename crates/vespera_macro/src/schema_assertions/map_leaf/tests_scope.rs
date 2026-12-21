@@ -406,7 +406,7 @@ fn a_stored_item_keeps_its_text_under_the_call_site_path() {
             .map(|segment| segment.ident.to_string())
             .collect()
     };
-    let aliases = || vec![("sj".to_owned(), "vespera::serde_json".to_owned())];
+    let aliases = || vec![("sj".to_owned(), "vespera::serde_json".to_owned())].into();
     let kept = super::with_declaring_item("Stored", || super::call_site_path_with(&path, aliases));
     assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
     assert_eq!(segments(&kept), ["sj", "Map"]);

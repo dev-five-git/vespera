@@ -81,13 +81,17 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/crate_layout/call_site.rs` | ~100 | `call_site_file` and its pin: captured before proc-macro2's fallback is forced and installed on parallel workers, so `crate::` paths resolve in the invoking target's layout everywhere |
 | `schema_macro/file_cache/tracked.rs` | ~540 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, canonical answers, `PlainDep` (the `Send` form of file / listing / canonical inputs) |
 | `schema_macro/file_cache/shared.rs` | ~150 | `Shared`: tracked values shared across threads (module scopes, declared modules), revalidated by fingerprint on the reading thread |
-| `schema_macro/file_cache/facets.rs` | ~80 | One fallback parse per file content serves `FileLines` (module_scope), `FnIndex` (cron_impl) and `GatedItems` (collector::test_scope) |
+| `schema_macro/file_cache/facets.rs` | ~120 | ONE fallback parse per file content builds every facet together: `FileLines` (module_scope), `FnIndex` (cron_impl), `GatedItems` (collector::test_scope) and `AmbiguousHandlers` (route_impl). A parse per facet cost a 500-route crate twenty more parses: never split them again |
 | `schema_macro/file_cache/share.rs` | ~190 | Snapshot of the caller's file data installed into parallel `vespera!` workers |
 | `schema_macro/file_cache/profile.rs` | ~220 | `VESPERA_PROFILE` counters and per-macro expansion totals (zero cost when off) |
 | `schema_macro/file_cache/{lookups,shallow,sweep}.rs` | ~750 / ~120 / ~150 | Struct / FK lookups, body-skipping parse, bounded memory under rust-analyzer |
 | `schema_macro/module_scope.rs` | ~780 | Module tree + `ModuleScope` (imports, locals, globs, visibility, `type` aliases), shared across threads |
 | `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
 | `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
+| `collector/module_tree.rs` | ~570 | The `mod` chain of every route file: the folder's own declarers, and, only when a scanned route file is left unloaded by them, a second walk from the crate root (`crate_layout`) for `#[path]` declarations outside the folder (`crate_rooted`: the call path then starts at the crate root). Keyed by the scanned file list |
+| `collector/module_scope.rs` (`undecided_cfgs`) | ~700 | A `#[cfg]` predicate the build is known to satisfy (`cfg_eval`: an enabled feature) gates nothing: applied to module chains and handlers on BOTH collection paths, so the stored fast path and the walked slow path agree |
+| `openapi_generator/component_schemas/shared_idents.rs` | ~250 | A bare type name two documented types declare is resolved through the imports of the module that writes it (signatures, `responses`, struct fields) and rewritten to the declaration's crate path; its resolution is part of the storage-verdict key |
+| `parser/schema/type_schema/conversion/recursion.rs` | ~190 | The recursion limit and the per-conversion flatten resolution budget (starts over at depth 0, never per thread), the stops a generation reports (`openapi_generator/limits.rs` prints one warning) |
 | `parser/result_alias/{names,item_index,parse_memo}.rs` | ~280 / ~160 / ~80 | Alias-name gate (`return_type_may_name_alias`), name index of memo-held items, per-resolution parse memo |
 | `parser/schema/item_memo.rs` | ~150 | One parse per stored definition per conversion |
 | `route_impl/signatures.rs` | ~280 | Stored `#[route]` signature strings per file content |
