@@ -214,7 +214,7 @@ const KNOWN_DERIVES: [&str; 4] = [
 ];
 
 /// One enum / struct declaration of a file.
-pub(crate) struct Declaration {
+pub struct Declaration {
     is_struct: bool,
     ident: String,
     /// The ident's `(line, column)`.
@@ -234,7 +234,7 @@ fn declarations(file: &Path) -> Option<std::rc::Rc<Vec<Declaration>>> {
 /// Every enum / struct declaration of `file` (a parse with proc-macro2's fallback
 /// forced, so its spans carry real positions: compiler spans of re-parsed text all
 /// point at the call site), with its [`KNOWN_DERIVES`].
-pub(crate) fn declarations_of(file: &syn::File) -> Vec<Declaration> {
+pub fn declarations_of(file: &syn::File) -> Vec<Declaration> {
     #[derive(Default)]
     struct Finder(Vec<Declaration>);
     impl Finder {

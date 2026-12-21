@@ -960,7 +960,7 @@ fn extract_default_functions_from_file(
 
 mod default_fns;
 mod macro_items;
-pub(crate) mod serde_repr;
+pub mod serde_repr;
 mod stale;
 pub mod variants;
 

@@ -100,9 +100,12 @@ pub(super) fn scopes_inherited(
 /// the file: a file of `n` derives was walked `n` times (three times per derive).
 #[derive(Default)]
 pub(super) struct ScopeMemo {
-    inherited: RefCell<HashMap<Vec<Vec<String>>, Rc<[InheritedName]>>>,
-    unrewritten: RefCell<HashMap<Vec<Vec<String>>, Rc<HashSet<String>>>>,
+    inherited: PerScopes<Rc<[InheritedName]>>,
+    unrewritten: PerScopes<Rc<HashSet<String>>>,
 }
+
+/// One answer per derive scope chain.
+type PerScopes<T> = RefCell<HashMap<Vec<Vec<String>>, T>>;
 
 impl ScopeMemo {
     /// The inherited names of `scopes` (`compute` on the first ask).
