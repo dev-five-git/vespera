@@ -39,6 +39,48 @@ pub(in crate::parser::schema) enum FlatRead<'a> {
     Through(&'a syn::Type),
 }
 
+/// What [`FlatKinds::item_kind`] reads off a struct or enum, computed once for
+/// the whole fixpoint (the attributes do not change between its rounds).
+pub(super) struct ItemFacts<'a> {
+    pub(super) generics: &'a syn::Generics,
+    /// The types of a named struct's flattened members serde reads on input,
+    /// each its `value_type` or declared type, seen as `struct_schema::flatten`
+    /// sees it (`flattened_member`).
+    pub(super) flattened: Vec<syn::Type>,
+    pub(super) read: FlatRead<'a>,
+    pub(super) is_enum: bool,
+}
+
+/// The [`ItemFacts`] of `item`; `None` for an item that reads no keys.
+pub(super) fn item_facts(item: &syn::Item) -> Option<ItemFacts<'_>> {
+    let (generics, is_enum) = match item {
+        syn::Item::Struct(definition) => (&definition.generics, false),
+        syn::Item::Enum(definition) => (&definition.generics, true),
+        _ => return None,
+    };
+    let flattened = match item {
+        syn::Item::Struct(syn::ItemStruct {
+            fields: syn::Fields::Named(fields),
+            ..
+        }) => fields
+            .named
+            .iter()
+            .filter(|field| extract_flatten(&field.attrs) && reads_on_input(field))
+            .map(|field| {
+                let constraints = extract_schema_constraints(&field.attrs);
+                flattened_member(field, &constraints).0.clone()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(ItemFacts {
+        generics,
+        flattened,
+        read: flat_read(item),
+        is_enum,
+    })
+}
+
 /// Whether serde reads `field` on input: a field skipped there (`skip`, or
 /// `skip_deserializing`) takes no keys from the buffer, so a flattened one
 /// neither makes its struct a map nor leaves keys for a later map.

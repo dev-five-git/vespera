@@ -42,9 +42,27 @@ pub const ASYNC_OVERLOADED_MSG: &str = "too many in-flight async dispatches \
      (vespera.async.maxInFlight / VESPERA_ASYNC_MAX_IN_FLIGHT)";
 
 static ASYNC_MAX_IN_FLIGHT: OnceLock<usize> = OnceLock::new();
-/// The async in-flight counter + admission protocol (loom-checked).
+/// The async in-flight counter + admission protocol (loom-checked), alone on
+/// its cache line(s): every admit / release writes it, while the cap next to
+/// it in memory ([`ASYNC_MAX_IN_FLIGHT`], read by every admit) and other
+/// statics must not share that line.
 #[cfg(not(all(test, vespera_loom)))]
-static ASYNC_IN_FLIGHT: InFlightCap = InFlightCap::new();
+static ASYNC_IN_FLIGHT: PaddedCap = PaddedCap(InFlightCap::new());
+
+/// [`InFlightCap`] on its own 128 B (the adjacent-line prefetch pair of
+/// current x86 / Apple cores); the public type's layout is unchanged.
+#[cfg(not(all(test, vespera_loom)))]
+#[repr(align(128))]
+struct PaddedCap(InFlightCap);
+
+#[cfg(not(all(test, vespera_loom)))]
+impl std::ops::Deref for PaddedCap {
+    type Target = InFlightCap;
+
+    fn deref(&self) -> &InFlightCap {
+        &self.0
+    }
+}
 /// loom atomics are not `const`-constructible; the loom build only runs the
 /// `loom_*` models, which never touch the static.
 #[cfg(all(test, vespera_loom))]
@@ -184,6 +202,16 @@ mod tests {
         assert!(CAP.admit(0).is_some(), "0 = unlimited");
         assert_eq!(CAP.in_flight(), 0, "unlimited is not counted");
         assert_eq!(InFlightCap::default().in_flight(), 0);
+    }
+
+    #[test]
+    fn the_shared_counter_sits_on_its_own_cache_lines() {
+        assert_eq!(std::mem::align_of::<PaddedCap>(), 128);
+        assert_eq!(
+            std::mem::size_of::<InFlightCap>(),
+            std::mem::size_of::<usize>(),
+            "the public type keeps its layout"
+        );
     }
 
     #[test]

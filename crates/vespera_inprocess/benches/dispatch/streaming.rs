@@ -23,7 +23,7 @@ use super::*;
 ///   [`vespera_inprocess::DEFAULT_STREAMING_CHUNK_BYTES`] pieces
 ///   (mirrors the JNI `InputStream` reader), response drained through
 ///   `on_chunk`.  Driven by `Runtime::block_on` with no dispatch timeout,
-///   so the first two pulls run inline (`streaming/inline_pull.rs`): the
+///   so the first three pulls run inline (`streaming/inline_pull.rs`): the
 ///   `64` KiB case (one chunk + `End`) never starts the producer — it
 ///   measures the inline fast path — and only the `1024` KiB case (four
 ///   chunks) reaches the bounded mpsc channel and the `spawn_blocking`

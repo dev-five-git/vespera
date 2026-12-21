@@ -13,7 +13,7 @@
 //! one declaration claims is never registered, so the reference falls back to
 //! the bare ident instead of picking one of the declarations.
 
-use syn::ext::IdentExt;
+use super::ident_text::ident_text;
 
 /// The keys a type `ident` declared at crate-relative module path `modules`
 /// is registered under: the exact `crate::m1::..::ident` first, then every
@@ -46,7 +46,7 @@ pub fn lookup_key(path: &syn::Path) -> Option<String> {
     let mut segments: Vec<String> = path
         .segments
         .iter()
-        .map(|segment| segment.ident.unraw().to_string())
+        .map(|segment| ident_text(&segment.ident))
         .collect();
     let ident = segments.pop()?;
     let anchored = segments.first().is_some_and(|first| first == "crate");
@@ -68,7 +68,11 @@ pub fn lookup_key(path: &syn::Path) -> Option<String> {
 /// knows that key, else the bare last-segment ident. `None` for a segment-less
 /// path.
 pub fn definition_key(path: &syn::Path, registered: impl Fn(&str) -> bool) -> Option<String> {
-    let ident = path.segments.last()?.ident.unraw().to_string();
+    let ident = ident_text(&path.segments.last()?.ident);
+    // A bare ident has no module segment, so no key of its own.
+    if path.segments.len() == 1 {
+        return Some(ident);
+    }
     let scoped = lookup_key(path).filter(|key| registered(key));
     Some(scoped.unwrap_or(ident))
 }

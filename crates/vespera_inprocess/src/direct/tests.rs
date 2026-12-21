@@ -241,7 +241,9 @@ async fn an_event_stream_422_skips_the_hoist_prefetch() {
 
 #[rstest]
 #[case::delivers_prefix_and_rest(false, StreamOutcome::Complete, b"abcdef".as_slice())]
-#[case::stop_on_prefix(true, StreamOutcome::SinkStopped, b"abcd".as_slice())]
+// The read prefix arrives as the bytes written before the frame that did
+// not fit (`ab`), then that frame as is (`cd`): a stop on the first stops.
+#[case::stop_on_prefix(true, StreamOutcome::SinkStopped, b"ab".as_slice())]
 #[tokio::test]
 async fn pending_streams_prefix_then_rest(
     #[case] stop: bool,

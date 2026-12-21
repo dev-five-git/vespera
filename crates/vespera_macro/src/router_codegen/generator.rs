@@ -132,7 +132,7 @@ fn gated_route_statements(
                 Err(error) => return error,
             };
             let handler = handler_display(&route.module_path, &route.function_name);
-            if let Err(conflict) = ungated.clone().claim(&route.method, &route.path, &handler) {
+            if let Err(conflict) = ungated.check(&route.method, &route.path) {
                 let message = format!(
                     "vespera! macro: {} (`#[cfg]`-gated route)",
                     conflict.message(&route.path, &handler)

@@ -3,31 +3,36 @@
 
 use std::ops::ControlFlow;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use axum::body::Body;
 use http_body_util::BodyExt;
 
 use crate::bounded::{Deadline, Prefetched422, prefetch_422_body, timeout_wire};
-use crate::dispatch::{build_owned_request, parse_validate_resolve, prepare_owned_request};
+use crate::dispatch::{
+    build_owned_request_with, parse_validate_resolve_app_into, prepare_owned_request,
+};
 use crate::internal::{BODY_STREAM_ERROR_MSG, oneshot_and_split};
+use crate::registry::AppRouter;
+use crate::wire::WireRequestHeader;
 use crate::wire::{
-    WIRE_HEADER_RESERVE, build_wire_header_bytes, build_wire_header_bytes_hoisting, error_wire,
-    split_wire_borrowed, split_wire_request,
+    build_wire_header_bytes, build_wire_header_bytes_hoisting, error_wire, split_wire_borrowed,
+    split_wire_request,
 };
 
 mod frame_batch;
 use frame_batch::{FrameBatch, poll_frame_now};
 mod inline_pull;
-use inline_pull::InlineState;
 mod outcome;
 pub use outcome::StreamOutcome;
 mod empty_pull;
 mod producer;
 pub use producer::REQUEST_PRODUCER_JOIN_GRACE;
-use producer::{ChannelBody, RequestProducerHandle, RequestSourceCloser, join_request_producer};
+use producer::{ChannelBody, RequestSourceCloser, join_request_producer};
+mod shared;
+use shared::BidiShared;
 
 /// Outcome of one request-body pull on the bidirectional streaming
 /// path (the `pull_chunk` callback).
@@ -179,8 +184,9 @@ where
     };
 
     // Reuse the header-first tail with a capturing header sink: the header
-    // (with 422 hoisting) is produced once, and a counting chunk sink tells
-    // a pre-chunk failure (clean error response) from a truncation.
+    // (with 422 hoisting) is produced once and handed over by value, and a
+    // counting chunk sink tells a pre-chunk failure (clean error response)
+    // from a truncation.
     let mut captured: Vec<u8> = Vec::new();
     let mut delivered = false;
     let outcome = reported(
@@ -190,7 +196,7 @@ where
             metadata,
             body,
             &mut deadline,
-            &mut |h: &[u8]| captured.extend_from_slice(h),
+            &mut |h: &mut Vec<u8>| captured = std::mem::take(h),
             &mut |chunk: &[u8]| {
                 delivered = true;
                 on_chunk(chunk)
@@ -218,6 +224,12 @@ fn reported(outcome: StreamOutcome) -> StreamOutcome {
     #[cfg(feature = "tracing")]
     crate::obs::stream_outcome(outcome);
     outcome
+}
+
+/// Adapt a public `on_header(&[u8])` callback to the tail's by-value header
+/// sink (`&mut Vec<u8>`: a capturing sink takes the bytes without a copy).
+fn lend_header<H: FnMut(&[u8])>(mut on_header: H) -> impl FnMut(&mut Vec<u8>) {
+    move |header: &mut Vec<u8>| on_header(header)
 }
 
 /// Shared tail of every streaming variant ([`dispatch_streaming_with_header_async`],
@@ -267,7 +279,7 @@ async fn emit_header_then_stream_body<H, F>(
     delivery: Delivery,
 ) -> StreamOutcome
 where
-    H: FnMut(&[u8]),
+    H: FnMut(&mut Vec<u8>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     if status == 422 {
@@ -280,7 +292,7 @@ where
         }
     }
 
-    on_header(&build_wire_header_bytes(status, &headers, &metadata));
+    on_header(&mut build_wire_header_bytes(status, &headers, &metadata));
     // The header is committed: the dispatch deadline bounds only the time to
     // the first header, never the body (a long download that is still making
     // progress must not be cut off mid-stream).
@@ -299,7 +311,7 @@ fn finish_prefetched_422<H, F>(
     on_chunk: &mut F,
 ) -> Result<Body, StreamOutcome>
 where
-    H: FnMut(&[u8]),
+    H: FnMut(&mut Vec<u8>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     let collected = match prefetched {
@@ -308,7 +320,7 @@ where
                 delivery,
                 on_header,
                 on_chunk,
-                &timeout_wire(),
+                timeout_wire(),
             ));
         }
         Some(Prefetched422::Failed) => {
@@ -316,13 +328,13 @@ where
                 delivery,
                 on_header,
                 on_chunk,
-                &error_wire(500, BODY_STREAM_ERROR_MSG),
+                error_wire(500, BODY_STREAM_ERROR_MSG),
             ));
         }
         Some(Prefetched422::Small(collected)) => collected,
         Some(Prefetched422::Large(rest)) => return Ok(rest),
     };
-    on_header(&build_wire_header_bytes_hoisting(
+    on_header(&mut build_wire_header_bytes_hoisting(
         422, headers, metadata, &collected,
     ));
     if !collected.is_empty() && on_chunk(&collected).is_break() {
@@ -355,10 +367,10 @@ fn pre_header_error<H, F>(
     delivery: Delivery,
     on_header: &mut H,
     on_chunk: &mut F,
-    wire: &[u8],
+    wire: Vec<u8>,
 ) -> StreamOutcome
 where
-    H: FnMut(&[u8]),
+    H: FnMut(&mut Vec<u8>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     reported(deliver_pre_header_error(
@@ -373,19 +385,21 @@ fn deliver_pre_header_error<H, F>(
     delivery: Delivery,
     on_header: &mut H,
     on_chunk: &mut F,
-    wire: &[u8],
+    mut wire: Vec<u8>,
 ) -> StreamOutcome
 where
-    H: FnMut(&[u8]),
+    H: FnMut(&mut Vec<u8>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     if delivery == Delivery::Captured {
-        on_header(wire);
+        on_header(&mut wire);
         return StreamOutcome::Complete;
     }
-    let (_, body) = split_wire_borrowed(wire).unwrap_or((&[], &[]));
-    on_header(&wire[..wire.len() - body.len()]);
-    if !body.is_empty() && on_chunk(body).is_break() {
+    let body_len = split_wire_borrowed(&wire).map_or(0, |(_, body)| body.len());
+    // Error path only: the short message moves out, the header stays.
+    let body = wire.split_off(wire.len() - body_len);
+    on_header(&mut wire);
+    if !body.is_empty() && on_chunk(&body).is_break() {
         return StreamOutcome::SinkStopped;
     }
     StreamOutcome::Complete
@@ -423,6 +437,7 @@ where
                 if batch.deliver(on_chunk).is_break() {
                     return StreamOutcome::SinkStopped;
                 }
+                batch.idle();
                 if unflushed {
                     unflushed = false;
                     if on_chunk(&[]).is_break() {
@@ -510,7 +525,7 @@ where
 
 async fn streaming_with_header_body<H, F>(
     input: Vec<u8>,
-    mut on_header: H,
+    on_header: H,
     mut on_chunk: F,
 ) -> StreamOutcome
 where
@@ -525,18 +540,20 @@ where
     // `pre_header_error`: `Complete` when the (error) response was delivered
     // whole, `SinkStopped` when the header-first sink refused its body.
     let hf = Delivery::HeaderFirst;
+    // The tail hands the header over by value; this public variant lends it.
+    let mut on_header = lend_header(on_header);
     // Owned wire path (zero-copy URI + header values, Content-Type
     // defaulting for a non-empty body); the request is built before the
     // router is awaited, so the parsed header is not carried.
     let (router, request) = match prepare_owned_request(input) {
         Ok(parts) => parts,
-        Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, &wire),
+        Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
     };
     let Some((status, headers, metadata, body)) =
         deadline.run(pin!(oneshot_and_split(router, request))).await
     else {
         // Deadline expired before the header was committed: a clean 504.
-        return pre_header_error(hf, &mut on_header, &mut on_chunk, &timeout_wire());
+        return pre_header_error(hf, &mut on_header, &mut on_chunk, timeout_wire());
     };
 
     reported(
@@ -580,21 +597,22 @@ where
 ///
 /// Pulls run on a Tokio blocking thread (`spawn_blocking`) because the
 /// JNI implementation reads from a Java `InputStream`, which is inherently
-/// blocking.  The exception is the first two pulls made before the handler
+/// blocking.  The exception is the first three pulls made before the handler
 /// returns, which may run inline on the thread driving `block_on` (see the
 /// **Small-body fast path** paragraph below).  That blocking producer is
 /// started lazily on the first request-body poll, so handlers that never read
 /// the body never touch the `InputStream`. Backpressure is enforced by
 /// a bounded mpsc channel ([`crate::effective_streaming_channel_capacity`] slots,
-/// default 16): if axum reads slowly, the `pull_chunk` call blocks
+/// default [`crate::DEFAULT_STREAMING_CHANNEL_CAPACITY`]): if axum reads slowly, the `pull_chunk` call blocks
 /// naturally.
 ///
 /// **Small-body fast path:** when this future is driven directly by a
-/// **multi-thread** runtime's `block_on` (not inside a spawned task, not on
-/// a current-thread runtime) and no [`crate::dispatch_timeout`] is
-/// configured, the first two pulls made **before the handler returns its
-/// response** run inline on the calling thread instead — a body that ends
-/// within them (one chunk + `End`) never starts the blocking producer,
+/// **multi-thread** runtime's `block_on` or by `runtime::RuntimeLease::block_on`
+/// (not inside a spawned task, not on a current-thread runtime) and no
+/// [`crate::dispatch_timeout`] is configured, the first three pulls made
+/// **before the handler returns its response** run inline on the calling
+/// thread instead — a body that ends within them (up to two chunks + `End`)
+/// never starts the blocking producer,
 /// channel or producer slot.  `pull_chunk` must therefore be callable from
 /// the thread that drives `block_on` (the JNI caller thread is attached to
 /// the JVM); it runs there under `tokio::task::block_in_place`, which exits
@@ -654,12 +672,13 @@ where
     F: FnMut(&[u8]) -> ControlFlow<()>,
     C: FnOnce(),
 {
-    let mut header_bytes: Vec<u8> = Vec::with_capacity(4 + WIRE_HEADER_RESERVE);
+    // The header fires exactly once and is handed over by value (no copy).
+    let mut header_bytes: Vec<u8> = Vec::new();
     let outcome = bidirectional_streaming_inner(
         input_header,
         pull_chunk,
         on_chunk,
-        |h: &[u8]| header_bytes.extend_from_slice(h),
+        |h: &mut Vec<u8>| header_bytes = std::mem::take(h),
         request_close,
         Delivery::Captured,
     )
@@ -743,7 +762,7 @@ where
         input_header,
         pull_chunk,
         on_chunk,
-        on_header,
+        lend_header(on_header),
         request_close,
         Delivery::HeaderFirst,
     )
@@ -761,7 +780,7 @@ async fn bidirectional_streaming_inner<P, F, H, C>(
 where
     P: FnMut() -> RequestChunk + Send + 'static,
     F: FnMut(&[u8]) -> ControlFlow<()>,
-    H: FnMut(&[u8]),
+    H: FnMut(&mut Vec<u8>),
     C: FnOnce(),
 {
     traced!("bidirectional", {
@@ -781,13 +800,11 @@ where
 /// request (or its `405` / `400`) and the state the request body shares with
 /// the response tail.
 struct BidiPrepared {
-    router: axum::Router,
+    router: AppRouter,
     built: Result<axum::extract::Request<Body>, (u16, String)>,
     deadline: Deadline,
     max_request_body: usize,
-    limit_exceeded: Arc<AtomicBool>,
-    producer_handle: RequestProducerHandle,
-    inline: Arc<InlineState>,
+    shared: Arc<BidiShared>,
 }
 
 /// Synchronous bidirectional prelude: split → header-only check →
@@ -812,22 +829,23 @@ where
              (no trailing body bytes); send the request body via pull_chunk",
         ));
     }
-    let (header, router) = parse_validate_resolve(&header_bytes)?;
+    // Resolved to the registered app itself (called through the per-thread
+    // router cache, no router clone per dispatch).
+    let mut header = WireRequestHeader::default();
+    let router = parse_validate_resolve_app_into(&header_bytes, &mut header)?;
 
     let deadline = Deadline::start();
     let max_request_body = crate::config::max_streaming_request_bytes();
-    let limit_exceeded = Arc::new(AtomicBool::new(false));
-    let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
-    // Small-body fast path (`streaming/inline_pull.rs`): until the handler
-    // returns, pulls may run on a `block_on` caller thread — never with a
-    // deadline, which an inline blocking read could not honour.
-    let inline = InlineState::new(!deadline.is_armed());
+    // ONE allocation for everything the body, the producer, the dispatcher
+    // and the closer share (`streaming/shared.rs`).  Small-body fast path
+    // (`streaming/inline_pull.rs`): until the handler returns, pulls may run
+    // on a `block_on` caller thread — never with a deadline, which an inline
+    // blocking read could not honour.
+    let shared = BidiShared::new(!deadline.is_armed());
     let body = Body::new(ChannelBody::new(
         pull_chunk,
-        Arc::clone(&producer_handle),
         max_request_body,
-        Arc::clone(&limit_exceeded),
-        Arc::clone(&inline),
+        Arc::clone(&shared),
     ));
 
     // Content-Type parity with the buffered / direct / response-streaming
@@ -839,15 +857,21 @@ where
     let default_json_when_absent = !crate::internal::declares_empty_body(header.iter_str_pairs());
     // Owned wire path: zero-copy URI + header values, as in the
     // response-streaming sibling.
-    let built = build_owned_request(&header_bytes, &header, body, default_json_when_absent);
+    // The parsed header is ours: its principal moves into the request.
+    let connection = header.take_connection_info();
+    let built = build_owned_request_with(
+        &header_bytes,
+        &header,
+        body,
+        default_json_when_absent,
+        connection,
+    );
     Ok(BidiPrepared {
         router,
         built,
         deadline,
         max_request_body,
-        limit_exceeded,
-        producer_handle,
-        inline,
+        shared,
     })
 }
 
@@ -862,7 +886,7 @@ async fn bidirectional_streaming_body<P, F, H, C>(
 where
     P: FnMut() -> RequestChunk + Send + 'static,
     F: FnMut(&[u8]) -> ControlFlow<()>,
-    H: FnMut(&[u8]),
+    H: FnMut(&mut Vec<u8>),
     C: FnOnce(),
 {
     let BidiPrepared {
@@ -870,12 +894,10 @@ where
         built,
         mut deadline,
         max_request_body,
-        limit_exceeded,
-        producer_handle,
-        inline,
+        shared,
     } = match prepare_bidirectional(input_header, pull_chunk) {
         Ok(prepared) => prepared,
-        Err(wire) => return pre_header_error(delivery, &mut on_header, &mut on_chunk, &wire),
+        Err(wire) => return pre_header_error(delivery, &mut on_header, &mut on_chunk, wire),
     };
     // RAII guard: closes the request source iff the producer was started, on
     // EVERY exit path — including a panic unwinding out of the handler or out
@@ -884,12 +906,8 @@ where
     // producer parked forever in a blocking source read: the JNI boundary's
     // `catch_unwind` turns the panic into a 500 but skips the explicit close,
     // so the parked producer never gets unblocked. This is the panic-path
-    // sibling of the M3 hang.
-    let mut closer = RequestSourceCloser::new(
-        Arc::clone(&producer_handle),
-        Arc::clone(&inline),
-        request_close,
-    );
+    // sibling of the M3 hang.  It borrows the shared state (no refcount).
+    let mut closer = RequestSourceCloser::new(&shared, request_close);
 
     // A request that could not be built (bad method/path/header → 405/400)
     // takes the same pre-commit failure path as a dispatch error.
@@ -902,13 +920,13 @@ where
     };
     // The handler returned: any further body poll comes from the streaming
     // response, which must never block on an inline read.
-    inline.close();
+    shared.close();
     // Pre-commit failures (bad method/path → 405/400, expired deadline →
     // 504, request body over `max_streaming_request_bytes` → 413): close the
     // request source (no-op if the producer never started), join the
     // producer (bounded), then deliver one complete error header.
     let (status, headers, metadata, response_body) = match dispatched {
-        Some(Ok(parts)) if !limit_exceeded.load(Ordering::Acquire) => parts,
+        Some(Ok(parts)) if !shared.limit_exceeded.load(Ordering::Acquire) => parts,
         // `_`, not a binding: a binding pattern on its own line gets no
         // coverage region on current rustc.
         _ => {
@@ -924,8 +942,8 @@ where
                 ),
             };
             closer.close_if_started();
-            join_request_producer(&producer_handle).await;
-            return pre_header_error(delivery, &mut on_header, &mut on_chunk, &wire);
+            join_request_producer(&shared).await;
+            return pre_header_error(delivery, &mut on_header, &mut on_chunk, wire);
         }
     };
 
@@ -954,7 +972,7 @@ where
     // leaves the source untouched. `close_if_started` is idempotent, so the
     // guard's Drop becomes a no-op on this happy path.
     closer.close_if_started();
-    join_request_producer(&producer_handle).await;
+    join_request_producer(&shared).await;
     outcome
 }
 

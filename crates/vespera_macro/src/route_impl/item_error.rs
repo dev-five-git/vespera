@@ -1,6 +1,46 @@
-//! The error for an item `#[route]` cannot parse as a function.
+//! Parsing the item `#[route]` decorates, and the error for one it cannot
+//! parse as a function.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
+use super::RouteFnHead;
+
+/// The head of a `#[route]` item (attributes, visibility, signature) with
+/// nothing after it: the item's tokens before its final `{ .. }` group.
+struct HeadOnly(RouteFnHead);
+
+impl syn::parse::Parse for HeadOnly {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        Ok(Self(RouteFnHead {
+            attrs: input.call(syn::Attribute::parse_outer)?,
+            vis: input.parse()?,
+            sig: input.parse()?,
+        }))
+    }
+}
+
+/// `item` parsed as a [`RouteFnHead`].
+///
+/// The common shape — the item ends in a `{ .. }` body and everything before
+/// it parses as attributes, visibility and signature — is read without ever
+/// visiting the body: the body group is split off the top-level token trees,
+/// so neither syn's token buffer nor the body check walks the handler's
+/// statements (the item is re-emitted as it came either way). Anything else
+/// (no body, tokens after it, a head that does not parse) takes the full
+/// parse, whose verdict and diagnostics stay the reference: when the split
+/// parse succeeds, the full one parses the same head tokens and then finds
+/// exactly one `{ .. }` group after them.
+pub(super) fn parse_route_fn(item: &TokenStream) -> syn::Result<RouteFnHead> {
+    let mut trees: Vec<TokenTree> = item.clone().into_iter().collect();
+    if matches!(trees.last(), Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace)
+    {
+        trees.pop();
+        if let Ok(HeadOnly(head)) = syn::parse2(trees.into_iter().collect()) {
+            return Ok(head);
+        }
+    }
+    syn::parse2(item.clone())
+}
 
 /// The error for an item `#[route]` cannot parse as a function.
 ///

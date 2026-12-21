@@ -147,11 +147,11 @@ fn dispatch(path: &str, chunks: usize) -> Observed {
 }
 
 /// Request bodies: one chunk (both pulls, the chunk and the EOF, run inline on
-/// the `block_on` thread) and eight chunks (exactly `INLINE_PULL_BUDGET` = 2
-/// pulls run inline, the producer takes the other seven).
+/// the `block_on` thread) and eight chunks (exactly `INLINE_PULL_BUDGET` = 3
+/// pulls run inline, the producer takes the other six).
 #[rstest]
 #[case::inline_pull(1, 2)]
-#[case::producer(8, 2)]
+#[case::producer(8, 3)]
 fn panic_before_the_header_never_delivers_one(#[case] chunks: usize, #[case] inline_pulls: usize) {
     let seen = dispatch("/read-then-panic", chunks);
     assert!(seen.panicked, "the handler panic must unwind to the host");

@@ -365,7 +365,8 @@ pub(super) fn stored_inline_mod_route(
     }
     // [`inline_mod_route_where`] with `include` = `accept` = stored: a gated
     // block's handler counts exactly when it is stored, like any other.
-    let routes = file_routes(file)?;
+    let facts = file_routes(file)?;
+    let routes = facts.routes.as_ref()?;
     routes
         .inline
         .iter()
@@ -376,10 +377,10 @@ pub(super) fn stored_inline_mod_route(
         .cloned()
 }
 
-/// The `#[route]` handlers of one file, read off one parse and kept while
-/// the file is unchanged (`file_cache::derived`): every `vespera!` asks for
-/// each fast-path file.
-struct FileRoutes {
+/// The `#[route]` handlers of one file, read off its `file_facts` (one parse,
+/// kept while the file is unchanged): every `vespera!` asks for each
+/// fast-path file.
+pub(super) struct FileRoutes {
     /// Top-level handler names.
     top_level: std::collections::HashSet<String>,
     /// `(module, handler)` of every handler inside an inline module, in
@@ -429,13 +430,17 @@ fn own_cfg_inline_module(file: &Path) -> Option<(String, String)> {
     if !content.contains("mod") || !content.contains('#') {
         return None;
     }
-    file_routes(file)?.own_cfg.clone()
+    file_routes(file)?.routes.as_ref()?.own_cfg.clone()
 }
 
-/// The cached [`FileRoutes`]: `None` when the file does not parse.
-struct CachedRoutes(Option<std::rc::Rc<FileRoutes>>);
+/// The facts holding `file`'s [`FileRoutes`] (`routes` is `None` when the
+/// file does not parse).
+fn file_routes(file: &Path) -> Option<std::rc::Rc<super::file_facts::FileFacts>> {
+    super::file_facts::of(file)
+}
 
-fn file_routes(file: &Path) -> Option<std::rc::Rc<FileRoutes>> {
+/// The [`FileRoutes`] of a file's `items`.
+pub(super) fn file_routes_of(items: &[Item]) -> FileRoutes {
     fn inline(items: &[Item], out: &mut Vec<(String, String)>) {
         let inline_mods = items.iter().filter_map(|item| match item {
             Item::Mod(syn::ItemMod {
@@ -459,27 +464,21 @@ fn file_routes(file: &Path) -> Option<std::rc::Rc<FileRoutes>> {
             inline(content, out);
         }
     }
-    let cached = file_cache::derived(file, |content| {
-        CachedRoutes(syn::parse_file(content).ok().map(|ast| {
-            let mut routes = FileRoutes {
-                top_level: ast
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        Item::Fn(handler) if extract_route_info(&handler.attrs).is_some() => {
-                            Some(handler.sig.ident.to_string())
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                inline: Vec::new(),
-                own_cfg: own_cfg_inline(&ast.items),
-            };
-            inline(&ast.items, &mut routes.inline);
-            std::rc::Rc::new(routes)
-        }))
-    })?;
-    cached.0.clone()
+    let mut routes = FileRoutes {
+        top_level: items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(handler) if extract_route_info(&handler.attrs).is_some() => {
+                    Some(handler.sig.ident.to_string())
+                }
+                _ => None,
+            })
+            .collect(),
+        inline: Vec::new(),
+        own_cfg: own_cfg_inline(items),
+    };
+    inline(items, &mut routes.inline);
+    routes
 }
 
 #[cfg(test)]

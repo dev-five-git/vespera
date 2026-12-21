@@ -53,6 +53,11 @@ fn expanded_signature<'a>(
     file_ast: Option<&syn::File>,
     src_dir: Option<&std::path::Path>,
 ) -> std::borrow::Cow<'a, syn::Signature> {
+    // Nothing in the return type can name an alias: no clone, no lookup (the
+    // same gate `#[route]` applies to the stored signature).
+    if !crate::parser::needs_alias_expansion(sig) {
+        return std::borrow::Cow::Borrowed(sig);
+    }
     let mut expanded = sig.clone();
     let file_path =
         Some(std::path::Path::new(file_path)).filter(|path| !path.as_os_str().is_empty());
@@ -240,13 +245,18 @@ pub(super) fn build_path_items(
     // signatures; AST-backed signatures get the same expansion here.
     let src_dir = crate::schema_macro::file_cache::get_manifest_dir()
         .map(|dir| std::path::PathBuf::from(dir).join("src"));
-    for (idx, route_meta, fn_sig, file_ast) in ast_jobs {
-        let fn_sig =
-            expanded_signature(fn_sig, &route_meta.file_path, file_ast, src_dir.as_deref());
-        if let Some((method, operation)) = build_one(route_meta, &fn_sig)? {
-            results.push((idx, method, operation));
+    // The alias resolutions of every AST-backed route share one parse of each
+    // `src/` file; only plain `Operation`s leave the memo's scope.
+    crate::parser::with_parse_memo(|| {
+        for (idx, route_meta, fn_sig, file_ast) in ast_jobs {
+            let fn_sig =
+                expanded_signature(fn_sig, &route_meta.file_path, file_ast, src_dir.as_deref());
+            if let Some((method, operation)) = build_one(route_meta, &fn_sig)? {
+                results.push((idx, method, operation));
+            }
         }
-    }
+        syn::Result::Ok(())
+    })?;
 
     // Deterministic assembly in original route order.
     results.sort_unstable_by_key(|(idx, _, _)| *idx);
@@ -501,17 +511,21 @@ pub fn check_duplicate_routes(metadata: &CollectedMetadata) -> Result<(), String
 pub fn find_duplicate_operation_id(
     paths: &BTreeMap<String, PathItem>,
 ) -> Option<(String, String, String)> {
-    let mut seen: HashMap<&str, String> = HashMap::new();
+    // The locations are spelled only for the duplicate that is reported.
+    let mut seen: HashMap<&str, (HttpMethod, &str)> = HashMap::new();
     for (path, item) in paths {
         for (method, operation) in item.operations() {
             let Some(operation_id) = operation.operation_id.as_deref() else {
                 continue;
             };
-            let location = format!("{method} {path}");
-            if let Some(previous) = seen.get(operation_id) {
-                return Some((operation_id.to_string(), previous.clone(), location));
+            if let Some((previous_method, previous_path)) = seen.get(operation_id) {
+                return Some((
+                    operation_id.to_string(),
+                    format!("{previous_method} {previous_path}"),
+                    format!("{method} {path}"),
+                ));
             }
-            seen.insert(operation_id, location);
+            seen.insert(operation_id, (method, path));
         }
     }
     None

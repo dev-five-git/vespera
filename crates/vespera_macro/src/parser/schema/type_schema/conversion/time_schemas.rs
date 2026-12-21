@@ -2,7 +2,7 @@
 //! the `time` crate's date / time values, `rust_decimal::Decimal`, `Duration`
 //! and chrono's `Duration` / `TimeDelta`. Sidecar of `conversion`.
 
-use syn::ext::IdentExt;
+use crate::parser::schema::ident_text::{ident_is, ident_text};
 use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
 
 use crate::parser::schema::request_view;
@@ -29,7 +29,7 @@ pub(super) fn time_crate_schema() -> SchemaRef {
 
 /// `time::<..>::Ident` — a path rooted at the `time` crate.
 pub(super) fn is_time_crate_path(path: &syn::Path) -> bool {
-    path.segments.len() > 1 && path.segments[0].ident.unraw() == "time"
+    path.segments.len() > 1 && ident_is(&path.segments[0].ident, "time")
 }
 
 /// `rust_decimal::Decimal`: a `decimal` string (rust_decimal's default
@@ -50,9 +50,9 @@ pub(super) fn decimal_schema() -> SchemaRef {
 pub fn is_std_duration_path(path: &syn::Path) -> bool {
     let segments = &path.segments;
     segments.len() == 3
-        && (segments[0].ident.unraw() == "std" || segments[0].ident.unraw() == "core")
-        && segments[1].ident.unraw() == "time"
-        && segments[2].ident.unraw() == "Duration"
+        && matches!(ident_text(&segments[0].ident).as_str(), "std" | "core")
+        && ident_is(&segments[1].ident, "time")
+        && ident_is(&segments[2].ident, "Duration")
 }
 
 /// Schema of a `Duration`, chosen from how its path is spelled.
@@ -138,7 +138,7 @@ pub fn is_chrono_time_delta_path(path: &syn::Path) -> bool {
     let names: Vec<String> = path
         .segments
         .iter()
-        .map(|segment| segment.ident.unraw().to_string())
+        .map(|segment| ident_text(&segment.ident))
         .collect();
     let rooted = match names.as_slice() {
         [vespera, rest @ ..] if vespera == "vespera" => rest,

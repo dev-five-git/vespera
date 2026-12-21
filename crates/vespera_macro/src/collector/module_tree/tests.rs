@@ -1,6 +1,7 @@
 use rstest::rstest;
 
 use super::*;
+use crate::schema_macro::file_cache;
 
 /// Writes `files` (relative path, content) under a fresh temp dir.
 fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -688,4 +689,27 @@ fn directory_symlink_loop_terminates() {
         table.by_segments.keys().collect::<Vec<_>>(),
         vec![&segs(&["loop_back"])]
     );
+}
+
+/// The shared table is kept while the declarers are unchanged and rebuilt
+/// once one changes (an edit in rust-analyzer's long-lived server).
+#[test]
+fn shared_table_is_kept_until_a_declarer_changes() {
+    let dir = tree(&[("routes/mod.rs", "mod admin;\n"), ("routes/admin.rs", "")]);
+    let folder = dir.path().join("routes");
+    let first = ModuleTable::shared(&folder);
+    file_cache::bump_epoch();
+    let again = ModuleTable::shared(&folder);
+    assert!(
+        std::rc::Rc::ptr_eq(&first, &again),
+        "unchanged declarers: kept"
+    );
+    assert_eq!(
+        again.cfg_predicates(&segs(&["admin"])),
+        Vec::<String>::new()
+    );
+    std::fs::write(folder.join("mod.rs"), "#[cfg(unix)]\nmod admin;\n").unwrap();
+    file_cache::bump_epoch();
+    let edited = ModuleTable::shared(&folder);
+    assert_eq!(edited.cfg_predicates(&segs(&["admin"])), ["unix"]);
 }

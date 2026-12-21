@@ -21,12 +21,12 @@ use super::type_schema::{attribute_types, rewrite_attribute_types};
 /// container or a field), replaced by its own path; borrowed unchanged when none
 /// of them names `Self`.
 pub(super) fn struct_with_self_named(item: &syn::ItemStruct) -> Cow<'_, syn::ItemStruct> {
-    let mut types = attribute_types(&item.attrs);
-    for field in &item.fields {
-        types.push(field.ty.clone());
-        types.extend(attribute_types(&field.attrs));
-    }
-    if !mentions_self(types.iter()) {
+    let named = attributes_name_self(&item.attrs)
+        || item
+            .fields
+            .iter()
+            .any(|field| type_names_self(&field.ty) || attributes_name_self(&field.attrs));
+    if !named {
         return Cow::Borrowed(item);
     }
     let own = own_path(&item.ident, &item.generics);
@@ -43,15 +43,15 @@ pub(super) fn struct_with_self_named(item: &syn::ItemStruct) -> Cow<'_, syn::Ite
 /// [`struct_with_self_named`] for an enum: the container's, every variant's and
 /// every variant field's types.
 pub(super) fn enum_with_self_named(item: &syn::ItemEnum) -> Cow<'_, syn::ItemEnum> {
-    let mut types = attribute_types(&item.attrs);
-    for variant in &item.variants {
-        types.extend(attribute_types(&variant.attrs));
-        for field in &variant.fields {
-            types.push(field.ty.clone());
-            types.extend(attribute_types(&field.attrs));
-        }
-    }
-    if !mentions_self(types.iter()) {
+    let named = attributes_name_self(&item.attrs)
+        || item.variants.iter().any(|variant| {
+            attributes_name_self(&variant.attrs)
+                || variant
+                    .fields
+                    .iter()
+                    .any(|field| type_names_self(&field.ty) || attributes_name_self(&field.attrs))
+        });
+    if !named {
         return Cow::Borrowed(item);
     }
     let own = own_path(&item.ident, &item.generics);
@@ -84,14 +84,42 @@ fn own_path(ident: &syn::Ident, generics: &syn::Generics) -> syn::PathSegment {
     syn::parse_quote!(#ident #ty_generics)
 }
 
-/// Whether a type path in `types` starts with `Self` (`Self`, `Option<Self>`,
+/// Whether a type path in `ty` starts with `Self` (`Self`, `Option<Self>`,
 /// `Box<Self>`: every position is visited).
-fn mentions_self<'a>(types: impl Iterator<Item = &'a syn::Type>) -> bool {
+fn type_names_self(ty: &syn::Type) -> bool {
     let mut finder = SelfFinder(false);
-    for ty in types {
-        finder.visit_type(ty);
-    }
+    finder.visit_type(ty);
     finder.0
+}
+
+/// Whether a type `attrs` name (see [`attribute_types`]) mentions `Self`.
+/// Such a type is spelled by a `Self` ident of the attribute's tokens
+/// (`value_type = Self`) or inside one of its string literals (`into =
+/// "Self"`), so an attribute whose tokens hold neither is never parsed.
+fn attributes_name_self(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        tokens_mention_self(list.tokens.clone())
+            && attribute_types(std::slice::from_ref(attr))
+                .iter()
+                .any(type_names_self)
+    })
+}
+
+/// Whether `tokens` hold a `Self` ident or a literal that may spell `Self`
+/// (it contains `Self`, or an escape that could produce it).
+fn tokens_mention_self(tokens: proc_macro2::TokenStream) -> bool {
+    tokens.into_iter().any(|tree| match tree {
+        proc_macro2::TokenTree::Ident(ident) => ident == "Self",
+        proc_macro2::TokenTree::Literal(literal) => {
+            let text = literal.to_string();
+            text.contains("Self") || text.contains('\\')
+        }
+        proc_macro2::TokenTree::Group(group) => tokens_mention_self(group.stream()),
+        proc_macro2::TokenTree::Punct(_) => false,
+    })
 }
 
 /// Records whether any visited type path is a `Self` path.
@@ -126,5 +154,58 @@ impl VisitMut for SelfNamer<'_> {
             *first = self.0.clone();
         }
         syn::visit_mut::visit_type_path_mut(self, ty);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Only a `Self` the attribute's typed keys name counts; an attribute
+    /// whose tokens cannot spell `Self` is never parsed for types.
+    #[rstest]
+    #[case::value_type("#[schema(value_type = Vec<Self>)]", true)]
+    #[case::into_string("#[serde(into = \"Box<Self>\")]", true)]
+    #[case::escaped_string("#[serde(from = \"\\u{53}elf\")]", true)]
+    #[case::nested_group("#[serde(x(value_type = Self))]", true)]
+    #[case::other_key("#[serde(rename = \"Self\", bound = \"Self: Clone\")]", false)]
+    #[case::escape_without_self("#[serde(rename = \"a\\tb\", default)]", false)]
+    #[case::no_self("#[schema(value_type = String, min_length = 1)]", false)]
+    #[case::not_a_list("#[doc = \"Self\"]", false)]
+    #[case::other_attribute("#[garde(value_type = Self)]", false)]
+    fn attributes_naming_self(#[case] attrs: &str, #[case] expected: bool) {
+        let item: syn::ItemStruct = syn::parse_str(&format!("{attrs} struct S;")).unwrap();
+        assert_eq!(attributes_name_self(&item.attrs), expected, "{attrs}");
+    }
+
+    /// An unchanged item is borrowed; one naming `Self` anywhere is rewritten.
+    #[rstest]
+    #[case::plain_struct("struct S { a: u8, #[serde(default)] b: String }", false)]
+    #[case::container_into("#[serde(into = \"Self\")] struct S { a: u8 }", true)]
+    #[case::field_type("struct S { a: Vec<Self> }", true)]
+    fn structs_naming_self(#[case] src: &str, #[case] rewritten: bool) {
+        let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+        assert_eq!(
+            matches!(struct_with_self_named(&item), Cow::Owned(_)),
+            rewritten,
+            "{src}"
+        );
+    }
+
+    #[rstest]
+    #[case::plain_enum("enum E { A(u8), B { b: String } }", false)]
+    #[case::container_from("#[serde(from = \"Self\")] enum E { A }", true)]
+    #[case::variant_attribute("enum E { #[serde(into = \"Self\")] A(u8) }", true)]
+    #[case::variant_field("enum E { A(Box<Self>) }", true)]
+    #[case::variant_field_attribute("enum E { A(#[schema(value_type = Self)] u8) }", true)]
+    fn enums_naming_self(#[case] src: &str, #[case] rewritten: bool) {
+        let item: syn::ItemEnum = syn::parse_str(src).unwrap();
+        assert_eq!(
+            matches!(enum_with_self_named(&item), Cow::Owned(_)),
+            rewritten,
+            "{src}"
+        );
     }
 }

@@ -1,14 +1,32 @@
 //! [`LeaseGate`]: the shared runtime's in-flight dispatch count and its
-//! shut-down flag, packed into **one** atomic word, kept free of Tokio so it
-//! can be model-checked with [loom].
+//! shut-down flag, kept free of Tokio so it can be model-checked with
+//! [loom].
 //!
-//! A dispatch enters with a single `fetch_add` that also observes the flag;
-//! shutdown closes with a `fetch_or`.  Both RMWs hit the same location, so
-//! coherence alone orders them: either the dispatch saw the flag (and backs
-//! out) or the close came later in that word's modification order and every
-//! drain read sees the dispatch counted.  No `SeqCst` store→load ordering
+//! The count is **striped**: [`STRIPES`] words, each alone on its cache
+//! line(s), every word carrying its own share of the count plus a copy of the
+//! shut-down bit.  A host thread always enters through the same stripe (a
+//! per-thread index), so concurrent dispatches from different threads touch
+//! different lines instead of bouncing one process-wide word between every
+//! core (two RMWs per dispatch: enter and exit).  A lease remembers its
+//! stripe, so a lease moved to and dropped on another thread (a spawned
+//! task) decrements the word it incremented.
+//!
+//! Per stripe the protocol is the single-word one: a dispatch enters with a
+//! `fetch_add` that also observes that word's shut-down bit, shutdown closes
+//! with a `fetch_or` on it.  Both RMWs hit the same location, so coherence
+//! alone orders them: either the dispatch saw the bit (and backs out) or the
+//! close came later in that word's modification order and every later read
+//! of the word by the closer sees the dispatch counted.  `close` sets the bit
+//! on every stripe, stripe 0 first, before the drain reads any of them; a
+//! closed stripe's count only falls (a refused entry's transient `+1` is
+//! backed out at once), so a drain that read 0 on a stripe can never be
+//! contradicted by a later lease on it.  No `SeqCst` store→load ordering
 //! across two variables is needed (loom models `SeqCst` accesses only as
-//! `AcqRel`, so a two-word Dekker protocol could not be checked there).
+//! `AcqRel`, so a Dekker protocol could not be checked there).
+//!
+//! [`LeaseGate::is_closed`] reads stripe 0: a refused dispatch read the bit
+//! from its stripe's `fetch_or`, which the closer issued after stripe 0's
+//! (release / acquire), so it then also sees stripe 0 closed.
 //!
 //! Under `--cfg vespera_loom` the unit-test build takes its atomics from
 //! `loom` (a custom cfg rather than `loom` itself: Tokio and other
@@ -23,67 +41,99 @@ use loom::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(all(test, vespera_loom)))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Shut-down bit of [`LeaseGate`]'s state word; the low bits count leases.
+/// Shut-down bit of every stripe word; the low bits count that stripe's
+/// leases.
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
-/// In-flight lease count + shut-down flag in one atomic word.
+/// Number of count stripes (a power of two).  16 × 128 B = 2 KiB of statics.
+#[cfg(not(all(test, vespera_loom)))]
+pub const STRIPES: usize = 16;
+/// The loom models check the protocol on two stripes (dispatchers on
+/// different stripes racing the closer); more only multiplies the state
+/// space with identical interleavings.
+#[cfg(all(test, vespera_loom))]
+pub const STRIPES: usize = 2;
+
+/// One stripe word alone on its cache line(s): 128 B covers the
+/// adjacent-line prefetch pair of current x86 / Apple cores.
+#[repr(align(128))]
+struct Stripe(AtomicUsize);
+
+/// In-flight lease count + shut-down flag, striped (see the module docs).
 pub struct LeaseGate {
-    state: AtomicUsize,
+    stripes: [Stripe; STRIPES],
 }
 
 impl LeaseGate {
     #[cfg(not(all(test, vespera_loom)))]
     pub const fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            stripes: [const { Stripe(AtomicUsize::new(0)) }; STRIPES],
         }
     }
 
     #[cfg(all(test, vespera_loom))]
     pub fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            stripes: std::array::from_fn(|_| Stripe(AtomicUsize::new(0))),
         }
     }
 
-    /// Count one lease, or refuse (`false`, nothing counted) once closed.
-    pub fn try_enter(&self) -> bool {
+    /// Count one lease on `stripe` (any value; reduced modulo [`STRIPES`]),
+    /// or refuse (`None`, nothing counted) once closed.  `Some` carries the
+    /// stripe to hand back to [`LeaseGate::exit`].
+    pub fn try_enter(&self, stripe: usize) -> Option<usize> {
+        let stripe = stripe % STRIPES;
         // The RMW's position in the word's modification order decides the
         // race with `close`; `Acquire` orders a refused dispatch after it.
-        if self.state.fetch_add(1, Ordering::Acquire) & CLOSED == 0 {
-            return true;
+        if self.stripes[stripe].0.fetch_add(1, Ordering::Acquire) & CLOSED == 0 {
+            return Some(stripe);
         }
-        self.exit();
-        false
+        self.exit(stripe);
+        None
     }
 
-    /// Release one lease counted by [`LeaseGate::try_enter`].  `Release` so a
-    /// drain that observes the count reach zero also observes the work the
-    /// lease covered.
-    pub fn exit(&self) {
-        self.state.fetch_sub(1, Ordering::Release);
+    /// Release one lease counted on `stripe` by [`LeaseGate::try_enter`].
+    /// `Release` so a drain that observes the count reach zero also observes
+    /// the work the lease covered.
+    pub fn exit(&self, stripe: usize) {
+        self.stripes[stripe % STRIPES]
+            .0
+            .fetch_sub(1, Ordering::Release);
     }
 
     /// Close the gate: later [`LeaseGate::try_enter`] calls are refused.
-    /// Returns `false` when it was already closed.
+    /// Returns `false` when it was already closed (stripe 0 decides; a
+    /// concurrent second closer still sets every bit, which is idempotent).
     pub fn close(&self) -> bool {
-        self.state.fetch_or(CLOSED, Ordering::AcqRel) & CLOSED == 0
+        let first = self.stripes[0].0.fetch_or(CLOSED, Ordering::AcqRel) & CLOSED == 0;
+        for stripe in &self.stripes[1..] {
+            stripe.0.fetch_or(CLOSED, Ordering::AcqRel);
+        }
+        first
     }
 
-    /// Whether [`LeaseGate::close`] ran.
+    /// Whether [`LeaseGate::close`] ran (see the module docs).
     pub fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CLOSED != 0
+        self.stripes[0].0.load(Ordering::Acquire) & CLOSED != 0
     }
 
-    /// Live leases (claims included).  `Acquire`: see [`LeaseGate::exit`].
+    /// Live leases (claims included), summed over the stripes.  `Acquire`:
+    /// see [`LeaseGate::exit`].
     pub fn in_flight(&self) -> usize {
-        self.state.load(Ordering::Acquire) & !CLOSED
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.0.load(Ordering::Acquire) & !CLOSED)
+            .fold(0, usize::wrapping_add)
     }
 
-    /// Count a lease WITHOUT checking the flag (tests: hold the drain open).
+    /// Count a lease on `stripe` WITHOUT checking the flag (tests: hold the
+    /// drain open).
     #[cfg(test)]
-    pub fn force_enter(&self) {
-        self.state.fetch_add(1, Ordering::Acquire);
+    pub fn force_enter(&self, stripe: usize) {
+        self.stripes[stripe % STRIPES]
+            .0
+            .fetch_add(1, Ordering::Acquire);
     }
 }
 
@@ -94,17 +144,27 @@ mod tests {
     #[test]
     fn gate_counts_refuses_after_close_and_closes_once() {
         let gate = LeaseGate::new();
-        assert!(gate.try_enter());
-        assert_eq!(gate.in_flight(), 1);
+        assert_eq!(gate.try_enter(3), Some(3));
+        assert_eq!(gate.try_enter(STRIPES + 5), Some(5), "reduced modulo");
+        assert_eq!(gate.in_flight(), 2);
         assert!(!gate.is_closed());
         assert!(gate.close());
         assert!(!gate.close(), "second close reports already closed");
         assert!(gate.is_closed());
-        assert!(!gate.try_enter(), "closed gate refuses");
-        assert_eq!(gate.in_flight(), 1, "a refusal leaves no count behind");
-        gate.exit();
+        for stripe in 0..STRIPES {
+            assert_eq!(gate.try_enter(stripe), None, "every stripe is closed");
+        }
+        assert_eq!(gate.in_flight(), 2, "a refusal leaves no count behind");
+        gate.exit(3);
+        gate.exit(5);
         assert_eq!(gate.in_flight(), 0);
         assert!(gate.is_closed(), "draining keeps the flag");
+    }
+
+    #[test]
+    fn stripes_sit_on_their_own_cache_lines() {
+        assert_eq!(std::mem::align_of::<Stripe>(), 128);
+        assert_eq!(std::mem::size_of::<LeaseGate>(), 128 * STRIPES);
     }
 }
 
@@ -130,7 +190,9 @@ mod loom_tests {
     /// covered by the drain — the work it did under its lease
     /// happens-before the drain completing.  loom's `UnsafeCell` reports a
     /// data race if the drain could finish while an admitted dispatch is
-    /// still (or invisibly) writing.  Two dispatchers, one cell each.
+    /// still (or invisibly) writing.  Two dispatchers on DIFFERENT stripes
+    /// (0 and 1, so the closer's per-stripe order matters), one cell each;
+    /// a refused dispatch must also see the gate closed.
     #[test]
     fn loom_drain_waits_for_every_admitted_dispatch() {
         loom::model(|| {
@@ -140,18 +202,24 @@ mod loom_tests {
                 Arc::new(UnsafeCell::new(0_u32)),
             ];
 
-            let dispatchers = cells.clone().map(|work| {
-                let gate = Arc::clone(&gate);
-                thread::spawn(move || {
-                    if !gate.try_enter() {
-                        return false;
-                    }
-                    // SAFETY: loom-checked — no other access may race this.
-                    work.with_mut(|w| unsafe { *w = 1 });
-                    gate.exit();
-                    true
+            let dispatchers: Vec<_> = cells
+                .iter()
+                .enumerate()
+                .map(|(stripe, work)| {
+                    let gate = Arc::clone(&gate);
+                    let work = Arc::clone(work);
+                    thread::spawn(move || {
+                        let Some(stripe) = gate.try_enter(stripe) else {
+                            assert!(gate.is_closed(), "a refusal implies is_closed");
+                            return false;
+                        };
+                        // SAFETY: loom-checked — no other access may race this.
+                        work.with_mut(|w| unsafe { *w = 1 });
+                        gate.exit(stripe);
+                        true
+                    })
                 })
-            });
+                .collect();
 
             assert!(gate.close());
             drain(&gate);
@@ -168,25 +236,55 @@ mod loom_tests {
                     "drain missed an admitted dispatch"
                 );
             }
-            assert!(!gate.try_enter(), "closed gate refuses");
+            assert_eq!(gate.try_enter(0), None, "closed gate refuses");
+            assert_eq!(gate.try_enter(1), None, "closed gate refuses");
             assert_eq!(gate.in_flight(), 0, "no lease leaks");
         });
     }
 
+    /// A lease taken on stripe 1 and dropped on ANOTHER thread (a spawned
+    /// task) decrements stripe 1: the drain never reads zero while it is
+    /// live, and the count ends at zero.
+    #[test]
+    fn loom_a_lease_dropped_on_another_thread_releases_its_stripe() {
+        loom::model(|| {
+            let gate = Arc::new(LeaseGate::new());
+            let work = Arc::new(UnsafeCell::new(0_u32));
+            let entered = gate.try_enter(1);
+            let mover = {
+                let gate = Arc::clone(&gate);
+                let work = Arc::clone(&work);
+                thread::spawn(move || {
+                    if let Some(stripe) = entered {
+                        // SAFETY: loom-checked — the drain reads after.
+                        work.with_mut(|w| unsafe { *w = 1 });
+                        gate.exit(stripe);
+                    }
+                })
+            };
+            assert!(gate.close());
+            drain(&gate);
+            // SAFETY: loom-checked, as above.
+            assert_eq!(work.with(|w| unsafe { *w }), 1, "the lease was admitted");
+            mover.join().unwrap();
+            assert_eq!(gate.in_flight(), 0);
+        });
+    }
+
     /// A dispatcher racing two closers: exactly one close wins, a
-    /// refused entry backs out its count, and the word ends at closed + 0.
+    /// refused entry backs out its count, and the words end at closed + 0.
     #[test]
     fn loom_racing_enters_and_closes_leave_no_count() {
         loom::model(|| {
             let gate = Arc::new(LeaseGate::new());
-            let spawn_dispatch = |gate: Arc<LeaseGate>| {
+            let a = {
+                let gate = Arc::clone(&gate);
                 thread::spawn(move || {
-                    if gate.try_enter() {
-                        gate.exit();
+                    if let Some(stripe) = gate.try_enter(1) {
+                        gate.exit(stripe);
                     }
                 })
             };
-            let a = spawn_dispatch(Arc::clone(&gate));
             let closer = {
                 let gate = Arc::clone(&gate);
                 thread::spawn(move || gate.close())

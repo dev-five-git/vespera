@@ -5,6 +5,7 @@ use std::path::Path;
 
 use syn::Item;
 
+mod file_facts;
 mod module_scope;
 mod module_tree;
 mod path_scan;
@@ -20,38 +21,11 @@ use crate::{
     route_impl::StoredRouteInfo,
 };
 
-/// What a route file's own inner attributes say about it (none for a file that
-/// cannot be read or parsed).
-#[derive(Default)]
-struct InnerAttrs {
-    /// Its `#![cfg(..)]` predicates.
-    cfgs: Vec<String>,
-    /// Whether an inner `#![cfg(test)]` makes it test-only.
-    test_only: bool,
-}
-
-/// The [`InnerAttrs`] of `file`, read off one parse per content version
-/// (`file_cache::derived`): every `vespera!` cache miss asks for each route
-/// file. Only a `cfg` / `cfg_attr` attribute yields a predicate, so a file
-/// whose text has no `cfg` is not parsed.
-fn inner_attrs(file: &Path) -> std::rc::Rc<InnerAttrs> {
-    use crate::schema_macro::file_cache;
-    file_cache::derived(file, |content| {
-        if !content.contains("cfg") {
-            return InnerAttrs::default();
-        }
-        file_cache::parse_content(content).map_or_else(InnerAttrs::default, |file_ast| InnerAttrs {
-            cfgs: module_scope::cfg_predicates(&file_ast.attrs),
-            test_only: test_scope::attrs_test_only(&file_ast.attrs),
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// The `#![cfg(..)]` predicates of a route file's own inner attributes: they
-/// gate every route in it, as its declaration's `#[cfg(..)]` does.
+/// The `#![cfg(..)]` predicates of a route file's own inner attributes (none
+/// for a file that cannot be read or parsed): they gate every route in it, as
+/// its declaration's `#[cfg(..)]` does.
 fn inner_cfgs(file: &Path) -> Vec<String> {
-    inner_attrs(file).cfgs.clone()
+    file_facts::of(file).map_or_else(Vec::new, |facts| facts.inner_cfgs.clone())
 }
 
 /// The compile error of a fast-path `file` whose stored handler is declared
@@ -71,7 +45,7 @@ fn reject_stored_inline_module(
 
 /// Whether `file` is test-only through its own inner `#![cfg(test)]`.
 fn inner_test_only(file: &Path) -> bool {
-    inner_attrs(file).test_only
+    file_facts::of(file).is_some_and(|facts| facts.inner_test_only)
 }
 
 /// Kebab-case a route path for the file-based routing convention
@@ -227,7 +201,8 @@ fn keep_twin_file_ast(
     file_path: &str,
     has_twins: bool,
 ) {
-    if has_twins && let Some(file_ast) = crate::schema_macro::file_cache::get_parsed_file(file) {
+    if has_twins && let Some(file_ast) = { crate::schema_macro::file_cache::get_parsed_file(file) }
+    {
         file_asts.entry(file_path.to_owned()).or_insert(file_ast);
     }
 }
@@ -334,8 +309,16 @@ fn push_parsed_routes(
     // `not_test_twin_routes`). They stay out of `routes`: a build that compiles
     // one in mounts it through `cfg_routes` (gated `cfg(all(not(test)))`), and a
     // test build does not compile it, so it is documented exactly once, here.
+    let route_fns: Vec<file_facts::RouteFn> = file_ast
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(fn_item) => file_facts::RouteFn::of(fn_item),
+            _ => None,
+        })
+        .collect();
     metadata.documented_twins.extend(not_test_twin_routes(
-        file_ast,
+        &route_fns,
         (file_path.as_str(), base_path, module_path.as_str()),
         module_cfg,
         &[],
@@ -595,71 +578,53 @@ fn production_only_meta(meta: &syn::Meta) -> bool {
             .is_ok_and(|members| !members.is_empty() && members.iter().all(production_only_meta))
 }
 
-/// The `not(test)`-only routes of `file_ast` that `stored_names` does not name,
+/// The `not(test)`-only routes among `route_fns` (the top-level `#[route]` fns
+/// of one file, see [`file_facts::RouteFn`]) that `stored_names` does not name,
 /// as documented route metadata. A route behind such a gate is compiled out of
 /// the test build, so no stored entry records it, while `cargo build` documents
 /// it. A fn named by a stored entry is the twin case (`production_twin_routes`)
 /// or a feature-gated alternative (a documented gap), so it is skipped here.
 fn not_test_twin_routes(
-    file_ast: &syn::File,
+    route_fns: &[file_facts::RouteFn],
     (file_path, base_path, module_path): (&str, &str, &str),
     module_cfg: &[String],
     stored_names: &[&str],
 ) -> Vec<RouteMetadata> {
-    file_ast
-        .items
+    route_fns
         .iter()
-        .filter_map(|item| {
-            let Item::Fn(fn_item) = item else {
-                return None;
-            };
-            let name = fn_item.sig.ident.to_string();
-            if stored_names.contains(&name.trim_start_matches("r#"))
-                || test_scope::attrs_test_harness(&fn_item.attrs)
-            {
+        .filter_map(|route_fn| {
+            if stored_names.contains(&route_fn.name.trim_start_matches("r#")) {
                 return None;
             }
             let mut cfg = module_cfg.to_vec();
-            cfg.extend(module_scope::cfg_predicates(&fn_item.attrs));
+            cfg.extend(route_fn.own_cfg.iter().cloned());
             if !only_outside_test(&cfg) {
                 return None;
             }
-            let route_info = extract_route_info(&fn_item.attrs)?;
-            let route_path = build_route_path(base_path, route_info.path.as_deref());
-            Some(parsed_route_metadata(
-                fn_item,
-                route_info,
-                route_path,
-                module_path.to_owned(),
-                file_path.to_owned(),
-            ))
+            let mut route = route_fn.route.clone();
+            route.path = build_route_path(base_path, route_fn.custom_path.as_deref());
+            module_path.clone_into(&mut route.module_path);
+            file_path.clone_into(&mut route.file_path);
+            Some(route)
         })
         .collect()
 }
 
-/// `not_test_twin_routes` of a fast-path `file`; its stored entries name the
-/// routes the test build kept. Only a file whose text mentions `not` can hold
-/// such a gate, so any other file is not parsed. Without a gate on the file's
-/// module (`module_cfg` empty) a route's gate is its own `#[cfg]` /
-/// `#[cfg_attr]`, so a file whose text has no `cfg` is not parsed either.
+/// `not_test_twin_routes` of a fast-path `file` (read off its `file_facts`);
+/// its stored entries name the routes the test build kept.
 fn unstored_not_test_routes(
     file: &Path,
     (file_path, base_path, module_path): (&str, &str, &str),
     module_cfg: &[String],
     stored_routes: &[&StoredRouteInfo],
 ) -> Vec<RouteMetadata> {
-    if !crate::schema_macro::file_cache::get_file_content(file).is_some_and(|content| {
-        content.contains("not") && (!module_cfg.is_empty() || content.contains("cfg"))
-    }) {
-        return Vec::new();
-    }
     let stored_names: Vec<&str> = stored_routes
         .iter()
         .map(|stored| stored.fn_name.trim_start_matches("r#"))
         .collect();
-    crate::schema_macro::file_cache::get_parsed_file(file).map_or_else(Vec::new, |file_ast| {
+    file_facts::of(file).map_or_else(Vec::new, |facts| {
         not_test_twin_routes(
-            &file_ast,
+            &facts.route_fns,
             (file_path, base_path, module_path),
             module_cfg,
             &stored_names,
@@ -690,7 +655,7 @@ fn unloadable_route_file(file: &Path) -> String {
 /// The hash of the `mod` table of the route folder `folder_path` (see
 /// `ModuleTable::digest`), which the route-cache key covers.
 pub fn module_table_hash(folder_path: &Path) -> u64 {
-    module_tree::ModuleTable::new(folder_path).digest()
+    module_tree::ModuleTable::shared(folder_path).digest()
 }
 
 /// Collect routes from a folder (structs come from `SCHEMA_STORAGE`, not
@@ -780,7 +745,7 @@ pub fn collect_metadata_from_files<'a>(
     let folder_module = crate::router_codegen::route_dir_module_path(folder_name);
     // The `mod` chain of every route file of the folder, read off the module
     // tree once (`#[path]` modules of any directory included).
-    let modules = module_tree::ModuleTable::new(folder_path);
+    let modules = module_tree::ModuleTable::shared(folder_path);
     let mut test_scope = test_scope::TestScope::current();
     for file in files {
         if file.extension().is_none_or(|e| e != "rs") {

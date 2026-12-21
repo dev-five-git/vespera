@@ -29,24 +29,9 @@ pub use schema::{
     parse_struct_to_schema, rename_field, strip_raw_prefix_owned, validate_enum_for_schema,
 };
 
-/// The text of `ident` without its `r#` prefix, read with ONE `to_string`:
-/// under a real compiler every `Ident == "X"` comparison and every `unraw()`
-/// crosses the proc-macro bridge and allocates, so `ident.unraw() == "X"` costs
-/// two round trips.
-pub fn ident_text(ident: &proc_macro2::Ident) -> String {
-    let mut text = ident.to_string();
-    if text.starts_with("r#") {
-        text.drain(..2);
-    }
-    text
-}
-
-/// Whether `ident`, without its `r#` prefix, is `name` (`ident.unraw() ==
-/// name` with one `to_string`, see [`ident_text`]).
-pub fn ident_is(ident: &proc_macro2::Ident, name: &str) -> bool {
-    let text = ident.to_string();
-    text.strip_prefix("r#").unwrap_or(&text) == name
-}
+// One `to_string` per ident (raw prefix stripped), shared with the schema
+// converter; see `schema::ident_text`.
+pub use schema::ident_text::{ident_is, ident_text};
 
 #[cfg(test)]
 mod tests_raw_sweep;

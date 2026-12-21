@@ -15,6 +15,11 @@
   alias, a struct-typed `Path<ItemPath>` returning `Result<Json<T>, AppError>`,
   and a query + body returning the alias under a `use .. as ApiResult` rename
   (the fifth keeps the default shape).
+  -Rich adds, per route, a payload exercising the schema converter's slower
+  paths: doc comments, serde rename / alias / default, `#[schema(...)]`
+  constraints, a flattened member, generic instances (`Page<Req>`,
+  `Envelope<Circle>`) as fields and an internally tagged enum with
+  newtype-over-struct variants (an `x` after the output prefix: `rxN`).
   Measure with scripts/measure-stress.ps1.
 #>
 param(
@@ -22,11 +27,12 @@ param(
   [string]$Out = "",
   [switch]$Control,
   [string]$Keep = "",
-  [switch]$Extended
+  [switch]$Extended,
+  [switch]$Rich
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $Routes) }
+if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $(if ($Rich) { "x" } else { "" }) + $Routes) }
 # .NET file APIs (WriteAllText) resolve a relative path against the process
 # directory, which `Set-Location` does not change: resolve it once, against
 # the PowerShell location, so every later use names the same directory.
@@ -43,6 +49,9 @@ publish = false
 
 [workspace]
 
+[features]
+extra = []
+
 [dependencies]
 vespera = { path = "$repoFwd/crates/vespera" }
 serde = { version = "1", features = ["derive"] }
@@ -51,7 +60,7 @@ serde = { version = "1", features = ["derive"] }
 if (Test-Path "$repo\Cargo.lock") { Copy-Item "$repo\Cargo.lock" "$Out\Cargo.lock" -Force }
 
 [IO.File]::WriteAllText("$Out\src\lib.rs", @"
-#![allow(clippy::all, clippy::pedantic, unused)]
+#![allow(clippy::all, clippy::pedantic, unused, deprecated)]
 pub mod models;
 mod routes;
 use vespera::{axum, vespera};
@@ -67,6 +76,7 @@ for ($d = 7; $d -ge 0; $d--) {
   [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Deep$d { pub id: u64, pub label: String, pub inner: Option<Box<$(if ($d -eq 7) { 'String' } else { "Deep$($d + 1)" })>>, pub items: Vec<$inner> }`n")
 }
 [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct Page<T> { pub items: Vec<T>, pub total: u64, pub next: Option<String> }`n")
+[void]$hub.AppendLine("/// Generic envelope.`n#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Envelope<T> { pub data: T, #[serde(default)] pub request_id: Option<String> }`n")
 if ($Extended) {
   [void]$hub.AppendLine("use vespera::axum::{Json, http::StatusCode, response::{IntoResponse, Response}};`n")
   [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct SharedPagination { pub page: Option<u32>, pub per_page: Option<u32>, pub sort: Option<String>, #[serde(rename = `"q`")] pub query: Option<String> }`n")
@@ -82,11 +92,23 @@ $modLines = New-Object Text.StringBuilder
 for ($f = 0; $f -lt $files; $f++) {
   [void]$modLines.AppendLine("pub mod g$f;")
   $sb = New-Object Text.StringBuilder
-  [void]$sb.AppendLine("use serde::{Deserialize, Serialize};`nuse vespera::Schema;`nuse vespera::axum::Json;`nuse crate::models::{Deep0, Page};`n")
+  [void]$sb.AppendLine("use serde::{Deserialize, Serialize};`nuse vespera::Schema;`nuse vespera::axum::Json;`nuse crate::models::{Deep0, Envelope, Page};`n")
   if ($Extended) {
     [void]$sb.AppendLine("use vespera::Validated;`nuse vespera::axum::extract::{Path, Query};`nuse crate::models::{AppError, AppResult, ItemPath, SharedPagination};`nuse crate::models::AppResult as ApiResult;`n")
   }
   $lo = $f * $per; $hi = [Math]::Min($Routes, $lo + $per) - 1
+  # Per-file extras that exercise the collector's pre-filters and the
+  # request-view fixpoint / collapse: a `not_found`-style identifier (the
+  # `not` + `cfg` text pre-filters), a request-only DTO (its `{Name}Input`
+  # view is collapsed back onto `{Name}`), a `cfg(not(test))` / `cfg(test)`
+  # twin route pair, a feature-gated route and a `#[cfg(test)] mod tests`.
+  [void]$sb.AppendLine("pub fn not_found_g$f() -> &'static str { `"cannot find`" }`n")
+  [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct Create$f { pub name: String, pub note: Option<String>, pub tags: Vec<String> }`n")
+  [void]$sb.AppendLine("#[vespera::route(post, path = `"/create$f`")]`npub async fn create$f(Json(body): Json<Create$f>) -> Json<u64> { Json(body.tags.len() as u64) }`n")
+  [void]$sb.AppendLine("#[cfg(not(test))]`n#[vespera::route(get, path = `"/twin$f`")]`npub async fn twin$f() -> &'static str { `"prod`" }`n")
+  [void]$sb.AppendLine("#[cfg(test)]`n#[vespera::route(get, path = `"/twin$f`")]`npub async fn twin$f() -> &'static str { `"test`" }`n")
+  [void]$sb.AppendLine("#[cfg(feature = `"extra`")]`n#[vespera::route(get, path = `"/gated$f`")]`npub async fn gated$f() -> &'static str { `"gated`" }`n")
+  [void]$sb.AppendLine("#[cfg(test)]`nmod tests {`n    use super::*;`n    #[test]`n    fn not_found_is_text() { assert_eq!(not_found_g$f(), `"cannot find`"); }`n}`n")
   for ($i = $lo; $i -le $hi; $i++) {
     $rule = if ($Extended) { "#[schema(min_length = 1)] " } else { "" }
     [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Req$i { pub id: u64, $($rule)pub name: String, pub note: Option<String>, pub tags: Vec<String>, pub score: f64, pub active: bool }`n")
@@ -104,6 +126,62 @@ for ($f = 0; $f -lt $files; $f++) {
     if ($i % 30 -eq 0) {
       [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct Node$i { pub id: u64, pub children: Vec<Node$i>, pub parent: Option<Box<Node$i>> }`n")
       $extra += ", pub node: Node$i"
+    }
+    if ($Rich) {
+      # Every route (with -Rich): documented fields, serde renames / aliases /
+      # defaults, #[schema(...)] constraints, a flattened member, a generic
+      # instance (Page<T> / Envelope<T>) as a field and an internally tagged
+      # enum with newtype-over-struct variants.
+      [void]$sb.AppendLine(@"
+/// Paging cursor $i.
+#[derive(Default, Clone, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "camelCase")]
+pub struct Cursor$i {
+    /// Page size.
+    #[schema(minimum = 1, maximum = 500)]
+    pub page_size: u32,
+    #[serde(default, alias = "after")]
+    pub after_id: Option<String>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize, Schema)]
+pub struct Circle$i { pub radius: f64 }
+
+#[derive(Default, Clone, Serialize, Deserialize, Schema)]
+pub struct Rect$i { pub w: f64, pub h: f64 }
+
+/// Shape $i.
+#[derive(Default, Clone, Serialize, Deserialize, Schema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Shape$i {
+    Circle(Circle$i),
+    Rect(Rect$i),
+    #[default]
+    #[serde(rename = "none")]
+    Empty,
+}
+
+/// Rich payload $i.
+#[derive(Default, Clone, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "camelCase")]
+pub struct Rich$i {
+    /// Display title.
+    #[schema(min_length = 1, max_length = 64)]
+    #[serde(rename = "displayTitle")]
+    pub title: String,
+    #[serde(flatten)]
+    pub cursor: Cursor$i,
+    pub page: Page<Req$i>,
+    pub wrapped: Envelope<Circle$i>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Shape$i>,
+    #[schema(min_items = 1, max_items = 8)]
+    pub labels: Vec<String>,
+    #[deprecated]
+    pub legacy: Option<i64>,
+}
+"@)
+      $extra += ", pub rich: Rich$i"
     }
     [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Resp$i { pub id: u64, pub req: Req$i, pub deep: Deep0$extra }`n")
     if ($i % 20 -eq 0) {
@@ -127,6 +205,14 @@ for ($f = 0; $f -lt $files; $f++) {
   }
   [IO.File]::WriteAllText("$Out\src\routes\g$f.rs", $sb.ToString())
 }
+# A `#[cfg]`-gated route module: its routes reach the router as gated
+# `.route(..)` statements (checked against the ungated claims).
+[void]$modLines.AppendLine("#[cfg(feature = `"extra`")]`npub mod gated;")
+$gated = New-Object Text.StringBuilder
+for ($g = 0; $g -lt 3; $g++) {
+  [void]$gated.AppendLine("#[vespera::route(get, path = `"/g$g`")]`npub async fn extra$g() -> &'static str { `"extra`" }`n")
+}
+[IO.File]::WriteAllText("$Out\src\routes\gated.rs", $gated.ToString())
 [IO.File]::WriteAllText("$Out\src\routes\mod.rs", $modLines.ToString())
 
 if ($Control) {
