@@ -63,8 +63,8 @@ impl SharedIdents {
         // names (this runs on every expansion, cache hits included, for the
         // storage-verdict key) and nothing is grouped or looked up.
         let mut seen: HashSet<&str> = HashSet::with_capacity(structs.len());
-        let idents = structs.iter().filter_map(|meta| declared_ident(meta));
-        if idents.fold(true, |unique, ident| seen.insert(ident) && unique) {
+        let mut idents = structs.iter().filter_map(|meta| declared_ident(meta));
+        if idents.all(|ident| seen.insert(ident)) {
             return Self::default();
         }
         let mut by_ident: BTreeMap<&str, Vec<&StructMetadata>> = BTreeMap::new();
