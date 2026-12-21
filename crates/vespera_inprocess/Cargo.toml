@@ -76,12 +76,12 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 # `rt-multi-thread`: `tokio::task::block_in_place`, which the bidirectional
 # small-body fast path (`streaming/inline_pull.rs`) runs an inline request
 # pull under, so a pull may use Tokio's blocking APIs on the `block_on` thread.
-tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.55", features = ["rt", "rt-multi-thread", "sync", "time"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["json", "query", "tokio", "http1"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
 # `FutureExt::catch_unwind` for the `async_spawn_pattern` bench, which
 # A/Bs the vespera_jni `dispatchAsync` spawn-mechanism change (inner
 # `tokio::spawn` vs in-place `catch_unwind`).
