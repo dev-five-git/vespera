@@ -655,7 +655,10 @@ mod tests {
             (first, second)
         });
         assert_eq!((first, second), (Some(9), Some(9)));
-        assert!(deps.plain_shareable().is_none(), "a racy text is not shared");
+        assert!(
+            deps.plain_shareable().is_none(),
+            "a racy text is not shared"
+        );
         assert!(deps.still_valid());
     }
 

@@ -247,7 +247,13 @@ mod tests {
         let names_of = |files: &[SourceFile]| {
             files
                 .iter()
-                .map(|file| file.path.file_name().unwrap().to_string_lossy().into_owned())
+                .map(|file| {
+                    file.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .collect::<Vec<_>>()
         };
         // One build more than the memo holds: the last insert starts it over.
@@ -257,7 +263,11 @@ mod tests {
                 format!("memo_cap_bin{round}"),
             );
             file_cache::bump_epoch();
-            assert_eq!(names_of(&lookup_files(&src)), ["routes.rs"], "round {round}");
+            assert_eq!(
+                names_of(&lookup_files(&src)),
+                ["routes.rs"],
+                "round {round}"
+            );
         }
         // The first build's entry was dropped with the rest: asking again
         // recomputes it, and the answer is unchanged.

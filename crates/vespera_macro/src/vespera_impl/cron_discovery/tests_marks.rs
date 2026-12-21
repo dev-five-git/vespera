@@ -47,7 +47,10 @@ fn an_unreadable_listed_file_is_skipped_and_the_scan_continues() {
     let src = krate.path().join("src");
     std::fs::write(src.join("gone.rs"), "pub fn gone() {}\n").unwrap();
     crate::schema_macro::file_cache::bump_epoch();
-    assert_eq!(crate::schema_macro::file_cache::list_rs_files(&src).len(), 2);
+    assert_eq!(
+        crate::schema_macro::file_cache::list_rs_files(&src).len(),
+        2
+    );
     std::fs::remove_file(src.join("gone.rs")).unwrap();
     assert!(!has_scan_marker(&src));
 

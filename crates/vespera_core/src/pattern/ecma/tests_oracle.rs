@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 
 use regex_syntax::ast::parse::Parser;
 
-use super::{build, ecma_pattern};
+use super::{build, ecma_incompatibility, ecma_pattern};
 
 /// ECMA-262 `\d`.
 const fn is_digit(c: char) -> bool {
@@ -379,6 +379,11 @@ fn random_patterns_match_like_the_ecma_oracle() {
         let caseless = random.below(3) == 0;
         let mut pattern = String::from(if caseless { "(?i)" } else { "" });
         write_nodes(&mut pattern, &nodes);
+        // The macro refuses a construct ECMA-262 reads differently (see
+        // `ecma_incompatibility`); this oracle models the ECMA subset only.
+        if ecma_incompatibility(&pattern).is_some() {
+            continue;
+        }
         let regex = build(&pattern).unwrap_or_else(|error| panic!("{pattern}: {error}"));
         let random_texts: Vec<String> = (0..24).map(|_| random.text()).collect();
         for text in texts.iter().chain(&random_texts) {
@@ -471,11 +476,18 @@ const TOKENS: [&str; 44] = [
 #[test]
 fn build_never_panics_and_falls_back_to_the_pattern_as_written() {
     let mut random = Random(0xD1B5_4A32_D192_ED03);
-    let (mut respelled, mut fell_back) = (0_u32, 0_u32);
+    let (mut respelled, mut fell_back, mut refused) = (0_u32, 0_u32, 0_u32);
     for _ in 0..20_000 {
         let pattern: String = (0..=random.below(8))
             .map(|_| random.pick(&TOKENS))
             .collect();
+        // A construct the macro refuses (see `ecma_incompatibility`) is an
+        // error whatever the respelling does.
+        if ecma_incompatibility(&pattern).is_some() {
+            assert!(build(&pattern).is_err(), "{pattern:?}");
+            refused += 1;
+            continue;
+        }
         let built = build(&pattern);
         let as_written = super::build_as_written(&pattern);
         let ecma = ecma_pattern(&pattern);
@@ -512,4 +524,5 @@ fn build_never_panics_and_falls_back_to_the_pattern_as_written() {
     }
     assert!(respelled > 1_000, "the run respelled {respelled} patterns");
     assert!(fell_back > 0, "the run never took the as-written fallback");
+    assert!(refused > 0, "the run never met a refused construct");
 }
