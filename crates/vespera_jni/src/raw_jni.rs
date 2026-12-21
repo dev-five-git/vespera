@@ -24,8 +24,8 @@
 //! whose previous JNI interaction left it clean.  The functions that cannot
 //! throw at all for the arguments their callers prove ([`array_length`] of a
 //! non-null array, [`set_byte_array_region`] / [`get_byte_array_region`]
-//! inside the array's bounds, [`delete_local_ref`], the direct-buffer
-//! queries) are issued with no check.
+//! inside the array's bounds, [`delete_local_ref`], [`delete_global_ref`], the
+//! direct-buffer queries) are issued with no check.
 //!
 //! # Common safety contract
 //!
@@ -201,6 +201,24 @@ pub unsafe fn delete_local_ref(env: *mut JNIEnv, obj: jobject) {
     }
     // SAFETY: see the function contract.
     unsafe { (table(env).v1_1.DeleteLocalRef)(env, obj) }
+}
+
+/// `DeleteGlobalRef` (cannot throw, exception-safe, creates no local
+/// reference; `NULL` is skipped).
+///
+/// # Safety
+///
+/// `env` is the current thread's valid `JNIEnv` (a pending exception is
+/// allowed); `obj` is a GLOBAL reference (or `NULL`) that the caller owns and
+/// that nothing uses or deletes again — in particular no `jni::refs::Global`
+/// wrapper of it may run its `Drop` afterwards.
+#[inline]
+pub unsafe fn delete_global_ref(env: *mut JNIEnv, obj: jobject) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: see the function contract.
+    unsafe { (table(env).v1_1.DeleteGlobalRef)(env, obj) }
 }
 
 /// One `ExceptionCheck` after a `Call*MethodA`: `Err(Thrown)` (exception
