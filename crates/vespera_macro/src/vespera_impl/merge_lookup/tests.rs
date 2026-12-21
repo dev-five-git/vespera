@@ -73,6 +73,16 @@ fn catch_all_marker_never_reaches_the_typed_document() {
 #[test]
 fn catch_all_markers_distinguish_marked_and_older_specs() {
     assert_eq!(catch_all_markers(r#"{"openapi":"3.1.0"}"#), None);
+    // Not one JSON object: no markers, as a `Value` parse would have none.
+    assert_eq!(catch_all_markers("[1]"), None);
+    assert_eq!(catch_all_markers(r#"{"vespera-catch-all":{}} x"#), None);
+    // A repeated marker key keeps its last value.
+    assert_eq!(
+        catch_all_markers(
+            r#"{"vespera-catch-all":{"/a/{b}":"b"},"x":[1,{"y":null}],"vespera-catch-all":{"/c/{d}":"d"}}"#
+        ),
+        Some(BTreeMap::from([("/c/{d}".to_owned(), "d".to_owned())]))
+    );
     // Present but undeserializable: lenient, not an empty (exact) map.
     assert_eq!(catch_all_markers(r#"{"vespera-catch-all":5}"#), None);
     assert_eq!(
@@ -173,7 +183,9 @@ dep=/t/librenamed_pkg-0a1b2c3d.rlib",
     // ... and the ambiguity itself is a compile error naming the
     // candidates; a found or unique export is not.
     let ambiguous = |path: &str| {
-        ambiguous_export_error(&syn::parse_str(path).unwrap(), &UseAliases::default(), dir)
+        let path: syn::Path = syn::parse_str(path).unwrap();
+        let resolved = resolve_export(&path, &UseAliases::default(), dir);
+        ambiguous_export_error(&path, resolved, dir)
     };
     insta::assert_snapshot!(
         "ambiguous_export",
@@ -194,7 +206,11 @@ dep=/t/librenamed_pkg-0a1b2c3d.rlib",
     assert_eq!(
         ambiguous_export_error(
             &syn::parse_str("dep::ChildApp").unwrap(),
-            &UseAliases::default(),
+            resolve_export(
+                &syn::parse_str("dep::ChildApp").unwrap(),
+                &UseAliases::default(),
+                &dir.join("absent")
+            ),
             &dir.join("absent")
         ),
         None

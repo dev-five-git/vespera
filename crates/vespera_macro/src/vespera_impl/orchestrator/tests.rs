@@ -653,10 +653,7 @@ fn test_process_vespera_macro_cache_hit() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "cache"))
         .expect("the first call writes a route cache");
-    let mut json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
-    json["hit_probe"] = serde_json::Value::Bool(true);
-    fs::write(&cache, json.to_string()).unwrap();
+    crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
 
     // Second call: cache HIT
     let result2 = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site());
@@ -694,10 +691,7 @@ fn process_export_app_reuses_fresh_cache_and_sidecar() {
     // Mark the cache file: a MISS rewrites it (dropping the marker), a HIT
     // leaves it untouched — equal tokens alone hold on a miss as well.
     let cache = get_export_cache_path("CachedApp", &folder, "");
-    let mut json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
-    json["hit_probe"] = serde_json::Value::Bool(true);
-    fs::write(&cache, json.to_string()).unwrap();
+    crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
     let second = process_export_app(
         &name,
         &folder,
@@ -819,10 +813,7 @@ fn distinct_invocations_in_one_crate_keep_separate_caches_and_specs() {
         .collect();
     assert_eq!(caches.len(), 2, "one route cache per invocation");
     for cache in &caches {
-        let mut json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(cache).unwrap()).unwrap();
-        json["hit_probe"] = serde_json::Value::Bool(true);
-        fs::write(cache, json.to_string()).unwrap();
+        crate::vespera_impl::cache::mark_cache_hit_probe(cache);
     }
 
     for (processed, title) in apps.iter().zip(["Default API", "Admin API"]) {

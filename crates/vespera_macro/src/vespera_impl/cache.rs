@@ -20,11 +20,17 @@ use super::stable_hash::{feed_opt_str, feed_str, feed_strs};
 /// Current cache format. Bump when the on-disk layout changes —
 /// old caches deserialize with `cache_format: 0` (serde default) and
 /// are treated as a miss.
-pub(super) const CACHE_FORMAT: u32 = 2;
+pub(super) const CACHE_FORMAT: u32 = 3;
 
 /// Cache for avoiding redundant route scanning and OpenAPI generation.
 /// Persisted to `target/vespera/routes-<tag>.cache` across builds (one
 /// file per `vespera!` invocation — see `super::invocation`).
+///
+/// The file is this header's JSON on its first line, then the cached route
+/// metadata's JSON (compact JSON never holds a raw newline): the header alone
+/// decides freshness, so a stale cache never deserializes its metadata, and
+/// the metadata is serialized straight from the scan instead of being cloned
+/// for it (see [`write_cache`], [`read_fresh_cache`]).
 ///
 /// The spec JSON strings themselves live in **sidecar files** (the
 /// `include_str!` embed file and the pretty sidecar) — the cache only
@@ -52,8 +58,6 @@ pub(super) struct VesperaCache {
     pub(super) schema_hash: u64,
     /// Hash of OpenAPI config (title, version, servers, docs_url, etc.)
     pub(super) config_hash: u64,
-    /// Cached route/struct metadata
-    pub(super) metadata: CollectedMetadata,
     /// Content hash of the compact spec in the embed sidecar file
     /// (content-addressed `vespera_spec-<tag>-<16 hex>.json`, see
     /// `openapi_io::embed_spec_path`).  `None` if docs disabled.
@@ -78,6 +82,12 @@ pub(super) struct VesperaCache {
     /// same metadata trust as the sidecar fingerprints. Empty in an older cache.
     #[serde(default)]
     pub(super) openapi_file_fingerprints: HashMap<String, u64>,
+    /// Metadata fingerprint (mtime + len) of an `export_app!`'s
+    /// content-addressed include copy, recorded when it was written next to
+    /// the sidecar it was cut from: a hit whose sidecar and copy both still
+    /// carry their fingerprints reads neither. `None` for `vespera!`.
+    #[serde(default)]
+    pub(super) include_fingerprint: Option<u64>,
 }
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared
@@ -143,12 +153,14 @@ pub(super) fn sidecar_matches(
     if expected_fingerprint.is_some_and(|fingerprint| path_fingerprint(path) == Some(fingerprint)) {
         return true;
     }
+    super::profile::bump(super::profile::Counter::FileRead);
     std::fs::read_to_string(path).is_ok_and(|content| hash_str(&content) == hash)
 }
 
 /// Deterministic content hash for sidecar spec validation. It names the
 /// content-addressed sidecar file, so it uses the fixed [`stable_hash`] FNV-1a.
 pub(super) fn hash_str(s: &str) -> u64 {
+    super::profile::bump(super::profile::Counter::FnvPass);
     super::stable_hash::stable_str_hash(s)
 }
 
@@ -157,6 +169,18 @@ pub enum MergeSpecRead {
     Error(String),
 }
 
+/// Why a merged child's spec could not be used (see
+/// [`MergeSpecCache::take_child_spec`]).
+pub enum ChildSpecError {
+    /// The sidecar could not be read.
+    Read(String),
+    /// It does not deserialize as an OpenAPI document.
+    Parse(String),
+}
+
+/// One expansion's view of its merged children: each merge path is resolved,
+/// each sidecar read, deserialized and scanned for its catch-all markers at
+/// most once, however many checks consult it.
 pub struct MergeSpecCache {
     dir: Option<PathBuf>,
     /// The `vespera!` call-site file.
@@ -166,6 +190,13 @@ pub struct MergeSpecCache {
     /// never parses its call-site file.
     aliases: std::cell::OnceCell<super::merge_lookup::UseAliases>,
     reads: HashMap<PathBuf, MergeSpecRead>,
+    /// [`Self::resolve`] per merge path (its segments, all it reads).
+    resolved: std::cell::RefCell<HashMap<Vec<String>, Option<super::merge_lookup::ResolvedExport>>>,
+    /// The deserialized child spec per sidecar (or why it is unusable); the
+    /// spec merge takes it out.
+    parsed: HashMap<PathBuf, Result<vespera_core::openapi::OpenApi, ChildSpecError>>,
+    /// The catch-all markers per sidecar.
+    markers: HashMap<PathBuf, Option<std::collections::BTreeMap<String, String>>>,
 }
 
 impl MergeSpecCache {
@@ -180,6 +211,9 @@ impl MergeSpecCache {
             call_site: call_site.map(Path::to_path_buf),
             aliases: std::cell::OnceCell::new(),
             reads: HashMap::new(),
+            resolved: std::cell::RefCell::default(),
+            parsed: HashMap::new(),
+            markers: HashMap::new(),
         }
     }
 
@@ -193,7 +227,23 @@ impl MergeSpecCache {
         &self,
         merge_path: &syn::Path,
     ) -> Option<super::merge_lookup::ResolvedExport> {
-        super::merge_lookup::resolve_export(merge_path, self.aliases(), self.dir.as_ref()?)
+        let segments: Vec<String> = merge_path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if let Some(resolved) = self.resolved.borrow().get(&segments) {
+            return resolved.clone();
+        }
+        super::profile::bump(super::profile::Counter::MergeResolve);
+        let resolved = self
+            .dir
+            .as_ref()
+            .and_then(|dir| super::merge_lookup::resolve_export(merge_path, self.aliases(), dir));
+        self.resolved
+            .borrow_mut()
+            .insert(segments, resolved.clone());
+        resolved
     }
 
     /// Reject a merge path whose export several crates published (see
@@ -213,15 +263,13 @@ impl MergeSpecCache {
             let Some(dir) = self.dir.as_ref() else {
                 return Ok(());
             };
-            super::merge_lookup::ambiguous_export_error(merge_path, self.aliases(), dir).map_or(
-                Ok(()),
-                |message| {
+            super::merge_lookup::ambiguous_export_error(merge_path, self.resolve(merge_path), dir)
+                .map_or(Ok(()), |message| {
                     Err(syn::Error::new(
                         syn::spanned::Spanned::span(merge_path),
                         message,
                     ))
-                },
-            )
+                })
         })
     }
 
@@ -241,11 +289,64 @@ impl MergeSpecCache {
     /// which is exactly the cost this cache exists to avoid.
     pub(super) fn read(&mut self, path: &Path) -> &MergeSpecRead {
         self.reads.entry(path.to_path_buf()).or_insert_with(|| {
+            super::profile::bump(super::profile::Counter::FileRead);
             match std::fs::read_to_string(path) {
                 Ok(content) => MergeSpecRead::Present(content),
                 Err(err) => MergeSpecRead::Error(err.to_string()),
             }
         })
+    }
+
+    /// Read and deserialize the child spec at `path` once.
+    fn load_child_spec(&mut self, path: &Path) {
+        if self.parsed.contains_key(path) {
+            return;
+        }
+        let parsed = match self.read(path) {
+            MergeSpecRead::Present(content) => {
+                super::profile::bump(super::profile::Counter::MergeParse);
+                serde_json::from_str(content)
+                    .map_err(|error| ChildSpecError::Parse(error.to_string()))
+            }
+            MergeSpecRead::Error(error) => Err(ChildSpecError::Read(error.clone())),
+        };
+        self.parsed.insert(path.to_path_buf(), parsed);
+    }
+
+    /// The child spec at `path`, deserialized; `None` when it cannot be read
+    /// or does not deserialize.
+    pub(super) fn child_spec(&mut self, path: &Path) -> Option<&vespera_core::openapi::OpenApi> {
+        self.load_child_spec(path);
+        self.parsed.get(path)?.as_ref().ok()
+    }
+
+    /// The child spec at `path`, taken out (the spec merge consumes it), or
+    /// why it cannot be used.
+    pub(super) fn take_child_spec(
+        &mut self,
+        path: &Path,
+    ) -> Result<vespera_core::openapi::OpenApi, ChildSpecError> {
+        self.load_child_spec(path);
+        self.parsed
+            .remove(path)
+            .unwrap_or_else(|| Err(ChildSpecError::Read(String::new())))
+    }
+
+    /// The catch-all markers of the child spec at `path` (see
+    /// `merge_lookup::catch_all_markers`); the outer `None` when it cannot be
+    /// read.
+    pub(super) fn catch_all_markers(
+        &mut self,
+        path: &Path,
+    ) -> Option<&Option<std::collections::BTreeMap<String, String>>> {
+        if !self.markers.contains_key(path) {
+            let MergeSpecRead::Present(content) = self.read(path) else {
+                return None;
+            };
+            let markers = super::merge_lookup::catch_all_markers(content);
+            self.markers.insert(path.to_path_buf(), markers);
+        }
+        self.markers.get(path)
     }
 }
 
@@ -594,20 +695,81 @@ fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
     hasher.finish()
 }
 
-/// Try to read and deserialize a cache file. Returns None on any failure.
-pub(super) fn read_cache(cache_path: &Path) -> Option<VesperaCache> {
-    let content = std::fs::read_to_string(cache_path).ok()?;
-    serde_json::from_str(&content).ok()
+/// A fresh cache: its header and its route metadata.
+pub(super) struct FreshCache {
+    pub(super) header: VesperaCache,
+    pub(super) metadata: CollectedMetadata,
 }
 
-/// Write cache to disk. Failures are silently ignored (cache is best-effort).
-pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache) {
+impl std::ops::Deref for FreshCache {
+    type Target = VesperaCache;
+
+    fn deref(&self) -> &VesperaCache {
+        &self.header
+    }
+}
+
+/// Test-only: add a `hit_probe` key to the header of the cache at `path` (a
+/// miss rewrites the file and drops it, a hit leaves it).
+#[cfg(test)]
+pub(super) fn mark_cache_hit_probe(path: &Path) {
+    let content = std::fs::read_to_string(path).unwrap();
+    let (header, metadata) = split_cache(&content);
+    let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    header["hit_probe"] = serde_json::Value::Bool(true);
+    std::fs::write(path, format!("{header}\n{metadata}")).unwrap();
+}
+
+/// The header line and the metadata text of a cache file's `content`.
+fn split_cache(content: &str) -> (&str, &str) {
+    content.split_once('\n').unwrap_or((content, ""))
+}
+
+/// Try to read and deserialize a cache file's header. Returns None on any
+/// failure.
+#[cfg(test)]
+pub(super) fn read_cache(cache_path: &Path) -> Option<VesperaCache> {
+    super::profile::bump(super::profile::Counter::FileRead);
+    let content = std::fs::read_to_string(cache_path).ok()?;
+    serde_json::from_str(split_cache(&content).0).ok()
+}
+
+/// The cache at `cache_path` when it is fresh for `key`; its metadata is
+/// deserialized only then. `None` on any failure (a miss).
+pub(super) fn read_fresh_cache(cache_path: &Path, key: &CacheKey<'_>) -> Option<FreshCache> {
+    read_cache_for(cache_path, key).ok()
+}
+
+/// [`read_fresh_cache`], but a miss keeps the header of a stale cache: its
+/// recorded output hashes and fingerprints let a regeneration that produced
+/// the same specs skip rewriting (and re-reading) the files that hold them.
+pub(super) fn read_cache_for(
+    cache_path: &Path,
+    key: &CacheKey<'_>,
+) -> Result<FreshCache, Option<Box<VesperaCache>>> {
+    super::profile::bump(super::profile::Counter::FileRead);
+    let content = std::fs::read_to_string(cache_path).map_err(|_| None)?;
+    let (header, metadata) = split_cache(&content);
+    let header: VesperaCache = serde_json::from_str(header).map_err(|_| None)?;
+    if !header.is_fresh(key) {
+        return Err(Some(Box::new(header)));
+    }
+    match serde_json::from_str(metadata) {
+        Ok(metadata) => Ok(FreshCache { header, metadata }),
+        Err(_) => Err(Some(Box::new(header))),
+    }
+}
+
+/// Write cache to disk: `cache`'s header line, then `metadata_json`.
+/// Failures are silently ignored (cache is best-effort).
+pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json: &str) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string(cache) {
-        let _ = std::fs::write(cache_path, json);
-    }
+    super::profile::bump(super::profile::Counter::SpecSerialize);
+    // An unserializable header leaves an empty first line: a miss next time.
+    let header = serde_json::to_string(cache).unwrap_or_default();
+    let _ = std::fs::write(cache_path, format!("{header}\n{metadata_json}"));
 }
 
 #[cfg(test)]

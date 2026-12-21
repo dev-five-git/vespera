@@ -34,25 +34,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use quote::ToTokens;
-use syn::ext::IdentExt;
-use syn::parse::ParseStream;
-use syn::punctuated::Punctuated;
-
-use crate::cron_impl::{CronArgs, StoredCronInfo, validate_cron_fn};
+use crate::cron_impl::StoredCronInfo;
 use crate::file_utils::paths_equal_normalized;
 use crate::metadata::CronMetadata;
-use crate::schema_macro::cfg_eval::{Predicate, compiled_out, statically_active, statically_false};
-use crate::schema_macro::field_attrs::field_cfgs;
 use crate::schema_macro::file_cache;
 
-use imports::{CronImports, Inherited, ModuleImports, cron_imports, in_module_form};
+use imports::{CronImports, Inherited, in_module_form};
 use module_index::ModuleIndex;
+use summary::{CfgGate, CronAttr, CronJob, ItemSummary, ModuleSummary};
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
 /// Only a pre-filter: `#[cron ("..")]` is valid Rust too, so the marker is the
 /// name alone and the parse decides what is a job.
-const CRON_ATTR_MARKER: &str = "cron";
+pub(super) const CRON_ATTR_MARKER: &str = "cron";
 
 /// Build the cron job list for one `vespera!` expansion: the storage entries
 /// first (unchanged order), then any job the module-tree scan finds that the
@@ -74,7 +68,12 @@ pub(super) fn discover_cron_jobs(
                 || has_scan_marker(src_dir)
                 || call_site.is_some_and(|call_site| outside_src_has_cron(src_dir, call_site))
         })
-        .and_then(|src_dir| crate_tree(src_dir, call_site));
+        .and_then(|src_dir| {
+            persist::begin(src_dir);
+            let tree = crate_tree(src_dir, call_site);
+            persist::finish();
+            tree
+        });
     let storage = same_target(
         storage,
         tree.as_ref(),
@@ -490,7 +489,7 @@ impl ModuleTree {
         }
         self.files.insert(display.clone());
         self.stack.push(display.clone());
-        if let Some(summary) = file_summary(file) {
+        if let Some(summary) = persist::summary(file, &display) {
             let scope = Scope {
                 mod_dir,
                 module_path,
@@ -570,7 +569,7 @@ impl ModuleTree {
                         // `..` is folded lexically: a verbatim-prefixed base is not
                         // normalised by the filesystem, so `is_file` would miss it.
                         let child = fold_parent_dirs(&base.join(path));
-                        if child.is_file() {
+                        if probe_file(&child) {
                             let dir = child.parent().unwrap_or(base).to_path_buf();
                             self.walk(&child, &dir, &child_path, &gate, own, root);
                         }
@@ -581,7 +580,7 @@ impl ModuleTree {
                             child_dir.join("mod.rs"),
                         ]
                         .into_iter()
-                        .find(|candidate| candidate.is_file())
+                        .find(|candidate| probe_file(candidate))
                         {
                             self.walk(&child, &child_dir, &child_path, &gate, own, root);
                         }
@@ -622,280 +621,6 @@ impl ModuleTree {
     }
 }
 
-/// The `#[cfg]` gate of an item the scan reads, as [`CronMetadata::cfg`]
-/// needs it: `dead` when a predicate is statically false (rustc never compiles
-/// the item), else the predicates still undecided (a statically true one holds
-/// and is dropped). Nested gates combine with [`CfgGate::inside`].
-#[derive(Clone, Default)]
-struct CfgGate {
-    dead: bool,
-    /// Token text of each undecided predicate, outermost first.
-    predicates: Vec<String>,
-}
-
-impl CfgGate {
-    fn of(attrs: &[syn::Attribute]) -> Self {
-        let predicates = field_cfgs(attrs)
-            .iter()
-            .filter_map(|attr| attr.parse_args::<Predicate>().ok())
-            .filter(|predicate| !statically_active(predicate))
-            .map(|predicate| predicate.to_token_stream().to_string())
-            .collect();
-        Self {
-            dead: compiled_out(attrs),
-            predicates,
-        }
-    }
-
-    /// This item's gate inside `outer`, the gate of the enclosing module: both
-    /// must hold, so the job is dead if either is.
-    fn inside(&self, outer: &Self) -> Self {
-        Self {
-            dead: self.dead || outer.dead,
-            predicates: outer
-                .predicates
-                .iter()
-                .chain(&self.predicates)
-                .cloned()
-                .collect(),
-        }
-    }
-}
-
-/// A schedulable job's expression, options and registration `cfg` predicates
-/// (see [`cron_candidates`]).
-type CronJob = (String, crate::metadata::CronOptions, Vec<String>);
-
-/// What the module-tree walk reads off one file: its items (cron functions
-/// only when the file can hold jobs: the name `cron` or a `use` occurs in it).
-/// Plain data derived from one parse, kept while the file is unchanged
-/// (`file_cache::derived`): every `vespera!` walks the whole crate,
-/// route-cache hits included.
-struct FileSummary {
-    module: ModuleSummary,
-}
-
-/// The items of one module (a file or an inline `mod`) and its `use` decisions.
-struct ModuleSummary {
-    imports: ModuleImports,
-    items: Vec<ItemSummary>,
-    /// The file's own inner `#![cfg(..)]` gate (empty for an inline `mod`,
-    /// whose gate is on its declaration).
-    gate: CfgGate,
-}
-
-/// One item the walk reads: a `mod` or a function carrying a cron attribute.
-enum ItemSummary {
-    Mod {
-        /// Unraw name.
-        name: String,
-        /// Its `#[cfg]` gate.
-        gate: CfgGate,
-        /// Its `#[path = "…"]`.
-        path: Option<String>,
-        /// The items of an inline `mod m { .. }`.
-        inline: Option<Box<ModuleSummary>>,
-    },
-    Cron {
-        /// Unraw name.
-        name: String,
-        /// Its `#[cfg]` gate.
-        gate: CfgGate,
-        /// The attributes of the fn that may name vespera's `cron`, in source
-        /// order (see [`cron_attrs`]).
-        attrs: Vec<CronAttr>,
-    },
-}
-
-/// One attribute of a fn that may be a `#[cron]`, whichever path it is spelled
-/// with: which of them is one depends on the imports of the module the fn is
-/// in, so that is decided at walk time.
-struct CronAttr {
-    /// The path the attribute is spelled with (`cron`, `job`, `v::cron`).
-    segments: Vec<String>,
-    /// Its job when its arguments parse and the fn is schedulable (see
-    /// [`cron_attrs`]).
-    job: Option<CronJob>,
-}
-
-impl CronAttr {
-    /// Written bare (`#[cron]`, not `#[vespera::cron]`), or as the module's own
-    /// name (`#[self::cron]`, and `#[crate::cron]` in the crate root).
-    fn is_bare(&self, at_root: bool) -> bool {
-        matches!(in_module_form(&self.segments, at_root), [name] if name == "cron")
-    }
-}
-
-/// The cached [`FileSummary`]: `None` for a file with no `mod`, `use` or cron
-/// attribute (nothing to contribute, never parsed) or one that does not
-/// parse.
-struct CachedSummary(Option<std::rc::Rc<FileSummary>>);
-
-fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
-    file_cache::derived(file, |content| {
-        // A file that imports a name (`use super::job;`, a glob, or a `use` split
-        // over lines) may use a cron alias of its enclosing module without
-        // spelling `cron` itself (see [`CronImports::inheriting`]), so every `use`
-        // keyword is parsed, whatever whitespace follows it (R55-MR5-L1).
-        let collect_jobs = content.contains(CRON_ATTR_MARKER) || content.contains("use");
-        CachedSummary(
-            (content.contains("mod") || collect_jobs)
-                .then(|| syn::parse_file(content).ok())
-                .flatten()
-                .map(|ast| {
-                    let mut module = summarize(&ast.items, collect_jobs);
-                    // The file's own inner `#![cfg(..)]` gates every job in it,
-                    // as its declaration's `#[cfg(..)]` does.
-                    module.gate = CfgGate::of(&ast.attrs);
-                    std::rc::Rc::new(FileSummary { module })
-                }),
-        )
-    })?
-    .0
-    .clone()
-}
-
-fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
-    let imports = cron_imports(items);
-    let items = items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(module) => Some(ItemSummary::Mod {
-                name: module.ident.unraw().to_string(),
-                gate: CfgGate::of(&module.attrs),
-                path: path_attr(&module.attrs),
-                inline: module
-                    .content
-                    .as_ref()
-                    .map(|(_, inner)| Box::new(summarize(inner, collect_jobs))),
-            }),
-            syn::Item::Fn(function)
-                if collect_jobs
-                    && function
-                        .attrs
-                        .iter()
-                        .any(|attr| !cron_candidates(attr).is_empty()) =>
-            {
-                Some(ItemSummary::Cron {
-                    name: function.sig.ident.unraw().to_string(),
-                    gate: CfgGate::of(&function.attrs),
-                    attrs: cron_attrs(function),
-                })
-            }
-            _ => None,
-        })
-        .collect();
-    ModuleSummary {
-        imports,
-        items,
-        gate: CfgGate::default(),
-    }
-}
-
-/// The [`CronAttr`]s of a fn that may be a `#[cron]` (see [`cron_candidates`]).
-/// A fn that is not schedulable (the attribute macro reports its malformed
-/// attributes itself) keeps its candidates, so the walk still indexes it as it
-/// always did, but none of them has a job.
-fn cron_attrs(function: &syn::ItemFn) -> Vec<CronAttr> {
-    let schedulable = validate_cron_fn(function).is_ok();
-    function
-        .attrs
-        .iter()
-        .flat_map(cron_candidates)
-        .map(|mut attr| {
-            if !schedulable {
-                attr.job = None;
-            }
-            attr
-        })
-        .collect()
-}
-
-/// The [`CronAttr`]s one attribute of a fn may carry: itself, or the metas of a
-/// `cfg_attr(p, ..)`. A path with at most two segments (`cron`, `job`,
-/// `v::cron`) may name vespera's `cron` through an import, which only the
-/// walk knows ([`CronImports::is_cron_segments`]). The compiler keeps the
-/// `cfg_attr` metas unless `p` is statically false, so the scan drops them
-/// then. A `p` that is statically true makes a meta a plain job; an undecided
-/// `p` (`windows`, `test`, `target_*`, ..) keeps the job too, registered under
-/// `#[cfg(p)]` (see [`CronMetadata::cfg`]) so rustc decides exactly as it does
-/// for the attribute.
-fn cron_candidates(attr: &syn::Attribute) -> Vec<CronAttr> {
-    if !attr.path().is_ident("cfg_attr") {
-        return if may_name_cron(attr.path()) {
-            vec![cron_attr(attr.path(), attr.parse_args::<CronArgs>(), &[])]
-        } else {
-            Vec::new()
-        };
-    }
-    let Ok((predicate, metas)) = attr.parse_args_with(cfg_attr_parts) else {
-        return Vec::new();
-    };
-    if statically_false(&predicate) {
-        return Vec::new();
-    }
-    let gate = if statically_active(&predicate) {
-        Vec::new()
-    } else {
-        vec![predicate.to_token_stream().to_string()]
-    };
-    metas
-        .iter()
-        .filter(|meta| may_name_cron(meta.path()))
-        .map(|meta| {
-            let args = meta
-                .require_list()
-                .and_then(syn::MetaList::parse_args::<CronArgs>);
-            cron_attr(meta.path(), args, &gate)
-        })
-        .collect()
-}
-
-/// Whether `path` could be vespera's `cron` spelled through an import: at most
-/// two segments (`cron`, a local alias, `v::cron`).
-fn may_name_cron(path: &syn::Path) -> bool {
-    path.segments.len() <= 2
-}
-
-/// `cfg_attr(predicate, a, b, ..)`: the predicate and the attributes it adds.
-fn cfg_attr_parts(
-    input: ParseStream<'_>,
-) -> syn::Result<(Predicate, Punctuated<syn::Meta, syn::Token![,]>)> {
-    let predicate: Predicate = input.parse()?;
-    input.parse::<syn::Token![,]>()?;
-    Ok((predicate, Punctuated::parse_terminated(input)?))
-}
-
-fn cron_attr(path: &syn::Path, args: syn::Result<CronArgs>, gate: &[String]) -> CronAttr {
-    CronAttr {
-        segments: path
-            .segments
-            .iter()
-            // `#[r#cron(..)]` is the `cron` attribute: compare the unraw name.
-            .map(|segment| segment.ident.unraw().to_string())
-            .collect(),
-        job: args
-            .ok()
-            .map(|args| (args.expression.value(), args.options(), gate.to_vec())),
-    }
-}
-
-/// The value of a `#[path = "…"]` attribute.
-fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
-    attrs.iter().find_map(|attr| match &attr.meta {
-        syn::Meta::NameValue(syn::MetaNameValue {
-            path,
-            value:
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(value),
-                    ..
-                }),
-            ..
-        }) if path.is_ident("path") => Some(value.value()),
-        _ => None,
-    })
-}
-
 /// The directory a `#[path]` attribute on a `mod` of `scope` is relative to:
 /// the declaring file's directory at file level, the inline module's directory
 /// inside another inline module (rustc's rule, for file and inline `mod`s alike).
@@ -922,6 +647,13 @@ fn fold_parent_dirs(path: &Path) -> PathBuf {
         }
     }
     folded
+}
+
+/// Whether a `mod` declaration's candidate file exists (counted for
+/// `VESPERA_PROFILE`).
+fn probe_file(path: &Path) -> bool {
+    super::profile::bump(super::profile::Counter::CronProbe);
+    path.is_file()
 }
 
 fn join_module(parent: &str, name: &str) -> String {
@@ -977,6 +709,9 @@ fn cron_module_path(relative: &str) -> String {
 mod imports;
 mod index;
 mod module_index;
+mod persist;
+mod summary;
+mod summary_parse;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -991,3 +726,5 @@ mod tests_gate;
 mod tests_index;
 #[cfg(test)]
 mod tests_inline_path;
+#[cfg(test)]
+mod tests_persist;
