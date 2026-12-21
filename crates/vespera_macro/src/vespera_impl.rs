@@ -18,6 +18,7 @@ mod route_merge;
 mod schema_merge;
 mod sidecar_write;
 pub mod stable_hash;
+mod storage_verdicts;
 mod tag_gc;
 
 pub use orchestrator::{process_export_app, process_vespera_macro};

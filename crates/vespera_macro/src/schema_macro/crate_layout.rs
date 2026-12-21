@@ -116,36 +116,46 @@ impl CrateLayout {
 
 /// The layout of the crate the current macro invocation compiles.
 ///
-/// Memoised per macro invocation (one `schema_type!` asks ~100 times; each
-/// computation reads the current directory and probes target roots): the
-/// memo is keyed by the epoch and by every input of [`layout_for`].
+/// Memoised (one `schema_type!` asks ~100 times; each computation reads the
+/// current directory and probes target roots), keyed by every input of
+/// [`layout_for`]: per macro invocation (epoch), or for the whole process
+/// when the sources cannot change (`file_cache::sources_stable`: inside rustc
+/// the files it probes, the compiler arguments and the environment are fixed).
+/// Every call-site file of the crate has its own entry.
 pub fn crate_layout() -> Option<CrateLayout> {
-    type Key = (u64, String, Option<PathBuf>, Option<String>, Option<String>);
+    type Key = (String, Option<PathBuf>, Option<String>, Option<String>);
+    type Memo = (u64, std::collections::HashMap<Key, CrateLayout>);
     thread_local! {
-        static MEMO: std::cell::RefCell<Option<(Key, CrateLayout)>> =
-            const { std::cell::RefCell::new(None) };
+        static MEMO: std::cell::RefCell<Memo> =
+            std::cell::RefCell::new((0, std::collections::HashMap::new()));
     }
     file_cache::profile::bump(file_cache::profile::Counter::CrateLayout);
     let manifest_dir = file_cache::get_manifest_dir()?;
     let call_site = call_site_file();
     let key: Key = (
-        file_cache::current_epoch(),
         manifest_dir,
         call_site,
         crate_var("CARGO_BIN_NAME"),
         crate_var("CARGO_CRATE_NAME"),
     );
+    // `u64::MAX` is no epoch: a stable process keeps one generation.
+    let generation = if file_cache::sources_stable() {
+        u64::MAX
+    } else {
+        file_cache::current_epoch()
+    };
     let hit = MEMO.with(|memo| {
-        memo.borrow()
-            .as_ref()
-            .filter(|(memo_key, _)| *memo_key == key)
-            .map(|(_, layout)| layout.clone())
+        let mut memo = memo.borrow_mut();
+        if memo.0 != generation {
+            *memo = (generation, std::collections::HashMap::new());
+        }
+        memo.1.get(&key).cloned()
     });
     if let Some(layout) = hit {
         return Some(layout);
     }
-    let layout = layout_for(Path::new(&key.1), key.2.as_deref());
-    MEMO.with(|memo| *memo.borrow_mut() = Some((key, layout.clone())));
+    let layout = layout_for(Path::new(&key.0), key.1.as_deref());
+    MEMO.with(|memo| memo.borrow_mut().1.insert(key, layout.clone()));
     Some(layout)
 }
 
@@ -382,6 +392,30 @@ mod tests {
         "examples/demo.rs",
         "benches/speed.rs",
     ];
+
+    /// The layout memo lives for one invocation, or for the whole process
+    /// when the sources are stable (inside rustc nothing it probes changes).
+    #[test]
+    fn layout_memo_lives_per_epoch_or_per_stable_process() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        let roots = || {
+            file_cache::bump_epoch();
+            crate_layout().unwrap().roots.len()
+        };
+        assert_eq!(roots(), 2, "lib.rs and main.rs");
+        std::fs::write(dir.path().join("src/lib.rs"), "mod main;").unwrap();
+        assert_eq!(roots(), 1, "a new invocation probes again");
+        let _args = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            "rustc\n--crate-name\napp",
+        );
+        assert_eq!(roots(), 1);
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        assert_eq!(roots(), 1, "stable sources: the process keeps it");
+    }
 
     fn temp_crate() -> TempDir {
         let dir = TempDir::new().unwrap();

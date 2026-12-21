@@ -6,9 +6,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use super::{Cursor, descend, descend_all, file_cache, ident_name, open_file};
+use super::{file_cache, ident_name};
 use crate::schema_macro::crate_layout::{CrateLayout, path_key};
 
 /// The module `file` is declared as in `layout`'s module tree when the
@@ -33,6 +34,10 @@ pub fn declared_module_of(
     thread_local! {
         static MEMO: RefCell<Memo> = RefCell::new(file_cache::TrackedMemo::new());
     }
+    // Another thread may have walked it already (`file_cache::Shared`); the
+    // walk skips `#[cfg]`-disabled modules, so the feature set is keyed too.
+    type SharedKey = (Key, Option<Vec<String>>);
+    static SHARED: file_cache::Shared<SharedKey, Option<Vec<String>>> = file_cache::Shared::new();
     // A missing file is declared nowhere (the fingerprint lookup is the
     // epoch-cached `fs::metadata`, recorded as an input of an enclosing
     // tracked computation). A directory has a fingerprint too, but no module
@@ -43,7 +48,10 @@ pub fn declared_module_of(
     if let Some(hit) = hit {
         return hit;
     }
-    let entry = file_cache::Tracked::compute(|| find(layout, &key.1, disk));
+    let shared_key = (key.clone(), crate::schema_macro::cfg_eval::feature_set());
+    let entry = file_cache::Tracked::compute(|| {
+        SHARED.get_or_compute(shared_key, || find(layout, &key.1, disk))
+    });
     let found = entry.peek().clone();
     MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
     found
@@ -55,14 +63,117 @@ thread_local! {
     static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// One `mod` item of a module, as [`super::descend`] reads it: its name
+/// (unraw), whether the compiler drops it by `#[cfg]`, its `#[path]` (a
+/// literal, or a statically true `cfg_attr` arm), whether a `cfg_attr` path
+/// is undecided, and an inline block's own `mod`s.
+pub(super) struct ModEntry {
+    pub(super) name: String,
+    compiled_out: bool,
+    pub(super) path: Option<String>,
+    pub(super) undecided: bool,
+    pub(super) inline: Option<Rc<[Self]>>,
+}
+
+/// The `mod` items of `items`, kept in a file's cached index
+/// (`FileLines::decls`, one fallback parse per content version): the walk
+/// below reads only these, so it no longer parses the crate root and every
+/// module file down to each file it places.
+pub(super) fn mod_entries(items: &[syn::Item]) -> Rc<[ModEntry]> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(module) => Some(ModEntry {
+                name: ident_name(&module.ident),
+                compiled_out: crate::schema_macro::cfg_eval::compiled_out(&module.attrs),
+                path: super::path_attr(&module.attrs),
+                undecided: super::path_undecided(&module.attrs),
+                inline: module.content.as_ref().map(|(_, items)| mod_entries(items)),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`super::Cursor`] over a file's [`ModEntry`] index.
+#[derive(Clone)]
+struct ModCursor {
+    mods: Rc<[ModEntry]>,
+    file_dir: PathBuf,
+    mod_rs: bool,
+    stem: String,
+    inline: Vec<String>,
+    file: PathBuf,
+}
+
+/// [`super::open_file`] over the file's [`ModEntry`] index (`None`: the file
+/// cannot be read or does not parse).
+fn open_index(path: &Path, force_mod_rs: bool) -> Option<ModCursor> {
+    let mods = Rc::clone(&super::file_lines(path)?.decls);
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    Some(ModCursor {
+        mods,
+        file_dir: path.parent()?.to_path_buf(),
+        mod_rs: force_mod_rs || stem == "mod",
+        stem,
+        inline: Vec::new(),
+        file: path.to_path_buf(),
+    })
+}
+
+/// [`super::descend`] over a [`ModEntry`] index: the same rules, read off the
+/// index instead of the parsed items.
+fn descend_index(cursor: ModCursor, segment: &str) -> Option<ModCursor> {
+    let module = cursor
+        .mods
+        .iter()
+        .find(|module| module.name == segment && !module.compiled_out)?;
+    if module.path.is_none() && module.undecided {
+        return None;
+    }
+    if let Some(items) = &module.inline {
+        let mut inline = cursor.inline.clone();
+        inline.push(module.path.clone().unwrap_or_else(|| segment.to_string()));
+        return Some(ModCursor {
+            mods: Rc::clone(items),
+            inline,
+            ..cursor
+        });
+    }
+    let mut base = if cursor.mod_rs {
+        cursor.file_dir.clone()
+    } else {
+        cursor.file_dir.join(&cursor.stem)
+    };
+    base.extend(&cursor.inline);
+    if let Some(custom) = &module.path {
+        let file = if cursor.inline.is_empty() {
+            cursor.file_dir.join(custom)
+        } else {
+            base.join(custom)
+        };
+        return open_index(&file, true);
+    }
+    open_index(&base.join(format!("{segment}.rs")), false)
+        .or_else(|| open_index(&base.join(segment).join("mod.rs"), true))
+}
+
 /// [`declared_module_of`] for the file whose path key is `target`.
 fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<String>> {
     #[cfg(test)]
     FINDS.with(|finds| finds.set(finds.get() + 1));
-    let roots = || layout.roots.iter().filter_map(|root| open_file(root, true));
+    let roots = || {
+        layout
+            .roots
+            .iter()
+            .filter_map(|root| open_index(root, true))
+    };
     // The common case: the disk path is the declared one (no full walk).
-    let loads = |cursor: Cursor| {
-        descend_all(cursor, disk.get(1..).unwrap_or_default())
+    let loads = |cursor: ModCursor| {
+        disk.get(1..)
+            .unwrap_or_default()
+            .iter()
+            .try_fold(cursor, |cursor, segment| descend_index(cursor, segment))
             .is_some_and(|found| found.inline.is_empty() && path_key(&found.file) == target)
     };
     if roots().any(loads) {
@@ -75,21 +186,14 @@ fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<Strin
 /// The module below `cursor` (the module `module`) whose file is `target`,
 /// every module file opened once (`visited`: a `#[path]` cycle ends).
 fn walk(
-    cursor: &Cursor,
+    cursor: &ModCursor,
     module: &[String],
     target: &str,
     visited: &mut HashSet<String>,
 ) -> Option<Vec<String>> {
-    let children: Vec<String> = cursor
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(child) => Some(ident_name(&child.ident)),
-            _ => None,
-        })
-        .collect();
+    let children: Vec<String> = cursor.mods.iter().map(|child| child.name.clone()).collect();
     for name in children {
-        let Some(child) = descend(cursor.clone(), &name) else {
+        let Some(child) = descend_index(cursor.clone(), &name) else {
             continue;
         };
         let mut child_module = module.to_vec();
@@ -161,5 +265,75 @@ mod tests {
         // Dropping the `#[path]` leaves the file to its place on disk.
         write("src/lib.rs", "pub mod generated;");
         assert_eq!(module_of(&file), "crate::generated::models");
+    }
+
+    /// The walk reads the `mod` index with `descend`'s rules: an inline block
+    /// and a `#[path]` inside it, a `cfg`-disabled twin skipped, an undecided
+    /// `cfg_attr` path not followed, a non-mod-rs parent's directory, an
+    /// unparsable root.
+    #[rstest::rstest]
+    #[case::inline_path(
+        "mod outer { #[path = \"deep/x.rs\"] pub mod renamed; }",
+        &[],
+        "src/outer/deep/x.rs",
+        "crate::outer::renamed"
+    )]
+    #[case::inline_block_path(
+        "#[path = \"blk\"] mod outer { pub mod inner; }",
+        &[],
+        "src/blk/inner.rs",
+        "crate::outer::inner"
+    )]
+    #[case::disabled_twin(
+        "#[cfg(any())] #[path = \"gen/a.rs\"] mod a; #[path = \"gen/b.rs\"] mod a;",
+        &[],
+        "src/gen/b.rs",
+        "crate::a"
+    )]
+    #[case::undecided(
+        "#[cfg_attr(unix, path = \"gen/u.rs\")] mod u;",
+        &[],
+        "src/gen/u.rs",
+        "crate::gen::u"
+    )]
+    #[case::non_mod_rs_parent(
+        "mod parent;",
+        &[("src/parent.rs", "#[path = \"other/z.rs\"] mod zed;")],
+        "src/other/z.rs",
+        "crate::parent::zed"
+    )]
+    #[case::nested_file_child(
+        "mod parent;",
+        &[("src/parent.rs", "mod kid;"), ("src/parent/kid.rs", "")],
+        "src/parent/kid.rs",
+        "crate::parent::kid"
+    )]
+    #[case::mod_rs_child(
+        "mod parent;",
+        &[("src/parent/mod.rs", "mod kid;"), ("src/parent/kid.rs", "")],
+        "src/parent/kid.rs",
+        "crate::parent::kid"
+    )]
+    #[case::unparsable_root("mod {", &[], "src/gen/q.rs", "crate::gen::q")]
+    fn the_walk_follows_the_module_tree(
+        #[case] lib: &str,
+        #[case] others: &[(&str, &str)],
+        #[case] file: &str,
+        #[case] expected: &str,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |path: &str, content: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write("src/lib.rs", lib);
+        for (path, content) in others {
+            write(path, content);
+        }
+        write(file, "");
+        file_cache::bump_epoch();
+        let module = layout_for(dir.path(), None).module_path_of(&dir.path().join(file));
+        assert_eq!(module.join("::"), expected);
     }
 }
