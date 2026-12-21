@@ -270,6 +270,13 @@ tasks.named("check") {
     dependsOn(testSwaggerCore3)
 }
 
+// The allocation-budget tests (AllocationBudget) print what they measured with
+// `-Dvespera.allocBudget.print=true` (run with `-i` to see the lines), on every
+// test leg: the budgets must hold on both Spring lines.
+tasks.withType<Test>().configureEach {
+    System.getProperty("vespera.allocBudget.print")?.let { systemProperty("vespera.allocBudget.print", it) }
+}
+
 tasks.named<Test>("test") {
     useJUnitPlatform()
     // Opt-in micro-benchmarks (PerfAllocBench, gated by @EnabledIfSystemProperty)

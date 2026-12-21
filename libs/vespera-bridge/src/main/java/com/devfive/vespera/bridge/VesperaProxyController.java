@@ -73,6 +73,8 @@ public class VesperaProxyController {
     /** Pre-dispatch admission for ASYNC requests, sized to {@link #asyncResponseExecutor}. */
     private final AsyncAdmission asyncAdmission;
     private final DirectModeDispatcher direct;
+    /** Tests only: a stand-in replaces the native library (see the seam constructor). */
+    private final boolean nativeStandIn;
     private final long maxBufferedRequestBytes;
     private final long maxBufferedResponseBytes;
     /** Lower-case app-selection header stripped before forwarding, or {@code null}. */
@@ -202,6 +204,29 @@ public class VesperaProxyController {
                                   List<DispatchObserver> observers,
                                   CorsHandling cors,
                                   PrincipalResolver principalResolver) {
+        this(appResolver, modeResolver, asyncResponseExecutor, maxBufferedRequestBytes,
+                maxBufferedResponseBytes, requestIdHeader, observers, cors, principalResolver,
+                new DirectModeDispatcher(directRetryOnOverflow), false);
+    }
+
+    /**
+     * Test seam ({@code ProxyAllocationBudgetTest}): {@code direct} stands in
+     * for the native DIRECT dispatch and, with {@code nativeStandIn}, the
+     * "native library loaded" check is skipped, so a request runs through the
+     * real {@link #proxy} without a cdylib.
+     */
+    VesperaProxyController(AppNameResolver appResolver,
+                           DispatchModeResolver modeResolver,
+                           Executor asyncResponseExecutor,
+                           long maxBufferedRequestBytes,
+                           long maxBufferedResponseBytes,
+                           String requestIdHeader,
+                           List<DispatchObserver> observers,
+                           CorsHandling cors,
+                           PrincipalResolver principalResolver,
+                           DirectModeDispatcher direct,
+                           boolean nativeStandIn) {
+        this.nativeStandIn = nativeStandIn;
         this.principalResolver = principalResolver == null ? PrincipalResolver.none() : principalResolver;
         this.cors = cors;
         this.requestIdHeader = requestIdHeader == null || requestIdHeader.isBlank()
@@ -213,7 +238,7 @@ public class VesperaProxyController {
         this.modeResolver = Objects.requireNonNull(modeResolver, "modeResolver");
         this.asyncResponseExecutor = Objects.requireNonNull(asyncResponseExecutor, "asyncResponseExecutor");
         this.asyncAdmission = AsyncAdmission.of(asyncResponseExecutor);
-        this.direct = new DirectModeDispatcher(directRetryOnOverflow);
+        this.direct = direct;
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
         this.appSelectionHeader = appResolver.selectionHeaderName();
@@ -407,7 +432,7 @@ public class VesperaProxyController {
                 request);
 
         exchange.mode = effectiveMode;
-        if (!VesperaBridge.isInitialized()) {
+        if (!nativeStandIn && !VesperaBridge.isInitialized()) {
             // No native library: every native call would throw
             // UnsatisfiedLinkError. Fail cleanly before touching the body.
             throw new ResponseStatusException(
