@@ -556,25 +556,27 @@ class VesperaProxyControllerCoverageTest {
     }
 
     @Test
-    void directBodyScratchGrowsResetsAndShrinksWhilePreservingBytes() throws Exception {
+    void directBodyScratchStaysFixedWhilePreservingBytes() throws Exception {
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
-        byte[] large = new byte[300 * 1024];
-        java.util.Arrays.fill(large, (byte) 7);
-        ByteArrayOutputStream largeOut = new ByteArrayOutputStream();
-        VesperaDirectBufferPool.writeDirectBody(ByteBuffer.wrap(large), largeOut);
-        assertArrayEquals(large, largeOut.toByteArray());
-        assertEquals(large.length, VesperaDirectBufferPool.directBodyScratchCapacityForTest(), "grown");
-
-        for (int i = 0; i < 8; i++) {
-            // Retained (above the 256 KiB retain cap) for 7 small writes...
-            assertEquals(large.length, VesperaDirectBufferPool.directBodyScratchCapacityForTest(), "write " + i);
-            ByteArrayOutputStream smallOut = new ByteArrayOutputStream();
-            VesperaDirectBufferPool.writeDirectBody(
-                    ByteBuffer.wrap(new byte[] {(byte) i}), smallOut);
-            assertArrayEquals(new byte[] {(byte) i}, smallOut.toByteArray());
+        assertEquals(0, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        ByteBuffer large = ByteBuffer.allocateDirect(300 * 1024);
+        for (int i = 0; i < large.capacity(); i++) {
+            large.put(i, (byte) (i * 31));
         }
-        // ...and shrunk back to the 8 KiB floor by the 8th.
-        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH_FLOOR, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        ByteArrayOutputStream largeOut = new ByteArrayOutputStream();
+        VesperaDirectBufferPool.writeDirectBody(large.duplicate(), largeOut);
+        byte[] expected = new byte[large.capacity()];
+        large.get(0, expected);
+        assertArrayEquals(expected, largeOut.toByteArray());
+        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
+                VesperaDirectBufferPool.directBodyScratchCapacityForTest(), "never grows to the body");
+
+        // A heap body is written from its array: no scratch at all.
+        VesperaDirectBufferPool.clearCurrentThreadBuffers();
+        ByteArrayOutputStream heapOut = new ByteArrayOutputStream();
+        VesperaDirectBufferPool.writeDirectBody(ByteBuffer.wrap(expected, 5, 100), heapOut);
+        assertArrayEquals(java.util.Arrays.copyOfRange(expected, 5, 105), heapOut.toByteArray());
+        assertEquals(0, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
     }
 
     @Test

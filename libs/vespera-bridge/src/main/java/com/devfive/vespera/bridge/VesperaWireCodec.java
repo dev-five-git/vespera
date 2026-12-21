@@ -722,8 +722,8 @@ final class VesperaWireCodec {
      * {@code dispatchBytes} ran, so replacing the buffer is safe): a pooled
      * buffer one pathologically large header grew past
      * {@link #HEADER_RETAIN_CAPACITY} is dropped immediately, and a grown one
-     * shrinks after {@link BridgeThreadState#DECAY_DISPATCHES} requests that
-     * used at most a quarter of it. A virtual thread's buffer feeds the size
+     * shrinks after a quiet period ({@link BridgeThreadState.Decay}) whose
+     * requests each used at most a quarter of it. A virtual thread's buffer feeds the size
      * hint the next one starts from.
      */
     static void shrinkHeaderBufferIfOversized(ExposedByteArrayOutputStream buf) {
@@ -740,7 +740,7 @@ final class VesperaWireCodec {
         int capacity = buf.capacity();
         int target = capacity > HEADER_RETAIN_CAPACITY
                 ? HEADER_INITIAL_CAPACITY
-                : owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE);
+                : owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE, owner.clock);
         if (target != capacity) {
             ExposedByteArrayOutputStream smaller = new ExposedByteArrayOutputStream(target);
             smaller.owner = owner;
