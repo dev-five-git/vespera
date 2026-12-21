@@ -138,7 +138,7 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     fs::write(&path, &tampered).unwrap();
     crate::trust::test_support::set_mtime(&path, modified);
     assert!(load_docs_gzip("t", Some(docs), Some(7), recorded).is_err());
-    let _mode = test_env::set_var("VESPERA_CACHE_VERIFY", "content");
+    let mode = test_env::set_var("VESPERA_CACHE_VERIFY", "content");
     assert!(
         load_docs_gzip(
             "t",
@@ -149,7 +149,7 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
         .is_err(),
         "content mode never trusts the fingerprint"
     );
-    drop(_mode);
+    drop(mode);
     // A deleted bundle loses its fingerprint: a miss, which rewrites it.
     fs::remove_file(&path).unwrap();
     assert!(load_docs_gzip("t", Some(docs), Some(7), recorded).is_err());

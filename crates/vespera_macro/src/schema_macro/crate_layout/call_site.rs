@@ -15,18 +15,26 @@ pub fn call_site_file() -> Option<PathBuf> {
             return Some(file);
         }
     }
-    if let Some(pinned) = PINNED.with(|pinned| pinned.borrow().clone()) {
+    if let Pin::Set(pinned) = PINNED.with(|pinned| pinned.borrow().clone()) {
         return pinned;
     }
     file_cache::profile::local_file()
 }
 
+/// What [`call_site_file`] answers on a thread that cannot ask the compiler.
+#[derive(Clone)]
+enum Pin {
+    /// Nothing is pinned: the compiler is asked.
+    Unset,
+    /// This answer (`None`: the invocation has no call-site file).
+    Set(Option<PathBuf>),
+}
+
 thread_local! {
     /// The answer [`call_site_file`] gives on this thread while it cannot ask
-    /// the compiler: `Some(answer)` while proc-macro2's fallback is forced on
-    /// it ([`pin_call_site`]) and on a parallel worker ([`install_call_site`]).
-    static PINNED: std::cell::RefCell<Option<Option<PathBuf>>> =
-        const { std::cell::RefCell::new(None) };
+    /// the compiler: set while proc-macro2's fallback is forced on it
+    /// ([`pin_call_site`]) and on a parallel worker ([`install_call_site`]).
+    static PINNED: std::cell::RefCell<Pin> = const { std::cell::RefCell::new(Pin::Unset) };
 }
 
 /// Keeps [`call_site_file`] answering what it answered when the pin was
@@ -39,7 +47,7 @@ pub struct CallSitePin {
 impl Drop for CallSitePin {
     fn drop(&mut self) {
         if self.set {
-            PINNED.with(|pinned| *pinned.borrow_mut() = None);
+            PINNED.with(|pinned| *pinned.borrow_mut() = Pin::Unset);
         }
     }
 }
@@ -50,11 +58,11 @@ impl Drop for CallSitePin {
 /// the `src/lib.rs` layout — wrong for a `vespera!` invoked from `tests/`,
 /// `examples/`, `src/bin/` or a custom target.
 pub fn pin_call_site() -> CallSitePin {
-    if PINNED.with(|pinned| pinned.borrow().is_some()) {
+    if PINNED.with(|pinned| matches!(*pinned.borrow(), Pin::Set(_))) {
         return CallSitePin { set: false };
     }
     let file = call_site_file();
-    PINNED.with(|pinned| *pinned.borrow_mut() = Some(file));
+    PINNED.with(|pinned| *pinned.borrow_mut() = Pin::Set(file));
     CallSitePin { set: true }
 }
 
@@ -62,7 +70,7 @@ pub fn pin_call_site() -> CallSitePin {
 /// worker reads the file its caller captured with [`call_site_file`]; its own
 /// span is a fallback span).
 pub fn install_call_site(file: Option<PathBuf>) {
-    PINNED.with(|pinned| *pinned.borrow_mut() = Some(file));
+    PINNED.with(|pinned| *pinned.borrow_mut() = Pin::Set(file));
 }
 
 /// Unit-test override of [`call_site_file`] (per thread; cleared on drop).

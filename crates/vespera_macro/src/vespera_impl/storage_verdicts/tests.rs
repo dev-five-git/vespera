@@ -314,7 +314,7 @@ fn a_record_built_on_a_cached_walk_keeps_its_canonical_answers() {
     let compute = || storage_verdicts(&krate.record, &HashMap::new(), &krate.routes, &krate.folder);
     let computed = compute();
     let first = read();
-    assert!(!first.canonical.is_empty());
+    assert!(!first.canonical.is_empty(), "the walk canonicalized");
     // Same epoch: every memo of the first computation is served as is.
     fs::remove_file(&krate.record).unwrap();
     assert_eq!(compute(), computed);

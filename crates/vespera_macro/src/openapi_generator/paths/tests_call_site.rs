@@ -34,13 +34,14 @@ type Seen = (
     Option<String>,
 );
 
-fn see(_: &usize) -> syn::Result<Option<Seen>> {
+/// The job every worker runs (the signature `parallel_filter_map_on` takes).
+const SEE: fn(&usize) -> syn::Result<Option<Seen>> = |_| {
     Ok(Some((
         call_site_file(),
         crate_layout().map(|layout| layout.module_dir),
         get_struct_from_schema_path("crate::models::X").map(|found| found.definition.clone()),
     )))
-}
+};
 
 #[test]
 fn workers_resolve_crate_paths_in_the_callers_layout() {
@@ -51,8 +52,8 @@ fn workers_resolve_crate_paths_in_the_callers_layout() {
     bump_epoch();
     let jobs: Vec<usize> = (0..PARALLEL_THRESHOLD * 4).collect();
 
-    let sequential = parallel_filter_map_on(&jobs, &see, 1).unwrap();
-    let parallel = parallel_filter_map_on(&jobs, &see, 4).unwrap();
+    let sequential = parallel_filter_map_on(&jobs, &SEE, 1).unwrap();
+    let parallel = parallel_filter_map_on(&jobs, &SEE, 4).unwrap();
 
     let (file, module_dir, definition) = &sequential[0];
     assert_eq!(

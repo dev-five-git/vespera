@@ -7,7 +7,7 @@ use std::fs;
 
 use super::*;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = r"
 pub struct NotAFn;
 
 #[route(get)]
@@ -24,7 +24,7 @@ pub async fn stub() -> String {
     #![cfg(test)]
     String::new()
 }
-"#;
+";
 
 /// The `not(test)` route the shallow facts document is the one the full parse
 /// documents: same gate, same summary and description.

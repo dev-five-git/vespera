@@ -157,7 +157,7 @@ impl LookupTable for FkTable {
 /// current epoch.
 fn candidate<L: LookupTable>(
     key: (&str, &str),
-    layout: &Option<CrateLayout>,
+    layout: Option<&CrateLayout>,
     this_epoch: bool,
 ) -> Option<(tracked::Deps, L::Value, bool)> {
     FILE_CACHE.with(|cache| {
@@ -165,7 +165,7 @@ fn candidate<L: LookupTable>(
         let (epoch, stable) = (cache.epoch, cache.sources_stable);
         let entry = L::entry(&mut cache, key)?;
         let usable =
-            entry.layout == *layout && (!this_epoch || entry.last_epoch_validated == epoch);
+            entry.layout.as_ref() == layout && (!this_epoch || entry.last_epoch_validated == epoch);
         usable.then(|| (entry.deps.clone(), entry.value.clone(), stable))
     })
 }
@@ -182,13 +182,13 @@ fn candidate<L: LookupTable>(
 ///   inputs cannot change: the layout match alone serves it (F5).
 fn probe<L: LookupTable>(key: (&str, &str)) -> Probe<L::Value> {
     let memoised = crate::schema_macro::crate_layout::crate_layout();
-    if let Some((deps, value, _)) = candidate::<L>(key, &memoised, true) {
+    if let Some((deps, value, _)) = candidate::<L>(key, memoised.as_ref(), true) {
         tracked::replay(&deps);
         return Probe::Hit(value);
     }
     // The layout first (no borrow held, R94-SMF-H1).
     let layout = probe_layout();
-    if let Some((deps, value, stable)) = candidate::<L>(key, &layout, false)
+    if let Some((deps, value, stable)) = candidate::<L>(key, layout.as_ref(), false)
         && (stable || deps.still_valid())
     {
         FILE_CACHE.with(|cache| {
