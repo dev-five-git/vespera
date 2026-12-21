@@ -88,3 +88,83 @@ fn the_record_is_written_and_reads_back() {
     assert!(!has_scan_marker(&src));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
 }
+
+/// Rewrites the recorded entries of `src`'s marks record through `edit`, the way
+/// a record from an older scan (or a damaged one) would read.
+fn edit_record(src: &Path, edit: impl Fn(&mut serde_json::Value)) {
+    let path = marks::record_path(src);
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for mark in record["entries"].as_object_mut().unwrap().values_mut() {
+        edit(mark);
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+}
+
+/// A stored entry whose fingerprint is unknown (`parts` null) is verified by its
+/// content hash, not trusted: the unchanged file keeps its verdict, and the scan
+/// records the fingerprint again.
+#[test]
+fn a_stored_entry_without_a_fingerprint_is_verified_by_content() {
+    let krate = crate_with(&[("lib.rs", "pub fn create_app() {}\n")]);
+    let src = krate.path().join("src");
+    crate::trust::test_support::backdate_tree(&src);
+    crate::schema_macro::file_cache::bump_epoch();
+    assert!(!has_scan_marker(&src));
+    edit_record(&src, |mark| mark[0] = serde_json::Value::Null);
+
+    crate::schema_macro::file_cache::bump_epoch();
+    assert!(!has_scan_marker(&src));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(marks::record_path(&src)).unwrap()).unwrap();
+    let mark = record["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert!(!mark[0].is_null(), "the fingerprint is recorded again");
+    assert_eq!(mark[2], false);
+}
+
+/// A stored entry whose fingerprint no longer matches the file (the file was
+/// edited) is verified by its content: the new content is read, its verdict is
+/// computed and recorded in place of the old one.
+#[test]
+fn an_edited_file_is_read_and_its_verdict_recorded() {
+    let krate = crate_with(&[("lib.rs", "pub fn create_app() {}\n")]);
+    let src = krate.path().join("src");
+    crate::trust::test_support::backdate_tree(&src);
+    crate::schema_macro::file_cache::bump_epoch();
+    assert!(!has_scan_marker(&src));
+    let before = std::fs::read_to_string(marks::record_path(&src)).unwrap();
+
+    std::fs::write(src.join("lib.rs"), "pub fn create_app() { let _ = 1; }\n").unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    assert!(!has_scan_marker(&src), "an edit without a marker");
+    let after = std::fs::read_to_string(marks::record_path(&src)).unwrap();
+    assert_ne!(before, after, "the new verdict and hash are recorded");
+    let record: serde_json::Value = serde_json::from_str(&after).unwrap();
+    let mark = record["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(mark[2], false);
+}
+
+/// A stored entry whose fingerprint matches the file is trusted: its recorded
+/// verdict is returned without reading the file, which here has no marker.
+#[test]
+fn a_trusted_record_answers_without_reading_the_file() {
+    let krate = crate_with(&[("lib.rs", "pub fn create_app() {}\n")]);
+    let src = krate.path().join("src");
+    crate::trust::test_support::backdate_tree(&src);
+    crate::schema_macro::file_cache::bump_epoch();
+    assert!(!has_scan_marker(&src));
+    edit_record(&src, |mark| mark[2] = serde_json::Value::Bool(true));
+
+    crate::schema_macro::file_cache::bump_epoch();
+    assert!(has_scan_marker(&src), "the recorded verdict stands");
+}

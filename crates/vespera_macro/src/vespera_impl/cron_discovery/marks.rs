@@ -67,26 +67,25 @@ pub(super) fn any_marked(src_dir: &Path, marks: impl Fn(&str) -> bool) -> bool {
         let display = file.display().to_string();
         let fingerprint = file_cache::get_file_fingerprint(file);
         let stored = loaded.get(&display);
-        let entry = match stored {
-            Some((parts, hash, marked))
-                if !content_mode
-                    && matches!(
-                        (parts.and_then(FileFingerprint::from_parts), fingerprint),
-                        (Some(recorded), Some(current)) if recorded == current
-                    ) =>
-            {
-                (*parts, *hash, *marked)
-            }
-            _ => {
-                let Some(hash) = file_cache::content_hash(file) else {
-                    continue;
-                };
-                let marked = match stored {
-                    Some((_, recorded, marked)) if *recorded == hash => *marked,
-                    _ => file_cache::get_file_content(file).is_some_and(|content| marks(&content)),
-                };
-                (parts_of(fingerprint, content_mode), hash, marked)
-            }
+        // The record is trusted only when its fingerprint is known and still the
+        // file's (never under content verification).
+        let trusted = stored
+            .filter(|_| !content_mode)
+            .and_then(|(parts, hash, marked)| {
+                let recorded = parts.and_then(FileFingerprint::from_parts)?;
+                (fingerprint == Some(recorded)).then_some((*parts, *hash, *marked))
+            });
+        let entry = if let Some(entry) = trusted {
+            entry
+        } else {
+            let Some(hash) = file_cache::content_hash(file) else {
+                continue;
+            };
+            let marked = match stored {
+                Some((_, recorded, marked)) if *recorded == hash => *marked,
+                _ => file_cache::get_file_content(file).is_some_and(|content| marks(&content)),
+            };
+            (parts_of(fingerprint, content_mode), hash, marked)
         };
         if entry.2 {
             return true;

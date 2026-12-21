@@ -459,9 +459,15 @@ fn check_batch(oracle: &Oracle, cases: &[Case]) -> Result<Vec<CaseReport>, Strin
 
 /// Greedy minimisation: while some single node deletion keeps `key`, take the first
 /// one. Each round checks every deletion in one batch.
-fn minimise(oracle: &Oracle, case: &Case, key: &str) -> Result<(Case, CaseReport), String> {
+/// The batch checker is a parameter (a test seam: a passing run never has a silent
+/// disagreement to minimise, so the rustc-backed caller is never run by the tests).
+fn minimise_by(
+    case: &Case,
+    key: &str,
+    mut check: impl FnMut(&[Case]) -> Result<Vec<CaseReport>, String>,
+) -> Result<(Case, CaseReport), String> {
     let mut current = case.clone();
-    let mut report = check_batch(oracle, std::slice::from_ref(&current))?.remove(0);
+    let mut report = check(std::slice::from_ref(&current))?.remove(0);
     loop {
         let mut paths = Vec::new();
         generate::removal_paths(&current.root, &mut Vec::new(), &mut paths);
@@ -473,7 +479,7 @@ fn minimise(oracle: &Oracle, case: &Case, key: &str) -> Result<(Case, CaseReport
                 candidate
             })
             .collect();
-        let reports = check_batch(oracle, &candidates)?;
+        let reports = check(&candidates)?;
         let hit = reports
             .iter()
             .position(|candidate| findings(candidate).iter().any(|f| f.key == key));
@@ -518,7 +524,9 @@ fn reported_case(
     case: &Case,
     case_report: &CaseReport,
 ) -> Result<(Case, CaseReport), String> {
-    reported(is_silent, case, case_report, || minimise(oracle, case, key))
+    reported(is_silent, case, case_report, || {
+        minimise_by(case, key, |cases| check_batch(oracle, cases))
+    })
 }
 
 fn hunt(seed: u64, count: u64) -> Result<Outcome, String> {
@@ -700,4 +708,97 @@ fn only_a_silent_disagreement_is_minimised() {
     let kept = reported(false, &"generated", &1, || panic!("minimised"));
     assert_eq!(kept, Ok(("generated", 1)));
     assert!(!asked.get());
+}
+
+/// Whether a line with `text` is in `nodes` (or in a nested scope of them).
+fn holds_line(nodes: &[generate::Node], text: &str) -> bool {
+    nodes.iter().any(|node| match node {
+        generate::Node::Line { text: line, .. } => *line == text,
+        generate::Node::Mod { body, .. } | generate::Node::Block { body, .. } => {
+            holds_line(body, text)
+        }
+        generate::Node::Derive { .. } => false,
+    })
+}
+
+/// The minimiser deletes every node whose deletion keeps the key, one batch per
+/// round, and stops at the first round where no single deletion keeps it. The
+/// fake checker keeps the key while the `JsonValue` line is in the case.
+#[test]
+fn minimise_deletes_every_node_that_keeps_the_key() {
+    use generate::{Field, Gate, Node};
+    const KEEP: &str = "pub struct JsonValue;";
+    let line = |text: &'static str, binds: &'static [&'static str]| Node::Line {
+        gate: Gate::Always,
+        text,
+        binds,
+        glob: false,
+    };
+    let case = Case {
+        field: Field::Json,
+        root: vec![
+            line("pub struct Map<K, V>(pub K, pub V);", &["Map"]),
+            Node::Mod {
+                gate: Gate::Always,
+                body: vec![line(KEEP, &["JsonValue"]), line("use self::inner::*;", &[])],
+            },
+            Node::Derive { gate: Gate::Always },
+        ],
+    };
+
+    let keeps = CaseReport {
+        verdict: Verdict::Exempt,
+        builds: [Some(Rv::Other), None],
+    };
+    let passes = CaseReport {
+        verdict: Verdict::Plain,
+        builds: [None, None],
+    };
+    let mut rounds = 0;
+    let (minimal, report) = minimise_by(&case, "exempt-but-other@test", |cases| {
+        rounds += 1;
+        Ok(cases
+            .iter()
+            .map(|candidate| {
+                if holds_line(&candidate.root, KEEP) {
+                    keeps.clone()
+                } else {
+                    passes.clone()
+                }
+            })
+            .collect())
+    })
+    .unwrap();
+
+    // Round 1 deletes the `Map` line (the first candidate that keeps the key), round 2
+    // the glob, round 3 finds no deletion that keeps it: the `Mod` with the
+    // `JsonValue` line and the derive remain.
+    assert_eq!(minimal.root.len(), 2);
+    assert!(matches!(&minimal.root[0], Node::Mod { body, .. } if body.len() == 1));
+    assert!(holds_line(&minimal.root, KEEP));
+    assert!(minimal.derive_active(true), "the derive is never deleted");
+    assert!(
+        findings(&report)
+            .iter()
+            .any(|f| f.key == "exempt-but-other@test" && f.silent)
+    );
+    assert_eq!(
+        rounds, 4,
+        "the case itself, then three rounds of candidates"
+    );
+}
+
+/// A checker error ends the minimisation with that error.
+#[test]
+fn minimise_reports_a_checker_failure() {
+    let case = Case {
+        field: generate::Field::Json,
+        root: vec![generate::Node::Derive {
+            gate: generate::Gate::Always,
+        }],
+    };
+    let failed = minimise_by(&case, "exempt-but-other@test", |_| {
+        Err("rustc missing".to_owned())
+    });
+    assert_eq!(failed.err().as_deref(), Some("rustc missing"));
 }

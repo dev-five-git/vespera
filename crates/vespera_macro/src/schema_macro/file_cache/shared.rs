@@ -67,17 +67,7 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
     /// computation, exactly as `compute` itself would record them.
     pub fn get_or_compute(&self, key: K, compute: impl FnOnce() -> V) -> V {
         let epoch = super::current_epoch();
-        let shared = {
-            let mut table = self.table();
-            if let Some(oldest) = sweep::due(&mut table.swept) {
-                table.entries.retain(|_, (_, _, used)| *used >= oldest);
-            }
-            table.entries.get_mut(&key).map(|entry| {
-                entry.2 = epoch;
-                (entry.0.clone(), Arc::clone(&entry.1))
-            })
-        };
-        if let Some((value, deps)) = shared
+        if let Some((value, deps)) = self.lookup(&key, epoch)
             && plain_still_valid(&deps)
         {
             profile::bump(Counter::SharedHit);
@@ -89,6 +79,19 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
             insert(&mut self.table(), key, (value.clone(), deps.into(), epoch));
         }
         value
+    }
+
+    /// The stored value and inputs of `key`, marked as used at `epoch`, after the
+    /// table's sweep when one is due (the lock is held only for this lookup).
+    fn lookup(&self, key: &K, epoch: u64) -> Option<(V, Arc<[PlainDep]>)> {
+        let mut table = self.table();
+        if let Some(oldest) = sweep::due(&mut table.swept) {
+            table.entries.retain(|_, (_, _, used)| *used >= oldest);
+        }
+        table.entries.get_mut(key).map(|entry| {
+            entry.2 = epoch;
+            (entry.0.clone(), Arc::clone(&entry.1))
+        })
     }
 }
 
@@ -209,5 +212,43 @@ mod tests {
         let mut keys: Vec<u32> = table.table().entries.keys().copied().collect();
         keys.sort_unstable();
         assert_eq!(keys, [3, 4], "the stale ones are gone, the used one stays");
+    }
+
+    /// At a sweep epoch a stale entry is dropped and its key is recomputed on its
+    /// next lookup; a second lookup in that epoch sweeps nothing more.
+    #[test]
+    fn a_stale_entry_is_dropped_at_a_sweep_epoch_and_recomputed() {
+        let set_epoch = |epoch: u64| FILE_CACHE.with(|cache| cache.borrow_mut().epoch = epoch);
+        let table: Shared<u32, u32> = Shared::new();
+        let start = SWEEP_EVERY * 4;
+        set_epoch(start + 1);
+        assert_eq!(table.get_or_compute(1, || 10), 10);
+
+        let sweep_epoch = start + STALE_AFTER + SWEEP_EVERY;
+        set_epoch(sweep_epoch);
+        let mut computed = 0;
+        assert_eq!(
+            table.get_or_compute(2, || {
+                computed += 1;
+                20
+            }),
+            20
+        );
+        assert!(!table.table().entries.contains_key(&1), "stale, so swept");
+        assert_eq!(
+            table.get_or_compute(1, || {
+                computed += 1;
+                11
+            }),
+            11,
+            "recomputed, not served"
+        );
+        assert_eq!(computed, 2);
+
+        // The sweep of this epoch has run: an entry that is already stale is kept
+        // by a second lookup in the same epoch.
+        table.table().entries.insert(5, (7, Arc::from([]), start));
+        assert_eq!(table.get_or_compute(6, || 0), 0);
+        assert!(table.table().entries.contains_key(&5), "no second sweep");
     }
 }
