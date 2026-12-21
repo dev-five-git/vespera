@@ -139,6 +139,10 @@ pub const AGREEMENT_CASES: &[(&str, bool)] = &[
     (r"^(?-u:\w){1,2000}$", true),
     // Compiled as written (the ECMA `\s` class needs Unicode).
     (r"(?-u)^\s$", true),
+    (r"(?-u)^[\s.]+$", true),
+    (r"^(?-u:\s\d)\w$", true),
+    // Neither spelling compiles (a non-Unicode `\S` matches invalid UTF-8).
+    (r"(?-u)^\S$", false),
     (r"(?i)^[\w-]+\b$", true),
     // Valid syntax, over the compiled-size limit.
     (r"^\p{L}{5000}$", false),
@@ -147,6 +151,9 @@ pub const AGREEMENT_CASES: &[(&str, bool)] = &[
     ("(", false),
     (r"[a-", false),
 ];
+
+#[cfg(test)]
+mod tests_oracle;
 
 #[cfg(test)]
 mod tests {

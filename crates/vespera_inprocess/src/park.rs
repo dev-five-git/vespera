@@ -89,26 +89,59 @@ impl Parker {
         }
     }
 
-    /// [`park`](Self::park), after watching the flag for as long as
-    /// `keep_spinning` says (asked once per spin hint): a wake that arrives
+    /// Watch the flag for as long as `keep_spinning` says (asked once per
+    /// spin hint) and report whether a wake was consumed: one that arrives
     /// meanwhile costs neither side a system call — the waker's `unpark`
-    /// only sets the flag, and this thread never sleeps.  Same contract as
-    /// `park`: it returns only once a wake was consumed.
+    /// only sets the flag, and this thread never sleeps.
     #[cfg(any(test, feature = "runtime"))]
-    pub fn park_spinning(&self, mut keep_spinning: impl FnMut() -> bool) {
+    pub fn spin(&self, mut keep_spinning: impl FnMut() -> bool) -> bool {
         loop {
             // A plain load first: the flag's cache line stays shared with the
             // waker until there is something to consume.
             if self.notified.load(Ordering::Relaxed) && self.notified.swap(false, Ordering::AcqRel)
             {
-                return;
+                return true;
             }
             if !keep_spinning() {
-                break;
+                return false;
             }
             spin_hint();
         }
+    }
+
+    /// [`park`](Self::park) after a [`spin`](Self::spin).  Same contract as
+    /// `park`: it returns only once a wake was consumed.
+    #[cfg(test)]
+    pub fn park_spinning(&self, keep_spinning: impl FnMut() -> bool) {
+        if !self.spin(keep_spinning) {
+            self.park();
+        }
+    }
+
+    /// [`park`](Self::park) for at most `timeout`: `true` when a wake was
+    /// consumed, `false` when the time ran out first (nothing is consumed
+    /// then, so a wake that lands later is seen by the next wait).  The
+    /// clock is read only once the thread is about to sleep.
+    #[cfg(all(any(test, feature = "runtime"), not(all(test, vespera_loom))))]
+    pub fn park_timeout(&self, timeout: std::time::Duration) -> bool {
+        if self.notified.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        while let Some(left) = timeout.checked_sub(started.elapsed()) {
+            thread::park_timeout(left);
+            if self.notified.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// loom has no timed park: the model waits for the wake.
+    #[cfg(all(test, vespera_loom))]
+    pub fn park_timeout(&self, _timeout: std::time::Duration) -> bool {
         self.park();
+        true
     }
 }
 
@@ -214,6 +247,31 @@ mod tests {
         waker.join().unwrap();
     }
 
+    /// A timed park consumes a pending or a late wake, and gives up without
+    /// consuming anything when none comes.
+    #[test]
+    fn park_timeout_reports_whether_a_wake_was_consumed() {
+        let parker = Arc::new(Parker::new());
+        parker.unpark();
+        assert!(parker.park_timeout(Duration::ZERO), "pending wake");
+        assert!(!parker.park_timeout(Duration::ZERO), "no time, no wake");
+        let started = std::time::Instant::now();
+        assert!(!parker.park_timeout(Duration::from_millis(20)));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        // A foreign unpark (the OS token alone) is not a wake.
+        std::thread::current().unpark();
+        assert!(!parker.park_timeout(Duration::from_millis(5)));
+        let waker = std::thread::spawn({
+            let parker = Arc::clone(&parker);
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                parker.unpark();
+            }
+        });
+        assert!(parker.park_timeout(Duration::from_secs(60)), "late wake");
+        waker.join().unwrap();
+    }
+
     /// The spin request is the thread's own.
     #[test]
     fn the_spin_request_is_per_thread() {
@@ -312,6 +370,85 @@ mod loom_tests {
             done.fetch_add(1, Ordering::Relaxed);
             parker.unpark();
             owner.join().unwrap();
+        });
+    }
+
+    /// The host driver's waits once its spin backs off: the owner alternates
+    /// a spinning wait and a plain park (a skipped spin), two wakers race it,
+    /// and no wake is lost at either kind of wait or between them.
+    #[test]
+    fn loom_backed_off_spin_never_loses_a_wake() {
+        use loom::sync::atomic::AtomicUsize;
+        loom::model(|| {
+            let done = Arc::new(AtomicUsize::new(0));
+            let (parker_tx, parker_rx) = loom::sync::mpsc::channel();
+            let owner = {
+                let done = Arc::clone(&done);
+                thread::spawn(move || {
+                    let parker = Arc::new(Parker::new());
+                    parker_tx.send(Arc::clone(&parker)).unwrap();
+                    let mut spin = true;
+                    while done.load(Ordering::Relaxed) < 2 {
+                        if spin {
+                            let mut spins = 2;
+                            parker.park_spinning(|| {
+                                spins -= 1;
+                                spins > 0
+                            });
+                        } else {
+                            parker.park();
+                        }
+                        spin = !spin;
+                    }
+                })
+            };
+            let parker = parker_rx.recv().unwrap();
+            let waker = {
+                let parker = Arc::clone(&parker);
+                let done = Arc::clone(&done);
+                thread::spawn(move || {
+                    done.fetch_add(1, Ordering::Relaxed);
+                    parker.unpark();
+                })
+            };
+            done.fetch_add(1, Ordering::Relaxed);
+            parker.unpark();
+            owner.join().unwrap();
+            waker.join().unwrap();
+        });
+    }
+
+    /// The host driver keeps its parker and the `Waker` over it in a
+    /// thread-local, and hands clones of the waker to whatever it polls.  A
+    /// clone outlives the thread: it is woken while the owner is exiting
+    /// (its thread-local copies being dropped) and after it is gone, from
+    /// two threads.  The parker stays alive through the clone, and unparking
+    /// a thread that has exited is harmless.
+    #[test]
+    fn loom_cached_waker_outlives_its_thread() {
+        loom::model(|| {
+            let (waker_tx, waker_rx) = loom::sync::mpsc::channel();
+            let owner = thread::spawn(move || {
+                // What the thread-local holds (`std` `Arc`: `Wake` needs it).
+                let parker = std::sync::Arc::new(Parker::new());
+                let waker = std::task::Waker::from(std::sync::Arc::clone(&parker));
+                waker_tx.send(waker.clone()).unwrap();
+                parker.park();
+                // The thread exits here: both copies are dropped.
+            });
+            let waker = waker_rx.recv().unwrap();
+            // Releases the owner's one park; the rest race its exit.
+            waker.wake_by_ref();
+            let late = {
+                let waker = waker.clone();
+                thread::spawn(move || {
+                    waker.wake_by_ref();
+                    waker.wake();
+                })
+            };
+            waker.wake();
+            owner.join().unwrap();
+            late.join().unwrap();
         });
     }
 
