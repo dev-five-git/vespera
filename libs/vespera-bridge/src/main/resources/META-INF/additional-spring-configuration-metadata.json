@@ -40,6 +40,18 @@
       "defaultValue": 67108864
     },
     {
+      "name": "vespera.bridge.native.direct-stash-max-entries",
+      "description": "DIRECT overflow stash: most finished responses kept at once for a later fetch (1 to 1048576, native default 4096). 0 or a negative value is rejected at binding; a value above 1048576 is not: a WARNING is logged and 1048576 is used. Past the ceiling a fresh overflow is answered 500 with handler_ran=true metadata: the handler already ran, so the request must not be retried blindly."
+    },
+    {
+      "name": "vespera.bridge.native.direct-stash-max-bytes",
+      "description": "DIRECT overflow stash: most bytes the kept responses hold together (at least 1; 0 or a negative value is rejected at binding; native default 4 x the native buffered-response cap, 1 GiB when that cap is unlimited). A single response larger than this is still kept while the stash is empty."
+    },
+    {
+      "name": "vespera.bridge.native.direct-stash-ttl",
+      "description": "DIRECT overflow stash: how long an unredeemed response is kept (100 ms to 10 min, native default 30 s). Zero or a negative duration is rejected at binding; a duration outside 100 ms to 10 min is not: a WARNING is logged and the nearest bound is used."
+    },
+    {
       "name": "management.health.vespera.enabled",
       "type": "java.lang.Boolean",
       "description": "Whether to enable the vespera native-library health indicator (UP when the library is loaded and running, OUT_OF_SERVICE after shutdown, DOWN otherwise). Requires Spring Boot Actuator. When unset, management.health.defaults.enabled applies (so there is no fixed default)."
@@ -51,7 +63,7 @@
       "values": [
         {
           "value": "smart",
-          "description": "Default since 0.2.0: response-only STREAMING for Accept text/event-stream, application/x-ndjson or application/stream+json; DIRECT for small or bodyless safe requests; SYNC for small unsafe requests; bidirectional streaming for everything else."
+          "description": "Default since 0.2.0: response-only STREAMING for Accept text/event-stream, application/x-ndjson or application/stream+json; DIRECT for small or bodyless safe requests and, since 0.9.2, small unsafe requests (SYNC for those on a virtual thread); bidirectional streaming for everything else."
         },
         {
           "value": "bidirectional-streaming",

@@ -1,0 +1,373 @@
+package com.devfive.vespera.bridge;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import jakarta.servlet.ServletOutputStream;
+import jakarta.servlet.WriteListener;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.context.request.async.WebAsyncUtils;
+import org.springframework.web.server.ResponseStatusException;
+
+/**
+ * The proxy's own response wrapper standing in for Spring's lifecycle wrapper
+ * ({@link ProxyOutputStream}, used by {@link VesperaProxyHandlerAdapter}), and
+ * the round-4 hardening of the servlet proxy around it: an {@code Error}
+ * still completes the exchange, every lost response of a handler that ran is
+ * flagged {@code handler_ran}, pooled header arrays go back to their pool.
+ */
+class ProxyContainerResponseTest {
+
+    @org.junit.jupiter.api.BeforeEach
+    @AfterEach
+    void clear() {
+        BridgeThreadState.clear();
+    }
+
+    /** A container stream that fails on demand and counts Servlet 6.1 buffer writes. */
+    static final class ContainerStream extends ServletOutputStream {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        int byteBufferWrites;
+        boolean fail;
+
+        private void check() throws IOException {
+            if (fail) {
+                throw new IOException("Broken pipe");
+            }
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            check();
+            bytes.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            check();
+            bytes.write(b, off, len);
+        }
+
+        // Servlet 6.1; a plain extra method on Servlet 6.0 (Boot 3).
+        public void write(ByteBuffer buffer) throws IOException {
+            check();
+            byteBufferWrites++;
+            while (buffer.hasRemaining()) {
+                bytes.write(buffer.get());
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            check();
+        }
+
+        @Override
+        public void close() throws IOException {
+            check();
+        }
+
+        @Override
+        public boolean isReady() {
+            return true;
+        }
+
+        @Override
+        public void setWriteListener(WriteListener listener) {
+        }
+    }
+
+    static final class ContainerResponse extends jakarta.servlet.http.HttpServletResponseWrapper {
+        final ContainerStream stream = new ContainerStream();
+
+        ContainerResponse() {
+            super(new MockHttpServletResponse());
+        }
+
+        boolean failFlushBuffer;
+
+        @Override
+        public ServletOutputStream getOutputStream() {
+            return stream;
+        }
+
+        @Override
+        public void flushBuffer() throws IOException {
+            if (failFlushBuffer) {
+                throw new IOException("Connection reset");
+            }
+        }
+    }
+
+    @FunctionalInterface
+    interface Io {
+        void run(HttpServletResponse response) throws IOException;
+    }
+
+    private static String outcome(HttpServletResponse response, Io io) {
+        try {
+            io.run(response);
+            return "ok";
+        } catch (IOException failure) {
+            return failure.getClass().getName() + ": " + failure.getMessage()
+                    + " / cause=" + failure.getCause();
+        }
+    }
+
+    /**
+     * Every I/O operation the proxy performs, failing and then used again:
+     * the proxy's wrapper over the container response must report exactly
+     * what Spring's lifecycle wrapper (the response the handler-method adapter
+     * hands to a controller) reports.
+     */
+    @Test
+    void failuresAreReportedExactlyAsSpringsLifecycleWrapperReportsThem() {
+        List<Io> operations = List.of(
+                r -> r.getOutputStream().write(1),
+                r -> r.getOutputStream().write(new byte[] {1, 2}, 0, 2),
+                r -> r.getOutputStream().write(new byte[] {1, 2}),
+                r -> r.getOutputStream().flush(),
+                r -> r.getOutputStream().close(),
+                r -> r.flushBuffer());
+        for (int i = 0; i < operations.size(); i++) {
+            for (int next = 0; next < operations.size(); next++) {
+                ContainerResponse springSide = new ContainerResponse();
+                ContainerResponse proxySide = new ContainerResponse();
+                HttpServletResponse spring = WebAsyncUtils
+                        .createAsyncWebRequest(new MockHttpServletRequest(), springSide)
+                        .getNativeResponse(HttpServletResponse.class);
+                ProxyServletResponse proxy = new ProxyServletResponse(proxySide, null, null);
+                proxy.rawResponse = true;
+                String what = "operation " + i + " then " + next;
+                // Works while the container works...
+                assertEquals(outcome(spring, operations.get(i)), outcome(proxy, operations.get(i)), what);
+                assertEquals("ok", outcome(proxy, operations.get(i)), what);
+                // ...fails as Spring's wrapper fails...
+                springSide.stream.fail = proxySide.stream.fail = true;
+                springSide.failFlushBuffer = proxySide.failFlushBuffer = true;
+                String failed = outcome(proxy, operations.get(i));
+                assertEquals(outcome(spring, operations.get(i)), failed, what);
+                assertTrue(failed.startsWith(AsyncRequestNotUsableException.class.getName() + ": "), failed);
+                assertTrue(failed.contains(" failed to ") && failed.contains("cause=java.io.IOException"), failed);
+                // ...and is unusable afterwards, even once the container recovered.
+                springSide.stream.fail = proxySide.stream.fail = false;
+                springSide.failFlushBuffer = proxySide.failFlushBuffer = false;
+                String after = outcome(proxy, operations.get(next));
+                assertEquals(outcome(spring, operations.get(next)), after, what);
+                assertEquals(AsyncRequestNotUsableException.class.getName()
+                        + ": Response not usable after response errors. / cause=null", after, what);
+            }
+        }
+    }
+
+    @Test
+    void withoutTheFlagTheWrappedResponseIsUsedAsIs() throws IOException {
+        ContainerResponse container = new ContainerResponse();
+        ProxyServletResponse proxy = new ProxyServletResponse(container, null, null);
+        assertSame(container.stream, proxy.getOutputStream());
+        container.failFlushBuffer = true;
+        IOException failure = assertThrows(IOException.class, proxy::flushBuffer);
+        assertEquals(IOException.class, failure.getClass(), "not translated: Spring's wrapper does that");
+    }
+
+    @Test
+    void aDirectBodyReachesTheContainerStreamAsAByteBuffer() throws IOException {
+        ContainerResponse container = new ContainerResponse();
+        ProxyServletResponse proxy = new ProxyServletResponse(container, null, null);
+        proxy.rawResponse = true;
+        ServletOutputStream out = proxy.getOutputStream();
+        assertSame(out, proxy.getOutputStream(), "one stream per response");
+        assertTrue(out instanceof ProxyOutputStream);
+        assertTrue(out.isReady());
+        out.setWriteListener(null);
+
+        ByteBuffer body = ByteBuffer.allocateDirect(5).put("hello".getBytes(StandardCharsets.UTF_8)).flip();
+        VesperaDirectBufferPool.writeDirectBody(body, out, BridgeThreadState.current());
+        assertEquals("hello", container.stream.bytes.toString(StandardCharsets.UTF_8));
+        boolean servlet61 = ServletByteBufferWrite.available();
+        assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
+                "Servlet 6.1: no copy through the heap scratch");
+        assertEquals(servlet61 ? 0 : VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
+                VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+
+        // A failing buffer write is translated like any other write.
+        container.stream.fail = true;
+        ByteBuffer again = ByteBuffer.allocateDirect(2).put((byte) 'o').put((byte) 'k').flip();
+        AsyncRequestNotUsableException failure = assertThrows(AsyncRequestNotUsableException.class,
+                () -> VesperaDirectBufferPool.writeDirectBody(again, out, BridgeThreadState.current()));
+        assertEquals("ServletOutputStream failed to write: Broken pipe", failure.getMessage());
+        assertThrows(AsyncRequestNotUsableException.class, () -> ServletByteBufferWrite.tryWrite(out, again));
+    }
+
+    @Test
+    void anErrorStillCompletesTheExchangeAndIsRethrown() {
+        List<DispatchEvent> events = new CopyOnWriteArrayList<>();
+        VesperaProxyController controller = new VesperaProxyController(
+                request -> null,
+                request -> {
+                    throw new OutOfMemoryError("Cannot reserve 131072 bytes of direct buffer memory");
+                },
+                Runnable::run, true, 1024, 1024, "X-Request-Id", List.of(events::add));
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/orders");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        OutOfMemoryError error = assertThrows(OutOfMemoryError.class, () -> controller.proxy(request, response));
+        assertTrue(error.getMessage().contains("direct buffer memory"));
+        assertEquals(1, events.size(), "the observers still see the request");
+        assertEquals(500, events.get(0).status());
+        assertEquals("/orders", events.get(0).path());
+        assertNotNull(events.get(0).requestId());
+        assertEquals(null, org.slf4j.MDC.get(VesperaProxyController.MDC_REQUEST_ID), "MDC restored");
+    }
+
+    private static ProxyExchange exchange(String method, List<DispatchEvent> events) {
+        ProxyExchange exchange = new ProxyExchange(
+                LoggerFactory.getLogger(ProxyContainerResponseTest.class), List.of(events::add), method, "id-1");
+        exchange.mode = DispatchMode.DIRECT;
+        exchange.path = "/orders";
+        return exchange;
+    }
+
+    @Test
+    void aLostDirectResponseIsFlaggedHandlerRan() {
+        // The stash entry expired before the fetch.
+        DirectModeDispatcher expired = new DirectModeDispatcher(true, (
+                appName, method, path, query, headers, body, retry, virtualThread) -> {
+            throw new VesperaDirectBufferPool.ResponseLostException("expired");
+        });
+        ProxyExchange exchange = exchange("POST", new ArrayList<>());
+        assertThrows(VesperaDirectBufferPool.ResponseLostException.class, () -> expired.dispatch(
+                new MockHttpServletResponse(), "_default", "POST", "/orders", null, null, null, false, exchange));
+        assertTrue(exchange.handlerRan);
+
+        // No stash handle and no re-run allowed (an unsafe method): 500, handler_ran.
+        DirectModeDispatcher stashless = new DirectModeDispatcher(true, (
+                appName, method, path, query, headers, body, retry, virtualThread) -> {
+            assertFalse(retry, "an unsafe method is never re-run");
+            throw new VesperaBridge.BufferTooSmallException(123_456);
+        });
+        ProxyExchange unsafe = exchange("DELETE", new ArrayList<>());
+        VesperaBridge.BufferTooSmallException overflow = assertThrows(
+                VesperaBridge.BufferTooSmallException.class, () -> stashless.dispatch(
+                        new MockHttpServletResponse(), "_default", "DELETE", "/orders", null, null, null,
+                        false, unsafe));
+        assertTrue(overflow.getMessage().contains("123456"), overflow.getMessage());
+        assertTrue(unsafe.handlerRan);
+
+        // Without an exchange (direct calls) the flag goes through the response wrapper.
+        ProxyExchange viaResponse = exchange("PUT", new ArrayList<>());
+        ProxyServletResponse wrapper = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        wrapper.exchange = viaResponse;
+        assertThrows(VesperaBridge.BufferTooSmallException.class, () -> stashless.dispatch(
+                wrapper, "_default", "PUT", "/orders", null, null, null, false, null));
+        assertTrue(viaResponse.handlerRan);
+    }
+
+    private static byte[] wire(int bodyLen) {
+        byte[] header = "{\"v\":1,\"status\":200,\"headers\":{},\"metadata\":{}}".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer wire = ByteBuffer.allocate(4 + header.length + bodyLen);
+        wire.putInt(header.length).put(header);
+        return wire.array();
+    }
+
+    @Test
+    void theJavaSideBufferedResponseCapFlagsHandlerRan() {
+        ProxyExchange sync = exchange("POST", new ArrayList<>());
+        ProxyServletResponse response = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        response.exchange = sync;
+        VesperaProxyController.rejectOversizedBufferedResponse(wire(10), 10, response);
+        assertFalse(sync.handlerRan, "within the cap");
+        ResponseStatusException overCap = assertThrows(ResponseStatusException.class,
+                () -> VesperaProxyController.rejectOversizedBufferedResponse(wire(11), 10, response));
+        assertEquals(500, overCap.getStatusCode().value());
+        assertTrue(sync.handlerRan);
+
+        // The ASYNC entity builder applies the same check.
+        ProxyExchange async = exchange("POST", new ArrayList<>());
+        ProxyServletResponse asyncResponse = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        asyncResponse.exchange = async;
+        assertThrows(ResponseStatusException.class, () -> AsyncProxyResponses
+                .buildCappedAsyncResponseEntity(wire(11), "POST", 10, asyncResponse));
+        assertTrue(async.handlerRan);
+        // No wrapper at hand: still the 500.
+        assertThrows(ResponseStatusException.class, () -> AsyncProxyResponses
+                .buildCappedAsyncResponseEntity(wire(11), "POST", 10, null));
+    }
+
+    @Test
+    void theSingleCopyReadNeverAllocatesMoreThanTheBuiltInGate() {
+        long raisedGate = 16L * 1024 * 1024;
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/upload");
+        request.setContentType("application/json");
+        request.setContent(new byte[(int) ProxyRequestBody.EXACT_READ_GATE]);
+        assertTrue(ProxyRequestBody.singleCopy(request, RequestShape.fresh(request), 0, raisedGate));
+        request.setContent(new byte[(int) ProxyRequestBody.EXACT_READ_GATE + 1]);
+        assertFalse(ProxyRequestBody.singleCopy(request, RequestShape.fresh(request), 0, raisedGate),
+                "a user-raised SYNC gate does not raise the up-front allocation");
+        request.setContent(new byte[2048]);
+        assertFalse(ProxyRequestBody.singleCopy(request, RequestShape.fresh(request), 0, 1024),
+                "a lowered gate still applies");
+    }
+
+    @Test
+    void pooledHeaderArraysComeBackWhenTheRequestEnds() {
+        byte[] header = ("{\"v\":1,\"status\":200,\"headers\":{\"content-type\":\"application/json\","
+                + "\"x-a\":\"1\",\"x-b\":\"2\"},\"metadata\":{}}").getBytes(StandardCharsets.UTF_8);
+        ByteBuffer wire = ByteBuffer.allocateDirect(4 + header.length);
+        wire.putInt(header.length).put(header).flip();
+        BridgeThreadState state = BridgeThreadState.current();
+
+        String[] firstNames = null;
+        for (int request = 0; request < 3; request++) {
+            ProxyServletResponse response = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+            WireResponseWriter.applyDirectHeaderAndPositionBody(wire.duplicate(), response, "GET", state);
+            HeaderPolicy.ResponseHeaderAccumulator pooled =
+                    (HeaderPolicy.ResponseHeaderAccumulator) state.accumulator;
+            assertEquals(0, pooled.names.length, "lent to the response while the request runs");
+            assertEquals("2", response.getHeader("x-b"));
+            // A proxy error while the request runs still drops exactly what the proxy wrote.
+            if (request == 1) {
+                response.resetProxyOutput();
+                assertFalse(response.containsHeader("x-b"));
+            }
+            response.returnWrittenStorage();
+            response.returnWrittenStorage(); // idempotent
+            assertEquals(8, pooled.names.length, "back in the pool");
+            for (int i = 0; i < pooled.names.length; i++) {
+                assertEquals(null, pooled.names[i], "no response data is retained");
+                assertEquals(null, pooled.values[i]);
+            }
+            if (firstNames == null) {
+                firstNames = pooled.names;
+            } else {
+                assertSame(firstNames, pooled.names, "the same arrays serve every request");
+            }
+        }
+
+        // An accumulator that is not pooled (SYNC, ASYNC, streaming) keeps the old ownership:
+        // the response owns the arrays for as long as it lives.
+        ProxyServletResponse async = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        HeaderPolicy.ResponseHeaderAccumulator own = new HeaderPolicy.ResponseHeaderAccumulator();
+        own.accept("x-late", "v");
+        HeaderPolicy.addServletResponseHeaders(async, own);
+        async.returnWrittenStorage();
+        async.resetProxyOutput();
+        assertFalse(async.containsHeader("x-late"), "the record survived returnWrittenStorage");
+    }
+}

@@ -58,16 +58,18 @@ final class ProxyRequestBody {
      * Whether the body of {@code shape} is read straight into the wire request
      * array ({@link #encodeWithBody}) instead of a body-sized array first: a
      * declared {@code 0 < Content-Length <= cap} (any length when {@code cap}
-     * is {@code 0}) that is also {@code <= gate} — the declared length is
-     * allocated up front, before a byte arrives, so the gate bounds what a
-     * client that lies about its length can make the proxy allocate — and not
+     * is {@code 0}) that is also {@code <= min(gate, EXACT_READ_GATE)} — the
+     * declared length is allocated up front, before a byte arrives, so the
+     * bound is what a client that lies about its length can make the proxy
+     * allocate; {@code gate} is the resolver's SYNC gate, which a user may
+     * raise, so it only ever lowers the built-in bound — and not
      * a form or multipart body (those keep the consumed-body recovery of
      * {@link #readBody}).
      */
     static boolean singleCopy(HttpServletRequest request, RequestShape shape, long cap, long gate) {
         long contentLength = shape.contentLength;
         return contentLength > 0
-                && contentLength <= gate
+                && contentLength <= Math.min(gate, EXACT_READ_GATE)
                 && (cap <= 0 || contentLength <= cap)
                 && contentLength <= VesperaWireCodec.MAX_FRAME_BODY
                 && !FormBodySupport.isFormUrlEncoded(request)

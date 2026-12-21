@@ -36,6 +36,27 @@ import org.springframework.context.event.ContextClosedEvent;
  * request). Declaring this bean yourself restores the listener everywhere.
  * {@code vespera.bridge.clear-threadlocals-after-request} is unaffected: its
  * filter clears after every request in either deployment.
+ *
+ * <p><strong>Embedded server whose worker threads outlive the context.</strong>
+ * The embedded default assumes the worker pool stops with the context. It
+ * does not when the application hands the connector a shared, long-lived
+ * {@code Executor} (a {@code TomcatConnectorCustomizer} /
+ * {@code JettyServerCustomizer} / Undertow worker shared between servers),
+ * when several contexts are served by one server, or when the context is
+ * restarted in place (Spring Cloud {@code /actuator/restart}, devtools): a
+ * worker that serves no proxied request after the close then keeps its
+ * buffers (two direct buffers of 8-16 KiB up to
+ * {@code vespera.direct.maxRetainedBytes}, plus small heap scratches) for as
+ * long as the thread lives. Restore the per-request cleanup in one of two ways:
+ * <pre>{@code
+ * @Bean
+ * VesperaBridgeThreadLocalCleanup vesperaBridgeThreadLocalCleanup() {
+ *     return new VesperaBridgeThreadLocalCleanup();   // clears each worker once the context closes
+ * }
+ * }</pre>
+ * or {@code vespera.bridge.clear-threadlocals-after-request=true} (clears
+ * after <em>every</em> request, so the DIRECT path reallocates its buffers
+ * per request: only for redeploy-heavy setups).
  */
 public final class VesperaBridgeThreadLocalCleanup
         implements ServletRequestListener, ApplicationListener<ContextClosedEvent>,

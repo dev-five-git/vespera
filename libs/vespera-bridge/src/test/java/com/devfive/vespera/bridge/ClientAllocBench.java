@@ -156,6 +156,64 @@ class ClientAllocBench {
         });
     }
 
+    /** {@code text(String)}: a constant content type, a short ASCII body. */
+    @Test
+    void client_post_text_send() {
+        VesperaClient client = new VesperaClient(new Canned(), null);
+        run("post_text_send", () -> client.post("/notes").text("hello world").send());
+    }
+
+    /** A Latin-1 but not ASCII text body (the optimistic ASCII write does not hold). */
+    @Test
+    void client_post_16k_latin1_json_send() {
+        VesperaClient client = new VesperaClient(new Canned(), null);
+        String latin1 = JSON_16K.replace("item-7\"", "caf\u00e9-7\"");
+        run("post_16k_latin1_json_send", () -> client.post("/items").json(latin1).send());
+    }
+
+    /** A body-less request with no query: the smallest builder. */
+    @Test
+    void client_get_plain_send() {
+        VesperaClient client = new VesperaClient(new Canned(), null);
+        run("get_plain_send", () -> client.get("/users/42").send());
+    }
+
+    @Test
+    void client_get_send_async_executor() {
+        VesperaClient client = new VesperaClient(new Canned(), null);
+        run("get_send_async_executor_join", () -> client.get("/users/42")
+                .header("Accept", "application/json")
+                .sendAsync(Runnable::run)
+                .join());
+    }
+
+    /**
+     * {@link #client_get_send_async_pending} with the future the native transport returns
+     * (the bridge's own, which cancels its task without a dependent stage).
+     */
+    @Test
+    void client_get_send_async_native_future() {
+        CompletableFuture<?>[] pending = new CompletableFuture<?>[1];
+        VesperaClient client = new VesperaClient(new Canned() {
+            @Override
+            public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
+                sink += wireRequest.length;
+                CompletableFuture<byte[]> raw = new AsyncDispatch.ListeningFuture(token -> true);
+                pending[0] = raw;
+                return raw;
+            }
+        }, null);
+        run("get_send_async_native_future_then_complete", () -> {
+            CompletableFuture<VesperaResponse> out = client.get("/users/42")
+                    .header("Accept", "application/json")
+                    .sendAsync();
+            @SuppressWarnings("unchecked")
+            CompletableFuture<byte[]> raw = (CompletableFuture<byte[]>) pending[0];
+            raw.complete(RESPONSE.clone());
+            return out.join();
+        });
+    }
+
     @Test
     void client_body_string() {
         VesperaResponse response = new VesperaClient(new Canned(), null).get("/x").send();

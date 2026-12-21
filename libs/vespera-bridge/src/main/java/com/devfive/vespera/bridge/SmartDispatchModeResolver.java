@@ -230,7 +230,7 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
         // handler exactly once for any method: a response that overflows the
         // pooled buffer is kept in the native stash and fetched into a grown
         // buffer or streamed from it, never re-dispatched (a stash that cannot
-        // take it answers a complete 503 instead). On a virtual thread DIRECT
+        // take it answers a complete 500 flagged handler_ran instead). On a virtual thread DIRECT
         // would fall back to the heap path anyway: SYNC, which parks.
         // Above the gate, stream both ways.
         if (!syncSized(contentLength, bodyless)) {

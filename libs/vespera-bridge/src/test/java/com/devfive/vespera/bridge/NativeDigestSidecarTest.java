@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -47,7 +46,7 @@ class NativeDigestSidecarTest {
     private static NativeDigestSidecar.BundledDigest readSidecar(String sidecar) {
         Map<String, byte[]> resources = Map.of(RESOURCE + ".sha256", sidecar.getBytes(StandardCharsets.UTF_8));
         return NativeDigestSidecar.read(path -> resources.containsKey(path)
-                ? new ByteArrayInputStream(resources.get(path)) : null, RESOURCE, 42);
+                ? new ByteArrayInputStream(resources.get(path)) : null, RESOURCE, new NativeDigestSidecar.Entry(42, 7));
     }
 
     @Test
@@ -61,6 +60,7 @@ class NativeDigestSidecarTest {
             assertNotNull(digest, sidecar);
             assertArrayEquals(sha256(LIB), digest.sha256(), sidecar);
             assertEquals(42, digest.size());
+            assertEquals(7, digest.crc(), "the entry's CRC-32, for the loader's cross-check");
         }
     }
 
@@ -84,7 +84,7 @@ class NativeDigestSidecarTest {
 
     @Test
     void absentSidecarIsNull() {
-        assertNull(NativeDigestSidecar.read(path -> null, RESOURCE, 1));
+        assertNull(NativeDigestSidecar.read(path -> null, RESOURCE, new NativeDigestSidecar.Entry(1, 1)));
     }
 
     @Test
@@ -137,41 +137,37 @@ class NativeDigestSidecarTest {
     }
 
     /**
-     * A sidecar that does not describe the bundled resource (a hand-edited JAR) fails the
-     * extraction with an integrity error and publishes nothing; a cached copy matching the
-     * stale digest is not trusted when its size differs from the resource's.
+     * A digest that does not describe the bundled resource (a stale sidecar) is dropped: the
+     * resource is hashed instead and extracted under its own digest; a cached copy matching
+     * the stale digest is not served, and nothing is published under that digest.
      */
     @Test
-    void sidecarThatDoesNotMatchTheResourceFailsClosed() throws Exception {
+    void sidecarThatDoesNotMatchTheResourceIsDropped() throws Exception {
         Path base = Files.createTempDirectory("vespera-native-sidecar-stale-");
         try {
             byte[] old = "an older library build".getBytes(StandardCharsets.UTF_8);
             // A copy of the OLD build is cached under the old digest.
             Path cached = VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base,
                     () -> new ByteArrayInputStream(old)).library();
-            // The JAR now carries the new library but a stale sidecar naming the old digest;
-            // the jar entry size (the new library's) gives the stale sidecar away.
+            // The JAR now carries the new library but a stale sidecar naming the old digest.
             NativeDigestSidecar.BundledDigest stale = new NativeDigestSidecar.BundledDigest(sha256(old), LIB.length);
 
-            UnsatisfiedLinkError failure = assertThrows(UnsatisfiedLinkError.class,
-                    () -> VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base,
-                            () -> new ByteArrayInputStream(LIB), stale));
-            assertTrue(failure.getMessage().contains(".sha256 sidecar"), failure.getMessage());
+            Path loaded = VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base,
+                    () -> new ByteArrayInputStream(LIB), stale).library();
+            assertArrayEquals(LIB, Files.readAllBytes(loaded));
+            assertEquals("vespera-native-" + hex(LIB).substring(0, 16), loaded.getParent().getFileName().toString());
             assertArrayEquals(old, Files.readAllBytes(cached), "the cached copy is left as it was");
             try (Stream<Path> entries = Files.list(cached.getParent())) {
                 assertEquals(1, entries.count(), "no temp file left behind");
             }
 
-            // Without any cached copy: the same failure, nothing published.
+            // Unknown entry size too.
             Path fresh = Files.createTempDirectory("vespera-native-sidecar-stale2-");
             try {
                 NativeDigestSidecar.BundledDigest wrong =
                         new NativeDigestSidecar.BundledDigest(sha256(old), -1);
-                assertThrows(UnsatisfiedLinkError.class, () -> VesperaNativeLoader.extractCopy(RESOURCE,
-                        "demo.dll", fresh, () -> new ByteArrayInputStream(LIB), wrong));
-                try (Stream<Path> dirs = Files.walk(fresh)) {
-                    assertFalse(dirs.anyMatch(p -> p.getFileName().toString().equals("demo.dll")));
-                }
+                assertArrayEquals(LIB, Files.readAllBytes(VesperaNativeLoader.extractCopy(RESOURCE,
+                        "demo.dll", fresh, () -> new ByteArrayInputStream(LIB), wrong).library()));
             } finally {
                 deleteTree(fresh);
             }
@@ -181,7 +177,7 @@ class NativeDigestSidecarTest {
     }
 
     @Test
-    void resourceSizeComesFromMetadataForJarAndFileResources() throws Exception {
+    void entryMetadataComesFromTheJarAndIsUnknownForFileResources() throws Exception {
         Path dir = Files.createTempDirectory("vespera-native-sidecar-size-");
         try {
             Path jar = dir.resolve("natives.jar");
@@ -190,11 +186,12 @@ class NativeDigestSidecarTest {
             Files.write(classes.resolve("demo.dll"), LIB);
             try (URLClassLoader loader = new URLClassLoader(new URL[] {
                 jar.toUri().toURL(), dir.resolve("classes").toUri().toURL()}, null)) {
-                assertEquals(LIB.length, NativeDigestSidecar.resourceSize(loader, RESOURCE));
-                assertEquals(LIB.length, NativeDigestSidecar.resourceSize(loader, "native/y/demo.dll"));
-                assertEquals(-1, NativeDigestSidecar.resourceSize(loader, "native/z/missing.dll"));
+                assertEquals(LIB.length, NativeDigestSidecar.entryOf(loader, RESOURCE).size());
+                assertTrue(NativeDigestSidecar.entryOf(loader, RESOURCE).known());
+                assertFalse(NativeDigestSidecar.entryOf(loader, "native/y/demo.dll").known());
+                assertFalse(NativeDigestSidecar.entryOf(loader, "native/z/missing.dll").known());
                 NativeDigestSidecar.BundledDigest fromJar = NativeDigestSidecar.read(
-                        loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.resourceSize(loader, RESOURCE));
+                        loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.entryOf(loader, RESOURCE));
                 assertNotNull(fromJar);
                 assertArrayEquals(sha256(LIB), fromJar.sha256());
             }
@@ -235,7 +232,7 @@ class NativeDigestSidecarTest {
                     VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, opener);
                     long t1 = System.nanoTime();
                     NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                            loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.resourceSize(loader, RESOURCE));
+                            loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.entryOf(loader, RESOURCE));
                     VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, opener, sidecar);
                     long t2 = System.nanoTime();
                     without = Math.min(without, t1 - t0);

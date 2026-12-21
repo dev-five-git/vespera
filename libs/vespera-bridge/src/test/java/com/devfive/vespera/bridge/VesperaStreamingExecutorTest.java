@@ -582,4 +582,70 @@ class VesperaStreamingExecutorTest {
         assertTrue(reserved.wasRejected());
         awaitIdle(executor);
     }
+    /**
+     * An {@code Error} the task had to catch (to terminate its stream) and handed to
+     * {@code rethrowAfterRun} reaches the thread like one the task let through: reported
+     * to the uncaught handler after the slot is freed, and the thread keeps serving.
+     */
+    @Test
+    void anErrorHandedBackByTheTaskIsRethrownOnItsThreadAfterTheSlotIsFreed() throws Exception {
+        try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(1, 0)) {
+            OutOfMemoryError fatal = new OutOfMemoryError("injected");
+            AtomicReference<Throwable> reported = new AtomicReference<>();
+            AtomicInteger inUseWhenReported = new AtomicInteger(-1);
+            AtomicReference<Thread> failedOn = new AtomicReference<>();
+            CountDownLatch done = new CountDownLatch(1);
+            VesperaStreamingExecutor.Reservation slot = executor.tryReserve();
+            slot.executor().execute(() -> {
+                failedOn.set(Thread.currentThread());
+                Thread.currentThread().setUncaughtExceptionHandler((t, e) -> {
+                    inUseWhenReported.set(executor.inUse());
+                    reported.set(e);
+                    done.countDown();
+                });
+                slot.rethrowAfterRun(fatal);
+            });
+            assertTrue(done.await(5, TimeUnit.SECONDS), "the Error reached the thread");
+            assertEquals(fatal, reported.get());
+            assertEquals(0, inUseWhenReported.get(), "the slot was freed first");
+            AtomicReference<Thread> nextOn = new AtomicReference<>();
+            CountDownLatch ran = new CountDownLatch(1);
+            executor.tryReserve().executor().execute(() -> {
+                nextOn.set(Thread.currentThread());
+                ran.countDown();
+            });
+            assertTrue(ran.await(5, TimeUnit.SECONDS));
+            assertEquals(failedOn.get(), nextOn.get(), "the thread survived");
+        }
+    }
+
+    /** A task that ran to its end is terminal: a late cancel frees nothing a second time. */
+    @Test
+    void cancellingAFinishedReservationReleasesNothingMore() throws Exception {
+        try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(1, 1)) {
+            VesperaStreamingExecutor.Reservation slot = executor.tryReserve();
+            CountDownLatch ran = new CountDownLatch(1);
+            slot.executor().execute(ran::countDown);
+            assertTrue(ran.await(5, TimeUnit.SECONDS));
+            awaitIdle(executor);
+            slot.cancel();
+            slot.cancel();
+            assertFalse(slot.wasRejected());
+            assertEquals(0, executor.inUse());
+            assertNotNull(executor.tryReserve());
+            assertNotNull(executor.tryReserve());
+            assertNull(executor.tryReserve(), "still exactly threads + queued slots");
+        }
+    }
+
+    /** {@code tryReserve} and {@code isClosed} read the closed flag without the pool lock. */
+    @Test
+    void aClosedPoolAdmitsNothingAndKeepsItsSlots() {
+        VesperaStreamingExecutor executor = new VesperaStreamingExecutor(1, 1);
+        assertFalse(executor.isClosed());
+        executor.close();
+        assertTrue(executor.isClosed());
+        assertNull(executor.tryReserve());
+        assertEquals(0, executor.inUse(), "a refused reservation takes no permit");
+    }
 }

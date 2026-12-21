@@ -198,7 +198,9 @@ class VesperaNativeLoaderTest {
             // a concurrent JVM may be loading that very file, and the next start re-verifies
             // it (the digest still matches) and reports the same load error again.
             try (var left = Files.walk(extractDir)) {
-                assertEquals(1, left.filter(Files::isRegularFile).count());
+                assertEquals(1, left.filter(Files::isRegularFile)
+                        .filter(file -> !file.getFileName().toString().startsWith(".")).count(),
+                        "besides the in-use marker and the sweep gate");
             }
         } finally {
             restoreProperty("vespera.native.verifyExtractedDigest", oldVerify);
@@ -927,6 +929,7 @@ class VesperaNativeLoaderTest {
                     || name.startsWith("com.devfive.vespera.bridge.CurrentUser")
                     || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
                     || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")
+                    || name.startsWith("com.devfive.vespera.bridge.NativeCacheSweep")
                     || name.startsWith("com.devfive.vespera.bridge.BundledNativeIndex")
                     || name.startsWith("com.devfive.vespera.bridge.NativeDigestSidecar")
                     || name.startsWith("com.devfive.vespera.bridge.UserDirectoryName")) {
