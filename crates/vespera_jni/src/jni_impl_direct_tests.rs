@@ -121,3 +121,128 @@ fn an_overflowing_error_wire_clears_the_stash_handle_area() {
     assert_eq!(n, 3);
     assert_eq!(&out[..3], b"err");
 }
+
+#[test]
+fn address_region_rejects_null_negative_and_takes_exposed_addresses() {
+    use super::address_region;
+    use jni::sys::jlong;
+    assert!(address_region(0, 16).is_none(), "a 0 address");
+    assert!(address_region(-8, 16).is_none(), "a negative address");
+    let buf = [7u8; 16];
+    let addr = jlong::try_from(buf.as_ptr().expose_provenance()).unwrap();
+    assert!(address_region(addr, -1).is_none(), "a negative length");
+    let (ptr, len) = address_region(addr, 16).expect("a valid region");
+    assert_eq!(len, 16);
+    // SAFETY: `ptr` carries the provenance `buf` exposed above; 16 bytes.
+    assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, &buf);
+}
+
+/// The header of a wire response (tests).
+fn wire_header(wire: &[u8]) -> String {
+    let len = usize::try_from(u32::from_be_bytes(wire[..4].try_into().unwrap())).unwrap();
+    String::from_utf8_lossy(&wire[4..4 + len]).into_owned()
+}
+
+// SAFETY (the `dispatch_regions` tests below): every region is a live local
+// `Vec` / array of exactly the stated length, valid for the whole call.
+
+#[test]
+fn dispatch_regions_answers_400_for_an_unusable_input() {
+    let mut out = vec![0u8; 1024];
+    let mut ran = false;
+    let n = unsafe {
+        super::dispatch_regions(None, 0, out.as_mut_ptr(), out.len(), |_, _| {
+            ran = true;
+            Some(0)
+        })
+    };
+    assert!(!ran);
+    let header = wire_header(&out[..usize::try_from(n).unwrap()]);
+    assert!(header.contains(r#""status":400"#), "{header}");
+
+    let input = [1u8; 8];
+    for in_len in [-1, 9] {
+        let n = unsafe {
+            super::dispatch_regions(
+                Some((input.as_ptr(), input.len())),
+                in_len,
+                out.as_mut_ptr(),
+                out.len(),
+                |_, _| panic!("never dispatched"),
+            )
+        };
+        let wire = &out[..usize::try_from(n).unwrap()];
+        assert!(wire.ends_with(b"invalid in_len (negative or exceeds buffer capacity)"));
+    }
+}
+
+#[test]
+fn dispatch_regions_rejects_overlapping_regions() {
+    let mut buf = vec![0u8; 2048];
+    let base = buf.as_mut_ptr();
+    // Input [0, 1024), output [512, 2048): they overlap.
+    let n = unsafe {
+        super::dispatch_regions(
+            Some((base.cast_const(), 1024)),
+            1024,
+            base.add(512),
+            1536,
+            |_, _| panic!("never dispatched"),
+        )
+    };
+    let n = usize::try_from(n).unwrap();
+    // SAFETY: the 400 wire was written at `base + 512`, inside `buf`.
+    let wire = unsafe { std::slice::from_raw_parts(base.add(512), n) };
+    assert!(wire.ends_with(b"aliasing would be undefined behavior)"));
+}
+
+#[test]
+fn dispatch_regions_hands_the_regions_to_the_dispatch() {
+    let input = *b"request";
+    let mut out = vec![0u8; 1024];
+    let n = unsafe {
+        super::dispatch_regions(
+            Some((input.as_ptr(), input.len())),
+            4,
+            out.as_mut_ptr(),
+            out.len(),
+            |input, out| {
+                assert_eq!(input, b"requ", "only in_len bytes are read");
+                assert_eq!(out.len(), 1024);
+                out[..2].copy_from_slice(b"ok");
+                Some(2)
+            },
+        )
+    };
+    assert_eq!(n, 2);
+    assert_eq!(&out[..2], b"ok");
+}
+
+#[test]
+fn dispatch_regions_answers_the_unavailable_and_panic_wires() {
+    let input = [0u8; 4];
+    let mut out = vec![0u8; 1024];
+    let n = unsafe {
+        super::dispatch_regions(
+            Some((input.as_ptr(), input.len())),
+            4,
+            out.as_mut_ptr(),
+            out.len(),
+            |_, _| None,
+        )
+    };
+    let n = usize::try_from(n).unwrap();
+    assert_eq!(&out[..n], super::runtime_unavailable_wire().as_slice());
+
+    let n = unsafe {
+        super::dispatch_regions(
+            Some((input.as_ptr(), input.len())),
+            4,
+            out.as_mut_ptr(),
+            out.len(),
+            |_, _| panic!("handler panic under test"),
+        )
+    };
+    let header = wire_header(&out[..usize::try_from(n).unwrap()]);
+    assert!(header.contains(r#""panicked":"true""#), "{header}");
+}

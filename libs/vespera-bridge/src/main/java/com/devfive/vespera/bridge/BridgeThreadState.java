@@ -56,7 +56,52 @@ final class BridgeThreadState {
     byte[] bodyScratch;
     final Decay bodyDecay = new Decay();
 
+    /*
+     * Native addresses of the pooled direct buffers (DirectStash.address0, one
+     * JNI call per buffer allocation), so the resumable DIRECT natives take
+     * (address, length) pairs and resolve nothing per dispatch. An address is
+     * valid exactly while its buffer is the one recorded next to it: the
+     * buffer field holds the buffer strongly (its native memory is freed only
+     * once it is unreachable, and allocateDirect memory never moves), and a
+     * lookup with any other buffer re-resolves. forgetAddress drops a buffer
+     * the pool replaced so the cache never retains it.
+     */
+    private ByteBuffer addressedRequest;
+    private long requestAddress;
+    private ByteBuffer addressedResponse;
+    private long responseAddress;
+
     private BridgeThreadState() {}
+
+    /** The native address of {@code buf} (the pooled request buffer), cached per buffer. */
+    long requestAddress(ByteBuffer buf) {
+        if (buf != addressedRequest) {
+            requestAddress = DirectStash.address(buf);
+            addressedRequest = buf;
+        }
+        return requestAddress;
+    }
+
+    /** The native address of {@code buf} (the pooled response buffer), cached per buffer. */
+    long responseAddress(ByteBuffer buf) {
+        if (buf != addressedResponse) {
+            responseAddress = DirectStash.address(buf);
+            addressedResponse = buf;
+        }
+        return responseAddress;
+    }
+
+    /** Stop caching {@code buf}'s address (the pool replaced it): the cache must not retain it. */
+    void forgetAddress(ByteBuffer buf) {
+        if (buf == addressedRequest) {
+            addressedRequest = null;
+            requestAddress = 0;
+        }
+        if (buf == addressedResponse) {
+            addressedResponse = null;
+            responseAddress = 0;
+        }
+    }
 
     /** This thread's state, created on first use. Callers must not be on a virtual thread. */
     static BridgeThreadState current() {

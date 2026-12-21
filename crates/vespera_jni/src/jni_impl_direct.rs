@@ -8,7 +8,7 @@
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteBuffer, JClass};
-use jni::sys::jint;
+use jni::sys::{jint, jlong};
 
 use super::{
     block_on_shared_runtime, clear_pending_exception, panic_wire, runtime_unavailable_wire,
@@ -138,7 +138,7 @@ unsafe fn write_response_to_out(out_addr: *mut u8, out_cap: usize, response: &[u
 /// [`write_response_to_out`] for a synthesized error wire of
 /// [`run_direct_symbol`]: on an overflow it also zeroes the first
 /// [`stash::STASH_HANDLE_LEN`] bytes of `out` (what fits), so the resumable
-/// `DirectStash.dispatchResumable0` caller — which reads an overflow handle
+/// `DirectStash.dispatchResumableAt0` caller — which reads an overflow handle
 /// from there — never takes stale bytes (a previous overflow's token) for
 /// this call's.  `dispatchDirect0` leaves `out` undefined on an overflow
 /// anyway.
@@ -253,12 +253,13 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDir
     })
 }
 
-/// Shared body of the direct-buffer symbols (`dispatchDirect0` and the
-/// resumable `DirectStash.dispatchResumable0`): buffer resolution and
-/// validation, the SEC-1 overlap check, and the panic guards.  `dispatch`
-/// receives the borrowed input and the exclusive output slice (see the
-/// safety invariants on [`Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDirect0`])
-/// and returns the `jint` code, or `None` when the runtime is unavailable.
+/// Shared body of the `ByteBuffer`-taking direct symbol (`dispatchDirect0`,
+/// the public entry for untrusted callers): buffer resolution, then
+/// [`dispatch_regions`] (validation, the SEC-1 overlap check, the panic
+/// guard).  `dispatch` receives the borrowed input and the exclusive output
+/// slice (see the safety invariants on
+/// [`Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDirect0`]) and
+/// returns the `jint` code, or `None` when the runtime is unavailable.
 fn run_direct_symbol<'local>(
     mut unowned_env: EnvUnowned<'local>,
     in_buf: &JByteBuffer<'local>,
@@ -269,135 +270,220 @@ fn run_direct_symbol<'local>(
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         unowned_env
             .with_env(|env| -> jni::errors::Result<jint> {
-            if in_buf.is_null() || out_buf.is_null() {
-                let _ = env.throw_new(
-                    jni::jni_str!("java/lang/IllegalArgumentException"),
-                    jni::jni_str!("in and out direct buffers must not be null"),
-                );
-                return Ok(DIRECT_UNREPRESENTABLE);
-            }
-            let mut out_region: Option<(*mut u8, usize)> = None;
-            let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || -> jni::errors::Result<jint> {
-                    // Resolve the OUTPUT buffer FIRST and record it, so any
-                    // *later* failure (notably an invalid `in_buf`) can still
-                    // write a decodable wire response into it instead of
-                    // throwing — upholding the dispatch* family contract that
-                    // every failure yields a wire response.  An output-resolution
-                    // failure (null ⇒ heap buffer, or JVM trouble) has no buffer
-                    // to write into, so it still propagates via `?` → the
-                    // RuntimeException the resolve below maps it to (defense in
-                    // depth behind the Java-side isDirect()/isReadOnly() guard).
-                    let (out_addr, out_cap) = direct_region(env, out_buf)?;
-                    out_region = Some((out_addr, out_cap));
-                    debug_assert!(
-                        !out_addr.is_null(),
-                        "JNI direct output buffer address must be non-null"
+                if in_buf.is_null() || out_buf.is_null() {
+                    let _ = env.throw_new(
+                        jni::jni_str!("java/lang/IllegalArgumentException"),
+                        jni::jni_str!("in and out direct buffers must not be null"),
                     );
-
-                    // Now resolve the INPUT buffer.  An address-level failure of a
-                    // non-null `in_buf` (GetDirectBufferAddress / capacity returns
-                    // NULL or errors, e.g. a non-direct buffer) writes a `400` wire
-                    // response into the already-resolved output buffer instead of
-                    // throwing + returning the default `jint`, so a caller that
-                    // bypasses the Java wrapper with such an `in_buf` but a valid
-                    // `out_buf` still receives a decodable wire error.  A JNI-null
-                    // `in_buf` never reaches this point (it throws above), and is
-                    // unreachable via `VesperaBridge.dispatchDirect`.
-                    let Ok((in_addr, in_cap)) = direct_region(env, in_buf) else {
-                        // GetDirectBufferAddress returns NULL without raising a
-                        // Java exception, but clear defensively so the wire
-                        // response is delivered with no exception in flight.
+                    return Ok(DIRECT_UNREPRESENTABLE);
+                }
+                // Resolve the OUTPUT buffer FIRST, so any *later* failure
+                // (notably an invalid `in_buf`) can still write a decodable
+                // wire response into it instead of throwing — upholding the
+                // dispatch* family contract that every failure yields a wire
+                // response.  An output-resolution failure (null ⇒ heap buffer,
+                // or JVM trouble) has no buffer to write into, so it propagates
+                // via `?` → the RuntimeException `resolve` maps it to (defense
+                // in depth behind the Java-side isDirect()/isReadOnly() guard).
+                let (out_addr, out_cap) = direct_region(env, out_buf)?;
+                debug_assert!(
+                    !out_addr.is_null(),
+                    "JNI direct output buffer address must be non-null"
+                );
+                // An address-level failure of a non-null `in_buf` (a heap /
+                // non-direct buffer) becomes the `400` wire of
+                // `dispatch_regions`.  GetDirectBufferAddress returns NULL
+                // without raising a Java exception, but clear defensively so
+                // the wire response is delivered with no exception in flight.
+                let input = direct_region(env, in_buf).map_or_else(
+                    |_| {
                         clear_pending_exception(env);
-                        let err = vespera_inprocess::error_wire(
-                            400,
-                            "invalid in_buf (null, heap, or non-direct ByteBuffer)",
-                        );
-                        // SAFETY: `out_addr`/`out_cap` came from the live direct
-                        // output buffer above and `err` is a Rust-owned Vec.
-                        return Ok(unsafe { write_error_to_out(out_addr, out_cap, &err) });
-                    };
-
-                    // Validate in_len against the buffer's real capacity —
-                    // all failures still produce a valid wire response in
-                    // `out_buf`, per the dispatch* family contract.
-                    let in_len = match usize::try_from(in_len) {
-                        Ok(len) if len <= in_cap => len,
-                        _ => {
-                            let err = vespera_inprocess::error_wire(
-                                400,
-                                "invalid in_len (negative or exceeds buffer capacity)",
-                            );
-                            // SAFETY: `out_addr`/`out_cap` came from the live direct
-                            // output buffer above and `err` is a Rust-owned Vec.
-                            return Ok(unsafe { write_error_to_out(out_addr, out_cap, &err) });
-                        }
-                    };
-
-                    // SEC-1: reject overlapping `in_buf` / `out_buf` ranges.
-                    // Below we create a shared `&[u8]` over the input and an
-                    // exclusive `&mut [u8]` over the output; if they alias the
-                    // same direct-buffer memory (the caller passed the same
-                    // buffer, or overlapping `slice()`/`duplicate()` views) that
-                    // is instant UB.  The Java wrapper cannot detect this (it has
-                    // no native address), so the check lives here.  `out_buf` is
-                    // writable by the wrapper's `isReadOnly()` guard (SEC-2), so
-                    // writing the error response into it is sound.
-                    if ranges_overlap(in_addr as usize, in_len, out_addr as usize, out_cap) {
-                        let err = vespera_inprocess::error_wire(
-                            400,
-                            "in_buf and out_buf must not overlap (aliasing would be undefined behavior)",
-                        );
-                        // SAFETY: `out_addr`/`out_cap` came from the live direct
-                        // output buffer above and `err` is a Rust-owned Vec.
-                        return Ok(unsafe { write_error_to_out(out_addr, out_cap, &err) });
-                    }
-
-                    let Some(code) = ({
-                        // SAFETY: invariants 1–3 above.  `in_addr..in_addr+in_len`
-                        // (`in_len <= in_cap`) is a readable region and
-                        // `out_addr..out_addr+out_cap` a writable region, both of
-                        // direct buffers pinned by their live `in_buf` / `out_buf`
-                        // local refs; SEC-1 proved non-overlap and SEC-2 is the ABI
-                        // contract that `out_buf` is writable (enforced by Java's
-                        // public wrapper, not re-checked here to keep the direct hot
-                        // path free of an extra JNI call). The Java caller is blocked
-                        // for the whole call, so both buffers stay valid throughout.
-                        // The borrowed `input` slice is read in place (no `Vec` copy)
-                        // and never escapes this synchronous `block_on`.
-                        let input = unsafe { std::slice::from_raw_parts(in_addr, in_len) };
-                        let out = unsafe { std::slice::from_raw_parts_mut(out_addr, out_cap) };
-                        dispatch(input, out)
-                    }) else {
-                        let err = runtime_unavailable_wire();
-                        // SAFETY: same direct-buffer invariants as above; this branch
-                        // writes only a freshly allocated wire error into the caller's
-                        // resolved output buffer.
-                        return Ok(unsafe { write_error_to_out(out_addr, out_cap, &err) });
-                    };
-
-                    Ok(code)
-                }));
-
-                guarded.unwrap_or_else(|_| {
-                    out_region.map_or_else(
-                        || {
-                            let _ = env.throw_new(jni::jni_str!("java/lang/RuntimeException"), jni::jni_str!("panic in Rust engine before direct output buffer resolution"));
-                            Ok(DIRECT_UNREPRESENTABLE)
-                        },
-                        |(out_addr, out_cap)| {
-                            let err = panic_wire();
-                            // SAFETY: `out_addr`/`out_cap` were resolved from the live
-                            // direct output buffer before the panic, and `err` is a
-                            // Rust-owned Vec that cannot alias that Java buffer.
-                            Ok(unsafe { write_error_to_out(out_addr, out_cap, &err) })
-                        },
-                    )
-                })
+                        None
+                    },
+                    |(addr, cap)| Some((addr.cast_const(), cap)),
+                );
+                // SAFETY: both regions were just resolved from direct buffers
+                // pinned by their live `in_buf` / `out_buf` local refs for the
+                // whole call (invariant 1 of `dispatchDirect0`); `out_buf` is
+                // writable by the Java wrapper's `isReadOnly()` guard (SEC-2).
+                Ok(unsafe { dispatch_regions(input, in_len, out_addr, out_cap, dispatch) })
             })
             .resolve::<ThrowRuntimeExAndDefault>()
     }));
     guarded.unwrap_or(DIRECT_UNREPRESENTABLE)
+}
+
+/// The JNI-free body of every direct symbol (buffer- and address-taking):
+/// validate the input region, reject overlapping regions (SEC-1), run
+/// `dispatch` over the borrowed input / exclusive output slices, and turn a
+/// panic into the `500` panic wire written into `out` (the handler may have
+/// run, so the caller must get a decodable response, not an exception).
+///
+/// `input` is `None` for an input buffer that could not be resolved (a heap
+/// buffer, a `0` address): answered with a `400` wire.  `in_len` must lie
+/// within the input region's length, else a `400` wire.
+///
+/// # Safety
+///
+/// * `out_addr` is non-null and `out_addr..out_addr+out_cap` is writable
+///   memory that stays valid (not freed, not moved) for the whole call and
+///   is not accessed by anyone else meanwhile (the Java caller is blocked in
+///   the native method);
+/// * when `input` is `Some((in_addr, in_cap))`, `in_addr..in_addr+in_cap` is
+///   readable memory valid for the whole call.
+///
+/// Overlap between the two regions is checked here, so it is not part of the
+/// contract.
+unsafe fn dispatch_regions(
+    input: Option<(*const u8, usize)>,
+    in_len: jint,
+    out_addr: *mut u8,
+    out_cap: usize,
+    dispatch: impl FnOnce(&[u8], &mut [u8]) -> Option<jint>,
+) -> jint {
+    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some((in_addr, in_cap)) = input else {
+            let err = vespera_inprocess::error_wire(
+                400,
+                "invalid in_buf (null, heap, or non-direct ByteBuffer)",
+            );
+            // SAFETY: the caller's contract on `out`; `err` is a Rust-owned Vec.
+            return unsafe { write_error_to_out(out_addr, out_cap, &err) };
+        };
+        // Validate in_len against the region's real length — every failure
+        // still produces a valid wire response in `out`, per the dispatch*
+        // family contract.
+        let Some(in_len) = usize::try_from(in_len).ok().filter(|&len| len <= in_cap) else {
+            let err = vespera_inprocess::error_wire(
+                400,
+                "invalid in_len (negative or exceeds buffer capacity)",
+            );
+            // SAFETY: as above.
+            return unsafe { write_error_to_out(out_addr, out_cap, &err) };
+        };
+        // SEC-1: reject overlapping input / output ranges.  Below we create a
+        // shared `&[u8]` over the input and an exclusive `&mut [u8]` over the
+        // output; if they alias (the caller passed the same buffer, or
+        // overlapping `slice()`/`duplicate()` views, or overlapping addresses)
+        // that is instant UB.  The Java wrapper cannot detect this for the
+        // public `ByteBuffer` entry (it has no native address), so the check
+        // lives here, for every entry point.
+        if ranges_overlap(in_addr as usize, in_len, out_addr as usize, out_cap) {
+            let err = vespera_inprocess::error_wire(
+                400,
+                "in_buf and out_buf must not overlap (aliasing would be undefined behavior)",
+            );
+            // SAFETY: as above.
+            return unsafe { write_error_to_out(out_addr, out_cap, &err) };
+        }
+        // SAFETY: the caller's contract: `in_addr..in_addr+in_len`
+        // (`in_len <= in_cap`) is readable and `out_addr..out_addr+out_cap`
+        // writable for the whole call, and SEC-1 above proved the two do not
+        // overlap.  The Java caller is blocked for the whole call, so both
+        // stay valid throughout; the slices never escape `dispatch` (a
+        // synchronous `block_on`).
+        let input = unsafe { std::slice::from_raw_parts(in_addr, in_len) };
+        let out = unsafe { std::slice::from_raw_parts_mut(out_addr, out_cap) };
+        dispatch(input, out).unwrap_or_else(|| {
+            let err = runtime_unavailable_wire();
+            // SAFETY: as above; the slices are no longer used.
+            unsafe { write_error_to_out(out_addr, out_cap, &err) }
+        })
+    }));
+    guarded.unwrap_or_else(|_| {
+        let err = panic_wire();
+        // SAFETY: the caller's contract on `out`; `err` is a Rust-owned Vec
+        // that cannot alias that memory.
+        unsafe { write_error_to_out(out_addr, out_cap, &err) }
+    })
+}
+
+/// A Java `(long address, int length)` pair as a raw region: `None` for a
+/// `0` / negative address or a negative length (nothing is dereferenced).
+/// The pointer takes the provenance the JVM exposed for the direct buffer's
+/// native memory (`with_exposed_provenance_mut`).
+fn address_region(addr: jlong, len: jint) -> Option<(*mut u8, usize)> {
+    let len = usize::try_from(len).ok()?;
+    let addr = usize::try_from(addr).ok().filter(|&a| a != 0)?;
+    Some((std::ptr::with_exposed_provenance_mut::<u8>(addr), len))
+}
+
+/// Shared body of the **address-taking** direct symbols
+/// (`DirectStash.dispatchResumableAddr0`): the same contract as
+/// [`run_direct_symbol`] over native addresses the trusted package-private
+/// Java caller resolved once per pooled buffer with `DirectStash.address0`
+/// and cached next to the buffer (`BridgeThreadState`).  The success path
+/// makes no JNI call at all: the `JNIEnv` is used only to throw for an
+/// unusable OUTPUT region (no buffer to write a wire into).
+///
+/// # Safety argument (the Java caller's contract, comment-locked there)
+///
+/// 1. **Ownership.**  Both regions are the native memory of the calling
+///    thread's own pooled direct `ByteBuffer`s (`ByteBuffer.allocateDirect`):
+///    off-heap memory the GC never moves, freed only by the buffer's
+///    `Cleaner` once the buffer object is unreachable.
+/// 2. **Lifetime.**  The Java caller passes the address of a buffer it
+///    holds in a local variable and keeps that buffer reachable until the
+///    native call returned (`Reference.reachabilityFence`), so the memory
+///    cannot be freed during the call; the cached address is re-resolved
+///    whenever the pooled buffer is replaced (identity check), so it never
+///    names a freed buffer.
+/// 3. **Bounds.**  `in_len` is the length of the wire request the caller
+///    just wrote into that buffer (`<= capacity`) and `out_cap` is the output
+///    buffer's `capacity()`; the region of `[addr, addr + len)` is therefore
+///    inside one live allocation.  Only `in_len` bytes of the input are read.
+/// 4. **Exclusivity.**  The buffers are thread-confined (per-thread pool) and
+///    the thread is blocked in this call; distinct allocations never overlap,
+///    and [`dispatch_regions`] checks overlap anyway (SEC-1).
+/// 5. **Writability.**  `allocateDirect` buffers are writable.
+fn run_address_symbol(
+    mut unowned_env: EnvUnowned<'_>,
+    in_addr: jlong,
+    in_len: jint,
+    out_addr: jlong,
+    out_cap: jint,
+    dispatch: impl FnOnce(&[u8], &mut [u8]) -> Option<jint>,
+) -> jint {
+    let Some((out_ptr, out_len)) = address_region(out_addr, out_cap) else {
+        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+            let _ = env.throw_new(
+                jni::jni_str!("java/lang/IllegalArgumentException"),
+                jni::jni_str!("invalid direct out address or capacity"),
+            );
+            Ok(())
+        });
+        return DIRECT_UNREPRESENTABLE;
+    };
+    // The input region is `in_len` long: the caller proves `in_len <=
+    // capacity` (point 3), so nothing past the request is ever read.
+    let input = address_region(in_addr, in_len).map(|(addr, len)| (addr.cast_const(), len));
+    // SAFETY: points 1–5 above: the output region is writable, live and
+    // unshared for the whole call; the input region is readable and live.
+    unsafe { dispatch_regions(input, in_len, out_ptr, out_len, dispatch) }
+}
+
+/// `com.devfive.vespera.bridge.DirectStash.address0(ByteBuffer) -> long`
+///
+/// The native address of a direct buffer (`GetDirectBufferAddress`), `0`
+/// for `null` or a non-direct buffer.  Called once per pooled buffer
+/// allocation; the Java side caches the result next to the buffer (see
+/// [`run_address_symbol`]).  One raw JNI call; it throws nothing.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_address0<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    buf: JByteBuffer<'local>,
+) -> jlong {
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: a native method is entered with no exception pending on the
+    // current thread's env (`raw_jni`'s CLEAN precondition), and `buf` is
+    // the non-null `ByteBuffer` local ref the JVM passed in.
+    unsafe { crate::raw_jni::direct_buffer_address(unowned_env.as_raw(), buf.as_raw()) }
+        .map_or(0, |addr| {
+            jlong::try_from(addr.expose_provenance()).unwrap_or(0)
+        })
 }
 
 #[cfg(test)]
