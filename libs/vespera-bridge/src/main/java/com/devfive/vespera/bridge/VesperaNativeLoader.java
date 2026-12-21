@@ -3,33 +3,22 @@ package com.devfive.vespera.bridge;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.InvalidPathException;
-import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.AclEntry;
-import java.nio.file.attribute.AclEntryFlag;
-import java.nio.file.attribute.AclEntryPermission;
-import java.nio.file.attribute.AclEntryType;
-import java.nio.file.attribute.AclFileAttributeView;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.EnumSet;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.zip.CRC32;
 
@@ -56,7 +45,7 @@ import java.util.zip.CRC32;
  * symbolic link, owned by the current user, not group/other-writable —
  * before a cached copy is trusted, and every ancestor of the base must be
  * owned by this user or {@code root} and not group/other-writable unless
- * sticky (see {@link #requireSafeAncestors}); the base is resolved to its
+ * sticky (see {@link NativeExtractionDir#requireSafeAncestors}); the base is resolved to its
  * real path once and the library is extracted, verified and loaded through
  * that path, so the checked chain is the loaded chain and another local user can
  * neither plant nor swap the library between the digest check and
@@ -69,7 +58,7 @@ import java.util.zip.CRC32;
  * {@code Files.createTempDirectory("vespera-native-fresh-")} for this JVM only,
  * with no reuse, and a warning is logged.  On file systems without POSIX
  * attributes (Windows) the base and the hash directory are checked for their
- * owner and ACL (see {@link #prepareAclDir}); a directory that fails it — or a
+ * owner and ACL (see {@link NativeExtractionDir#prepareAclDir}); a directory that fails it — or a
  * file system without ACLs — falls back to a fresh, randomly named temp
  * directory. Unlike the POSIX path, the ancestors of the base directory are
  * not checked there: a user who may rename a shared base directory's parent
@@ -86,8 +75,6 @@ final class VesperaNativeLoader {
 
     private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
 
-    private static final Set<PosixFilePermission> OWNER_ONLY_DIR =
-            PosixFilePermissions.fromString("rwx------");
     private static final Set<PosixFilePermission> OWNER_READ_EXEC_FILE =
             PosixFilePermissions.fromString("r-x------");
 
@@ -376,365 +363,11 @@ final class VesperaNativeLoader {
                 .resolve("vespera-" + UserDirectoryName.of(properties.apply("user.name")));
     }
 
-    /** Where to extract and whether a cached copy found there may be trusted. */
-    record ExtractionDir(Path dir, boolean reusable) {}
-
-    /**
-     * Thrown when a directory exists but is not private to the current user
-     * (symbolic link, foreign owner, group/other-writable).
-     */
-    static final class UnsafeDirectoryException extends IOException {
-        UnsafeDirectoryException(String message) {
-            super(message);
-        }
-    }
-
-    static boolean posixSupported(Path dir) {
-        return dir.getFileSystem().supportedFileAttributeViews().contains("posix");
-    }
-
-    /**
-     * Create (if needed) and verify {@code baseDir/hashDirName}.  On POSIX a
-     * failure to obtain a verified-private directory falls back to a fresh
-     * private temp directory for this JVM ({@code reusable == false}).
-     */
-    static ExtractionDir prepareDir(Path baseDir, String hashDirName) throws IOException {
-        if (!posixSupported(baseDir)) {
-            return prepareAclDir(baseDir, hashDirName);
-        }
-        try {
-            createPrivateDirectories(baseDir);
-            requirePrivateDirectory(baseDir);
-            // Resolve once and use the real path from here on (hash dir,
-            // digest check, System.load): the ancestors checked are then the
-            // ones the library is loaded through. A symbolic link in the
-            // middle of the configured path (`/shared/app` -> a private
-            // tree) would otherwise be checked as its target while the load
-            // still went by name through a group-writable `/shared`, where
-            // another user could swap the link after the digest check.
-            Path realBase = baseDir.toRealPath();
-            requireSafeAncestors(realBase);
-            Path dir = realBase.resolve(hashDirName);
-            try {
-                Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR));
-            } catch (FileAlreadyExistsException exists) {
-                // Verified below.
-            }
-            requirePrivateDirectory(dir);
-            return new ExtractionDir(dir, true);
-        } catch (IOException | SecurityException notPrivate) {
-            Path fresh = freshTempDir(baseDir.resolve(hashDirName), notPrivate,
-                    PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR));
-            fresh.toFile().deleteOnExit();
-            LOG.log(System.Logger.Level.WARNING, "vespera: native extraction directory "
-                    + baseDir.resolve(hashDirName) + " is not private to this user ("
-                    + notPrivate.getMessage() + "); extracting into " + fresh
-                    + " for this JVM only (no reuse). Point -D" + NATIVE_DIR_PROPERTY
-                    + " at a directory owned by this user with mode 0700.");
-            return new ExtractionDir(fresh, false);
-        }
-    }
-
-    /**
-     * Non-POSIX (Windows) counterpart of the POSIX checks: the base and hash
-     * directories must be real directories (no symbolic link / junction),
-     * owned by the current user, and their ACL must not grant write-like
-     * rights to anyone but the owner, {@code SYSTEM} or
-     * {@code Administrators} (see {@link #aclProblem} for the unresolved-SID
-     * rule: an inherited stale grant does not count).  Otherwise — e.g. a directory another user
-     * created first under a shared {@code java.io.tmpdir} to plant a DLL — the
-     * library goes into a fresh, randomly named temp directory for this JVM
-     * only.
-     */
-    static ExtractionDir prepareAclDir(Path baseDir, String hashDirName) throws IOException {
-        Path dir = baseDir.resolve(hashDirName);
-        try {
-            Files.createDirectories(baseDir);
-            requireOwnedAclDirectory(baseDir);
-            // As on POSIX: extract and load through the path that was checked.
-            dir = baseDir.toRealPath().resolve(hashDirName);
-            try {
-                Files.createDirectory(dir);
-            } catch (FileAlreadyExistsException exists) {
-                // Verified below.
-            }
-            requireOwnedAclDirectory(dir);
-            return new ExtractionDir(dir, true);
-        } catch (IOException | SecurityException | UnsupportedOperationException notPrivate) {
-            Path fresh = freshTempDir(dir, notPrivate);
-            fresh.toFile().deleteOnExit();
-            LOG.log(System.Logger.Level.WARNING, "vespera: native extraction directory " + dir
-                    + " is not private to this user (" + notPrivate.getMessage()
-                    + "); extracting into " + fresh + " for this JVM only (no reuse). Point -D"
-                    + NATIVE_DIR_PROPERTY + " at a directory only this user can write to.");
-            return new ExtractionDir(fresh, false);
-        }
-    }
-
-    /** ACL rights that let a principal add, replace or re-permission files in a directory. */
-    private static final Set<AclEntryPermission> WRITE_LIKE = EnumSet.of(
-            AclEntryPermission.WRITE_DATA, AclEntryPermission.APPEND_DATA,
-            AclEntryPermission.DELETE_CHILD, AclEntryPermission.DELETE,
-            AclEntryPermission.WRITE_ACL, AclEntryPermission.WRITE_OWNER);
-
-    static void requireOwnedAclDirectory(Path dir) throws IOException {
-        BasicFileAttributes attrs =
-                Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        if (attrs.isSymbolicLink() || attrs.isOther() || !attrs.isDirectory()) {
-            throw new UnsafeDirectoryException(dir + " is a link/junction or not a directory");
-        }
-        UserPrincipal owner = Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS);
-        UserPrincipal me = currentUser();
-        if (!owner.equals(me)) {
-            throw new UnsafeDirectoryException(
-                    dir + " is owned by " + owner.getName() + ", not " + me.getName());
-        }
-        AclFileAttributeView acl =
-                Files.getFileAttributeView(dir, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (acl == null) {
-            throw new UnsafeDirectoryException(dir + " has no ACL to verify");
-        }
-        Set<UserPrincipal> trusted = trustedPrincipals(dir, owner, me);
-        String problem = aclProblem(acl.getAcl(), p -> trusted.contains(p) || isWellKnownAdmin(p),
-                parentAcl(dir));
-        if (problem != null) {
-            throw new UnsafeDirectoryException(dir + ": " + problem);
-        }
-    }
-
-    /**
-     * Whether the ACL of {@code dir} (owned by {@code owner}) grants write-like
-     * rights to no principal but the owner, {@code me}, {@code SYSTEM} and
-     * {@code Administrators}: the {@link #requireOwnedAclDirectory} rule as a
-     * predicate, for {@link CurrentUser} to judge a non-POSIX temp directory.
-     */
-    static boolean aclTrustedFor(Path dir, UserPrincipal owner, UserPrincipal me) throws IOException {
-        AclFileAttributeView acl =
-                Files.getFileAttributeView(dir, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (acl == null) {
-            return false;
-        }
-        Set<UserPrincipal> trusted = trustedPrincipals(dir, owner, me);
-        return aclProblem(acl.getAcl(), p -> trusted.contains(p) || isWellKnownAdmin(p),
-                parentAcl(dir)) == null;
-    }
-
-    /**
-     * The ACL of {@code dir}'s parent, against which {@link #aclProblem} tells
-     * an inherited entry from an explicit one. An unreadable parent yields no
-     * entries, so every entry then counts as explicit (the strict reading).
-     */
-    private static List<AclEntry> parentAcl(Path dir) {
-        Path parent = dir.toAbsolutePath().getParent();
-        if (parent == null) {
-            return List.of();
-        }
-        try {
-            AclFileAttributeView view = Files.getFileAttributeView(parent, AclFileAttributeView.class);
-            return view == null ? List.of() : view.getAcl();
-        } catch (IOException | SecurityException unreadable) {
-            return List.of();
-        }
-    }
-
-    /**
-     * Why {@code acl} lets an untrusted principal write into the directory,
-     * or {@code null}.  Inherit-only entries (which only apply to new
-     * children, e.g. {@code CREATOR OWNER}), {@code DENY} entries and
-     * app-container / capability SIDs ({@link #isCapabilitySid}, {@code S-1-15-...},
-     * no user can log on as them) are ignored.
-     *
-     * <p>A principal Windows cannot resolve to a name (a raw {@code S-1-...}
-     * SID, e.g. a domain account that is unreachable right now) is untrusted
-     * like a named one when its write-like rights are explicit on this
-     * directory. When the same grant is inherited from {@code parentAcl} (a
-     * stale SID on {@code %TEMP%} that every new child directory picks up) it is
-     * not: that is the normal state of many domain-joined machines, and
-     * refusing it would fall back to a fresh copy on every start.
-     */
-    static String aclProblem(List<AclEntry> acl, Predicate<UserPrincipal> trusted,
-            List<AclEntry> parentAcl) {
-        for (AclEntry entry : acl) {
-            if (entry.type() != AclEntryType.ALLOW
-                    || entry.flags().contains(AclEntryFlag.INHERIT_ONLY)
-                    || isCapabilitySid(entry.principal())
-                    || trusted.test(entry.principal())
-                    || (isUnresolvedSid(entry.principal()) && inheritedFrom(entry, parentAcl))) {
-                continue;
-            }
-            for (AclEntryPermission permission : entry.permissions()) {
-                if (WRITE_LIKE.contains(permission)) {
-                    return entry.principal().getName() + " is granted " + permission;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static Set<UserPrincipal> trustedPrincipals(Path dir, UserPrincipal owner, UserPrincipal me) {
-        Set<UserPrincipal> trusted = new HashSet<>();
-        trusted.add(owner);
-        trusted.add(me);
-        for (String name : WELL_KNOWN_ADMINS) {
-            try {
-                trusted.add(dir.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(name));
-            } catch (IOException | UnsupportedOperationException unknown) {
-                // Localised or unavailable: isWellKnownAdmin's name check still applies.
-            }
-        }
-        return trusted;
-    }
-
-    private static final String[] WELL_KNOWN_ADMINS = {"NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"};
-
-    /** A principal Windows lists by raw SID because it resolves to no name. */
-    static boolean isUnresolvedSid(UserPrincipal principal) {
-        return principal.getName().startsWith("S-1-");
-    }
-
-    /**
-     * Whether {@code entry} is already granted by {@code parentAcl}: the same
-     * principal and type with at least its permissions. Windows copies an
-     * inherited entry into the child unchanged apart from its inheritance flags,
-     * and the Java API does not expose the inherited bit, so this comparison is
-     * how an inherited entry is recognised.
-     */
-    static boolean inheritedFrom(AclEntry entry, List<AclEntry> parentAcl) {
-        for (AclEntry parent : parentAcl) {
-            if (parent.type() == entry.type()
-                    && parent.principal().getName().equals(entry.principal().getName())
-                    && parent.permissions().containsAll(entry.permissions())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * {@code S-1-15-*}: app-container and capability SIDs (for example
-     * {@code ALL APPLICATION PACKAGES}), which Windows lists by raw SID. They
-     * are not accounts, so nothing can log on as them.
-     */
-    static boolean isCapabilitySid(UserPrincipal principal) {
-        return principal.getName().startsWith("S-1-15-");
-    }
-
-    /** {@code SYSTEM} / {@code Administrators} by (English) account name. */
-    static boolean isWellKnownAdmin(UserPrincipal principal) {
-        String name = principal.getName();
-        for (String admin : WELL_KNOWN_ADMINS) {
-            if (admin.equalsIgnoreCase(name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void createPrivateDirectories(Path dir) throws IOException {
-        if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
-            return;
-        }
-        Path parent = dir.toAbsolutePath().getParent();
-        if (parent != null && !Files.exists(parent)) {
-            Files.createDirectories(
-                    parent, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR));
-        }
-        try {
-            Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR));
-        } catch (FileAlreadyExistsException raced) {
-            // Verified by the caller.
-        }
-    }
-
-    /**
-     * Require {@code dir} to be a real directory (not a symbolic link) owned
-     * by the current user and not writable by group or others.
-     */
-    static void requirePrivateDirectory(Path dir) throws IOException {
-        PosixFileAttributes attrs =
-                Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
-            throw new UnsafeDirectoryException(dir + " is a symbolic link or not a directory");
-        }
-        // Mode first: a group/other-writable directory is rejected before
-        // anything else looks at it.
-        Set<PosixFilePermission> perms = attrs.permissions();
-        if (perms.contains(PosixFilePermission.GROUP_WRITE)
-                || perms.contains(PosixFilePermission.OTHERS_WRITE)) {
-            throw new UnsafeDirectoryException(dir + " is group/other-writable ("
-                    + PosixFilePermissions.toString(perms) + ")");
-        }
-        UserPrincipal me = currentUser();
-        if (!attrs.owner().equals(me)) {
-            throw new UnsafeDirectoryException(
-                    dir + " is owned by " + attrs.owner().getName() + ", not " + me.getName());
-        }
-    }
-
-    /**
-     * POSIX: no other user can swap a component of the path to
-     * {@code baseDir} (a private directory inside a group-writable
-     * {@code /shared/apps} could be renamed away and replaced, and
-     * {@code System.load} resolves the path by name). Every ancestor of its
-     * real path is owned by this user or {@code root} and is not
-     * group/other-writable unless it has the sticky bit ({@code /tmp}, where
-     * only an entry's owner may rename it — the next component is checked
-     * for its owner in turn).
-     */
-    static void requireSafeAncestors(Path baseDir) throws IOException {
-        UserPrincipal me = currentUser();
-        for (Path dir = baseDir.toRealPath().getParent(); dir != null; dir = dir.getParent()) {
-            PosixFileAttributes attrs =
-                    Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            String owner = attrs.owner().getName();
-            if (!attrs.owner().equals(me) && !"root".equals(owner)) {
-                throw new UnsafeDirectoryException(
-                        dir + " (an ancestor of " + baseDir + ") is owned by " + owner);
-            }
-            Set<PosixFilePermission> perms = attrs.permissions();
-            if ((perms.contains(PosixFilePermission.GROUP_WRITE)
-                    || perms.contains(PosixFilePermission.OTHERS_WRITE)) && !sticky(dir)) {
-                throw new UnsafeDirectoryException(dir + " (an ancestor of " + baseDir
-                        + ") is group/other-writable without the sticky bit ("
-                        + PosixFilePermissions.toString(perms) + ")");
-            }
-        }
-    }
-
-    /** Whether {@code dir} has the sticky bit ({@code false} when the file system cannot tell). */
-    static boolean sticky(Path dir) {
-        try {
-            return Files.getAttribute(dir, "unix:mode", LinkOption.NOFOLLOW_LINKS) instanceof Integer mode
-                    && (mode & 01000) != 0;
-        } catch (IOException | UnsupportedOperationException | IllegalArgumentException unknown) {
-            return false;
-        }
-    }
-
     /** The current OS user from a trusted source only; fails closed (see {@link CurrentUser}). */
     static UserPrincipal currentUser() throws IOException {
         return CurrentUser.of();
     }
 
-    /**
-     * A fresh, randomly named directory in {@code java.io.tmpdir} for this
-     * JVM only (the fallback when {@code notPrivate} rejected the configured
-     * one). When the system temp directory is unusable too, the failure
-     * names both problems instead of only the temp-directory one.
-     */
-    private static Path freshTempDir(Path rejected, Exception notPrivate,
-            java.nio.file.attribute.FileAttribute<?>... attrs) throws IOException {
-        try {
-            return Files.createTempDirectory(NativeExtractionSweep.FRESH_PREFIX, attrs);
-        } catch (IOException tmpUnusable) {
-            IOException failure = new IOException("native extraction directory " + rejected
-                    + " is not usable (" + notPrivate.getMessage() + ") and no fallback directory could be"
-                    + " created in java.io.tmpdir (" + tmpUnusable + "). Point -D" + NATIVE_DIR_PROPERTY
-                    + " at a writable directory owned by this user.", tmpUnusable);
-            failure.addSuppressed(notPrivate);
-            throw failure;
-        }
-    }
 
     /**
      * Extract (or reuse) the resource at
@@ -762,8 +395,12 @@ final class VesperaNativeLoader {
      * fresh extraction reads the resource once, hashing what it copies. A
      * sidecar the bundled library does not match (the cached copy's CRC-32
      * differs from the jar entry's, or the extracted bytes hash differently)
-     * is stale: it is logged and the extraction starts over without it, so the
-     * library the JAR really holds is the one loaded.
+     * is stale: it is logged and the library the JAR really holds is the one
+     * loaded. In the second case the bytes just extracted are published under
+     * their own digest (no second read of the resource), and a
+     * {@link StaleSidecarNote} in the cache directory the sidecar names makes
+     * later starts skip the sidecar instead of extracting again: they cost
+     * what a JAR without a sidecar costs (hash the resource, hash the copy).
      */
     static Extracted extractCopy(String resourcePath, String filename, Path baseDir, ResourceOpener opener,
             NativeDigestSidecar.BundledDigest sidecar) throws IOException {
@@ -780,8 +417,7 @@ final class VesperaNativeLoader {
             }
         }
         String hex = HexFormat.of().formatHex(resourceDigest);
-        ExtractionDir prepared =
-                prepareDir(baseDir, "vespera-native-" + hex.substring(0, DIGEST_PREFIX_HEX));
+        NativeExtractionDir.ExtractionDir prepared = NativeExtractionDir.prepareDir(baseDir, cacheDirName(hex));
         Path dir = prepared.dir();
         Path target = dir.resolve(filename);
 
@@ -797,6 +433,14 @@ final class VesperaNativeLoader {
                 return extractCopy(resourcePath, filename, baseDir, opener, null);
             }
             return new Extracted(target, true);
+        }
+        if (sidecar != null && prepared.reusable() && StaleSidecarNote.present(dir, filename, sidecar)) {
+            // An earlier start extracted the bundled library and found that
+            // it does not hash to this sidecar: do not write it out again
+            // just to learn the same thing.
+            NativeDigestSidecar.warnStale(resourcePath,
+                    "an earlier start found that the bundled library does not hash to it");
+            return extractCopy(resourcePath, filename, baseDir, opener, null);
         }
         if (!prepared.reusable()) {
             target.toFile().deleteOnExit();
@@ -817,29 +461,54 @@ final class VesperaNativeLoader {
             }
             requireMatchingSize(resourcePath, copiedBytes, Files.size(temp));
             byte[] copiedDigest = digest.digest();
+            boolean reusable = prepared.reusable();
             if (sidecar != null && !MessageDigest.isEqual(resourceDigest, copiedDigest)) {
-                // Nothing is published under the stale digest; the temp copy goes in `finally`.
+                // A stale sidecar. Nothing is published under its digest, but
+                // the bytes just written ARE the bundled library and their
+                // digest is known now: they are published under that digest
+                // (or the copy already cached there is used), instead of
+                // reading and inflating the resource a second time.
+                String actualHex = HexFormat.of().formatHex(copiedDigest);
                 NativeDigestSidecar.warnStale(resourcePath, "the bundled library hashes to "
-                        + HexFormat.of().formatHex(copiedDigest, 0, DIGEST_PREFIX_HEX / 2) + "..., not "
+                        + actualHex.substring(0, DIGEST_PREFIX_HEX) + "..., not "
                         + hex.substring(0, DIGEST_PREFIX_HEX) + "...");
-                return extractCopy(resourcePath, filename, baseDir, opener, null);
+                if (reusable) {
+                    StaleSidecarNote.write(dir, filename, sidecar);
+                }
+                NativeExtractionDir.ExtractionDir actual =
+                        NativeExtractionDir.prepareDir(baseDir, cacheDirName(actualHex));
+                target = actual.dir().resolve(filename);
+                reusable = actual.reusable();
+                resourceDigest = copiedDigest;
+                if (reusable && verifiedCachedCopy(target, copiedBytes, copiedDigest, digest, null)) {
+                    return new Extracted(target, true); // the temp copy goes in `finally`
+                }
+                if (!reusable) {
+                    target.toFile().deleteOnExit();
+                }
+                NativeExtractionSweep.sweepOrphanCopies(actual.dir(), filename, System.currentTimeMillis());
             }
             requireMatchingDigest(resourcePath, resourceDigest, copiedDigest);
             if (Boolean.getBoolean("vespera.native.verifyExtractedDigest")) {
                 requireMatchingDigest(resourcePath, resourceDigest, digestOfFile(temp, digest));
             }
-            if (posixSupported(temp)) {
+            if (NativeExtractionDir.posixSupported(temp)) {
                 // Owner read/execute only: not even this user's process can
                 // rewrite the published library in place.
                 Files.setPosixFilePermissions(temp, OWNER_READ_EXEC_FILE);
             }
             published = publish(temp, target, resourceDigest, digest);
-            return new Extracted(target, prepared.reusable());
+            return new Extracted(target, reusable);
         } finally {
             if (!published) {
                 deleteAfterFailedLoad(temp, Files::deleteIfExists);
             }
         }
+    }
+
+    /** The cache directory name of a library whose SHA-256 is {@code hex}. */
+    private static String cacheDirName(String hex) {
+        return "vespera-native-" + hex.substring(0, DIGEST_PREFIX_HEX);
     }
 
     /**

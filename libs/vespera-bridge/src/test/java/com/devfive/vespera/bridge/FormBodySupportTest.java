@@ -75,7 +75,7 @@ class FormBodySupportTest {
         req.addParameter("city", "Séoul");
         HttpServletRequest request = consumed(req, 52);
 
-        byte[] body = VesperaProxyController.readBody(request, 0);
+        byte[] body = ProxyRequestBody.readBody(request, 0);
 
         assertEquals("name=Jane+Doe&tag=a&tag=b%26c&city=S%C3%A9oul", text(body));
     }
@@ -92,7 +92,7 @@ class FormBodySupportTest {
         req.addParameter("note", "hi");
         HttpServletRequest request = consumed(req, 25);
 
-        byte[] body = VesperaProxyController.readBody(request, 0);
+        byte[] body = ProxyRequestBody.readBody(request, 0);
 
         assertEquals("tag=body-tag&note=hi", text(body));
     }
@@ -152,8 +152,8 @@ class FormBodySupportTest {
     void aBodylessHttp1FormRequestIsNotRebuiltFromInjectedParameters() throws IOException {
         MockHttpServletRequest req = form("POST");
         req.addParameter("role", "admin");
-        assertEquals(0, VesperaProxyController.readBody(withStream(req, -1, emptyStream(true)), 0).length);
-        assertEquals(0, VesperaProxyController.readBody(withStream(req, -1, emptyStream(false)), 0).length);
+        assertEquals(0, ProxyRequestBody.readBody(withStream(req, -1, emptyStream(true)), 0).length);
+        assertEquals(0, ProxyRequestBody.readBody(withStream(req, -1, emptyStream(false)), 0).length);
     }
 
     /**
@@ -166,8 +166,8 @@ class FormBodySupportTest {
         MockHttpServletRequest req = form("POST");
         req.addHeader("Transfer-Encoding", "chunked");
         req.addParameter("name", "Jane");
-        assertEquals("name=Jane", text(VesperaProxyController.readBody(withStream(req, -1, emptyStream(true)), 0)));
-        assertEquals(0, VesperaProxyController.readBody(withStream(req, -1, emptyStream(false)), 0).length);
+        assertEquals("name=Jane", text(ProxyRequestBody.readBody(withStream(req, -1, emptyStream(true)), 0)));
+        assertEquals(0, ProxyRequestBody.readBody(withStream(req, -1, emptyStream(false)), 0).length);
     }
 
     @Test
@@ -256,7 +256,7 @@ class FormBodySupportTest {
         MockHttpServletRequest req = form("DELETE");
         req.setCharacterEncoding("UTF-8");
         req.addParameter("reason", "100% sure & done");
-        byte[] body = VesperaProxyController.readBody(consumed(req, 30), 0);
+        byte[] body = ProxyRequestBody.readBody(consumed(req, 30), 0);
         assertArrayEquals("reason=100%25+sure+%26+done".getBytes(StandardCharsets.US_ASCII), body);
     }
 
@@ -314,7 +314,7 @@ class FormBodySupportTest {
         HttpServletRequest request = withStream(form("POST"), 3, emptyStream(true));
 
         ResponseStatusException thrown = assertThrows(ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(request, 0));
+                () -> ProxyRequestBody.readBody(request, 0));
 
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, thrown.getStatusCode());
         assertEquals(FormBodySupport.CONSUMED_MSG, thrown.getReason());
@@ -326,7 +326,7 @@ class FormBodySupportTest {
         HttpServletRequest request = withStream(form("POST"), 3, emptyStream(false));
 
         ResponseStatusException thrown = assertThrows(ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(request, 0));
+                () -> ProxyRequestBody.readBody(request, 0));
 
         assertEquals(HttpStatus.BAD_REQUEST, thrown.getStatusCode());
         assertEquals("request body ended after 0 of the declared 3 bytes", thrown.getReason());

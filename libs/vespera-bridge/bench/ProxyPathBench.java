@@ -49,6 +49,13 @@ import javax.management.ObjectName;
  *       path with the native call replaced by a copy of a canned wire response
  *       into the pooled buffer, so it runs without the cdylib and its
  *       allocation count is exact ({@code -Dbench.pure=true} runs only these).</li>
+ *   <li>{@code pure_direct_post_2k_array} / {@code pure_direct_post_2k_pooled}:
+ *       {@code pure_direct_post_2k} including the request body read, which the
+ *       modes above leave out (they are handed the body array): as the proxy
+ *       read it before ({@code ProxyRequestBody.readBody} into a body-sized
+ *       array, then copied into the pooled request buffer) and as it reads it
+ *       now ({@link DirectRequestBody}: the servlet stream straight into the
+ *       pooled buffer).</li>
  * </ul>
  *
  * <p>Reported per mode: median-block ns/op (round-robin blocks like
@@ -190,6 +197,32 @@ public final class ProxyPathBench {
         private final ArrayEnumeration valueEnum = new ArrayEnumeration();
         private final ArrayEnumeration empty = new ArrayEnumeration();
 
+        private String method = "GET";
+        private byte[] body;
+        private String contentType;
+        private final FakeBody stream = new FakeBody();
+
+        /** Give the request a body to read (rewound by {@link #getInputStream()}'s caller through {@link #rewind()}). */
+        FakeRequest body(String method, String contentType, byte[] body) {
+            this.method = method;
+            this.contentType = contentType;
+            this.body = body;
+            stream.body = body;
+            return this;
+        }
+
+        FakeRequest rewind() {
+            stream.position = 0;
+            return this;
+        }
+
+        @Override public String getMethod() { return method; }
+        @Override public String getProtocol() { return "HTTP/1.1"; }
+        @Override public long getContentLengthLong() { return body == null ? -1 : body.length; }
+        @Override public String getContentType() { return contentType; }
+        @Override public Object getAttribute(String name) { return null; }
+        @Override public jakarta.servlet.ServletInputStream getInputStream() { return stream; }
+
         FakeRequest(String[][] headers) {
             super(NO_REQUEST);
             names = new String[headers.length];
@@ -326,6 +359,32 @@ public final class ProxyPathBench {
 
     // ── ops ──────────────────────────────────────────────────────────────
 
+    /** A container request stream over a fixed array ({@code read(byte[])} only, like Servlet 6.0). */
+    private static final class FakeBody extends jakarta.servlet.ServletInputStream {
+        byte[] body = new byte[0];
+        int position;
+
+        @Override
+        public int read() {
+            return position < body.length ? body[position++] & 0xFF : -1;
+        }
+
+        @Override
+        public int read(byte[] target, int off, int len) {
+            if (position >= body.length) {
+                return -1;
+            }
+            int n = Math.min(len, body.length - position);
+            System.arraycopy(body, position, target, off, n);
+            position += n;
+            return n;
+        }
+
+        @Override public boolean isFinished() { return position >= body.length; }
+        @Override public boolean isReady() { return true; }
+        @Override public void setReadListener(jakarta.servlet.ReadListener listener) { }
+    }
+
     @FunctionalInterface
     private interface Op {
         int run() throws Exception;
@@ -346,6 +405,35 @@ public final class ProxyPathBench {
                     request, APP_HEADER, null, REQUEST_ID_HEADER, requestId, null);
             dispatcher.dispatch(response, null, method, path, null, headers, body, Boolean.FALSE, null);
             // As VesperaProxyController.proxy does when the request ends.
+            response.returnWrittenStorage();
+            return servlet.status;
+        };
+    }
+
+    /**
+     * {@link #directOp} including the request body read: {@code pooled} reads
+     * the servlet stream straight into the pooled request buffer (what the
+     * proxy does), else into a body-sized array first (what it did before).
+     */
+    private static Op directBodyOp(DirectModeDispatcher dispatcher, FakeRequest request,
+            String method, String path, boolean pooled) {
+        NoopResponse servlet = new NoopResponse();
+        return () -> {
+            servlet.recycle();
+            request.rewind();
+            String requestId = RequestIds.resolve(request.getHeader(REQUEST_ID_HEADER));
+            ProxyServletResponse response = new ProxyServletResponse(servlet, REQUEST_ID_HEADER, requestId, null);
+            response.applyDefaultRequestId();
+            RequestShape shape = RequestShape.fresh(request);
+            VesperaBridge.HeaderSource headers = new ProxyHeaderSource(
+                    request, APP_HEADER, null, REQUEST_ID_HEADER, requestId, null);
+            if (pooled) {
+                dispatcher.dispatch(response, null, method, path, null, headers, null,
+                        new DirectRequestBody(request, shape, 0, null), Boolean.FALSE, null);
+            } else {
+                byte[] body = ProxyRequestBody.readBody(request, shape, 0);
+                dispatcher.dispatch(response, null, method, path, null, headers, body, Boolean.FALSE, null);
+            }
             response.returnWrittenStorage();
             return servlet.status;
         };
@@ -376,9 +464,22 @@ public final class ProxyPathBench {
             out.put(0, canned, 0, canned.length);
             return canned.length;
         };
-        return new DirectModeDispatcher(true, (app, method, path, query, headers, body, retry, virtual) ->
-                VesperaDirectBufferPool.dispatchDirectPooledForBench(
-                        app, method, path, query, headers, body, retry, fake));
+        return new DirectModeDispatcher(true, new DirectModeDispatcher.PooledDispatch() {
+            @Override
+            public ByteBuffer dispatch(String app, String method, String path, String query,
+                    VesperaBridge.HeaderSource headers, byte[] body, boolean retry, boolean virtual) {
+                return VesperaDirectBufferPool.dispatchDirectPooledForBench(
+                        app, method, path, query, headers, body, retry, fake);
+            }
+
+            @Override
+            public ByteBuffer dispatch(BridgeThreadState state, String app, String method, String path,
+                    String query, VesperaBridge.HeaderSource headers, VesperaDirectBufferPool.PooledBody body,
+                    boolean retry, boolean virtual) {
+                return VesperaDirectBufferPool.dispatchDirectPooledForBench(
+                        state, app, method, path, query, headers, body, retry, fake);
+            }
+        });
     }
 
     // ── harness ──────────────────────────────────────────────────────────
@@ -412,6 +513,11 @@ public final class ProxyPathBench {
         ops.add(directOp(pureDispatcher(CANNED_GET), get, "GET", "/headers", null));
         names.add("pure_direct_post_2k");
         ops.add(directOp(pureDispatcher(CANNED_POST), post, "POST", "/echo", JSON_2K));
+        FakeRequest postWithBody = new FakeRequest(postHeaders()).body("POST", "application/json", JSON_2K);
+        names.add("pure_direct_post_2k_array");
+        ops.add(directBodyOp(pureDispatcher(CANNED_POST), postWithBody, "POST", "/echo", false));
+        names.add("pure_direct_post_2k_pooled");
+        ops.add(directBodyOp(pureDispatcher(CANNED_POST), postWithBody, "POST", "/echo", true));
         if (!pureOnly) {
             VesperaBridge.init(System.getProperty("bench.library", "rust_jni_demo"));
             DirectModeDispatcher dispatcher = new DirectModeDispatcher(true);

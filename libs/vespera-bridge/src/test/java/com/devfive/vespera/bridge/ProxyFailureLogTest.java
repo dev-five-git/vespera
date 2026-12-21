@@ -333,14 +333,14 @@ class ProxyFailureLogTest {
             }
         };
         ResponseStatusException refused = assertThrows(ResponseStatusException.class,
-                () -> VesperaProxyController.readBufferedBody(body, 32, 100, 16));
+                () -> ProxyRequestBody.readBufferedBody(body, 32, 100, 16));
 
         assertFalse(read.get(), "the refused body is never read");
         assertEquals(413, refused.getStatusCode().value());
         assertTrue(refused.getReason().contains("built-in 16-byte single-array bound"),
                 refused.getReason());
         assertTrue(refused.getReason().contains("actual 32 bytes"), refused.getReason());
-        assertEquals(16, VesperaProxyController.readBufferedBody(
+        assertEquals(16, ProxyRequestBody.readBufferedBody(
                 new ByteArrayInputStream(new byte[16]), 16, 100, 16).length);
     }
 

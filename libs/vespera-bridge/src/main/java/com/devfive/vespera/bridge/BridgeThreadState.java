@@ -298,10 +298,16 @@ final class BridgeThreadState {
         return (long) current.capacity() - spare.capacity();
     }
 
+    /** {@link DirectStash#address}; the default {@link #addressResolver}. */
+    private static final java.util.function.ToLongFunction<ByteBuffer> NATIVE_ADDRESS = DirectStash::address;
+
+    /** Resolves a pooled buffer's native address, once per buffer (a test seam: no native library). */
+    java.util.function.ToLongFunction<ByteBuffer> addressResolver = NATIVE_ADDRESS;
+
     /** The native address of {@code buf} (the pooled request buffer), cached per buffer. */
     long requestAddress(ByteBuffer buf) {
         if (buf != addressedRequest) {
-            requestAddress = DirectStash.address(buf);
+            requestAddress = addressResolver.applyAsLong(buf);
             addressedRequest = buf;
         }
         return requestAddress;
@@ -310,7 +316,7 @@ final class BridgeThreadState {
     /** The native address of {@code buf} (the pooled response buffer), cached per buffer. */
     long responseAddress(ByteBuffer buf) {
         if (buf != addressedResponse) {
-            responseAddress = DirectStash.address(buf);
+            responseAddress = addressResolver.applyAsLong(buf);
             addressedResponse = buf;
         }
         return responseAddress;

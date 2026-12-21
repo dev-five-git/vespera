@@ -199,19 +199,19 @@ class ProxyContainerResponseTest {
         out.setWriteListener(null);
 
         ByteBuffer body = ByteBuffer.allocateDirect(5).put("hello".getBytes(StandardCharsets.UTF_8)).flip();
-        VesperaDirectBufferPool.writeDirectBody(body, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(body, out, BridgeThreadState.current());
         assertEquals("hello", container.stream.bytes.toString(StandardCharsets.UTF_8));
         boolean servlet61 = ServletByteBufferWrite.available();
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
                 "Servlet 6.1: no copy through the heap scratch");
-        assertEquals(servlet61 ? 0 : VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
-                VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        assertEquals(servlet61 ? 0 : DirectBodyCopy.DIRECT_BODY_SCRATCH,
+                DirectBodyCopy.directBodyScratchCapacityForTest());
 
         // A failing buffer write is translated like any other write.
         container.stream.fail = true;
         ByteBuffer again = ByteBuffer.allocateDirect(2).put((byte) 'o').put((byte) 'k').flip();
         AsyncRequestNotUsableException failure = assertThrows(AsyncRequestNotUsableException.class,
-                () -> VesperaDirectBufferPool.writeDirectBody(again, out, BridgeThreadState.current()));
+                () -> DirectBodyCopy.writeDirectBody(again, out, BridgeThreadState.current()));
         assertEquals("ServletOutputStream failed to write: Broken pipe", failure.getMessage());
         assertThrows(AsyncRequestNotUsableException.class, () -> ServletByteBufferWrite.tryWrite(out, again));
     }
@@ -235,21 +235,21 @@ class ProxyContainerResponseTest {
         boolean servlet61 = ServletByteBufferWrite.available();
 
         ByteBuffer small = ByteBuffer.allocateDirect(bufferSize);
-        VesperaDirectBufferPool.writeDirectBody(small, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(small, out, BridgeThreadState.current());
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites, "fits the response buffer: handed over");
 
         ByteBuffer large = ByteBuffer.allocateDirect(64 * 1024);
-        VesperaDirectBufferPool.writeDirectBody(large, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(large, out, BridgeThreadState.current());
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
                 "larger than the response buffer: through the heap scratch, no direct chunk for the gzip filter");
         assertEquals(bufferSize + 64 * 1024, container.stream.bytes.size());
-        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
-                VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        assertEquals(DirectBodyCopy.DIRECT_BODY_SCRATCH,
+                DirectBodyCopy.directBodyScratchCapacityForTest());
 
         // Without compression the large body goes straight to the container.
         proxy.containerMayCompress = false;
         large.clear();
-        VesperaDirectBufferPool.writeDirectBody(large, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(large, out, BridgeThreadState.current());
         assertEquals(servlet61 ? 2 : 0, container.stream.byteBufferWrites);
     }
 

@@ -154,7 +154,7 @@ class CurrentUserTest {
     void anOwnershipCheckFailsClosedWithoutATrustedSource() {
         assumeTrue(posix(), "POSIX file permissions required");
         install(new Scripted());
-        assertThrows(IOException.class, () -> VesperaNativeLoader.requirePrivateDirectory(dir),
+        assertThrows(IOException.class, () -> NativeExtractionDir.requirePrivateDirectory(dir),
                 "the directory being verified is not accepted on its own answer");
     }
 
@@ -169,13 +169,13 @@ class CurrentUserTest {
         UserPrincipal owner = Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS);
         Scripted s = install(new Scripted());
         s.process = owner;
-        VesperaNativeLoader.requirePrivateDirectory(dir);
+        NativeExtractionDir.requirePrivateDirectory(dir);
 
         CurrentUser.resetCache();
         Scripted attacked = install(new Scripted());
         attacked.process = MALLORY;
-        assertThrows(VesperaNativeLoader.UnsafeDirectoryException.class,
-                () -> VesperaNativeLoader.requirePrivateDirectory(dir),
+        assertThrows(NativeExtractionDir.UnsafeDirectoryException.class,
+                () -> NativeExtractionDir.requirePrivateDirectory(dir),
                 "a directory not owned by the trusted current user is rejected");
     }
 
@@ -184,8 +184,8 @@ class CurrentUserTest {
         assumeTrue(posix(), "POSIX file permissions required");
         Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxrwx---"));
         Scripted s = install(new Scripted());
-        assertThrows(VesperaNativeLoader.UnsafeDirectoryException.class,
-                () -> VesperaNativeLoader.requirePrivateDirectory(dir));
+        assertThrows(NativeExtractionDir.UnsafeDirectoryException.class,
+                () -> NativeExtractionDir.requirePrivateDirectory(dir));
         assertEquals(0, s.trustedCalls.get());
     }
 

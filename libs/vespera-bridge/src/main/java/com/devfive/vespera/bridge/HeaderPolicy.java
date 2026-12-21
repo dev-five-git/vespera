@@ -87,6 +87,7 @@ final class HeaderPolicy {
         if (response instanceof ProxyServletResponse proxied) {
             headers.arraysAdopted = proxied.adoptWrittenStorage(
                     names, values, headers.pooled ? headers : null);
+            headers.adoptedCount = n;
         }
         Set<String> tokens = headers.connectionTokens;
         for (int i = 0; i < n; i++) {
@@ -136,6 +137,8 @@ final class HeaderPolicy {
 
         /** Whether a {@link ProxyServletResponse} adopted {@link #names} / {@link #values}. */
         private boolean arraysAdopted;
+        /** {@link #count} when a response last adopted the arrays: the slots this accumulator had filled. */
+        private int adoptedCount;
         /** Whether this accumulator lives in a {@link BridgeThreadState} ({@link #borrow}). */
         private boolean pooled;
 
@@ -160,13 +163,19 @@ final class HeaderPolicy {
                     || returnedNames.length != returnedValues.length) {
                 return;
             }
-            // The whole arrays (at most 64 slots), not only the `used` entries
+            // Every slot that can hold a string, not only the `used` entries
             // the response recorded: a header that was replayed but not
             // recorded (hop-by-hop, a claimed request-id echo, a dropped CORS
             // copy) leaves its name and value in a slot past them, and those
-            // strings must not stay on the thread after the request.
-            java.util.Arrays.fill(returnedNames, null);
-            java.util.Arrays.fill(returnedValues, null);
+            // strings must not stay on the thread after the request. Pooled
+            // arrays are all null when lent, this accumulator filled the
+            // first `adoptedCount` slots and the response records at or
+            // below `used`: nothing lies beyond the larger of the two, so the
+            // rest of a large array (kept from one response with many
+            // headers) is not cleared again for every request.
+            int dirty = Math.min(returnedNames.length, Math.max(used, adoptedCount));
+            java.util.Arrays.fill(returnedNames, 0, dirty, null);
+            java.util.Arrays.fill(returnedValues, 0, dirty, null);
             names = returnedNames;
             values = returnedValues;
         }

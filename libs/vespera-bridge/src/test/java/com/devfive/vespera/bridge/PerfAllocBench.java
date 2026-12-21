@@ -182,11 +182,11 @@ class PerfAllocBench {
         // the delta isolates readBody's own allocation (getInputStream wrapper +
         // readAllBytes buffers, which the bodyless fast path skips).
         for (int i = 0; i < WARMUP; i++) {
-            sink += VesperaProxyController.readBody(new MockHttpServletRequest("GET", "/health")).length;
+            sink += ProxyRequestBody.readBody(new MockHttpServletRequest("GET", "/health")).length;
         }
         long before = tmx.getThreadAllocatedBytes(tid);
         for (int i = 0; i < MEASURE; i++) {
-            sink += VesperaProxyController.readBody(new MockHttpServletRequest("GET", "/health")).length;
+            sink += ProxyRequestBody.readBody(new MockHttpServletRequest("GET", "/health")).length;
         }
         long after = tmx.getThreadAllocatedBytes(tid);
         long bytesPerOp = (after - before) / MEASURE;

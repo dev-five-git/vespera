@@ -47,6 +47,9 @@ final class VesperaBridgeNativeLifecycle {
         synchronized (LOCK) {
             drains++;
         }
+        // The runtime is going away: nothing will dispatch through the pooled
+        // direct buffers again, so the idle grown ones are released now.
+        DirectIdleSweep.drain();
     }
 
     /** The drain started by {@link #beginDrain()} returned or threw. */
@@ -88,12 +91,14 @@ final class VesperaBridgeNativeLifecycle {
     static void release(Lease lease, boolean requestStop, Duration timeout,
             Consumer<Duration> shutdown) {
         Duration stopTimeout = null;
+        boolean last;
         synchronized (LOCK) {
             if (lease == null || !lease.held) {
                 return;
             }
             lease.held = false;
             liveLeases--;
+            last = liveLeases == 0;
             if (requestStop) {
                 pendingStopTimeout = timeout;
             }
@@ -102,6 +107,13 @@ final class VesperaBridgeNativeLifecycle {
                 pendingStopTimeout = null;
                 stopping = true;
             }
+        }
+        if (last) {
+            // No context is left to dispatch: the idle grown direct buffers go
+            // now, and the sweeper thread with them (it would otherwise linger
+            // for up to its backed-off idle period, holding the class loader
+            // of a stopped web application).
+            DirectIdleSweep.drain();
         }
         if (stopTimeout != null) {
             try {

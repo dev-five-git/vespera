@@ -76,14 +76,19 @@ class ProxyAllocationBudgetTest {
         assertEquals(200, response.status);
     }
 
-    /** A 2 KiB JSON {@code POST}: the GET's objects plus the 2 KiB body array read from the servlet stream. */
+    /**
+     * A 2 KiB JSON {@code POST}: the GET's objects plus the body source, and no
+     * body-sized array (2,464 bytes per request while the body was read into
+     * one): the servlet stream is copied into the pooled direct request buffer
+     * through the per-thread scratch, or by the container itself on Servlet 6.1.
+     */
     @Test
     void directPostOfTwoKib() throws Exception {
         VesperaProxyController controller = controller(POST_WIRE);
         ServletProxyFakes.Request request = new ServletProxyFakes.Request(
                 "POST", "/api/items", ServletProxyFakes.BROWSER_HEADERS, "application/json", JSON_2K);
         ServletProxyFakes.Response response = new ServletProxyFakes.Response();
-        AllocationBudget.assertWithin("servlet DIRECT POST 2 KiB (fast adapter)", 2_464,
+        AllocationBudget.assertWithin("servlet DIRECT POST 2 KiB (fast adapter)", 456,
                 () -> controller.proxyContainerResponse(request.rewind(), response.recycle()));
         assertEquals(200, response.status);
         assertEquals(JSON_2K.length, response.out.bytes / (AllocationBudget.WARMUP

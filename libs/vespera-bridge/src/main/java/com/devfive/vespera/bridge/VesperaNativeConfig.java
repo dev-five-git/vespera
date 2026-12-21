@@ -202,6 +202,7 @@ final class VesperaNativeConfig {
         void clearPendingForTest() {
             pending = null;
             applied = Long.MIN_VALUE;
+            defaultBufferedResponseCap = Long.MIN_VALUE;
         }
     }
 
@@ -327,8 +328,27 @@ final class VesperaNativeConfig {
      * cover.
      */
     static long bufferedResponseCap() {
-        return bufferedResponseCap(System::getenv);
+        long applied = MAX_BUFFERED_RESPONSE_BYTES.applied;
+        if (applied != Long.MIN_VALUE) {
+            return applied;
+        }
+        long cached = defaultBufferedResponseCap;
+        if (cached != Long.MIN_VALUE) {
+            return cached;
+        }
+        long resolved = bufferedResponseCap(System::getenv);
+        if (VesperaBridge.isInitialized()) {
+            // The native side read the property and the variable once, when
+            // the library was loaded: later changes to either do not reach
+            // it, so they must not change this answer (nor cost a property
+            // and an environment lookup for every streamed send).
+            defaultBufferedResponseCap = resolved;
+        }
+        return resolved;
     }
+
+    /** {@link #bufferedResponseCap()} once resolved after the library was loaded; {@code Long.MIN_VALUE} before. */
+    private static volatile long defaultBufferedResponseCap = Long.MIN_VALUE;
 
     static long bufferedResponseCap(java.util.function.UnaryOperator<String> env) {
         Knob knob = MAX_BUFFERED_RESPONSE_BYTES;
