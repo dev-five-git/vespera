@@ -555,8 +555,15 @@ mod tests {
             ),
             ["next"]
         );
-        // The unchanged chain (`c -> a`) is served from the relation-target memo, with
-        // the same answer.
+        // Asked twice (the second in the same invocation), the chain (`c -> a`) is served from the
+        // relation-target memo, with the same answer.
+        assert_eq!(
+            analysis(
+                "b",
+                "pub struct Model { pub id: i32, pub next: BelongsTo<super::c::Entity> }"
+            ),
+            ["next"]
+        );
         assert_eq!(
             analysis(
                 "b",
