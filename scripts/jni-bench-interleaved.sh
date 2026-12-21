@@ -14,7 +14,7 @@
 # both sides and applies the criterion gate's rule:
 #   FAIL  iff  median(c_i) > REGRESS_MEAN (+10%)  AND  min(c_i) > REGRESS_LOWER (+5%)
 # with c_i = head_i / base_i - 1. Byte-identical cdylibs with an unchanged
-# libs/vespera-bridge are not timed at all (exit 0).
+# libs/vespera-bridge (Markdown aside) are not timed at all (exit 0).
 #
 # Pinned alignment: under fat LTO + one codegen unit an unrelated change
 # shifts function / loop alignment and swung identical code by up to +/-40%
@@ -143,9 +143,11 @@ echo "base: $(git -C "$base_tree" rev-parse HEAD)"
 echo "head: $(git -C "$repo" rev-parse HEAD)"
 # A byte-identical cdylib with an unchanged bridge (the harness comes from the
 # current checkout for both sides) cannot differ in speed: report and pass
-# instead of letting machine noise judge two copies of one build.
+# instead of letting machine noise judge two copies of one build. Markdown
+# (README, docs/) is not part of the JAR, so it does not count as a change.
 if cmp -s "$work/lib-base/"* "$work/lib-head/"*; then
-  if git -C "$repo" diff --quiet "$(git -C "$base_tree" rev-parse HEAD)" HEAD -- libs/vespera-bridge; then
+  if git -C "$repo" diff --quiet "$(git -C "$base_tree" rev-parse HEAD)" HEAD -- \
+    libs/vespera-bridge ':(exclude,glob)libs/vespera-bridge/**/*.md'; then
     echo "::notice::base and head cdylibs are byte-identical and libs/vespera-bridge is unchanged; nothing to compare, not gated."
     exit 0
   fi
