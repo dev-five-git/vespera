@@ -230,6 +230,54 @@ class ReactiveStreamBufferLeakTest {
         }
     }
 
+    /**
+     * The Rust body is over (every buffer emitted, the source completed) while
+     * the writer still holds groups it has not subscribed yet: a client that
+     * disconnects then cancels a source that is already complete. The real
+     * reactor operators, wired as the proxy wires them: the cancel must still
+     * reach the group registry, the queued buffers must be released, and the
+     * one group that was subscribed but not requested releases its own.
+     */
+    @Test
+    void buffersStillQueuedAfterTheBodyCompletedAreReleasedWhenTheClientDisconnects() {
+        for (int requested : new int[] {0, 1, 5}) {
+            TrackingFactory factory = new TrackingFactory();
+            ReactiveBodyGroups groups = new ReactiveBodyGroups();
+            Flux<DataBuffer> body = Flux.range(0, 20).map(i -> factory.allocateBuffer(16).write(new byte[16]));
+            List<DataBuffer> delivered = new CopyOnWriteArrayList<>();
+            Subscription[] writer = new Subscription[1];
+            body.map(groups::group)
+                    .doOnCancel(groups::close)
+                    .doOnError(failure -> groups.close())
+                    // reactor-netty's sendGroups
+                    .concatMap(group -> group, 32)
+                    .subscribe(new BaseSubscriber<DataBuffer>() {
+                        @Override
+                        protected void hookOnSubscribe(Subscription subscription) {
+                            writer[0] = subscription;
+                            if (requested > 0) {
+                                subscription.request(requested); // a slow client
+                            }
+                        }
+
+                        @Override
+                        protected void hookOnNext(DataBuffer buffer) {
+                            delivered.add(buffer);
+                        }
+                    });
+            assertEquals(20, factory.allocated.size(), "the body completed: every buffer was emitted");
+            assertEquals(requested, delivered.size());
+            assertEquals(20, factory.live(), "nothing released yet");
+            assertTrue(groups.waiting() >= 20 - requested - 1, "queued, unsubscribed groups: " + groups.waiting());
+
+            writer[0].cancel(); // the client is gone
+            // A lambda: a method reference would name a class Spring Framework 6.2 does not have.
+            delivered.forEach(buffer -> DataBufferUtils.release(buffer));
+            assertEquals(0, factory.live(), "requested " + requested + ": every queued buffer was released");
+            assertEquals(0, groups.waiting());
+        }
+    }
+
     @Test
     void aCompletedStreamReleasesNothingTwice() throws Exception {
         TrackingFactory factory = new TrackingFactory();
