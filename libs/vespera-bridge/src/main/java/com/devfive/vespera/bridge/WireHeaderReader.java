@@ -23,8 +23,8 @@ import java.util.function.BiConsumer;
  * fixed-schema header produced by the Rust {@code serde_json} side. Only
  * the quote / backslash / control escapes and raw UTF-8 that
  * {@code serde_json} emits are handled. {@link #apply} reads only
- * {@code status}, {@code headers} and — for a {@code PanicFlagSink} — the
- * {@code "panicked"} entry of {@code metadata}; every other field
+ * {@code status}, {@code headers} and — for a {@code WireHeaderSinks.FlagSink} — the
+ * {@code "panicked"} / {@code "handler_ran"} entries of {@code metadata}; every other field
  * ({@code v}, {@code validation_errors}, …) is skipped there. The full
  * decode ({@code metadata} and {@code validation_errors} included) is the
  * {@code DecodedResponse} path below.
@@ -127,7 +127,7 @@ final class WireHeaderReader {
                         // allocates a fresh key String for each header.
                         while ((k = r.nextKeyCanonical()) != null) {
                             boolean contentLength = k == WireHeaderStringSupport.CONTENT_LENGTH
-                                    && headerSink instanceof ContentLengthSink;
+                                    && headerSink instanceof WireHeaderSinks.ContentLengthSink;
                             if (r.isArrayStart()) {
                                 r.beginArray();
                                 while (r.hasNextElement()) {
@@ -141,12 +141,16 @@ final class WireHeaderReader {
                         r.skipValue();
                     }
                 }
-                // Only `"panicked":"true"` is looked for (other entries are
-                // skipped unmaterialised) and only when the sink wants it.
+                // Only the `"panicked"` / `"handler_ran"` flags are looked for
+                // (other entries are skipped unmaterialised), only when the sink wants them.
                 case KEY_METADATA -> {
-                    if (headerSink instanceof PanicFlagSink flagSink) {
-                        if (r.readMetadataPanicked()) {
+                    if (headerSink instanceof WireHeaderSinks.FlagSink flagSink) {
+                        int flags = r.readMetadataFlags();
+                        if ((flags & WireHeaderSinks.FLAG_PANICKED) != 0) {
                             flagSink.markPanicked();
+                        }
+                        if ((flags & WireHeaderSinks.FLAG_HANDLER_RAN) != 0) {
+                            flagSink.markHandlerRan();
                         }
                     } else {
                         r.skipValue();
@@ -161,29 +165,10 @@ final class WireHeaderReader {
         return status;
     }
 
-    /**
-     * A header sink that also wants to know whether the response metadata
-     * carries {@code "panicked":"true"} (a Rust panic caught by the JNI
-     * guards).
-     */
-    interface PanicFlagSink {
-        void markPanicked();
-    }
-
-    /**
-     * A header sink that takes {@code content-length} values already parsed
-     * ({@link WireHeaderStringSupport#parseContentLength(String)} semantics,
-     * {@code -1} when malformed) instead of as a {@code String} it would only
-     * parse and drop.
-     */
-    interface ContentLengthSink {
-        void acceptContentLength(long parsed);
-    }
-
     /** Hand the next header value of {@code key} to {@code sink}. */
     private void deliver(String key, boolean contentLength, BiConsumer<String, String> sink) {
         if (contentLength) {
-            ((ContentLengthSink) sink).acceptContentLength(readContentLength());
+            ((WireHeaderSinks.ContentLengthSink) sink).acceptContentLength(readContentLength());
         } else {
             sink.accept(key, readString());
         }
@@ -210,18 +195,18 @@ final class WireHeaderReader {
                 : WireHeaderStringSupport.parseContentLength(buf, start, simpleLen);
     }
 
-
     /**
-     * Scan the metadata value for {@code "panicked":"true"} without
+     * Scan the metadata value for {@code "panicked":"true"} ({@link WireHeaderSinks#FLAG_PANICKED})
+     * and {@code "handler_ran":"true"} ({@link WireHeaderSinks#FLAG_HANDLER_RAN}) without
      * materialising any other entry. Consumes the whole value.
      */
-    boolean readMetadataPanicked() {
+    int readMetadataFlags() {
         if (!isObjectStart()) {
             skipValue();
-            return false;
+            return 0;
         }
         beginObject();
-        boolean panicked = false;
+        int flags = 0;
         while (true) {
             skipWs();
             int c = cur();
@@ -232,28 +217,33 @@ final class WireHeaderReader {
             }
             if (c == '}') {
                 pos++;
-                return panicked;
+                return flags;
             }
             int keyAt = pos;
             long key = scanQuotedKey();
-            boolean isPanicKey;
+            int flag;
             if (key >= 0) {
-                isPanicKey = (int) key == 8 && regionEquals((int) (key >>> 32), "panicked");
+                int at = (int) (key >>> 32);
+                int len = (int) key;
+                flag = len == 8 && regionEquals(at, "panicked") ? WireHeaderSinks.FLAG_PANICKED
+                        : len == 11 && regionEquals(at, "handler_ran")
+                                ? WireHeaderSinks.FLAG_HANDLER_RAN : 0;
             } else {
                 // An escaped key (RFC 8259 allows "panicked"): decode it
                 // rather than mistake it for an unrelated member.
                 pos = keyAt;
-                isPanicKey = "panicked".equals(readString());
+                String name = readString();
+                flag = "panicked".equals(name) ? WireHeaderSinks.FLAG_PANICKED
+                        : "handler_ran".equals(name) ? WireHeaderSinks.FLAG_HANDLER_RAN : 0;
             }
             expect(':');
-            if (isPanicKey && peek() == '"') {
-                panicked = "true".equals(readString());
+            if (flag != 0 && peek() == '"') {
+                flags = "true".equals(readString()) ? flags | flag : flags & ~flag;
             } else {
                 skipValue();
             }
         }
     }
-
 
     /** Decoded response-header components (see {@link #decode}). */
     static final class Decoded {
@@ -428,8 +418,8 @@ final class WireHeaderReader {
     static final int KEY_STATUS = 0;
     static final int KEY_HEADERS = 1;
     // Recognised by apply() (applyInner) as well as the full decode() path: apply()
-    // looks inside metadata only for `"panicked":"true"`, and only when its sink
-    // is a PanicFlagSink; any other sink skips the value. Matched allocation-free
+    // looks inside metadata only for the panicked / handler_ran flags, and only when its sink
+    // is a WireHeaderSinks.FlagSink; any other sink skips the value. Matched allocation-free
     // by length + bytes like the rest.
     static final int KEY_METADATA = 2;
     static final int KEY_VALIDATION = 3;

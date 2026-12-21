@@ -176,6 +176,18 @@ public final class VesperaResponse {
         return "true".equals(decoded.metadata().get("panicked"));
     }
 
+    /**
+     * Whether the handler <em>ran</em> but its response could not be delivered
+     * (a {@code 500} with {@code handler_ran=true} metadata, e.g. the DIRECT
+     * overflow stash refused the finished response). The request's side
+     * effects happened: do not retry it blindly.
+     *
+     * @since 0.10.0
+     */
+    public boolean handlerRan() {
+        return "true".equals(decoded.metadata().get("handler_ran"));
+    }
+
     /** The underlying low-level {@link DecodedResponse}. */
     public DecodedResponse decoded() {
         return decoded;

@@ -177,20 +177,46 @@ const METADATA_SEGMENT_PANICKED: &[u8] = concat!(
 )
 .as_bytes();
 
-/// Serialize a caught-panic error response header (no length prefix):
-/// identical to [`write_response_header`] for `ResponseMetadata::current()`
-/// except that the metadata object carries `"panicked":"true"`.
-pub(super) fn write_panicked_response_header<S: JsonSink>(
+/// Metadata segment of an error response synthesized **after the handler
+/// ran** (its response was produced but could not be delivered, e.g. the
+/// DIRECT overflow stash refused it): the current version plus
+/// `"handler_ran":"true"`, a JSON string for the same reason as
+/// [`METADATA_SEGMENT_PANICKED`].  A host must not blindly retry such a
+/// request: the handler's side effects already happened.
+const METADATA_SEGMENT_HANDLER_RAN: &[u8] = concat!(
+    ",\"metadata\":{\"version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "\",\"handler_ran\":\"true\"}"
+)
+.as_bytes();
+
+/// Which flag a synthesized error header carries in its metadata.
+#[derive(Clone, Copy)]
+pub(super) enum ErrorFlag {
+    /// `"panicked":"true"`: a caught panic.
+    Panicked,
+    /// `"handler_ran":"true"`: the handler ran, its response was lost.
+    HandlerRan,
+}
+
+/// Serialize a flagged error response header (no length prefix): identical
+/// to [`write_response_header`] for `ResponseMetadata::current()` except
+/// that the metadata object also carries the [`ErrorFlag`] entry.
+pub(super) fn write_flagged_response_header<S: JsonSink>(
     sink: &mut S,
     status: u16,
     headers: &http::HeaderMap,
+    flag: ErrorFlag,
 ) {
     const _: () = assert!(WIRE_VERSION == 1);
     sink.put(b"{\"v\":1,\"status\":");
     write_status_code(sink, status);
     sink.put(b",\"headers\":");
     write_headers(sink, headers);
-    sink.put(METADATA_SEGMENT_PANICKED);
+    sink.put(match flag {
+        ErrorFlag::Panicked => METADATA_SEGMENT_PANICKED,
+        ErrorFlag::HandlerRan => METADATA_SEGMENT_HANDLER_RAN,
+    });
     sink.put(b"}");
 }
 

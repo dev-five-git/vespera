@@ -43,6 +43,13 @@ final class ProxyExchange {
      * cancel, and where the 499 outcome must not stand in for Rust's status.
      */
     volatile int rustStatus;
+    /**
+     * Set when the Rust wire carried {@code "handler_ran":"true"}: the handler
+     * ran but its response could not be delivered (a refused DIRECT overflow
+     * stash). For an unsafe method the WARN line says so: retrying it
+     * blindly would repeat the handler's side effects.
+     */
+    volatile boolean handlerRan;
     /** 0 until {@link #complete} ran (field updater: no AtomicBoolean per request). */
     private volatile int completed;
     private static final AtomicIntegerFieldUpdater<ProxyExchange> COMPLETED =
@@ -152,7 +159,10 @@ final class ProxyExchange {
         if (warn) {
             // A null trailing argument is ignored by SLF4J: same line, no cause.
             log.warn("vespera {} {} {} app={} mode={} status={} latency={}ms requestId={}",
-                    panicked ? "Rust panic on" : "server error on",
+                    panicked ? "Rust panic on"
+                            : handlerRan && !HttpMethods.isSafe(method)
+                                    ? "handler already ran (response lost; do not retry blindly) on"
+                                    : "server error on",
                     method, path, appName, mode, status,
                     TimeUnit.NANOSECONDS.toMillis(durationNanos), requestId, cause);
         }

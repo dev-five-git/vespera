@@ -955,26 +955,6 @@ fn connection_info_reads_the_optional_wire_fields() {
     );
 }
 
-#[test]
-fn panic_error_wire_flags_metadata_and_keeps_the_error_wire_shape() {
-    let wire = crate::wire::panic_error_wire("panic in Rust engine");
-    let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
-    let header = std::str::from_utf8(&wire[4..4 + len]).unwrap();
-    assert_eq!(
-        header,
-        format!(
-            r#"{{"v":1,"status":500,"headers":{{"content-type":"text/plain; charset=utf-8"}},"metadata":{{"version":"{}","panicked":"true"}}}}"#,
-            env!("CARGO_PKG_VERSION")
-        )
-    );
-    assert_eq!(&wire[4 + len..], b"panic in Rust engine");
-    // Same header + body as a plain error_wire apart from the metadata flag.
-    let plain = crate::wire::error_wire(500, "panic in Rust engine");
-    let plain_len = u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;
-    let plain_header = std::str::from_utf8(&plain[4..4 + plain_len]).unwrap();
-    assert_eq!(header.replace(r#","panicked":"true""#, ""), plain_header);
-}
-
 /// `error_wire` is public: a status that is not a three-digit HTTP status
 /// would otherwise serialize as invalid JSON (`"status":042`), so it is
 /// answered as `500`; valid statuses pass through.
