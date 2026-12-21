@@ -362,11 +362,13 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
 
     impl std::fmt::Write for Cut<'_, '_> {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            // Once cut, `left` is 0: the first character of any later piece
-            // meets `seen == left` and writes an empty prefix.
+            // A cut zeroes `left`: the first character of any later piece
+            // (garde writes a path one component at a time) then meets
+            // `seen == left` and writes an empty prefix.
             let mut seen = 0;
             for (byte_idx, _) in s.char_indices() {
                 if seen == self.left {
+                    self.left = 0;
                     self.truncated = true;
                     return self.out.write_str(&s[..byte_idx]);
                 }
@@ -644,5 +646,21 @@ mod tests {
                 .as_str()
                 .is_some_and(|m| m.ends_with("... (truncated)"))
         );
+    }
+
+    /// garde writes a path one component at a time: a cut inside one piece
+    /// ends the output, so the later pieces (`.name`) add nothing and the
+    /// path is exactly what `bounded_text` makes of the whole text.
+    #[test]
+    fn garde_path_cut_in_one_piece_drops_the_later_pieces() {
+        let path = garde::Path::new("k".repeat(300)).join("name");
+        let expected = super::bounded_text(path.to_string());
+        let mut report = garde::Report::new();
+        report.append(path, garde::Error::new("bad"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&super::validation_error_body(&report))
+                .expect("the 422 body must be valid JSON");
+        assert_eq!(parsed["errors"][0]["path"], expected);
+        assert_eq!(expected, format!("{}... (truncated)", "k".repeat(256)));
     }
 }
