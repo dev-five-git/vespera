@@ -139,6 +139,8 @@ mod header_names;
 mod internal;
 #[cfg(feature = "tracing")]
 mod obs;
+// A thread's private wake-up flag (host `block_on` driver, request producer).
+mod park;
 mod principal;
 mod registry;
 // Shared host runtime (feature `runtime`) used by JNI and the C ABI.

@@ -56,6 +56,11 @@ fn lifecycle_from_lazy_build_to_shutdown() {
 
     // A lease held elsewhere keeps the shutdown drain waiting.
     let lease = runtime().expect("runtime is up");
+    // Every `Handle` method but `block_on` (the lease's own) goes through `Deref`.
+    assert_eq!(
+        lease.runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
     let task = lease.handle().spawn(async { 1 });
     assert_eq!(lease.block_on(task).unwrap(), 1);
     let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
