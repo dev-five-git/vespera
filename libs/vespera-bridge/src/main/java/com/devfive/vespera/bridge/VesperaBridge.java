@@ -770,9 +770,8 @@ public class VesperaBridge {
 
     /**
      * Pooled convenience around {@link #dispatchDirect(ByteBuffer, int,
-     * ByteBuffer)} using per-thread reusable direct buffers (64 KiB
-     * initial, doubling up to {@code vespera.direct.maxBufferBytes},
-     * default 4 MiB).
+     * ByteBuffer)} using per-thread reusable direct buffers (8 KiB request /
+     * 16 KiB response initially, up to {@code vespera.direct.maxBufferBytes}, 4 MiB).
      *
      * <p>Returns a <strong>read-only view</strong> of the thread-local
      * response buffer covering exactly the wire response bytes.  The

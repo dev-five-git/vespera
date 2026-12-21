@@ -7,9 +7,10 @@ import jakarta.servlet.http.HttpServletRequest;
  * incoming HTTP request.
  *
  * <p>The autoconfigured default since vespera-bridge 0.2.0 is
- * {@link SmartDispatchModeResolver}: small bounded safe
- * requests take {@link DispatchMode#DIRECT} (~2.2 µs), small
- * unsafe requests take {@link DispatchMode#SYNC} (~3.2 µs),
+ * {@link SmartDispatchModeResolver}: small bounded requests, safe and
+ * (since 0.9.2) unsafe, take {@link DispatchMode#DIRECT} (~2.2 µs) on a
+ * platform thread (on a virtual thread: {@link DispatchMode#STREAMING} for
+ * safe, {@link DispatchMode#SYNC} ~3.2 µs for unsafe ones),
  * everything else falls back to
  * {@link DispatchMode#BIDIRECTIONAL_STREAMING} (~24 µs).  Spring
  * endpoints stay aligned with the URLs published in vespera's

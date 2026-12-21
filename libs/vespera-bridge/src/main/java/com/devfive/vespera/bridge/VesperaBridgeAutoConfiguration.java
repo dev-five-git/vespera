@@ -159,8 +159,8 @@ public class VesperaBridgeAutoConfiguration {
      * Autoconfigured default since 0.2.0:
      * {@link SmartDispatchModeResolver} picks per request — DIRECT
      * (pooled direct buffers, no JNI array copies) for small/bodyless
-     * safe requests, SYNC for small unsafe requests,
-     * BIDIRECTIONAL_STREAMING for everything else.
+     * safe requests and (since 0.9.2) small unsafe requests (SYNC for the
+     * latter on a virtual thread), BIDIRECTIONAL_STREAMING for everything else.
      *
      * <p>The two trade-offs callers accept on the new default:
      * <ul>

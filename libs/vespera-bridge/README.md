@@ -952,16 +952,35 @@ servlet pool (e.g. 200 Tomcat threads) the steady-state cost is:
   `ByteBuffer`s per platform thread: a response buffer that starts at
   16 KiB and a request buffer that starts at 8 KiB (24 KiB per thread, about
   5 MiB for 200 threads). Each grows on demand, up to
-  `vespera.direct.maxBufferBytes` (default 4 MiB) for one request, and a
-  grown buffer shrinks back after 8 consecutive dispatches that used at most
-  a quarter of it (to the smallest power of two holding twice the largest of
-  those uses, never below its starting size); a buffer above
+  `vespera.direct.maxBufferBytes` (default 4 MiB) for one request. A grown
+  buffer shrinks back only after a **quiet period**: every dispatch for at
+  least 30 s — and at least 64 of them — used at most a quarter of it (it then
+  shrinks to the smallest power of two holding twice the largest of those
+  uses, never below its starting size); a buffer above
   `vespera.direct.maxRetainedBytes` (default 2 MiB) also shrinks, to at most
-  that cap, after 8 dispatches under it. A response larger than the response
-  buffer costs one native stash fetch, not a second handler run. The heap
-  scratches (8 KiB body copy, 512 B header parse, 256 B header encode) follow
-  the same rule. Lower `vespera.direct.maxBufferBytes` if off-heap pressure
-  matters more than the DIRECT copy savings.
+  that cap, after a quiet period spent under it. A shrink that turns out wrong
+  (the buffer has to grow again) doubles the next quiet period, up to 8 min.
+  The reason for the patience: the JVM frees a replaced direct buffer only
+  when a GC runs, and the proxy allocates too little heap to trigger one, so
+  a thread that serves one large response among many small ones must **keep**
+  its grown buffer. (Up to 0.9.x it shrank after 8 small dispatches and
+  regrew for the next large response; each cycle left a dead direct buffer
+  behind until `-XX:MaxDirectMemorySize` forced a `System.gc()`, or — with
+  `-XX:+DisableExplicitGC` — failed with `OutOfMemoryError: Cannot reserve
+  ... direct buffer memory`.) The steady state of such a thread is therefore
+  its largest recent response rounded up to a power of two, plus the 16 KiB
+  starting buffer kept as a spare (a later shrink back to it allocates
+  nothing): 152 KiB for a 100 KiB response, at most
+  `maxRetainedBytes` + 24 KiB per buffer pair once things are quiet. A thread
+  that stops dispatching keeps what it has (nothing runs on an idle thread).
+  A response larger than the response buffer costs one native stash fetch,
+  not a second handler run; if the grown buffer cannot be allocated (direct
+  memory exhausted) the response is streamed from the stash instead of lost.
+  The heap scratches (512 B header parse, 256 B header encode) follow the
+  same rule; the body-copy scratch is a fixed 16 KiB (only used when the
+  container stream takes no `ByteBuffer`, i.e. Servlet 6.0 / Boot 3 or a
+  filter-wrapped stream). Lower `vespera.direct.maxBufferBytes` if off-heap
+  pressure matters more than the DIRECT copy savings.
 - **Runtime workers**: one fixed set of async workers for the whole process
   (default: logical CPUs). `SYNC`/`DIRECT` drive their request future on the
   calling Java thread (`block_on`), so they add no worker threads. Cap the
@@ -1428,7 +1447,7 @@ vespera.bridge:
 - `VesperaBridge.shutdown(Duration)` stops the shared Tokio runtime and returns `false` if it was already shut down (or the library is not loaded). New dispatches answer `503` at once; in-flight dispatches of every mode are drained for up to the timeout, then the runtime stops — an `ASYNC` dispatch still pending completes its future with a `503` wire, and cron jobs stop. Called from a Tokio worker (an inline `CompletableFuture` continuation) it returns immediately and finishes in the background. It is one-way: the runtime cannot be restarted in the same process. Registered apps and the loaded library stay in memory.
 - `shutdown-on-close` only acts when the library was loaded by `library-name` (the autoconfiguration owns it); a library you initialised yourself is never shut down by Spring.
 - **Several contexts in one JVM** (cached test contexts, a parent and a child context, a context closed with `@DirtiesContext`) share the one native runtime. Every context that applied `vespera.bridge.native.*` holds a lease on it, released when the context closes (the `vesperaBridgeNativeSettings` bean's destroy). The owning context's `shutdown-on-close=true` stop is deferred while another context is still open and runs when the last one closes, so a context that closes first never answers `503` to the contexts still running. Only the last close stops the runtime, with the owner's `shutdown-timeout`. The bean is `vesperaBridgeNativeSettings` (the separate `vesperaBridgeShutdown` bean no longer exists).
-- **Per-thread direct buffers on context close.** In a **WAR** deployment (the container's worker threads outlive the context) the autoconfigured `VesperaBridgeThreadLocalCleanup` request listener clears a worker's buffers as each request ends once the context closes, as before. On an **embedded** server (since 0.9.2) no `ServletRequestListener` is registered — with one, Tomcat builds a `ServletRequestEvent` per request and a `ServletRequestAttributeEvent` per request-attribute change for every request of the application — and the server's worker threads stop with the context anyway: the close clears the closing thread, and each **proxied** request finishing after the close clears its thread (other threads keep their buffers until the server's pool stops them). Declare a `VesperaBridgeThreadLocalCleanup` bean to get the listener on an embedded server too. `clear-threadlocals-after-request=true` is unchanged: its filter clears after every request in both deployments.
+- **Per-thread direct buffers on context close.** In a **WAR** deployment (the container's worker threads outlive the context) the autoconfigured `VesperaBridgeThreadLocalCleanup` request listener clears a worker's buffers as each request ends once the context closes, as before. On an **embedded** server (since 0.9.2) no `ServletRequestListener` is registered — with one, Tomcat builds a `ServletRequestEvent` per request and a `ServletRequestAttributeEvent` per request-attribute change for every request of the application — and the server's worker threads stop with the context anyway: the close clears the closing thread, and each **proxied** request finishing after the close clears its thread (other threads keep their buffers until the server's pool stops them). Declare a `VesperaBridgeThreadLocalCleanup` bean to get the listener on an embedded server too. `clear-threadlocals-after-request=true` is unchanged: its filter clears after every request in both deployments. **When the embedded server's worker threads outlive the context** — a shared long-lived `Executor` handed to the connector (`TomcatConnectorCustomizer`, a Jetty / Undertow worker pool shared between servers), several contexts behind one server, or an in-place context restart (Spring Cloud `/actuator/restart`, devtools) — a worker that serves no proxied request after the close keeps its buffers (two direct buffers of 8–16 KiB, grown ones up to `vespera.direct.maxRetainedBytes`, plus small heap scratches) for as long as the thread lives. Restore the per-request cleanup there with `@Bean VesperaBridgeThreadLocalCleanup vesperaBridgeThreadLocalCleanup() { return new VesperaBridgeThreadLocalCleanup(); }` (each worker is cleared as its next request ends once the context closed; the cost is the per-request listener events described above), or with `clear-threadlocals-after-request=true` (clears after every request, so `DIRECT` reallocates its buffers per request).
 
 ## Release profile
 
