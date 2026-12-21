@@ -72,3 +72,35 @@ pub async fn list() -> ApiResult<Vec<User>> { todo!() }
     assert!(route_test_only(&defs, "list", "get", &stored, true));
     assert!(!route_test_only(&defs, "list", "get", &stored, false));
 }
+
+/// L4: the signed fns are computed under the environment their alias
+/// expansion reads (manifest directory, binary and package being built,
+/// working directory). A value cached for another build of the same file is
+/// not served: here the library build expands the alias its root declares,
+/// while a build of the binary `tool` (whose crate does not hold `src/lib.rs`)
+/// cannot.
+#[test]
+fn signed_fns_follow_the_build_environment() {
+    let krate = crate_with(&[
+        ("lib.rs", "pub type ApiResult<T> = Result<Json<T>, AppError>;\nmod env_twins;\n"),
+        (
+            "env_twins.rs",
+            "#[cfg(test)]\n#[route(get)]\npub async fn list() -> crate::ApiResult<TestUser> { todo!() }\n\
+             #[cfg(not(test))]\n#[route(get)]\npub async fn list() -> crate::ApiResult<User> { todo!() }\n",
+        ),
+    ]);
+    let file = krate.path().join("src").join("env_twins.rs");
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", krate.path());
+    let library = fn_definitions(&file)[0].signature.clone();
+    assert_eq!(library, stored_form(&file, 0));
+    assert_eq!(fn_definitions(&file)[0].signature, library, "served again");
+
+    let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", "tool");
+    let binary = fn_definitions(&file)[0].signature.clone();
+    assert_eq!(binary, stored_form(&file, 0), "computed for this build");
+    assert_ne!(binary, library, "the two builds expand the alias differently");
+    // A file that vanished meanwhile has no fns under the new environment.
+    let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "other");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(fn_definitions(&file).len(), 2, "same epoch: the content as read");
+}

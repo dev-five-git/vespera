@@ -42,6 +42,7 @@ mod generic_scope;
 mod item_error;
 mod path_check;
 mod signatures;
+pub use signatures::{EnvStamp, env_stamp};
 
 use item_error::route_item_error;
 

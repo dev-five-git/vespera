@@ -28,9 +28,10 @@ use crate::schema_macro::file_cache;
 /// The environment the alias expansion reads besides files: the manifest
 /// directory (its `src/`), the binary and package being built, and the working
 /// directory source paths are normalized against.
-type EnvStamp = (Option<String>, Option<String>, Option<String>, PathBuf);
+pub type EnvStamp = (Option<String>, Option<String>, Option<String>, PathBuf);
 
-fn env_stamp() -> EnvStamp {
+/// The current [`EnvStamp`].
+pub fn env_stamp() -> EnvStamp {
     (
         file_cache::get_manifest_dir(),
         crate::env_access::var("CARGO_BIN_NAME").ok(),
