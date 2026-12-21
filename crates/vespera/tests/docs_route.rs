@@ -9,7 +9,7 @@
 
 #[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use rstest::rstest;
 use tower::ServiceExt;
@@ -26,7 +26,21 @@ use vespera::axum::{
     routing::get,
 };
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Allocations (and reallocations) made by the current thread. Per thread,
+    /// not process-wide: libtest runs this file's other tests in parallel,
+    /// and a global counter picked up their allocations (CI's Linux runner
+    /// counted one more for whichever handler it happened to be measuring).
+    /// Const-initialised and without a destructor, so the allocator can bump
+    /// it without allocating or registering anything.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Count one allocation on this thread (a no-op while it is being torn down).
+#[cfg(not(all(feature = "jni", feature = "mimalloc")))]
+fn bump() {
+    let _ = ALLOCS.try_with(|count| count.set(count.get() + 1));
+}
 
 // `jni` + `mimalloc` (an `--all-features` build) installs mimalloc as the
 // global allocator; the counters then stay at zero.
@@ -34,18 +48,18 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 struct Counting;
 
 // SAFETY: every method delegates to `System` with the same arguments; the
-// relaxed counter bump cannot affect allocation correctness.
+// thread-local counter bump cannot affect allocation correctness.
 #[cfg(not(all(feature = "jni", feature = "mimalloc")))]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        bump();
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        bump();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -197,41 +211,41 @@ fn default_is_an_empty_document() {
 }
 
 /// Allocations of one request (router clone + dispatch + response), after a
-/// warm-up request built every lazily initialised document.
+/// warm-up request built every lazily initialised document. The
+/// current-thread runtime polls everything on this thread, so the
+/// thread-local count is exact.
 fn allocations_per_request(app: &Router, path: &str, if_none_match: &[&str]) -> usize {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     runtime.block_on(async {
         drop(call(app, Method::GET, path, if_none_match).await);
-        let before = ALLOCS.load(Ordering::Relaxed);
+        let before = ALLOCS.with(Cell::get);
         let response = call(app, Method::GET, path, if_none_match).await;
-        let after = ALLOCS.load(Ordering::Relaxed);
+        let after = ALLOCS.with(Cell::get);
         drop(response);
         after - before
     })
 }
 
-/// The counter is process-global and libtest runs the other tests of this
-/// file in parallel, so each count is the minimum of several samples: a
-/// concurrent test can only inflate a sample, never lower it.
 #[test]
 fn etag_adds_no_allocation_per_request() {
-    let min = |app: &Router, path: &str, fields: &[&str]| {
-        (0..20)
-            .map(|_| allocations_per_request(app, path, fields))
-            .min()
-            .unwrap()
-    };
     let (app, previous) = (app(), previous_app());
     // The same request each time (an `If-None-Match` field costs the request
-    // its own header-map allocations, whoever answers it).
+    // its own header-map allocations, whoever answers it). `saved`: a full
+    // response allocates exactly what the previous handler did (the `ETag` is
+    // a shared value); a `304` (the previous handler ignored `If-None-Match`)
+    // skips the body box and the formatted `Content-Length`.
     for path in ["/openapi.json", "/docs"] {
-        for fields in [&[][..], &["*"][..]] {
-            let before = min(&previous, path, fields);
-            let after = min(&app, path, fields);
+        for (fields, saved) in [(&[][..], 0), (&["*"][..], 2)] {
+            let before = allocations_per_request(&previous, path, fields);
+            let after = allocations_per_request(&app, path, fields);
             eprintln!("{path} {fields:?}: before {before}, after {after}");
-            assert!(after <= before, "{path} {fields:?}: {after} > {before}");
+            // Deterministic: the same request allocates the same on every run.
+            assert_eq!(after, allocations_per_request(&app, path, fields));
+            if cfg!(not(all(feature = "jni", feature = "mimalloc"))) {
+                assert_eq!(after + saved, before, "{path} {fields:?}");
+            }
         }
     }
 }
