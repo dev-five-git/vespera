@@ -506,6 +506,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchByt
     request_len: jint,
 ) -> jbyteArray {
     guard_byte_array_symbol(&mut unowned_env, |env| {
+        // A thread that never streams again still releases what exited
+        // streaming threads left behind (one relaxed load when empty).
+        streaming_buffer::drain_graveyard();
         // Read + dispatch under ONE guard: a panic in the ingress read
         // (e.g. allocation failure for an unbounded request) now also
         // degrades to a wire `500` instead of a thrown Java exception.

@@ -193,6 +193,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             future_notified = true;
             return Ok(());
         }
+        super::streaming_buffer::drain_graveyard();
         // On-thread cold paths (oversized, JNI conversion failure, VM
         // promotion / scheduling failure) complete the future via the
         // still-valid LOCAL `future_obj` ref, so only the spawned task
