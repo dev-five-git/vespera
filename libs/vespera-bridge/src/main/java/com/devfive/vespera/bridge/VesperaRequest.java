@@ -1,6 +1,5 @@
 package com.devfive.vespera.bridge;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -14,7 +13,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -459,7 +457,7 @@ public final class VesperaRequest {
             throw new IllegalStateException(
                     "a streamed (InputStream) body blocks while it is read; use sendAsync(Executor)");
         }
-        return new AsyncSend(dispatchAsync(), null).start();
+        return new ClientAsyncSend(dispatchAsync(), null).start();
     }
 
     /**
@@ -475,156 +473,9 @@ public final class VesperaRequest {
             // The blocking send is its own source: cancelling the caller's future
             // cancels this task (not interrupted; a queued one never runs).
             CompletableFuture<VesperaResponse> task = CompletableFuture.supplyAsync(this::send, executor);
-            return propagateCancellation(task, task);
+            return ClientAsyncSend.propagateCancellation(task, task);
         }
-        return new AsyncSend(dispatchAsync(), executor).start();
-    }
-
-    /**
-     * The caller's future of {@link #sendAsync()} / {@link #sendAsync(Executor)}
-     * as ONE object (instead of a decode stage, a relay stage and two
-     * completion nodes): it is the completion callback of the native future
-     * {@code raw}, decodes the wire response (inline, or on {@code executor}),
-     * and completes with it or with the bare failure. The same contract as
-     * {@link #propagateCancellation}: once it completes exceptionally
-     * (cancelled, {@code orTimeout}, {@code completeExceptionally},
-     * {@code obtrudeException}) it cancels {@code raw}, which aborts the native
-     * dispatch ({@code cancel0}); a no-op once {@code raw} is done. Dependent
-     * stages are plain {@link CompletableFuture}s.
-     */
-    static final class AsyncSend extends CompletableFuture<VesperaResponse>
-            implements java.util.function.BiConsumer<byte[], Throwable>, Runnable {
-        private final CompletableFuture<byte[]> raw;
-        private final @Nullable Executor executor;
-        /** The wire response handed to {@link #executor} for decoding. */
-        private volatile byte @Nullable [] wire;
-
-        AsyncSend(CompletableFuture<byte[]> raw, @Nullable Executor executor) {
-            this.raw = raw;
-            this.executor = executor;
-        }
-
-        AsyncSend start() {
-            if (!raw.isDone()) {
-                raw.whenComplete(this);
-                return this;
-            }
-            // Already answered (inline rejection, failed encode, fast handler): no stage to
-            // register; join() reports what whenComplete would pass (accept() unwraps it).
-            byte[] value;
-            try {
-                value = raw.join();
-            } catch (CompletionException | java.util.concurrent.CancellationException failure) {
-                accept(null, failure);
-                return this;
-            }
-            accept(value, null);
-            return this;
-        }
-
-        /** {@code raw} completed (on a Tokio worker, or inline when it already was). */
-        @Override
-        public void accept(byte @Nullable [] value, @Nullable Throwable failure) {
-            if (failure != null) {
-                super.completeExceptionally(failure instanceof CompletionException
-                        && failure.getCause() != null ? failure.getCause() : failure);
-                return;
-            }
-            if (executor == null || value == null) {
-                decodeInto(value);
-                return;
-            }
-            wire = value;
-            try {
-                executor.execute(this);
-            } catch (Throwable rejected) {
-                // e.g. RejectedExecutionException (a bounded pool): the handler RAN, so its
-                // response is decoded here, on the completing thread, never dropped.
-                wire = null;
-                decodeInto(value);
-            }
-        }
-
-        /** The decode on {@link #executor}. */
-        @Override
-        public void run() {
-            byte[] w = wire;
-            if (w == null) { // not handed over (only accept() schedules this)
-                return;
-            }
-            wire = null;
-            decodeInto(w);
-        }
-
-        private void decodeInto(byte @Nullable [] w) {
-            VesperaResponse response;
-            try {
-                response = decode(w);
-            } catch (Throwable decodeFailure) {
-                super.completeExceptionally(decodeFailure);
-                return;
-            }
-            super.complete(response);
-        }
-
-        @Override
-        public boolean completeExceptionally(Throwable ex) {
-            boolean transitioned = super.completeExceptionally(ex);
-            if (transitioned) {
-                raw.cancel(false);
-            }
-            return transitioned;
-        }
-
-        @Override
-        public boolean cancel(boolean mayInterruptIfRunning) {
-            boolean cancelled = super.cancel(mayInterruptIfRunning);
-            if (cancelled) {
-                raw.cancel(false);
-            }
-            return cancelled;
-        }
-
-        @Override
-        public void obtrudeException(Throwable ex) {
-            super.obtrudeException(ex);
-            raw.cancel(false);
-        }
-
-        /** Dependent stages are plain futures, not further {@code AsyncSend}s. */
-        @Override
-        public <U> CompletableFuture<U> newIncompleteFuture() {
-            return new CompletableFuture<>();
-        }
-    }
-
-    /**
-     * The caller's future: a fresh stage that completes with {@code decoded}'s
-     * value, or exceptionally with the bare cause (a dependent stage would
-     * wrap it in a {@link CompletionException}). Once it completes
-     * exceptionally (cancelled, timed out, or failed) both sources are
-     * cancelled, so the native dispatch behind it is aborted. A no-op when
-     * {@code raw} is already done (the response arrived, or the failure came
-     * from it).
-     */
-    static <T> CompletableFuture<T> propagateCancellation(
-            CompletableFuture<?> raw, CompletableFuture<T> decoded) {
-        CompletableFuture<T> out = new CompletableFuture<>();
-        decoded.whenComplete((value, failure) -> {
-            if (failure == null) {
-                out.complete(value);
-            } else {
-                out.completeExceptionally(failure instanceof CompletionException
-                        && failure.getCause() != null ? failure.getCause() : failure);
-            }
-        });
-        out.whenComplete((ignored, failure) -> {
-            if (failure != null) {
-                raw.cancel(false);
-                decoded.cancel(false);
-            }
-        });
-        return out;
+        return new ClientAsyncSend(dispatchAsync(), executor).start();
     }
 
     private CompletableFuture<byte[]> dispatchAsync() {
@@ -650,8 +501,8 @@ public final class VesperaRequest {
         // Encode first: a failed encode never touched the body, so it may be sent again.
         byte[] header = encode(VesperaWireCodec.EMPTY_BODY);
         streamConsumed = true;
-        ExposedOutput out = new ExposedOutput();
-        ReadTracking tracked = new ReadTracking(bodyStream);
+        ClientStreamedBody.ExposedOutput out = new ClientStreamedBody.ExposedOutput();
+        ClientStreamedBody.ReadTracking tracked = new ClientStreamedBody.ReadTracking(bodyStream);
         byte[] responseHeader;
         try {
             responseHeader = transport.dispatchStreaming(header, tracked, out);
@@ -813,85 +664,13 @@ public final class VesperaRequest {
     /**
      * A failed send that never read the body leaves the stream sendable again.
      * A stream the native side closed during the dispatch is NOT re-armed,
-     * even one nothing read: {@link ReadTracking#close()} counts as a use. The
+     * even one nothing read: {@link ClientStreamedBody.ReadTracking#close()} counts as a use. The
      * dispatch took the stream and closed it when it finished, so a resend
      * would read a stream the native side has already released.
      */
-    private void releaseUnreadStream(ReadTracking tracked) {
+    private void releaseUnreadStream(ClientStreamedBody.ReadTracking tracked) {
         if (!tracked.touched) {
             streamConsumed = false;
-        }
-    }
-
-    /**
-     * Remembers whether the transport touched the request body stream at all,
-     * and the first failure reading it threw (an {@link IOException} or any
-     * {@link RuntimeException}, e.g. {@code UncheckedIOException}): the native
-     * side swallows that exception (it only ends the request body with an
-     * error, and the handler may still answer 200/400), so
-     * {@link #sendStreaming()} rethrows it after the dispatch.
-     */
-    static final class ReadTracking extends java.io.FilterInputStream {
-        /** Set by any read, skip or close (a close by the native side is a use too). */
-        volatile boolean touched;
-        volatile Exception readFailure;
-        /**
-         * Set by {@link #close()} BEFORE the delegate closes. The native side
-         * closes the source once the response drained (the handler will not
-         * read more); a read still parked on another thread then fails
-         * because of that close (e.g. {@code PipedInputStream}: "Pipe
-         * closed"), which is not a request-body failure.
-         */
-        volatile boolean closed;
-
-        ReadTracking(InputStream in) {
-            super(in);
-        }
-
-        @Override
-        public int read() throws IOException {
-            touched = true;
-            try {
-                return super.read();
-            } catch (IOException | RuntimeException e) {
-                recordFailure(e);
-                throw e;
-            }
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            touched = true;
-            try {
-                return in.read(b, off, len);
-            } catch (IOException | RuntimeException e) {
-                recordFailure(e);
-                throw e;
-            }
-        }
-
-        private void recordFailure(Exception e) {
-            if (readFailure == null && !closed) {
-                readFailure = e;
-            }
-        }
-
-        @Override
-        public long skip(long n) throws IOException {
-            touched = true;
-            try {
-                return super.skip(n);
-            } catch (IOException | RuntimeException e) {
-                recordFailure(e);
-                throw e;
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            touched = true;
-            closed = true;
-            super.close();
         }
     }
 
@@ -966,35 +745,5 @@ public final class VesperaRequest {
     public @Nullable String headerValue(String name) {
         int i = headerIndex(Objects.requireNonNull(name, "name").toLowerCase(Locale.ROOT));
         return i < 0 ? null : headerValues[i];
-    }
-
-    /** A {@link ByteArrayOutputStream} whose bytes become the body view without a copy. */
-    private static final class ExposedOutput extends ByteArrayOutputStream {
-        /** Unused capacity a finished response may keep; beyond it the body is copied to its exact size. */
-        static final int MAX_RETAINED_WASTE = 64 * 1024;
-
-        ExposedOutput() {
-            super(8192);
-        }
-
-        /**
-         * Shrink the array to the body when more than {@link #MAX_RETAINED_WASTE}
-         * bytes of it are unused (one body-sized copy, so a long-lived response
-         * never pins up to twice its body).
-         */
-        void trimIfWasteful() {
-            if (buf.length - count > MAX_RETAINED_WASTE) {
-                buf = java.util.Arrays.copyOf(buf, count);
-            }
-        }
-
-        ByteBuffer view() {
-            return ByteBuffer.wrap(buf, 0, count).slice().asReadOnlyBuffer();
-        }
-
-        /** The array {@link #view()} reads (its first {@code size()} bytes); not a copy. */
-        byte[] array() {
-            return buf;
-        }
     }
 }
