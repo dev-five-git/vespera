@@ -56,6 +56,7 @@
 //! it answers the `handler_ran` `500` wire instead of a handle nothing would
 //! release (the handler ran; its response is gone).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
@@ -585,7 +586,15 @@ fn handle_flags(required: usize, exact: bool, prefers_streaming: bool) -> u8 {
 /// timed out, or one the full stash refuses, is answered with the
 /// [`refusal_wire`] (`500`, `"handler_ran":"true"`), not a handle to a
 /// response nothing would ever release: the handler has already run.
-pub fn stash_overflow(out: &mut [u8], pending: PendingDirectResponse) -> jint {
+///
+/// The token of the entry it stored is recorded in `stashed` (left untouched
+/// when nothing was stored), so the symbol's outer panic guard can release an
+/// entry whose handle it has to withdraw ([`discard_orphan`]).
+fn stash_overflow_noting(
+    out: &mut [u8],
+    pending: PendingDirectResponse,
+    stashed: &Cell<u64>,
+) -> jint {
     let code = pending_code(&pending);
     let flags = pending_flags(&pending);
     if out.len() < STASH_HANDLE_LEN {
@@ -596,9 +605,37 @@ pub fn stash_overflow(out: &mut [u8], pending: PendingDirectResponse) -> jint {
         Ok(token) => token,
         Err(refusal) => return write_error_wire(out, &refusal_wire(&refusal)),
     };
+    stashed.set(token);
     out[..8].copy_from_slice(&token.to_be_bytes());
     out[8] = flags;
     code
+}
+
+/// `stash_overflow_noting` for a caller that has no use for the token.
+#[cfg(test)]
+pub fn stash_overflow(out: &mut [u8], pending: PendingDirectResponse) -> jint {
+    stash_overflow_noting(out, pending, &Cell::new(0))
+}
+
+/// Release the entry this call stashed (`stashed`, `0` = none) after a panic
+/// that leaves nobody to redeem it.
+///
+/// The dispatch itself catches a handler panic and stashes its panic wire like
+/// any response; what reaches the outer guard of `dispatchResumableAt0` is a
+/// panic *after* that (a destructor of the dispatch future, the runtime
+/// lease, ...).  The symbol then zeroes the handle and throws, so the Java
+/// side never learns the token: without this the finished response would sit
+/// in the stash, counted against its ceilings, until its TTL.  Never unwinds.
+fn discard_orphan(stashed: &Cell<u64>) {
+    let token = stashed.replace(0);
+    if token == 0 {
+        return;
+    }
+    let _ = guard_void_symbol(|| {
+        if let Some(pending) = stash_take(token) {
+            drop_in_runtime(pending);
+        }
+    });
 }
 
 /// `com.devfive.vespera.bridge.DirectStash.dispatchResumableAt0(long, int, long, int) -> int`
@@ -619,13 +656,15 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_dispatchResum
     out_addr: jlong,
     out_cap: jint,
 ) -> jint {
+    let stashed = Cell::new(0);
     run_address_symbol(
         unowned_env,
         in_addr,
         in_len,
         out_addr,
         out_cap,
-        dispatch_resumable,
+        |input, out| dispatch_resumable_noting(input, out, &stashed),
+        || discard_orphan(&stashed),
     )
 }
 
@@ -643,7 +682,14 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_dispatchResum
 /// Any response produced after the handler ran (its own, or the panic wire
 /// of a panicking handler) that overflows `out` is stashed, so the handler
 /// never re-runs.
+#[cfg(test)]
 fn dispatch_resumable(input: &[u8], out: &mut [u8]) -> Option<jint> {
+    dispatch_resumable_noting(input, out, &Cell::new(0))
+}
+
+/// The body of `dispatchResumableAt0`, noting the token of a stashed overflow
+/// in `stashed` (see `stash_overflow_noting`).
+fn dispatch_resumable_noting(input: &[u8], out: &mut [u8], stashed: &Cell<u64>) -> Option<jint> {
     if let Some(code) = undersized_out_code(out.len()) {
         // Zero the handle area like the error-wire path does
         // (`write_error_to_out`): a caller reads an overflow handle from
@@ -664,7 +710,7 @@ fn dispatch_resumable(input: &[u8], out: &mut [u8]) -> Option<jint> {
             .unwrap_or_else(|_| vespera_inprocess::resumable_from_wire(out, panic_wire()));
         match written {
             ResumableDirectWrite::Complete(n) => direct_complete_code(n),
-            ResumableDirectWrite::Overflow(pending) => stash_overflow(out, pending),
+            ResumableDirectWrite::Overflow(pending) => stash_overflow_noting(out, pending, stashed),
         }
     })
 }
@@ -715,6 +761,16 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'loc
             fetch_into(token, &mut *out)
         }));
         fetch_panicked = fetched.is_err();
+        if fetch_panicked {
+            // The panic may have come after the fetch put the entry back (a
+            // response still larger than `out`).  The caller is answered with
+            // the panic wire as a complete response and never redeems the
+            // token again, so release the entry now instead of at its TTL.
+            // A no-op when the entry is gone (checked out when it panicked).
+            if let Ok(token) = u64::try_from(token) {
+                discard_orphan(&Cell::new(token));
+            }
+        }
         code = fetched.unwrap_or_else(|_| write_complete_wire(out, &panic_wire()));
     });
     // A panic outside the fetch guard, or a panic wire that did not fit.

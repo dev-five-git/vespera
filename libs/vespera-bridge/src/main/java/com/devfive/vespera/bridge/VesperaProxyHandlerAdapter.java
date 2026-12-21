@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.BeanFactoryUtils;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.context.ApplicationContext;
@@ -58,6 +59,9 @@ import java.util.List;
  *       {@code @ModelAttribute} methods (the handler-method adapter would run
  *       them before the proxy; {@code @InitBinder} methods only run when an
  *       argument is bound, which never happens for the proxy);</li>
+ *   <li>no other {@link HandlerAdapter} bean supports the proxy's handler
+ *       method (one that does may be the adapter that serves the proxy
+ *       today, and this one would take its place);</li>
  *   <li>every {@link RequestMappingHandlerAdapter} bean is exactly that
  *       class (a subclass may wrap the invocation: tenant context, auditing)
  *       and resolves the proxy's two parameters with Spring's own servlet
@@ -121,6 +125,27 @@ public final class VesperaProxyHandlerAdapter
         List<RequestMappingHandlerAdapter> all = adapters.orderedStream().toList();
         if (all.isEmpty()) {
             return "no RequestMappingHandlerAdapter";
+        }
+        // Any other adapter that takes handler methods (an auditing or tenant
+        // adapter that delegates to the handler-method one) may be the one
+        // DispatcherServlet picks for the proxy today; this adapter (order 0)
+        // would silently take its place for proxied requests only.
+        HandlerMethod proxyHandler = new HandlerMethod(candidate, proxyMethod);
+        for (HandlerAdapter other : BeanFactoryUtils.beansOfTypeIncludingAncestors(
+                context, HandlerAdapter.class, true, false).values()) {
+            if (other == this || other instanceof RequestMappingHandlerAdapter) {
+                continue; // the handler-method adapters are checked one by one below
+            }
+            boolean takesTheProxy;
+            try {
+                takesTheProxy = other.supports(proxyHandler);
+            } catch (RuntimeException unknown) {
+                takesTheProxy = true;
+            }
+            if (takesTheProxy) {
+                return "HandlerAdapter " + other + " (" + other.getClass().getName()
+                        + ") also supports the proxy's handler method";
+            }
         }
         for (RequestMappingHandlerAdapter adapter : all) {
             if (adapter.getClass() != RequestMappingHandlerAdapter.class) {

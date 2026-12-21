@@ -80,6 +80,27 @@ class OpenApiJsonTest {
         assertThrows(IllegalArgumentException.class, () -> OpenApiJson.writeUtf8(new Object()));
     }
 
+    /**
+     * One large string value (an embedded example) must not make the writer
+     * reserve its worst case of six bytes per char: the buffer grows with what
+     * is written.
+     */
+    @Test
+    void aLargeStringValueDoesNotReserveSixTimesItsLength() {
+        String big = "x".repeat(6_000_000);
+        com.sun.management.ThreadMXBean threads =
+                (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long id = Thread.currentThread().getId();
+        OpenApiJson.writeUtf8(big);
+        long before = threads.getThreadAllocatedBytes(id);
+        byte[] out = OpenApiJson.writeUtf8(big);
+        long allocated = threads.getThreadAllocatedBytes(id) - before;
+        assertEquals(big.length() + 2, out.length);
+        // Doubling to 8 MiB (about 16.7 MB in all) plus the exact copy: under 4x.
+        // Reserving 6 bytes per char took a 36 MB buffer: 7x.
+        org.junit.jupiter.api.Assertions.assertTrue(allocated < 5L * big.length(), "allocated " + allocated + " bytes for " + big.length());
+    }
+
     @Test
     void malformedUtf8IsRejectedNotReplaced() {
         assertEquals("caf\u00e9 \uD83D\uDE00", OpenApiJson.parse(

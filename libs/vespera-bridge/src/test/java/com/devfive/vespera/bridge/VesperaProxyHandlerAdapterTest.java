@@ -328,6 +328,59 @@ class VesperaProxyHandlerAdapterTest {
         assertTrue(SEEN.contains("audited proxy"), SEEN.toString());
     }
 
+    /** A HandlerAdapter of the application's own (not a handler-method adapter subclass) that takes handler methods. */
+    static final class DelegatingHandlerAdapter
+            implements org.springframework.web.servlet.HandlerAdapter, org.springframework.core.Ordered {
+        private final org.springframework.beans.factory.ObjectProvider<RequestMappingHandlerAdapter> delegate;
+
+        DelegatingHandlerAdapter(org.springframework.beans.factory.ObjectProvider<RequestMappingHandlerAdapter> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean supports(Object handler) {
+            return handler instanceof org.springframework.web.method.HandlerMethod;
+        }
+
+        @Override
+        public org.springframework.web.servlet.ModelAndView handle(jakarta.servlet.http.HttpServletRequest request,
+                jakarta.servlet.http.HttpServletResponse response, Object handler) throws Exception {
+            SEEN.add("delegating adapter");
+            return delegate.getObject().handle(request, response, handler);
+        }
+
+        /** Spring Framework 6.x {@code HandlerAdapter#getLastModified} (removed in 7). */
+        public long getLastModified(jakarta.servlet.http.HttpServletRequest request, Object handler) {
+            return -1;
+        }
+
+        @Override
+        public int getOrder() {
+            return 10; // after the fast adapter (0), before the handler-method adapter
+        }
+    }
+
+    /**
+     * The application's own adapter serves handler methods today (it comes
+     * before the handler-method adapter): the shortcut must not take the
+     * proxy away from it.
+     */
+    @Test
+    void disabledByAnotherHandlerAdapterThatSupportsHandlerMethodsWhichThenStillRuns() throws Exception {
+        GenericWebApplicationContext context = context(true, new SmartDispatchModeResolver(),
+                ErrorAdvice.class, c -> c.registerBean("delegatingAdapter", DelegatingHandlerAdapter.class,
+                        () -> new DelegatingHandlerAdapter(c.getBeanProvider(RequestMappingHandlerAdapter.class))));
+        VesperaProxyHandlerAdapter adapter = context.getBean(VesperaProxyHandlerAdapter.class);
+        assertFalse(adapter.enabled());
+        String refusal = adapter.refusal(context.getBean(VesperaProxyController.class));
+        assertTrue(refusal.contains("also supports the proxy's handler method")
+                && refusal.contains("DelegatingHandlerAdapter"), refusal);
+        MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).build();
+        SEEN.clear();
+        assertEquals(503, mvc.perform(get("/health")).andReturn().getResponse().getStatus());
+        assertTrue(SEEN.contains("delegating adapter"), SEEN.toString());
+    }
+
     @Test
     void disabledWhenTheProxyArgumentsAreNotResolvedBySpringsOwnResolvers() {
         GenericWebApplicationContext context = context(true);

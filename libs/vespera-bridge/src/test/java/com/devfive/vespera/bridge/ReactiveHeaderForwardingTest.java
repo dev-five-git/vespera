@@ -169,6 +169,33 @@ class ReactiveHeaderForwardingTest {
         applyThenDiscard(response);
     }
 
+    /**
+     * The buffered path applies the header the same way (no "resettable"
+     * flag): a proxy error written after it — a {@code beforeCommit} action
+     * that fails leaves the response uncommitted — must not lose a filter's
+     * header only because Rust set one of the same name.
+     */
+    @Test
+    void aBufferedHeaderOnAFilterSetNameIsDiscardedExactlyToo() {
+        for (CorsHandling cors : CorsHandling.values()) {
+            MockServerHttpResponse response = new MockServerHttpResponse();
+            response.getHeaders().add("Cache-Control", "no-cache");
+            response.getHeaders().add("Cache-Control", "max-age=600"); // the very value Rust sends
+            response.getHeaders().add("Access-Control-Allow-Origin", "https://spring");
+            ReactiveProxyResponse out = new ReactiveProxyResponse(response, "X-Request-Id", "rid-1", cors);
+            out.applyDefaultRequestId();
+            Map<String, List<String>> before = snapshot(response.getHeaders());
+            byte[] rust = responseWire(200,
+                    "{\"cache-control\":\"max-age=600\",\"access-control-allow-origin\":\"https://rust\","
+                            + "\"x-upstream\":\"rust\"}", "");
+            out.applyWireHeader(rust, 4, rust.length - 4);
+            assertEquals(cors == CorsHandling.RUST ? "https://rust" : "https://spring",
+                    response.getHeaders().getFirst("Access-Control-Allow-Origin"), cors.name());
+            out.discardRustOutput();
+            assertEquals(before, snapshot(response.getHeaders()), cors + ": restored exactly");
+        }
+    }
+
     @Test
     void aNullValuedFilterHeaderOnARustNameStillCountsAsACollision() {
         MockServerHttpResponse response = new MockServerHttpResponse();

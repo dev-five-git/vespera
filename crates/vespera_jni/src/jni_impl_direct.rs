@@ -480,6 +480,10 @@ fn address_region(addr: jlong, len: jint) -> Option<(*mut u8, usize)> {
 ///    the thread is blocked in this call; distinct allocations never overlap,
 ///    and [`dispatch_regions`] checks overlap anyway (SEC-1).
 /// 5. **Writability.**  `allocateDirect` buffers are writable.
+///
+/// `after_panic` runs when the outer guard caught a panic, before the
+/// `RuntimeException` is thrown: the caller releases whatever the dispatch
+/// left behind for a reply that will now never be read (it must not unwind).
 fn run_address_symbol(
     mut unowned_env: EnvUnowned<'_>,
     in_addr: jlong,
@@ -487,6 +491,7 @@ fn run_address_symbol(
     out_addr: jlong,
     out_cap: jint,
     dispatch: impl FnOnce(&[u8], &mut [u8]) -> Option<jint>,
+    after_panic: impl FnOnce(),
 ) -> jint {
     let Some((out_ptr, out_len)) = address_region(out_addr, out_cap) else {
         let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
@@ -513,6 +518,9 @@ fn run_address_symbol(
     }));
     guarded.unwrap_or_else(|payload| {
         discard_panic_payload(payload);
+        // The dispatch may have stashed its response before the panic: with
+        // the handle zeroed below nobody could ever redeem or discard it.
+        after_panic();
         // No wire could be written: report it the way `fetchAt0` does (an
         // exception, not `Integer.MIN_VALUE` alone, which reads as "larger
         // than 2 GiB").  The handle area is zeroed first so a caller that

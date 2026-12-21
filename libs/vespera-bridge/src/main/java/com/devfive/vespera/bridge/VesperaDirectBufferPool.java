@@ -281,6 +281,8 @@ final class VesperaDirectBufferPool {
 
     /** {@code state}'s pooled pair, allocated at the floors when absent. */
     private static ByteBuffer[] directPool(BridgeThreadState state) {
+        // Before the first read of the pool's entries (BridgeThreadState.gate).
+        state.lease();
         ByteBuffer[] pool = state.pool;
         if (pool == null) {
             ByteBuffer request = state.directAllocator.apply(DIRECT_REQUEST_FLOOR);
@@ -751,6 +753,12 @@ final class VesperaDirectBufferPool {
             DirectDispatcher dispatcher,
             DirectStash.Ops stash,
             boolean keepStash) {
+        // A caller that kept the pool array across dispatches (the seams) did
+        // not come through directPool: take the buffers here too (a no-op when
+        // this thread already holds them).
+        state.lease();
+        boolean outermost = !state.dispatching;
+        state.dispatching = true;
         boolean recorded = false;
         try {
             // A previous proxy dispatch left this buffer limited to its response.
@@ -775,6 +783,26 @@ final class VesperaDirectBufferPool {
             if (!recorded) {
                 recordDirectPoolUse(state, pool, reqLen, 0);
             }
+            if (outermost) {
+                state.dispatching = false;
+                handOver(state, pool);
+            }
+        }
+    }
+
+    /**
+     * The pooled dispatch is over: while a buffer is above its floor, hand the
+     * pair to {@link DirectIdleSweep} until this thread's next dispatch, so a
+     * thread that stops dispatching does not keep it for good. At the floors
+     * (the common case) this is two capacity reads and one flag read.
+     */
+    private static void handOver(BridgeThreadState state, ByteBuffer[] pool) {
+        if (pool[0].capacity() > DIRECT_REQUEST_FLOOR || pool[1].capacity() > DIRECT_RESPONSE_FLOOR) {
+            if (DirectIdleSweep.ENABLED) {
+                state.park();
+            }
+        } else if (state.watched()) {
+            state.unwatch();
         }
     }
 

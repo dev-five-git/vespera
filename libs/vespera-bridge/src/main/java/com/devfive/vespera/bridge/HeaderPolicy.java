@@ -152,7 +152,7 @@ final class HeaderPolicy {
 
         /**
          * Arrays a response adopted come back at the end of its request
-         * ({@code count} entries used): cleared and kept for the next request,
+         * (whatever it recorded in them): cleared and kept for the next request,
          * unless this accumulator already has arrays again or they grew large.
          */
         void takeBack(String[] returnedNames, String[] returnedValues, int used) {
@@ -160,9 +160,13 @@ final class HeaderPolicy {
                     || returnedNames.length != returnedValues.length) {
                 return;
             }
-            int n = Math.min(used, returnedNames.length);
-            java.util.Arrays.fill(returnedNames, 0, n, null);
-            java.util.Arrays.fill(returnedValues, 0, n, null);
+            // The whole arrays (at most 64 slots), not only the `used` entries
+            // the response recorded: a header that was replayed but not
+            // recorded (hop-by-hop, a claimed request-id echo, a dropped CORS
+            // copy) leaves its name and value in a slot past them, and those
+            // strings must not stay on the thread after the request.
+            java.util.Arrays.fill(returnedNames, null);
+            java.util.Arrays.fill(returnedValues, null);
             names = returnedNames;
             values = returnedValues;
         }

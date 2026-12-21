@@ -161,9 +161,10 @@ final class VesperaNativeConfig {
          * Whether a value was configured explicitly: a programmatic value is
          * pending, the native side already confirmed applying one (a
          * {@code configure*} call after {@link VesperaBridge#init(String)}),
-         * or the system property holds a value {@link #longProperty} accepts.
-         * A malformed or blank property is ignored (with its WARN), so it does
-         * not count as configured.
+         * or the system property holds a value {@link #longProperty} accepts
+         * that is not {@linkplain #isUnset unset}. A malformed or blank
+         * property is ignored (with its WARN) and an unset one leaves the
+         * native default in place, so neither counts as configured.
          */
         boolean explicitlyConfigured() {
             return pending != null || applied != Long.MIN_VALUE || propertyParses();
@@ -180,8 +181,10 @@ final class VesperaNativeConfig {
                 return false;
             }
             try {
-                parseIntegerProperty(raw.trim());
-                return true;
+                // An unset value (-1, or 0 for a runtime knob) is handed to
+                // the native side, which leaves its own default in place:
+                // nothing was configured.
+                return !isUnset(parseIntegerProperty(raw.trim()));
             } catch (NumberFormatException malformed) {
                 return false;
             }
@@ -310,6 +313,46 @@ final class VesperaNativeConfig {
      * registered from {@code JNI_OnLoad}); a no-op otherwise.
      */
     static native boolean startRuntime0();
+
+    /** The native default of {@link #MAX_BUFFERED_RESPONSE_BYTES} ({@code vespera_inprocess}): 256 MiB. */
+    static final long DEFAULT_MAX_BUFFERED_RESPONSE_BYTES = 256L * 1024 * 1024;
+
+    /**
+     * The response-body cap the native buffered paths enforce, as far as the
+     * Java side can tell ({@code 0} = unlimited): the value the native side
+     * confirmed, else the pending programmatic one or the system property,
+     * else the {@code VESPERA_MAX_BUFFERED_RESPONSE_BYTES} variable, else the
+     * native default. For Java-side collectors of a streamed response (the
+     * client's {@code InputStream}-body send), which the native cap does not
+     * cover.
+     */
+    static long bufferedResponseCap() {
+        return bufferedResponseCap(System::getenv);
+    }
+
+    static long bufferedResponseCap(java.util.function.UnaryOperator<String> env) {
+        Knob knob = MAX_BUFFERED_RESPONSE_BYTES;
+        long applied = knob.applied;
+        if (applied != Long.MIN_VALUE) {
+            return applied;
+        }
+        long resolved = knob.resolve();
+        if (!knob.isUnset(resolved)) {
+            return knob.clamped(resolved);
+        }
+        try {
+            String raw = env.apply("VESPERA_MAX_BUFFERED_RESPONSE_BYTES");
+            if (raw != null) {
+                long value = Long.parseLong(raw.trim());
+                if (value >= 0) {
+                    return value;
+                }
+            }
+        } catch (NumberFormatException | SecurityException ignoredLikeTheNativeSide) {
+            // Falls through to the default, as the native side does.
+        }
+        return DEFAULT_MAX_BUFFERED_RESPONSE_BYTES;
+    }
 
     private static final Knob[] ALL = {
         RUNTIME_WORKER_THREADS,

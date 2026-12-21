@@ -108,6 +108,11 @@ internal object NativeJars {
                 val libFileP = ext.crateName.zip(ext.libName.orElse("")) { crate, lib ->
                     NativePlatform.mapLibraryName(os, NativePlatform.libraryStem(crate, lib.ifEmpty { null }))
                 }
+                // The check below depends on the expected file name: without
+                // this input a changed crateName / libName would leave the task
+                // up to date and keep a jar that lacks the library the
+                // application now looks for.
+                inputs.property("expectedLibrary", libFileP.orElse(""))
                 doFirst(Action<Task> { requireLibrary(platform, dirP.orNull, libFileP.orNull) })
             })
             aggregate.configure(Action<Task> { dependsOn(jar) })

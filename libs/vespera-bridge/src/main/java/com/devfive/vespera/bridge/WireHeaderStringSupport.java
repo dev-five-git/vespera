@@ -307,6 +307,39 @@ final class WireHeaderStringSupport {
         return true;
     }
 
+    /** Slots of a pooled reader's learned-key table (a power of two). */
+    static final int LEARNED_KEY_SLOTS = 32;
+    /** Longest key a reader learns. */
+    static final int LEARNED_KEY_MAX = 64;
+
+    /**
+     * The String of the plain-ASCII key at {@code buf[start, start + len)}: the
+     * one {@code table} holds when it is that very key, else a new String,
+     * remembered there. For the keys {@link #canonicalKey} does not know (an
+     * application's own response header names), which repeat with every
+     * response: a per-thread reader then allocates each name once instead of
+     * once per response. Direct-mapped and bounded: a colliding key replaces
+     * the older one, and a key longer than {@link #LEARNED_KEY_MAX} is never
+     * kept.
+     */
+    static String learnedKey(String[] table, byte[] buf, int start, int len) {
+        if (len == 0 || len > LEARNED_KEY_MAX) {
+            return readAsciiString(buf, start, len);
+        }
+        int hash = len;
+        for (int i = 0; i < len; i++) {
+            hash = 31 * hash + buf[start + i];
+        }
+        int slot = (hash ^ hash >>> 16) & (LEARNED_KEY_SLOTS - 1);
+        String known = table[slot];
+        if (known != null && known.length() == len && regionEquals(buf, start, known)) {
+            return known;
+        }
+        String fresh = readAsciiString(buf, start, len);
+        table[slot] = fresh;
+        return fresh;
+    }
+
     /**
      * A scratch of at least {@code required} (at most
      * {@link #DIRECT_STRING_SCRATCH_MAX}) bytes for copying one direct-buffer

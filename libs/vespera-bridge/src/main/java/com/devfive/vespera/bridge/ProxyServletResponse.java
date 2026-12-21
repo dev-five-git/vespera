@@ -70,6 +70,12 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      * {@link ProxyOutputStream}).
      */
     boolean rawResponse;
+    /**
+     * The container may compress responses ({@link #rawResponse} only): a
+     * direct body larger than the response buffer takes the scratch copy
+     * (see {@link ProxyOutputStream#tryWriteBuffer}).
+     */
+    boolean containerMayCompress;
     private ProxyOutputStream stream;
     /** A write / flush failed ({@link #rawResponse} only): the response is unusable. */
     private boolean ioFailed;

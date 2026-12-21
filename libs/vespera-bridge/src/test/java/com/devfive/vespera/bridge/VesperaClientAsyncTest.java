@@ -62,10 +62,14 @@ class VesperaClientAsyncTest {
             out.thenRun(() -> continuationThread.set(Thread.currentThread() == completer ? 1 : 2));
             // The native completion: the handler ran and answered 201.
             pending.async.complete(wire(201, "created"));
-            assertTrue(out.isDone(), "decoded inline: the pool rejected the task");
-            assertEquals(201, out.get().status());
+            assertEquals(201, out.get(5, TimeUnit.SECONDS).status());
             assertEquals("created", out.get().bodyString());
-            assertEquals(1, continuationThread.get(), "dependents ran on the completing thread");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (continuationThread.get() == 0 && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertEquals(2, continuationThread.get(),
+                    "decoded on the default executor: dependents stay off the completing (Rust worker) thread");
 
             // The response already there when sendAsync is called: same rule.
             Recording ready = new Recording();
@@ -197,6 +201,33 @@ class VesperaClientAsyncTest {
             assertEquals(List.of(77L), t.cancelledTokens, how + " must reach cancel0 once");
             assertTrue(t.last.isCancelled(), how);
         }
+
+        // A value from outside hides the native result just the same: the
+        // handler must not keep its in-flight slot (completeOnTimeout on a hung one).
+        for (String how : List.of("complete", "completeOnTimeout", "obtrudeValue")) {
+            NativeShaped t = new NativeShaped();
+            VesperaResponse fallback = VesperaRequest.decode(wire(200, "fallback"));
+            CompletableFuture<VesperaResponse> out = new VesperaClient(t, null).get("/slow").sendAsync();
+            switch (how) {
+                case "complete" -> assertTrue(out.complete(fallback));
+                case "completeOnTimeout" -> assertSame(fallback,
+                        out.completeOnTimeout(fallback, 1, TimeUnit.MILLISECONDS).join());
+                default -> out.obtrudeValue(fallback);
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (t.cancelledTokens.isEmpty() && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertEquals(List.of(77L), t.cancelledTokens, how + " must reach cancel0 once");
+            assertSame(fallback, out.join(), how);
+        }
+        // The decoded native response is not "from outside": no cancel.
+        NativeShaped answered = new NativeShaped();
+        CompletableFuture<VesperaResponse> normal = new VesperaClient(answered, null).get("/n").sendAsync();
+        answered.last.complete(wire(200, "ok"));
+        assertEquals("ok", normal.join().bodyString());
+        assertFalse(normal.complete(null));
+        assertTrue(answered.cancelledTokens.isEmpty());
 
         // The native future failing on its own (it never does natively): the bare cause, not a wrapper.
         NativeShaped failing = new NativeShaped();
