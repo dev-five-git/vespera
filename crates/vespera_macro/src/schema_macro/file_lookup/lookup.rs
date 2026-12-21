@@ -146,7 +146,23 @@ fn call_site_line() -> usize {
 /// The module a macro invoked on `line` of `file` resolves names in: the
 /// file's module plus the inline `mod`s enclosing that line.
 fn call_site_module_of(layout: &CrateLayout, file: &Path, line: usize) -> Vec<String> {
-    let mut module = layout.module_path_of(file);
+    use crate::schema_macro::file_cache::{Tracked, TrackedMemo};
+    type Key = (CrateLayout, std::path::PathBuf);
+    thread_local! {
+        static FILE_MODULES: std::cell::RefCell<TrackedMemo<Key, Vec<String>>> =
+            std::cell::RefCell::new(TrackedMemo::new());
+    }
+    // Every derive of a file sits on its own line: the file's module is kept
+    // per file (`Tracked`: the files the lookup read, confirmed once per
+    // epoch), only the inline chain is read per line.
+    let key: Key = (layout.clone(), file.to_path_buf());
+    let cached = FILE_MODULES.with(|memo| memo.borrow_mut().get(&key));
+    let mut module = cached.unwrap_or_else(|| {
+        let entry = Tracked::compute(|| layout.module_path_of(file));
+        let module = entry.peek().clone();
+        FILE_MODULES.with(|memo| memo.borrow_mut().insert(key, entry));
+        module
+    });
     module.extend(crate::schema_macro::module_scope::inline_chain_at(
         file, line,
     ));
@@ -748,33 +764,32 @@ pub fn call_site_module() -> Option<Vec<String>> {
 
 /// [`call_site_module`] of a macro invoked on `line` of `file`.
 fn call_site_module_at(file: std::path::PathBuf, line: usize) -> Option<Vec<String>> {
-    use crate::schema_macro::file_cache::{Tracked, current_epoch};
-    type Memo = Option<(
-        (u64, std::path::PathBuf, usize),
-        Tracked<Option<Vec<String>>>,
-    )>;
+    use crate::schema_macro::file_cache::{Tracked, TrackedMemo};
+    type Key = (Option<CrateLayout>, std::path::PathBuf, usize);
     thread_local! {
-        static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
+        static MEMO: std::cell::RefCell<TrackedMemo<Key, Option<Vec<String>>>> =
+            std::cell::RefCell::new(TrackedMemo::new());
     }
     // One macro invocation asks many times (every field type and serde path
-    // of a `schema_type!`); its answer cannot change within the invocation,
-    // whose crate layout is fixed (`crate_layout` is memoised per epoch). A
-    // hit reports the files the answer read to an enclosing tracked
-    // computation, as the computation itself did (`Tracked::get`).
-    let key = (current_epoch(), file, line);
-    let hit = MEMO.with(|memo| match memo.borrow_mut().as_mut() {
-        Some((memo_key, module)) if *memo_key == key => module.get(),
-        _ => None,
-    });
-    if let Some(module) = hit {
+    // of a `schema_type!`), and every derive of a file asks again. The answer
+    // depends on the crate layout (part of the key) and on the files it read
+    // (`Tracked`, confirmed once per epoch). A hit reports those files to an
+    // enclosing tracked computation, as the computation itself did.
+    let key: Key = (
+        crate::schema_macro::crate_layout::crate_layout(),
+        file,
+        line,
+    );
+    if let Some(module) = MEMO.with(|memo| memo.borrow_mut().get(&key)) {
         return module;
     }
     let module = Tracked::compute(|| {
-        crate::schema_macro::crate_layout::crate_layout()
-            .map(|layout| call_site_module_of(&layout, &key.1, line))
+        key.0
+            .as_ref()
+            .map(|layout| call_site_module_of(layout, &key.1, line))
     });
     let found = module.peek().clone();
-    MEMO.with(|memo| *memo.borrow_mut() = Some((key, module)));
+    MEMO.with(|memo| memo.borrow_mut().insert(key, module));
     found
 }
 

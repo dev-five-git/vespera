@@ -570,7 +570,7 @@ type Position = (usize, usize);
 /// `schema_type!` inside `mod tests`). Ranges are compared by position, so
 /// an item sharing a line with a gated one is not gated by it.
 #[derive(Default)]
-struct GatedItems {
+pub struct GatedItems {
     items: HashSet<(String, Position)>,
     ranges: Vec<(Position, Position)>,
 }
@@ -601,25 +601,27 @@ fn end_of(span: proc_macro2::Span) -> Position {
 /// file is unchanged (`file_cache::derived`): `vespera!` asks for every
 /// schema file on every invocation, route-cache hits included.
 fn gated_items(file: &Path) -> std::rc::Rc<GatedItems> {
-    file_cache::derived(file, |content| {
-        let mut gated = GatedItems::default();
-        // `contains("test")`, not a `cfg` filter: a `#[test]` fn gates its
-        // body without any `cfg`.
-        if content.contains("test") {
-            // Only fallback spans carry real line numbers (see `cron_impl`);
-            // nothing parsed here leaves the closure. The BOM is dropped first:
-            // rustc's columns (the schema identity) do not count it.
-            file_cache::with_fallback_parse(crate::cron_impl::without_bom(content), |ast| {
-                let mut collector = GatedCollector {
-                    gated: false,
-                    out: &mut gated,
-                };
-                syn::visit::Visit::visit_file(&mut collector, ast);
-            });
-        }
+    // `contains("test")`, not a `cfg` filter: a `#[test]` fn gates its body
+    // without any `cfg`. A file without the word gates nothing (no parse).
+    if !file_cache::get_file_content(file).is_some_and(|content| content.contains("test")) {
+        return std::rc::Rc::default();
+    }
+    file_cache::facet::<GatedItems>(file).unwrap_or_default()
+}
+
+impl GatedItems {
+    /// The [`GatedItems`] of a file parsed with the fallback forced (only
+    /// fallback spans carry real line numbers, see `cron_impl`; `syn` drops a
+    /// BOM before it counts columns, as rustc does for the schema identity).
+    pub fn of(ast: &syn::File) -> Self {
+        let mut gated = Self::default();
+        let mut collector = GatedCollector {
+            gated: false,
+            out: &mut gated,
+        };
+        syn::visit::Visit::visit_file(&mut collector, ast);
         gated
-    })
-    .unwrap_or_default()
+    }
 }
 
 /// Walks a file carrying "inside a test-only scope" through every nested

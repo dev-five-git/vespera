@@ -191,6 +191,58 @@ pub fn retained() -> (usize, usize) {
 /// test-scope and cron module-tree walks canonicalize the same files once
 /// per schema / route / module).
 pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
+    let canonical = canonicalize_memo(path);
+    CANONICAL_LOG.with(|log| {
+        if let Some(log) = log.borrow_mut().as_mut() {
+            log.push((path.to_path_buf(), canonical.clone()));
+        }
+    });
+    canonical
+}
+
+/// Every answer [`canonicalize_cached`] gave, while [`with_canonical_log`]
+/// runs (`None` otherwise: nothing is kept).
+type CanonicalLog = Vec<(PathBuf, Option<PathBuf>)>;
+
+thread_local! {
+    static CANONICAL_LOG: RefCell<Option<CanonicalLog>> = const { RefCell::new(None) };
+}
+
+/// Restores the log of an enclosing [`with_canonical_log`] (also while
+/// unwinding, so a panic never leaves a log collecting for good).
+struct LogFrame {
+    outer: Option<CanonicalLog>,
+}
+
+impl Drop for LogFrame {
+    fn drop(&mut self) {
+        let outer = self.outer.take();
+        CANONICAL_LOG.with(|log| *log.borrow_mut() = outer);
+    }
+}
+
+/// Run `compute`, returning with its value every path it canonicalized
+/// through [`canonicalize_cached`] and the answer it got, in call order: a
+/// result kept across processes depends on them as on the files it read. An
+/// enclosing log sees them too.
+pub fn with_canonical_log<T>(compute: impl FnOnce() -> T) -> (T, CanonicalLog) {
+    let outer = CANONICAL_LOG.with(|log| log.borrow_mut().replace(Vec::new()));
+    let frame = LogFrame { outer };
+    let value = compute();
+    let mine = CANONICAL_LOG
+        .with(|log| log.borrow_mut().take())
+        .unwrap_or_default();
+    drop(frame);
+    CANONICAL_LOG.with(|log| {
+        if let Some(outer) = log.borrow_mut().as_mut() {
+            outer.extend(mine.iter().cloned());
+        }
+    });
+    (value, mine)
+}
+
+/// [`canonicalize_cached`] without the log.
+fn canonicalize_memo(path: &Path) -> Option<PathBuf> {
     type Memo = (u64, HashMap<PathBuf, Option<PathBuf>>);
     thread_local! {
         static MEMO: RefCell<Memo> = RefCell::new((u64::MAX, HashMap::new()));
@@ -494,5 +546,30 @@ mod tests {
         super::super::bump_epoch();
         assert_eq!(derived(&path, read_other).unwrap().0, 13);
         assert_eq!(derived_computes() - before, 2);
+    }
+
+    /// A canonical log sees what its computation canonicalized, an enclosing
+    /// log sees it too, and a panic restores the enclosing log.
+    #[test]
+    fn canonical_logs_nest_and_survive_panics() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let here = temp.path().to_path_buf();
+        let gone = here.join("gone");
+        let (((), inner), outer) = with_canonical_log(|| {
+            let inner = with_canonical_log(|| {
+                canonicalize_cached(&here);
+            });
+            canonicalize_cached(&gone);
+            inner
+        });
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].0, here);
+        assert!(inner[0].1.is_some());
+        assert_eq!(outer.len(), 2, "the enclosing log saw both");
+        assert_eq!(outer[1], (gone.clone(), None));
+
+        let caught = std::panic::catch_unwind(|| with_canonical_log::<()>(|| panic!("boom")));
+        assert!(caught.is_err());
+        CANONICAL_LOG.with(|log| assert!(log.borrow().is_none(), "no log left collecting"));
     }
 }

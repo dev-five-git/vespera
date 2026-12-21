@@ -212,9 +212,9 @@ fn name_starts_at(content: &str, at: LineColumn, fn_name: &str) -> bool {
 /// numbers; tokens parsed from a string through the compiler bridge all
 /// carry the call-site span).  Only `String`s and lines are kept, so no
 /// fallback token is ever mixed with compiler tokens and the index is reused
-/// across invocations while the file is unchanged (`file_cache::derived`).
+/// across invocations while the file is unchanged (`file_cache::facet`).
 #[derive(Debug, Default)]
-struct FnIndex {
+pub struct FnIndex {
     /// Module-level functions (the file's items and its inline modules',
     /// depth-first): unraw name, name position, inline-module path.
     module_fns: Vec<(String, LineColumn, String)>,
@@ -257,29 +257,25 @@ pub fn cron_inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) 
     })
 }
 
-/// The cached [`FnIndex`] of a file: `None` when it does not parse.
-struct CachedFnIndex(Option<Rc<FnIndex>>);
-
-/// `file`'s [`FnIndex`]; `None` when it cannot be read or parsed.
+/// `file`'s [`FnIndex`] (one of its `file_cache::facet`s; `syn::parse_file`
+/// drops a BOM before it counts columns); `None` when it cannot be read or
+/// parsed.
 fn fn_index(file: &std::path::Path) -> Option<Rc<FnIndex>> {
-    use crate::schema_macro::file_cache;
-    let cached = file_cache::derived(file, |content| {
-        CachedFnIndex(
-            file_cache::with_fallback_parse(without_bom(content), build_fn_index).map(Rc::new),
-        )
-    })?;
-    cached.0.clone()
+    crate::schema_macro::file_cache::facet::<FnIndex>(file)
 }
 
-fn build_fn_index(ast: &syn::File) -> FnIndex {
-    let mut module_fns = Vec::new();
-    collect_module_fns(&ast.items, "", &mut module_fns);
-    let mut macro_idents = Vec::new();
-    collect_macro_idents(&ast.items, "", &mut macro_idents);
-    FnIndex {
-        module_fns,
-        macro_idents,
-        nested: nested_fns(&mut ast.items.iter()),
+impl FnIndex {
+    /// The [`FnIndex`] of a file parsed with the fallback forced.
+    pub fn of(ast: &syn::File) -> Self {
+        let mut module_fns = Vec::new();
+        collect_module_fns(&ast.items, "", &mut module_fns);
+        let mut macro_idents = Vec::new();
+        collect_macro_idents(&ast.items, "", &mut macro_idents);
+        Self {
+            module_fns,
+            macro_idents,
+            nested: nested_fns(&mut ast.items.iter()),
+        }
     }
 }
 

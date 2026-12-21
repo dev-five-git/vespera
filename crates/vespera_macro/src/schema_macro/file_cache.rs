@@ -83,22 +83,31 @@ mod lookups;
 #[cfg(test)]
 pub use derived::derived_computes;
 pub use derived::derived_cutoff;
-pub use derived::{ForceHold, canonicalize_cached, derived, force_fallback, with_fallback_parse};
+pub use derived::{
+    ForceHold, canonicalize_cached, derived, force_fallback, with_canonical_log,
+    with_fallback_parse,
+};
+/// Line-accurate per-file data, all from one fallback parse.
+mod facets;
 /// Process-global profiling counters (`VESPERA_PROFILE=1`).
 pub mod profile;
 /// A file parse that skips the bodies of top-level functions.
 mod shallow;
 /// The file data a parallel worker inherits from its caller.
 pub mod share;
+/// Tracked values shared by every thread of the process.
+mod shared;
 /// Bounded memory: stale path-keyed entries are dropped periodically.
 mod sweep;
 /// Results read off several files, reused while none of them changed.
 mod tracked;
+pub use facets::facet;
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,
 };
-pub use tracked::{Tracked, TrackedMemo};
+pub use shared::Shared;
+pub use tracked::{PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
 
 /// Combined per-file fingerprint: modification time **and** byte length,
 /// both read from a single `fs::metadata` call.
@@ -114,6 +123,26 @@ pub use tracked::{Tracked, TrackedMemo};
 pub struct FileFingerprint {
     mtime: SystemTime,
     len: u64,
+}
+
+impl FileFingerprint {
+    /// The fingerprint as plain numbers, for a record kept on disk: the mtime
+    /// since the Unix epoch (seconds, nanoseconds) and the length. `None` for
+    /// an mtime before the epoch.
+    pub fn to_parts(self) -> Option<(u64, u32, u64)> {
+        let since = self.mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((since.as_secs(), since.subsec_nanos(), self.len))
+    }
+
+    /// The fingerprint [`Self::to_parts`] gave `parts` for; `None` for parts
+    /// it never gives (a corrupt record).
+    pub fn from_parts((secs, nanos, len): (u64, u32, u64)) -> Option<Self> {
+        let since = (nanos < 1_000_000_000).then(|| std::time::Duration::new(secs, nanos))?;
+        Some(Self {
+            mtime: std::time::UNIX_EPOCH.checked_add(since)?,
+            len,
+        })
+    }
 }
 
 /// Cached directory walk for a single `src_dir`.

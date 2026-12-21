@@ -191,6 +191,12 @@ pub fn undecided_cfg(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// The feature set `#[cfg]`s are evaluated with (`None`: unknown, outside
+/// rustc), for caches whose values depend on it.
+pub fn feature_set() -> Option<Vec<String>> {
+    memoized_features().into_owned()
+}
+
 /// [`enabled_features`], computed once per process (the compiler's command
 /// line cannot change); a per-thread test override of the arguments is read
 /// afresh.

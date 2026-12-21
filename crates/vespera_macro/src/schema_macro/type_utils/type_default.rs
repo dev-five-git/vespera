@@ -4,9 +4,8 @@
 
 use syn::Type;
 
-use super::{
-    first_generic_type_arg, is_prelude_name, is_primitive_or_known_type, last_path_segment,
-};
+use super::{is_prelude_name, is_primitive_or_known_type};
+use crate::schema_macro::module_scope::SegmentArgs;
 
 /// Names whose default below is the value of an ecosystem type (SeaORM /
 /// chrono / rust_decimal / uuid), which a crate may also define itself.
@@ -33,13 +32,13 @@ fn resolved_path(
     segments: &[String],
     source_module: &[String],
     written: &syn::PathSegment,
-) -> Option<(Vec<String>, syn::PathSegment)> {
+) -> Option<(Vec<String>, SegmentArgs)> {
     use crate::schema_macro::module_scope::{Resolved, resolve_name};
     let mut path = match resolve_name(segments, source_module) {
         Resolved::Path(path) => path,
         Resolved::Unknown => return None,
     };
-    let mut segment = written.clone();
+    let mut segment = SegmentArgs::of(written);
     // A crate-internal re-export (`pub use rust_decimal::Decimal;` in
     // `crate::types`, reached through `use crate::types::Decimal;`) names the
     // external root one module further in, and a module-local `type` alias
@@ -80,32 +79,16 @@ fn reexport_target(path: &[String]) -> Option<Vec<String>> {
 /// The path a module-local `type Alias = a::b::Target;` names, the target
 /// resolved in the module the alias is written in. A target the module scope
 /// cannot name (an external crate's path such as `uuid::Uuid`) is kept as
-/// written. The second element is the target's last segment, generic
-/// arguments included.
-fn alias_target(path: &[String]) -> Option<(Vec<String>, syn::PathSegment)> {
-    use crate::schema_macro::module_scope::{Resolved, module_items, resolve_name};
+/// written. The second element is what the target's last segment's generic
+/// arguments say. The alias is read off the module's cached scope
+/// (`module_scope::type_alias`), not a parse of its file.
+fn alias_target(path: &[String]) -> Option<(Vec<String>, SegmentArgs)> {
+    use crate::schema_macro::module_scope::{Resolved, resolve_name, type_alias};
     let (name, module) = path.split_last()?;
-    let (target, segment) = module_items(module)?.iter().find_map(|item| match item {
-        syn::Item::Type(alias)
-            if alias.ident == name.as_str()
-                && !crate::schema_macro::cfg_eval::compiled_out(&alias.attrs) =>
-        {
-            let syn::Type::Path(target) = alias.ty.as_ref() else {
-                return None;
-            };
-            let names = target
-                .path
-                .segments
-                .iter()
-                .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-                .collect::<Vec<String>>();
-            Some((names, target.path.segments.last()?.clone()))
-        }
-        _ => None,
-    })?;
-    match resolve_name(&target, module) {
-        Resolved::Path(next) => Some((next, segment)),
-        Resolved::Unknown => Some((target, segment)),
+    let target = type_alias(module, name)?;
+    match resolve_name(&target.segments, module) {
+        Resolved::Path(next) => Some((next, target.last)),
+        Resolved::Unknown => Some((target.segments, target.last)),
     }
 }
 
@@ -181,7 +164,7 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
                     (path.last().cloned().unwrap_or(written), resolved)
                 }
                 Some(_) if ECOSYSTEM_DEFAULT_NAMES.contains(&written.as_str()) => return None,
-                _ => (written, segment.clone()),
+                _ => (written, SegmentArgs::of(segment)),
             };
             match name.as_str() {
                 "String" => Some(serde_json::Value::String(String::new())),
@@ -210,11 +193,7 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
                 "DateTimeWithTimeZone" => Some(serde_json::Value::String(
                     "1970-01-01T00:00:00+00:00".to_string(),
                 )),
-                "DateTime" => match first_generic_type_arg(&resolved)
-                    .and_then(last_path_segment)
-                    .map(|zone| zone.ident.to_string())
-                    .as_deref()
-                {
+                "DateTime" => match resolved.zone.as_deref() {
                     Some("Utc") => Some(serde_json::Value::String(
                         "1970-01-01T00:00:00Z".to_string(),
                     )),
@@ -222,7 +201,7 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
                         "1970-01-01T00:00:00+00:00".to_string(),
                     )),
                     // The bare name is SeaORM's `NaiveDateTime` alias.
-                    None if resolved.arguments.is_none() => {
+                    None if !resolved.has_arguments => {
                         Some(serde_json::Value::String("1970-01-01T00:00:00".to_string()))
                     }
                     _ => None,
