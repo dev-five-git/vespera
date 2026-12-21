@@ -14,6 +14,7 @@
   macro_expand_crate vs N.
 
   -Extended measures the varied handler shapes of gen-stress-app.ps1 -Extended.
+  -Rich forwards to gen-stress-app.ps1 (serde / generics / flatten / tagged-enum heavy schemas).
 
   Example: ./scripts/measure-stress.ps1 -Sizes 10,100,500 -Runs 3
 #>
@@ -24,7 +25,8 @@ param(
   [switch]$MacroStats,
   [switch]$Control,
   [string]$Keep = "",
-  [switch]$Extended
+  [switch]$Extended,
+  [switch]$Rich
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -80,11 +82,19 @@ function Get-Pass([string]$text, [string]$pass) {
 # Where vespera! keeps its route cache for the stress crate: VESPERA_TARGET_DIR
 # when set (a relative value is resolved against the crate's workspace root,
 # the crate itself — it declares its own [workspace]), else $targetDir.
-function VesperaCacheDir($crateDir) {
+#
+# Without VESPERA_TARGET_DIR the macro takes the target dir from rustc's
+# `--out-dir` only when that is absolute; otherwise it falls back to the
+# crate's workspace root (the stress crate itself) + `target`. Every
+# candidate is returned, so a "clean" run never reads a stale cache (before
+# this, runs after the warm-up could hit `<stress crate>\target\vespera`).
+function VesperaCacheDirs($crateDir) {
   $v = $env:VESPERA_TARGET_DIR
-  if ([string]::IsNullOrEmpty($v)) { return Join-Path $targetDir "vespera" }
+  if ([string]::IsNullOrEmpty($v)) {
+    return @((Join-Path $targetDir "vespera"), (Join-Path $crateDir "target\vespera"))
+  }
   if (-not [System.IO.Path]::IsPathRooted($v)) { $v = Join-Path $crateDir $v }
-  return Join-Path $v "vespera"
+  return @(Join-Path $v "vespera")
 }
 
 # `cargo clean` prints warnings on stderr. Under "Stop" each native stderr line
@@ -113,16 +123,15 @@ function Median($xs) {
 
 $rows = @()
 foreach ($n in $Sizes) {
-  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep -Extended:$Extended
+  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep -Extended:$Extended -Rich:$Rich
   $manifest = Join-Path $dir "Cargo.toml"
   Remove-Item "$dir\openapi.json" -ErrorAction SilentlyContinue
   # warm: build deps + one pass so only the stress crate is measured
   [void](Invoke-Measured $manifest @("-Z", "time-passes"))
   $wall = @(); $exp = @(); $peak = @(); $rss = @()
   for ($r = 0; $r -lt $Runs; $r++) {
-    # The route cache lives under the build's target dir (rustc's --out-dir),
-    # i.e. $targetDir\vespera, or under VESPERA_TARGET_DIR when that is set.
-    Remove-Item (VesperaCacheDir $dir) -Recurse -Force -ErrorAction SilentlyContinue
+    # Every place the route cache may live (see VesperaCacheDirs).
+    Remove-Item (VesperaCacheDirs $dir) -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-CargoClean $manifest
     $m = Invoke-Measured $manifest @("-Z", "time-passes")
     $pass = Get-Pass $m.Err "macro_expand_crate"

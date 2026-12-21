@@ -42,3 +42,48 @@ fn name_value_route_argument_is_rejected_at_expansion() {
     // `RouteArgs` expects a method or option identifier where `=` stands.
     assert!(error.contains("expected identifier"), "{error}");
 }
+
+/// The split head parse (`item_error::parse_route_fn`) agrees with the full
+/// parse of the whole item: the same head when both succeed, the same error
+/// (message and span) for a bodyless fn, tokens after the body, a broken head
+/// or a body that is not a `{ .. }` group.
+#[rstest]
+#[case::plain(quote!(#[doc = "x"] pub async fn list(a: u8) -> Json<Vec<u8>> where u8: Copy { body(); }))]
+#[case::braced_generic_argument(quote!(pub async fn f() -> Foo<{ 1 + 1 }> { Foo }))]
+#[case::bodyless(quote!(pub async fn list();))]
+#[case::trailing_token(quote!(pub async fn list() {} extra))]
+#[case::broken_head(quote!(pub async fn broken(a: u8 b: u8) {}))]
+#[case::paren_body(quote!(pub async fn list() (body)))]
+#[case::empty(quote!())]
+fn split_head_parse_matches_full_parse(#[case] item: TokenStream) {
+    let split = item_error::parse_route_fn(&item);
+    let full = syn::parse2::<RouteFnHead>(item);
+    assert_eq!(split.is_ok(), full.is_ok());
+    match (split, full) {
+        (Ok(split), Ok(full)) => {
+            let (split_attrs, full_attrs) = (&split.attrs, &full.attrs);
+            assert_eq!(
+                quote!(#(#split_attrs)*).to_string(),
+                quote!(#(#full_attrs)*).to_string()
+            );
+            let (split_vis, full_vis) = (&split.vis, &full.vis);
+            assert_eq!(
+                quote!(#split_vis).to_string(),
+                quote!(#full_vis).to_string()
+            );
+            let (split_sig, full_sig) = (&split.sig, &full.sig);
+            assert_eq!(
+                quote!(#split_sig).to_string(),
+                quote!(#full_sig).to_string()
+            );
+        }
+        (split, full) => {
+            let (split, full) = (split.err().unwrap(), full.err().unwrap());
+            assert_eq!(split.to_string(), full.to_string());
+            assert_eq!(
+                format!("{:?}", split.span().start()),
+                format!("{:?}", full.span().start())
+            );
+        }
+    }
+}

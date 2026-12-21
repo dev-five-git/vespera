@@ -643,38 +643,48 @@ impl NullAdmission {
     /// one rejecting member rejects, otherwise any unknown member makes it
     /// unknown, and an empty set admits.
     fn all(items: impl IntoIterator<Item = Self>) -> Self {
-        let items: Vec<Self> = items.into_iter().collect();
-        if items.contains(&Self::Rejects) {
-            Self::Rejects
-        } else if items.contains(&Self::Unknown) {
-            Self::Unknown
-        } else {
-            Self::Admits
+        // One pass, no buffer: a rejecting member decides, an unknown one
+        // only while no member rejects.
+        let mut verdict = Self::Admits;
+        for item in items {
+            match item {
+                Self::Rejects => return Self::Rejects,
+                Self::Unknown => verdict = Self::Unknown,
+                Self::Admits => {}
+            }
         }
+        verdict
     }
 
     /// Some member must admit (`anyOf`): one proven admit admits, all
     /// rejecting rejects (an empty set rejects), otherwise unknown.
     fn any(items: impl IntoIterator<Item = Self>) -> Self {
-        let items: Vec<Self> = items.into_iter().collect();
-        if items.contains(&Self::Admits) {
-            Self::Admits
-        } else if items.iter().all(|item| *item == Self::Rejects) {
-            Self::Rejects
-        } else {
-            Self::Unknown
+        let mut verdict = Self::Rejects;
+        for item in items {
+            match item {
+                Self::Admits => return Self::Admits,
+                Self::Unknown => verdict = Self::Unknown,
+                Self::Rejects => {}
+            }
         }
+        verdict
     }
 
     /// Exactly one member must admit (`oneOf`).  Two proven admits reject
     /// (the count is at least two whatever the unknown members do); with an
     /// unknown member and fewer than two admits the outcome is unknown.
     fn one_of(items: impl IntoIterator<Item = Self>) -> Self {
-        let items: Vec<Self> = items.into_iter().collect();
-        let admits = items.iter().filter(|item| **item == Self::Admits).count();
+        let (mut admits, mut unknown) = (0_usize, false);
+        for item in items {
+            match item {
+                Self::Admits => admits += 1,
+                Self::Unknown => unknown = true,
+                Self::Rejects => {}
+            }
+        }
         if admits >= 2 {
             Self::Rejects
-        } else if items.contains(&Self::Unknown) {
+        } else if unknown {
             Self::Unknown
         } else if admits == 1 {
             Self::Admits

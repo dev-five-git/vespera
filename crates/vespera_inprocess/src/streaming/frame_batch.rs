@@ -9,12 +9,12 @@ use axum::body::Body;
 use bytes::Bytes;
 use http_body::Body as _;
 
+type NextFrame = Option<Result<http_body::Frame<Bytes>, axum::Error>>;
+
 /// Poll `body` for its next frame exactly once, without waiting: `Pending`
 /// means the body has nothing ready right now (its waker is registered, so a
 /// following `body.frame().await` resumes normally).
-pub(super) fn poll_frame_now(
-    body: &mut Body,
-) -> impl Future<Output = Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>>> + '_ {
+pub(super) fn poll_frame_now(body: &mut Body) -> impl Future<Output = Poll<NextFrame>> + '_ {
     std::future::poll_fn(move |cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx)))
 }
 
@@ -32,6 +32,13 @@ pub(super) fn poll_frame_now(
 /// copying it would only add a full memcpy of the body.  A large frame is
 /// therefore held (and delivered) as-is, with whatever was batched before
 /// it delivered first, so ordering is unchanged.
+///
+/// Retained memory: the merge buffer keeps its capacity between batches
+/// (refilled by the next burst without reallocating) but is released when
+/// the body goes idle ([`FrameBatch::idle`]) with more than
+/// [`RETAIN_MAX`] reserved, so a long-lived stream (SSE) does not hold one
+/// burst's chunk-sized buffer (256 KiB by default, up to 8 MiB) for its
+/// whole life.
 pub(super) struct FrameBatch {
     held: Option<Bytes>,
     merged: Vec<u8>,
@@ -48,6 +55,9 @@ pub(super) struct FrameBatch {
 /// `OutputStream.write` upcall into a servlet stream) pays a fixed cost per
 /// call that merging saves, which is why frames below 16 KiB still merge.
 pub(super) const MERGE_MAX: usize = 16 * 1024;
+
+/// Merge-buffer capacity kept across an idle wait; more is released.
+pub(super) const RETAIN_MAX: usize = 64 * 1024;
 
 impl FrameBatch {
     pub(super) const fn new(cap: usize) -> Self {
@@ -78,6 +88,11 @@ impl FrameBatch {
             self.held = Some(data);
         } else {
             if let Some(held) = self.held.take() {
+                // A merge starts: reserve room for a few more small frames at
+                // once (both frames are below `MERGE_MAX`, and the batch never
+                // exceeds `cap`) instead of doubling up from two frames.
+                self.merged
+                    .reserve(MERGE_MAX.min(self.cap).max(held.len() + data.len()));
                 self.merged.extend_from_slice(&held);
             }
             self.merged.extend_from_slice(&data);
@@ -99,5 +114,63 @@ impl FrameBatch {
         let flow = on_chunk(&self.merged);
         self.merged.clear();
         flow
+    }
+
+    /// The body is about to wait (the batch was just delivered): release a
+    /// merge buffer above [`RETAIN_MAX`] instead of holding it while idle.
+    pub(super) fn idle(&mut self) {
+        if self.merged.capacity() > RETAIN_MAX {
+            self.merged = Vec::new();
+        }
+    }
+
+    /// Reserved merge-buffer bytes (tests).
+    #[cfg(test)]
+    pub(super) fn retained(&self) -> usize {
+        self.merged.capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink() -> impl FnMut(&[u8]) -> ControlFlow<()> {
+        |_| ControlFlow::Continue(())
+    }
+
+    /// The first merge reserves `MERGE_MAX` (capped at the batch cap) at
+    /// once; a burst grown past `RETAIN_MAX` is released when the body goes
+    /// idle, a smaller buffer is kept for the next burst.
+    #[test]
+    fn merge_buffer_is_reserved_once_and_released_when_idle() {
+        let mut batch = FrameBatch::new(1024 * 1024);
+        let mut on_chunk = sink();
+        let frame = Bytes::from(vec![b'x'; 1024]);
+        let _ = batch.push(frame.clone(), &mut on_chunk);
+        assert_eq!(batch.retained(), 0, "one frame is held, not copied");
+        let _ = batch.push(frame.clone(), &mut on_chunk);
+        assert_eq!(batch.retained(), MERGE_MAX, "first merge reserves at once");
+        let _ = batch.deliver(&mut on_chunk);
+        batch.idle();
+        assert_eq!(batch.retained(), MERGE_MAX, "a small buffer is kept");
+
+        for _ in 0..200 {
+            let _ = batch.push(frame.clone(), &mut on_chunk);
+        }
+        assert!(batch.retained() > RETAIN_MAX);
+        let _ = batch.deliver(&mut on_chunk);
+        batch.idle();
+        assert_eq!(batch.retained(), 0, "a burst-sized buffer is released");
+    }
+
+    /// A batch cap below `MERGE_MAX` bounds the first reservation.
+    #[test]
+    fn first_merge_reservation_is_capped_by_the_batch_cap() {
+        let mut batch = FrameBatch::new(4096);
+        let mut on_chunk = sink();
+        let _ = batch.push(Bytes::from_static(b"ab"), &mut on_chunk);
+        let _ = batch.push(Bytes::from_static(b"cd"), &mut on_chunk);
+        assert_eq!(batch.retained(), 4096);
     }
 }

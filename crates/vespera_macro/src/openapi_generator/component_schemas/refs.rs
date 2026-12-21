@@ -1,0 +1,327 @@
+//! The component `$ref`s of the built document, read off the typed model.
+//!
+//! The rules are the JSON walk's ([`collect_component_refs`] over the
+//! serialized value): a `$ref` string of an object counts unless it sits under
+//! literal data ([`LITERAL_DATA_KEYS`]), and the keys of a name map
+//! ([`NAME_MAP_KEYS`]) are never checked. Walking the model instead of a
+//! serialized copy of it visits exactly the places a serialized `$ref` can come
+//! from:
+//!
+//! - a [`Schema`]: its `ref_path` (written as `$ref`, or inside the
+//!   `anyOf` of a nullable reference), every nested [`SchemaRef`] (`items`,
+//!   `prefixItems`, `properties`, `additionalProperties`, `propertyNames`,
+//!   `allOf` / `anyOf` / `oneOf` / `not`, `$defs`) and a discriminator
+//!   `mapping` entry literally named `$ref`; `default` / `example(s)` /
+//!   `enum` are literal data, and its other keywords are scalars;
+//! - a [`Reference`](vespera_core::schema::Reference): its `$ref`;
+//! - the path objects: parameter / header / media type schemas, `content`,
+//!   `encoding` and `headers` maps, and the `x-*` extensions and response
+//!   `links` (plain JSON, walked by the JSON rules). `security` and `servers`
+//!   hold no object a `$ref` string could sit in, and `callbacks` (rare) is
+//!   serialized and walked as JSON.
+//!
+//! A value whose serialization fails (a non-finite numeric constraint, a
+//! nullable `$ref` with a sibling `type` / `anyOf`) contributes nothing, as
+//! the JSON walk's `to_value(..).unwrap_or_default()` did.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use vespera_core::{
+    route::{Header, MediaType, Operation, Parameter, PathItem, RequestBody, Response},
+    schema::{AdditionalProperties, Schema, SchemaRef, schema_name_of_ref},
+};
+
+/// Keys whose value is literal data (an example or a default value), not a
+/// schema: a `$ref` inside one is not a reference.
+pub(super) const LITERAL_DATA_KEYS: [&str; 6] =
+    ["example", "examples", "default", "const", "enum", "value"];
+
+/// Keys whose value maps names (property, status, media type, ...) to schemas
+/// or OpenAPI objects: the keys inside are names, never keywords, so a
+/// property literally named `example` still counts.
+const NAME_MAP_KEYS: [&str; 10] = [
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "$defs",
+    "definitions",
+    "responses",
+    "callbacks",
+    "content",
+    "headers",
+    "encoding",
+];
+
+/// Component names of every `$ref` inside `value`, skipping literal data (the
+/// JSON walk the typed one replaces, kept for the differential tests).
+#[cfg(test)]
+pub(super) fn collect_component_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+    collect_refs_in(value, false, out);
+}
+
+/// [`collect_component_refs`] for `value`; `names` marks a name map (see
+/// [`NAME_MAP_KEYS`]) whose keys are not checked.
+fn collect_refs_in(value: &serde_json::Value, names: bool, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) if names => {
+            for child in map.values() {
+                collect_refs_in(child, false, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            object_entries(map.iter().map(|(key, child)| (key.as_str(), child)), out);
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                collect_refs_in(child, false, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The entries of one keyword object (not a name map), by the JSON rules.
+fn object_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a serde_json::Value)>,
+    out: &mut Vec<String>,
+) {
+    for (key, child) in entries {
+        if LITERAL_DATA_KEYS.contains(&key) {
+            continue;
+        }
+        if key == "$ref"
+            && let Some(name) = child.as_str().and_then(schema_name_of_ref)
+        {
+            out.push(name);
+        }
+        collect_refs_in(child, NAME_MAP_KEYS.contains(&key), out);
+    }
+}
+
+/// Every component reachable from `pending` (its `$ref`s, transitively).
+pub(super) fn reach(
+    schemas: &BTreeMap<String, Schema>,
+    mut pending: Vec<String>,
+) -> BTreeSet<String> {
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if let Some(schema) = schemas.get(&name)
+            && reached.insert(name)
+        {
+            let start = pending.len();
+            if !schema_refs(schema, &mut pending) {
+                pending.truncate(start);
+            }
+        }
+    }
+    reached
+}
+
+/// The component `$ref`s of `paths`, split by side.
+pub(super) struct PathRefs {
+    /// Request parameters and bodies (see [`path_item_refs`]).
+    pub(super) request: Vec<String>,
+    /// Everything else (responses, callbacks, ...).
+    pub(super) other: Vec<String>,
+}
+
+pub(super) fn path_refs(paths: &BTreeMap<String, PathItem>) -> PathRefs {
+    let mut refs = PathRefs {
+        request: Vec::new(),
+        other: Vec::new(),
+    };
+    for item in paths.values() {
+        let (request, other) = (refs.request.len(), refs.other.len());
+        if !path_item_refs(item, &mut refs) {
+            refs.request.truncate(request);
+            refs.other.truncate(other);
+        }
+    }
+    refs
+}
+
+/// The `$ref`s of one path item, split into [`PathRefs`]: the request side is
+/// the path-level `parameters`, and each operation's `parameters` and
+/// `requestBody`. Only operation-level keys count: a response schema with a
+/// property named `parameters` or `requestBody` is not a request. The other
+/// path-level fields (`summary`, `servers`, `$ref`, extensions) are not walked.
+/// `false` when the item does not serialize.
+fn path_item_refs(item: &PathItem, refs: &mut PathRefs) -> bool {
+    let mut ok = parameters_refs(item.parameters.as_deref(), &mut refs.request);
+    for operation in [
+        &item.get,
+        &item.put,
+        &item.post,
+        &item.delete,
+        &item.options,
+        &item.head,
+        &item.patch,
+        &item.trace,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ok &= operation_refs(operation, refs);
+    }
+    ok
+}
+
+/// The `$ref`s of one operation (see [`path_item_refs`]).
+fn operation_refs(operation: &Operation, refs: &mut PathRefs) -> bool {
+    let mut ok = parameters_refs(operation.parameters.as_deref(), &mut refs.request);
+    if let Some(body) = &operation.request_body {
+        ok &= request_body_refs(body, &mut refs.request);
+    }
+    for response in operation.responses.values() {
+        ok &= response_refs(response, &mut refs.other);
+    }
+    if let Some(callbacks) = &operation.callbacks {
+        match serde_json::to_value(callbacks) {
+            Ok(value) => collect_refs_in(&value, true, &mut refs.other),
+            Err(_) => ok = false,
+        }
+    }
+    // An operation's own keys are walked as such (no literal-data or `$ref`
+    // check at that level), the flattened extensions included.
+    for (key, value) in &operation.extensions {
+        collect_refs_in(
+            value,
+            NAME_MAP_KEYS.contains(&key.as_str()),
+            &mut refs.other,
+        );
+    }
+    ok
+}
+
+fn parameters_refs(parameters: Option<&[Parameter]>, out: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    for parameter in parameters.unwrap_or_default() {
+        ok &= optional_schema_refs(parameter.schema.as_ref(), out);
+        ok &= content_refs(parameter.content.as_ref(), out);
+    }
+    ok
+}
+
+fn request_body_refs(body: &RequestBody, out: &mut Vec<String>) -> bool {
+    content_refs(Some(&body.content), out)
+}
+
+fn response_refs(response: &Response, out: &mut Vec<String>) -> bool {
+    let mut ok = headers_refs(response.headers.as_ref(), out);
+    ok &= content_refs(response.content.as_ref(), out);
+    if let Some(links) = &response.links {
+        object_entries(links.iter().map(|(key, value)| (key.as_str(), value)), out);
+    }
+    ok
+}
+
+fn headers_refs(headers: Option<&BTreeMap<String, Header>>, out: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    for header in headers.into_iter().flat_map(BTreeMap::values) {
+        ok &= optional_schema_refs(header.schema.as_ref(), out);
+        ok &= content_refs(header.content.as_ref(), out);
+    }
+    ok
+}
+
+fn content_refs(content: Option<&BTreeMap<String, MediaType>>, out: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    for media in content.into_iter().flat_map(BTreeMap::values) {
+        ok &= optional_schema_refs(media.schema.as_ref(), out);
+        for encoding in media.encoding.iter().flat_map(BTreeMap::values) {
+            ok &= headers_refs(encoding.headers.as_ref(), out);
+        }
+    }
+    ok
+}
+
+fn optional_schema_refs(schema: Option<&SchemaRef>, out: &mut Vec<String>) -> bool {
+    schema.is_none_or(|schema| schema_ref_refs(schema, out))
+}
+
+fn schema_ref_refs(schema: &SchemaRef, out: &mut Vec<String>) -> bool {
+    match schema {
+        SchemaRef::Ref(reference) => {
+            out.extend(schema_name_of_ref(&reference.ref_path));
+            true
+        }
+        SchemaRef::Inline(schema) => schema_refs(schema, out),
+    }
+}
+
+/// The `$ref`s of `schema` (see the module docs); `false` when it does not
+/// serialize.
+fn schema_refs(schema: &Schema, out: &mut Vec<String>) -> bool {
+    let nullable_ref = schema.nullable == Some(true) && schema.ref_path.is_some();
+    let finite = [
+        schema.minimum,
+        schema.maximum,
+        schema.exclusive_minimum,
+        schema.exclusive_maximum,
+        schema.multiple_of,
+    ]
+    .into_iter()
+    .flatten()
+    .all(f64::is_finite);
+    let mut ok =
+        finite && !(nullable_ref && (schema.any_of.is_some() || schema.schema_type.is_some()));
+    out.extend(schema.ref_path.as_deref().and_then(schema_name_of_ref));
+    let single = [&schema.items, &schema.property_names, &schema.not];
+    for member in single.into_iter().flatten() {
+        ok &= schema_ref_refs(member, out);
+    }
+    let lists = [
+        &schema.prefix_items,
+        &schema.all_of,
+        &schema.any_of,
+        &schema.one_of,
+    ];
+    for member in lists.into_iter().flatten().flatten() {
+        ok &= schema_ref_refs(member, out);
+    }
+    for member in schema.properties.iter().flat_map(BTreeMap::values) {
+        ok &= schema_ref_refs(member, out);
+    }
+    if let Some(AdditionalProperties::Schema(member)) = &schema.additional_properties {
+        ok &= schema_ref_refs(member, out);
+    }
+    if let Some(reference) = schema
+        .discriminator
+        .as_ref()
+        .and_then(|discriminator| discriminator.mapping.as_ref()?.get("$ref"))
+    {
+        out.extend(schema_name_of_ref(reference));
+    }
+    for definition in schema.defs.iter().flat_map(BTreeMap::values) {
+        ok &= schema_refs(definition, out);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests;
+
+/// The JSON walk this module replaces, over one serialized path item: the
+/// oracle of the differential tests (`tests_literal_refs`, `refs::tests`).
+#[cfg(test)]
+pub(super) fn json_path_item_refs(item: &serde_json::Value, refs: &mut PathRefs) {
+    const METHODS: [&str; 8] = [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace",
+    ];
+    for (key, child) in item.as_object().into_iter().flatten() {
+        if key == "parameters" {
+            collect_component_refs(child, &mut refs.request);
+        } else if METHODS.contains(&key.as_str())
+            && let Some(operation) = child.as_object()
+        {
+            for (op_key, op_child) in operation {
+                let out = if op_key == "parameters" || op_key == "requestBody" {
+                    &mut refs.request
+                } else {
+                    &mut refs.other
+                };
+                collect_refs_in(op_child, NAME_MAP_KEYS.contains(&op_key.as_str()), out);
+            }
+        }
+    }
+}

@@ -126,5 +126,11 @@ harness = false
 name = "extreme"
 harness = false
 
+# Shared-runtime host paths (JNI / C ABI shapes) and contended scaling.
+[[bench]]
+name = "hostpath"
+harness = false
+required-features = ["runtime"]
+
 [lints]
 workspace = true

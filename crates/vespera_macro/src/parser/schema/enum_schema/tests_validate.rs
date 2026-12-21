@@ -93,7 +93,7 @@ fn invisible_type_groups_are_classified_by_their_contents() {
         );
         ty
     };
-    let none = HashSet::new();
+    let none = |_: &str| false;
     assert!(is_unambiguous_non_object(
         &group(syn::parse_quote!(String)),
         &none
@@ -148,6 +148,28 @@ fn payload_names_rebound_by_the_source_file(
     .unwrap();
     let result = validate_enum_with_file(&enum_item, || file_shadows::shadowed_names(&file.items));
     assert_eq!(result.is_err(), is_error, "{file_src} / {payload}");
+}
+
+/// The source file is read only when a bare name the check can classify (a
+/// std sequence, wrapper or primitive) has to be told from a user type: a
+/// user payload, a qualified std path or an array never reads it.
+#[rstest]
+#[case::user_payload("Payload", false)]
+#[case::qualified_std("std::vec::Vec<u8>", false)]
+#[case::array("[u8; 4]", false)]
+#[case::bare_std("Vec<u8>", true)]
+#[case::bare_primitive("String", true)]
+fn source_file_is_read_only_for_bare_std_names(#[case] payload: &str, #[case] reads: bool) {
+    let enum_item: syn::ItemEnum = syn::parse_str(&format!(
+        r#"#[serde(tag = "type")] enum Event {{ Ping, Data({payload}) }}"#
+    ))
+    .unwrap();
+    let read = std::cell::Cell::new(false);
+    let _ = validate_enum_with_file(&enum_item, || {
+        read.set(true);
+        HashSet::new()
+    });
+    assert_eq!(read.get(), reads, "{payload}");
 }
 
 /// A variant only one direction skips is still validated: its payload reaches

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use super::module_scope::{cfg_predicates, path_arms, sibling_rs_file};
 use super::test_scope::same_spelling_key;
-use crate::{file_utils::file_to_segments, schema_macro::file_cache};
+use crate::file_utils::file_to_segments;
 
 /// One `mod` declaration on the way to a route file: the Rust name it is
 /// declared under and its own `#[cfg(..)]` predicates.
@@ -41,6 +41,31 @@ pub(super) struct ModuleTable {
 }
 
 impl ModuleTable {
+    /// The table of the route folder `folder_path`, kept while none of the
+    /// files its walk read changed (`file_cache::Tracked`, confirmed once per
+    /// epoch): a `vespera!` cache miss asks for it twice, for the route-cache
+    /// key and for the collection.
+    pub(super) fn shared(folder_path: &Path) -> std::rc::Rc<Self> {
+        type Memo =
+            HashMap<PathBuf, crate::schema_macro::file_cache::Tracked<std::rc::Rc<ModuleTable>>>;
+        thread_local! {
+            static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
+        }
+        if let Some(table) = MEMO.with(|memo| {
+            memo.borrow_mut()
+                .get_mut(folder_path)
+                .and_then(crate::schema_macro::file_cache::Tracked::get)
+        }) {
+            return table;
+        }
+        let entry = crate::schema_macro::file_cache::Tracked::compute(|| {
+            std::rc::Rc::new(Self::new(folder_path))
+        });
+        let table = std::rc::Rc::clone(entry.peek());
+        MEMO.with(|memo| memo.borrow_mut().insert(folder_path.to_path_buf(), entry));
+        table
+    }
+
     /// The table of the route folder `folder_path`.
     pub(super) fn new(folder_path: &Path) -> Self {
         let folder = fold_dots(folder_path);
@@ -181,8 +206,11 @@ impl Walk<'_> {
             return;
         }
         let dir = declarer.parent().unwrap_or(children_dir);
-        for module in declared_mods(declarer) {
-            self.module(dir, children_dir, &module);
+        // A file that does not exist declares none.
+        if let Some(facts) = super::file_facts::of(declarer) {
+            for module in &facts.declared {
+                self.module(dir, children_dir, module);
+            }
         }
         self.on_path.remove(&key);
     }
@@ -302,43 +330,21 @@ fn declared_cfg(chains: &[Vec<String>]) -> Vec<String> {
 /// One `mod` a declarer makes: the Rust name it is declared under, its
 /// `#[path]` literal (`None` without one), its `#[cfg(..)]` predicates and,
 /// for an inline `mod name { .. }` block, the `mod`s inside it.
+///
+/// A declarer's top-level `mod`s are read once per file version
+/// (`file_facts`, none when the file does not parse); its own inner
+/// `#![cfg(..)]` gates every `mod` it declares, as an outer `#[cfg(..)]` on
+/// each would, so `file_facts` adds those predicates to each.
 #[derive(Clone)]
-struct DeclaredMod {
+pub(super) struct DeclaredMod {
     name: String,
     path: Option<String>,
-    cfgs: Vec<String>,
+    pub(super) cfgs: Vec<String>,
     inline: Option<Vec<Self>>,
 }
 
-/// A declarer's top-level `mod`s (none when the file does not parse).
-#[derive(Clone, Default)]
-struct Declared(Vec<DeclaredMod>);
-
-/// The top-level `mod`s of `declarer`, read once per file version
-/// (`file_cache::derived`). A file that does not exist declares none.
-fn declared_mods(declarer: &Path) -> Vec<DeclaredMod> {
-    file_cache::derived(declarer, |content| {
-        Declared(
-            syn::parse_file(content)
-                .map(|file| {
-                    // The declarer's own inner `#![cfg(..)]` gates every `mod`
-                    // it declares, as an outer `#[cfg(..)]` on each would.
-                    let inner = cfg_predicates(&file.attrs);
-                    let mut mods = declared_items(&file.items);
-                    for module in &mut mods {
-                        module.cfgs.extend(inner.iter().cloned());
-                    }
-                    mods
-                })
-                .unwrap_or_default(),
-        )
-    })
-    .map(|declared| declared.0.clone())
-    .unwrap_or_default()
-}
-
 /// The `mod` items among `items`, each with the `mod`s of its inline block.
-fn declared_items(items: &[syn::Item]) -> Vec<DeclaredMod> {
+pub(super) fn declared_items(items: &[syn::Item]) -> Vec<DeclaredMod> {
     items
         .iter()
         .filter_map(|item| match item {

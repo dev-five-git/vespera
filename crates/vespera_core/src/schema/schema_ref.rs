@@ -515,6 +515,12 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 #[must_use]
 pub fn escape_schema_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
+    escape_schema_name_into(name, &mut out);
+    out
+}
+
+/// [`escape_schema_name`] appended to `out`.
+fn escape_schema_name_into(name: &str, out: &mut String) {
     for byte in name.bytes() {
         match byte {
             b'~' => out.push_str("~0"),
@@ -529,7 +535,6 @@ pub fn escape_schema_name(name: &str) -> String {
             }
         }
     }
-    out
 }
 
 /// Inverse of [`escape_schema_name`]: percent-decode, then undo the JSON
@@ -649,10 +654,10 @@ impl Reference {
     /// that exact name.
     #[must_use]
     pub fn schema(name: &str) -> Self {
-        let escaped = escape_schema_name(name);
-        let mut ref_path = String::with_capacity(SCHEMA_REF_PREFIX.len() + escaped.len());
+        // One buffer: the prefix, then the name escaped straight into it.
+        let mut ref_path = String::with_capacity(SCHEMA_REF_PREFIX.len() + name.len());
         ref_path.push_str(SCHEMA_REF_PREFIX);
-        ref_path.push_str(&escaped);
+        escape_schema_name_into(name, &mut ref_path);
         Self::new(ref_path)
     }
 }

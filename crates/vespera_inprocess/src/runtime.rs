@@ -17,10 +17,12 @@
 use std::{
     future::Future,
     ops::Deref,
+    pin::pin,
     sync::{
-        Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering, fence},
     },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -28,6 +30,8 @@ use std::{
 // model-check it.
 mod gate;
 use gate::LeaseGate;
+
+use crate::park::Parker;
 
 // The async-dispatch in-flight cap shared by JNI `dispatchAsync` and the C
 // ABI's `vespera_dispatch_async`, Tokio-free so loom can model-check it.
@@ -131,16 +135,40 @@ pub fn set_runtime_max_blocking_threads(threads: usize) -> bool {
 static RUNTIME: OnceLock<Option<SharedRuntime>> = OnceLock::new();
 
 /// Live `RuntimeLease`s (dispatches using the runtime) and the shut-down
-/// flag, in ONE atomic word: closed once by [`shutdown_runtime`], after which
-/// [`runtime`] returns `None` and [`runtime_unavailable_wire`] answers `503`.
-/// A dispatch either sees the flag or is counted by the drain — never neither
-/// (see [`LeaseGate`]; model-checked with loom).
+/// flag, striped per host thread: closed once by [`shutdown_runtime`], after
+/// which [`runtime`] returns `None` and [`runtime_unavailable_wire`] answers
+/// `503`.  A dispatch either sees the flag or is counted by the drain — never
+/// neither (see [`LeaseGate`]; model-checked with loom).
 #[cfg(not(all(test, vespera_loom)))]
 static GATE: LeaseGate = LeaseGate::new();
 /// loom atomics are not `const`-constructible; this build only runs the
 /// `loom_*` models, which never touch the static.
 #[cfg(all(test, vespera_loom))]
 static GATE: std::sync::LazyLock<LeaseGate> = std::sync::LazyLock::new(LeaseGate::new);
+
+/// Round-robin source of per-thread [`GATE`] stripes (one RMW per thread,
+/// on its first dispatch).
+static NEXT_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's [`GATE`] stripe, `usize::MAX` until its first dispatch.
+    static STRIPE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The calling thread's [`GATE`] stripe (assigned round-robin on first use;
+/// `with`: a `const` `Cell` has no destructor, so it is reachable for the
+/// whole life of the thread).
+fn thread_stripe() -> usize {
+    STRIPE.with(|cell| {
+        let stripe = cell.get();
+        if stripe != usize::MAX {
+            return stripe;
+        }
+        let stripe = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % gate::STRIPES;
+        cell.set(stripe);
+        stripe
+    })
+}
 
 const NO_SHUTDOWN_THREAD_MSG: &str =
     "vespera: could not start the shutdown thread; runtime left running";
@@ -187,6 +215,9 @@ fn report_build_failure(err: &std::io::Error) {
 #[must_use = "the lease marks the dispatch in flight only while it is alive"]
 pub struct RuntimeLease {
     handle: &'static tokio::runtime::Handle,
+    /// The [`GATE`] stripe this lease is counted on (released there even
+    /// when the lease is dropped on another thread).
+    stripe: usize,
 }
 
 impl RuntimeLease {
@@ -196,6 +227,58 @@ impl RuntimeLease {
     pub const fn handle(&self) -> &'static tokio::runtime::Handle {
         self.handle
     }
+
+    /// Drive `future` to completion on the calling (host) thread, inside the
+    /// shared runtime's context — the hot path of every synchronous host
+    /// dispatch ([`block_on_shared_runtime`]).  Shadows
+    /// [`Handle::block_on`](tokio::runtime::Handle::block_on) for callers that
+    /// hold a lease (`lease.block_on(fut)`).
+    ///
+    /// On a thread outside any Tokio context (a JNI / C caller thread) the
+    /// future is polled under [`Handle::enter`](tokio::runtime::Handle::enter)
+    /// and the thread parks on its own per-thread wake-up flag between polls.
+    /// That skips what `Handle::block_on` adds on every call: the lock of the
+    /// runtime's **process-wide** RNG-seed mutex (contended by every caller
+    /// thread at once) and the per-call parker / budget bookkeeping.  What
+    /// stays the same: spawned tasks, timers and I/O run on the shared
+    /// runtime's workers and wake this thread; `Handle::current()`,
+    /// `tokio::spawn` and `tokio::task::block_in_place` (which then simply
+    /// runs its closure) work inside the future.  What differs: the future is
+    /// polled without a cooperative-scheduling budget (like any future polled
+    /// outside a runtime), and Tokio's blocking APIs (`Handle::block_on`,
+    /// `blocking_recv`, …) are allowed inside it instead of panicking — the
+    /// thread is the host's, not a runtime worker.
+    ///
+    /// Called from inside a Tokio context (a runtime worker, another
+    /// `block_on`, a thread holding an `EnterGuard`) it is exactly
+    /// `Handle::block_on`: on a worker or inside `block_on` that panics
+    /// ("Cannot start a runtime from within a runtime"), which a host's FFI
+    /// guard turns into its `500` panic wire, as before.
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return self.handle.block_on(future);
+        }
+        // Like `Handle::block_on` (whose parker is a thread-local too), a
+        // dispatch from a thread-local destructor after this one was torn
+        // down panics; a host guard answers its panic wire.
+        let parker = PARKER.with(Arc::clone);
+        let waker = Waker::from(Arc::clone(&parker));
+        let mut cx = Context::from_waker(&waker);
+        let _context = self.handle.enter();
+        let mut future = pin!(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            parker.park();
+        }
+    }
+}
+
+thread_local! {
+    /// This host thread's wake-up flag for [`RuntimeLease::block_on`], built
+    /// on its first synchronous dispatch and reused by every later one.
+    static PARKER: Arc<Parker> = Arc::new(Parker::new());
 }
 
 impl Deref for RuntimeLease {
@@ -208,16 +291,16 @@ impl Deref for RuntimeLease {
 
 impl Drop for RuntimeLease {
     fn drop(&mut self) {
-        GATE.exit();
+        GATE.exit(self.stripe);
     }
 }
 
-/// Releases a counted claim that did not turn into a lease.
-struct Claim;
+/// Releases a counted claim (on its stripe) that did not turn into a lease.
+struct Claim(usize);
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        GATE.exit();
+        GATE.exit(self.0);
     }
 }
 
@@ -225,10 +308,8 @@ impl Drop for Claim {
 /// could not be built or has been shut down (see
 /// [`runtime_unavailable_wire`] for the matching wire response).
 pub fn runtime() -> Option<RuntimeLease> {
-    if !GATE.try_enter() {
-        return None;
-    }
-    let claim = Claim;
+    let stripe = GATE.try_enter(thread_stripe())?;
+    let claim = Claim(stripe);
     let mut built = false;
     let shared = RUNTIME.get_or_init(|| {
         built = true;
@@ -247,7 +328,7 @@ pub fn runtime() -> Option<RuntimeLease> {
         flush_hooks(handle);
     }
     std::mem::forget(claim);
-    Some(RuntimeLease { handle })
+    Some(RuntimeLease { handle, stripe })
 }
 
 /// Whether [`shutdown_runtime`] has been called.
@@ -287,11 +368,12 @@ pub fn runtime_unavailable_wire() -> Vec<u8> {
 /// from the calling (host) thread, holding a [`RuntimeLease`] for the
 /// duration.  `None` when the runtime is unavailable.
 ///
-/// The request future itself is polled on the calling thread inside
-/// `block_on`, but everything it spawns lives on the shared runtime: a
-/// detached `tokio::spawn` keeps making progress on the worker threads after
-/// the call returns, and runtime-bound resources (timers, I/O registrations,
-/// pooled connections) stay valid for later dispatches from ANY host thread.
+/// The request future itself is polled on the calling thread (see
+/// [`RuntimeLease::block_on`]), but everything it spawns lives on the shared
+/// runtime: a detached `tokio::spawn` keeps making progress on the worker
+/// threads after the call returns, and runtime-bound resources (timers, I/O
+/// registrations, pooled connections) stay valid for later dispatches from
+/// ANY host thread.
 ///
 /// Must not be called from inside the runtime (a Tokio worker thread): the
 /// resulting `block_on` panic must be caught by the caller's FFI guard.
@@ -299,7 +381,8 @@ pub fn block_on_shared_runtime<F>(future: F) -> Option<F::Output>
 where
     F: Future,
 {
-    runtime().map(|runtime| runtime.block_on(future))
+    let lease = runtime()?;
+    Some(lease.block_on(future))
 }
 
 /// Shut the shared runtime down: refuse new dispatches, wait up to
@@ -509,8 +592,8 @@ mod tests {
 
     #[test]
     fn drain_reports_timeout_while_a_claim_is_alive() {
-        GATE.force_enter();
-        let claim = Claim;
+        GATE.force_enter(0);
+        let claim = Claim(0);
         assert!(!drain_in_flight(Instant::now() + Duration::from_millis(5)));
         drop(claim);
         assert!(drain_in_flight(Instant::now()));

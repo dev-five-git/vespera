@@ -8,7 +8,8 @@ mod fallback;
 mod rename_case;
 
 pub use codec::{
-    extract_codec_module, extract_container_conversion, extract_field_codec, skips_none_on_output,
+    FieldCodec, extract_codec_module, extract_container_conversion, extract_field_codec,
+    skips_none_on_output,
 };
 pub use common::{
     EntityTarget, capitalize_first, entity_candidates, entity_schema_path, entity_target,

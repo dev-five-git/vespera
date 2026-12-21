@@ -65,29 +65,13 @@ pub type StoredApp = Router;
 #[cfg(feature = "tracing")]
 pub type StoredApp = crate::obs::TracedApp;
 
-/// The router to dispatch for a stored app (a cheap `Arc` clone).  A macro
-/// like `traced!`, so the variant compiled out of a build is not a function
-/// body coverage could count.
-#[cfg(not(feature = "tracing"))]
-macro_rules! dispatch_router {
-    ($stored:expr) => {
-        $stored.clone()
-    };
-}
-#[cfg(feature = "tracing")]
-macro_rules! dispatch_router {
-    ($stored:expr) => {
-        $stored.router()
-    };
-}
-
 /// Serializes the registration **write path** (`register_app*`) so a given
 /// app name's `factory` runs **at most once**, even under concurrent
 /// same-name registration: without it, two racing registrations both pass
 /// the `contains_key` pre-check and each invoke their `factory` (the loser's
 /// router is then discarded by the first-wins insert) — observable when a
 /// factory has side effects or is expensive.  Dispatch is unaffected: the
-/// read path ([`resolve_app_router`]) never touches this lock and stays
+/// read path ([`resolve_app`]) never touches this lock and stays
 /// fully lock-free.
 static REGISTER_LOCK: Mutex<()> = Mutex::new(());
 
@@ -344,18 +328,10 @@ pub fn resolve_app(header: &WireRequestHeader) -> Result<&'static StoredApp, Vec
     }
 }
 
-/// [`resolve_app`], handing out an owned [`Router`] (an `Arc` clone) — for
-/// callers that keep the router, such as bidirectional streaming.
-#[inline]
-pub fn resolve_app_router(header: &WireRequestHeader) -> Result<Router, Vec<u8>> {
-    let stored = resolve_app(header)?;
-    Ok(dispatch_router!(stored))
-}
-
 /// Call `$router` (a `&mut StoredApp`) with `$request`: the router itself,
-/// or (feature `tracing`) the one [`crate::obs::TracedApp::router`] picks —
+/// or (feature `tracing`) the one [`crate::obs::TracedApp::router_mut`] picks —
 /// an `Arc` clone, since that type exposes no `&mut` access to its routers.
-/// A macro like [`dispatch_router!`], so the variant compiled out of a build
+/// A macro like `traced!`, so the variant compiled out of a build
 /// is not a body coverage could count.
 #[cfg(not(feature = "tracing"))]
 macro_rules! call_stored {
@@ -366,7 +342,7 @@ macro_rules! call_stored {
 #[cfg(feature = "tracing")]
 macro_rules! call_stored {
     ($router:expr, $request:expr) => {
-        tower::Service::call(&mut $router.router(), $request)
+        tower::Service::call($router.router_mut(), $request)
     };
 }
 
