@@ -862,6 +862,11 @@ fn a_restamped_header_keeps_the_metadata() {
     assert_eq!(restamped.restamped(&scan).files, restamped.files, "kept as recorded");
     // A file that left the scan keeps its hash and loses its fingerprint.
     assert_eq!(restamped.restamped(&HashMap::new()).files[&name], (None, hash));
+    // Content mode drops a fingerprint that was trusted.
+    {
+        let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
+        assert_eq!(restamped.restamped(&scan).files[&name], (None, hash));
+    }
 
     read.text.rewrite(&path, &read.header, &read.header);
     assert!(std::fs::read_to_string(&path).unwrap().contains("[null,"), "unchanged: not written");

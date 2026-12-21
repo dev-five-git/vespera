@@ -234,8 +234,11 @@ pub fn process_vespera_macro(
         // Ensure openapi.json files exist and are up-to-date from cache
         ensure_openapi_files_from_cache(&processed.openapi_file_names, sidecars.pretty.as_deref())?;
         stage("ensure_openapi_files_from_cache");
-        if take_fallbacks() > 0 {
-            let pretty = sidecars.pretty.as_deref();
+        // A hit that had to read a file (its recorded fingerprint unknown or
+        // no longer its own, or an output not recorded as holding the spec)
+        // re-records what it can trust now: the next hit reads none of them.
+        let pretty = sidecars.pretty.as_deref();
+        if take_fallbacks() > 0 || pretty.is_some() {
             let restamped = restamped_header(&cache.header, &fingerprints, &tag, processed, pretty);
             cache.text.rewrite(&cache_path, &cache.header, &restamped);
             stage("restamp_cache");

@@ -56,11 +56,8 @@ fn workers_resolve_crate_paths_in_the_callers_layout() {
     assert!(definition.as_deref().is_some_and(|text| text.contains("from_tests")));
     assert!(sequential.iter().all(|seen| seen == &sequential[0]));
     assert_eq!(parallel.len(), sequential.len());
-    assert!(
-        parallel.iter().all(|seen| seen == &sequential[0]),
-        "a worker sees its caller's layout: {:?}",
-        parallel.iter().find(|seen| *seen != &sequential[0])
-    );
+    let other = parallel.iter().find(|seen| *seen != &sequential[0]);
+    assert!(other.is_none(), "a worker sees its caller's layout: {other:?}");
 }
 
 /// The caller keeps its own call site while the fallback is forced on its

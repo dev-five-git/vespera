@@ -8,6 +8,8 @@ use std::fs;
 use super::*;
 
 const SOURCE: &str = r#"
+pub struct NotAFn;
+
 #[route(get)]
 pub async fn list() -> String {
     #![cfg(not(test))]

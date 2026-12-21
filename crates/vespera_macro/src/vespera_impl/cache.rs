@@ -146,12 +146,14 @@ impl VesperaCache {
     /// it: each route file with the fingerprint that can be trusted now
     /// (its content hash is the recorded one, which the hit verified).
     pub(super) fn restamped(&self, scanned: &HashMap<String, u64>) -> Self {
+        // Under `VESPERA_CACHE_VERIFY=content` no fingerprint stays recorded.
+        let keep = !crate::trust::verify_content();
         let files = self
             .files
             .iter()
             .map(|(file, (recorded, hash))| {
                 let fingerprint = scanned.get(file).and_then(|scanned| {
-                    if *recorded == Some(*scanned) {
+                    if keep && *recorded == Some(*scanned) {
                         *recorded
                     } else {
                         super::stamps::recordable_as(Path::new(file), *scanned)

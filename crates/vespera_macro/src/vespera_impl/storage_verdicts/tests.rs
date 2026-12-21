@@ -97,6 +97,15 @@ fn the_record_is_reused_until_an_input_or_the_key_changes() {
     fs::write(&krate.users, "pub async fn list() { /* edited */ }\n").unwrap();
     assert_eq!(krate.verdicts(), computed, "an edited input: recomputed");
 
+    // A file the walk probed and found missing (`src/main.rs`) comes into
+    // being: the record no longer describes the crate.
+    krate.plant("value", 42.into());
+    let main = krate.folder.parent().unwrap().join("main.rs");
+    fs::write(&main, "").unwrap();
+    assert_ne!(krate.verdicts(), 42, "a created input: recomputed");
+    fs::remove_file(&main).unwrap();
+    krate.verdicts();
+
     krate.plant("value", 42.into());
     let mut other = krate.routes.clone();
     other.push(StoredRouteInfo {
