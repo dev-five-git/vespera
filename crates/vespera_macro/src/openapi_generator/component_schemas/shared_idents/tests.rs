@@ -122,7 +122,8 @@ fn shared_idents_are_the_ones_two_modules_declare() {
     let mut idents: Vec<&str> = shared.idents.iter().map(String::as_str).collect();
     idents.sort_unstable();
     assert_eq!(idents, ["Item", "Page"]);
-    assert!(shared.paths.contains("crate::b::Page") && shared.paths.contains("crate::Item"));
+    assert_eq!(shared.paths["crate::b::Page"], "RowPage");
+    assert_eq!(shared.paths["crate::Item"], "RootItem");
 
     let twins = [
         krate.schema("src/a.rs", "Page", "Page", "pub struct Page ;"),
@@ -148,7 +149,7 @@ fn shared_idents_are_the_ones_two_modules_declare() {
     Some("Vec < crate :: a :: Page < u8 > >")
 )]
 #[case::no_import("crate::none", "Page<Item>", None)]
-#[case::crate_root_declaration("crate::rooted", "Item", None)]
+#[case::crate_root_declaration("crate::rooted", "Vec<Item>", Some("Vec < RootItem >"))]
 #[case::already_qualified("crate::uses_b", "crate::a::Page<u8>", None)]
 #[case::leading_colon("crate::uses_b", "::Page", None)]
 #[case::qualified_self(
@@ -170,6 +171,24 @@ fn bare_shared_idents_are_named_through_the_module_scope(
         shared.qualify_type(ty, &module(module_path)).as_deref(),
         expected
     );
+}
+
+/// A crate-root declaration has no module-scoped key, so it is named by its
+/// schema name: only when that is an identifier, and not a shared one itself.
+#[rstest]
+#[case::not_an_identifier("Root.Item")]
+#[case::a_shared_ident_itself("Page")]
+fn a_crate_root_declaration_without_a_usable_name_stays_bare(#[case] name: &str) {
+    let krate = krate();
+    let mut structs = krate.structs(Vec::new());
+    structs[4] = krate.schema(
+        "src/lib.rs",
+        "Item",
+        name,
+        "pub struct Item { pub root : bool }",
+    );
+    let shared = SharedIdents::of(&structs);
+    assert_eq!(shared.qualify_type("Item", &module("crate::rooted")), None);
 }
 
 /// A signature is rewritten only when it names a shared ident; a type
@@ -287,10 +306,12 @@ fn key_material_follows_the_import() {
         "pub struct Holder { pub item : Item }",
     );
     let structs = krate.structs(vec![holder]);
+    let route = krate.temp.path().join("src/routes/two.rs");
     let material = |resolved: bool| {
         crate::schema_macro::file_cache::bump_epoch();
         let all: Vec<&StructMetadata> = structs.iter().collect();
-        crate::openapi_generator::shared_ident_key(&all, resolved)
+        let routes = [route.as_path()];
+        crate::openapi_generator::shared_ident_key(&all, resolved.then_some(&routes[..]))
     };
     let stored = material(false);
     let resolved = material(true);
@@ -304,7 +325,12 @@ fn key_material_follows_the_import() {
             .iter()
             .any(|item| item.contains("crate :: a :: Item"))
     );
-    assert!(stored.contains(&"crate::b::Page".to_string()));
+    assert!(stored.contains(&"crate::b::Page\u{0}RowPage".to_string()));
+    // A handler signature is resolved in its route file's module: how each
+    // shared name resolves there is part of the resolved material only.
+    let in_route = "crate::routes::two\u{0}Item\u{0}crate::b::Item".to_string();
+    assert!(resolved.contains(&in_route), "{resolved:?}");
+    assert!(!stored.contains(&in_route));
 
     fs::write(
         krate.temp.path().join("src/uses_a.rs"),
@@ -316,9 +342,16 @@ fn key_material_follows_the_import() {
     assert_ne!(moved, resolved);
     assert!(moved.iter().any(|item| item.contains("crate :: b :: Item")));
 
+    // The route file's own import decides its part, a name it does not import
+    // resolves to nothing.
+    fs::write(&route, "use crate::a::Page;\n").unwrap();
+    let rerouted = material(true);
+    assert!(rerouted.contains(&"crate::routes::two\u{0}Page\u{0}crate::a::Page".to_string()));
+    assert!(rerouted.contains(&"crate::routes::two\u{0}Item\u{0}".to_string()));
+
     let one = [&structs[0]];
     assert_eq!(
-        crate::openapi_generator::shared_ident_key(&one, true),
+        crate::openapi_generator::shared_ident_key(&one, Some(&[route.as_path()])),
         Vec::<String>::new()
     );
 }

@@ -193,7 +193,7 @@ fn compute(
     // A type name several documented types share is resolved through the
     // imports of the file that writes it, which no stored definition shows.
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();
-    crate::openapi_generator::shared_ident_key(&structs, true).hash(&mut hasher);
+    crate::openapi_generator::shared_ident_key(&structs, Some(route_files)).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -291,7 +291,7 @@ fn record_key(
     // The types sharing a Rust name and the definitions naming one (none in
     // the usual crate): which of them a bare use means is part of the hash.
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();
-    for item in crate::openapi_generator::shared_ident_key(&structs, false) {
+    for item in crate::openapi_generator::shared_ident_key(&structs, None) {
         feed_str(&mut hasher, &item);
     }
     hasher.finish()

@@ -17,7 +17,7 @@
 //! lookup by name.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use syn::visit_mut::VisitMut;
 
@@ -27,11 +27,11 @@ use crate::parser::ident_text;
 use crate::schema_macro::module_scope::{Resolved, resolve_name, segment_ident};
 
 /// The Rust idents more than one declaration shares, and the crate paths of
-/// those declarations (`crate::b::Page`).
+/// those declarations (`crate::b::Page`) with the schema name of each.
 #[derive(Default)]
 pub struct SharedIdents {
     idents: HashSet<String>,
-    paths: HashSet<String>,
+    paths: HashMap<String, String>,
 }
 
 /// The Rust ident a struct was declared with: its recorded one (a renamed
@@ -58,6 +58,15 @@ impl SharedIdents {
     /// The shared idents among `structs`. A declaring module is looked up
     /// only for an ident at least two structs were declared with.
     pub fn of<'a>(structs: impl IntoIterator<Item = &'a StructMetadata>) -> Self {
+        let structs: Vec<&StructMetadata> = structs.into_iter().collect();
+        // The usual crate declares each Rust ident once: one pass over borrowed
+        // names (this runs on every expansion, cache hits included, for the
+        // storage-verdict key) and nothing is grouped or looked up.
+        let mut seen: HashSet<&str> = HashSet::with_capacity(structs.len());
+        let idents = structs.iter().filter_map(|meta| declared_ident(meta));
+        if idents.fold(true, |unique, ident| seen.insert(ident) && unique) {
+            return Self::default();
+        }
         let mut by_ident: BTreeMap<&str, Vec<&StructMetadata>> = BTreeMap::new();
         for meta in structs {
             if let Some(ident) = declared_ident(meta) {
@@ -69,10 +78,10 @@ impl SharedIdents {
             if declarations.len() < 2 {
                 continue;
             }
-            let paths: BTreeSet<String> = declarations
+            let paths: BTreeMap<String, String> = declarations
                 .iter()
-                .filter_map(|meta| declaring_module(meta))
-                .map(|module| format!("{}::{ident}", module.join("::")))
+                .filter_map(|meta| Some((declaring_module(meta)?, meta.name.clone())))
+                .map(|(module, name)| (format!("{}::{ident}", module.join("::")), name))
                 .collect();
             // Declarations sharing one path are `cfg` twins: one type.
             if paths.len() > 1 {
@@ -183,7 +192,11 @@ impl SharedIdents {
         if self.is_empty() {
             return Vec::new();
         }
-        let mut material: Vec<String> = self.paths.iter().cloned().collect();
+        let mut material: Vec<String> = self
+            .paths
+            .iter()
+            .map(|(path, name)| format!("{path}\u{0}{name}"))
+            .collect();
         material.extend(structs.into_iter().filter_map(|meta| {
             let definition = if resolved {
                 self.qualify_definition(meta)?
@@ -196,6 +209,27 @@ impl SharedIdents {
         material.sort_unstable();
         material
     }
+}
+
+/// How each shared ident resolves in each of `modules` (the modules of the
+/// route files: a handler signature is resolved in its own), for the
+/// route-cache key. The answer follows the module's imports, a glob's target
+/// included, so it is asked through the file cache: a tracked computation
+/// records every file it read. Empty for a crate without a shared ident.
+pub fn resolutions_in(shared: &SharedIdents, modules: &[Vec<String>]) -> Vec<String> {
+    let mut idents: Vec<&String> = shared.idents.iter().collect();
+    idents.sort_unstable();
+    let resolution = |module: &[String], ident: &String| {
+        let target = match resolve_name(std::slice::from_ref(ident), module) {
+            Resolved::Path(path) => path.join("::"),
+            Resolved::Unknown => String::new(),
+        };
+        format!("{}\u{0}{ident}\u{0}{target}", module.join("::"))
+    };
+    modules
+        .iter()
+        .flat_map(|module| idents.iter().map(move |ident| resolution(module, ident)))
+        .collect()
 }
 
 /// `metadata` with every struct definition's bare shared idents resolved (see
@@ -227,8 +261,13 @@ impl<'a> Qualify<'a> {
         }
     }
 
-    /// The crate path `ident` names in the module, when it is a declaration of
-    /// a shared ident the conversion has a key for (one below the crate root).
+    /// The path the conversion reads the declaration `ident` names in the
+    /// module by, when it is a declaration of a shared ident: its crate path
+    /// (`crate::b::Page`, a module-scoped key), or for a declaration at the
+    /// crate root, which has no such key, its schema name (`RootPage`, looked
+    /// up as the component of that name) when that is an identifier of its
+    /// own. A root declaration that kept the shared name is what the bare
+    /// ident already means.
     fn declaration(&self, ident: &str) -> Option<Vec<String>> {
         if !self.shared.idents.contains(ident) || self.parameters.contains(ident) {
             return None;
@@ -236,7 +275,13 @@ impl<'a> Qualify<'a> {
         let Resolved::Path(path) = resolve_name(&[ident.to_string()], self.module) else {
             return None;
         };
-        (path.len() > 2 && self.shared.paths.contains(&path.join("::"))).then_some(path)
+        let name = self.shared.paths.get(&path.join("::"))?;
+        if path.len() > 2 {
+            return Some(path);
+        }
+        let own_name =
+            !self.shared.idents.contains(name) && syn::parse_str::<syn::Ident>(name).is_ok();
+        own_name.then(|| vec![name.clone()])
     }
 }
 

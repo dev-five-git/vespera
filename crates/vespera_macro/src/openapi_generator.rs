@@ -120,16 +120,34 @@ pub fn generate_openapi_doc_with_metadata(
 }
 
 /// What the route-cache key covers of the shared type names of `structs`
-/// (`component_schemas::shared_idents`): with `resolved`, each definition as
-/// its own file's imports resolve it (read through the file cache, so a
-/// tracked computation records those files); without, the stored text only.
-/// Empty for a crate in which no two documented types share a Rust name.
+/// (`component_schemas::shared_idents`). Without `route_files` (`None`), the
+/// stored text of the definitions naming one. With them, how the names
+/// resolve: each definition as its own file's imports resolve it, and each
+/// name as the module of each route file resolves it (a handler signature is
+/// resolved there), read through the file cache, so a tracked computation
+/// records the files that decide. Empty for a crate in which no two
+/// documented types share a Rust name.
 pub fn shared_ident_key(
     structs: &[&crate::metadata::StructMetadata],
-    resolved: bool,
+    route_files: Option<&[&std::path::Path]>,
 ) -> Vec<String> {
-    component_schemas::shared_idents::SharedIdents::of(structs.iter().copied())
-        .key_material(structs.iter().copied(), resolved)
+    use component_schemas::shared_idents::{SharedIdents, resolutions_in};
+    let shared = SharedIdents::of(structs.iter().copied());
+    // The usual crate: nothing is shared, and nothing else is asked (this
+    // runs on every expansion, a cache hit included).
+    if shared.is_empty() {
+        return Vec::new();
+    }
+    let mut key = shared.key_material(structs.iter().copied(), route_files.is_some());
+    let layout = route_files.and_then(|_| crate::schema_macro::crate_layout::crate_layout());
+    if let (Some(files), Some(layout)) = (route_files, layout) {
+        let modules: Vec<Vec<String>> = files
+            .iter()
+            .map(|file| layout.module_path_of(file))
+            .collect();
+        key.extend(resolutions_in(&shared, &modules));
+    }
+    key
 }
 
 /// Fallible OpenAPI document generation used by proc-macro entry points so
