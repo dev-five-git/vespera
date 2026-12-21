@@ -388,6 +388,23 @@ async fn failed_body_keeps_failing_on_every_poll(#[case] which: u8) {
     }
 }
 
+/// The body asks the polling thread's driver to spin for its chunks while
+/// its producer feeds it, and withdraws the request once the channel is done.
+#[tokio::test]
+async fn the_body_requests_spinning_waits_while_its_producer_feeds_it() {
+    crate::park::set_spin_waits(false);
+    let mut chunks = vec![b"ab".to_vec()].into_iter();
+    let mut body = channel_body(move || {
+        chunks
+            .next()
+            .map_or(crate::RequestChunk::End, crate::RequestChunk::Data)
+    });
+    assert!(matches!(body.frame().await, Some(Ok(_))));
+    assert!(crate::park::spin_waits(), "the producer was started here");
+    assert!(body.frame().await.is_none());
+    assert!(!crate::park::spin_waits(), "the channel is done");
+}
+
 /// A header-first pre-header error whose body the sink refuses reports the
 /// truncation (`SinkStopped`), with the header already delivered.
 #[test]

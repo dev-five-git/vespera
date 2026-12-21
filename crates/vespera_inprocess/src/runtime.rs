@@ -235,8 +235,8 @@ impl RuntimeLease {
     /// hold a lease (`lease.block_on(fut)`).
     ///
     /// On a thread outside any Tokio context (a JNI / C caller thread) the
-    /// future is polled under [`Handle::enter`](tokio::runtime::Handle::enter)
-    /// and the thread parks on its own per-thread wake-up flag between polls.
+    /// future is polled inside the shared runtime's context and the thread
+    /// parks on its own per-thread wake-up flag between polls.
     /// That skips what `Handle::block_on` adds on every call: the lock of the
     /// runtime's **process-wide** RNG-seed mutex (contended by every caller
     /// thread at once) and the per-call parker / budget bookkeeping.  What
@@ -249,36 +249,175 @@ impl RuntimeLease {
     /// `blocking_recv`, …) are allowed inside it instead of panicking — the
     /// thread is the host's, not a runtime worker.
     ///
-    /// Called from inside a Tokio context (a runtime worker, another
-    /// `block_on`, a thread holding an `EnterGuard`) it is exactly
-    /// `Handle::block_on`: on a worker or inside `block_on` that panics
-    /// ("Cannot start a runtime from within a runtime"), which a host's FFI
-    /// guard turns into its `500` panic wire, as before.
+    /// **No budget means no forced yield.**  Inside a runtime task (and
+    /// `Handle::block_on`) Tokio's budget makes an always-ready Tokio
+    /// resource — a channel that never runs empty, a socket with data —
+    /// return `Pending` after 128 operations.  Here it never does, so a
+    /// handler that loops over such a source without awaiting anything that
+    /// is really pending does not return from its poll until the loop ends:
+    /// neither a `tokio::time::timeout` the handler put around the loop nor
+    /// the dispatch deadline ([`crate::dispatch_timeout`]) can fire meanwhile
+    /// (both are checked only when the handler yields), and the caller thread
+    /// stays in the loop.  This driver cannot supply the yield: Tokio has no
+    /// public way to install a budget for a poll, and the loop below regains
+    /// control only when the future returns `Pending`, so counting polls here
+    /// cannot interrupt one.  A handler with such a loop should yield itself
+    /// (`tokio::task::yield_now().await` every so many iterations — it
+    /// returns `Pending` once here too, which lets both timers fire) or run
+    /// the loop in a spawned task, where the budget applies.  The spawned
+    /// dispatch paths (`dispatchAsync`, `vespera_dispatch_async`) run inside
+    /// a task and keep the budget.
+    ///
+    /// **Waits.**  Between polls the thread parks on its wake-up flag.  While
+    /// it waits for a request producer it started (a streamed upload past the
+    /// inline budget) it first spins for up to [`PRODUCER_WAIT_SPIN`]: the
+    /// next chunk is then usually microseconds away, and a chunk that arrives
+    /// within the spin costs neither thread a system call.
+    ///
+    /// **The host thread stays entered.**  The first such dispatch of a
+    /// thread enters the shared runtime's context
+    /// ([`Handle::enter`](tokio::runtime::Handle::enter)) and never leaves it:
+    /// the guard is forgotten, and Tokio's per-thread context drops the
+    /// handle when the thread exits.  Entering per dispatch instead would
+    /// clone and drop the runtime handle every time — two writes to ONE
+    /// reference count shared by every caller thread, the contended word that
+    /// capped the scaling of the whole host entry (`hostpath` scaling report,
+    /// 16 threads: a no-op drive 35 M → 600 M ops/s, a buffered GET +25 %).
+    /// The consequences, all confined to code linked into this same library
+    /// (another native library has its own copy of Tokio and its own
+    /// per-thread context):
+    ///
+    /// * between dispatches, `Handle::try_current()` on that host thread
+    ///   answers the shared runtime (so `tokio::spawn` from other code on the
+    ///   thread works instead of panicking; after [`shutdown_runtime`] such a
+    ///   task is simply cancelled);
+    /// * another runtime's `block_on` and nested `EnterGuard`s on the thread
+    ///   keep working: they stack on top and restore the shared context when
+    ///   they end;
+    /// * a dispatch made from that thread while one of those is active (a
+    ///   frame below it holds another runtime's guard) is polled under THAT
+    ///   context, because looking at the current handle is the very clone
+    ///   this avoids.  Only a thread that had already dispatched outside any
+    ///   context can get there; a thread whose first dispatch is made inside
+    ///   a Tokio context takes the path below, as before;
+    /// * the handle each such thread holds keeps the runtime's shared state
+    ///   allocated after [`shutdown_runtime`] until the thread exits.
+    ///
+    /// Called from inside a Tokio context on a thread that is not entered
+    /// that way (a runtime worker, another `block_on`, a thread holding an
+    /// `EnterGuard`), or from inside this thread's own drive (a handler that
+    /// dispatches again), it is exactly `Handle::block_on`: on a worker or
+    /// inside `block_on` that panics ("Cannot start a runtime from within a
+    /// runtime"), which a host's FFI guard turns into its `500` panic wire,
+    /// as before; from inside a drive it runs on Tokio's own parker, so the
+    /// nested wait never consumes a wake-up meant for the outer future.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return self.handle.block_on(future);
-        }
-        // Like `Handle::block_on` (whose parker is a thread-local too), a
-        // dispatch from a thread-local destructor after this one was torn
-        // down panics; a host guard answers its panic wire.
-        let parker = PARKER.with(Arc::clone);
-        let waker = Waker::from(Arc::clone(&parker));
-        let mut cx = Context::from_waker(&waker);
-        let _context = self.handle.enter();
-        let mut future = pin!(future);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return output;
+        match HOST_THREAD.get() {
+            HostThread::Entered => {}
+            HostThread::Fresh if tokio::runtime::Handle::try_current().is_err() => {
+                // Entered for the rest of the thread's life (see above).
+                // Forgetting the guard is what keeps it: its `Drop` would
+                // restore "no context", and it must never run from a
+                // thread-local destructor.
+                std::mem::forget(self.handle.enter());
             }
-            parker.park();
+            _ => return self.handle.block_on(future),
         }
+        HOST_THREAD.set(HostThread::Driving);
+        let _driving = Driving;
+        let mut future = pin!(future);
+        // The thread's parker and its waker are borrowed for the whole
+        // drive: no reference count is touched per dispatch.  Like
+        // `Handle::block_on` (whose parker is a thread-local too), a dispatch
+        // from a thread-local destructor after this one was torn down
+        // panics; a host guard answers its panic wire.
+        HOST_PARKER.with(|host| {
+            let mut cx = Context::from_waker(&host.waker);
+            // A spin request left by an earlier dispatch on this thread.
+            crate::park::set_spin_waits(false);
+            loop {
+                if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                    return output;
+                }
+                host.wait();
+            }
+        })
+    }
+}
+
+/// How long a host thread waiting for a request producer it started spins
+/// before it parks (see [`RuntimeLease::block_on`] and
+/// [`crate::park::set_spin_waits`]).
+///
+/// Long enough to cover a chunk read that is already running on the producer
+/// thread (copying 256 KiB takes 10–20 µs), short enough that an upload
+/// waiting on the network burns at most this much CPU per chunk before it
+/// sleeps.  Measured on the `hostpath` bench (1 MiB upload, 4 chunks, 5
+/// interleaved rounds): parks per dispatch 1.0 → 0.01 and the dispatch
+/// 29 µs → 17 µs.
+pub const PRODUCER_WAIT_SPIN: Duration = Duration::from_micros(50);
+
+/// Spin hints between two looks at the clock while spinning.
+const SPINS_PER_CLOCK_READ: u32 = 64;
+
+/// A host thread's wake-up flag and the [`Waker`] over it.
+struct HostParker {
+    parker: Arc<Parker>,
+    waker: Waker,
+}
+
+impl HostParker {
+    fn new() -> Self {
+        let parker = Arc::new(Parker::new());
+        let waker = Waker::from(Arc::clone(&parker));
+        Self { parker, waker }
+    }
+
+    /// Wait for the next wake-up: park, after a bounded spin while the
+    /// thread waits on a request producer ([`PRODUCER_WAIT_SPIN`]).
+    fn wait(&self) {
+        if !crate::park::spin_waits() {
+            return self.parker.park();
+        }
+        let started = Instant::now();
+        let mut spins = 0_u32;
+        self.parker.park_spinning(|| {
+            spins = spins.wrapping_add(1);
+            !spins.is_multiple_of(SPINS_PER_CLOCK_READ) || started.elapsed() < PRODUCER_WAIT_SPIN
+        });
+    }
+}
+
+/// What [`RuntimeLease::block_on`] knows about the calling thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostThread {
+    /// Never drove a dispatch itself.
+    Fresh,
+    /// Entered the shared runtime's context on an earlier dispatch.
+    Entered,
+    /// Inside its own drive right now (a dispatch made from there nests).
+    Driving,
+}
+
+/// Marks the thread as driving; back to [`HostThread::Entered`] when the
+/// drive ends, by return or by unwind.
+struct Driving;
+
+impl Drop for Driving {
+    fn drop(&mut self) {
+        HOST_THREAD.set(HostThread::Entered);
     }
 }
 
 thread_local! {
-    /// This host thread's wake-up flag for [`RuntimeLease::block_on`], built
-    /// on its first synchronous dispatch and reused by every later one.
-    static PARKER: Arc<Parker> = Arc::new(Parker::new());
+    /// A `const` `Cell`: no destructor, reachable for the whole life of the
+    /// thread.
+    static HOST_THREAD: std::cell::Cell<HostThread> =
+        const { std::cell::Cell::new(HostThread::Fresh) };
+    /// This host thread's wake-up flag for [`RuntimeLease::block_on`] and its
+    /// waker, built on its first synchronous dispatch and reused by every
+    /// later one.
+    static HOST_PARKER: HostParker = HostParker::new();
 }
 
 impl Deref for RuntimeLease {
@@ -400,6 +539,20 @@ pub fn shutdown_runtime(timeout: Duration) -> bool {
     shutdown_runtime_then(timeout, || {})
 }
 
+/// Whether the calling thread must not wait for the runtime's drain: it is
+/// a runtime worker / inside a `block_on` (the drain would wait for the very
+/// thread it blocks), or a host thread inside its own dispatch (whose lease
+/// the drain waits for).  A host thread that merely stays entered between
+/// dispatches ([`RuntimeLease::block_on`]) is neither: `Handle::try_current`
+/// answers there too, but nothing the drain needs runs on that thread.
+fn must_not_block_here() -> bool {
+    match HOST_THREAD.get() {
+        HostThread::Entered => false,
+        HostThread::Driving => true,
+        HostThread::Fresh => tokio::runtime::Handle::try_current().is_ok(),
+    }
+}
+
 /// [`shutdown_runtime`], running `cleanup` once the runtime is down (on the
 /// background thread when called inside a runtime).  Transports use it to
 /// drop state that only makes sense while the runtime lives (the JNI DIRECT
@@ -411,7 +564,7 @@ pub fn shutdown_runtime_then(timeout: Duration, cleanup: fn()) -> bool {
     if !GATE.close() {
         return false;
     }
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if must_not_block_here() {
         // Dispatches are refused already; if no thread can be spawned, leave the
         // runtime to the process exit rather than blocking a worker.
         let spawned = std::thread::Builder::new()
@@ -589,6 +742,33 @@ pub fn host_loaded() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host wait parks at once without a spin request, and with one
+    /// spins first: a pending wake is consumed either way, and a wake that
+    /// comes later than the spin still releases the parked thread.
+    #[test]
+    fn host_wait_spins_only_while_a_producer_is_awaited() {
+        std::thread::spawn(|| {
+            let host = HostParker::new();
+            host.waker.wake_by_ref();
+            host.wait();
+
+            crate::park::set_spin_waits(true);
+            host.waker.wake_by_ref();
+            host.wait();
+            let late = host.waker.clone();
+            let waker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                late.wake();
+            });
+            let started = Instant::now();
+            host.wait();
+            assert!(started.elapsed() >= PRODUCER_WAIT_SPIN, "spun, then parked");
+            waker.join().unwrap();
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn drain_reports_timeout_while_a_claim_is_alive() {
