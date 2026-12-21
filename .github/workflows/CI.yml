@@ -580,6 +580,41 @@ jobs:
           # changepacks diffs against the merge-base with baseBranch (main);
           # a shallow clone has no merge-base, which breaks stacked PRs.
           fetch-depth: 0
+      # `changepacks check --remote` runs `./gradlew` metadata discovery in
+      # both Java wrapper projects (libs/vespera-bridge, libs/vespera-bridge-gradle-plugin)
+      # and resolves their plugins from the Plugin Portal / Maven Central. The
+      # action runs that Gradle itself, so its own step cannot be retried: the
+      # warm-up below does it instead (same setup as the JNI jobs), so the
+      # action's Gradle reads the Gradle User Home cache.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+          # Pull requests read the cache saved by main, never write it.
+          cache-read-only: true
+          validate-wrappers: false
+          add-job-summary: never
+      - name: Expose JDK 17 to Gradle toolchain detection
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle"
+          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64' >> "$HOME/.gradle/gradle.properties"
+          echo 'systemProp.org.gradle.internal.repository.max.retries=6' >> "$HOME/.gradle/gradle.properties"
+          echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
+      - name: Make gradlew executable
+        run: |
+          chmod +x libs/vespera-bridge/gradlew
+          chmod +x libs/vespera-bridge-gradle-plugin/gradlew
+      - name: Resolve Gradle dependencies and plugins (retried on network errors)
+        # Warms the Gradle cache for the action's metadata discovery; only a
+        # repository network error is retried (scripts/gradle-retry.sh).
+        shell: bash
+        run: |
+          scripts/gradle-retry.sh libs/vespera-bridge-gradle-plugin testClasses
+          scripts/gradle-retry.sh libs/vespera-bridge testClasses
       - uses: changepacks/action@03570c0ddf6b6a73a45d7d7cd19b157cc3b30573 # main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -627,6 +662,26 @@ jobs:
         run: |
           chmod +x libs/vespera-bridge/gradlew
           chmod +x libs/vespera-bridge-gradle-plugin/gradlew
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        # Same warm-up as the PR-status job: the action's `./gradlew publish`
+        # cannot be retried itself, so its dependencies and plugins are
+        # resolved here first, retried on repository network errors only.
+        with:
+          cache-provider: basic
+          validate-wrappers: false
+          add-job-summary: never
+      - name: Expose JDK 17 to Gradle toolchain detection
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle"
+          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64' >> "$HOME/.gradle/gradle.properties"
+          echo 'systemProp.org.gradle.internal.repository.max.retries=6' >> "$HOME/.gradle/gradle.properties"
+          echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
+      - name: Resolve Gradle dependencies and plugins (retried on network errors)
+        shell: bash
+        run: |
+          scripts/gradle-retry.sh libs/vespera-bridge-gradle-plugin testClasses
+          scripts/gradle-retry.sh libs/vespera-bridge testClasses
       - uses: changepacks/action@03570c0ddf6b6a73a45d7d7cd19b157cc3b30573 # main
         id: changepacks
         with:

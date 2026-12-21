@@ -181,6 +181,28 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaNativeConfig_confi
     })
 }
 
+/// `com.devfive.vespera.bridge.VesperaNativeConfig.configureStreamingInlinePulls0(int) -> boolean`
+///
+/// Cap on the inline request-body reads of a bidirectional dispatch
+/// ([`vespera_inprocess::set_streaming_inline_pulls`], clamped to `0..=4096`);
+/// `0` turns the inline fast path off, negative = untouched.  Declared on
+/// `VesperaNativeConfig` (pending-config pattern, see `VesperaBridge.configureStreamingInlinePulls`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaNativeConfig_configureStreamingInlinePulls0<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pulls: jint,
+) -> jboolean {
+    guarded_configure(|| {
+        apply_optional(
+            jlong::from(pulls),
+            vespera_inprocess::set_streaming_inline_pulls,
+        )
+    })
+}
+
 /// `com.devfive.vespera.bridge.VesperaNativeConfig.configureDefaultJsonContentType0(boolean) -> boolean`
 ///
 /// Whether a non-empty request body without a `Content-Type` is given

@@ -92,6 +92,51 @@ class NativeConfigLifecycleTest {
     }
 
     @Test
+    void inlinePullsKnobKeepsZeroAsAValueAndClampsToTheRustRange() {
+        VesperaNativeConfig.Knob knob = VesperaNativeConfig.STREAMING_INLINE_PULLS;
+        assertEquals("vespera.streaming.inlinePulls", knob.property);
+        assertTrue(knob.isUnset(-1), "negative = untouched");
+        assertFalse(knob.isUnset(0), "0 = inline reads off, a real value");
+        // Mirrors the Rust clamp (vespera_inprocess::set_streaming_inline_pulls, 0..=4096).
+        assertEquals(0, knob.clamped(-5));
+        assertEquals(4096, knob.clamped(1_000_000));
+        assertEquals(3, knob.clamped(3));
+        String previous = System.getProperty(knob.property);
+        try {
+            System.setProperty(knob.property, "0");
+            assertEquals(0, knob.resolve());
+            System.setProperty(knob.property, "0x10");
+            assertEquals(16, knob.resolve(), "hex prefix accepted like the other integer knobs");
+            System.clearProperty(knob.property);
+            assertEquals(-1, knob.resolve(), "unset: the Rust env var / default (3) applies");
+            // Missing native hook: reported as not applied, never thrown.
+            assertFalse(knob.apply(8, value -> VesperaNativeConfig.configureStreamingInlinePulls0((int) value)));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(knob.property);
+            } else {
+                System.setProperty(knob.property, previous);
+            }
+        }
+    }
+
+    @Test
+    void inlinePullsProgrammaticValueIsPendingBeforeInit() {
+        org.junit.jupiter.api.Assumptions.assumeFalse(NativeConfigReset.nativeLoaded(),
+                "pending values exist only before the library loads");
+        VesperaNativeConfig.Knob knob = VesperaNativeConfig.STREAMING_INLINE_PULLS;
+        try {
+            assertTrue(VesperaBridge.configureStreamingInlinePulls(0));
+            assertEquals(0, knob.resolve(), "programmatic 0 beats the property and the env default");
+            assertTrue(VesperaBridge.configureStreamingInlinePulls(-1));
+            assertEquals(0, knob.resolve(), "the unset value never shadows a stored one");
+            assertTrue(knob.explicitlyConfigured());
+        } finally {
+            knob.clearPendingForTest();
+        }
+    }
+
+    @Test
     void requestProducerKnobUsesTheStreamingProperty() {
         VesperaNativeConfig.Knob knob = VesperaNativeConfig.MAX_REQUEST_PRODUCERS;
         assertEquals("vespera.streaming.maxRequestProducers", knob.property);

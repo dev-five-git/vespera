@@ -367,6 +367,19 @@ public class VesperaBridge {
     }
 
     /**
+     * Cap the request-body reads a bidirectional dispatch may run inline on the
+     * calling thread before the upload producer starts (default {@code 3}, {@code 0} =
+     * off, clamped to {@code 4096}; negative = untouched). An inline read blocks that
+     * thread, so raise it only when handlers do not time their own body reads (see the
+     * bridge README). System property {@code vespera.streaming.inlinePulls}.
+     *
+     * @return {@code false} when the value could not be applied (logged)
+     */
+    public static synchronized boolean configureStreamingInlinePulls(int pulls) {
+        return VesperaNativeConfig.STREAMING_INLINE_PULLS.set(pulls, nativeLoaded);
+    }
+
+    /**
      * Whether Rust gives a non-empty request body without {@code Content-Type} {@code application/json}
      * (default {@code true}; property {@code vespera.request.defaultJsonContentType}, env
      * {@code VESPERA_DEFAULT_JSON_CONTENT_TYPE}).  Pass {@code false} for browser-facing apps: a
@@ -773,42 +786,30 @@ public class VesperaBridge {
      * ByteBuffer)} using per-thread reusable direct buffers (8 KiB request /
      * 16 KiB response initially, up to {@code vespera.direct.maxBufferBytes}, 4 MiB).
      *
-     * <p>Returns a <strong>read-only view</strong> of the thread-local
-     * response buffer covering exactly the wire response bytes.  The
-     * view is valid only until the next {@code dispatchDirect*} call on
-     * the same thread — consume (or copy) it before dispatching again.
+     * <p>Returns a <strong>read-only view</strong> of the thread-local response
+     * buffer, valid only until the next {@code dispatchDirect*} call on this thread.
      *
-     * <p><strong>Virtual thread (Project Loom) limitation:</strong> The
-     * per-thread buffer pool is backed by {@link ThreadLocal}, which
-     * binds to the <em>virtual thread</em> (not the carrier thread) in
-     * Java 21+ semantics.  In a virtual-thread-per-request server, each
-     * virtual thread allocates a fresh direct buffer and loses all
-     * pooling benefit; direct memory accumulates until the virtual thread
-     * is garbage-collected.  {@link VesperaDirectBufferPool} detects this
-     * and routes virtual threads to {@code ParkingDispatch.park} (no carrier pin).
+     * <p><strong>Virtual threads:</strong> they get no per-thread pool (a
+     * {@link ThreadLocal} would bind to each virtual thread), so
+     * {@link VesperaDirectBufferPool} routes them to the heap path,
+     * {@code ParkingDispatch.park}, which does not pin the carrier.
      *
      * <p>Fallback / overflow policy:
      * <ul>
-     *   <li>Request larger than the cap, or a virtual thread → falls back
-     *       to the heap path (safe: no dispatch has run yet; fully buffered)
-     *       and wraps the result — or throws
-     *       {@link BufferTooSmallException} under
+     *   <li>Request over the cap, or a virtual thread: the heap path (nothing
+     *       ran yet), or {@link BufferTooSmallException} under
      *       {@code vespera.direct.oversize-policy=throw}.</li>
      *   <li>Response overflow → the native side keeps the finished
      *       response in its overflow stash and it is copied into a grown
      *       out buffer (up to the cap).  <strong>The handler runs
      *       once</strong>, for every method, whatever
      *       {@code retryOnOverflow} says.</li>
-     *   <li>Response beyond the cap, or a {@code text/event-stream} → the
-     *       stashed response is discarded and
-     *       {@link BufferTooSmallException} is thrown (its size may be a
-     *       lower bound); the Spring proxy streams such responses from the
-     *       stash instead.</li>
-     *   <li>{@code retryOnOverflow} only matters for an overflow without a
-     *       stash handle: {@code true} grows the out buffer and dispatches
-     *       again (<strong>the handler runs twice</strong> — only pass
-     *       {@code true} for safe requests), {@code false} throws
-     *       {@link BufferTooSmallException}.</li>
+     *   <li>Response beyond the cap, or a {@code text/event-stream}: discarded,
+     *       {@link BufferTooSmallException} thrown (size may be a lower bound);
+     *       the Spring proxy streams it from the stash instead.</li>
+     *   <li>{@code retryOnOverflow} only matters without a stash handle:
+     *       {@code true} re-dispatches (<strong>the handler runs twice</strong>;
+     *       safe requests only), {@code false} throws {@link BufferTooSmallException}.</li>
      * </ul>
      *
      * @param wireRequest      length-prefixed binary wire request
