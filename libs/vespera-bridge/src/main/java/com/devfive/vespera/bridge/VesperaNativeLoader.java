@@ -46,7 +46,8 @@ import java.util.zip.CRC32;
  * suffix, see {@link UserDirectoryName}).
  * A JVM restart reuses the existing file when its SHA-256 matches the bundled
  * resource (no new copy per start, nothing to clean up on exit — which
- * {@code deleteOnExit} never managed for a loaded Windows DLL). Point
+ * {@code deleteOnExit} never managed for a loaded Windows DLL); directories
+ * of builds no JVM used for 30 days are removed by {@link NativeCacheSweep}. Point
  * {@code vespera.native.dir} at an exec-permitted directory when
  * {@code /tmp} is mounted {@code noexec}.
  *
@@ -190,7 +191,11 @@ final class VesperaNativeLoader {
                     loader::getResourceAsStream, resourcePath,
                     NativeDigestSidecar.entryOf(loader, resourcePath));
             try {
-                extracted = extractCopy(resourcePath, filename, baseDir, opener, sidecar);
+                // Claimed before the load: no sweep of unused cache directories removes it.
+                extracted = NativeCacheSweep.claim(
+                        extractCopy(resourcePath, filename, baseDir, opener, sidecar),
+                        () -> extractCopy(resourcePath, filename, baseDir, opener, sidecar),
+                        System.currentTimeMillis());
             } catch (IOException e) {
                 UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Extract failed: " + e.getMessage()
                         + " (extraction dir " + baseDir + "; override with -D" + NATIVE_DIR_PROPERTY
@@ -201,13 +206,16 @@ final class VesperaNativeLoader {
         } finally {
             closeQuietly(first[0]);
         }
-        loadExtracted(extracted, System::load, Files::deleteIfExists);
+        Extracted loaded = extracted;
         try {
-            Path tmp = Paths.get(System.getProperty("java.io.tmpdir"));
-            NativeExtractionSweep.cleanupTempDir(tmp, System.currentTimeMillis());
-        } catch (InvalidPathException ignored) {
-            // Best-effort cleanup; the library is already loaded.
+            loadExtracted(loaded, System::load, Files::deleteIfExists);
+        } catch (UnsatisfiedLinkError notLoaded) {
+            NativeCacheSweep.release(loaded.library().getParent()); // not in use by this JVM after all
+            throw notLoaded;
         }
+        // Off the start-up path: the library is loaded, cleanup is best effort.
+        NativeExtractionSweep.startBackground(() -> NativeExtractionSweep.cleanupAfterLoad(
+                System.getProperty("java.io.tmpdir"), loaded, System.currentTimeMillis()));
     }
 
     /**
