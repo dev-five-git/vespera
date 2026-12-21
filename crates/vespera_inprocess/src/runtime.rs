@@ -282,7 +282,7 @@ impl RuntimeLease {
     /// clone and drop the runtime handle every time — two writes to ONE
     /// reference count shared by every caller thread, the contended word that
     /// capped the scaling of the whole host entry (`hostpath` scaling report,
-    /// 16 threads: a no-op drive 35 M → 600 M ops/s, a buffered GET +25 %).
+    /// 16 threads: a no-op drive 36 M → 1600 M ops/s, a buffered GET +23 %).
     /// The consequences, all confined to code linked into this same library
     /// (another native library has its own copy of Tokio and its own
     /// per-thread context):
@@ -354,7 +354,7 @@ impl RuntimeLease {
 /// waiting on the network burns at most this much CPU per chunk before it
 /// sleeps.  Measured on the `hostpath` bench (1 MiB upload, 4 chunks, 5
 /// interleaved rounds): parks per dispatch 1.0 → 0.01 and the dispatch
-/// 29 µs → 17 µs.
+/// 20 µs → 12 µs.
 pub const PRODUCER_WAIT_SPIN: Duration = Duration::from_micros(50);
 
 /// Spin hints between two looks at the clock while spinning.
