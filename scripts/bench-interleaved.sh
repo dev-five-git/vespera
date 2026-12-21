@@ -102,6 +102,27 @@ echo "head: $(git -C "$repo" rev-parse HEAD)  ($head_bin)"
 # data section matches there is nothing to measure: report it and pass. Needs
 # objcopy (binutils); without it, or on any difference, the gate runs. The
 # per-section result is printed either way.
+# Where two dumped sections differ: the size of each side, the number of
+# differing bytes and the first few differing regions (base / head, `od -c`),
+# so a build-environment difference that leaks into the binary is visible in
+# the log instead of silently disabling the identical-build skip.
+show_diff() { # <section>
+  local sizes n regions off
+  sizes="$(wc -c <"$work/sec-base") / $(wc -c <"$work/sec-head") bytes"
+  n=$(cmp -l "$work/sec-base" "$work/sec-head" 2>/dev/null | wc -l || true)
+  echo "::group::$1 differs: $sizes, $n differing bytes (in the common length)"
+  # First differing offset of each 256-byte window, at most 6 windows.
+  regions=$(cmp -l "$work/sec-base" "$work/sec-head" 2>/dev/null |
+    awk '{w=int(($1-1)/256); if (!(w in s)) {s[w]=1; print $1-1; if (++k==6) exit}}' || true)
+  for off in $regions; do
+    off=$(( off >= 32 ? off - 32 : 0 ))
+    echo "-- offset $off base"
+    od -A d -c -j "$off" -N 96 "$work/sec-base"
+    echo "-- offset $off head"
+    od -A d -c -j "$off" -N 96 "$work/sec-head"
+  done
+  echo "::endgroup::"
+}
 same_code() {
   command -v objcopy >/dev/null 2>&1 || return 1
   local sec side bin status="" same=1
@@ -121,6 +142,7 @@ same_code() {
     else
       status+=" $sec=differs"
       same=0
+      show_diff "$sec"
     fi
   done
   echo "binary sections:$status"
