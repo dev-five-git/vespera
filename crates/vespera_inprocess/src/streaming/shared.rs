@@ -26,8 +26,20 @@
 //! - a body waiting for a producer slot parks its waker
 //!   ([`BidiShared::park_slot_waiter`]) and re-checks `finished` the same way.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+// The mutex and the flags of the finish protocol swap to loom's under
+// `--cfg vespera_loom` (unit-test build only), so the `loom_*` model at the
+// end of this file checks the protocol on the real type.
+#[cfg(all(test, vespera_loom))]
+use loom::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
+use std::sync::{Arc, PoisonError};
+#[cfg(not(all(test, vespera_loom)))]
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
 use std::task::Waker;
 
 use crate::park::Parker;
@@ -125,6 +137,29 @@ impl BidiShared {
         self.finished.load(Ordering::Acquire)
     }
 
+    /// The producer thread's wait (see the module docs): poll `ready` —
+    /// which leaves the thread's waker with whatever it waits for — then
+    /// re-check `finished`, then park on `parker` (the one registered with
+    /// [`BidiShared::register_producer`]), until `ready` yields a value
+    /// (`Some`) or the dispatch finished (`None`).
+    pub(super) fn wait_unless_finished<T>(
+        &self,
+        parker: &Parker,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        loop {
+            if let Some(value) = ready() {
+                return Some(value);
+            }
+            // Checked after `ready` left our waker behind and before
+            // parking: `finish` stores the flag, then unparks.
+            if self.finished() {
+                return None;
+            }
+            parker.park();
+        }
+    }
+
     /// The handler returned: no further inline pulls.
     pub(super) fn close(&self) {
         self.open.store(false, Ordering::Release);
@@ -137,7 +172,7 @@ impl BidiShared {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(vespera_loom)))]
 mod tests {
     use std::{sync::mpsc, task::Wake, time::Duration};
 
@@ -194,5 +229,90 @@ mod tests {
         ready_rx.recv().unwrap();
         state.finish();
         producer.join().unwrap();
+    }
+}
+
+/// loom models: `RUSTFLAGS="--cfg vespera_loom" cargo test --release -p
+/// vespera_inprocess --features runtime --lib loom_`.
+#[cfg(all(test, vespera_loom))]
+mod loom_tests {
+    use loom::thread;
+
+    use super::*;
+
+    /// The "channel" of the models: a space flag and the waker a pending
+    /// `reserve` poll leaves behind.
+    struct Channel {
+        space: AtomicBool,
+        waker: Mutex<Option<Arc<Parker>>>,
+    }
+
+    /// The producer side on the real [`BidiShared`]: register the parker,
+    /// then run the wait `send_frame` runs — each `ready` poll leaves the
+    /// waker with the channel first, like a `reserve` poll does.  Returns
+    /// whether the frame was "sent"; a producer that gave up did so only
+    /// after `finish` ran.
+    fn produce(shared: &BidiShared, channel: &Channel) -> bool {
+        let parker = Arc::new(Parker::new());
+        shared.register_producer(&parker);
+        let sent = shared.wait_unless_finished(&parker, || {
+            *channel.waker.lock().unwrap() = Some(Arc::clone(&parker));
+            channel.space.load(Ordering::Acquire).then_some(())
+        });
+        assert!(sent.is_some() || shared.finished());
+        sent.is_some()
+    }
+
+    fn channel() -> Arc<Channel> {
+        Arc::new(Channel {
+            space: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        })
+    }
+
+    /// A body that outlived its dispatch: the channel is full and nobody
+    /// will ever make space, so `finish` is the ONLY wake-up the blocked
+    /// producer gets.  Whether it runs before the registration, between the
+    /// registration and the `finished` check, or after the producer parked,
+    /// the producer returns (loom reports a deadlock otherwise) — and gives
+    /// up, since space never came.
+    #[test]
+    fn loom_finish_alone_releases_a_blocked_send() {
+        loom::model(|| {
+            let shared = BidiShared::new(false);
+            let channel = channel();
+            let producer = {
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || produce(&shared, &channel))
+            };
+            assert!(!shared.finish(), "no producer task handle in the model");
+            assert!(!producer.join().unwrap(), "no space: the send gave up");
+        });
+    }
+
+    /// The same with a consumer that makes space and wakes the waker the
+    /// channel holds, racing the finish: the producer returns in every
+    /// interleaving, whichever of the two wake-ups comes first.
+    #[test]
+    fn loom_finish_racing_a_blocked_send_never_loses_the_wake() {
+        loom::model(|| {
+            let shared = BidiShared::new(false);
+            let channel = channel();
+            let producer = {
+                let shared = Arc::clone(&shared);
+                let channel = Arc::clone(&channel);
+                thread::spawn(move || produce(&shared, &channel))
+            };
+            let consumer = thread::spawn(move || {
+                channel.space.store(true, Ordering::Release);
+                let waker = channel.waker.lock().unwrap().take();
+                if let Some(parker) = waker {
+                    parker.unpark();
+                }
+            });
+            shared.finish();
+            producer.join().unwrap();
+            consumer.join().unwrap();
+        });
     }
 }

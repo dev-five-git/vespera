@@ -435,17 +435,18 @@ pub(super) fn send_frame(
     };
     let mut reserve = pin!(tx.reserve());
     let mut cx = Context::from_waker(&wake.waker);
-    loop {
-        if let Poll::Ready(reserved) = reserve.as_mut().poll(&mut cx) {
-            return reserved.map(|slot| slot.send(frame)).is_ok();
-        }
-        // Checked after the channel holds our waker and before parking:
-        // `finish` stores the flag, then unparks.
-        if shared.finished() {
-            return false;
-        }
-        wake.parker.park();
-    }
+    // `None`: the dispatch finished first; `Some(Err(_))`: the receiver is
+    // gone.
+    let reserved =
+        shared.wait_unless_finished(&wake.parker, || match reserve.as_mut().poll(&mut cx) {
+            Poll::Ready(reserved) => Some(reserved),
+            Poll::Pending => None,
+        });
+    let Some(Ok(slot)) = reserved else {
+        return false;
+    };
+    slot.send(frame);
+    true
 }
 
 fn spawn_request_producer<P>(
