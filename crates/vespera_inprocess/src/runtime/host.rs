@@ -213,6 +213,13 @@ fn refuse_foreign_current_thread(shared: &Handle) {
 ///    panic hook right before the caller's own refusal.  With `panic =
 ///    "abort"` that probe ends the process, like the refusal that would
 ///    follow it and like the panic of Tokio's own `block_on` there.
+///    Where it does not panic inside a multi-thread runtime's `block_on` (or
+///    `Handle::block_on`), Tokio leaves the rest of that one poll without a
+///    cooperative budget, as after any `block_in_place` there (measured: 128
+///    budgeted operations before, unlimited after, 128 again on the next
+///    poll).  The thread is the host's and no worker, so nothing is starved;
+///    it is reached once per shutdown, or once per drive that outwaited the
+///    patience under a foreign current-thread guard.
 pub(super) fn blocks_its_runtime() -> bool {
     inside_a_scheduler() || std::panic::catch_unwind(|| tokio::task::block_in_place(|| ())).is_err()
 }
@@ -226,7 +233,18 @@ pub(super) fn blocks_its_runtime() -> bool {
 /// `EnterGuard`, inside `Handle::block_on` or a multi-thread runtime's
 /// `block_on` — it wakes the waker before it returns.  So one poll of it with
 /// a waker of our own tells the two apart, without a panic.  (The waker a
-/// scheduler kept is woken, to no effect, when that scheduler next runs.)
+/// scheduler kept is woken, to no effect, and released when that scheduler
+/// next runs, or dropped with it when the refusal unwinds out of the
+/// `block_on`: a probe leaves nothing behind.)
+///
+/// This is how Tokio delivers a yield, not a documented contract: the
+/// manifests ask for Tokio 1.55 or later, and the test
+/// `tokio_hands_a_yield_to_the_scheduler_and_to_nothing_else` fails when a
+/// release this workspace moves to delivers it differently.  A Tokio that
+/// woke the waker at once everywhere would only bring back the probe panic
+/// of [`blocks_its_runtime`]'s second half; one that kept it everywhere would
+/// refuse a slow dispatch under any foreign current-thread context and hand
+/// every shutdown of an entered host thread to the background thread.
 fn inside_a_scheduler() -> bool {
     struct Woken(AtomicBool);
     impl Wake for Woken {
@@ -235,9 +253,14 @@ fn inside_a_scheduler() -> bool {
         }
     }
     let woken = Arc::new(Woken(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&woken));
-    let _pending = pin!(tokio::task::yield_now()).poll(&mut Context::from_waker(&waker));
+    poll_a_yield(&Waker::from(Arc::clone(&woken)));
     !woken.0.load(Ordering::Relaxed)
+}
+
+/// One poll of `tokio::task::yield_now` with `waker` (see
+/// [`inside_a_scheduler`]).
+fn poll_a_yield(waker: &Waker) {
+    let _pending = pin!(tokio::task::yield_now()).poll(&mut Context::from_waker(waker));
 }
 
 #[cfg(all(test, not(vespera_loom)))]
@@ -445,5 +468,78 @@ mod tests {
             assert!(blocks_its_runtime());
         }));
         assert!(!blocks_its_runtime());
+        // A worker of a multi-thread runtime runs a scheduler loop too (no
+        // host thread is one).
+        let on_a_worker = multi.spawn(async { inside_a_scheduler() });
+        assert!(multi.block_on(on_a_worker).unwrap());
+    }
+
+    /// The Tokio behavior [`inside_a_scheduler`] reads (it is no documented
+    /// contract, so a Tokio upgrade that changes it must fail here, by name):
+    /// one poll of `yield_now` wakes its waker before it returns and keeps no
+    /// clone of it wherever no scheduler loop runs on the thread; inside the
+    /// `block_on` of a current-thread runtime the scheduler keeps the waker,
+    /// wakes it on its next turn and lets go of it — also when the `block_on`
+    /// is left by an unwind, as a refused dispatch leaves it.  So a probe
+    /// costs a scheduler one wake-up to nobody and leaks nothing.
+    #[test]
+    fn tokio_hands_a_yield_to_the_scheduler_and_to_nothing_else() {
+        const CHANGED: &str = "Tokio changed how `yield_now` delivers its wake-up, which \
+             `inside_a_scheduler` (runtime/host.rs) reads: re-check the refusal probe \
+             before moving to this Tokio release";
+        #[derive(Default)]
+        struct Wakes(std::sync::atomic::AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        /// One probe poll with a waker of its own, the waker dropped.
+        fn probe() -> Arc<Wakes> {
+            let wakes = Arc::new(Wakes::default());
+            poll_a_yield(&Waker::from(Arc::clone(&wakes)));
+            wakes
+        }
+        /// (wake-ups received, clones of the waker still alive).
+        fn seen(wakes: &Arc<Wakes>) -> (usize, usize) {
+            (
+                wakes.0.load(Ordering::Relaxed),
+                Arc::strong_count(wakes) - 1,
+            )
+        }
+        let multi = multi_thread();
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // No scheduler loop on the thread: woken at once, nothing kept.
+        assert_eq!(seen(&probe()), (1, 0), "no runtime: {CHANGED}");
+        {
+            let _guard = single.enter();
+            assert_eq!(seen(&probe()), (1, 0), "a bare guard: {CHANGED}");
+        }
+        multi.block_on(async { assert_eq!(seen(&probe()), (1, 0), "multi-thread: {CHANGED}") });
+        single
+            .handle()
+            .block_on(async { assert_eq!(seen(&probe()), (1, 0), "Handle::block_on: {CHANGED}") });
+
+        // The `block_on` of a current-thread runtime: its scheduler keeps
+        // every probe's waker for its next turn, then wakes and releases it.
+        single.block_on(async {
+            let kept = [probe(), probe(), probe()];
+            for wakes in &kept {
+                assert_eq!(seen(wakes), (0, 1), "kept by the scheduler: {CHANGED}");
+            }
+            tokio::task::yield_now().await;
+            for wakes in &kept {
+                assert_eq!(seen(wakes), (1, 0), "woken and released: {CHANGED}");
+            }
+        });
+        // Left by an unwind (the refusal): the scheduler drops what it kept.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            single.block_on(async { std::panic::resume_unwind(Box::new(probe())) })
+        }));
+        let kept = unwound.unwrap_err().downcast::<Arc<Wakes>>().unwrap();
+        assert_eq!(seen(&kept).1, 0, "dropped with the block_on: {CHANGED}");
     }
 }
