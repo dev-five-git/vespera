@@ -18,7 +18,9 @@ import java.util.Map;
  *       and lets the first request-id header the Rust response carries
  *       <em>replace</em> it instead of duplicating it;</li>
  *   <li>records whether the wire response metadata flagged a caught Rust
- *       panic ({@code "panicked":"true"});</li>
+ *       panic ({@code "panicked":"true"}) or a lost response of a handler
+ *       that ran ({@code "handler_ran":"true"}, reported to the
+ *       {@link ProxyExchange} it is attached to);</li>
  *   <li>remembers which headers the proxy wrote, so a proxy error
  *       ({@link #resetProxyOutput()}) drops only those and keeps the headers
  *       servlet filters set before the proxy ran (CORS, security headers,
@@ -40,6 +42,8 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     private boolean defaultApplied;
     private boolean upstreamRequestId;
     private boolean panicked;
+    /** The exchange a {@code handler_ran} flag is reported to ({@code null} in tests). */
+    ProxyExchange exchange;
     /**
      * Headers the proxy wrote: {@code writtenNames[i]} / {@code writtenValues[i]}
      * for {@code i < writtenCount}. Lazily created, or adopted from the
@@ -378,6 +382,20 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
 
     boolean panicked() {
         return panicked;
+    }
+
+    /** The wire flagged {@code handler_ran}: tell the attached exchange (its WARN wording). */
+    void markHandlerRan() {
+        if (exchange != null) {
+            exchange.handlerRan = true;
+        }
+    }
+
+    /** {@link #markHandlerRan()} when {@code response} is a proxy wrapper. */
+    static void markHandlerRan(HttpServletResponse response) {
+        if (response instanceof ProxyServletResponse proxied) {
+            proxied.markHandlerRan();
+        }
     }
 
     /** Flag {@code response} as panicked when it is a proxy wrapper. */

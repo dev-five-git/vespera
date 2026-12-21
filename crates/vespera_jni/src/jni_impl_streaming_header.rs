@@ -689,25 +689,27 @@ fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
         notify_setup_failed(env, args.header_consumer, args.output_stream, args.flags);
         return;
     };
+    // The handler of a stashed response already ran: every failure to
+    // deliver it carries `"handler_ran":"true"` (no blind retry).
     let Some(runtime) = runtime() else {
         mark_streaming_buffer_reusable(push.lease, 0, None);
         notify_local_wire(
             env,
             args.header_consumer,
             args.output_stream,
-            &runtime_unavailable_wire(),
+            &crate::jni_impl::direct_stash::closed_refusal_wire(),
             args.flags,
         );
         return;
     };
     let Some(pending) = crate::jni_impl::direct_stash::take_stashed(args.token) else {
         // A shutdown cleared the stash after the overflow was stashed: the
-        // retryable `503` of every other request, not "expired".
+        // closed-stash refusal, not "expired".
         mark_streaming_buffer_reusable(push.lease, 0, None);
         let wire = if vespera_inprocess::runtime::runtime_shut_down() {
-            runtime_unavailable_wire()
+            crate::jni_impl::direct_stash::closed_refusal_wire()
         } else {
-            vespera_inprocess::error_wire(500, STASH_EXPIRED_MSG)
+            vespera_inprocess::handler_ran_error_wire(500, STASH_EXPIRED_MSG)
         };
         notify_local_wire(
             env,

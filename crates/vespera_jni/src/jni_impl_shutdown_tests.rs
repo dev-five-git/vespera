@@ -182,12 +182,13 @@ fn shutdown_makes_later_dispatches_answer_503() {
     fetch_after_shutdown_retries_with_a_larger_buffer();
 }
 
-/// A `fetch0` after the shutdown answers the `503` wire.  A buffer too small
-/// for it gets `-(len)` (the caller retries with a larger one), never
-/// `Integer.MIN_VALUE`, which reads as "expired": the retry reads the same
-/// `503` again.
+/// A `fetchAt0` after the shutdown answers the closed-stash refusal (`500`,
+/// `"handler_ran":"true"`: the shutdown dropped a response whose handler
+/// ran).  A buffer too small for it gets `-(len)` (the caller retries with a
+/// larger one), never `Integer.MIN_VALUE`, which reads as "expired": the
+/// retry reads the same wire again.
 fn fetch_after_shutdown_retries_with_a_larger_buffer() {
-    let wire = runtime_unavailable_wire();
+    let wire = super::direct::stash::closed_refusal_wire();
     let len = i32::try_from(wire.len()).unwrap();
     let mut small = [0xAAu8; 16];
     assert_eq!(
@@ -198,14 +199,15 @@ fn fetch_after_shutdown_retries_with_a_larger_buffer() {
     assert_eq!(small[..9], [0; 9], "the handle area is zeroed");
     let mut big = vec![0u8; wire.len()];
     assert_eq!(super::direct::stash::fetch_into(1, &mut big), len);
-    let (header, body) = status_and_body(&big);
-    assert!(header.contains(r#""status":503"#), "{header}");
-    assert_eq!(body, RUNTIME_SHUT_DOWN_MSG.as_bytes());
+    let (header, _) = status_and_body(&big);
+    assert!(header.contains(r#""status":500"#), "{header}");
+    assert!(header.contains(r#""handler_ran":"true""#), "{header}");
+    assert_eq!(big, wire);
 }
 
 /// An overflow stashed once the shutdown has cleared the stash (its drain
 /// timed out on the dispatch) is not kept: nothing would release it.  The
-/// caller gets the retryable `503` instead of a handle.
+/// caller gets the `handler_ran` `500` instead of a handle.
 fn overflow_after_shutdown_is_not_stashed() {
     let pending = match tokio::runtime::Builder::new_current_thread()
         .build()
@@ -226,13 +228,14 @@ fn overflow_after_shutdown_is_not_stashed() {
     );
     let len = usize::try_from(code).expect("a complete wire");
     let (header, _) = status_and_body(&out[..len]);
-    assert!(header.contains(r#""status":503"#), "{header}");
+    assert!(header.contains(r#""status":500"#), "{header}");
+    assert!(header.contains(r#""handler_ran":"true""#), "{header}");
 }
 
 /// A DIRECT overflow during the shutdown's drain is stashed: the dispatch
 /// still holds its lease, and the stash closes only in the cleanup that runs
 /// after the drain.  Once that cleanup has run, an overflow answers the
-/// retryable `503` instead of a handle.  Runs in a CHILD process: the runtime
+/// `handler_ran` `500` instead of a handle.  Runs in a CHILD process: the runtime
 /// and the stash are process-global.
 #[test]
 fn overflow_during_the_drain_is_stashed_until_the_clear() {
@@ -286,7 +289,7 @@ fn overflow_during_the_drain_is_stashed_until_the_clear() {
         "the clear after the drain drops the stashed response"
     );
 
-    // After the clear the stash is closed: the same overflow is a 503.
+    // After the clear the stash is closed: the same overflow is refused.
     let pending = match tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("runtime")
@@ -299,8 +302,9 @@ fn overflow_during_the_drain_is_stashed_until_the_clear() {
     };
     let mut after = vec![0u8; 1024];
     let code = super::direct::stash::stash_overflow(&mut after, pending);
-    let len = usize::try_from(code).expect("a complete 503 wire");
+    let len = usize::try_from(code).expect("a complete refusal wire");
     let (header, _) = status_and_body(&after[..len]);
-    assert!(header.contains(r#""status":503"#), "{header}");
+    assert!(header.contains(r#""status":500"#), "{header}");
+    assert!(header.contains(r#""handler_ran":"true""#), "{header}");
     assert_eq!(super::direct::stash::stashed_count(), 0);
 }

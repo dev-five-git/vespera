@@ -117,7 +117,7 @@ final class HeaderPolicy {
      * parsed value is kept ({@link #declaredContentLength()}).
      */
     static final class ResponseHeaderAccumulator implements BiConsumer<String, String>,
-            WireHeaderReader.PanicFlagSink, WireHeaderReader.ContentLengthSink {
+            WireHeaderSinks.FlagSink, WireHeaderSinks.ContentLengthSink {
         private static final String[] NONE = new String[0];
         String[] names = NONE;
         String[] values = NONE;
@@ -127,6 +127,8 @@ final class HeaderPolicy {
         int status = 500;
         /** Whether the wire metadata flagged a caught Rust panic. */
         boolean panicked;
+        /** Whether the wire metadata flagged {@code handler_ran} (the handler ran, its response was lost). */
+        boolean handlerRan;
         /** -1 = absent, -2 = present but invalid/conflicting, else the value. */
         private long declaredContentLength = -1;
 
@@ -160,6 +162,7 @@ final class HeaderPolicy {
             connectionTokens = null;
             status = 500;
             panicked = false;
+            handlerRan = false;
             declaredContentLength = -1;
             state.accumulator = this;
         }
@@ -167,6 +170,11 @@ final class HeaderPolicy {
         @Override
         public void markPanicked() {
             panicked = true;
+        }
+
+        @Override
+        public void markHandlerRan() {
+            handlerRan = true;
         }
 
         int size() {

@@ -264,6 +264,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         ProxyExchange px = new ProxyExchange(log, observers, appTags, method, requestId);
         ReactiveProxyResponse out = new ReactiveProxyResponse(
                 exchange.getResponse(), requestIdHeader, requestId, cors);
+        out.exchange = px;
         px.path = pathWithinApplication(request);
         out.applyDefaultRequestId();
         ReactiveProxyCall call = new ReactiveProxyCall(this, exchange, out, px, method);

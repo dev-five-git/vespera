@@ -7,6 +7,13 @@ mod content_type;
 pub use content_type::{
     DEFAULT_DEFAULT_JSON_CONTENT_TYPE, default_json_content_type, set_default_json_content_type,
 };
+mod direct_stash;
+pub use direct_stash::{
+    DEFAULT_DIRECT_STASH_MAX_ENTRIES, DEFAULT_DIRECT_STASH_TTL, DIRECT_STASH_BUFFERED_RESPONSES,
+    DIRECT_STASH_FALLBACK_MAX_BYTES, default_direct_stash_max_bytes, direct_stash_max_bytes,
+    direct_stash_max_entries, direct_stash_ttl, set_direct_stash_max_bytes,
+    set_direct_stash_max_entries, set_direct_stash_ttl,
+};
 mod limits;
 pub use limits::{
     DEFAULT_MAX_BUFFERED_RESPONSE_BYTES, DEFAULT_MAX_STREAMING_REQUEST_PRODUCERS, dispatch_timeout,

@@ -12,16 +12,16 @@ import org.junit.jupiter.api.Test;
 
 /**
  * A runtime shutdown clears the DIRECT overflow stash after draining the
- * in-flight dispatches, possibly between {@code dispatchResumable0} and the
- * fetch / stream of its entry. That request must get the retryable {@code 503}
- * every other request gets during shutdown, not the {@code 500} "stash entry
- * expired" answer. Runs {@link StashShutdownProbe} in a child JVM: the
+ * in-flight dispatches, possibly between {@code dispatchResumableAt0} and the
+ * fetch / stream of its entry. The handler of that request already ran, so it
+ * gets a {@code 500} flagged {@code "handler_ran":"true"} (never a retryable
+ * {@code 503}), not the plain "stash entry expired" answer. Runs {@link StashShutdownProbe} in a child JVM: the
  * shutdown is irreversible for the process.
  */
 class DirectStashShutdownE2ETest {
 
     @Test
-    void stashEntryClearedByShutdownAnswers503() throws Exception {
+    void stashEntryClearedByShutdownAnswersHandlerRan500() throws Exception {
         String java = ProcessHandle.current().info().command().orElse("java");
         List<String> command = new ArrayList<>(List.of(
                 java, "-cp", System.getProperty("java.class.path")));
@@ -44,7 +44,7 @@ class DirectStashShutdownE2ETest {
             }
             String text = new String(Files.readAllBytes(log), StandardCharsets.UTF_8);
             assertTrue(exited, "probe JVM did not exit within 60 s:\n" + text);
-            assertTrue(text.contains("RESULT true 503 503"), text);
+            assertTrue(text.contains("RESULT true 500 500 true true"), text);
         } finally {
             Files.deleteIfExists(log);
         }
