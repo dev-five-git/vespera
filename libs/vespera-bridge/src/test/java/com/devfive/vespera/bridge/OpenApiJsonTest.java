@@ -116,8 +116,43 @@ class OpenApiJsonTest {
         org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"),
                 new OpenApiJson.JsonNumber("1.0000000001"));
         org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"), "1");
-        // An exponent beyond BigDecimal's range is rejected like any malformed input.
-        assertThrows(IllegalArgumentException.class, () -> OpenApiJson.parse("1e99999999999"));
+    }
+
+    /**
+     * An exponent beyond {@code BigDecimal}'s {@code int} scale is still a JSON number: it
+     * is read, written back as its text and compared by that text (never a failure).
+     */
+    @Test
+    void numbersBeyondBigDecimalAreKeptAsText() {
+        String json = "[1e2147483648,-1E-2147483649,1e99999999999,0e2147483648,10e2147483647,1e2147483647]";
+        Object tree = OpenApiJson.parse(json);
+        assertEquals(json, OpenApiJson.write(tree));
+        assertEquals(json, new String(OpenApiJson.writeUtf8(tree), StandardCharsets.UTF_8));
+        assertEquals(tree, OpenApiJson.parse(json));
+        assertEquals(tree.hashCode(), OpenApiJson.parse(json).hashCode());
+        assertEquals(tree, OpenApiJson.deepCopy(tree));
+
+        OpenApiJson.JsonNumber beyond = new OpenApiJson.JsonNumber("1e2147483648");
+        assertNull(beyond.value());
+        assertEquals(beyond, new OpenApiJson.JsonNumber("1e2147483648"));
+        assertEquals(beyond.hashCode(), new OpenApiJson.JsonNumber("1e2147483648").hashCode());
+        // Another spelling of the same value is a different text: not equal, in either direction.
+        org.junit.jupiter.api.Assertions.assertNotEquals(beyond, new OpenApiJson.JsonNumber("10e2147483647"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("10e2147483647"), beyond);
+        org.junit.jupiter.api.Assertions.assertNotEquals(beyond, new OpenApiJson.JsonNumber("1"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(new OpenApiJson.JsonNumber("1"), beyond);
+
+        // The largest scales BigDecimal does hold still compare by value, and hash alike
+        // (stripTrailingZeros overflows the scale for the first one).
+        OpenApiJson.JsonNumber edge = new OpenApiJson.JsonNumber("10e2147483647");
+        OpenApiJson.JsonNumber same = new OpenApiJson.JsonNumber("100e2147483646");
+        assertEquals(edge, same);
+        assertEquals(edge.hashCode(), same.hashCode());
+        assertEquals(new OpenApiJson.JsonNumber("1e2147483647"), new OpenApiJson.JsonNumber("10e2147483646"));
+        assertEquals(new OpenApiJson.JsonNumber("1e2147483647").hashCode(),
+                new OpenApiJson.JsonNumber("10e2147483646").hashCode());
+        // The value is made on demand only: writing a number back never builds it.
+        assertEquals("[1e400]", OpenApiJson.write(OpenApiJson.parse("[1e400]")));
     }
 
     @Test

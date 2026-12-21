@@ -18,20 +18,39 @@ import java.util.Map;
  * and its last value), an array an {@link ArrayList}, a string a
  * {@link String}, a number a {@link JsonNumber} (its source text, written back
  * exactly as read: {@code 1e10}, {@code 0.0000001} and {@code -0} stay as they
- * are; compared numerically, so {@code 1} equals {@code 1.0}),
+ * are; compared numerically, so {@code 1} equals {@code 1.0}; a number no
+ * {@link BigDecimal} can hold, {@code 1e2147483648}, is still read, and
+ * compared by its text),
  * {@code true} / {@code false} a {@link Boolean} and {@code null} Java
  * {@code null}. Equality is {@link Object#equals} (deep for maps and lists).
  *
  * <p>The merger does its tree work here so it never links against a Jackson
- * major version: springdoc 2.x / 3.2.0 bring swagger-core 2.2.x on Jackson 2
- * ({@code com.fasterxml.jackson}), springdoc 3.2.1+ swagger-core 3 on
- * Jackson 3 ({@code tools.jackson}). Only the final text crosses into
- * swagger's own mapper ({@link SwaggerJson31}).
+ * major version: springdoc 2.x and 3.0 - 3.2.0 bring swagger-core 2.2.x on
+ * Jackson 2 ({@code com.fasterxml.jackson}), springdoc 3.2.1+ swagger-core 3 on
+ * Jackson 3 ({@code tools.jackson}). Only JSON crosses into swagger's own
+ * mapper ({@link SwaggerJson31}): the merged document as UTF-8 bytes, and
+ * springdoc's own components back as text.
+ *
+ * <p>Nesting is bounded by {@link #MAX_DEPTH} at {@link #parse}, which is the
+ * only way the merger obtains a tree, so every recursive pass over one is
+ * bounded too.
  */
 final class OpenApiJson {
 
-    /** Nesting bound (Jackson's default {@code maxNestingDepth}): deeper input is rejected, never a stack overflow. */
-    static final int MAX_DEPTH = 1000;
+    /**
+     * Nesting bound: deeper input is rejected by {@link #parse} with an
+     * {@link IllegalArgumentException}, never a {@link StackOverflowError}. Every later pass
+     * over a parsed tree is recursive too (the copy, the writers, {@link Object#equals}, the
+     * merger's {@code $ref} walks, and swagger's own mapper reading the result), on whatever
+     * thread asked for the api-docs, so the bound is far below Jackson's 1000 and equals
+     * {@code serde_json}'s recursion limit. Measured on a cold JVM (interpreted frames, the
+     * worst case): at this depth every pass here fits a 96 KiB stack and swagger's mapper
+     * (Jackson 2 and 3) a 160 KiB one; at 256 the mapper needed more than 256 KiB. No real
+     * OpenAPI document comes near it: an inline object schema nested 60 deep is 120 levels,
+     * and named Rust types are {@code $ref}s. The merger adds at most three levels to an
+     * operation (its app-header parameter), which sits near the root.
+     */
+    static final int MAX_DEPTH = 128;
 
     private OpenApiJson() {
     }
@@ -47,27 +66,67 @@ final class OpenApiJson {
      */
     static final class JsonNumber {
         private final String text;
-        private final BigDecimal value;
+        /**
+         * The value, made on the first comparison (most numbers are only written back):
+         * a {@link BigDecimal}, or {@link #text} itself when no {@code BigDecimal} can hold
+         * it (an exponent beyond its {@code int} scale, {@code 1e2147483648}).
+         */
+        private Object value;
 
         /** {@code text} must be an RFC 8259 number (the parser checked it). */
         JsonNumber(String text) {
             this.text = text;
-            this.value = new BigDecimal(text);
         }
 
+        /** The value, or {@code null} for a number beyond {@link BigDecimal}. */
         BigDecimal value() {
-            return value;
+            Object v = value;
+            if (v == null) {
+                try {
+                    v = new BigDecimal(text);
+                } catch (ArithmeticException | NumberFormatException beyond) {
+                    v = text;
+                }
+                value = v;
+            }
+            return v instanceof BigDecimal decimal ? decimal : null;
         }
 
+        /**
+         * The same text, or the same value. A number beyond {@link BigDecimal} equals only
+         * its own text: such a component is then renamed instead of shared, never a failure.
+         */
         @Override
         public boolean equals(Object other) {
-            return other == this || other instanceof JsonNumber number && value.compareTo(number.value) == 0;
+            if (other == this) {
+                return true;
+            }
+            if (!(other instanceof JsonNumber number)) {
+                return false;
+            }
+            if (text.equals(number.text)) {
+                return true;
+            }
+            BigDecimal mine = value();
+            BigDecimal theirs = mine == null ? null : number.value();
+            return theirs != null && mine.compareTo(theirs) == 0;
         }
 
         @Override
         public int hashCode() {
-            // Consistent with compareTo: equal values strip to the same unscaled value and scale.
-            return value.signum() == 0 ? 0 : value.stripTrailingZeros().hashCode();
+            BigDecimal decimal = value();
+            if (decimal == null) {
+                return text.hashCode();
+            }
+            if (decimal.signum() == 0) {
+                return 0;
+            }
+            try {
+                // Consistent with compareTo: equal values strip to the same unscaled value and scale.
+                return decimal.stripTrailingZeros().hashCode();
+            } catch (ArithmeticException scaleOverflow) { // 10e2147483647: every equal value lands here
+                return 1;
+            }
         }
 
         /** The source text. */
@@ -93,14 +152,19 @@ final class OpenApiJson {
     static Object deepCopy(Object node) {
         Map<String, Object> object = asObject(node);
         if (object != null) {
+            // Plain loops, not forEach lambdas: one stack frame per level instead of three.
             Map<String, Object> copy = new LinkedHashMap<>();
-            object.forEach((key, value) -> copy.put(key, deepCopy(value)));
+            for (Map.Entry<String, Object> entry : object.entrySet()) {
+                copy.put(entry.getKey(), deepCopy(entry.getValue()));
+            }
             return copy;
         }
         List<Object> array = asArray(node);
         if (array != null) {
             List<Object> copy = new ArrayList<>(array.size());
-            array.forEach(value -> copy.add(deepCopy(value)));
+            for (Object value : array) {
+                copy.add(deepCopy(value));
+            }
             return copy;
         }
         return node;
@@ -536,11 +600,8 @@ final class OpenApiJson {
                     throw error("invalid number");
                 }
             }
-            try {
-                return new JsonNumber(text.substring(start, pos));
-            } catch (NumberFormatException outOfRange) { // an exponent beyond BigDecimal's int scale
-                throw error("number out of range");
-            }
+            // Kept as text: no value is computed here, so no exponent is out of range.
+            return new JsonNumber(text.substring(start, pos));
         }
 
         /** Consume {@code [0-9]+}; false when there was none. */
