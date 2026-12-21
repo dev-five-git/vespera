@@ -3,7 +3,9 @@
 //! Provides functions to detect and handle circular references between
 //! `SeaORM` models when generating schema types.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -115,12 +117,44 @@ fn reaches_module(
     if !visited.insert(module.to_vec()) {
         return false;
     }
+    fk_targets(module)
+        .iter()
+        .any(|next| next == target || reaches_module(next, target, visited))
+}
+
+/// The modules the `HasOne` / `BelongsTo` relations of the `Model` of `module` target
+/// (none without a model).
+///
+/// Memoized per crate layout and module while every file the lookup read is unchanged
+/// (`file_cache::Tracked`): every analysis walks the relation chain, and each step
+/// was a cross-invocation path lookup plus a parse of the model's definition.
+fn fk_targets(module: &[String]) -> Rc<[Vec<String>]> {
+    use super::file_cache::Tracked;
+    type Key = (Option<super::crate_layout::CrateLayout>, Vec<String>);
+    thread_local! {
+        static TARGETS: RefCell<HashMap<Key, Tracked<Rc<[Vec<String>]>>>> =
+            RefCell::new(HashMap::new());
+    }
+    let key: Key = (super::crate_layout::crate_layout(), module.to_vec());
+    if let Some(targets) =
+        TARGETS.with(|memo| memo.borrow_mut().get_mut(&key).and_then(Tracked::get))
+    {
+        return targets;
+    }
+    let entry = Tracked::compute(|| fk_targets_uncached(module));
+    let targets = Rc::clone(entry.peek());
+    TARGETS.with(|memo| memo.borrow_mut().insert(key, entry));
+    targets
+}
+
+/// [`fk_targets`] without the memo.
+fn fk_targets_uncached(module: &[String]) -> Rc<[Vec<String>]> {
     // A stored definition always parses.
     let Some(parsed) =
         super::file_cache::get_struct_from_schema_path(&format!("{}::Model", module.join("::")))
             .and_then(|model| super::file_cache::parse_struct_cached(&model.definition).ok())
     else {
-        return false;
+        return Rc::from([]);
     };
     parsed
         .fields
@@ -129,7 +163,7 @@ fn reaches_module(
             seaorm_relation_kind(&field.ty).is_some_and(SeaOrmRelationKind::is_fk_backed)
         })
         .filter_map(|field| relation_target_module(&field.ty, module))
-        .any(|next| next == target || reaches_module(&next, target, visited))
+        .collect()
 }
 
 fn transparent_inner_type<'a>(ty: &'a syn::Type, wrapper: &str) -> Option<&'a syn::Type> {
@@ -518,6 +552,15 @@ mod tests {
             analysis(
                 "d",
                 "pub struct Model { pub id: i32, pub next: BelongsTo<super::h::Entity> }"
+            ),
+            ["next"]
+        );
+        // The unchanged chain (`c -> a`) is served from the relation-target memo, with
+        // the same answer.
+        assert_eq!(
+            analysis(
+                "b",
+                "pub struct Model { pub id: i32, pub next: BelongsTo<super::c::Entity> }"
             ),
             ["next"]
         );
