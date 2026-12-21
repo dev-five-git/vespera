@@ -331,17 +331,7 @@ impl RuntimeLease {
         // `Handle::block_on` (whose parker is a thread-local too), a dispatch
         // from a thread-local destructor after this one was torn down
         // panics; a host guard answers its panic wire.
-        HOST_PARKER.with(|host| {
-            let mut cx = Context::from_waker(&host.waker);
-            // A spin request left by an earlier dispatch on this thread.
-            crate::park::set_spin_waits(false);
-            loop {
-                if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                    return output;
-                }
-                host.wait();
-            }
-        })
+        HOST_PARKER.with(|host| host.drive(future.as_mut()))
     }
 }
 
@@ -371,6 +361,20 @@ impl HostParker {
         let parker = Arc::new(Parker::new());
         let waker = Waker::from(Arc::clone(&parker));
         Self { parker, waker }
+    }
+
+    /// Poll `future` to completion on this thread, waiting on the parker
+    /// between polls.
+    fn drive<F: Future>(&self, mut future: std::pin::Pin<&mut F>) -> F::Output {
+        let mut cx = Context::from_waker(&self.waker);
+        // A spin request left by an earlier dispatch on this thread.
+        crate::park::set_spin_waits(false);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            self.wait();
+        }
     }
 
     /// Wait for the next wake-up: park, after a bounded spin while the
