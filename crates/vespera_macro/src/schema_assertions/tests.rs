@@ -945,3 +945,25 @@ fn accepted_projection_is_not_refused_by_the_derive(#[case] src: &str) {
     let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
     assert!(!out.contains("compile_error"), "{out}");
 }
+
+/// Every leaf assertion of one type sits in a single `const _` item, each in a
+/// block of its own with its own generic fn (so the "required by a bound" note
+/// stays on its field); a type with no asserted leaf emits no item.
+#[test]
+fn leaf_assertions_of_a_type_share_one_const_item() {
+    let input: syn::DeriveInput =
+        syn::parse_str("struct S { a: Wire, b: Vec<Other>, c: String }").unwrap();
+    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    assert_eq!(out.matches("const _ : () =").count(), 1, "{out}");
+    assert_eq!(
+        out.matches("const fn __vespera_assert_schema").count(),
+        2,
+        "{out}"
+    );
+    assert!(
+        out.contains("< Wire >") && out.contains("< Other >"),
+        "{out}"
+    );
+    let input: syn::DeriveInput = syn::parse_str("struct S { c: String }").unwrap();
+    assert!(emit_field_assertions(&input, &constraints_for(&input)).is_empty());
+}

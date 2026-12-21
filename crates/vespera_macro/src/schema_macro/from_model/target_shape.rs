@@ -68,7 +68,13 @@ pub(super) fn target_shape(
         compute_target_shape(module, schema_name, model_def)
     });
     let shape = *entry.peek();
-    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
+    MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        // An edited model is a new key: the entries of its earlier definitions
+        // are dropped, so a long-lived rust-analyzer server keeps one per target.
+        memo.retain(|(layout, path, name, _), _| (layout, path, name) != (&key.0, &key.1, &key.2));
+        memo.insert(key, entry);
+    });
     shape
 }
 
