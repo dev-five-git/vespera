@@ -672,11 +672,12 @@ fn test_generate_router_code_with_docs_and_merge() {
         "Should call merge on spec, got: {code}"
     );
     // The docs handler serves the merged spec. The helper's own definition
-    // also contains the name, so count the call sites apart from it.
+    // also contains the name, so count the call sites apart from it: the
+    // blocking-pool `prepare` and the `respond` that follows.
     assert_eq!(
         code.matches("__vespera_merged_spec ()").count()
             - code.matches("fn __vespera_merged_spec ()").count(),
-        1,
+        2,
         "{code}"
     );
 }
@@ -704,11 +705,11 @@ fn test_generate_router_code_with_redoc_and_merge() {
         "Should use OnceLock for merged redoc"
     );
     assert!(code.contains("docs :: redoc_html"), "{code}");
-    // The ReDoc handler serves the merged spec.
+    // The ReDoc handler serves the merged spec (`prepare`, then `respond`).
     assert_eq!(
         code.matches("__vespera_merged_spec ()").count()
             - code.matches("fn __vespera_merged_spec ()").count(),
-        1,
+        2,
         "{code}"
     );
 }
@@ -730,13 +731,13 @@ fn test_generate_router_code_with_both_docs_and_merge() {
     );
     let code = result.to_string();
 
-    // Both the docs and the redoc handler serve the merged spec: two calls
-    // besides the helper's own definition (`MERGED_SPEC` appears only inside
+    // Both the docs and the redoc handler serve the merged spec (`prepare`,
+    // then `respond`, each): four calls besides the helper's own definition (`MERGED_SPEC` appears only inside
     // the helper, so counting it proved nothing about the handlers).
     let merged_calls = code.matches("__vespera_merged_spec ()").count()
         - code.matches("fn __vespera_merged_spec ()").count();
     assert_eq!(
-        merged_calls, 2,
+        merged_calls, 4,
         "docs and redoc must call the merged spec: {code}"
     );
     assert!(code.contains("docs :: swagger_ui_html") && code.contains("docs :: redoc_html"));

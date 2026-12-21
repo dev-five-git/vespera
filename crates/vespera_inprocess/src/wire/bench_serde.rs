@@ -462,13 +462,19 @@ pub fn bench_parse_serde(header_json: &[u8]) -> usize {
 /// Differential-fuzz view of the hand-rolled parse: the FULL decoded header
 /// as its `Debug` repr (`None` on reject).  `Cow`'s `Debug` prints the
 /// string either way, so borrowed vs owned never differs — field values,
-/// header order / duplicates and the principal all do.  Doc-hidden.
+/// header order / duplicates and the principal all do.  The principal's
+/// attribute map is appended in full: its `Debug` redacts the values, which
+/// the oracle must still compare.  Doc-hidden.
 #[doc(hidden)]
 #[must_use]
 pub fn bench_parse_hand_repr(header_json: &[u8]) -> Option<String> {
-    parse_wire_header(header_json)
-        .ok()
-        .map(|h| format!("{h:?}"))
+    parse_wire_header(header_json).ok().map(|h| header_repr(&h))
+}
+
+/// The `Debug` repr of `header` plus its principal's attribute values.
+fn header_repr(header: &WireRequestHeader<'_>) -> String {
+    let attributes = header.principal.as_ref().map(|p| &p.attributes);
+    format!("{header:?} attributes: {attributes:?}")
 }
 
 /// [`bench_parse_hand_repr`] for the `serde_json` twin (same shape).
@@ -477,7 +483,7 @@ pub fn bench_parse_hand_repr(header_json: &[u8]) -> Option<String> {
 pub fn bench_parse_serde_repr(header_json: &[u8]) -> Option<String> {
     parse_wire_header_serde(header_json)
         .ok()
-        .map(|h| format!("{h:?}"))
+        .map(|h| header_repr(&h))
 }
 
 /// Sum of every decoded field's byte length — forces materialisation of
@@ -565,6 +571,13 @@ mod tests {
         assert_ne!(
             bench_parse_hand_repr(swapped),
             bench_parse_hand_repr(original)
+        );
+        // Attribute values are redacted in `Debug` but still told apart.
+        let other_value = br#"{"v":1,"method":"GET","path":"/p","principal":{"name":"n","attributes":{"k":"w"}}}"#;
+        let same_key = br#"{"v":1,"method":"GET","path":"/p","principal":{"name":"n","attributes":{"k":"v"}}}"#;
+        assert_ne!(
+            bench_parse_hand_repr(other_value),
+            bench_parse_hand_repr(same_key)
         );
         assert_eq!(bench_parse_hand_repr(b"{"), None);
         assert_eq!(bench_parse_serde_repr(b"{"), None);

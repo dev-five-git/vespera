@@ -47,15 +47,13 @@ default = [
 # `multipart/form-data` support: `vespera::multipart` (`TypedMultipart`,
 # `FieldData`, `NamedTempFile` uploads), `#[derive(Multipart)]` and
 # `schema_type!(..., multipart)`. Pulls in tempfile, axum's / axum-extra's
-# multer-based multipart extractors and tokio's fs / io-util. Without it, a
+# multer-based multipart extractors and tokio's `rt` (`spawn_blocking`). Without it, a
 # `#[derive(Multipart)]` (also emitted by `schema_type!(..., multipart)`) is a
 # compile error naming this feature.
 multipart = [
     "dep:tempfile",
     "axum/multipart",
     "axum-extra/multipart",
-    "tokio/fs",
-    "tokio/io-util",
     "tokio/rt",
 ]
 cron = ["tokio/rt", "tokio/sync", "vespera_core/cron-chrono", "vespera_macro/cron"]
@@ -92,7 +90,7 @@ mimalloc = ["vespera_jni?/mimalloc"]
 # Runtime validation: `#[derive(Schema)]` additionally emits
 # `impl garde::Validate` and the `Validated<T>` extractor is enabled.
 # The `garde` crate is bundled internally and never named by user code.
-validation = ["dep:garde", "dep:regex", "dep:serde_path_to_error", "vespera_macro/validation"]
+validation = ["dep:garde", "dep:regex", "dep:serde_path_to_error", "vespera_core/pattern", "vespera_macro/validation"]
 # axum's `MatchedPath` extractor (`vespera::axum::extract::MatchedPath`, the
 # route template a request matched). Off by default: with it on, axum inserts
 # the extension into every routed request (a boxed `Arc<str>` clone), whether
@@ -119,11 +117,13 @@ serde_json = "1.0.157"
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
 # Used by the `Serve` extension trait to bind a TcpListener and drive
-# axum::serve.  The `multipart` feature adds `fs` + `io-util` + `rt` so the
-# multipart extractor keeps temp-file I/O off the async workers (tokio::fs
-# writes, spawn_blocking).  Always present because virtually every axum
+# axum::serve.  The `multipart` feature adds `rt` so the multipart extractor
+# keeps temp-file I/O off the async workers (`spawn_blocking` around std file
+# writes; no `tokio::fs` / `tokio::io`).  `rt` itself is always on (axum's
+# `tokio` feature needs it too): the docs routes build a runtime-merged
+# document on the blocking pool.  Always present because virtually every axum
 # user already has tokio in their dependency graph.
-tokio = { version = "1.55", features = ["net"] }
+tokio = { version = "1.55", features = ["net", "rt"] }
 vespera_inprocess = { workspace = true, optional = true }
 vespera_jni = { workspace = true, optional = true }
 # Hidden behind `validation` feature; re-exported via the private
@@ -135,8 +135,9 @@ garde = { workspace = true, optional = true }
 # so without this a user app whose one dependency is `vespera` would get no
 # Unicode tables: `\w`, `\d`, `\s`, `\b`, `(?i)` or `\p{..}` pass the macro's
 # compile-time `regex-syntax` check (default features = full Unicode) and then
-# panic in `Regex::new` on the first request. `unicode` makes the runtime accept
-# exactly what the macro accepts. The cheap `perf-*` engines are on; `perf-dfa`
+# fail in `Regex::new` on the first request. `unicode` makes the runtime accept
+# exactly what the macro accepts (`\d`, `\w`, `\s`, `\b` are then compiled with
+# their ECMA-262 meaning, see `vespera_core::pattern`, whose `build` both the macro and the runtime call). The cheap `perf-*` engines are on; `perf-dfa`
 # (the lazy DFA, a per-regex-per-thread cache) is deliberately not, and the
 # emitted regex caps that cache anyway in case a user enables it
 # (`__validation::compile_pattern`).

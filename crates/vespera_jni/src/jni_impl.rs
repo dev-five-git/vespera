@@ -66,30 +66,30 @@ pub fn shutdown_runtime(timeout: std::time::Duration) -> bool {
 /// Check-and-clear the pending Java exception, reporting whether one
 /// was pending (and therefore cleared).
 ///
-/// This is the shared check-and-clear helper of the JNI symbol modules:
-/// [`clear_pending_exception`] below (used by the direct-buffer, park,
-/// streaming-header and async symbols) and the streaming closures in
-/// `crate::streaming_closures` route through it, so a policy change
-/// (e.g. logging the exception before clearing, or `exception_describe()`
-/// in debug builds) made here reaches all of them.  It is NOT the only
-/// site: three low-level spots clear directly and must be updated by
-/// hand for such a change — the daemon-attach scrub in `daemon_env.rs`,
-/// the `GetByteArrayRegion` check in `jni_buf.rs`, and the typed-throw
-/// fallback in `jni_impl_support::throw_streaming_abort`.
+/// This is the check-and-clear helper of the code that holds a `jni::Env`
+/// — the COLD paths: [`clear_pending_exception`] below (setup failures of
+/// the direct-buffer, park, streaming and async symbols, the method-cache
+/// resolution, the local-reference fallbacks `call_header_consumer_local` /
+/// `write_output_local` / `complete_future_local` in
+/// `crate::streaming_closures`).  A policy change made here (logging the
+/// exception before clearing, `exception_describe()` in debug builds)
+/// reaches those.
 ///
-/// The `bool` exists because every cached-`JMethodID` call site
-/// (`call_input_stream_read`, `call_output_stream_write`,
-/// `call_consumer_accept`) uses `call_method_unchecked` on the fast
-/// path, which (jni 0.22) post-checks and reports a thrown Java exception
-/// as `Err(JavaException)` but leaves it PENDING on the thread — as does
-/// the checked fallback — so the caller must still clear it before its
-/// next JNI call.  The three streaming closures
-/// (`make_pull_closure`, `make_push_closure`, `call_header_consumer`)
-/// convert that pending exception into an abort with per-caller-specific
-/// return values (`RequestChunk::Error` for pull; `JavaException` `Err`
-/// for push / header-consumer), so they share the check-clear preamble
-/// while keeping their return type distinct.  `#[inline]` folds it back
-/// into each caller so codegen matches the previous inline expression.
+/// It is NOT the only site.  The hot callbacks hold a raw `JNIEnv` and go
+/// through [`crate::raw_jni`] instead, whose `CLEAN` invariant clears a
+/// thrown exception right after the one `ExceptionCheck` that follows a Java
+/// upcall ([`crate::raw_jni::take_exception`]): the request pull
+/// (`make_pull_closure`), the response sink (`LocalPush`), the header
+/// callback (`deliver_header_local`), the `InputStream.close()` and the
+/// async completion (`complete_future`).  Three more spots clear directly:
+/// the unwind scrub of `daemon_env::with_cached_daemon_raw_env`, the
+/// by-name fallbacks' `fallback_result` in `streaming_closures.rs`, and the
+/// typed-throw fallback in `jni_impl_support::throw_streaming_abort`.  All
+/// of them must be updated by hand for such a policy change.
+///
+/// The `bool` reports whether an exception was pending, for a caller that
+/// turns it into its own failure value.  `#[inline]` folds it into each
+/// caller.
 #[inline]
 pub fn take_pending_exception(env: &mut jni::Env<'_>) -> bool {
     if env.exception_check() {
@@ -154,10 +154,18 @@ fn invalid_input_array_err(detail: &str) -> Vec<u8> {
 /// `byte_array_from_slice`.  A failed allocation leaves the
 /// `OutOfMemoryError` pending and returns `Err(JavaException)`, exactly like
 /// the `jni` call it replaces, so the enclosing guard's policy is unchanged.
+///
+/// A wire longer than a Java array can be (`> i32::MAX` bytes: a buffered
+/// response under a `maxBufferedResponseBytes` raised past 2 GiB) is NOT an
+/// `Err` — that surfaced as a thrown `RuntimeException`, the one failure of
+/// the buffered symbols that was not a wire.  It is answered with
+/// [`oversized_response_wire`] instead.
 fn wire_byte_array<'local>(
     env: &mut jni::Env<'local>,
     bytes: &[u8],
 ) -> jni::errors::Result<JObject<'local>> {
+    let oversized = oversized_response_wire(bytes.len());
+    let bytes = oversized.as_deref().unwrap_or(bytes);
     // SAFETY: `env` is the current thread's env (a `jni::Env` handed to a
     // native-method body).  `CLEAN`: every caller reaches this with no
     // pending exception — the native method was entered clean, and each JNI
@@ -170,6 +178,26 @@ fn wire_byte_array<'local>(
         let array = crate::raw_jni::byte_array_from_slice(env.get_raw(), bytes)?;
         Ok(JObject::from_raw(env, array))
     }
+}
+
+/// The `500` wire answering a response of `len` bytes that cannot be handed
+/// to Java as one `byte[]` (`len > i32::MAX`), `None` when it fits.
+///
+/// Only a handler's own response can be that large (every synthesized wire is
+/// a few hundred bytes), so the handler ran: the wire carries
+/// `"handler_ran":"true"` ([`vespera_inprocess::handler_ran_error_wire`]) and
+/// the request must not be retried blindly.  Such a response belongs on a
+/// streaming dispatch mode.
+pub fn oversized_response_wire(len: usize) -> Option<Vec<u8>> {
+    jni::sys::jsize::try_from(len).is_err().then(|| {
+        vespera_inprocess::handler_ran_error_wire(
+            500,
+            &format!(
+                "the request was executed but its {len}-byte response exceeds the largest \
+                 Java byte[] (2 GiB); use a streaming dispatch mode and do not retry it blindly"
+            ),
+        )
+    })
 }
 
 /// The final header `byte[]` of a streaming symbol whose response bytes may
@@ -274,6 +302,17 @@ pub unsafe fn read_request_byte_array_sized(
     }
     let env_ptr = env.get_raw();
     let array = request_bytes.as_raw();
+    // The length is trusted (see `# Safety`): a release build never asks the
+    // JVM for it.  A debug build of the cdylib checks it against the array
+    // itself, so a Java caller passing anything but `array.length` is caught
+    // by any test run against such a build.
+    // SAFETY: `env_ptr` is the current thread's env, clean by the caller's
+    // contract; `array` is the non-null `byte[]` the JVM passed in.
+    debug_assert_eq!(
+        raw_len,
+        unsafe { crate::raw_jni::array_length(env_ptr, array) },
+        "the Java caller must pass the request array's own length"
+    );
     let Ok(len) = usize::try_from(raw_len) else {
         return Err(invalid_input_array_err("length query failed"));
     };
@@ -317,7 +356,27 @@ pub unsafe fn read_request_byte_array_sized(
 /// the whole-body guard already used by `configureRuntime0` /
 /// `configureStreaming0`.
 pub fn guard_void_symbol(body: impl FnOnce()) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err()
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(()) => false,
+        Err(payload) => {
+            discard_panic_payload(payload);
+            true
+        }
+    }
+}
+
+/// Drop a caught panic payload so that nothing can unwind out of the drop.
+///
+/// A payload is an arbitrary `Box<dyn Any + Send>` (`std::panic::panic_any`):
+/// its own `Drop` may panic.  Every outer landing pad of a JNI symbol drops
+/// the payload it caught OUTSIDE its `catch_unwind`, so such a second panic
+/// would unwind out of the `extern "system"` function and abort the JVM.  It
+/// is caught here instead; the second payload is leaked rather than dropped
+/// (it could panic again).
+pub fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
+    }
 }
 
 /// Run a **void** JNI symbol's `body` through `EnvUnowned::with_env` under
@@ -397,7 +456,8 @@ where
             .resolve::<ThrowRuntimeExAndDefault>()
             .into_raw()
     }));
-    guarded.unwrap_or_else(|_| {
+    guarded.unwrap_or_else(|payload| {
+        discard_panic_payload(payload);
         unowned_env
             .with_env(|env| -> jni::errors::Result<JObject<'local>> {
                 byte_array_or_empty(env, &panic_wire())
@@ -506,6 +566,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchByt
     request_len: jint,
 ) -> jbyteArray {
     guard_byte_array_symbol(&mut unowned_env, |env| {
+        // A thread that never streams again still releases what exited
+        // streaming threads left behind (one relaxed load when empty).
+        streaming_buffer::drain_graveyard();
         // Read + dispatch under ONE guard: a panic in the ingress read
         // (e.g. allocation failure for an unbounded request) now also
         // degrades to a wire `500` instead of a thrown Java exception.

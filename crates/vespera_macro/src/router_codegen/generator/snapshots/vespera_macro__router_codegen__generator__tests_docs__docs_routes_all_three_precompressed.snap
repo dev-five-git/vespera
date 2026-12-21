@@ -1,6 +1,5 @@
 ---
 source: crates/vespera_macro/src/router_codegen/generator/tests_docs.rs
-assertion_line: 107
 expression: "render_with(docs_url, redoc_url, spec_url, &merge_apps, gzip)"
 ---
 fn create_app() {
@@ -16,12 +15,22 @@ fn create_app() {
                     __vespera_request: vespera::axum::extract::Request|
                 async move {
                     static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    let __vespera_gzip = vespera::__docs::Gzip::Static(
+                        __VESPERA_GZIP.swagger_ui,
+                    );
+                    DOCUMENT
+                        .prepare(
+                            &__vespera_request,
+                            || (vespera::docs::swagger_ui_html(__VESPERA_SPEC)).into(),
+                            __vespera_gzip,
+                        )
+                        .await;
                     DOCUMENT
                         .respond(
                             &__vespera_request,
                             "text/html; charset=utf-8",
                             || (vespera::docs::swagger_ui_html(__VESPERA_SPEC)).into(),
-                            vespera::__docs::Gzip::Static(__VESPERA_GZIP.swagger_ui),
+                            __vespera_gzip,
                         )
                 }),
             )
@@ -31,12 +40,22 @@ fn create_app() {
                     __vespera_request: vespera::axum::extract::Request|
                 async move {
                     static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    let __vespera_gzip = vespera::__docs::Gzip::Static(
+                        __VESPERA_GZIP.redoc,
+                    );
+                    DOCUMENT
+                        .prepare(
+                            &__vespera_request,
+                            || (vespera::docs::redoc_html(__VESPERA_SPEC)).into(),
+                            __vespera_gzip,
+                        )
+                        .await;
                     DOCUMENT
                         .respond(
                             &__vespera_request,
                             "text/html; charset=utf-8",
                             || (vespera::docs::redoc_html(__VESPERA_SPEC)).into(),
-                            vespera::__docs::Gzip::Static(__VESPERA_GZIP.redoc),
+                            __vespera_gzip,
                         )
                 }),
             )
@@ -46,12 +65,22 @@ fn create_app() {
                     __vespera_request: vespera::axum::extract::Request|
                 async move {
                     static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    let __vespera_gzip = vespera::__docs::Gzip::Static(
+                        __VESPERA_GZIP.spec,
+                    );
+                    DOCUMENT
+                        .prepare(
+                            &__vespera_request,
+                            || (__VESPERA_SPEC).into(),
+                            __vespera_gzip,
+                        )
+                        .await;
                     DOCUMENT
                         .respond(
                             &__vespera_request,
                             "application/json",
                             || (__VESPERA_SPEC).into(),
-                            vespera::__docs::Gzip::Static(__VESPERA_GZIP.spec),
+                            __vespera_gzip,
                         )
                 }),
             )

@@ -9,7 +9,8 @@
 //! ```
 //!
 //! Groups: `host_sync` (buffered GET), `host_bidi` (bidirectional uploads of
-//! 64 B / 300 KiB / 1 MiB: the inline fast path, the inline budget edge and
+//! 64 B / 300 KiB / 1 MiB — plus the 1 MiB one declaring its length and a
+//! 1 MiB echo through both drivers: the inline fast path, the inline budget edge and
 //! the producer path), `host_upload` (1 / 16 / 64 MiB through the producer,
 //! fast and slow handler), `host_frames` (header-first SSE-like stream),
 //! `host_async` (1000 `cancellable` spawned dispatches).  With
@@ -40,6 +41,10 @@ use vespera_inprocess::{
 struct Counting;
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
+/// Cleared by the `scaling` reports: the live-bytes counter is ONE atomic
+/// every allocation of every thread would otherwise write, which made the
+/// bench's own allocator the contended word the reports then measured.
+static LIVE: AtomicBool = AtomicBool::new(true);
 static CURRENT: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -48,6 +53,9 @@ static BYTES: AtomicUsize = AtomicUsize::new(0);
 // SAFETY: forwards every call unchanged to mimalloc; the atomics only observe sizes.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !LIVE.load(Ordering::Relaxed) {
+            return unsafe { mimalloc::MiMalloc.alloc(layout) };
+        }
         let size = signed(layout.size());
         let now = CURRENT.fetch_add(size, Ordering::Relaxed) + size;
         if COUNTING.load(Ordering::Relaxed) {
@@ -59,11 +67,16 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        CURRENT.fetch_sub(signed(layout.size()), Ordering::Relaxed);
+        if LIVE.load(Ordering::Relaxed) {
+            CURRENT.fetch_sub(signed(layout.size()), Ordering::Relaxed);
+        }
         unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if !LIVE.load(Ordering::Relaxed) {
+            return unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) };
+        }
         let delta = signed(new_size) - signed(layout.size());
         let now = CURRENT.fetch_add(delta, Ordering::Relaxed) + delta;
         if COUNTING.load(Ordering::Relaxed) {
@@ -85,6 +98,10 @@ static GLOBAL: Counting = Counting;
 /// Run `f` `iters` times with allocation counting on; print per-op allocs,
 /// bytes and the peak heap above the starting live bytes.
 fn report(label: &str, iters: usize, mut f: impl FnMut()) {
+    if !LIVE.load(Ordering::Relaxed) {
+        // A `scaling` run switched the live-bytes counter off for good.
+        return;
+    }
     f();
     let base = CURRENT.load(Ordering::Relaxed);
     ALLOCS.store(0, Ordering::Relaxed);
@@ -128,6 +145,12 @@ async fn sink(body: Body) -> String {
     total.to_string()
 }
 
+/// Buffers the request body and sends it back (the `/echo/bytes` shape of
+/// `benches/dispatch.rs`).
+async fn echo(body: Bytes) -> Bytes {
+    body
+}
+
 /// Counts the request body, spinning ~20 µs per frame (slow consumer: the
 /// channel fills and the producer waits for space).
 async fn slow_sink(body: Body) -> String {
@@ -168,6 +191,7 @@ fn install() {
             Router::new()
                 .route("/ok", get(ok))
                 .route("/sink", post(sink))
+                .route("/echo", post(echo))
                 .route("/slow_sink", post(slow_sink))
                 .route("/ticks/{n}", get(ticks))
                 .layer(axum::extract::DefaultBodyLimit::disable())
@@ -213,6 +237,23 @@ fn upload(path_wire: &[u8], total: usize, chunk: usize) {
     assert_eq!(echoed, total.to_string().as_bytes(), "upload: short body");
 }
 
+/// One 1 MiB-class echo upload as a future (the caller picks the driver).
+async fn echo_upload(path_wire: &[u8], total: usize) -> usize {
+    let mut echoed = 0usize;
+    let header = dispatch_bidirectional_streaming(
+        path_wire.to_vec(),
+        pull_of(total, CHUNK),
+        |c: &[u8]| {
+            echoed += c.len();
+            ControlFlow::Continue(())
+        },
+    )
+    .await;
+    assert!(header.len() > 4);
+    assert_eq!(echoed, total, "echo: short body");
+    echoed
+}
+
 const CHUNK: usize = 256 * 1024;
 
 fn bench_host_sync(c: &mut Criterion) {
@@ -243,6 +284,39 @@ fn bench_host_bidi(c: &mut Criterion) {
             upload(&post, total, CHUNK);
         });
     }
+    // The 4-chunk upload again, declaring its `Content-Length`: with the
+    // default inline cap it is the same path as `four_chunk_1m` (3 inline
+    // pulls, then the producer); run with `VESPERA_STREAMING_INLINE_PULLS=8`
+    // to measure it pulled inline whole (no producer thread at all).
+    let total = 1024 * 1024;
+    let declared = {
+        let header = format!(
+            r#"{{"v":1,"method":"POST","path":"/sink","headers":{{"content-length":"{total}"}}}}"#
+        );
+        let mut wire = u32::try_from(header.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        wire.extend_from_slice(header.as_bytes());
+        wire
+    };
+    group.throughput(Throughput::Bytes(total as u64));
+    group.bench_function("declared_1m", |b| {
+        b.iter(|| upload(&declared, total, CHUNK));
+    });
+    // The same 1 MiB echo (4 chunks pulled, buffered by the handler, sent
+    // back in one frame) driven by the two ways a host thread can drive a
+    // dispatch on the shared runtime: `RuntimeLease::block_on` (the per-thread
+    // park loop every synchronous host entry uses) and Tokio's own
+    // `Handle::block_on`.  Their difference is the driver loop alone.
+    let echo_wire = wire("POST", "/echo");
+    let lease = runtime().expect("rt");
+    group.bench_function("echo_1m_lease", |b| {
+        b.iter(|| lease.block_on(echo_upload(&echo_wire, total)));
+    });
+    group.bench_function("echo_1m_handle", |b| {
+        b.iter(|| lease.handle().block_on(echo_upload(&echo_wire, total)));
+    });
     group.finish();
 }
 
@@ -361,6 +435,7 @@ fn bench_scaling(_c: &mut Criterion) {
         return;
     }
     install();
+    LIVE.store(false, Ordering::Relaxed);
     // The host-entry floor alone (lease + drive a ready future): what every
     // synchronous dispatch pays before the router runs.
     scaling("noop", &|| {

@@ -14,6 +14,11 @@ pub use direct_stash::{
     direct_stash_max_entries, direct_stash_ttl, set_direct_stash_max_bytes,
     set_direct_stash_max_entries, set_direct_stash_ttl,
 };
+mod inline_pulls;
+pub use inline_pulls::inline_pull_budget;
+pub use inline_pulls::{
+    DEFAULT_STREAMING_INLINE_PULLS, set_streaming_inline_pulls, streaming_inline_pulls,
+};
 mod limits;
 pub use limits::{
     DEFAULT_MAX_BUFFERED_RESPONSE_BYTES, DEFAULT_MAX_STREAMING_REQUEST_PRODUCERS, dispatch_timeout,
@@ -205,7 +210,7 @@ const MAX_STREAMING_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 /// This adapts to the configured chunk size — a large chunk yields fewer
 /// slots — so peak buffered request memory per stream stays bounded no matter
 /// how the two knobs are set. The configured capacity is honoured unchanged
-/// when it is already within budget (the common default 256 KiB * 16 = 4 MiB
+/// when it is already within budget (the default 256 KiB * 4 slots = 1 MiB
 /// is far under the 64 MiB ceiling). The floor is 1 slot so streaming always
 /// makes progress even with an 8 MiB chunk.
 #[must_use]

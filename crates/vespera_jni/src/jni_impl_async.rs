@@ -193,6 +193,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             future_notified = true;
             return Ok(());
         }
+        super::streaming_buffer::drain_graveyard();
         // On-thread cold paths (oversized, JNI conversion failure, VM
         // promotion / scheduling failure) complete the future via the
         // still-valid LOCAL `future_obj` ref, so only the spawned task
@@ -345,7 +346,10 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_cancel0<'lo
     token: jlong,
 ) -> jboolean {
     std::panic::catch_unwind(|| u64::try_from(token).is_ok_and(vespera_inprocess::cancel))
-        .unwrap_or(false)
+        .unwrap_or_else(|payload| {
+            super::discard_panic_payload(payload);
+            false
+        })
 }
 
 /// Completes a `dispatchAsync` `CompletableFuture` exactly once — with the
@@ -361,7 +365,7 @@ pub(super) struct AsyncCompletion {
 impl AsyncCompletion {
     pub(super) fn complete(mut self, response: &[u8]) {
         if let Some(future) = self.future.take() {
-            complete_async_future(&self.jvm, &future, response);
+            complete_async_future(&self.jvm, future, response);
         }
     }
 }
@@ -377,7 +381,7 @@ impl Drop for AsyncCompletion {
         if let Some(future) = self.future.take() {
             let wire = vespera_inprocess::error_wire(503, RUNTIME_SHUT_DOWN_MSG);
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                complete_async_future(&self.jvm, &future, &wire);
+                complete_async_future(&self.jvm, future, &wire);
             }));
         }
     }
@@ -393,15 +397,26 @@ impl Drop for AsyncCompletion {
 /// `complete()` that WAS invoked (whether it resolved the future or threw)
 /// must never be retried: the retry re-enters the same broken Java method and
 /// would complete the same future twice.
+///
+/// Takes the global ref of the future and releases it: on the normal path
+/// with one raw `DeleteGlobalRef` on the env the completion already resolved
+/// (no second `GetEnv` + attach-guard bookkeeping, which `Global::drop` would
+/// spend per dispatch), otherwise through `Global::drop`.
 fn complete_async_future(
     jvm: &jni::JavaVM,
-    future: &jni::refs::Global<JObject<'static>>,
+    future: jni::refs::Global<JObject<'static>>,
     response: &[u8],
 ) {
+    // A response no Java `byte[]` can hold is answered with its `500` wire
+    // (the handler ran) instead of the generic completion-failure fallback.
+    let oversized = super::oversized_response_wire(response.len());
+    let response = oversized.as_deref().unwrap_or(response);
     let future_raw = future.as_ref().as_raw();
     // Recorded right after `complete_future` returns, so a panic raised
     // later in the attach wrapper (after `complete()` ran) is not retried.
     let invoked = std::cell::Cell::new(false);
+    // Set once the global ref was deleted in the callback below.
+    let released = std::cell::Cell::new(false);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_cached_daemon_raw_env(jvm, |env| {
             // SAFETY: `env` is this worker's env from the daemon wrapper,
@@ -410,8 +425,23 @@ fn complete_async_future(
             invoked.set(
                 unsafe { complete_future(env, future_raw, response) } == CompleteAttempt::Invoked,
             );
+            if invoked.get() {
+                // SAFETY: `env` as above; `future_raw` is the global ref
+                // `future` owns, not used after this point: `released`
+                // makes the code below forget the wrapper instead of
+                // dropping it (no second delete), and nothing between this
+                // call and that `set` can unwind.
+                unsafe { crate::raw_jni::delete_global_ref(env, future_raw) };
+                released.set(true);
+            }
         })
     }));
+    if released.get() {
+        // Already deleted above: give the raw reference up without running
+        // `Global::drop` on it.
+        let _ = future.into_raw();
+        return;
+    }
     if !invoked.get() {
         let _ = with_cached_daemon_raw_env(jvm, |env| {
             // SAFETY: as above.

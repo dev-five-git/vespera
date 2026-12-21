@@ -734,6 +734,19 @@ mod scalar_parsers;
 /// to the temp file in one blocking-pool round trip.
 const TEMP_FILE_WRITE_BATCH_BYTES: usize = 256 * 1024;
 
+/// Chunks a `NamedTempFile` field holds at most before writing them, however
+/// few bytes they carry.  The byte bound alone let a client that dribbles
+/// one-byte frames grow a batch to 262,144 `Bytes` handles (32 bytes each: an
+/// 8 MiB vector, two of them alive per upload) for 256 KiB of data.  With this
+/// bound a batch vector never grows past 1024 handles (32 KiB), which is also
+/// all the spare vector handed back by a finished write can hold.
+const TEMP_FILE_WRITE_BATCH_CHUNKS: usize = 1024;
+
+/// Whether a batch of `chunks` chunks carrying `bytes` bytes is written now.
+const fn batch_is_full(bytes: usize, chunks: usize) -> bool {
+    bytes >= TEMP_FILE_WRITE_BATCH_BYTES || chunks >= TEMP_FILE_WRITE_BATCH_CHUNKS
+}
+
 /// Create a temp file and reopen a second handle to it (both blocking).
 fn create_reopened_temp_file() -> std::io::Result<(tempfile::NamedTempFile, std::fs::File)> {
     let temp = tempfile::NamedTempFile::new()?;
@@ -742,10 +755,30 @@ fn create_reopened_temp_file() -> std::io::Result<(tempfile::NamedTempFile, std:
 }
 
 /// Write every chunk of `batch` to `file` (blocking), in order.
-fn write_batch(file: &mut std::fs::File, batch: &[axum::body::Bytes]) -> std::io::Result<()> {
-    batch
+///
+/// One vectored write per batch where the platform has one (`writev` on Unix:
+/// one syscall instead of one per chunk; a short write resumes at the first
+/// unwritten byte).  Where `write_vectored` writes one buffer per call
+/// (Windows files) this is the same sequence of writes as `write_all` per
+/// chunk.
+fn write_batch(file: &mut impl std::io::Write, batch: &[axum::body::Bytes]) -> std::io::Result<()> {
+    // Empty chunks are left out: with only those left, a `0` from the writer
+    // would be indistinguishable from a writer that accepts nothing.
+    let mut slices: Vec<std::io::IoSlice<'_>> = batch
         .iter()
-        .try_for_each(|chunk| std::io::Write::write_all(file, chunk))
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| std::io::IoSlice::new(chunk))
+        .collect();
+    let mut rest = slices.as_mut_slice();
+    while !rest.is_empty() {
+        match file.write_vectored(rest) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(written) => std::io::IoSlice::advance_slices(&mut rest, written),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// The `Other` error of a failed temp-file step (its source goes to the
@@ -824,12 +857,13 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
 
         // multer yields many small chunks: they are held as the `Bytes` it
         // already allocated (by reference, no copy, no up-front buffer) until
-        // `TEMP_FILE_WRITE_BATCH_BYTES` have arrived, then written straight
+        // `TEMP_FILE_WRITE_BATCH_BYTES` (or `TEMP_FILE_WRITE_BATCH_CHUNKS`
+        // chunks, whichever comes first) have arrived, then written straight
         // from them to the std file in ONE blocking-pool round trip.  One batch
         // write is in flight at a time, while the next batch is collected (so
-        // parsing overlaps the disk write, as `tokio::fs::File`'s write-behind
-        // did).  A small upload costs one write and no buffer of its own; there
-        // is no user-space copy between multer and the kernel.
+        // parsing overlaps the disk write).  A small upload costs one write and
+        // no buffer of its own; there is no user-space copy between multer and
+        // the kernel.
         //
         // Errors and cancellation: an early return (or a dropped request
         // future) drops `temp`, which deletes the file, and detaches a batch
@@ -862,7 +896,7 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
             }
             batch_bytes += chunk.len();
             batch.push(chunk);
-            if batch_bytes >= TEMP_FILE_WRITE_BATCH_BYTES {
+            if batch_is_full(batch_bytes, batch.len()) {
                 writer.submit(&mut batch).await?;
                 batch_bytes = 0;
             }

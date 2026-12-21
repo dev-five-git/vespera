@@ -120,9 +120,12 @@ fn precompressed_routes_serve_their_bundle_slot() {
         &[],
         Some(bundle()),
     );
+    // The slot is bound once per handler (for `prepare` and `respond`); the
+    // pretty-printer wraps the binding, so compare without whitespace.
+    let compact: String = code.split_whitespace().collect();
     for slot in ["spec", "swagger_ui", "redoc"] {
         assert!(
-            code.contains(&format!("Gzip::Static(__VESPERA_GZIP.{slot})")),
+            compact.contains(&format!("Gzip::Static(__VESPERA_GZIP.{slot},)")),
             "{code}"
         );
     }
@@ -130,7 +133,11 @@ fn precompressed_routes_serve_their_bundle_slot() {
     assert!(!code.contains("Gzip::Lazy"), "{code}");
     // Without a bundle every route compresses at runtime.
     let lazy = render(Some("/docs"), None, None, &[]);
-    assert!(lazy.contains("Gzip::Lazy(vespera::__docs::gzip)"), "{lazy}");
+    let lazy_compact: String = lazy.split_whitespace().collect();
+    assert!(
+        lazy_compact.contains("Gzip::Lazy(vespera::__docs::gzip"),
+        "{lazy}"
+    );
     assert!(!lazy.contains("__VESPERA_GZIP"), "{lazy}");
 }
 

@@ -432,11 +432,12 @@ fn emit_rule_blocks(
 
     // ── Pattern (pattern = "..." → static LazyLock<Regex>) ────────────
     if let Some(pattern) = &c.pattern {
-        // Compile the user-supplied regex at MACRO-EXPANSION time exactly as
-        // the validator will (`pattern::pattern_error`: same `regex` features,
-        // same limits), so a pattern that is invalid, or valid but too large
-        // to compile, becomes a COMPILE error naming the field instead of a
-        // first-validation runtime panic.
+        // Compile the user-supplied regex at MACRO-EXPANSION time with the
+        // builder the validator calls (`pattern::pattern_error` →
+        // `vespera_core::pattern::build`: ECMA-262 `\d` `\w` `\s` `\b`, same
+        // limits), so a pattern that is invalid, or valid but too large to
+        // compile, becomes a COMPILE error naming the field instead of a
+        // field whose validator rejects every value at run time.
         if let Some(msg) = pattern::pattern_error(pattern, field_name) {
             blocks.push(quote! { ::std::compile_error!(#msg); });
         } else {

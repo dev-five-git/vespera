@@ -206,9 +206,13 @@ fn zero_read_backoff(consecutive_empty_reads: u32) -> Option<Duration> {
     Some((ZERO_READ_BACKOFF_STEP * step_count).min(ZERO_READ_BACKOFF_CAP))
 }
 
-/// The method cache, resolving it on first use through `env` (the streaming
-/// setup and the `dispatchAsync` entry run this on the caller thread, so the
-/// hot callbacks find it resolved).  `None` = resolution failed for good.
+/// The method cache, resolving it on first use through `env`.  Every
+/// streaming setup (`jni_impl_support::setup_stream` / `setup_full_stream`)
+/// runs this on the caller thread and hands the result to its callbacks.
+/// The async symbols (`AsyncDispatch.dispatch0` / `dispatchPollFirst0`) do
+/// NOT: their completion resolves it from the worker thread on first use
+/// ([`method_cache_raw`]) when no streaming dispatch resolved it before.
+/// `None` = resolution failed for good.
 pub fn method_cache(env: &mut jni::Env<'_>) -> Option<&'static MethodCache> {
     let state = METHOD_CACHE.get_or_init(|| {
         MethodCache::resolve(env).map_or_else(
@@ -565,8 +569,9 @@ unsafe fn input_stream_close(
 }
 
 /// Run the cold-path scrub → `byte_array_from_slice` → `invoke` → scrub
-/// recipe shared by [`call_header_consumer_local`], [`write_output_local`]
-/// and [`complete_future_local`]-style fallbacks.
+/// recipe shared by [`call_header_consumer_local`] and
+/// [`write_output_local`] ([`complete_future_local`] carries its own copy:
+/// it reports whether `complete()` was reached).
 ///
 /// 1. Scrub any pending exception from the failed JNI call that routed
 ///    us here — `byte_array_from_slice` must NOT be invoked with an

@@ -3,12 +3,13 @@
 //!
 //! Split out of `jni_impl.rs` to keep that file within the project's
 //! 1000-line source cap.  Each streaming direction (request pull / response
-//! push) keeps one cached `Global<JByteArray>` per thread, leased for the
+//! push) keeps one cached array reference per thread (strong up to 64 KiB,
+//! weak above: see *Sizing*), leased for the
 //! duration of a dispatch and marked reusable only after the streaming
 //! future returns normally (on a panic the lease's `Drop` discards the
 //! cached slot, so the next dispatch installs a fresh pooled buffer instead
 //! of aliasing the Java array that may still be in flight — the in-flight
-//! closure holds its own global ref to that array).
+//! closure holds its own strong global ref to that array).
 //!
 //! # Sizing (retained memory)
 //!
@@ -30,6 +31,21 @@
 //! * **shrink**: after [`SHRINK_AFTER_SMALL_DISPATCHES`] consecutive
 //!   dispatches that needed at most half of the cached array, the slot is
 //!   dropped and the next dispatch starts small again.
+//! * **retention cap**: the shrink above only runs on a later STREAMING
+//!   dispatch, and a servlet thread that streamed one large body may serve
+//!   DIRECT / SYNC requests for the rest of its life.  So only an array of at
+//!   most [`MAX_RETAINED_STREAMING_BUFFER_BYTES`] (64 KiB) is kept through a
+//!   strong global reference.  A larger one is kept through a JNI **weak**
+//!   global reference ([`Retained::Weak`]): the next streaming dispatch on the
+//!   thread reuses it when the garbage collector has not reclaimed it since
+//!   (a thread that streams continuously keeps reusing one array between two
+//!   collections), and an idle thread pins nothing — the array is collected
+//!   like any unreachable object, whatever the thread does afterwards.  What
+//!   a thread can pin is therefore `2 × 64 KiB`, not `2 × chunk size` (8 MiB
+//!   per direction at the largest configurable chunk).
+//! * **exited threads**: their references go to a graveyard (see
+//!   `ThreadSlot`) released by the next JNI entry on any thread —
+//!   [`drain_graveyard`] runs from every dispatch symbol, streaming or not.
 
 use std::{
     cell::RefCell,
@@ -39,7 +55,7 @@ use std::{
     },
 };
 
-use jni::objects::{Global, JByteArray};
+use jni::objects::{Global, JByteArray, Weak};
 
 use super::streaming_chunk_size;
 
@@ -49,6 +65,24 @@ pub const MIN_STREAMING_BUFFER_BYTES: usize = 16 * 1024;
 /// Consecutive dispatches needing at most half of the cached array after
 /// which the cached array is dropped (the next dispatch allocates small).
 pub const SHRINK_AFTER_SMALL_DISPATCHES: u8 = 8;
+
+/// Largest per-thread array kept through a STRONG global reference between
+/// dispatches.  Larger arrays are kept weakly (see the module docs), so an
+/// idle thread never pins more than this per direction.
+pub const MAX_RETAINED_STREAMING_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Whether a cached array of `size` bytes is kept through a strong global
+/// reference (`true`) or only a weak one the collector may clear (`false`).
+pub const fn retained_strongly(size: usize) -> bool {
+    size <= MAX_RETAINED_STREAMING_BUFFER_BYTES
+}
+
+/// Whether a free cached array of `cached` bytes must be replaced for a
+/// dispatch wanting `wanted` bytes under a chunk size of `chunk`: it is too
+/// small, or larger than the (re)configured chunk size.
+pub const fn must_replace(cached: usize, wanted: usize, chunk: usize) -> bool {
+    cached < wanted || cached > chunk
+}
 
 thread_local! {
     static STREAMING_PULL_BUFFER: ThreadSlot = const { ThreadSlot(RefCell::new(None)) };
@@ -78,18 +112,19 @@ impl Drop for ThreadSlot {
     }
 }
 
-/// Global refs evicted by exiting threads, awaiting release on an attached
-/// thread.  Holds at most one entry per exited thread that ever streamed, and
-/// is emptied by every subsequent checkout.
-static GRAVEYARD: Mutex<Vec<StreamingChunkBuffer>> = Mutex::new(Vec::new());
+/// Global (strong or weak) refs evicted by exiting threads, awaiting release
+/// on an attached thread.  Holds at most two entries (pull + push) per exited
+/// thread that ever streamed, and is emptied by the next JNI dispatch entry on
+/// any thread ([`drain_graveyard`]).
+static GRAVEYARD: Mutex<Vec<Retained>> = Mutex::new(Vec::new());
 
 /// Set (under the [`GRAVEYARD`] lock) after a burial, cleared by the drain
-/// that takes it: the per-checkout [`drain_graveyard`] then costs one shared
+/// that takes it: the per-dispatch [`drain_graveyard`] then costs one shared
 /// atomic load instead of a global lock round-trip while nothing is buried —
 /// i.e. always, except right after a streaming thread exits.
 static GRAVEYARD_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn bury(array: StreamingChunkBuffer) {
+fn bury(array: Retained) {
     let mut pending = Some(array);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut graveyard = GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -99,29 +134,85 @@ fn bury(array: StreamingChunkBuffer) {
         }
     }));
     // Push failed (poisoned allocator / unwinding): leak rather than run
-    // `Global::drop` (an attach) inside a TLS destructor.
+    // `Global::drop` / `Weak::drop` (an attach) inside a TLS destructor.
     if let Some(array) = pending {
         std::mem::forget(array);
     }
 }
 
-/// Release the refs buried by exited threads.  Called from
-/// [`checkout_streaming_chunk_buffer`], i.e. on a JVM-attached thread inside a
-/// JNI call, so `Global::drop` resolves the env via `GetEnv` without a fresh
-/// attach.  The vec is taken under the lock and dropped outside it.
-fn drain_graveyard() {
-    // A burial racing this check is drained by the next checkout: its flag
+/// Release the refs buried by exited threads.  Called at the top of every
+/// dispatch symbol — streaming or not: a thread pool that stopped streaming
+/// must still release what its exited threads buried — i.e. on a
+/// JVM-attached thread inside a JNI call, so `Global::drop` / `Weak::drop`
+/// resolve the env via `GetEnv` without a fresh attach (`DeleteGlobalRef` and
+/// `DeleteWeakGlobalRef` are exception-safe and create no local reference).
+/// One relaxed atomic load while nothing is buried.
+#[inline]
+pub fn drain_graveyard() {
+    // A burial racing this check is drained by the next dispatch: its flag
     // is set after the push, so it is never lost.
-    if !GRAVEYARD_PENDING.load(Ordering::Relaxed)
-        || !GRAVEYARD_PENDING.swap(false, Ordering::Acquire)
-    {
+    if GRAVEYARD_PENDING.load(Ordering::Relaxed) {
+        drain_graveyard_slow();
+    }
+}
+
+/// The vec is taken under the lock and dropped outside it.
+#[cold]
+fn drain_graveyard_slow() {
+    if !GRAVEYARD_PENDING.swap(false, Ordering::Acquire) {
         return;
     }
-    let buried = std::mem::take(&mut *GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner));
-    drop(buried);
+    // A panic here (a jni-rs assertion while deleting a ref) must not take
+    // down the dispatch that happened to run the drain; whatever was not
+    // released then is leaked, like a failed burial.
+    let _ = std::panic::catch_unwind(|| {
+        let buried = std::mem::take(&mut *GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(buried);
+    });
 }
 
 pub type StreamingChunkBuffer = Arc<Global<JByteArray<'static>>>;
+
+/// How the per-thread cache holds its array between dispatches (see
+/// [`retained_strongly`]).
+pub enum Retained {
+    /// At most [`MAX_RETAINED_STREAMING_BUFFER_BYTES`]: a GC root for the
+    /// thread's life (the same global the dispatch uses).
+    Strong(StreamingChunkBuffer),
+    /// Larger: a weak global reference.  A dispatch holds its own strong
+    /// global for as long as the array is in use, so the collector can only
+    /// reclaim the array between dispatches.
+    Weak(Weak<JByteArray<'static>>),
+}
+
+impl Retained {
+    /// A strong global for a dispatch, or `None` when the collector reclaimed
+    /// the weakly held array.
+    fn checkout(&self, env: &jni::Env<'_>) -> jni::errors::Result<Option<StreamingChunkBuffer>> {
+        match self {
+            Self::Strong(array) => Ok(Some(Arc::clone(array))),
+            Self::Weak(weak) => Ok(weak.upgrade_global(env)?.map(Arc::new)),
+        }
+    }
+}
+
+/// The cache's reference for the local `array` of `size` bytes: for a
+/// strongly retained size `existing` (the dispatch's strong global, when it
+/// has one) or a fresh global, else a weak global.
+pub fn retain_array(
+    env: &jni::Env<'_>,
+    array: &JByteArray<'_>,
+    size: usize,
+    existing: Option<&StreamingChunkBuffer>,
+) -> jni::errors::Result<Retained> {
+    if !retained_strongly(size) {
+        return Ok(Retained::Weak(env.new_weak_ref(array)?));
+    }
+    Ok(Retained::Strong(match existing {
+        Some(global) => Arc::clone(global),
+        None => Arc::new(env.new_global_ref(array)?),
+    }))
+}
 
 #[derive(Clone, Copy)]
 pub enum StreamingBufferRole {
@@ -143,7 +234,7 @@ impl StreamingBufferRole {
 
 struct CachedStreamingChunkBuffer {
     size: usize,
-    array: StreamingChunkBuffer,
+    array: Retained,
     checked_out: bool,
     /// Consecutive released dispatches that needed at most half of `size`.
     small_streak: u8,
@@ -187,9 +278,9 @@ impl StreamingChunkBufferLease {
     /// buffer (or `grown`, the larger array the dispatch switched to) is free
     /// for reuse by the next dispatch on this thread.  `needed` is the size
     /// this dispatch actually needed, the shrink policy's input.
-    fn mark_reusable(mut self, needed: usize, grown: Option<(StreamingChunkBuffer, usize)>) {
-        // Arrays replaced here are dropped after the slot borrow ends
-        // (`Global::drop` makes a JNI call on this attached thread).
+    fn mark_reusable(mut self, needed: usize, grown: Option<(Retained, usize)>) {
+        // References replaced here are dropped after the slot borrow ends
+        // (their `Drop` makes a JNI call on this attached thread).
         let retired = self.role.with_cache(|cache| {
             let mut slot = cache.borrow_mut();
             let Some(cached) = slot.as_mut() else {
@@ -272,6 +363,18 @@ fn new_streaming_chunk_buffer(
     Ok(Arc::new(env.new_global_ref(&local)?))
 }
 
+/// A fresh `byte[]` of `size` bytes for the cache: the dispatch's strong
+/// global and the cache's own reference to the same array ([`retain_array`]).
+fn new_cached_buffer(
+    env: &mut jni::Env<'_>,
+    size: usize,
+) -> jni::errors::Result<(StreamingChunkBuffer, Retained)> {
+    let local = env.new_byte_array(size)?;
+    let global = Arc::new(env.new_global_ref(&local)?);
+    let retained = retain_array(env, &local, size, Some(&global))?;
+    Ok((global, retained))
+}
+
 /// Check out a streaming array of at least `wanted` bytes (clamped to
 /// `[MIN_STREAMING_BUFFER_BYTES, chunk size]`) for `role`.
 pub fn checkout_streaming_chunk_buffer(
@@ -297,17 +400,30 @@ pub fn checkout_streaming_chunk_buffer(
                 });
             }
             // Free to reuse — replace the backing array only when it is too
-            // small for this dispatch or larger than the configured chunk
-            // size, then lease it back to the caller.
+            // small for this dispatch, larger than the configured chunk
+            // size, or (weakly held) reclaimed by the collector meanwhile;
+            // then lease it back to the caller.
             Some(cached) => {
-                if cached.size < wanted || cached.size > chunk {
-                    cached.array = new_streaming_chunk_buffer(env, wanted)?;
+                let reused = if must_replace(cached.size, wanted, chunk) {
+                    None
+                } else {
+                    cached.array.checkout(env)?
+                };
+                let array = if let Some(array) = reused {
+                    array
+                } else {
+                    let (array, retained) = new_cached_buffer(env, wanted)?;
+                    // The replaced reference is deleted here, on this
+                    // attached thread; the slot is not checked out, so it is
+                    // never the only reference to an array in flight.
+                    cached.array = retained;
                     cached.size = wanted;
                     cached.small_streak = 0;
-                }
+                    array
+                };
                 cached.checked_out = true;
                 return Ok(CheckedOutBuffer {
-                    array: Arc::clone(&cached.array),
+                    array,
                     len: cached.size,
                     lease: Some(StreamingChunkBufferLease::new(role)),
                 });
@@ -315,8 +431,7 @@ pub fn checkout_streaming_chunk_buffer(
             // Empty slot — fall through to install a fresh cached buffer.
             None => {}
         }
-        let array = new_streaming_chunk_buffer(env, wanted)?;
-        let dispatch_array = Arc::clone(&array);
+        let (dispatch_array, array) = new_cached_buffer(env, wanted)?;
         *slot = Some(CachedStreamingChunkBuffer {
             size: wanted,
             array,
@@ -336,7 +451,7 @@ pub fn checkout_streaming_chunk_buffer(
 pub fn mark_streaming_buffer_reusable(
     lease: Option<StreamingChunkBufferLease>,
     needed: usize,
-    grown: Option<(StreamingChunkBuffer, usize)>,
+    grown: Option<(Retained, usize)>,
 ) {
     if let Some(lease) = lease {
         lease.mark_reusable(needed, grown);
@@ -371,13 +486,26 @@ pub fn pull_buffer_len(header_wire: &[u8], chunk: usize) -> usize {
 /// It only SIZES the pull array: a wrong or missing answer costs extra
 /// `InputStream.read` round trips (too small) or retained bytes (too large),
 /// never correctness — every read is bounded by the actual array length.  So
-/// a full JSON parse (done again by the dispatch itself) is not worth it.
+/// a full JSON parse (done again by the dispatch itself, inside
+/// `vespera_inprocess`, which does not hand the parsed header back) is not
+/// worth it.
+///
+/// The scan runs once per bidirectional dispatch over the whole header, so it
+/// is vectorised: `memchr::memmem` finds each `":"` (the only case-free part
+/// of the key: one candidate per string-valued member, i.e. per header), and
+/// only the 15 bytes before a candidate are compared case-insensitively with
+/// the name.  The previous `windows(18)` scan compared a window at every byte
+/// offset (see the `content_length_scan_micro_bench` numbers).
 pub fn declared_content_length(header_wire: &[u8]) -> Option<u64> {
-    const KEY: &[u8] = b"\"content-length\":\"";
-    let pos = header_wire
-        .windows(KEY.len())
-        .position(|window| window.eq_ignore_ascii_case(KEY))?;
-    let digits = &header_wire[pos + KEY.len()..];
+    const NAME: &[u8] = b"\"content-length";
+    const SEPARATOR: &[u8] = b"\":\"";
+    static SEPARATORS: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(SEPARATOR));
+    let pos = SEPARATORS.find_iter(header_wire).find(|&pos| {
+        pos.checked_sub(NAME.len())
+            .is_some_and(|start| header_wire[start..pos].eq_ignore_ascii_case(NAME))
+    })?;
+    let digits = &header_wire[pos + SEPARATOR.len()..];
     let end = digits.iter().position(|b| !b.is_ascii_digit())?;
     if end == 0 || digits[end] != b'"' {
         return None;
@@ -430,8 +558,9 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        MIN_STREAMING_BUFFER_BYTES, SHRINK_AFTER_SMALL_DISPATCHES, declared_content_length,
-        next_small_streak, pull_buffer_len,
+        GRAVEYARD_PENDING, MAX_RETAINED_STREAMING_BUFFER_BYTES, MIN_STREAMING_BUFFER_BYTES,
+        SHRINK_AFTER_SMALL_DISPATCHES, declared_content_length, drain_graveyard, must_replace,
+        next_small_streak, pull_buffer_len, retained_strongly,
     };
 
     const CHUNK: usize = 256 * 1024;
@@ -480,6 +609,170 @@ mod tests {
         let json = r#"{"headers":{"content-length":"1000000"}}"#;
         assert_eq!(pull_buffer_len(&wire(json), 4096), 4096);
         assert_eq!(pull_buffer_len(&wire(r#"{"headers":{}}"#), 4096), 4096);
+    }
+
+    /// The scan this module used before `memchr::memmem`: the oracle of the
+    /// differential test and the baseline of the micro-bench below.
+    fn declared_content_length_scalar(header_wire: &[u8]) -> Option<u64> {
+        const KEY: &[u8] = b"\"content-length\":\"";
+        let pos = header_wire
+            .windows(KEY.len())
+            .position(|window| window.eq_ignore_ascii_case(KEY))?;
+        let digits = &header_wire[pos + KEY.len()..];
+        let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+        if end == 0 || digits[end] != b'"' {
+            return None;
+        }
+        std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+    }
+
+    /// A request wire header of about `target` bytes in the Java codec's
+    /// shape, with `content-length` as its LAST header (the worst case: the
+    /// whole header is scanned) when `declared` is set.
+    fn sized_header(target: usize, declared: Option<u64>) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let mut json = String::from(r#"{"v":1,"method":"POST","path":"/upload","headers":{"#);
+        let mut n = 0;
+        while json.len() + 48 < target {
+            let _ = write!(json, r#""x-forwarded-header-{n}":"value-{n}-abcdefghij","#);
+            n += 1;
+        }
+        json.push_str(r#""content-type":"application/octet-stream""#);
+        if let Some(len) = declared {
+            let _ = write!(json, r#","content-length":"{len}""#);
+        }
+        json.push_str("}}");
+        wire(&json)
+    }
+
+    /// The vectorised scan answers exactly what the scalar one did.
+    #[rstest]
+    #[case::java_codec(r#"{"headers":{"a":"b","content-length":"65536"}}"#)]
+    #[case::mixed_case(r#"{"headers":{"Content-LENGTH":"12"}}"#)]
+    #[case::absent(r#"{"v":1,"method":"POST","path":"/e","headers":{}}"#)]
+    #[case::empty_value(r#"{"headers":{"content-length":""}}"#)]
+    #[case::not_a_number(r#"{"headers":{"content-length":"12x"}}"#)]
+    #[case::truncated(r#"{"headers":{"content-length":"12"#)]
+    #[case::first_wins(r#"{"headers":{"content-length":"x","Content-Length":"7"}}"#)]
+    #[case::name_suffix_only(r#"{"headers":{"x-content-length":"9"}}"#)]
+    #[case::name_at_the_start(r#""content-length":"3""#)]
+    #[case::separator_at_the_start(r#"":"3""#)]
+    #[case::escaped_in_a_value(r#"{"headers":{"a":"\"content-length\":\"5\""}}"#)]
+    #[case::empty("")]
+    fn the_scan_matches_the_scalar_scan(#[case] json: &str) {
+        let wire = wire(json);
+        assert_eq!(
+            declared_content_length(&wire),
+            declared_content_length_scalar(&wire)
+        );
+        // Without the length prefix too (a candidate at offset 0).
+        assert_eq!(
+            declared_content_length(json.as_bytes()),
+            declared_content_length_scalar(json.as_bytes())
+        );
+    }
+
+    #[rstest]
+    #[case::small(256)]
+    #[case::typical(2 * 1024)]
+    #[case::large(8 * 1024)]
+    fn the_scan_matches_on_sized_headers(#[case] target: usize) {
+        for declared in [None, Some(0), Some(65_536), Some(u64::MAX)] {
+            let header = sized_header(target, declared);
+            assert_eq!(declared_content_length(&header), declared);
+            assert_eq!(declared_content_length_scalar(&header), declared);
+        }
+    }
+
+    /// Micro-bench of the per-dispatch header scan (not a test: timings).
+    /// `cargo test -p vespera_jni --release --lib content_length_scan_micro_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-benchmark: run explicitly with --release --ignored --nocapture"]
+    fn content_length_scan_micro_bench() {
+        fn time(scan: fn(&[u8]) -> Option<u64>, header: &[u8]) -> f64 {
+            const ITERS: u32 = 200_000;
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let started = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    std::hint::black_box(scan(std::hint::black_box(header)));
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e9 / f64::from(ITERS));
+            }
+            best
+        }
+        for target in [256, 2 * 1024, 8 * 1024] {
+            for declared in [Some(65_536), None] {
+                let header = sized_header(target, declared);
+                println!(
+                    "header {:>5} B, content-length {:<7}: scalar {:>8.1} ns, memmem {:>7.1} ns",
+                    header.len(),
+                    if declared.is_some() { "last" } else { "absent" },
+                    time(declared_content_length_scalar, &header),
+                    time(declared_content_length, &header),
+                );
+            }
+        }
+    }
+
+    /// Only arrays up to 64 KiB stay GC roots between dispatches; anything
+    /// larger (up to the 8 MiB maximum chunk) is held weakly.
+    #[rstest]
+    #[case::minimum(MIN_STREAMING_BUFFER_BYTES, true)]
+    #[case::at_the_cap(MAX_RETAINED_STREAMING_BUFFER_BYTES, true)]
+    #[case::just_above(MAX_RETAINED_STREAMING_BUFFER_BYTES + 1, false)]
+    #[case::next_power(128 * 1024, false)]
+    #[case::default_chunk(CHUNK, false)]
+    #[case::largest_chunk(8 * 1024 * 1024, false)]
+    #[case::small_configured_chunk(4096, true)]
+    fn only_small_arrays_are_retained_strongly(#[case] size: usize, #[case] strong: bool) {
+        assert_eq!(retained_strongly(size), strong);
+    }
+
+    /// Every pull size the sizing policy can ask for is either strongly
+    /// retained and at most 64 KiB, or weak: a thread never pins more.
+    #[rstest]
+    #[case::unknown_length(None)]
+    #[case::small(Some(1_000))]
+    #[case::at_the_cap(Some(65_536))]
+    #[case::above_the_cap(Some(65_537))]
+    #[case::huge(Some(1 << 30))]
+    fn a_pull_array_pins_at_most_the_retention_cap(#[case] content_length: Option<u64>) {
+        let json = content_length.map_or_else(
+            || r#"{"headers":{}}"#.to_owned(),
+            |len| format!(r#"{{"headers":{{"content-length":"{len}"}}}}"#),
+        );
+        let size = pull_buffer_len(&wire(&json), CHUNK);
+        assert!(!retained_strongly(size) || size <= MAX_RETAINED_STREAMING_BUFFER_BYTES);
+        assert_eq!(
+            retained_strongly(size),
+            content_length.is_some_and(|len| len <= 65_536)
+        );
+    }
+
+    #[rstest]
+    #[case::fits(65_536, 16_384, CHUNK, false)]
+    #[case::exact(65_536, 65_536, CHUNK, false)]
+    #[case::too_small(16_384, 65_536, CHUNK, true)]
+    #[case::chunk_was_lowered(CHUNK, 4096, 4096, true)]
+    #[case::at_the_chunk(CHUNK, CHUNK, CHUNK, false)]
+    fn a_cached_array_is_replaced_only_when_unusable(
+        #[case] cached: usize,
+        #[case] wanted: usize,
+        #[case] chunk: usize,
+        #[case] replace: bool,
+    ) {
+        assert_eq!(must_replace(cached, wanted, chunk), replace);
+    }
+
+    /// Draining an empty graveyard is the no-JNI fast path every dispatch
+    /// symbol runs (nothing was buried in this JVM-free test process).
+    #[test]
+    fn draining_an_empty_graveyard_is_a_no_op() {
+        drain_graveyard();
+        drain_graveyard();
+        assert!(!GRAVEYARD_PENDING.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

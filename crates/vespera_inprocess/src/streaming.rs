@@ -597,7 +597,7 @@ where
 ///
 /// Pulls run on a Tokio blocking thread (`spawn_blocking`) because the
 /// JNI implementation reads from a Java `InputStream`, which is inherently
-/// blocking.  The exception is the first three pulls made before the handler
+/// blocking.  The exception is the first pulls made before the handler
 /// returns, which may run inline on the thread driving `block_on` (see the
 /// **Small-body fast path** paragraph below).  That blocking producer is
 /// started lazily on the first request-body poll, so handlers that never read
@@ -609,11 +609,12 @@ where
 /// **Small-body fast path:** when this future is driven directly by a
 /// **multi-thread** runtime's `block_on` or by `runtime::RuntimeLease::block_on`
 /// (not inside a spawned task, not on a current-thread runtime) and no
-/// [`crate::dispatch_timeout`] is configured, the first three pulls made
-/// **before the handler returns its response** run inline on the calling
-/// thread instead — a body that ends within them (up to two chunks + `End`)
-/// never starts the blocking producer,
-/// channel or producer slot.  `pull_chunk` must therefore be callable from
+/// [`crate::dispatch_timeout`] is configured, the first pulls made **before
+/// the handler returns its response** run inline on the calling thread
+/// instead: three by default (a body of up to two chunks + `End` never starts
+/// the blocking producer, channel or producer slot), and — with a raised
+/// [`crate::streaming_inline_pulls`] cap — as many as a declared
+/// `Content-Length` needs.  `pull_chunk` must therefore be callable from
 /// the thread that drives `block_on` (the JNI caller thread is attached to
 /// the JVM); it runs there under `tokio::task::block_in_place`, which exits
 /// the runtime's entered state (so Tokio's blocking APIs such as
@@ -842,9 +843,18 @@ where
     // on a `block_on` caller thread — never with a deadline, which an inline
     // blocking read could not honour.
     let shared = BidiShared::new(!deadline.is_armed());
+    // The declared length sizes the inline-pull budget (a body of known
+    // length may be pulled inline whole, up to `streaming_inline_pulls`).
+    let declared_len = crate::internal::declared_body_len(header.iter_str_pairs());
+    let inline_budget = crate::config::inline_pull_budget(
+        declared_len,
+        crate::config::streaming_chunk_bytes(),
+        crate::config::streaming_inline_pulls(),
+    );
     let body = Body::new(ChannelBody::new(
         pull_chunk,
         max_request_body,
+        inline_budget,
         Arc::clone(&shared),
     ));
 
@@ -854,7 +864,7 @@ where
     // implication).  The streamed body's emptiness is unknowable up front,
     // so default unless the headers declare it empty (`Content-Length: 0`),
     // like the buffered paths never default an empty body.
-    let default_json_when_absent = !crate::internal::declares_empty_body(header.iter_str_pairs());
+    let default_json_when_absent = declared_len != Some(0);
     // Owned wire path: zero-copy URI + header values, as in the
     // response-streaming sibling.
     // The parsed header is ours: its principal moves into the request.

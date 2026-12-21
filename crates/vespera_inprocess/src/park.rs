@@ -27,6 +27,35 @@ use std::{
     thread,
 };
 
+thread_local! {
+    /// Whether this thread is waiting on a request producer it started (see
+    /// [`set_spin_waits`]).  A `const` `Cell`: no destructor, reachable for
+    /// the whole life of the thread.
+    static SPIN_WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tell the driver loop of the current thread (`RuntimeLease::block_on`)
+/// whether its waits should spin briefly before parking.
+///
+/// Set while — and only while — a request producer this thread started is
+/// feeding the request body it polls: the next wake-up is then a chunk the
+/// producer thread is already reading, typically microseconds away, i.e.
+/// less than a park / unpark round trip through the OS (which the producer
+/// would pay too, for the `unpark`).  The request body sets it when it starts
+/// the producer and clears it when its channel is done; the driver clears it
+/// on entry, so a request left behind by an earlier dispatch never leaks into
+/// the next one.  On any other thread (a runtime worker polling the body of
+/// an async dispatch) nothing reads the flag.
+pub fn set_spin_waits(spin: bool) {
+    SPIN_WAITS.with(|flag| flag.set(spin));
+}
+
+/// Whether the current thread's waits should spin (see [`set_spin_waits`]).
+#[cfg(any(test, feature = "runtime"))]
+pub fn spin_waits() -> bool {
+    SPIN_WAITS.with(std::cell::Cell::get)
+}
+
 /// One host thread's wake-up flag (see the module docs).
 pub struct Parker {
     notified: AtomicBool,
@@ -59,6 +88,38 @@ impl Parker {
             thread::park();
         }
     }
+
+    /// [`park`](Self::park), after watching the flag for as long as
+    /// `keep_spinning` says (asked once per spin hint): a wake that arrives
+    /// meanwhile costs neither side a system call — the waker's `unpark`
+    /// only sets the flag, and this thread never sleeps.  Same contract as
+    /// `park`: it returns only once a wake was consumed.
+    #[cfg(any(test, feature = "runtime"))]
+    pub fn park_spinning(&self, mut keep_spinning: impl FnMut() -> bool) {
+        loop {
+            // A plain load first: the flag's cache line stays shared with the
+            // waker until there is something to consume.
+            if self.notified.load(Ordering::Relaxed) && self.notified.swap(false, Ordering::AcqRel)
+            {
+                return;
+            }
+            if !keep_spinning() {
+                break;
+            }
+            spin_hint();
+        }
+        self.park();
+    }
+}
+
+/// One spin hint (loom's under `--cfg vespera_loom`, a scheduling point of
+/// the model).
+#[cfg(any(test, feature = "runtime"))]
+fn spin_hint() {
+    #[cfg(all(test, vespera_loom))]
+    loom::hint::spin_loop();
+    #[cfg(not(all(test, vespera_loom)))]
+    std::hint::spin_loop();
 }
 
 impl Default for Parker {
@@ -102,6 +163,69 @@ mod tests {
         parker.unpark();
         std::thread::park(); // a foreign park eats the token
         parker.park(); // must not block: the flag is set
+    }
+
+    /// A wake that is already pending (or arrives while spinning) is
+    /// consumed without parking.
+    #[test]
+    fn park_spinning_consumes_a_pending_wake() {
+        let parker = Parker::new();
+        // An endless spin budget that wakes the parker on its third spin.
+        let spins = std::cell::Cell::new(0_u32);
+        let spin = || {
+            spins.set(spins.get() + 1);
+            if spins.get() == 3 {
+                parker.unpark();
+            }
+            true
+        };
+        // A pending wake is consumed before any spin.
+        parker.unpark();
+        parker.park_spinning(&spin);
+        assert!(!parker.notified.load(Ordering::Acquire));
+        assert_eq!(spins.get(), 0);
+        // A wake that lands while spinning is consumed without parking (the
+        // budget never runs out: the test would hang in `park`).
+        parker.park_spinning(&spin);
+        assert_eq!(spins.get(), 3);
+    }
+
+    /// Once the spins are used up the thread parks, and a later wake still
+    /// releases it.
+    #[test]
+    fn park_spinning_parks_after_the_spins() {
+        let parker = Arc::new(Parker::new());
+        let woken = Arc::new(AtomicUsize::new(0));
+        let waker = std::thread::spawn({
+            let parker = Arc::clone(&parker);
+            let woken = Arc::clone(&woken);
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                woken.store(1, Ordering::Release);
+                parker.unpark();
+            }
+        });
+        let mut spins = 4;
+        parker.park_spinning(|| {
+            spins -= 1;
+            spins > 0
+        });
+        assert_eq!(woken.load(Ordering::Acquire), 1, "parked until woken");
+        waker.join().unwrap();
+    }
+
+    /// The spin request is the thread's own.
+    #[test]
+    fn the_spin_request_is_per_thread() {
+        assert!(!spin_waits());
+        set_spin_waits(true);
+        assert!(spin_waits());
+        assert!(
+            !std::thread::spawn(spin_waits).join().unwrap(),
+            "another thread has its own flag"
+        );
+        set_spin_waits(false);
+        assert!(!spin_waits());
     }
 
     #[test]
@@ -161,6 +285,36 @@ mod loom_tests {
         });
     }
 
+    /// The spinning park keeps `park`'s contract: an owner looping "check,
+    /// spin, park" is released by a wake landing before the spin, between two
+    /// spins, or after it parked (loom reports a deadlock otherwise).
+    #[test]
+    fn loom_spinning_park_never_loses_a_wake() {
+        use loom::sync::atomic::AtomicUsize;
+        loom::model(|| {
+            let done = Arc::new(AtomicUsize::new(0));
+            let (parker_tx, parker_rx) = loom::sync::mpsc::channel();
+            let owner = {
+                let done = Arc::clone(&done);
+                thread::spawn(move || {
+                    let parker = Arc::new(Parker::new());
+                    parker_tx.send(Arc::clone(&parker)).unwrap();
+                    while done.load(Ordering::Relaxed) < 1 {
+                        let mut spins = 2;
+                        parker.park_spinning(|| {
+                            spins -= 1;
+                            spins > 0
+                        });
+                    }
+                })
+            };
+            let parker = parker_rx.recv().unwrap();
+            done.fetch_add(1, Ordering::Relaxed);
+            parker.unpark();
+            owner.join().unwrap();
+        });
+    }
+
     /// Two wakers racing the parked owner, which loops "check, park" like
     /// the driver loops "poll, park": it never sleeps through a wake (loom
     /// reports a deadlock if every thread blocks), whether the second wake
@@ -197,78 +351,6 @@ mod loom_tests {
             parker.unpark();
             owner.join().unwrap();
             waker.join().unwrap();
-        });
-    }
-
-    /// The bidirectional producer's finish protocol (`streaming/shared.rs`
-    /// `BidiShared::{register_producer, finish}` + `streaming/producer.rs`
-    /// `send_frame`), with the channel reduced to a "space" flag that the
-    /// consumer sets and wakes the parker for, like the channel's waker:
-    ///
-    /// - producer: register its parker under the slot mutex, then loop
-    ///   `space? → sent; finished? → gave up; park`;
-    /// - finisher: under the slot mutex store `finished` and take the
-    ///   registered parker; outside it, unpark;
-    /// - consumer: make space, wake the parker.
-    ///
-    /// Every interleaving ends with the producer returning (loom reports a
-    /// deadlock otherwise), whichever of finish / space comes first, and
-    /// whether the finish runs before or after the registration.
-    #[test]
-    fn loom_finish_racing_a_blocked_send_never_loses_the_wake() {
-        use loom::sync::Mutex;
-        use loom::sync::atomic::{AtomicBool, Ordering};
-
-        struct Shared {
-            finished: AtomicBool,
-            space: AtomicBool,
-            slot: Mutex<Option<Arc<Parker>>>,
-        }
-
-        loom::model(|| {
-            let shared = Arc::new(Shared {
-                finished: AtomicBool::new(false),
-                space: AtomicBool::new(false),
-                slot: Mutex::new(None),
-            });
-            let producer = {
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || {
-                    let parker = Arc::new(Parker::new());
-                    *shared.slot.lock().unwrap() = Some(Arc::clone(&parker));
-                    loop {
-                        if shared.space.load(Ordering::Acquire) {
-                            return true;
-                        }
-                        if shared.finished.load(Ordering::Acquire) {
-                            return false;
-                        }
-                        parker.park();
-                    }
-                })
-            };
-            let consumer = {
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || {
-                    shared.space.store(true, Ordering::Release);
-                    // The channel wakes the waker it holds: the parker, once
-                    // registered (a send before registration never waits).
-                    let parker = shared.slot.lock().unwrap().clone();
-                    if let Some(parker) = parker {
-                        parker.unpark();
-                    }
-                })
-            };
-            let parker = {
-                let mut slot = shared.slot.lock().unwrap();
-                shared.finished.store(true, Ordering::Release);
-                slot.take()
-            };
-            if let Some(parker) = parker {
-                parker.unpark();
-            }
-            producer.join().unwrap();
-            consumer.join().unwrap();
         });
     }
 }

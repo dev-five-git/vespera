@@ -14,6 +14,18 @@
 //!   the binary compresses nothing); a `merge = [...]` spec, only known at
 //!   runtime, is compressed once on its first gzip request ([`Gzip::Lazy`](crate::__docs::Gzip::Lazy)).
 //!
+//! # Cost of a runtime-merged document ([`Gzip::Lazy`](crate::__docs::Gzip::Lazy))
+//!
+//! Measured on `examples/axum-example`'s 208 KiB spec (release build): one
+//! compression takes about 2.1 ms and happens once per document per process.
+//! Both representations are then kept for the life of the process: per
+//! document about 208 KiB of identity text plus 17 KiB of gzip, so 625 KiB +
+//! 52 KiB for the three routes (a compile-time document keeps neither on the
+//! heap: both are `&'static` data of the binary).
+//! [`CachedDocument::prepare`](crate::__docs::CachedDocument::prepare) moves
+//! that one-time build (merge, render, compress) from the async worker to the
+//! blocking pool.
+//!
 //! Every response carries `Vary: accept-encoding`. A request whose
 //! `If-None-Match` names the tag of the representation it would get (or `*`)
 //! gets `304 Not Modified` and no body, so a browser re-fetching an unchanged
@@ -59,6 +71,13 @@ struct Variant {
     /// The body length, sent on `200` and `304` alike (RFC 9110 §8.6 allows it
     /// on a `304` only with the value a `200` would carry; built once, so no
     /// response formats it).
+    ///
+    /// On a `304` it reaches in-process (JNI / FFI) and HTTP/2 clients. hyper's
+    /// HTTP/1 encoder leaves `Content-Length` off every `304` (silently: its
+    /// `warn!` needs hyper's unstable `tracing` cfg), which the RFC allows
+    /// too. Leaving it out here would not be better: axum then inserts
+    /// `content-length: 0` for the empty body, the one value a `304` must not
+    /// carry, and that is what the in-process and HTTP/2 clients would see.
     length: HeaderValue,
     /// `"<fnv1a-64 of the body, 16 hex digits>-<length, hex><suffix>"`.
     etag: HeaderValue,
@@ -111,11 +130,7 @@ impl CachedDocument {
         compressed: Gzip,
     ) -> Response {
         let gzipped = accepts_gzip(request.headers());
-        let variant = if gzipped {
-            self.gzip_variant(build, compressed)
-        } else {
-            self.identity_variant(build)
-        };
+        let variant = self.variant(gzipped, build, compressed);
         let mut response = if if_none_match(request.headers(), &variant.etag) {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -135,6 +150,83 @@ impl CachedDocument {
         headers.insert(CONTENT_LENGTH, variant.length.clone());
         headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
         response
+    }
+
+    /// Build the representation `request` selects on the blocking pool when
+    /// it is a runtime-built one ([`Gzip::Lazy`]: merging the specs, rendering
+    /// the page and compressing it take milliseconds; or the gzip of a served
+    /// document whose compile-time slot is empty) that no request built
+    /// yet, so the [`Self::respond`] that follows finds it ready and the async
+    /// worker never runs that build. Awaited once per representation per
+    /// process; afterwards (and for a compile-time document, which
+    /// [`Self::respond`] builds in place from static data) it returns at once
+    /// without allocating.
+    ///
+    /// Outside a Tokio runtime, or when the build task does not finish (it
+    /// panicked, or the runtime is shutting down), nothing is built here and
+    /// [`Self::respond`] builds the representation in place as before.
+    ///
+    /// The returned future does not borrow `request` (a `&Request` is not
+    /// `Send`: the body is not `Sync`), so a handler awaiting it stays `Send`.
+    pub fn prepare(
+        &'static self,
+        request: &Request,
+        build: fn() -> Cow<'static, str>,
+        compressed: Gzip,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let building = self.start_build(request.headers(), build, compressed);
+        async move {
+            if let Some(building) = building {
+                let _ = building.await;
+            }
+        }
+    }
+
+    /// The blocking-pool task building the representation `headers` select,
+    /// when [`Self::prepare`] has one to wait for.
+    fn start_build(
+        &'static self,
+        headers: &HeaderMap,
+        build: fn() -> Cow<'static, str>,
+        compressed: Gzip,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        // A compile-time member is served from static data: nothing to build.
+        if matches!(compressed, Gzip::Static(bytes) if !bytes.is_empty()) {
+            return None;
+        }
+        if self.identity.get().is_some() && self.gzip.get().is_some() {
+            return None;
+        }
+        let gzipped = accepts_gzip(headers);
+        // An EMPTY compile-time slot of a served document is compressed at
+        // run time on its first gzip request (see `gzip_variant`): that one
+        // build belongs on the blocking pool like a `Lazy` one. Its identity
+        // representation is static text.
+        if !gzipped && matches!(compressed, Gzip::Static(_)) {
+            return None;
+        }
+        let slot = if gzipped { &self.gzip } else { &self.identity };
+        if slot.get().is_some() {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn_blocking(move || {
+            self.variant(gzipped, build, compressed);
+        }))
+    }
+
+    /// The gzip (`gzipped`) or identity representation, built on first use.
+    fn variant(
+        &'static self,
+        gzipped: bool,
+        build: fn() -> Cow<'static, str>,
+        compressed: Gzip,
+    ) -> &'static Variant {
+        if gzipped {
+            self.gzip_variant(build, compressed)
+        } else {
+            self.identity_variant(build)
+        }
     }
 
     fn identity_variant(&'static self, build: fn() -> Cow<'static, str>) -> &'static Variant {

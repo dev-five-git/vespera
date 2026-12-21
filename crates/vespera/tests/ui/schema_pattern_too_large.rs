@@ -1,5 +1,5 @@
 //! A `#[schema(pattern = "...")]` regex that is valid but too large for the
-//! validator to compile (a Unicode class repeated two thousand times) is a
+//! validator to compile (a Unicode class repeated five thousand times) is a
 //! compile error naming the field, not a panic on the first request that
 //! validates it.
 
@@ -8,7 +8,7 @@ use vespera::Schema;
 
 #[derive(Deserialize, Schema)]
 pub struct Signup {
-    #[schema(pattern = r"^\w{1,2000}$")]
+    #[schema(pattern = r"^\p{L}{5000}$")]
     pub slug: String,
 }
 

@@ -1,15 +1,19 @@
 //! `#[schema(pattern = "...")]` with Unicode-aware syntax must compile and
-//! match at RUNTIME, not only pass the macro's compile-time `regex-syntax`
-//! check.
+//! match at RUNTIME, not only pass the macro's compile-time check.
 //!
 //! `garde` depends on `regex` with `default-features = false, features =
 //! ["std"]`: without vespera's own `regex` dependency (Unicode tables on), a
 //! user app whose only dependency is `vespera` would get a runtime `regex`
 //! with no `unicode-*` feature, and `\w`, `\d`, `\s`, `\b`, `(?i)` or `\p{..}`
-//! would panic inside the emitted `LazyLock` on the first validation (and on
-//! every later one: the lock is poisoned). Nothing else in this package's
+//! would fail to compile inside the emitted `LazyLock` on the first validation
+//! (once a panic that poisoned the lock; now every value of the field is
+//! rejected, see `oversized_pattern_rejects_without_panicking`). Nothing else in this package's
 //! target-side dependency graph turns those features on, so this file fails
 //! without the fix under `cargo test -p vespera` and `--workspace` alike.
+//!
+//! `\d`, `\w`, `\s` and `\b` themselves are matched with their ECMA-262
+//! (ASCII) meaning, the one the published JSON Schema `pattern` has
+//! (`vespera::__validation::ecma_pattern`); `(?i)` and `\p{..}` stay Unicode.
 
 #![cfg(feature = "validation")]
 
@@ -20,13 +24,13 @@ use rstest::rstest;
 #[derive(Schema, serde::Deserialize)]
 #[allow(dead_code)]
 struct Unicode {
-    /// `unicode-perl`: `\w` (Unicode word characters).
+    /// `\w`: `[0-9A-Za-z_]`, as in the published ECMA-262 `pattern`.
     #[schema(pattern = "^\\w+$")]
     word: String,
-    /// `unicode-perl`: `\d` / `\s`.
+    /// `\d` / `\s`: `[0-9]` and ECMA-262 white space.
     #[schema(pattern = "^\\d+\\s\\d+$")]
     digits: String,
-    /// `unicode-perl`: the Unicode word boundary `\b`.
+    /// `\b`: the boundary of an ECMA-262 `\w`.
     #[schema(pattern = "\\bok\\b")]
     boundary: String,
     /// `unicode-case`: case-insensitive matching.
@@ -42,8 +46,8 @@ struct Unicode {
 
 fn valid() -> Unicode {
     Unicode {
-        word: "héllo_wörld".to_owned(),
-        digits: "١٢ 34".to_owned(),
+        word: "hello_world1".to_owned(),
+        digits: "12\u{a0}34".to_owned(),
         boundary: "is ok here".to_owned(),
         caseless: "ÉMILE".to_owned(),
         category: "Émile".to_owned(),
@@ -63,7 +67,9 @@ fn unicode_patterns_compile_and_accept_matching_values() {
 
 #[rstest]
 #[case::word("word", |u: &mut Unicode| u.word = "a-b".to_owned())]
+#[case::unicode_word("word", |u: &mut Unicode| u.word = "héllo".to_owned())]
 #[case::digits("digits", |u: &mut Unicode| u.digits = "12x34".to_owned())]
+#[case::unicode_digits("digits", |u: &mut Unicode| u.digits = "١٢ 34".to_owned())]
 #[case::boundary("boundary", |u: &mut Unicode| u.boundary = "okay".to_owned())]
 #[case::caseless("caseless", |u: &mut Unicode| u.caseless = "emile".to_owned())]
 #[case::category("category", |u: &mut Unicode| u.category = "émile".to_owned())]
@@ -77,4 +83,18 @@ fn unicode_patterns_reject_non_matching_values(
     let report = value.validate().expect_err("the spoiled field must fail");
     let paths: Vec<String> = report.iter().map(|(p, _)| p.to_string()).collect();
     assert_eq!(paths, [field]);
+}
+
+/// A pattern the validator cannot compile never reaches a derive: the macro
+/// compiles every pattern with the validator's own builder
+/// (`vespera_core::pattern::build`), so `^\p{L}{5000}$` is a compile error
+/// (`tests/ui/schema_pattern_too_large.rs`). Called by hand, the runtime
+/// neither panics nor changes its answer between calls: every value is
+/// rejected.
+#[test]
+fn oversized_pattern_rejects_without_panicking() {
+    for _ in 0..3 {
+        let regex = ::vespera::__validation::compile_pattern("^\\p{L}{5000}$");
+        assert!(!regex.is_match(&"a".repeat(5000)));
+    }
 }

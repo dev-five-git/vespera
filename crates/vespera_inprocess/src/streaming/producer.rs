@@ -65,6 +65,10 @@ type PermitFuture = Pin<Box<dyn Future<Output = Result<SlotPermit, AcquireError>
 /// producer that already finished is joined without a timer).
 pub const REQUEST_PRODUCER_JOIN_GRACE: Duration = Duration::from_secs(2);
 
+/// Spin hints [`join_request_producer`] spends watching a producer that has
+/// not finished yet before it arms the [`REQUEST_PRODUCER_JOIN_GRACE`] timer.
+const PRODUCER_EXIT_SPINS: u32 = 128;
+
 /// RAII guard that closes the request body source **exactly once** if the
 /// request producer was started. `bidirectional_streaming_inner` uses it so
 /// the close runs on every exit path, including a panic that unwinds out of
@@ -167,7 +171,7 @@ pub struct ChannelBody<P> {
     pub(super) permit_wait: Option<PermitFuture>,
     /// Inline pulls left before the producer takes over (see
     /// `inline_pull.rs`).
-    pub(super) inline_budget: u8,
+    pub(super) inline_budget: u16,
     /// Rest of an inline host chunk that was larger than the streaming chunk
     /// size, split like the producer splits it (`inline_pull.rs`). Drained
     /// before the next pull; empty in every other case.
@@ -187,7 +191,14 @@ impl<P> ChannelBody<P>
 where
     P: FnMut() -> RequestChunk + Send + 'static,
 {
-    pub fn new(pull_chunk: P, max_bytes: usize, shared: Arc<BidiShared>) -> Self {
+    /// `inline_budget`: the inline pulls this body may take
+    /// ([`crate::config::inline_pull_budget`]).
+    pub fn new(
+        pull_chunk: P,
+        max_bytes: usize,
+        inline_budget: u16,
+        shared: Arc<BidiShared>,
+    ) -> Self {
         Self {
             rx: None,
             pull_chunk: Some(pull_chunk),
@@ -196,7 +207,7 @@ where
             received: 0,
             slots: None,
             permit_wait: None,
-            inline_budget: super::inline_pull::INLINE_PULL_BUDGET,
+            inline_budget,
             inline_pending: Bytes::new(),
             shared,
             failed: false,
@@ -279,6 +290,10 @@ where
         // natural backpressure between the pull_chunk producer thread and the
         // axum handler consumer. The channel is created with the producer so
         // unpolled bodies avoid both pieces of setup.
+        // The polling thread now waits on the producer for every chunk: a
+        // host thread driving the dispatch spins briefly before it parks
+        // (cleared in `poll_frame` once the channel is done).
+        crate::park::set_spin_waits(true);
         let (tx, rx) = tokio::sync::mpsc::channel::<RequestFrame>(self.capacity);
         self.rx = Some(rx);
         slot.handle = Some(spawn_request_producer(
@@ -316,14 +331,20 @@ where
         }
 
         let this = &mut *self;
-        recv_frame(
+        let frame = recv_frame(
             &mut this.rx,
             &mut this.received,
             this.max_bytes,
             &mut this.failed,
             &this.shared,
             cx,
-        )
+        );
+        if this.rx.is_none() {
+            // The channel is done (ended, failed, over the cap): this thread
+            // no longer waits on the producer.
+            crate::park::set_spin_waits(false);
+        }
+        frame
     }
 }
 
@@ -428,17 +449,18 @@ pub(super) fn send_frame(
     };
     let mut reserve = pin!(tx.reserve());
     let mut cx = Context::from_waker(&wake.waker);
-    loop {
-        if let Poll::Ready(reserved) = reserve.as_mut().poll(&mut cx) {
-            return reserved.map(|slot| slot.send(frame)).is_ok();
-        }
-        // Checked after the channel holds our waker and before parking:
-        // `finish` stores the flag, then unparks.
-        if shared.finished() {
-            return false;
-        }
-        wake.parker.park();
-    }
+    // `None`: the dispatch finished first; `Some(Err(_))`: the receiver is
+    // gone.
+    let reserved =
+        shared.wait_unless_finished(&wake.parker, || match reserve.as_mut().poll(&mut cx) {
+            Poll::Ready(reserved) => Some(reserved),
+            Poll::Pending => None,
+        });
+    let Some(Ok(slot)) = reserved else {
+        return false;
+    };
+    slot.send(frame);
+    true
 }
 
 fn spawn_request_producer<P>(
@@ -583,13 +605,28 @@ pub async fn join_request_producer(shared: &BidiShared) {
         return;
     };
     // Fast path: an already-finished producer is joined without arming a
-    // timer (so the common case needs no Tokio time driver).
-    if handle.is_finished() {
-        let _ = handle.await;
-        return;
+    // timer (so the common case needs no Tokio time driver).  A producer
+    // that is not finished yet is usually only instructions away from it —
+    // it published `End` (which is what let the handler return) or its send
+    // just failed, and all that is left is returning from the blocking task —
+    // so the join watches for a few spin hints before it pays for a timer
+    // registration and a park that the exit would interrupt at once.  (The
+    // window is real once the host thread spins for its chunks and sees the
+    // channel close without a wake-up latency: `hostpath` 1 MiB upload, some
+    // 400–580 of about 350 000 joins armed the timer without the spin, 0–44
+    // with it.)
+    let mut spins = PRODUCER_EXIT_SPINS;
+    while !handle.is_finished() {
+        if spins == 0 {
+            // Slow path: bounded wait. On elapse the `JoinHandle` is dropped,
+            // which DETACHES (does not cancel) the blocking task — it owns
+            // everything it touches and exits on its own once its read
+            // returns.
+            let _ = tokio::time::timeout(REQUEST_PRODUCER_JOIN_GRACE, handle).await;
+            return;
+        }
+        spins -= 1;
+        std::hint::spin_loop();
     }
-    // Slow path: bounded wait. On elapse the `JoinHandle` is dropped, which
-    // DETACHES (does not cancel) the blocking task — it owns everything it
-    // touches and exits on its own once its read returns.
-    let _ = tokio::time::timeout(REQUEST_PRODUCER_JOIN_GRACE, handle).await;
+    let _ = handle.await;
 }

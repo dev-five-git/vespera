@@ -52,7 +52,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub struct Principal(Arc<PrincipalData>);
 
 /// The fields of a [`Principal`]: what the trusted host sent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` prints the name, the authorities and the attribute **keys**; every
+/// attribute value is replaced by `<redacted>` (they carry token claims and
+/// other credential-adjacent data that must not reach logs through a `{:?}`
+/// of a request, an extension or an error).  Read a value with
+/// [`PrincipalData::attribute`] to log it deliberately.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalData {
     /// Principal name (`java.security.Principal#getName`, a user id, …).
     pub name: String,
@@ -106,7 +112,28 @@ impl From<PrincipalData> for Principal {
     }
 }
 
-/// Formats as the [`PrincipalData`] it shares.
+/// Attribute values never reach a `Debug` rendering (see [`PrincipalData`]).
+struct RedactedValues<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedValues<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|key| (key, format_args!("<redacted>"))))
+            .finish()
+    }
+}
+
+impl fmt::Debug for PrincipalData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrincipalData")
+            .field("name", &self.name)
+            .field("authorities", &self.authorities)
+            .field("attributes", &RedactedValues(&self.attributes))
+            .finish()
+    }
+}
+
+/// Formats as the [`PrincipalData`] it shares (attribute values redacted).
 impl fmt::Debug for Principal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&*self.0, f)
@@ -350,6 +377,12 @@ mod tests {
         assert_eq!(other.into_data(), alice_data(), "unique → moved");
         assert_eq!(Principal::new(alice_data()), alice());
         assert_eq!(format!("{:?}", alice()), format!("{:?}", alice_data()));
+        // Attribute values (token claims) are redacted, keys are kept.
+        assert_eq!(
+            format!("{:?}", alice()),
+            r#"PrincipalData { name: "alice", authorities: ["ROLE_USER"], attributes: {"tenant": <redacted>} }"#
+        );
+        assert!(!format!("{:#?}", alice()).contains("acme"));
     }
 
     #[test]

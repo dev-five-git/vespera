@@ -98,6 +98,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPol
             return Ok(JObject::null());
         }
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            super::streaming_buffer::drain_graveyard();
             poll_first(env, &future_obj, &request_bytes)
         }))
         .unwrap_or_else(|_| PollFirst::Done(panic_wire()));

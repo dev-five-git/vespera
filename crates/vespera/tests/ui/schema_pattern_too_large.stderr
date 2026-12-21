@@ -1,4 +1,4 @@
-error: vespera: `#[schema(pattern = "^\\w{1,2000}$")]` on field `slug` cannot be compiled: Compiled regex exceeds size limit of 10485760 bytes. The validator compiles the pattern with a 10 MiB size limit; a large bounded repetition of a Unicode class is the usual cause (`\w`, `\d`, `\s` and `.` match Unicode by default): lower the bound, or make the class ASCII with `(?-u:\w)` / `[A-Za-z0-9_]`.
+error: vespera: `#[schema(pattern = "^\\p{L}{5000}$")]` on field `slug` cannot be compiled: Compiled regex exceeds size limit of 10485760 bytes. The validator compiles the pattern with a 10 MiB size limit; a large bounded repetition of a Unicode class is the usual cause (`\p{..}` and `.` match Unicode; `\w`, `\d` and `\s` are the ASCII / ECMA-262 classes): lower the bound, or use an ASCII class such as `[A-Za-z]`.
  --> tests/ui/schema_pattern_too_large.rs:9:23
   |
 9 | #[derive(Deserialize, Schema)]

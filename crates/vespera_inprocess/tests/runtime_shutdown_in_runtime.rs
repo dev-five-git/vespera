@@ -12,9 +12,17 @@ use vespera_inprocess::runtime::{runtime, shutdown_runtime_then};
 
 static CLEANED: AtomicBool = AtomicBool::new(false);
 static CLEANUP_THREAD: Mutex<Option<String>> = Mutex::new(None);
+/// Whether the cleanup could spawn on the (still live) shared runtime.
+static CLEANUP_IN_CONTEXT: AtomicBool = AtomicBool::new(false);
 
 fn cleanup() {
     *CLEANUP_THREAD.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+    // The cleanup runs inside the runtime's context, before it stops: a
+    // value dropped here may still use Tokio.
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn(async {}));
+        CLEANUP_IN_CONTEXT.store(true, Ordering::SeqCst);
+    }
     CLEANED.store(true, Ordering::SeqCst);
 }
 
@@ -54,5 +62,9 @@ fn shutdown_inside_a_runtime_finishes_in_the_background() {
     assert_eq!(
         CLEANUP_THREAD.lock().unwrap().as_deref(),
         Some("vespera-shutdown")
+    );
+    assert!(
+        CLEANUP_IN_CONTEXT.load(Ordering::SeqCst),
+        "the cleanup ran outside the runtime's context"
     );
 }

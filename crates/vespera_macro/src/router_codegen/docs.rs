@@ -26,6 +26,10 @@ impl DocsPage {
 /// adds a strong `ETag` per representation, answers a matching
 /// `If-None-Match` with `304`, and serves the `gzip` representation (a
 /// `vespera::__docs::Gzip`) to a client whose `Accept-Encoding` allows it.
+/// A representation that has to be built at run time (a `merge = [...]` spec
+/// and its gzip, or the gzip of an empty compile-time slot) is built on the
+/// blocking pool first (`CachedDocument::prepare`, a no-op once built and for
+/// compile-time documents), never on the worker polling the handler.
 fn cached_document_route(
     url: &str,
     content_type: &str,
@@ -36,7 +40,9 @@ fn cached_document_route(
     quote!(
         .route(#url, #method_path(|__vespera_request: vespera::axum::extract::Request| async move {
             static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
-            DOCUMENT.respond(&__vespera_request, #content_type, || (#build).into(), #gzip)
+            let __vespera_gzip = #gzip;
+            DOCUMENT.prepare(&__vespera_request, || (#build).into(), __vespera_gzip).await;
+            DOCUMENT.respond(&__vespera_request, #content_type, || (#build).into(), __vespera_gzip)
         }))
     )
 }

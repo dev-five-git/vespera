@@ -343,7 +343,7 @@ pub async fn create_user(
 | `#[schema(...)]` key | OpenAPI | Runtime check |
 |---|---|---|
 | `min_length` / `max_length` | `minLength` / `maxLength` | yes |
-| `pattern = "..."` | `pattern` (regex compiled at compile time with the validator's limits: an invalid pattern, or one too large to compile such as `^\w{1,2000}$`, is a compile error) | yes |
+| `pattern = "..."` | `pattern` (regex compiled at compile time by the validator's own builder: an invalid pattern, or one too large to compile such as `^\p{L}{5000}$`, is a compile error; `\d` `\w` `\s` `\b` match as in ECMA-262 — ASCII digits / word characters — which is what the published `pattern` means, while `\p{..}` and `(?i)` stay Unicode) | yes |
 | `format = "email"` / `"url"` / `"uri"` / `"ipv4"` / `"ipv6"` / `"ip"` | `format` | yes |
 | `minimum` / `maximum` | `minimum` / `maximum` | yes (inclusive) |
 | `min_items` / `max_items` | `minItems` / `maxItems` | yes |

@@ -150,6 +150,82 @@ fn temp_file_write_failures_become_other_errors() {
     assert_eq!(std::fs::read(temp.path()).unwrap(), b"abc");
 }
 
+/// A writer that follows a script: each `write` takes the next step.
+struct Scripted {
+    steps: std::collections::VecDeque<std::io::Result<usize>>,
+    out: Vec<u8>,
+}
+
+impl std::io::Write for Scripted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Past the script: accept everything offered.
+        let accepted = self
+            .steps
+            .pop_front()
+            .unwrap_or(Ok(buf.len()))?
+            .min(buf.len());
+        self.out.extend_from_slice(&buf[..accepted]);
+        Ok(accepted)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A batch survives short writes and interruptions byte-exact (empty chunks
+/// included), and a writer that accepts nothing is an error instead of a spin.
+#[test]
+fn write_batch_resumes_short_writes_and_rejects_a_stuck_writer() {
+    use axum::body::Bytes;
+    let batch = [
+        Bytes::from_static(b"hello "),
+        Bytes::new(),
+        Bytes::from_static(b"wor"),
+        Bytes::from_static(b"ld"),
+    ];
+    let mut writer = Scripted {
+        steps: [
+            Ok(2),
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(1),
+            Ok(usize::MAX),
+        ]
+        .into(),
+        out: Vec::new(),
+    };
+    write_batch(&mut writer, &batch).unwrap();
+    std::io::Write::flush(&mut writer).unwrap();
+    assert_eq!(writer.out, b"hello world");
+
+    // Only empty chunks: nothing to write, and no `0` mistaken for an error.
+    let mut idle = Scripted {
+        steps: [Ok(0)].into(),
+        out: Vec::new(),
+    };
+    write_batch(&mut idle, &[Bytes::new(), Bytes::new()]).unwrap();
+    assert_eq!(idle.steps.len(), 1, "the writer was never called");
+
+    let mut stuck = Scripted {
+        steps: [Ok(0)].into(),
+        out: Vec::new(),
+    };
+    let error = write_batch(&mut stuck, &batch).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+}
+
+/// A batch is written once it holds the byte budget or the chunk budget,
+/// whichever comes first.
+#[rstest::rstest]
+#[case::empty(0, 0, false)]
+#[case::small(1024, 1, false)]
+#[case::bytes_reached(TEMP_FILE_WRITE_BATCH_BYTES, 1, true)]
+#[case::one_below_both(TEMP_FILE_WRITE_BATCH_BYTES - 1, TEMP_FILE_WRITE_BATCH_CHUNKS - 1, false)]
+#[case::chunks_reached(TEMP_FILE_WRITE_BATCH_CHUNKS, TEMP_FILE_WRITE_BATCH_CHUNKS, true)]
+fn batch_is_full_at_either_budget(#[case] bytes: usize, #[case] chunks: usize, #[case] full: bool) {
+    assert_eq!(batch_is_full(bytes, chunks), full);
+}
+
 // ─── Display tests for all error variants ───────────────────────────
 
 #[test]

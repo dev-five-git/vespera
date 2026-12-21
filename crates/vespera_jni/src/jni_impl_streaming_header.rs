@@ -1,7 +1,5 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::cell::Cell;
+use std::sync::Arc;
 
 use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject};
@@ -25,32 +23,42 @@ use crate::streaming_closures::{
     close_on_finish, deliver_header_local, make_pull_closure, write_output_local,
 };
 
+/// Header-callback state of one header-first dispatch, on the native
+/// method's stack.
+///
+/// Plain `Cell`s: every reader and writer runs on the Java caller thread
+/// inside the native call — the header callback and the push sink are
+/// caller-thread callbacks (they capture a `!Send` [`LocalEnv`], see
+/// `crate::streaming_closures`), and the symbol's own tail reads the flags
+/// after the dispatch returned.  `Cell` is `!Sync`, so a refactor that shared
+/// the flags with another thread fails to compile instead of racing.  (They
+/// were an `Arc` of atomics while the callbacks ran on runtime threads.)
 struct StreamingFlags {
-    sent: AtomicBool,
-    failed: AtomicBool,
-    notified: AtomicBool,
+    sent: Cell<bool>,
+    failed: Cell<bool>,
+    notified: Cell<bool>,
 }
 
 impl StreamingFlags {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            sent: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            notified: AtomicBool::new(false),
+            sent: Cell::new(false),
+            failed: Cell::new(false),
+            notified: Cell::new(false),
         }
     }
 
     fn record_header_callback_result(&self, delivered: bool) {
-        self.notified.store(true, Ordering::Release);
+        self.notified.set(true);
         if delivered {
-            self.sent.store(true, Ordering::Relaxed);
+            self.sent.set(true);
         } else {
-            self.failed.store(true, Ordering::Release);
+            self.failed.set(true);
         }
     }
 
     fn failed_header(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.failed.get()
     }
 }
 
@@ -60,13 +68,8 @@ fn handle_header_dispatch_panic(
     output_stream: &JObject<'_>,
     flags: &StreamingFlags,
 ) {
-    // Cache once so `panic_post_header_action` and `throw_streaming_abort`
-    // observe the exact same `failed` snapshot — the two loads happen
-    // back-to-back on the panic path with no intervening writer, so a
-    // second Acquire load could only ever see the same value.  Avoids a
-    // duplicate atomic through opaque function boundaries.
-    let failed = flags.failed.load(Ordering::Acquire);
-    match panic_post_header_action(flags.sent.load(Ordering::Relaxed), failed) {
+    let failed = flags.failed_header();
+    match panic_post_header_action(flags.sent.get(), failed) {
         PanicHeaderAction::FireFallbackHeader => {
             notify_local_wire(env, header_consumer, output_stream, &panic_wire(), flags);
         }
@@ -166,7 +169,7 @@ fn reject_null_header_consumer(
         jni::jni_str!("java/lang/IllegalArgumentException"),
         jni::jni_str!("headerConsumer must not be null"),
     );
-    flags.notified.store(true, Ordering::Release);
+    flags.notified.set(true);
     true
 }
 
@@ -304,7 +307,7 @@ fn make_header_callback<'a>(
 /// will never arrive.
 ///
 /// Shared by the symbols' post-`guard_env_void_symbol` tails so a future
-/// edit to the panic-recovery predicate (extra atomic fence, logging,
+/// edit to the panic-recovery predicate (logging,
 /// changed `panic_wire` shape) can never drift between them.  `#[inline]`
 /// folds it back into each caller so codegen matches the prior inline block
 /// byte-for-byte.
@@ -316,7 +319,7 @@ fn deliver_panic_header_if_needed<'local>(
     flags: &StreamingFlags,
     panicked: bool,
 ) {
-    if panicked && !flags.notified.load(Ordering::Acquire) && !header_consumer.is_null() {
+    if panicked && !flags.notified.get() && !header_consumer.is_null() {
         let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
             notify_local_wire(env, header_consumer, output_stream, &panic_wire(), flags);
             Ok(())
@@ -369,7 +372,7 @@ struct FullHeaderArgs<'a, 'local> {
     header_consumer: &'a JObject<'local>,
     input_stream: &'a JObject<'local>,
     output_stream: &'a JObject<'local>,
-    flags: &'a Arc<StreamingFlags>,
+    flags: &'a StreamingFlags,
 }
 
 fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullHeaderArgs<'_, '_>) {
@@ -497,7 +500,7 @@ struct StreamHeaderArgs<'a, 'local> {
     request_bytes: &'a JByteArray<'local>,
     header_consumer: &'a JObject<'local>,
     output_stream: &'a JObject<'local>,
-    flags: &'a Arc<StreamingFlags>,
+    flags: &'a StreamingFlags,
 }
 
 fn dispatch_streaming_with_header_body(env: &mut jni::Env<'_>, args: &StreamHeaderArgs<'_, '_>) {
@@ -594,8 +597,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
     header_consumer: JObject<'local>,
     output_stream: JObject<'local>,
 ) {
-    let flags = Arc::new(StreamingFlags::new());
-    let flags_body = Arc::clone(&flags);
+    let flags = StreamingFlags::new();
     let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
         dispatch_streaming_with_header_body(
             env,
@@ -603,7 +605,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
                 request_bytes: &request_bytes,
                 header_consumer: &header_consumer,
                 output_stream: &output_stream,
-                flags: &flags_body,
+                flags: &flags,
             },
         );
         Ok(())
@@ -628,8 +630,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
     input_stream: JObject<'local>,
     output_stream: JObject<'local>,
 ) {
-    let flags = Arc::new(StreamingFlags::new());
-    let flags_body = Arc::clone(&flags);
+    let flags = StreamingFlags::new();
     let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
         dispatch_full_streaming_with_header_body(
             env,
@@ -638,7 +639,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 header_consumer: &header_consumer,
                 input_stream: &input_stream,
                 output_stream: &output_stream,
-                flags: &flags_body,
+                flags: &flags,
             },
         );
         Ok(())
@@ -659,7 +660,7 @@ struct StashStreamArgs<'a, 'local> {
     token: jni::sys::jlong,
     header_consumer: &'a JObject<'local>,
     output_stream: &'a JObject<'local>,
-    flags: &'a Arc<StreamingFlags>,
+    flags: &'a StreamingFlags,
 }
 
 /// Body of `DirectStash.stream0`: deliver a stashed DIRECT overflow through
@@ -767,8 +768,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_stream0<'loca
     header_consumer: JObject<'local>,
     output_stream: JObject<'local>,
 ) {
-    let flags = Arc::new(StreamingFlags::new());
-    let flags_body = Arc::clone(&flags);
+    let flags = StreamingFlags::new();
     let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
         stream_stashed_body(
             env,
@@ -776,7 +776,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_stream0<'loca
                 token,
                 header_consumer: &header_consumer,
                 output_stream: &output_stream,
-                flags: &flags_body,
+                flags: &flags,
             },
         );
         Ok(())

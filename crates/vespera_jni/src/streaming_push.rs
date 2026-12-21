@@ -5,7 +5,6 @@
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 use jni::objects::{JByteArray, JObject};
 use jni::sys::{JNIEnv, jbyteArray, jint, jobject};
@@ -13,7 +12,7 @@ use jni::{JValue, jni_sig, jni_str};
 
 use super::{LocalEnv, MethodCache, fallback_result, with_env_view};
 use crate::jni_impl::clear_pending_exception;
-use crate::jni_impl::streaming_buffer::StreamingChunkBuffer;
+use crate::jni_impl::streaming_buffer::{Retained, StreamingChunkBuffer, retain_array};
 use crate::raw_jni::{self, Thrown, int_arg, obj_arg};
 
 /// The response-body sink shared by every streaming JNI entry point that
@@ -66,9 +65,10 @@ pub struct LocalPush<'a> {
 pub struct PushReport {
     /// Largest frame the dispatch wrote (bytes, `<= chunk size`).
     pub needed: usize,
-    /// The grown array, promoted to a global ref, to keep for the next
+    /// The grown array, as the reference the per-thread pool keeps (strong
+    /// up to 64 KiB, weak above: `streaming_buffer::retain_array`) for the next
     /// dispatch on this thread.
-    pub grown: Option<(StreamingChunkBuffer, usize)>,
+    pub grown: Option<(Retained, usize)>,
 }
 
 impl<'a> LocalPush<'a> {
@@ -180,21 +180,21 @@ impl<'a> LocalPush<'a> {
         self.array_len = target;
     }
 
-    /// End of the dispatch (it returned normally): promote a grown array to a
-    /// global ref for the pool and free its local ref.
+    /// End of the dispatch (it returned normally): promote a grown array to the
+    /// pool's (strong or weak) global ref and free its local ref.
     pub fn finish(self, env: &mut jni::Env<'_>) -> PushReport {
         let grown = self.local.and_then(|local| {
             // SAFETY: `local` is a live local `byte[]` ref of this native
             // frame created by `ensure_capacity`; the wrapper does not own it
             // (no delete on drop), and it is deleted right below.
             let array = unsafe { JByteArray::from_raw(env, local) };
-            let promoted = env.new_global_ref(&array).ok();
+            let promoted = retain_array(env, &array, self.array_len, None).ok();
             if promoted.is_none() {
                 clear_pending_exception(env);
             }
             // SAFETY: as above; never used again.
             unsafe { raw_jni::delete_local_ref(env.get_raw(), local) };
-            promoted.map(|global| (Arc::new(global), self.array_len))
+            promoted.map(|retained| (retained, self.array_len))
         });
         PushReport {
             needed: self.needed,

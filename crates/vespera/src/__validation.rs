@@ -97,33 +97,12 @@ pub fn report_error(
     report.append(path(), error);
 }
 
-/// Cap on the lazy-DFA cache of a `#[schema(pattern = "...")]` regex (see
-/// [`vespera_core::pattern::DFA_SIZE_LIMIT`], shared with the macro).
-pub const PATTERN_DFA_SIZE_LIMIT: usize = vespera_core::pattern::DFA_SIZE_LIMIT;
-
-/// Compile the regex of a `#[schema(pattern = "...")]` rule (the emitted
-/// `LazyLock` calls this once per pattern).
-///
-/// The macro already compiled `pattern` when it expanded, with this crate's
-/// `regex` features (full Unicode) and the same limits
-/// (`vespera_core::pattern`): a pattern that is invalid, or valid but over the
-/// compiled-size limit, is a compile error there. The panic is left for a
-/// build whose macro and runtime disagree after all (another `regex` release
-/// on each side), and names the pattern.
-///
-/// # Panics
-///
-/// When `regex` cannot compile `pattern`.
-#[must_use]
-pub fn compile_pattern(pattern: &str) -> ::regex::Regex {
-    ::regex::RegexBuilder::new(pattern)
-        .size_limit(vespera_core::pattern::SIZE_LIMIT)
-        .dfa_size_limit(PATTERN_DFA_SIZE_LIMIT)
-        .build()
-        .unwrap_or_else(|error| {
-            panic!("vespera: `#[schema(pattern = {pattern:?})]` is not a valid regex: {error}")
-        })
-}
+// The regex of a `#[schema(pattern = "...")]` rule: built by the builder the
+// macro checked it with (`vespera_core::pattern::build`: ECMA-262 classes,
+// shared limits), and a compile failure that neither panics nor poisons the
+// emitted `LazyLock`.
+mod pattern;
+pub use pattern::{PATTERN_DFA_SIZE_LIMIT, compile_pattern, ecma_pattern};
 
 /// The error for a fractional `minimum` / `maximum` no value of the field's
 /// (aliased) type can satisfy, checked before `garde`'s `range` rule so the
@@ -363,32 +342,6 @@ impl RangeBound for f32 {
 #[cfg(test)]
 mod tests {
     use super::RangeBound;
-
-    /// A pattern `regex` cannot compile panics with the pattern named; a
-    /// valid one compiles with Unicode classes available.
-    #[test]
-    fn compile_pattern_names_the_pattern_it_cannot_compile() {
-        assert!(super::compile_pattern(r"^\w+$").is_match("héllo"));
-        let panic = std::panic::catch_unwind(|| super::compile_pattern("(")).unwrap_err();
-        let message = panic.downcast_ref::<String>().unwrap();
-        assert!(
-            message.starts_with(r#"vespera: `#[schema(pattern = "(")]` is not a valid regex: "#),
-            "{message}"
-        );
-    }
-
-    /// A valid pattern over the compiled-size limit does not compile here.
-    /// The derive macro compiles every pattern with the same limits
-    /// (`vespera_core::pattern`) and rejects this one at expansion time, so
-    /// this panic is never the first sign of it.
-    #[test]
-    fn a_pattern_over_the_size_limit_does_not_compile() {
-        let panic =
-            std::panic::catch_unwind(|| super::compile_pattern(r"^\w{1,2000}$")).unwrap_err();
-        let message = panic.downcast_ref::<String>().unwrap();
-        assert!(message.contains("size limit"), "{message}");
-        assert!(super::compile_pattern(r"^(?-u:\w){1,2000}$").is_match("ascii_only"));
-    }
 
     /// Integers round inward (saturating), floats keep the bound.
     #[test]
