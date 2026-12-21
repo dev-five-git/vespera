@@ -88,6 +88,8 @@ val forwardedSystemProperties = listOf(
     "vespera.direct.maxRetainedBytes",
     "vespera.direct.maxBufferBytes",
     "vespera.native.dir",
+    // Dispatches per worker of StreamingBufferGcStressTest (a longer soak).
+    "vespera.gcStress.iterations",
 )
 
 fun Test.forwardGradleSystemProperties() {

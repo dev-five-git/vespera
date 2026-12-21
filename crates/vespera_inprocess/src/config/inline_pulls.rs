@@ -132,6 +132,42 @@ mod tests {
         assert_eq!(inline_pull_budget(Some(u64::MAX), 1, usize::MAX), 4096);
     }
 
+    /// The rule, against an oracle in `u128` arithmetic, over lengths around
+    /// every chunk multiple, chunk sizes down to one byte and caps from off
+    /// to past the maximum: the budget never exceeds the cap or the maximum,
+    /// an undeclared length never gets more than the default, and a declared
+    /// one gets exactly its chunks plus the end probe when the cap allows.
+    #[test]
+    fn budget_matches_the_rule_for_every_length_around_a_chunk_edge() {
+        let lengths = (0..=40_u64)
+            .flat_map(|chunks| {
+                [
+                    chunks * 4096,
+                    chunks * 4096 + 1,
+                    (chunks * 4096).saturating_sub(1),
+                ]
+            })
+            .chain([u64::MAX, u64::MAX - 1, 1 << 40]);
+        for len in lengths {
+            for chunk in [1_usize, 2, 4095, 4096, 4097, 1 << 20, usize::MAX] {
+                for cap in [0_usize, 1, 2, 3, 4, 7, 41, 4096, 4097, usize::MAX] {
+                    let chunks = u128::from(len).div_ceil(chunk as u128);
+                    let wanted = (chunks + 1).max(3);
+                    let expected = wanted.min(cap as u128).min(4096);
+                    assert_eq!(
+                        u128::from(inline_pull_budget(Some(len), chunk, cap)),
+                        expected,
+                        "len {len}, chunk {chunk}, cap {cap}"
+                    );
+                    assert_eq!(
+                        usize::from(inline_pull_budget(None, chunk, cap)),
+                        cap.min(DEFAULT_STREAMING_INLINE_PULLS)
+                    );
+                }
+            }
+        }
+    }
+
     #[rstest]
     #[case::absent(None, DEFAULT_STREAMING_INLINE_PULLS)]
     #[case::invalid(Some("many"), DEFAULT_STREAMING_INLINE_PULLS)]

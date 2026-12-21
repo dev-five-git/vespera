@@ -685,6 +685,60 @@ mod tests {
         }
     }
 
+    /// Differential run: header-like byte soup glued from the pieces the scan
+    /// looks at (the name in both cases, cut short and doubled, separators
+    /// that overlap, digits, quotes, escapes).  `memmem` reports
+    /// non-overlapping `":"` candidates, so `":":"` is where a candidate
+    /// could be skipped; none that follows the name ever is.
+    #[test]
+    fn the_scan_matches_the_scalar_scan_on_header_soup() {
+        const PIECES: [&str; 20] = [
+            "\"content-length\":\"",
+            "\"Content-Length\":\"",
+            "\"content-length",
+            "content-length",
+            "ontent-length\":\"",
+            "\":\"",
+            "\":",
+            ":\"",
+            "\"",
+            ":",
+            "0",
+            "42",
+            "18446744073709551615",
+            "18446744073709551616",
+            "x",
+            "\\",
+            ",",
+            "{",
+            "\"}",
+            "\"content-lengt",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).unwrap()
+        };
+        let (mut found, mut soup) = (0_u32, Vec::new());
+        for _ in 0..50_000 {
+            soup.clear();
+            for _ in 0..=next(9) {
+                soup.extend_from_slice(PIECES[next(PIECES.len())].as_bytes());
+            }
+            let scalar = declared_content_length_scalar(&soup);
+            assert_eq!(
+                declared_content_length(&soup),
+                scalar,
+                "{:?}",
+                String::from_utf8_lossy(&soup)
+            );
+            found += u32::from(scalar.is_some());
+        }
+        assert!(found > 500, "only {found} soups declared a length");
+    }
+
     /// Micro-bench of the per-dispatch header scan (not a test: timings).
     /// `cargo test -p vespera_jni --release --lib content_length_scan_micro_bench -- --ignored --nocapture`
     #[test]

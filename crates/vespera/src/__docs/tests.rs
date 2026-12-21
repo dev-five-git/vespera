@@ -284,3 +284,99 @@ async fn prepare_compresses_an_empty_compile_time_slot_on_the_blocking_pool() {
     let response = DOCUMENT.respond(&gzip_request(), "text/plain", build, Gzip::Static(b""));
     assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
 }
+
+/// A blocking-pool thread held until released: saturates a pool of one.
+fn hold_the_blocking_pool(
+    runtime: &tokio::runtime::Runtime,
+) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let holder = runtime.spawn_blocking(move || {
+        started_tx.send(()).unwrap();
+        let _ = held.recv();
+    });
+    started.recv().unwrap();
+    (release, holder)
+}
+
+fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+/// A burst of first requests starts ONE build task. With the blocking pool
+/// saturated that task waits in the pool's queue; the first request waits for
+/// it, every later one builds the document in place (as all did before the
+/// build moved to the pool) and is not stalled. Once the pool frees up the
+/// queued task finds the document built and the first request completes.
+#[test]
+fn a_saturated_blocking_pool_stalls_only_the_first_request() {
+    use futures_util::FutureExt;
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn build() -> Cow<'static, str> {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        "hello".into()
+    }
+    let runtime = one_blocking_thread();
+    let (release, holder) = hold_the_blocking_pool(&runtime);
+    let request = gzip_request();
+    let _context = runtime.enter();
+
+    let mut first = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    assert_eq!(
+        (&mut first).now_or_never(),
+        None,
+        "queued behind the holder"
+    );
+    // Later requests start no second task and do not wait for the pool.
+    for _ in 0..3 {
+        let later = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
+        assert_eq!(later.now_or_never(), Some(()));
+    }
+    assert!(DOCUMENT.gzip.get().is_none(), "nothing was built yet");
+    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    // The identity representation has a build task of its own.
+    let plain = Request::new(Body::empty());
+    let mut identity = Box::pin(DOCUMENT.prepare(&plain, build, Gzip::Lazy(gzip)));
+    assert_eq!(
+        (&mut identity).now_or_never(),
+        Some(()),
+        "built by the gzip one"
+    );
+
+    release.send(()).unwrap();
+    runtime.block_on(async {
+        holder.await.unwrap();
+        first.await;
+    });
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1, "built once, in place");
+}
+
+/// A build task still queued when the runtime shuts down releases the
+/// request waiting for it as soon as the pool thread that holds it up is
+/// free: Tokio then either runs the queued task or cancels it, and `respond`
+/// serves the document either way (built in place in the second case).
+#[test]
+fn a_build_queued_at_shutdown_still_releases_the_request() {
+    use futures_util::FutureExt;
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    let build: fn() -> Cow<'static, str> = || "hello".into();
+    let runtime = one_blocking_thread();
+    let (release, _holder) = hold_the_blocking_pool(&runtime);
+    let request = gzip_request();
+    let mut queued = {
+        let _context = runtime.enter();
+        Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)))
+    };
+    assert_eq!((&mut queued).now_or_never(), None);
+    runtime.shutdown_background();
+    // The wait is driven from another runtime (any executor will do).
+    release.send(()).unwrap();
+    one_blocking_thread().block_on(queued);
+    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+}
