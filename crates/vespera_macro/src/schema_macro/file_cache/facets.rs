@@ -1,86 +1,117 @@
-//! Line-accurate plain data of one file, from one fallback parse per content
-//! version and reader kind.
+//! Line-accurate plain data of one file, from ONE fallback parse per content
+//! version.
 //!
 //! Several readers need what only a parse with proc-macro2's fallback forced
 //! reports (inside the compiler every token of re-parsed text carries the call
 //! site's span): the inline `mod` chains and `mod` index of a file
 //! (`module_scope`), its functions for `#[cron]` / `#[route]` placement
-//! (`cron_impl`) and its test-gated items (`collector::test_scope`). Each facet
-//! is a pure function of the parsed file, kept as its own [`super::derived`]
-//! value: a request builds only the facet it asks for, and retains only that
-//! one (the parse itself is the cost, so a reader of a second facet of the same
-//! file parses it again).
+//! (`cron_impl`), its test-gated items (`collector::test_scope`) and the
+//! handler names several of its modules declare (`route_impl`). A request for
+//! any of them builds every facet from one parse and keeps them together
+//! (`super::derived`): the parse is the cost (10 to 20 ms for a 60 KiB route
+//! file in a debug build, the profile proc macros run in), the walks over the
+//! parsed file are cheap next to it. A route file is asked for two to four of
+//! them in one compilation (`#[derive(Schema)]`, `#[route]`, `vespera!`), so
+//! one value per facet, each with a parse of its own, cost a 500-route crate
+//! twenty more parses and a third of its expansion time.
+//!
+//! Every facet is a pure function of the parsed file, so it is the value its
+//! reader would build from a parse of its own.
 
 use std::path::Path;
 use std::rc::Rc;
 
-/// A facet of a parsed file: how one reader's data is built from the parse.
-pub trait Build: Sized + 'static {
-    fn build(file: &syn::File) -> Self;
+use crate::collector::test_scope::GatedItems;
+use crate::cron_impl::FnIndex;
+use crate::route_impl::AmbiguousHandlers;
+use crate::schema_macro::module_scope::FileLines;
+
+/// Every facet of one parsed file.
+pub struct Facets {
+    lines: Rc<FileLines>,
+    fns: Rc<FnIndex>,
+    gated: Rc<GatedItems>,
+    handlers: Rc<AmbiguousHandlers>,
 }
 
-impl Build for crate::schema_macro::module_scope::FileLines {
-    fn build(file: &syn::File) -> Self {
-        Self::of(file)
+impl Facets {
+    fn of(file: &syn::File) -> Self {
+        Self {
+            lines: Rc::new(FileLines::of(file)),
+            fns: Rc::new(FnIndex::of(file)),
+            gated: Rc::new(GatedItems::of(file)),
+            handlers: Rc::new(AmbiguousHandlers::of(file)),
+        }
     }
 }
 
-impl Build for crate::cron_impl::FnIndex {
-    fn build(file: &syn::File) -> Self {
-        Self::of(file)
+/// A facet: where it is kept among the [`Facets`] of its file.
+pub trait Facet: Sized + 'static {
+    fn of(facets: &Facets) -> &Rc<Self>;
+}
+
+impl Facet for FileLines {
+    fn of(facets: &Facets) -> &Rc<Self> {
+        &facets.lines
     }
 }
 
-impl Build for crate::collector::test_scope::GatedItems {
-    fn build(file: &syn::File) -> Self {
-        Self::of(file)
+impl Facet for FnIndex {
+    fn of(facets: &Facets) -> &Rc<Self> {
+        &facets.fns
     }
 }
 
-/// One facet's value for one content version (`None`: it does not parse).
-struct Single<T>(Option<Rc<T>>);
+impl Facet for GatedItems {
+    fn of(facets: &Facets) -> &Rc<Self> {
+        &facets.gated
+    }
+}
+
+impl Facet for AmbiguousHandlers {
+    fn of(facets: &Facets) -> &Rc<Self> {
+        &facets.handlers
+    }
+}
+
+/// The facets of one content version (`None`: it does not parse).
+struct Parsed(Option<Facets>);
 
 /// The facet `T` of the file at `path`: `None` when it cannot be read or does
 /// not parse.
-pub fn facet<T: Build>(path: &Path) -> Option<Rc<T>> {
-    let single = super::derived(path, |content| {
-        Single(super::with_fallback_parse(content, T::build).map(Rc::new))
+pub fn facet<T: Facet>(path: &Path) -> Option<Rc<T>> {
+    let parsed = super::derived(path, |content| {
+        Parsed(super::with_fallback_parse(content, Facets::of))
     })?;
-    single.0.clone()
+    parsed.0.as_ref().map(|facets| Rc::clone(T::of(facets)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A facet is built from one parse of its own; an unparsable file has
-    /// none; an unreadable file is `None`; a second facet is a second parse.
+    /// One parse serves every facet; an unparsable file has none; an
+    /// unreadable file is `None`.
     #[test]
-    fn each_facet_is_built_from_its_own_parse() {
+    fn one_parse_serves_every_facet() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = temp.path().join("a.rs");
         std::fs::write(&file, "mod a { pub struct S; }\n#[test] fn t() {}\n").unwrap();
         super::super::bump_epoch();
         let before = super::super::derived::derived_computes();
-        assert!(facet::<crate::cron_impl::FnIndex>(&file).is_some());
+        assert!(facet::<FnIndex>(&file).is_some());
+        assert!(facet::<GatedItems>(&file).is_some());
+        assert!(facet::<FileLines>(&file).is_some());
+        assert!(facet::<AmbiguousHandlers>(&file).is_some());
         assert_eq!(
             super::super::derived::derived_computes() - before,
             1,
-            "only the requested facet is built"
+            "one parse"
         );
-        assert!(facet::<crate::cron_impl::FnIndex>(&file).is_some());
-        assert_eq!(
-            super::super::derived::derived_computes() - before,
-            1,
-            "cached"
-        );
-        assert!(facet::<crate::collector::test_scope::GatedItems>(&file).is_some());
-        assert!(facet::<crate::schema_macro::module_scope::FileLines>(&file).is_some());
-        assert_eq!(super::super::derived::derived_computes() - before, 3);
 
         let bad = temp.path().join("bad.rs");
         std::fs::write(&bad, "mod {").unwrap();
-        assert!(facet::<crate::cron_impl::FnIndex>(&bad).is_none());
-        assert!(facet::<crate::cron_impl::FnIndex>(&temp.path().join("gone.rs")).is_none());
+        assert!(facet::<FnIndex>(&bad).is_none());
+        assert!(facet::<FnIndex>(&temp.path().join("gone.rs")).is_none());
     }
 }

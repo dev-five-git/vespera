@@ -15,6 +15,7 @@ use crate::{
 
 mod component_schemas;
 mod defaults;
+mod limits;
 mod paths;
 mod route_claims;
 #[cfg(test)]
@@ -59,13 +60,25 @@ pub fn with_schema_lookups<R>(
 
 /// Clears the thread-local generation state (the `{Name}Input` request views
 /// and the stored `default = "fn"` values an `openapi` generation installs)
-/// when it is dropped, on success or on an error exit.
+/// when it is dropped, on success or on an error exit, and reports the types a
+/// conversion of the generation stopped at (`limits`).
 struct GenerationState;
+
+impl GenerationState {
+    /// Starts a generation from a clean slate: a previous expansion on this
+    /// thread may have left materialised generic instances and stopped types.
+    fn begin() -> Self {
+        crate::parser::schema::generic_instances::take_materialized();
+        crate::parser::schema::take_stopped();
+        Self
+    }
+}
 
 impl Drop for GenerationState {
     fn drop(&mut self) {
         crate::parser::schema::request_view::install(std::sync::Arc::default());
         install_stored_defaults(std::sync::Arc::default());
+        limits::warn_stopped();
     }
 }
 
@@ -106,6 +119,37 @@ pub fn generate_openapi_doc_with_metadata(
     .expect("vespera: OpenAPI generation failed")
 }
 
+/// What the route-cache key covers of the shared type names of `structs`
+/// (`component_schemas::shared_idents`). Without `route_files` (`None`), the
+/// stored text of the definitions naming one. With them, how the names
+/// resolve: each definition as its own file's imports resolve it, and each
+/// name as the module of each route file resolves it (a handler signature is
+/// resolved there), read through the file cache, so a tracked computation
+/// records the files that decide. Empty for a crate in which no two
+/// documented types share a Rust name.
+pub fn shared_ident_key(
+    structs: &[&crate::metadata::StructMetadata],
+    route_files: Option<&[&std::path::Path]>,
+) -> Vec<String> {
+    use component_schemas::shared_idents::{SharedIdents, resolutions_in};
+    let shared = SharedIdents::of(structs.iter().copied());
+    // The usual crate: nothing is shared, and nothing else is asked (this
+    // runs on every expansion, a cache hit included).
+    if shared.is_empty() {
+        return Vec::new();
+    }
+    let mut key = shared.key_material(structs.iter().copied(), route_files.is_some());
+    let layout = route_files.and_then(|_| crate::schema_macro::crate_layout::crate_layout());
+    if let (Some(files), Some(layout)) = (route_files, layout) {
+        let modules: Vec<Vec<String>> = files
+            .iter()
+            .map(|file| layout.module_path_of(file))
+            .collect();
+        key.extend(resolutions_in(&shared, &modules));
+    }
+    key
+}
+
 /// Fallible OpenAPI document generation used by proc-macro entry points so
 /// worker diagnostics become compile errors instead of panics.
 pub fn try_generate_openapi_doc_with_metadata(
@@ -132,19 +176,22 @@ pub fn try_generate_openapi_doc_with_metadata(
     // Every exit below (an `?` error included) clears the thread-local
     // generation state, so a failed generation never leaves its input names
     // or stored defaults for the next `schema!` / `schema_type!` expansion.
-    let _state = GenerationState;
     // Recursive generic instantiations materialise as components while the
-    // schemas and paths are built; start from a clean slate (a previous
-    // expansion on this thread may have left some behind).
-    crate::parser::schema::generic_instances::take_materialized();
+    // schemas and paths are built: the generation starts from a clean slate.
+    let _state = GenerationState::begin();
     // Generic instances (`Tree_i32`) document the generic component's
     // `#[serde(default = "fn")]` values (installed for this generation only).
     install_stored_defaults(defaults::stored_defaults_of(metadata));
+    let file_cache = file_cache.unwrap_or_else(|| build_file_cache(metadata));
+    component_schemas::check_ambiguous_aliases(metadata, &file_cache, route_storage)?;
+    // A type name several documented types declare is named through the
+    // imports of the struct that writes it (`shared_idents`); every later
+    // step reads the definitions as resolved. Borrowed in the usual crate.
+    let resolved = component_schemas::shared_idents::resolved(metadata);
+    let metadata = &*resolved;
     let scoped_rust_idents = component_schemas::scoped_rust_idents(metadata);
     let (known_schema_names, struct_definitions) =
         build_schema_lookups(metadata, &scoped_rust_idents);
-    let file_cache = file_cache.unwrap_or_else(|| build_file_cache(metadata));
-    component_schemas::check_ambiguous_aliases(metadata, &file_cache, route_storage)?;
     let struct_file_index = build_struct_file_index(&file_cache);
     stage("lookups + file index");
     // `{Name}Input` request views (installed for this generation only). A

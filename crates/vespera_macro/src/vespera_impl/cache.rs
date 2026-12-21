@@ -727,11 +727,59 @@ fn macro_src_dirs(macro_manifest_dir: &Path) -> [PathBuf; 2] {
 /// Content hash of the macro sources [`compute_macro_dev_fingerprint`] covers,
 /// the same files in the same order, each by its path relative to its source
 /// directory (so a checkout elsewhere still matches). `0` for a packaged macro.
-/// Memoized per proc-macro process like the fingerprint; read only when a
+/// Memoized per proc-macro process like the fingerprint; asked only when a
 /// header's fingerprint differs or a header is written.
+///
+/// Every expansion that writes a header asks, and the answer reads every source
+/// file of the macro and of `vespera_core` (megabytes, tens of milliseconds in
+/// the debug build a proc macro is), in every rustc process: so it is recorded
+/// beside the build caches under the metadata fingerprint it was computed for
+/// ([`recorded_content_hash`]), and a process whose sources still carry that
+/// fingerprint reads one small file instead.
 pub(super) fn macro_dev_content_hash() -> u64 {
     static MEMO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MEMO.get_or_init(|| macro_dev_content_for(Path::new(env!("CARGO_MANIFEST_DIR"))))
+    *MEMO.get_or_init(|| {
+        let record = merge_spec_dir().map(|dir| dir.join("macro-dev.hash"));
+        recorded_content_hash(record.as_deref(), compute_macro_dev_fingerprint(), || {
+            macro_dev_content_for(Path::new(env!("CARGO_MANIFEST_DIR")))
+        })
+    })
+}
+
+/// The content hash `compute` gives for sources whose metadata fingerprint is
+/// `fingerprint`: the one `record` (`<fingerprint> <hash>`, hex) holds for that
+/// fingerprint, else computed and recorded there (best-effort). A packaged
+/// macro (`fingerprint` 0) has neither. The record says nothing the
+/// fingerprint does not already vouch for: a header of the same fingerprint is
+/// fresh without its content being asked.
+fn recorded_content_hash(
+    record: Option<&Path>,
+    fingerprint: u64,
+    compute: impl FnOnce() -> u64,
+) -> u64 {
+    if fingerprint == 0 {
+        return compute();
+    }
+    let parse = |text: &str| {
+        let (recorded, hash) = text.trim().split_once(' ')?;
+        (u64::from_str_radix(recorded, 16).ok()? == fingerprint)
+            .then(|| u64::from_str_radix(hash, 16).ok())
+            .flatten()
+    };
+    let recorded = record
+        .and_then(|record| std::fs::read_to_string(record).ok())
+        .and_then(|text| parse(&text));
+    recorded.unwrap_or_else(|| {
+        let hash = compute();
+        if let Some(record) = record {
+            let _ = record.parent().map(std::fs::create_dir_all);
+            let _ = super::sidecar_write::replace_record(
+                record,
+                format!("{fingerprint:016x} {hash:016x}\n"),
+            );
+        }
+        hash
+    })
 }
 
 /// [`macro_dev_content_hash`] of the macro crate at `macro_manifest_dir`.
@@ -906,3 +954,5 @@ pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_macro_dev;

@@ -496,6 +496,12 @@ cd apps/landing && bun test           # Same tests from the app directory
 # --- Release tooling ---
 bun run changepacks                   # @changepacks/cli version bumps
 
+# --- Cache differential (hit == miss) ---
+# Cold, warm, mtime-reset and touched-file expansions of a crate must give the
+# same tokens and the same openapi.json (`--each` touches every source file).
+scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
+scripts/expand-diff.sh target/stress-app/r500   # after gen-stress-app.ps1 -Routes 500
+
 # --- Perf regression triage ---
 # Bisect ONE dependency across crates.io releases (exit 0 = good, non-zero = bad;
 # Cargo.lock is restored afterwards). See the header of each script.
@@ -648,6 +654,9 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 #            hash-pinned cargo-cyclonedx; both Java libs via org.cyclonedx.bom
 #            `cyclonedxDirectBom`), uploaded as the `sbom` workflow artifact
 #   test-os  cargo test --workspace on windows-latest + macos-latest
+#   cache-differential (not a release gate) scripts/expand-diff.sh over the two
+#            example crates: cold, warm, mtime-reset and touched-file expansions
+#            must give the same tokens and the same openapi.json (hit == miss)
 #   semver   (PRs only, not a release gate) cargo-semver-checks per published
 #            crate; release type is read from .changepacks/changepack_log_*.json,
 #            so an intentional break must be declared as a Minor (0.x) / Major bump
@@ -711,7 +720,8 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 #            bidirectional / 422 / panic). Local Windows needs MSVC (vcvars64).
 # Fuzz workflow (.github/workflows/fuzz.yml, weekly + workflow_dispatch, never a
 # gate): runs every fuzz/ target for a bounded time (default 600 s each) and
-# uploads crash reproducers. Dependabot (.github/dependabot.yml): weekly grouped
+# uploads crash reproducers; its `map-leaf-oracle` job runs the long (2500-case)
+# rustc oracle of `vespera_macro` (`cargo test` runs a fixed-seed slice of 400). Dependabot (.github/dependabot.yml): weekly grouped
 # minor/patch PRs for cargo, the three Gradle builds, bun and github-actions
 # (dtolnay/rust-toolchain + changepacks/action are branch-pinned → ignored).
 # Third-party actions are pinned to commit SHAs, the tarpaulin container to

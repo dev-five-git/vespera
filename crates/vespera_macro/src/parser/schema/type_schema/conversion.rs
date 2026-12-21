@@ -5,7 +5,6 @@
 
 use std::{
     borrow::Borrow,
-    cell::Cell,
     collections::{HashMap, HashSet},
     hash::Hash,
 };
@@ -13,13 +12,14 @@ use std::{
 use syn::Type;
 use vespera_core::schema::{AdditionalProperties, Reference, Schema, SchemaRef, SchemaType};
 
-/// Maximum recursion depth for type-to-schema conversion.
-/// Prevents stack overflow from deeply nested or circular type references.
-pub(super) const MAX_SCHEMA_RECURSION_DEPTH: usize = 32;
-
-thread_local! {
-    pub(super) static SCHEMA_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
+/// The recursion limit and the resolution budget of one conversion.
+mod recursion;
+pub use recursion::{LIMITS, merge_stopped, take_stopped};
+#[cfg(test)]
+pub(super) use recursion::{MAX_SCHEMA_RECURSION_DEPTH, SCHEMA_RECURSION_DEPTH};
+pub(in crate::parser::schema) use recursion::{
+    one_level_deeper, recursion_limit_schema, resolve_definition,
+};
 
 use super::super::ident_text::ident_text;
 use super::super::{
@@ -192,78 +192,6 @@ pub fn parse_type_to_schema_ref(
         },
         || SchemaRef::Inline(Box::new(recursion_limit_schema(quote::quote!(#ty)))),
     )
-}
-
-/// The schema a type or definition the recursion limit stops documents as:
-/// any value (`{}`), since the type may be a string or a number.
-pub(in crate::parser::schema) fn recursion_limit_schema(what: impl std::fmt::Display) -> Schema {
-    Schema {
-        description: Some(format!(
-            "Schema generation stopped after reaching recursion depth limit ({MAX_SCHEMA_RECURSION_DEPTH}) for `{what}`"
-        )),
-        ..Schema::default()
-    }
-}
-
-/// Definition resolutions one top-level conversion may make
-/// ([`resolve_definition`]).
-///
-/// A definition reached through several flatten paths is resolved once per
-/// path, so the work of a flatten graph grows exponentially with its depth
-/// (a chain of fourteen structs that each flatten the next already takes most
-/// of a second in a debug build, and each further link multiplies that; the
-/// depth limit alone does not bound it). Past the budget a resolution answers
-/// the documented fallback instead.
-pub(in crate::parser::schema) const MAX_DEFINITION_RESOLUTIONS: usize = 1_024;
-
-thread_local! {
-    static DEFINITION_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Runs `body` as the resolution of one stored definition inside the current
-/// conversion. Counted against [`MAX_DEFINITION_RESOLUTIONS`] (the count starts
-/// over at each top-level conversion, when no other is in progress on this
-/// thread), and against the recursion limit ([`one_level_deeper`]). Past either
-/// `stopped` answers instead.
-pub(in crate::parser::schema) fn resolve_definition<T>(
-    body: impl FnOnce() -> T,
-    stopped: impl FnOnce() -> T,
-) -> T {
-    if SCHEMA_RECURSION_DEPTH.with(Cell::get) == 0 {
-        DEFINITION_RESOLUTIONS.with(|count| count.set(0));
-    }
-    let spent = DEFINITION_RESOLUTIONS.with(|count| {
-        let spent = count.get();
-        count.set(spent.saturating_add(1));
-        spent
-    });
-    if spent >= MAX_DEFINITION_RESOLUTIONS {
-        return stopped();
-    }
-    one_level_deeper(body, stopped)
-}
-
-/// Runs `body` one level deeper in the schema recursion. At
-/// [`MAX_SCHEMA_RECURSION_DEPTH`] it is not run and `stopped` answers instead.
-///
-/// Every path that parses a definition again (the type conversion above, and
-/// the flatten resolution of a definition, which re-enters struct parsing for
-/// each distinct struct it reaches) goes through this, so a chain of distinct
-/// types cannot overflow the macro's stack.
-pub(in crate::parser::schema) fn one_level_deeper<T>(
-    body: impl FnOnce() -> T,
-    stopped: impl FnOnce() -> T,
-) -> T {
-    SCHEMA_RECURSION_DEPTH.with(|depth| {
-        let current = depth.get();
-        if current >= MAX_SCHEMA_RECURSION_DEPTH {
-            return stopped();
-        }
-        depth.set(current + 1);
-        let result = body();
-        depth.set(current);
-        result
-    })
 }
 
 /// Core type-to-schema logic (called within depth guard).

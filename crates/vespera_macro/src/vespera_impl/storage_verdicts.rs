@@ -3,15 +3,17 @@
 //!
 //! The storage part of the cache key (`cache::storage_hash`) folds in every
 //! test-only verdict the document depends on
-//! (`collector::test_scope::verdict_hash`) and the hash of the route folder's
-//! `mod` table (`collector::module_table_hash`). Both read most files of the
-//! crate: a fresh rustc process parsed every schema file and every declaring
+//! (`collector::test_scope::verdict_hash`), the hash of the route folder's
+//! `mod` table (`collector::module_table_hash`) and how the type names several
+//! documented types share resolve (`openapi_generator::shared_ident_key`). They
+//! read most files of the crate: a fresh rustc process parsed every schema file and every declaring
 //! file again on each expansion, cache hits included.
 //!
 //! Their combined hash is persisted to `<cache file>.verdicts` with what it was
 //! computed from:
 //!
-//! - the key: the identities and route files it classifies, the route folder,
+//! - the key: the identities and route files it classifies, the route folder
+//!   and the files scanned in it,
 //!   the manifest and working directories, the cfg feature set and the macro
 //!   build ([`record_key`]);
 //! - every file it read, with that file's fingerprint and content hash (a
@@ -56,16 +58,6 @@ struct Record {
     files: Vec<FileInput>,
     dirs: Vec<(PathBuf, u64)>,
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
-}
-
-/// The format and key of a record: checked before the record is built, so a
-/// record of another key (or format) never allocates its file and directory
-/// lists. serde still skims the rest of the text, which is all it can skip
-/// without a separate header line.
-#[derive(serde::Deserialize)]
-struct Header {
-    format: u32,
-    key: u64,
 }
 
 /// How a record's inputs read now.
@@ -158,15 +150,16 @@ pub(super) fn storage_verdicts(
     schema_storage: &std::collections::HashMap<String, StructMetadata>,
     route_storage: &[StoredRouteInfo],
     folder_path: &Path,
+    scanned: &[(PathBuf, u64)],
 ) -> u64 {
-    let key = record_key(schema_storage, route_storage, folder_path);
+    let route_files: Vec<&Path> = scanned.iter().map(|(file, _)| file.as_path()).collect();
+    let key = record_key(schema_storage, route_storage, folder_path, &route_files);
+    // One parse: a record of this key is the usual case (every cache hit), and
+    // a check of the key before it would read the text twice for it.
     let stored = std::fs::read(record_path)
         .ok()
-        .filter(|bytes| {
-            serde_json::from_slice::<Header>(bytes)
-                .is_ok_and(|header| header.format == FORMAT && header.key == key)
-        })
-        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
+        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+        .filter(|record| record.format == FORMAT && record.key == key);
     if let Some(mut record) = stored {
         let inputs = record.inputs();
         if inputs != Inputs::Changed {
@@ -179,7 +172,8 @@ pub(super) fn storage_verdicts(
         }
     }
     profile::bump(profile::Counter::PersistedMiss);
-    let (value, deps) = file_cache::tracked(|| compute(schema_storage, route_storage, folder_path));
+    let (value, deps) =
+        file_cache::tracked(|| compute(schema_storage, route_storage, folder_path, &route_files));
     if let Some(record) = deps.plain().and_then(|deps| record_of(key, value, &deps)) {
         write_record(record_path, &record);
     }
@@ -191,10 +185,15 @@ fn compute(
     schema_storage: &std::collections::HashMap<String, StructMetadata>,
     route_storage: &[StoredRouteInfo],
     folder_path: &Path,
+    route_files: &[&Path],
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     crate::collector::test_scope::verdict_hash(schema_storage, route_storage).hash(&mut hasher);
-    crate::collector::module_table_hash(folder_path).hash(&mut hasher);
+    crate::collector::module_table_hash(folder_path, route_files).hash(&mut hasher);
+    // A type name several documented types share is resolved through the
+    // imports of the file that writes it, which no stored definition shows.
+    let structs: Vec<&StructMetadata> = schema_storage.values().collect();
+    crate::openapi_generator::shared_ident_key(&structs, Some(route_files)).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -246,12 +245,19 @@ fn record_key(
     schema_storage: &std::collections::HashMap<String, StructMetadata>,
     route_storage: &[StoredRouteInfo],
     folder_path: &Path,
+    route_files: &[&Path],
 ) -> u64 {
     let mut hasher = StableHasher::new();
     hasher.write_u32(FORMAT);
     feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
     hasher.write_u64(super::cache::compute_macro_dev_fingerprint());
     feed_path(&mut hasher, folder_path);
+    // The scanned route files: which of them the folder declarers leave
+    // unloaded decides whether the crate root is walked for the `mod` table.
+    hasher.write_u64(route_files.len() as u64);
+    for file in route_files {
+        feed_path(&mut hasher, file);
+    }
     let manifest = crate::env_access::var("CARGO_MANIFEST_DIR").ok();
     feed_str(&mut hasher, manifest.as_deref().unwrap_or("\u{0}none"));
     feed_path(&mut hasher, &std::env::current_dir().unwrap_or_default());
@@ -281,6 +287,12 @@ fn record_key(
         for item in list.iter() {
             feed_str(&mut hasher, item);
         }
+    }
+    // The types sharing a Rust name and the definitions naming one (none in
+    // the usual crate): which of them a bare use means is part of the hash.
+    let structs: Vec<&StructMetadata> = schema_storage.values().collect();
+    for item in crate::openapi_generator::shared_ident_key(&structs, None) {
+        feed_str(&mut hasher, &item);
     }
     hasher.finish()
 }

@@ -1,0 +1,443 @@
+use std::fs;
+
+use rstest::rstest;
+
+use super::*;
+use crate::openapi_generator::try_generate_openapi_doc_with_metadata;
+use crate::route_impl::StoredRouteInfo;
+
+/// A crate with two `Page<T>` / `Item` pairs (`a`: plain names, `b`: renamed
+/// to `RowPage` / `RowItem`), a crate-root `Item` renamed `RootItem`, and
+/// modules importing them in different ways.
+struct Crate {
+    temp: tempfile::TempDir,
+    _manifest: crate::env_access::test_env::EnvGuard,
+}
+
+const FILES: &[(&str, &str)] = &[
+    (
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod uses_a;\npub mod uses_b;\npub mod none;\n\
+         pub mod rooted;\npub mod routes;\npub struct Item;\n",
+    ),
+    (
+        "src/a.rs",
+        "pub struct Page<T> { pub items: Vec<T> }\npub struct Item;\n",
+    ),
+    (
+        "src/b.rs",
+        "pub struct Page<T> { pub rows: Vec<T> }\npub struct Item;\n",
+    ),
+    ("src/uses_a.rs", "use crate::a::{Item, Page};\n"),
+    ("src/uses_b.rs", "use crate::b::{Item, Page};\n"),
+    ("src/none.rs", "\n"),
+    ("src/rooted.rs", "use crate::Item;\n"),
+    ("src/routes/mod.rs", "pub mod one;\npub mod two;\n"),
+    (
+        "src/routes/one.rs",
+        "use crate::a::Page;\nuse crate::a::Item;\n",
+    ),
+    ("src/routes/two.rs", "use crate::b::{Item, Page};\n"),
+];
+
+fn krate() -> Crate {
+    let temp = tempfile::TempDir::new().unwrap();
+    for (file, content) in FILES {
+        let path = temp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    Crate {
+        temp,
+        _manifest: manifest,
+    }
+}
+
+impl Crate {
+    /// A documented struct declared in `file` (at its first line) as
+    /// `rust_ident`, registered as `name`.
+    fn schema(&self, file: &str, rust_ident: &str, name: &str, definition: &str) -> StructMetadata {
+        let identity = format!(
+            "{}::{rust_ident}@1:1",
+            self.temp.path().join(file).display()
+        );
+        let mut meta = StructMetadata::new(name.to_string(), definition.to_string())
+            .with_source_identity(identity);
+        meta.rust_ident = (rust_ident != name).then(|| rust_ident.to_string());
+        meta
+    }
+
+    /// The two pairs, the root `Item` and `extra`.
+    fn structs(&self, extra: Vec<StructMetadata>) -> Vec<StructMetadata> {
+        let mut structs = vec![
+            self.schema(
+                "src/a.rs",
+                "Page",
+                "Page",
+                "pub struct Page < T > { pub items : Vec < T > }",
+            ),
+            self.schema(
+                "src/a.rs",
+                "Item",
+                "Item",
+                "pub struct Item { pub a_field : u32 }",
+            ),
+            self.schema(
+                "src/b.rs",
+                "Page",
+                "RowPage",
+                "# [schema (name = \"RowPage\")] pub struct Page < T > { pub rows : Vec < T > }",
+            ),
+            self.schema(
+                "src/b.rs",
+                "Item",
+                "RowItem",
+                "# [schema (name = \"RowItem\")] pub struct Item { pub b_field : String }",
+            ),
+            self.schema(
+                "src/lib.rs",
+                "Item",
+                "RootItem",
+                "# [schema (name = \"RootItem\")] pub struct Item { pub root : bool }",
+            ),
+        ];
+        structs.extend(extra);
+        structs
+    }
+}
+
+fn module(path: &str) -> Vec<String> {
+    path.split("::").map(str::to_string).collect()
+}
+
+/// Only an ident at least two declarations of different modules share is
+/// shared: `cfg` twins of one path and a single declaration are not.
+#[test]
+fn shared_idents_are_the_ones_two_modules_declare() {
+    let krate = krate();
+    let shared = SharedIdents::of(&krate.structs(Vec::new()));
+    assert!(!shared.is_empty());
+    let mut idents: Vec<&str> = shared.idents.iter().map(String::as_str).collect();
+    idents.sort_unstable();
+    assert_eq!(idents, ["Item", "Page"]);
+    assert_eq!(shared.paths["crate::b::Page"], "RowPage");
+    assert_eq!(shared.paths["crate::Item"], "RootItem");
+
+    let twins = [
+        krate.schema("src/a.rs", "Page", "Page", "pub struct Page ;"),
+        krate.schema("src/a.rs", "Page", "PageTwin", "pub struct Page ;"),
+        krate.schema("src/b.rs", "Item", "Item", "pub struct Item ;"),
+        // No identity and no recorded ident: declared nowhere this can tell.
+        StructMetadata::new("Loose".to_string(), "pub struct Loose ;".to_string()),
+    ];
+    assert!(SharedIdents::of(&twins).is_empty());
+}
+
+/// A bare shared ident is named through the scope of the module that writes
+/// it; its generic arguments too. What the scope cannot pin down stays bare.
+#[rstest]
+#[case::import_of_the_renamed_one(
+    "crate::uses_b",
+    "Page<Item>",
+    Some("crate :: b :: Page < crate :: b :: Item >")
+)]
+#[case::import_of_the_plain_one(
+    "crate::uses_a",
+    "Vec<Page<u8>>",
+    Some("Vec < crate :: a :: Page < u8 > >")
+)]
+#[case::no_import("crate::none", "Page<Item>", None)]
+#[case::crate_root_declaration("crate::rooted", "Vec<Item>", Some("Vec < RootItem >"))]
+#[case::already_qualified("crate::uses_b", "crate::a::Page<u8>", None)]
+#[case::leading_colon("crate::uses_b", "::Page", None)]
+#[case::qualified_self(
+    "crate::uses_b",
+    "<Page as Trait>::Out",
+    Some("< crate :: b :: Page as Trait > :: Out")
+)]
+#[case::not_named("crate::uses_b", "Vec<u8>", None)]
+#[case::named_only_in_a_longer_ident("crate::uses_b", "PageSize", None)]
+#[case::not_a_type("crate::uses_b", "Page<", None)]
+fn bare_shared_idents_are_named_through_the_module_scope(
+    #[case] module_path: &str,
+    #[case] ty: &str,
+    #[case] expected: Option<&str>,
+) {
+    let krate = krate();
+    let shared = SharedIdents::of(&krate.structs(Vec::new()));
+    assert_eq!(
+        shared.qualify_type(ty, &module(module_path)).as_deref(),
+        expected
+    );
+}
+
+/// A crate-root declaration has no module-scoped key, so it is named by its
+/// schema name: only when that is an identifier, and not a shared one itself.
+#[rstest]
+#[case::not_an_identifier("Root.Item")]
+#[case::a_shared_ident_itself("Page")]
+fn a_crate_root_declaration_without_a_usable_name_stays_bare(#[case] name: &str) {
+    let krate = krate();
+    let mut structs = krate.structs(Vec::new());
+    structs[4] = krate.schema(
+        "src/lib.rs",
+        "Item",
+        name,
+        "pub struct Item { pub root : bool }",
+    );
+    let shared = SharedIdents::of(&structs);
+    assert_eq!(shared.qualify_type("Item", &module("crate::rooted")), None);
+}
+
+/// A signature is rewritten only when it names a shared ident; a type
+/// parameter of that name is the parameter, not the import.
+#[test]
+fn signatures_are_rewritten_only_when_they_name_a_shared_ident() {
+    let krate = krate();
+    let shared = SharedIdents::of(&krate.structs(Vec::new()));
+    let uses_b = module("crate::uses_b");
+    let sig = |text: &str| syn::parse_str::<syn::Signature>(text).unwrap();
+    let rewritten = shared
+        .qualify_signature(
+            &sig("async fn two(body: Json<Item>) -> Json<Page<u8>>"),
+            &uses_b,
+        )
+        .map(|sig| quote::ToTokens::to_token_stream(&sig).to_string())
+        .unwrap();
+    assert!(
+        rewritten.contains("Json < crate :: b :: Item >"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("crate :: b :: Page < u8 >"),
+        "{rewritten}"
+    );
+    assert!(
+        shared
+            .qualify_signature(&sig("async fn plain() -> u8"), &uses_b)
+            .is_none()
+    );
+    assert!(
+        shared
+            .qualify_signature(&sig("async fn generic<Item>(item: Item)"), &uses_b)
+            .is_none()
+    );
+    assert!(
+        SharedIdents::default()
+            .qualify_signature(&sig("async fn two() -> Page<u8>"), &uses_b)
+            .is_none()
+    );
+}
+
+/// A struct's definition is resolved in its own module; the metadata is
+/// borrowed while nothing changes.
+#[test]
+fn definitions_are_resolved_in_their_own_module() {
+    let krate = krate();
+    let holder = |file: &str, definition: &str| krate.schema(file, "Holder", "Holder", definition);
+    let resolved = |extra: StructMetadata| {
+        let metadata = CollectedMetadata {
+            structs: krate.structs(vec![extra]),
+            ..CollectedMetadata::new()
+        };
+        let shared = SharedIdents::of(&metadata.structs);
+        match shared.qualified(&metadata) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(owned) => owned.structs.last().map(|meta| meta.definition.clone()),
+        }
+    };
+
+    let in_b = resolved(holder(
+        "src/uses_b.rs",
+        "# [serde (rename = \"Item\")] pub struct Holder { pub item : Item , pub page : Page < Item > }",
+    ))
+    .unwrap();
+    assert!(in_b.contains("pub item : crate :: b :: Item"), "{in_b}");
+    assert!(
+        in_b.contains("crate :: b :: Page < crate :: b :: Item >"),
+        "{in_b}"
+    );
+    assert!(
+        in_b.contains("rename = \"Item\""),
+        "attributes are left alone: {in_b}"
+    );
+
+    let an_enum = resolved(holder("src/uses_a.rs", "pub enum Holder { One (Item) }")).unwrap();
+    assert!(an_enum.contains("One (crate :: a :: Item)"), "{an_enum}");
+
+    // Its own type parameter, a module without the import, an item that is
+    // neither a struct nor an enum, a text that does not parse, a struct with
+    // no known module: nothing changes.
+    for unchanged in [
+        holder(
+            "src/uses_b.rs",
+            "pub struct Holder < Item > { pub item : Item }",
+        ),
+        holder("src/none.rs", "pub struct Holder { pub item : Item }"),
+        holder("src/uses_b.rs", "pub type Holder = Item ;"),
+        holder("src/uses_b.rs", "pub struct Holder { pub item : Item"),
+        holder("src/uses_b.rs", "pub struct Holder { pub id : u8 }"),
+        StructMetadata::new(
+            "Loose".to_string(),
+            "pub struct Loose { pub item : Item }".to_string(),
+        ),
+    ] {
+        assert_eq!(resolved(unchanged), None);
+    }
+    let lone = CollectedMetadata::new();
+    assert!(matches!(
+        SharedIdents::default().qualified(&lone),
+        Cow::Borrowed(_)
+    ));
+}
+
+/// The key material lists the declarations and each definition naming a shared
+/// ident: as stored for the record's key, as resolved for its value (which
+/// follows the import, not the stored text).
+#[test]
+fn key_material_follows_the_import() {
+    let krate = krate();
+    let holder = krate.schema(
+        "src/uses_a.rs",
+        "Holder",
+        "Holder",
+        "pub struct Holder { pub item : Item }",
+    );
+    let structs = krate.structs(vec![holder]);
+    let route = krate.temp.path().join("src/routes/two.rs");
+    let material = |resolved: bool| {
+        crate::schema_macro::file_cache::bump_epoch();
+        let all: Vec<&StructMetadata> = structs.iter().collect();
+        let routes = [route.as_path()];
+        crate::openapi_generator::shared_ident_key(&all, resolved.then_some(&routes[..]))
+    };
+    let stored = material(false);
+    let resolved = material(true);
+    assert!(
+        stored
+            .iter()
+            .any(|item| item.ends_with("pub struct Holder { pub item : Item }"))
+    );
+    assert!(
+        resolved
+            .iter()
+            .any(|item| item.contains("crate :: a :: Item"))
+    );
+    assert!(stored.contains(&"crate::b::Page\u{0}RowPage".to_string()));
+    // A handler signature is resolved in its route file's module: how each
+    // shared name resolves there is part of the resolved material only.
+    let in_route = "crate::routes::two\u{0}Item\u{0}crate::b::Item".to_string();
+    assert!(resolved.contains(&in_route), "{resolved:?}");
+    assert!(!stored.contains(&in_route));
+
+    fs::write(
+        krate.temp.path().join("src/uses_a.rs"),
+        "use crate::b::{Item, Page};\n",
+    )
+    .unwrap();
+    assert_eq!(material(false), stored, "the stored text is the same");
+    let moved = material(true);
+    assert_ne!(moved, resolved);
+    assert!(moved.iter().any(|item| item.contains("crate :: b :: Item")));
+
+    // The route file's own import decides its part, a name it does not import
+    // resolves to nothing.
+    fs::write(&route, "use crate::a::Page;\n").unwrap();
+    let rerouted = material(true);
+    assert!(rerouted.contains(&"crate::routes::two\u{0}Page\u{0}crate::a::Page".to_string()));
+    assert!(rerouted.contains(&"crate::routes::two\u{0}Item\u{0}".to_string()));
+
+    let one = [&structs[0]];
+    assert_eq!(
+        crate::openapi_generator::shared_ident_key(&one, Some(&[route.as_path()])),
+        Vec::<String>::new()
+    );
+}
+
+/// End to end: handlers importing `b::Page` / `b::Item` under their bare names
+/// are documented with the `b` types, a `responses = [..]` entry too, and a
+/// struct field resolves in the struct's own module.
+#[test]
+fn the_document_follows_each_use_sites_imports() {
+    let krate = krate();
+    let user = krate.schema(
+        "src/none.rs",
+        "User",
+        "User",
+        "pub struct User { pub id : u32 }",
+    );
+    let holder = krate.schema(
+        "src/uses_b.rs",
+        "Holder",
+        "Holder",
+        "pub struct Holder { pub item : Item }",
+    );
+    let metadata = {
+        let mut metadata = CollectedMetadata::new();
+        metadata.structs = krate.structs(vec![user, holder]);
+        for (name, typed) in [
+            ("one", None),
+            (
+                "two",
+                Some(vec![
+                    (404u16, "Item".to_string()),
+                    (409u16, "User".to_string()),
+                ]),
+            ),
+        ] {
+            let file = krate.temp.path().join(format!("src/routes/{name}.rs"));
+            let mut route: crate::metadata::RouteMetadata = serde_json::from_value(serde_json::json!({
+                "method": "get", "path": format!("/{name}"), "function_name": name,
+                "module_path": format!("routes::{name}"), "file_path": file.display().to_string(),
+            }))
+            .unwrap();
+            route.typed_responses = typed;
+            metadata.routes.push(route);
+        }
+        metadata
+    };
+    let storage: Vec<StoredRouteInfo> = ["one", "two"]
+        .iter()
+        .map(|name| StoredRouteInfo {
+            fn_name: (*name).to_string(),
+            method: Some("get".to_string()),
+            file_path: Some(
+                krate
+                    .temp
+                    .path()
+                    .join(format!("src/routes/{name}.rs"))
+                    .display()
+                    .to_string(),
+            ),
+            fn_sig_str: format!("async fn {name} () -> Json < Page < User > >"),
+            ..Default::default()
+        })
+        .collect();
+
+    let doc =
+        try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, None, &storage)
+            .expect("the document builds");
+    let json = serde_json::to_value(&doc).unwrap();
+    let body = |path: &str, status: &str| {
+        json["paths"][path]["get"]["responses"][status]["content"]["application/json"]["schema"]
+            .clone()
+    };
+    assert!(
+        body("/one", "200")["properties"]["items"].is_object(),
+        "{}",
+        body("/one", "200")
+    );
+    assert!(
+        body("/two", "200")["properties"]["rows"].is_object(),
+        "{}",
+        body("/two", "200")
+    );
+    assert_eq!(body("/two", "404")["$ref"], "#/components/schemas/RowItem");
+    assert_eq!(body("/two", "409")["$ref"], "#/components/schemas/User");
+    assert_eq!(
+        json["components"]["schemas"]["Holder"]["properties"]["item"]["$ref"],
+        "#/components/schemas/RowItem"
+    );
+}

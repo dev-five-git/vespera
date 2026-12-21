@@ -39,6 +39,7 @@ use crate::macro_storage::{CrateStorage, SourceIdentified};
 use crate::{args, metadata::HeaderParam};
 
 mod ambiguous_handlers;
+pub use ambiguous_handlers::AmbiguousHandlers;
 mod generic_scope;
 mod item_error;
 mod path_check;

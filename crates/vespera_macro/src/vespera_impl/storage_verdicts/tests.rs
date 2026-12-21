@@ -51,8 +51,13 @@ impl Crate {
                 .spawn(|| {
                     crate::env_access::test_env::install(env);
                     bump_epoch();
-                    let value =
-                        storage_verdicts(&self.record, &HashMap::new(), &self.routes, &self.folder);
+                    let value = storage_verdicts(
+                        &self.record,
+                        &HashMap::new(),
+                        &self.routes,
+                        &self.folder,
+                        &[],
+                    );
                     (value, file_cache::read_attempt_count())
                 })
                 .join()
@@ -110,7 +115,7 @@ fn the_record_is_reused_until_an_input_or_the_key_changes() {
     });
     bump_epoch();
     assert_ne!(
-        storage_verdicts(&krate.record, &HashMap::new(), &other, &krate.folder),
+        storage_verdicts(&krate.record, &HashMap::new(), &other, &krate.folder, &[]),
         42,
         "another key: recomputed"
     );
@@ -176,7 +181,7 @@ fn listing_inputs_are_revalidated() {
 #[test]
 fn the_key_covers_the_feature_set() {
     let krate = new_crate();
-    let key = || record_key(&HashMap::new(), &krate.routes, &krate.folder);
+    let key = || record_key(&HashMap::new(), &krate.routes, &krate.folder, &[]);
     let without = key();
     let _args = crate::env_access::test_env::set_var(
         crate::env_access::COMPILER_ARGS_KEY,
@@ -311,7 +316,15 @@ fn a_record_built_on_a_cached_walk_keeps_its_canonical_answers() {
     );
     let read = || -> Record { serde_json::from_slice(&fs::read(&krate.record).unwrap()).unwrap() };
     bump_epoch();
-    let compute = || storage_verdicts(&krate.record, &HashMap::new(), &krate.routes, &krate.folder);
+    let compute = || {
+        storage_verdicts(
+            &krate.record,
+            &HashMap::new(),
+            &krate.routes,
+            &krate.folder,
+            &[],
+        )
+    };
     let computed = compute();
     let first = read();
     assert!(!first.canonical.is_empty(), "the walk canonicalized");
@@ -355,4 +368,96 @@ fn concurrent_writers_never_tear_the_record() {
             }
         }
     });
+}
+
+/// The `mod` table of a route file the crate root loads through `#[path]` is
+/// read off the crate root: the record keeps that file as an input, so
+/// renaming the declaration recomputes the hash, and the key covers the
+/// scanned files (the same folder scanned with another file is another record).
+#[test]
+fn a_crate_root_path_declaration_is_an_input_and_the_scan_is_keyed() {
+    let krate = new_crate();
+    let src = krate.folder.parent().unwrap();
+    let lib = src.join("lib.rs");
+    let admin = krate.folder.join("admin.rs");
+    fs::write(&admin, "pub async fn panel() {}\n").unwrap();
+    fs::write(
+        &lib,
+        "pub mod routes;\n#[path = \"routes/admin.rs\"]\nmod admin;\n",
+    )
+    .unwrap();
+    let _manifest =
+        crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", src.parent().unwrap());
+    let scanned = [(krate.users.clone(), 0), (admin.clone(), 0)];
+    let verdicts = |scanned: &[(PathBuf, u64)]| {
+        let env = crate::env_access::test_env::snapshot();
+        std::thread::scope(|scope| {
+            let run = || {
+                crate::env_access::test_env::install(env);
+                bump_epoch();
+                storage_verdicts(
+                    &krate.record,
+                    &HashMap::new(),
+                    &krate.routes,
+                    &krate.folder,
+                    scanned,
+                )
+            };
+            scope.spawn(run).join().unwrap()
+        })
+    };
+
+    let first = verdicts(&scanned);
+    let record: Record = serde_json::from_slice(&fs::read(&krate.record).unwrap()).unwrap();
+    assert!(
+        record.files.iter().any(|(path, _)| *path == lib),
+        "the crate root is an input"
+    );
+    assert_eq!(verdicts(&scanned), first, "unchanged: served");
+
+    fs::write(
+        &lib,
+        "pub mod routes;\n#[path = \"routes/admin.rs\"]\nmod panel;\n",
+    )
+    .unwrap();
+    assert_ne!(verdicts(&scanned), first, "the declaration names it anew");
+
+    // Another scan of the folder is another key, and another table.
+    let without_admin = [(krate.users.clone(), 0)];
+    assert_ne!(verdicts(&without_admin), first);
+}
+
+/// Two documented types sharing a Rust name are part of the key (which of
+/// them a bare use means is part of the hash); a crate without such a pair
+/// keys nothing for it.
+#[test]
+fn the_key_covers_the_types_sharing_a_rust_name() {
+    let krate = new_crate();
+    let src = krate.folder.parent().unwrap();
+    let schema = |module: &str, name: &str| {
+        let file = src.join(format!("{module}.rs"));
+        fs::write(&file, "pub struct Page;\n").unwrap();
+        let mut meta = StructMetadata::new(name.to_string(), "pub struct Page ;".to_string())
+            .with_source_identity(format!("{}::Page@1:1", file.display()));
+        meta.rust_ident = (name != "Page").then(|| "Page".to_string());
+        (name.to_string(), meta)
+    };
+    bump_epoch();
+    let one: HashMap<String, StructMetadata> = HashMap::from([schema("a", "Page")]);
+    let two: HashMap<String, StructMetadata> =
+        HashMap::from([schema("a", "Page"), schema("b", "RowPage")]);
+    let key = |storage: &HashMap<String, StructMetadata>| {
+        // The identities are part of the key on their own: compare without them.
+        let mut plain = storage.clone();
+        for meta in plain.values_mut() {
+            meta.include_in_openapi = false;
+        }
+        record_key(&plain, &krate.routes, &krate.folder, &[])
+    };
+    assert_eq!(
+        key(&one),
+        key(&HashMap::new()),
+        "nothing shared: nothing keyed"
+    );
+    assert_ne!(key(&two), key(&one));
 }

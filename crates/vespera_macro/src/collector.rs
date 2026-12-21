@@ -48,19 +48,26 @@ fn inner_test_only(file: &Path) -> bool {
     file_facts::of(file).is_some_and(|facts| facts.inner_test_only)
 }
 
-/// Whether the route file `file` has a production `#[cfg(..)]` gate: its module
-/// declaration chain (`module_cfg`) or a top-level handler's own `#[cfg(..)]`.
+/// Whether the route file `file` has a production `#[cfg(..)]` gate this build
+/// cannot count on: its module declaration chain (`module_cfg`, already reduced
+/// by `module_scope::undecided_cfgs`) or a top-level handler's own `#[cfg(..)]`.
 ///
 /// Such a file never takes the stored fast path. The slow path sends every
-/// handler behind a production gate to `cfg_routes` (mounted under the gate,
-/// never documented), but a stored entry records neither the gate nor the
-/// handler's own `cfg`, so the fast path would document a route the cache miss
-/// leaves out. Test-only gates keep the fast path (`test_only_routes` and the
-/// test-twin rules): a file that is test-only as a whole is never gated here.
+/// handler behind such a gate to `cfg_routes` (mounted under the gate, never
+/// documented), but a stored entry records neither the gate nor the handler's
+/// own `cfg`, so the fast path would document a route the slow path leaves
+/// out, and the document would depend on whether `#[route]` ran before
+/// `vespera!`. A gate known to hold (an enabled feature) is no gate: both paths
+/// document the route. Test-only gates keep the fast path (`test_only_routes`
+/// and the test-twin rules): a file that is test-only as a whole is never gated
+/// here.
 ///
-/// A handler whose name another top-level fn of the file shares is a twin, and
-/// twins are documented through the twin machinery (`documented_twins`), which
-/// reads the stored entries: such a handler does not gate the file.
+/// The `cfg(not(test))` twin of a `cfg(test)` handler (the same fn name twice)
+/// is documented through the test-twin machinery (`documented_twins`), which
+/// reads the stored entries: such a handler does not gate the file. Twins told
+/// apart by anything else (`feature = "a"` / `not(feature = "a")`, `unix` /
+/// `windows`) do: the slow path collects the one this build is known to
+/// compile and mounts the other under its gate.
 fn production_gated_route_file(
     file: &Path,
     module_cfg: &[String],
@@ -74,9 +81,10 @@ fn production_gated_route_file(
     }
     file_facts::of(file).is_some_and(|facts| {
         facts.route_fns.iter().any(|route| {
+            let own_cfg = module_scope::undecided_cfgs(route.own_cfg.clone());
             let name = route.name.trim_start_matches("r#");
             let twin = facts.fns.iter().filter(|def| def.name == name).count() > 1;
-            !route.test_only && !route.own_cfg.is_empty() && !twin
+            !(route.test_only || own_cfg.is_empty() || twin && only_outside_test(&own_cfg))
         })
     })
 }
@@ -384,7 +392,9 @@ fn push_parsed_routes(
             continue;
         };
         let mut cfg = module_cfg.to_vec();
-        cfg.extend(module_scope::cfg_predicates(&fn_item.attrs));
+        cfg.extend(module_scope::undecided_cfgs(module_scope::cfg_predicates(
+            &fn_item.attrs,
+        )));
         if cfg.is_empty() {
             route_entries.push((fn_item, route_info));
         } else {
@@ -584,7 +594,7 @@ fn has_production_twin(defs: &[test_scope::FnDefinition], stored: &StoredRouteIn
 /// Whether the fn `item` is compiled in every production build by its own
 /// attributes: no `cfg` at all, or one `only_outside_test` accepts.
 fn own_cfg_is_production(item: &syn::ItemFn) -> bool {
-    let cfg = module_scope::cfg_predicates(&item.attrs);
+    let cfg = module_scope::undecided_cfgs(module_scope::cfg_predicates(&item.attrs));
     cfg.is_empty() || only_outside_test(&cfg)
 }
 
@@ -643,7 +653,7 @@ fn not_test_twin_routes(
                 return None;
             }
             let mut cfg = module_cfg.to_vec();
-            cfg.extend(route_fn.own_cfg.iter().cloned());
+            cfg.extend(module_scope::undecided_cfgs(route_fn.own_cfg.clone()));
             if !only_outside_test(&cfg) {
                 return None;
             }
@@ -699,9 +709,10 @@ fn unloadable_route_file(file: &Path) -> String {
 }
 
 /// The hash of the `mod` table of the route folder `folder_path` (see
-/// `ModuleTable::digest`), which the route-cache key covers.
-pub fn module_table_hash(folder_path: &Path) -> u64 {
-    module_tree::ModuleTable::shared(folder_path).digest()
+/// `ModuleTable::digest`) for the scanned `route_files`, which the route-cache
+/// key covers.
+pub fn module_table_hash(folder_path: &Path, route_files: &[&Path]) -> u64 {
+    module_tree::ModuleTable::shared(folder_path, route_files).digest()
 }
 
 /// Collect routes from a folder (structs come from `SCHEMA_STORAGE`, not
@@ -794,7 +805,8 @@ pub fn collect_metadata_from_files<'a>(
     let folder_module = crate::router_codegen::route_dir_module_path(folder_name);
     // The `mod` chain of every route file of the folder, read off the module
     // tree once (`#[path]` modules of any directory included).
-    let modules = module_tree::ModuleTable::shared(folder_path);
+    let files: Vec<&Path> = files.into_iter().collect();
+    let modules = module_tree::ModuleTable::shared(folder_path, &files);
     let mut test_scope = test_scope::TestScope::current();
     for file in files {
         if file.extension().is_none_or(|e| e != "rs") {
@@ -828,7 +840,11 @@ pub fn collect_metadata_from_files<'a>(
         // the modules as declared (a `#[path]` module is not named after its
         // file).
         let declared = modules.declared_segments(&segments);
-        let mut module_path = std::iter::once(folder_module.as_str())
+        // A file a declaration outside the folder loads (`#[path]` in the crate
+        // root) is called from the crate root, not through the folder module.
+        let folder_module = (!modules.crate_rooted(&segments)).then_some(folder_module.as_str());
+        let mut module_path = folder_module
+            .into_iter()
             .chain(declared.iter().map(String::as_str))
             .filter(|segment| !segment.is_empty())
             .collect::<Vec<_>>()
@@ -837,7 +853,9 @@ pub fn collect_metadata_from_files<'a>(
         let base_path = format!("/{}", segments.join("/"));
 
         // The file's module declaration chain and inner `#![cfg(..)]`s.
-        let module_cfg = [modules.cfg_predicates(&segments), inner_cfgs(file)].concat();
+        let module_cfg = module_scope::undecided_cfgs(
+            [modules.cfg_predicates(&segments), inner_cfgs(file)].concat(),
+        );
         // Fast path: the stored routes of this file (see `fast_path_routes`).
         let stored_routes = fast_path_routes(
             &storage_by_file,
@@ -933,6 +951,8 @@ pub fn collect_metadata_from_files<'a>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_crate_root;
 #[cfg(test)]
 mod tests_gated_storage;
 #[cfg(test)]

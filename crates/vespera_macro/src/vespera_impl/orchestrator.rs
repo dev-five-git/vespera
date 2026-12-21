@@ -164,6 +164,7 @@ pub fn process_vespera_macro(
             schema_storage,
             route_storage,
             &folder_path,
+            &scanned,
         ),
     );
     stage("storage_hash");
@@ -567,6 +568,7 @@ pub fn process_export_app(
             schema_storage,
             route_storage,
             &folder_path,
+            &scanned,
         ),
     );
     let config_hash = compute_export_config_hash(&app_name, folder_name, prefix);

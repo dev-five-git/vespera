@@ -487,6 +487,20 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+  # Hit == miss for the compile-time caches (scripts/expand-diff.sh): the two
+  # example crates expanded cold, warm, after every mtime was reset and after
+  # touching source files must give the same tokens and the same openapi.json.
+  # Not a release gate (it is not in the release job's `needs`).
+  cache-differential:
+    name: Cache differential (hit == miss)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: scripts/expand-diff.sh
+        run: scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
+
   # OBSERVATIONAL PERCENTAGE ONLY — this job never gates on the percentage.
   # "observational" applies only to the percentage: instrumented test failures
   # still gate CI. Rust's branch instrumentation is unstable and therefore has

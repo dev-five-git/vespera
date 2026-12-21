@@ -897,6 +897,7 @@ fn check_internally_tagged(
 
 mod refs;
 mod rust_scope;
+pub(super) mod shared_idents;
 
 use refs::{path_refs, reach};
 

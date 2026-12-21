@@ -148,8 +148,9 @@ pub fn derives_serde_repr(attrs: &[syn::Attribute], side: SerdeSide) -> bool {
 /// `#[serde(other)]`, which makes the request view accept any integer. A
 /// discriminant that is not an integer literal (`= BASE + 1`) cannot be
 /// evaluated here, so the schema is `{type: integer}` bounded by the
-/// `#[repr(..)]` integer type: `Deserialize_repr` rejects every value outside
-/// it, and the bounds are a superset of the real discriminants.
+/// `#[repr(..)]` integer type where that range is exact in a JSON number (see
+/// [`integer_range`]): `Deserialize_repr` rejects every value outside it, and
+/// the bounds are a superset of the real discriminants.
 pub(super) fn parse_serde_repr_enum(
     enum_item: &syn::ItemEnum,
     description: Option<String>,
@@ -200,16 +201,15 @@ pub(super) fn parse_serde_repr_enum(
     Some(Schema {
         description,
         r#enum: values.filter(|values| !values.is_empty()),
-        minimum: bounds.map(|(low, _)| low),
-        maximum: bounds.map(|(_, high)| high),
+        minimum: bounds.and_then(|(low, _)| low),
+        maximum: bounds.and_then(|(_, high)| high),
         ..Schema::integer()
     })
 }
 
 /// The range of the integer type named by a `#[repr(..)]` attribute, as
-/// `(minimum, maximum)`. `None` without one. The bounds are `f64` (the schema
-/// field's type): a 64-bit maximum rounds up, so the range stays a superset.
-fn repr_range(attrs: &[syn::Attribute]) -> Option<(f64, f64)> {
+/// `(minimum, maximum)` (see [`integer_range`]). `None` without one.
+fn repr_range(attrs: &[syn::Attribute]) -> Option<Bounds> {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("repr"))
@@ -221,22 +221,26 @@ fn repr_range(attrs: &[syn::Attribute]) -> Option<(f64, f64)> {
         })
 }
 
-/// The bounds of a Rust integer type name (`usize` as 64-bit, the widest
-/// platform case). The `as f64` casts round the 64- and 128-bit limits, and
-/// the rounding only moves a maximum up, which is what a superset needs.
-#[allow(clippy::cast_precision_loss)]
-fn integer_range(name: &str) -> Option<(f64, f64)> {
+/// A `(minimum, maximum)` pair, each only when it is exact.
+type Bounds = (Option<f64>, Option<f64>);
+
+/// The bounds of a Rust integer type name, each given only when a JSON number
+/// (an `f64`) holds it exactly: the 8-, 16- and 32-bit limits. A 64- or 128-bit
+/// limit is not an `f64` (`u64::MAX as f64` is 2^64, one past the type), so
+/// such a type keeps the bound a plain field of it publishes: `minimum: 0` for
+/// an unsigned one, none for a signed one (`usize` / `isize` like the 64-bit
+/// types).
+fn integer_range(name: &str) -> Option<Bounds> {
+    let exact = |low: i32, high: u32| (Some(f64::from(low)), Some(f64::from(high)));
     Some(match name {
-        "u8" => (0.0, f64::from(u8::MAX)),
-        "u16" => (0.0, f64::from(u16::MAX)),
-        "u32" => (0.0, f64::from(u32::MAX)),
-        "u64" | "usize" => (0.0, u64::MAX as f64),
-        "u128" => (0.0, u128::MAX as f64),
-        "i8" => (f64::from(i8::MIN), f64::from(i8::MAX)),
-        "i16" => (f64::from(i16::MIN), f64::from(i16::MAX)),
-        "i32" => (f64::from(i32::MIN), f64::from(i32::MAX)),
-        "i64" | "isize" => (i64::MIN as f64, i64::MAX as f64),
-        "i128" => (i128::MIN as f64, i128::MAX as f64),
+        "u8" => exact(0, u32::from(u8::MAX)),
+        "u16" => exact(0, u32::from(u16::MAX)),
+        "u32" => exact(0, u32::MAX),
+        "u64" | "usize" | "u128" => (Some(0.0), None),
+        "i8" => exact(i8::MIN.into(), i8::MAX.unsigned_abs().into()),
+        "i16" => exact(i16::MIN.into(), i16::MAX.unsigned_abs().into()),
+        "i32" => exact(i32::MIN, i32::MAX.unsigned_abs()),
+        "i64" | "isize" | "i128" => (None, None),
         _ => return None,
     })
 }
@@ -348,73 +352,75 @@ mod tests {
 
     /// A discriminant that is not a literal leaves the value list unknown, so
     /// the `#[repr]` width bounds the schema (the derived `Deserialize_repr`
-    /// rejects anything outside it). Literal discriminants keep the list and
-    /// no bounds; a repr-less enum (not valid `serde_repr`) gets none either.
+    /// rejects anything outside it) wherever a JSON number holds the bound
+    /// exactly: a 64- or 128-bit type keeps what a plain field of it has
+    /// (`minimum: 0` unsigned, nothing signed). Literal discriminants keep the
+    /// list and no bounds; a repr-less enum (not valid `serde_repr`) gets none.
     #[rstest]
     #[case::one_computed_u8(
         "#[derive(Serialize_repr)] #[repr(u8)] enum E { A = BASE, B = 3 }",
-        Some((0.0, 255.0))
+        (Some(0.0), Some(255.0))
     )]
     #[case::all_computed_u32(
         "#[derive(Serialize_repr)] #[repr(u32)] enum E { A = X + 1, B = Y }",
-        Some((0.0, 4_294_967_295.0))
+        (Some(0.0), Some(4_294_967_295.0))
     )]
     #[case::computed_i16(
         "#[derive(Serialize_repr)] #[repr(i16)] enum E { A = BASE, B }",
-        Some((-32_768.0, 32_767.0))
+        (Some(-32_768.0), Some(32_767.0))
     )]
-    #[case::computed_i64_maximum_rounds_up(
+    #[case::computed_i64_has_no_exact_bound(
         "#[derive(Serialize_repr)] #[repr(i64)] enum E { A = BASE }",
-        Some((-9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0))
+        (None, None)
     )]
     #[case::repr_among_other_attributes(
         "#[derive(Serialize_repr)] #[repr(C, u8)] enum E { A = BASE }",
-        Some((0.0, 255.0))
+        (Some(0.0), Some(255.0))
     )]
     #[case::computed_u16(
         "#[derive(Serialize_repr)] #[repr(u16)] enum E { A = BASE }",
-        Some((0.0, 65_535.0))
+        (Some(0.0), Some(65_535.0))
     )]
     #[case::computed_u64(
         "#[derive(Serialize_repr)] #[repr(u64)] enum E { A = BASE }",
-        Some((0.0, 2f64.powi(64)))
+        (Some(0.0), None)
     )]
     #[case::computed_usize_as_64_bit(
         "#[derive(Serialize_repr)] #[repr(usize)] enum E { A = BASE }",
-        Some((0.0, 2f64.powi(64)))
+        (Some(0.0), None)
     )]
     #[case::computed_u128(
         "#[derive(Serialize_repr)] #[repr(u128)] enum E { A = BASE }",
-        Some((0.0, 2f64.powi(128)))
+        (Some(0.0), None)
     )]
     #[case::computed_i8(
         "#[derive(Serialize_repr)] #[repr(i8)] enum E { A = BASE }",
-        Some((-128.0, 127.0))
+        (Some(-128.0), Some(127.0))
     )]
     #[case::computed_i32(
         "#[derive(Serialize_repr)] #[repr(i32)] enum E { A = BASE }",
-        Some((-2_147_483_648.0, 2_147_483_647.0))
+        (Some(-2_147_483_648.0), Some(2_147_483_647.0))
     )]
     #[case::computed_isize_as_64_bit(
         "#[derive(Serialize_repr)] #[repr(isize)] enum E { A = BASE }",
-        Some((-2f64.powi(63), 2f64.powi(63)))
+        (None, None)
     )]
     #[case::computed_i128(
         "#[derive(Serialize_repr)] #[repr(i128)] enum E { A = BASE }",
-        Some((-2f64.powi(127), 2f64.powi(127)))
+        (None, None)
     )]
     #[case::repr_of_a_non_integer_type_has_no_bounds(
         "#[derive(Serialize_repr)] #[repr(char)] enum E { A = BASE }",
-        None
+        (None, None)
     )]
     #[case::literal_discriminants_keep_the_list(
         "#[derive(Serialize_repr)] #[repr(u8)] enum E { A = 1, B }",
-        None
+        (None, None)
     )]
-    #[case::no_repr_no_bounds("#[derive(Serialize_repr)] enum E { A = BASE }", None)]
+    #[case::no_repr_no_bounds("#[derive(Serialize_repr)] enum E { A = BASE }", (None, None))]
     fn non_literal_discriminants_are_bounded_by_the_repr(
         #[case] src: &str,
-        #[case] bounds: Option<(f64, f64)>,
+        #[case] bounds: (Option<f64>, Option<f64>),
     ) {
         let item: syn::ItemEnum = syn::parse_str(src).unwrap();
         let schema = parse_enum_to_schema(
@@ -422,7 +428,7 @@ mod tests {
             &HashSet::<String>::new(),
             &HashMap::<String, String>::new(),
         );
-        assert_eq!(schema.minimum.zip(schema.maximum), bounds, "{src}");
+        assert_eq!((schema.minimum, schema.maximum), bounds, "{src}");
     }
 
     /// Parenthesised and invisible-group (`macro_rules!` `$e:expr`)

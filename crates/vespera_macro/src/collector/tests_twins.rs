@@ -158,12 +158,40 @@ fn same_signature_feature_twin_without_compiled_twin_is_not_documented() {
     assert!(metadata.documented_twins.is_empty());
 }
 
-/// With the production twin compiled and stored too (feature on), the exact
-/// twin is documented in place of the test-only route.
+/// With the production twin compiled and stored too (feature on, which the
+/// compiler arguments say), the exact twin is documented in place of the
+/// test-only route.
 #[test]
 fn same_signature_feature_twin_with_compiled_twin_is_documented() {
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp\n--cfg\nfeature=\"extra\"",
+    );
     let metadata = same_signature_feature_twin(true);
 
     assert_eq!(metadata.documented_twins.len(), 1);
     assert_eq!(metadata.documented_twins[0].function_name, "ping");
+}
+
+/// Where the feature set is unknown (rust-analyzer, no rustc arguments) the
+/// gate cannot be decided, so the file is walked like one `#[route]` never
+/// registered: the stored production twin documents nothing the walk does not.
+#[test]
+fn same_signature_feature_twin_is_undecided_without_a_feature_set() {
+    let metadata = same_signature_feature_twin(true);
+
+    assert!(metadata.documented_twins.is_empty());
+    assert!(metadata.routes.is_empty());
+    let gates: Vec<&[String]> = metadata
+        .cfg_routes
+        .iter()
+        .map(|route| route.cfg.as_slice())
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            &["test".to_string()][..],
+            &["feature = \"extra\"".to_string()][..]
+        ]
+    );
 }
