@@ -80,6 +80,11 @@ async fn echo(body: Bytes) -> Bytes {
     body
 }
 
+/// Extracts the host principal (a shared handle: no field is copied).
+async fn whoami(principal: vespera_inprocess::Principal) -> &'static str {
+    ["user", "admin"][usize::from(principal.has_authority("ROLE_ADMIN"))]
+}
+
 /// Returns a `422` with a JSON `{"errors":[...]}` body so the wire path
 /// exercises the `to_wire_bytes` 422 `validation_errors` hoist plus the
 /// header-capacity estimate. Two realistic errors push the hoisted header
@@ -128,6 +133,7 @@ fn install() {
                 .route("/echo", post(echo))
                 .route("/validate", post(validate_fail))
                 .route("/json1k", get(json_1k))
+                .route("/whoami", get(whoami))
         });
     });
 }
@@ -149,6 +155,17 @@ fn encode(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Ve
     wire.extend_from_slice(&u32::try_from(header_bytes.len()).unwrap().to_be_bytes());
     wire.extend_from_slice(&header_bytes);
     wire.extend_from_slice(body);
+    wire
+}
+
+/// A bodyless GET of `path` carrying a host `principal` (name, 3 authorities,
+/// 2 attributes).
+fn principal_wire(path: &str) -> Vec<u8> {
+    let header = format!(
+        r#"{{"v":1,"method":"GET","path":"{path}","principal":{{"name":"alice","authorities":["ROLE_USER","ROLE_ADMIN","SCOPE_read"],"attributes":{{"tenant":"acme","sub":"42"}}}}}}"#
+    );
+    let mut wire = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+    wire.extend_from_slice(header.as_bytes());
     wire
 }
 
@@ -355,17 +372,21 @@ fn allocation_budgets() {
     });
 
     // ── Case J: bodyless GET (borrowed) carrying a host `principal` (name,
-    // 3 authorities, 2 attributes): parsed straight into the owned
-    // `Principal` request extension.
-    let wire_principal = {
-        let header = br#"{"v":1,"method":"GET","path":"/ping","principal":{"name":"alice","authorities":["ROLE_USER","ROLE_ADMIN","SCOPE_read"],"attributes":{"tenant":"acme","sub":"42"}}}"#;
-        let mut wire = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
-        wire.extend_from_slice(header);
-        wire
-    };
+    // 3 authorities, 2 attributes): parsed straight into the shared
+    // `Principal` (`Arc`) request extension.
+    let wire_principal = principal_wire("/ping");
     assert_eq!(borrowed_status(&rt, &wire_principal, &mut out), 200);
     let with_principal = measure(200, 2000, || {
         let _ = rt.block_on(dispatch_into_async_borrowed(&wire_principal, &mut out));
+    });
+
+    // ── Case K: Case J's principal, extracted by the handler. The extension
+    // is a shared handle, so the extraction copies no field: K adds only the
+    // `/whoami` route's own difference over J.
+    let wire_whoami = principal_wire("/whoami");
+    assert_eq!(borrowed_status(&rt, &wire_whoami, &mut out), 200);
+    let extracted_principal = measure(200, 2000, || {
+        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_whoami, &mut out));
     });
 
     // (label, sample, budget). Both totals are gated: allocation OPS
@@ -382,6 +403,11 @@ fn allocation_budgets() {
         ("H 2KiB-echo materialise", &echo_2k, BUDGET_H),
         ("I 12-header-GET 1KiB-JSON borrowed", &json_1k, BUDGET_I),
         ("J principal-GET borrowed", &with_principal, BUDGET_J),
+        (
+            "K principal-extracting-GET borrowed",
+            &extracted_principal,
+            BUDGET_K,
+        ),
     ];
     check(&cases);
 }
@@ -458,14 +484,19 @@ const fn budget(package: (usize, usize), workspace: (usize, usize)) -> Budget {
 }
 // (ops, bytes) per op: (package, workspace).  Round 2 (2026-12) took every
 // case down; see the PR "perf(inprocess): round-2 dispatch core" for the
-// per-change table.
-const BUDGET_A: Budget = budget((10, 924), (13, 1052)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
-const BUDGET_B: Budget = budget((17, 1741), (20, 1869)); // borrowed: +1 body copy over A
-const BUDGET_C: Budget = budget((32, 4565), (35, 4693)); // borrowed: 16 headers (inline, no spill)
-const BUDGET_D: Budget = budget((12, 1197), (14, 1301)); // dispatch_from_bytes: +input clone +response Vec
-const BUDGET_E: Budget = budget((11, 997), (13, 1101)); // dispatch_into: +input clone, reused out
-const BUDGET_F: Budget = budget((17, 2119), (19, 2223)); // 422 materialise: realloc-free borrowed-string hoist
-const BUDGET_G: Budget = budget((28, 3211), (31, 3339)); // borrowed: 12 headers incl. content-type, exact HeaderMap
-const BUDGET_H: Budget = budget((17, 6128), (19, 6232)); // owned 2 KiB echo, materialised
-const BUDGET_I: Budget = budget((24, 2523), (27, 2651)); // borrowed GET, 12 headers, 1 KiB JSON
-const BUDGET_J: Budget = budget((21, 1685), (25, 2093)); // borrowed GET with a principal
+// per-change table. Round 3: `vespera` no longer turns on axum's
+// `original-uri` (-2 allocations / -112 bytes in the workspace build); the
+// workspace keeps `matched-path` through `tracing` (+1 allocation / +16 bytes
+// over the package figures). J: the principal is an `Arc` (+1 / +24 over the
+// owned extension); K: extracting it copies nothing.
+const BUDGET_A: Budget = budget((10, 924), (11, 940)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
+const BUDGET_B: Budget = budget((17, 1741), (18, 1757)); // borrowed: +1 body copy over A
+const BUDGET_C: Budget = budget((32, 4565), (33, 4581)); // borrowed: 16 headers (inline, no spill)
+const BUDGET_D: Budget = budget((12, 1197), (13, 1213)); // dispatch_from_bytes: +input clone +response Vec
+const BUDGET_E: Budget = budget((11, 997), (12, 1013)); // dispatch_into: +input clone, reused out
+const BUDGET_F: Budget = budget((17, 2119), (18, 2135)); // 422 materialise: realloc-free borrowed-string hoist
+const BUDGET_G: Budget = budget((28, 3211), (29, 3227)); // borrowed: 12 headers incl. content-type, exact HeaderMap
+const BUDGET_H: Budget = budget((17, 6128), (18, 6144)); // owned 2 KiB echo, materialised
+const BUDGET_I: Budget = budget((24, 2523), (25, 2539)); // borrowed GET, 12 headers, 1 KiB JSON
+const BUDGET_J: Budget = budget((22, 1709), (23, 1725)); // borrowed GET with a principal
+const BUDGET_K: Budget = budget((22, 2117), (23, 2133)); // J + a handler extracting the principal

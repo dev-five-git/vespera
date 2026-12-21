@@ -19,6 +19,15 @@ The next minor release carries these breaking changes (0.x: a minor bump is brea
 
 - **Serde codecs.** A field whose `with` / `serialize_with` / `deserialize_with` codec has no well-known wire shape, and whose type is not a string, is a compile error on the `#[serde(..)]` attribute unless `#[schema(value_type = ..)]` is given. Well-known codecs keep their documented shape: chrono `ts_*` integers, `time` `rfc3339` / `iso8601` / `timestamp`, `humantime_serde` strings, `serde_with` `display_fromstr` strings and `serde_bytes` integer arrays. A string type behind a codec is documented as a string. Responses no longer document such fields as `{}`, and a codec on one side only changes that side's schema. **Migration:** add `#[schema(value_type = T)]` to each reported field, for example `value_type = String` for a hex-string codec, or `value_type = serde_json::Value` for any JSON.
 
+### Rust API
+
+- **axum `matched-path` / `original-uri` are opt-in.** `vespera` no longer turns on these axum features: each inserted a boxed extension into every routed request (the in-process / JNI dispatch included) that nothing in vespera reads — together 3 allocations and 128 bytes per request. **Migration:** code extracting `vespera::axum::extract::MatchedPath` or `OriginalUri` enables the vespera feature of the same name, `vespera = { features = ["matched-path", "original-uri"] }`. `tracing` with `inprocess` / `jni` keeps `matched-path` on.
+- **`Principal` is a shared handle.** `vespera::inprocess::Principal` wraps the new `PrincipalData` (the former `name` / `authorities` / `attributes` fields) in an `Arc` and derefs to it, so extracting it (`Principal`, `Option<Principal>`, `Extension<Principal>`) no longer copies every field. Field reads, the scope helpers, serde and the wire format are unchanged. **Migration:** replace a `Principal { .. }` literal with `Principal::from(PrincipalData { .. })`; move a field out with `principal.name.clone()` or `principal.into_data()`; change one through `principal.make_mut()`.
+
+### Docs routes
+
+- **gzip.** `docs_url` / `redoc_url` / `spec_url` send `Content-Encoding: gzip` (with an `ETag` of its own) when `Accept-Encoding` prefers it, and `Vary: accept-encoding` always. `vespera!` compresses the documents at compile time; a `merge = [...]` spec is compressed once at runtime. Requests without `Accept-Encoding`, such as the in-process JNI dispatch, get the same identity document and `ETag` as before.
+
 ### Cron
 
 - **croner 4 → 5.** Parsing is stricter: weekday and month names are accepted only in their own fields, and a bare `L` in the weekday field is rejected. The compile-time validator of `#[vespera::cron]` uses the same parser, so an expression that used to build can now fail the build. **Migration:** write names only in the day-of-week and month fields, and use `5L` (last Friday) rather than a bare `L` in the weekday field. `vespera_core` re-exports croner's `Cron` and `CronError`, which are croner 5 types.

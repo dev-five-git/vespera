@@ -23,6 +23,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"]
 
 [dev-dependencies]
 testkit = { path = "../testkit" }
+# Inflates the gzip docs responses (`tests/precompressed_spec.rs`).
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 tokio = { version = "1", features = ["full"] }
 
 [lints]

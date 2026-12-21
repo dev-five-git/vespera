@@ -12,7 +12,7 @@
 //! Same contract as the rest of [`super`]: accept/reject- and
 //! value-identical to the serde twin (`bench_serde::de_opt_principal`) —
 //! any key order, unknown keys validated then skipped, duplicate known keys
-//! rejected, parsed straight into the owned [`crate::Principal`].  One exception, as in [`super`]: inside
+//! rejected, parsed straight into the shared [`crate::Principal`].  One exception, as in [`super`]: inside
 //! an **unknown** key's value this parser validates `\u` surrogate pairing
 //! and the serde twin's `IgnoredAny` skip does not, so
 //! `"principal":{"name":"a","x":"\udc00"}` is rejected here and accepted by
@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 
 use super::Parser;
-use crate::Principal;
+use crate::{Principal, PrincipalData};
 
 /// Maximum number of `authorities` and of `attributes` entries accepted in
 /// one `principal` (each).  Exceeding it is a `400` wire parse error.
@@ -38,9 +38,10 @@ fn reject_duplicate<T>(slot: Option<&T>, field: &str) -> Result<(), String> {
 
 impl Parser<'_> {
     /// Parse the `principal` value: `null` (`None`) or the object above,
-    /// straight into the owned [`Principal`] the request extension carries
+    /// straight into the shared [`Principal`] the request extension carries
     /// (a plain string is copied once, an escaped one moved; a repeated
-    /// attribute key keeps its last value).
+    /// attribute key keeps its last value) — the one `Arc` allocated here is
+    /// what every later extraction clones instead of the fields.
     pub(super) fn read_principal(&mut self) -> Result<Option<Principal>, String> {
         self.skip_ws();
         if self.cur() == Some(b'n') {
@@ -84,11 +85,11 @@ impl Parser<'_> {
                 }
             }
         }
-        Ok(Some(Principal {
+        Ok(Some(Principal::new(PrincipalData {
             name: name.ok_or_else(|| "missing field `name` in `principal`".to_owned())?,
             authorities: authorities.unwrap_or_default(),
             attributes: attributes.unwrap_or_default(),
-        }))
+        })))
     }
 
     /// Parse an `open … close` container whose elements `item` reads into

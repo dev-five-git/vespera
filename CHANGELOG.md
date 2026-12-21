@@ -15,6 +15,48 @@ details.
 
 Pending breaking changes (0.x `Minor`) that are not in a release yet.
 
+### axum `matched-path` / `original-uri` (`vespera`)
+
+- `vespera` no longer enables axum's `matched-path` and `original-uri`
+  features. Each made axum insert a boxed extension into every routed request
+  (the in-process / JNI dispatch included) that nothing in vespera reads:
+  together 3 allocations and 128 bytes per request. They are opt-in vespera
+  features of the same name now; `tracing` with `inprocess` / `jni` still turns
+  `matched-path` on (its `route` span field reads it).
+  **Migration:** a handler or middleware extracting
+  `vespera::axum::extract::MatchedPath` or `OriginalUri` needs
+  `vespera = { features = ["matched-path"] }` / `["original-uri"]` (without
+  it the extractor does not exist and the build fails).
+
+### `Principal` is a shared handle (`vespera_inprocess`, `vespera`)
+
+- `vespera::inprocess::Principal` is now an `Arc` handle around the new
+  `PrincipalData` (`name` / `authorities` / `attributes`, the former fields),
+  which it derefs to. Extracting it (`Principal`, `Option<Principal>`,
+  `Extension<Principal>`) no longer deep-copies the name, authorities and
+  attributes per extraction (about 10 allocations for a typical principal).
+  Field reads, `has_authority` / `has_scope` / `require_scopes` / `attribute`,
+  `PartialEq`, `Debug`, serde (the same JSON object) and the wire format are
+  unchanged.
+  **Migration:** build one with `Principal::from(PrincipalData { .. })` (or
+  `Principal::new`) instead of a `Principal { .. }` literal; move a field out
+  with `principal.name.clone()` or `principal.into_data().name`; change one
+  with `principal.make_mut()` (clone-on-write).
+
+### Docs routes serve gzip (`vespera`, `vespera_macro`, `vespera_core`)
+
+- `docs_url` / `redoc_url` / `spec_url` answer a request whose
+  `Accept-Encoding` prefers gzip with `Content-Encoding: gzip` and an `ETag`
+  of its own (`"…-gzip"`); every response now carries
+  `Vary: accept-encoding` and a `Content-Length` (also on `304`). A request
+  without `Accept-Encoding` (the in-process JNI / C ABI dispatch) still gets
+  the identity document with the same `ETag` as before. `vespera!` compresses
+  the documents at compile time (a `vespera_gzip-<tag>-<hash>.bin` bundle in
+  `target/vespera`); with `merge = [...]` each is compressed once at runtime.
+  **Migration:** none for `vespera!` users. Code calling the hidden
+  `vespera::__docs::CachedDocument::respond` directly passes the new `Gzip`
+  argument.
+
 ### Serde codecs (`vespera_macro`)
 
 - A field whose serde `with` / `serialize_with` / `deserialize_with` codec has

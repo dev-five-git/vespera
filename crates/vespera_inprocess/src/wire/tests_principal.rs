@@ -138,11 +138,11 @@ fn principal_parses_owned_and_moves_into_the_connection_info() {
     let input =
         header(r#"{"name":"alice","authorities":["R","\u0053"],"attributes":{"k":"1","k":"2"}}"#);
     let mut parsed = parse_wire_header(&input).expect("valid");
-    let principal = crate::Principal {
+    let principal = crate::Principal::from(crate::PrincipalData {
         name: "alice".to_owned(),
         authorities: vec!["R".to_owned(), "S".to_owned()],
         attributes: BTreeMap::from([("k".to_owned(), "2".to_owned())]),
-    };
+    });
     assert_eq!(parsed.principal.as_ref(), Some(&principal));
     assert_eq!(
         parsed.connection_info().principal.as_ref(),

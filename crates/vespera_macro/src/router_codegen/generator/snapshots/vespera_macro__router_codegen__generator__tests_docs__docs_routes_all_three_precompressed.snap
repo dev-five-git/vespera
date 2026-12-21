@@ -1,0 +1,59 @@
+---
+source: crates/vespera_macro/src/router_codegen/generator/tests_docs.rs
+assertion_line: 107
+expression: "render_with(docs_url, redoc_url, spec_url, &merge_apps, gzip)"
+---
+fn create_app() {
+    {
+        const __VESPERA_SPEC: &str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"x\",\"description\":\"</script>\"}}";
+        const __VESPERA_GZIP: vespera::__docs::Precompressed = vespera::__docs::Precompressed::parse(
+            include_bytes!("target/vespera/vespera_gzip-app-0123456789abcdef.bin"),
+        );
+        vespera::axum::Router::new()
+            .route(
+                "/docs",
+                vespera::axum::routing::get(|
+                    __vespera_request: vespera::axum::extract::Request|
+                async move {
+                    static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    DOCUMENT
+                        .respond(
+                            &__vespera_request,
+                            "text/html; charset=utf-8",
+                            || (vespera::docs::swagger_ui_html(__VESPERA_SPEC)).into(),
+                            vespera::__docs::Gzip::Static(__VESPERA_GZIP.swagger_ui),
+                        )
+                }),
+            )
+            .route(
+                "/redoc",
+                vespera::axum::routing::get(|
+                    __vespera_request: vespera::axum::extract::Request|
+                async move {
+                    static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    DOCUMENT
+                        .respond(
+                            &__vespera_request,
+                            "text/html; charset=utf-8",
+                            || (vespera::docs::redoc_html(__VESPERA_SPEC)).into(),
+                            vespera::__docs::Gzip::Static(__VESPERA_GZIP.redoc),
+                        )
+                }),
+            )
+            .route(
+                "/openapi.json",
+                vespera::axum::routing::get(|
+                    __vespera_request: vespera::axum::extract::Request|
+                async move {
+                    static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
+                    DOCUMENT
+                        .respond(
+                            &__vespera_request,
+                            "application/json",
+                            || (__VESPERA_SPEC).into(),
+                            vespera::__docs::Gzip::Static(__VESPERA_GZIP.spec),
+                        )
+                }),
+            )
+    }
+}

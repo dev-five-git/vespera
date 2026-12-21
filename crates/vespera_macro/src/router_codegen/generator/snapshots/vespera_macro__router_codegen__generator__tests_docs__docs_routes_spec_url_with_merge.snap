@@ -1,7 +1,7 @@
 ---
 source: crates/vespera_macro/src/router_codegen/generator/tests_docs.rs
-assertion_line: 57
-expression: "render(docs_url, redoc_url, spec_url, &merge_apps)"
+assertion_line: 107
+expression: "render_with(docs_url, redoc_url, spec_url, &merge_apps, gzip)"
 ---
 fn create_app() {
     {
@@ -43,6 +43,7 @@ fn create_app() {
                                 &__vespera_request,
                                 "application/json",
                                 || (__vespera_merged_spec()).into(),
+                                vespera::__docs::Gzip::Lazy(vespera::__docs::gzip),
                             )
                     }),
                 ),

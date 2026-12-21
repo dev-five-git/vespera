@@ -296,17 +296,46 @@ fn cron_job_expr(cron: &CronMetadata) -> proc_macro2::TokenStream {
     }
 }
 
+/// The documents `vespera!` embeds for its docs routes.
+pub struct EmbeddedDocs {
+    /// The compact spec (`include_str!` of the embed sidecar).
+    pub spec: proc_macro2::TokenStream,
+    /// The compile-time gzip bundle (`include_bytes!`, see
+    /// `vespera_impl::docs_gzip`); `None` compresses on the first gzip request
+    /// instead. Ignored with `merge`: the merged spec is only known at runtime.
+    pub gzip: Option<proc_macro2::TokenStream>,
+}
+
+/// A spec without a compile-time gzip bundle.
+impl From<proc_macro2::TokenStream> for EmbeddedDocs {
+    fn from(spec: proc_macro2::TokenStream) -> Self {
+        Self { spec, gzip: None }
+    }
+}
+
+/// The `vespera::__docs::Gzip` of one document: its slot of the compile-time
+/// bundle (`__VESPERA_GZIP`) when there is one, else compressed at runtime.
+fn gzip_source(precompressed: bool, slot: &str) -> proc_macro2::TokenStream {
+    if precompressed {
+        let slot = syn::Ident::new(slot, Span::call_site());
+        quote!(vespera::__docs::Gzip::Static(__VESPERA_GZIP.#slot))
+    } else {
+        quote!(vespera::__docs::Gzip::Lazy(vespera::__docs::gzip))
+    }
+}
+
 /// Generate Axum router code from collected metadata
 ///
 /// `docs_url` / `redoc_url` / `spec_url` each add a GET route serving the
-/// spec in `spec_tokens` (Swagger UI page, ReDoc page, raw JSON).
+/// spec in `embedded` (Swagger UI page, ReDoc page, raw JSON), gzip-compressed
+/// for a client that accepts it.
 #[allow(clippy::too_many_lines)]
 pub fn generate_router_code(
     metadata: &CollectedMetadata,
     docs_url: Option<&str>,
     redoc_url: Option<&str>,
     spec_url: Option<&str>,
-    spec_tokens: Option<proc_macro2::TokenStream>,
+    embedded: Option<EmbeddedDocs>,
     merge_apps: &[syn::Path],
     cron_jobs: &[CronMetadata],
 ) -> proc_macro2::TokenStream {
@@ -353,12 +382,19 @@ pub fn generate_router_code(
     } else {
         quote! { __VESPERA_SPEC }
     };
+    // The compile-time bundle, unless the served spec is the merged one.
+    let (spec_expr, gzip_bundle) = match embedded {
+        Some(EmbeddedDocs { spec, gzip }) => (Some(spec), gzip.filter(|_| !has_merge)),
+        None => (None, None),
+    };
+    let precompressed = gzip_bundle.is_some();
 
     if let Some(docs_url) = docs_url {
         router_nests.push(generate_docs_route_tokens(
             docs_url,
             DocsPage::SwaggerUi,
             &docs_spec_expr,
+            &gzip_source(precompressed, "swagger_ui"),
         ));
     }
 
@@ -367,11 +403,16 @@ pub fn generate_router_code(
             redoc_url,
             DocsPage::Redoc,
             &docs_spec_expr,
+            &gzip_source(precompressed, "redoc"),
         ));
     }
 
     if let Some(spec_url) = spec_url {
-        router_nests.push(generate_spec_route_tokens(spec_url, &docs_spec_expr));
+        router_nests.push(generate_spec_route_tokens(
+            spec_url,
+            &docs_spec_expr,
+            &gzip_source(precompressed, "spec"),
+        ));
     }
 
     // `#[cfg]`-gated routes need statements: an attribute cannot gate one
@@ -398,15 +439,22 @@ pub fn generate_router_code(
     };
 
     let needs_spec_const =
-        spec_tokens.is_some() && (docs_url.is_some() || redoc_url.is_some() || spec_url.is_some());
+        spec_expr.is_some() && (docs_url.is_some() || redoc_url.is_some() || spec_url.is_some());
     let cron_code = generate_cron_scheduler_code(cron_jobs);
 
     if needs_spec_const {
-        let spec_expr = spec_tokens.unwrap();
+        let spec_expr = spec_expr.unwrap();
         if merge_apps.is_empty() {
+            let gzip_const = gzip_bundle.map(|bundle| {
+                quote! {
+                    const __VESPERA_GZIP: vespera::__docs::Precompressed =
+                        vespera::__docs::Precompressed::parse(#bundle);
+                }
+            });
             quote! {
                 {
                     const __VESPERA_SPEC: &str = #spec_expr;
+                    #gzip_const
                     #cron_code
                     #router_expr
                 }

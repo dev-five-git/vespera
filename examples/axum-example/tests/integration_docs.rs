@@ -94,3 +94,31 @@ async fn docs_routes_revalidate_with_etag() {
         assert_eq!(stale.text(), first.text());
     }
 }
+
+/// `create_app` merges a child app, so its spec and pages are only known at
+/// runtime: each is compressed on its first gzip request. A gzip client gets
+/// that member (byte-exact after inflating, with its own tag), a client
+/// without `Accept-Encoding` the identity document.
+#[tokio::test]
+async fn merged_docs_routes_serve_gzip_to_gzip_clients() {
+    use vespera::axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, VARY};
+
+    let server = TestServer::new(create_app().await);
+    for path in ["/openapi.json", "/docs", "/redoc"] {
+        let plain = server.get(path).await;
+        plain.assert_status_ok();
+        assert!(plain.headers().get(CONTENT_ENCODING).is_none(), "{path}");
+        assert_eq!(plain.headers()[VARY], "accept-encoding", "{path}");
+
+        let gzipped = server.get(path).add_header(ACCEPT_ENCODING, "gzip").await;
+        gzipped.assert_status_ok();
+        assert_eq!(gzipped.headers()[CONTENT_ENCODING], "gzip", "{path}");
+        assert_ne!(gzipped.headers()[ETAG], plain.headers()[ETAG], "{path}");
+        let member = gzipped.bytes();
+        assert!(member.len() < plain.bytes().len(), "{path}");
+        assert_eq!(member[..3], [0x1f, 0x8b, 8], "{path}");
+        let inflated =
+            miniz_oxide::inflate::decompress_to_vec(&member[10..member.len() - 8]).unwrap();
+        assert_eq!(inflated, plain.bytes().to_vec(), "{path}");
+    }
+}

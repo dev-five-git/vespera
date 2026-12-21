@@ -455,7 +455,7 @@ fn test_generate_router_code_with_docs() {
         Some("/docs"),
         None,
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &[],
         &[],
     );
@@ -477,7 +477,7 @@ fn test_generate_router_code_with_redoc() {
         None,
         Some("/redoc"),
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &[],
         &[],
     );
@@ -500,7 +500,7 @@ fn test_generate_router_code_with_both_docs() {
         Some("/docs"),
         Some("/redoc"),
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &[],
         &[],
     );
@@ -655,7 +655,7 @@ fn test_generate_router_code_with_docs_and_merge() {
         Some("/docs"),
         None,
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &merge_apps,
         &[],
     );
@@ -692,7 +692,7 @@ fn test_generate_router_code_with_redoc_and_merge() {
         None,
         Some("/redoc"),
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &merge_apps,
         &[],
     );
@@ -724,7 +724,7 @@ fn test_generate_router_code_with_both_docs_and_merge() {
         Some("/docs"),
         Some("/redoc"),
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &merge_apps,
         &[],
     );
@@ -945,7 +945,7 @@ fn test_merge_code_reports_a_child_spec_that_fails_to_parse() {
         Some("/docs"),
         None,
         None,
-        Some(quote::quote!(#spec)),
+        Some(quote::quote!(#spec).into()),
         &merge_apps,
         &[],
     );

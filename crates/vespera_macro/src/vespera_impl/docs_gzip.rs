@@ -1,0 +1,200 @@
+//! Compile-time gzip of the documents a `vespera!` router serves: the spec
+//! (`spec_url`), the Swagger UI page (`docs_url`) and the ReDoc page
+//! (`redoc_url`), so the user's binary carries ready gzip members
+//! (`vespera::__docs::Precompressed`) and compresses nothing at runtime.
+//!
+//! The members go into one **bundle** sidecar, `vespera_gzip-<tag>-<key>.bin`:
+//! three slots, each a little-endian `u32` length and that many bytes, empty
+//! for a route the invocation does not serve. The generated code `include_bytes!` it.
+//!
+//! The file is content-addressed by a **key** hashing every input of its bytes
+//! — the compact spec's hash, the slots served, the compression level and the
+//! page templates — instead of the bytes themselves, so a regeneration whose
+//! spec did not change neither compresses nor rewrites anything (and a hit
+//! recomputes the key, so a `vespera_core` page-template change the cache key
+//! does not see still rebuilds the bundle). `vespera_core::gzip` is
+//! deterministic, so one key always names the same bytes. A merging
+//! `vespera!` has no bundle: its spec is only known at runtime, which
+//! compresses it once (`vespera::__docs::Gzip::Lazy`).
+
+use std::hash::Hasher;
+use std::path::{Path, PathBuf};
+
+use proc_macro2::Span;
+use vespera_core::{
+    docs::{redoc_html, swagger_ui_html},
+    gzip::{LEVEL, gzip},
+};
+
+use super::{
+    cache::path_fingerprint,
+    openapi_io::{PreviousOutputs, vespera_dir, write_sidecar_if_changed},
+    sidecar_write::{content_addressed_bin, prune_superseded},
+    stable_hash::{StableHasher, feed_str},
+};
+use crate::router_codegen::ProcessedVesperaInput;
+
+/// Version of the bundle layout, part of every key.
+const BUNDLE_FORMAT: u32 = 1;
+
+/// Which documents an invocation serves compressed at compile time.
+#[derive(Clone, Copy)]
+pub(super) struct DocsGzip {
+    spec: bool,
+    swagger_ui: bool,
+    redoc: bool,
+}
+
+impl DocsGzip {
+    /// `None` when the router serves no document, or serves a merged spec
+    /// (compressed at runtime).
+    pub(super) fn of(input: &ProcessedVesperaInput) -> Option<Self> {
+        let docs = Self {
+            spec: input.spec_url.is_some(),
+            swagger_ui: input.docs_url.is_some(),
+            redoc: input.redoc_url.is_some(),
+        };
+        (input.merge.is_empty() && (docs.spec || docs.swagger_ui || docs.redoc)).then_some(docs)
+    }
+
+    /// The bundle's content address for the compact spec of hash `spec_hash`
+    /// (see the module docs).
+    pub(super) fn key(self, spec_hash: u64) -> u64 {
+        let mut hasher = StableHasher::new();
+        hasher.write_u32(BUNDLE_FORMAT);
+        hasher.write_u64(spec_hash);
+        hasher.write_u8(
+            u8::from(self.spec) | (u8::from(self.swagger_ui) << 1) | (u8::from(self.redoc) << 2),
+        );
+        hasher.write_u8(LEVEL);
+        if self.swagger_ui {
+            feed_str(&mut hasher, &swagger_ui_html(""));
+        }
+        if self.redoc {
+            feed_str(&mut hasher, &redoc_html(""));
+        }
+        hasher.finish()
+    }
+
+    /// The bundle of `spec` (the compact spec the generated `__VESPERA_SPEC`
+    /// embeds, so each member inflates to exactly the identity document the
+    /// runtime serves).
+    pub(super) fn bundle(self, spec: &str) -> Vec<u8> {
+        let members = [
+            self.spec.then(|| gzip(spec.as_bytes())),
+            self.swagger_ui
+                .then(|| gzip(swagger_ui_html(spec).as_bytes())),
+            self.redoc.then(|| gzip(redoc_html(spec).as_bytes())),
+        ];
+        let size = members.iter().flatten().map(Vec::len).sum::<usize>() + 12;
+        let mut bundle = Vec::with_capacity(size);
+        for member in members {
+            let member = member.unwrap_or_default();
+            let len = u32::try_from(member.len()).expect("a gzip member under 4 GiB");
+            bundle.extend_from_slice(&len.to_le_bytes());
+            bundle.extend_from_slice(&member);
+        }
+        bundle
+    }
+}
+
+fn stem(tag: &str) -> String {
+    format!("vespera_gzip-{tag}")
+}
+
+/// Path of the bundle of `key` for the invocation `tag`.
+pub(super) fn bundle_path(tag: &str, key: u64) -> PathBuf {
+    content_addressed_bin(&vespera_dir(), &stem(tag), key)
+}
+
+/// `include_bytes!` of the bundle at `path`.
+fn bundle_tokens(path: &Path) -> proc_macro2::TokenStream {
+    let path = crate::file_utils::path_to_include_str_literal(path);
+    quote::quote!(include_bytes!(#path))
+}
+
+/// A written (or still intact) bundle: its tokens and what the cache records.
+pub(super) struct GzipWrite {
+    pub(super) tokens: proc_macro2::TokenStream,
+    pub(super) key: u64,
+    pub(super) fingerprint: Option<u64>,
+}
+
+/// Write the bundle of `spec` (hash `spec_hash`) unless the previous cache
+/// recorded it intact, then prune superseded bundles of `tag`.
+///
+/// # Errors
+///
+/// The bundle could not be written.
+pub(super) fn write_docs_gzip(
+    tag: &str,
+    docs: DocsGzip,
+    spec: &str,
+    spec_hash: u64,
+    previous: &PreviousOutputs<'_>,
+) -> syn::Result<GzipWrite> {
+    let key = docs.key(spec_hash);
+    let path = bundle_path(tag, key);
+    let recorded = (previous.gzip_key, previous.gzip_fingerprint);
+    if let Some(fingerprint) = PreviousOutputs::intact(&path, key, recorded) {
+        return Ok(GzipWrite {
+            tokens: bundle_tokens(&path),
+            key,
+            fingerprint: Some(fingerprint),
+        });
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let fingerprint = write_sidecar_if_changed(&path, docs.bundle(spec)).map_err(|e| {
+        syn::Error::new(
+            Span::call_site(),
+            format!(
+                "vespera! macro: failed to write the gzip bundle '{}': {e}",
+                path.display()
+            ),
+        )
+    })?;
+    prune_superseded(&path, &stem(tag));
+    Ok(GzipWrite {
+        tokens: bundle_tokens(&path),
+        key,
+        fingerprint,
+    })
+}
+
+/// A cache hit whose recorded bundle is missing, changed or keyed for other
+/// inputs: the hit is treated as a miss, which rebuilds it.
+#[derive(Debug)]
+pub(super) struct StaleBundle;
+
+/// The bundle tokens of a cache hit: `Ok(None)` when the invocation has no
+/// bundle, `Ok(Some(tokens))` when the recorded bundle still carries its
+/// fingerprint under the key recomputed from `spec_hash`.
+///
+/// # Errors
+///
+/// [`StaleBundle`] otherwise.
+pub(super) fn load_docs_gzip(
+    tag: &str,
+    docs: Option<DocsGzip>,
+    spec_hash: Option<u64>,
+    recorded: (Option<u64>, Option<u64>),
+) -> Result<Option<proc_macro2::TokenStream>, StaleBundle> {
+    let Some(docs) = docs else {
+        return Ok(None);
+    };
+    let key = docs.key(spec_hash.ok_or(StaleBundle)?);
+    let path = bundle_path(tag, key);
+    let (recorded_key, fingerprint) = recorded;
+    let intact = recorded_key == Some(key)
+        && fingerprint.is_some_and(|fingerprint| path_fingerprint(&path) == Some(fingerprint));
+    if intact {
+        Ok(Some(bundle_tokens(&path)))
+    } else {
+        Err(StaleBundle)
+    }
+}
+
+#[cfg(test)]
+mod tests;

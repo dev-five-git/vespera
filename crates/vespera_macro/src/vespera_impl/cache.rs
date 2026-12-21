@@ -88,6 +88,16 @@ pub(super) struct VesperaCache {
     /// carry their fingerprints reads neither. `None` for `vespera!`.
     #[serde(default)]
     pub(super) include_fingerprint: Option<u64>,
+    /// Content address of the compile-time gzip bundle of the served documents
+    /// (`vespera_gzip-<tag>-<16 hex>.bin`, see `docs_gzip`): a hash of every
+    /// input of its bytes, recomputed on a hit. `None` without docs routes, for
+    /// a merging `vespera!` (compressed at runtime) and for `export_app!`.
+    #[serde(default)]
+    pub(super) docs_gzip_key: Option<u64>,
+    /// Metadata fingerprint (mtime + len) of that bundle: a hit whose bundle
+    /// no longer carries it is a miss (the bundle is rebuilt).
+    #[serde(default)]
+    pub(super) docs_gzip_fingerprint: Option<u64>,
 }
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared

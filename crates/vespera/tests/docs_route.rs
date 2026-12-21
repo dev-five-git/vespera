@@ -1,7 +1,8 @@
 //! `vespera::__docs::CachedDocument`, the runtime of the `docs_url` /
-//! `redoc_url` / `spec_url` routes `vespera!` emits: strong `ETag`, `304` on a
-//! matching `If-None-Match`, and no more allocations per request than the
-//! plain `(headers, &'static str)` handler it replaced.
+//! `redoc_url` / `spec_url` routes `vespera!` emits: `Accept-Encoding`
+//! negotiated gzip, a strong `ETag` per representation, `304` on a matching
+//! `If-None-Match`, and no more allocations per request than the plain
+//! `(headers, &'static str)` handler it replaced.
 //!
 //! The routes below have exactly the shape `router_codegen/docs.rs` emits
 //! (the macro's own output is covered by `axum-example`'s
@@ -11,16 +12,21 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use std::sync::LazyLock;
+
 use rstest::rstest;
 use tower::ServiceExt;
-use vespera::__docs::CachedDocument;
+use vespera::__docs::{CachedDocument, Gzip, gzip};
 use vespera::axum::{
     Router,
     body::{Body, to_bytes},
     extract::Request,
     http::{
-        HeaderValue, Method, StatusCode,
-        header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+        HeaderName, HeaderValue, Method, StatusCode,
+        header::{
+            ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+            VARY,
+        },
     },
     response::{Html, Response},
     routing::get,
@@ -70,22 +76,35 @@ static GLOBAL: Counting = Counting;
 
 const SPEC: &str = r#"{"openapi":"3.1.0","info":{"title":"x","version":"1"}}"#;
 
+/// The spec compressed "at compile time" (what a `Precompressed` slot holds).
+static SPEC_GZ: LazyLock<&'static [u8]> = LazyLock::new(|| gzip(SPEC.as_bytes()).leak());
+
+/// The spec route with a compile-time gzip member (`Gzip::Static`), the page
+/// route compressed on its first gzip request (`Gzip::Lazy`, a merged spec).
 fn app() -> Router {
     Router::new()
         .route(
             "/openapi.json",
             get(|request: Request| async move {
                 static DOCUMENT: CachedDocument = CachedDocument::new();
-                DOCUMENT.respond(&request, "application/json", || SPEC.into())
+                DOCUMENT.respond(
+                    &request,
+                    "application/json",
+                    || SPEC.into(),
+                    Gzip::Static(*SPEC_GZ),
+                )
             }),
         )
         .route(
             "/docs",
             get(|request: Request| async move {
                 static DOCUMENT: CachedDocument = CachedDocument::new();
-                DOCUMENT.respond(&request, "text/html; charset=utf-8", || {
-                    vespera::docs::swagger_ui_html(SPEC).into()
-                })
+                DOCUMENT.respond(
+                    &request,
+                    "text/html; charset=utf-8",
+                    || vespera::docs::swagger_ui_html(SPEC).into(),
+                    Gzip::Lazy(gzip),
+                )
             }),
         )
 }
@@ -114,9 +133,19 @@ fn previous_app() -> Router {
 }
 
 async fn call(app: &Router, method: Method, path: &str, if_none_match: &[&str]) -> Response {
+    let headers: Vec<_> = if_none_match.iter().map(|v| (IF_NONE_MATCH, *v)).collect();
+    call_with(app, method, path, &headers).await
+}
+
+async fn call_with(
+    app: &Router,
+    method: Method,
+    path: &str,
+    headers: &[(HeaderName, &str)],
+) -> Response {
     let mut request = Request::builder().method(method).uri(path);
-    for value in if_none_match {
-        request = request.header(IF_NONE_MATCH, *value);
+    for (name, value) in headers {
+        request = request.header(name, *value);
     }
     app.clone()
         .oneshot(request.body(Body::empty()).unwrap())
@@ -206,8 +235,141 @@ fn default_is_an_empty_document() {
     static DOCUMENT: std::sync::LazyLock<CachedDocument> =
         std::sync::LazyLock::new(CachedDocument::default);
     let request = Request::new(Body::empty());
-    let response = DOCUMENT.respond(&request, "text/plain", || "hi".into());
+    let response = DOCUMENT.respond(&request, "text/plain", || "hi".into(), Gzip::Lazy(gzip));
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Inflate a gzip member (header and trailer checked by length only; the
+/// byte-level format is `vespera_core::gzip`'s own test).
+fn gunzip(member: &[u8]) -> Vec<u8> {
+    assert_eq!(member[..3], [0x1f, 0x8b, 8]);
+    miniz_oxide::inflate::decompress_to_vec(&member[10..member.len() - 8]).unwrap()
+}
+
+fn header<'a>(response: &'a Response, name: &HeaderName) -> Option<&'a str> {
+    response
+        .headers()
+        .get(name)
+        .map(|value| value.to_str().unwrap())
+}
+
+/// The identity document of `path` and its tag (no `Accept-Encoding`: the
+/// shape of an in-process JNI / FFI fetch).
+async fn identity(app: &Router, path: &str) -> (Vec<u8>, String) {
+    let response = call_with(app, Method::GET, path, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, &CONTENT_ENCODING), None);
+    assert_eq!(header(&response, &VARY), Some("accept-encoding"));
+    let tag = header(&response, &ETAG).unwrap().to_owned();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (body.to_vec(), tag)
+}
+
+/// A gzip-accepting request gets the compressed document — byte-exact after
+/// inflating — with its own strong tag, `Vary` and the compressed length; a
+/// request without `Accept-Encoding` still gets identity.
+#[rstest]
+#[case::static_member("/openapi.json")]
+#[case::lazy_member("/docs")]
+#[tokio::test]
+async fn gzip_is_served_when_accepted(#[case] path: &str) {
+    let app = app();
+    let (plain, plain_tag) = identity(&app, path).await;
+    let accept = [(ACCEPT_ENCODING, "gzip, deflate, br")];
+    let response = call_with(&app, Method::GET, path, &accept).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, &CONTENT_ENCODING), Some("gzip"));
+    assert_eq!(header(&response, &VARY), Some("accept-encoding"));
+    let tag = header(&response, &ETAG).unwrap().to_owned();
+    assert!(tag.starts_with('"') && tag.ends_with("-gzip\""), "{tag}");
+    assert_ne!(tag, plain_tag);
+    let length: usize = header(&response, &CONTENT_LENGTH).unwrap().parse().unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(length, body.len());
+    assert_eq!(gunzip(&body), plain);
+    // Served from the same cached member every time.
+    let again = call_with(&app, Method::GET, path, &accept).await;
+    assert_eq!(header(&again, &ETAG), Some(tag.as_str()));
+    assert_eq!(identity(&app, path).await, (plain, plain_tag));
+}
+
+#[rstest]
+#[case::refused(&[(ACCEPT_ENCODING, "gzip;q=0, *")])]
+#[case::identity_preferred(&[(ACCEPT_ENCODING, "gzip;q=0.5, identity")])]
+#[case::other_coding(&[(ACCEPT_ENCODING, "br")])]
+#[tokio::test]
+async fn gzip_is_not_served_when_not_preferred(#[case] headers: &[(HeaderName, &str)]) {
+    let app = app();
+    let response = call_with(&app, Method::GET, "/openapi.json", headers).await;
+    assert_eq!(header(&response, &CONTENT_ENCODING), None);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, SPEC.as_bytes());
+}
+
+/// `If-None-Match` is compared with the tag of the representation the
+/// request selects: each tag revalidates only its own representation.
+#[tokio::test]
+async fn etags_revalidate_their_own_representation() {
+    let app = app();
+    for path in ["/openapi.json", "/docs"] {
+        let (plain, plain_tag) = identity(&app, path).await;
+        let gzipped = call_with(&app, Method::GET, path, &[(ACCEPT_ENCODING, "gzip")]).await;
+        let gzip_tag = header(&gzipped, &ETAG).unwrap().to_owned();
+        let gzip_length = header(&gzipped, &CONTENT_LENGTH).unwrap().to_owned();
+        for (accept, inm, status) in [
+            ("gzip", &gzip_tag, StatusCode::NOT_MODIFIED),
+            ("gzip", &plain_tag, StatusCode::OK),
+            ("identity", &plain_tag, StatusCode::NOT_MODIFIED),
+            ("identity", &gzip_tag, StatusCode::OK),
+        ] {
+            let headers = [(ACCEPT_ENCODING, accept), (IF_NONE_MATCH, inm.as_str())];
+            let response = call_with(&app, Method::GET, path, &headers).await;
+            assert_eq!(response.status(), status, "{path} {accept} {inm}");
+            let (selected, length) = if accept == "gzip" {
+                (&gzip_tag, gzip_length.clone())
+            } else {
+                (&plain_tag, plain.len().to_string())
+            };
+            assert_eq!(header(&response, &ETAG), Some(selected.as_str()));
+            assert_eq!(header(&response, &VARY), Some("accept-encoding"));
+            // A `304` carries the length its `200` would (RFC 9110 §8.6).
+            assert_eq!(header(&response, &CONTENT_LENGTH), Some(length.as_str()));
+            if status == StatusCode::NOT_MODIFIED {
+                assert_eq!(header(&response, &CONTENT_ENCODING), None);
+                assert_eq!(header(&response, &CONTENT_TYPE), None);
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                assert!(body.is_empty());
+            }
+        }
+    }
+}
+
+/// `HEAD` gets the headers of the `GET` it stands for (the compressed length
+/// included) and no body.
+#[rstest]
+#[case::identity("identity", None)]
+#[case::gzip("gzip", Some("gzip"))]
+#[tokio::test]
+async fn head_reports_the_selected_representation(
+    #[case] accept: &str,
+    #[case] encoding: Option<&str>,
+) {
+    let app = app();
+    let headers = [(ACCEPT_ENCODING, accept)];
+    let get = call_with(&app, Method::GET, "/openapi.json", &headers).await;
+    let head = call_with(&app, Method::HEAD, "/openapi.json", &headers).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    for name in [&CONTENT_LENGTH, &ETAG, &CONTENT_TYPE, &VARY] {
+        assert_eq!(header(&head, name), header(&get, name), "{name}");
+    }
+    assert_eq!(header(&head, &CONTENT_ENCODING), encoding);
+    let get_body = to_bytes(get.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        header(&head, &CONTENT_LENGTH),
+        Some(get_body.len().to_string().as_str())
+    );
+    let body = to_bytes(head.into_body(), usize::MAX).await.unwrap();
+    assert!(body.is_empty());
 }
 
 /// Allocations of one request (router clone + dispatch + response), after a
@@ -229,15 +391,16 @@ fn allocations_per_request(app: &Router, path: &str, if_none_match: &[&str]) -> 
 }
 
 #[test]
-fn etag_adds_no_allocation_per_request() {
+fn docs_routes_allocate_less_than_a_plain_handler() {
     let (app, previous) = (app(), previous_app());
     // The same request each time (an `If-None-Match` field costs the request
-    // its own header-map allocations, whoever answers it). `saved`: a full
-    // response allocates exactly what the previous handler did (the `ETag` is
-    // a shared value); a `304` (the previous handler ignored `If-None-Match`)
-    // skips the body box and the formatted `Content-Length`.
+    // its own header-map allocations, whoever answers it). `saved`: every
+    // header value is shared (the `ETag`, `Vary` and the cached
+    // `Content-Length`, which axum would otherwise format per response), so a
+    // full response allocates one less than the previous handler; a `304`
+    // (the previous handler ignored `If-None-Match`) also skips the body box.
     for path in ["/openapi.json", "/docs"] {
-        for (fields, saved) in [(&[][..], 0), (&["*"][..], 2)] {
+        for (fields, saved) in [(&[][..], 1), (&["*"][..], 2)] {
             let before = allocations_per_request(&previous, path, fields);
             let after = allocations_per_request(&app, path, fields);
             eprintln!("{path} {fields:?}: before {before}, after {after}");
