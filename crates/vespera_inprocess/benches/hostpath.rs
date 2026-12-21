@@ -9,7 +9,8 @@
 //! ```
 //!
 //! Groups: `host_sync` (buffered GET), `host_bidi` (bidirectional uploads of
-//! 64 B / 300 KiB / 1 MiB: the inline fast path, the inline budget edge and
+//! 64 B / 300 KiB / 1 MiB — plus the 1 MiB one declaring its length and a
+//! 1 MiB echo through both drivers: the inline fast path, the inline budget edge and
 //! the producer path), `host_upload` (1 / 16 / 64 MiB through the producer,
 //! fast and slow handler), `host_frames` (header-first SSE-like stream),
 //! `host_async` (1000 `cancellable` spawned dispatches).  With
@@ -283,6 +284,26 @@ fn bench_host_bidi(c: &mut Criterion) {
             upload(&post, total, CHUNK);
         });
     }
+    // The 4-chunk upload again, declaring its `Content-Length`: with the
+    // default inline cap it is the same path as `four_chunk_1m` (3 inline
+    // pulls, then the producer); run with `VESPERA_STREAMING_INLINE_PULLS=8`
+    // to measure it pulled inline whole (no producer thread at all).
+    let total = 1024 * 1024;
+    let declared = {
+        let header = format!(
+            r#"{{"v":1,"method":"POST","path":"/sink","headers":{{"content-length":"{total}"}}}}"#
+        );
+        let mut wire = u32::try_from(header.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        wire.extend_from_slice(header.as_bytes());
+        wire
+    };
+    group.throughput(Throughput::Bytes(total as u64));
+    group.bench_function("declared_1m", |b| {
+        b.iter(|| upload(&declared, total, CHUNK));
+    });
     // The same 1 MiB echo (4 chunks pulled, buffered by the handler, sent
     // back in one frame) driven by the two ways a host thread can drive a
     // dispatch on the shared runtime: `RuntimeLease::block_on` (the per-thread
@@ -290,8 +311,6 @@ fn bench_host_bidi(c: &mut Criterion) {
     // `Handle::block_on`.  Their difference is the driver loop alone.
     let echo_wire = wire("POST", "/echo");
     let lease = runtime().expect("rt");
-    let total = 1024 * 1024;
-    group.throughput(Throughput::Bytes(total as u64));
     group.bench_function("echo_1m_lease", |b| {
         b.iter(|| lease.block_on(echo_upload(&echo_wire, total)));
     });
