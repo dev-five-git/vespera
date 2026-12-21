@@ -32,9 +32,21 @@ pub(super) fn call_site_file_shadows() -> HashSet<String> {
 
 /// [`call_site_file_shadows`] for the file at `path` (empty when it is absent
 /// or unreadable).
+///
+/// The names are plain data derived from the file's content, so they are kept
+/// while the content is unchanged (`file_cache::derived`): every internally
+/// tagged enum of a file asked for them, and each ask re-parsed the whole file.
 fn file_shadows_at(path: Option<&std::path::Path>) -> HashSet<String> {
-    path.and_then(crate::schema_macro::file_cache::get_shallow_parsed_file)
-        .map_or_else(HashSet::new, |file| shadowed_names(&file.items))
+    struct FileShadows(HashSet<String>);
+    path.and_then(|path| {
+        crate::schema_macro::file_cache::derived(path, |content| {
+            FileShadows(
+                crate::schema_macro::file_cache::parse_content_shallow(content)
+                    .map_or_else(HashSet::new, |file| shadowed_names(&file.items)),
+            )
+        })
+    })
+    .map_or_else(HashSet::new, |names| names.0.clone())
 }
 
 /// Items only a `cfg(test)` build has are skipped (with their inline modules):
@@ -159,5 +171,25 @@ mod tests {
         assert_eq!(names, ["LinkedList", "Vec"]);
         assert!(file_shadows_at(None).is_empty());
         assert!(file_shadows_at(Some(&dir.path().join("missing.rs"))).is_empty());
+        // A file that does not parse shadows nothing.
+        let broken = dir.path().join("broken.rs");
+        std::fs::write(&broken, "struct {").unwrap();
+        assert!(file_shadows_at(Some(&broken)).is_empty());
+    }
+
+    /// The names are derived once per content version: asking again for an
+    /// unchanged file parses nothing.
+    #[test]
+    fn source_file_shadows_are_kept_while_the_file_is_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, "use graph::LinkedList;\n").unwrap();
+        let first = file_shadows_at(Some(&path));
+        let computes = crate::schema_macro::file_cache::derived_computes();
+        assert_eq!(file_shadows_at(Some(&path)), first);
+        assert_eq!(
+            crate::schema_macro::file_cache::derived_computes(),
+            computes
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::{
     hash::Hash,
 };
 
-use syn::{Type, ext::IdentExt};
+use syn::Type;
 use vespera_core::schema::{AdditionalProperties, Reference, Schema, SchemaRef, SchemaType};
 
 /// Maximum recursion depth for type-to-schema conversion.
@@ -21,6 +21,7 @@ thread_local! {
     pub(super) static SCHEMA_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
+use super::super::ident_text::ident_text;
 use super::super::{
     enum_schema::parse_enum_to_schema,
     generics::{parameter_bounds, substitute_type},
@@ -44,83 +45,12 @@ mod time_schemas;
 mod unsigned_int;
 use crate::parser::type_groups::strip_expr_groups;
 use unsigned_int::is_unsigned_int_type;
+mod builtin_names;
 mod tuple_schema;
+pub use builtin_names::is_builtin_openapi_type;
 use time_schemas::{decimal_schema, duration_schema, is_time_crate_path, time_crate_schema};
 pub use time_schemas::{is_chrono_time_delta_path, is_std_duration_path};
 use tuple_schema::tuple_array_schema;
-
-/// Whether `ident` names a type that this crate already knows how to map to
-/// an OpenAPI schema — Rust primitives, `String`/`str`, the chrono/time
-/// date-time set, `Uuid`/`Decimal`/`StatusCode`, `FieldData`/`NamedTempFile`
-/// (multipart binary), the string-serialized `std::net` addresses / `PathBuf` /
-/// `url::Url`, and the framework wrapper idents (`Vec`, `Option`,
-/// `Box`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, `HasOne`, `HasMany`,
-/// `BelongsTo`, `Result`, `Json`, `Path`, `Query`, `Header`).
-///
-/// This is the **single source of truth** consulted by both:
-///
-/// 1. [`parse_type_impl`] below — to decide whether the type maps to a
-///    specific schema arm (covered by the `matches!` arms at the bottom of
-///    the match) or falls through to the unknown-fallback (the any-value
-///    schema `{}`).
-/// 2. `#[derive(Schema)]` codegen in `schema_impl::process_derive_schema` —
-///    to decide whether a field's leaf type needs a compile-time
-///    `T: ::vespera::Schema` assertion (only NON-builtin leaves do).
-///
-/// Adding a new builtin to the match arms below MUST also add it here, and
-/// vice-versa — the [`tests_arms::is_builtin_openapi_type_matches_conversion_arms`]
-/// test pins the two lists in sync.
-#[must_use]
-pub const fn is_builtin_openapi_type(ident: &str) -> bool {
-    matches!(
-        ident.as_bytes(),
-        // Signed integers
-        b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"StatusCode"
-        // Unsigned integers
-        | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize"
-        // Floats
-        | b"f32" | b"f64"
-        // Decimal (rust_decimal / sea_orm re-export — serialized as string)
-        | b"Decimal"
-        // Bool / char / Uuid
-        | b"bool" | b"char" | b"Uuid"
-        // String / str
-        | b"String" | b"str"
-        // Date-time set (chrono + time crates + sea_orm re-exports)
-        | b"DateTime"
-        | b"NaiveDateTime"
-        | b"DateTimeWithTimeZone"
-        | b"DateTimeUtc"
-        | b"DateTimeLocal"
-        | b"OffsetDateTime"
-        | b"PrimitiveDateTime"
-        | b"NaiveDate" | b"Date"
-        | b"NaiveTime" | b"Time"
-        | b"Duration"
-        // File upload (vespera::multipart / tempfile)
-        | b"FieldData" | b"NamedTempFile"
-        // std::net / std::path / url — serde writes them as JSON strings
-        | b"IpAddr" | b"Ipv4Addr" | b"Ipv6Addr"
-        | b"SocketAddr" | b"SocketAddrV4" | b"SocketAddrV6"
-        | b"PathBuf" | b"Url"
-        // Wrappers / std container types handled BEFORE the leaf match
-        // (transparent for schema OR mapped to array/object via generic args).
-        | b"Vec" | b"VecDeque" | b"LinkedList" | b"BinaryHeap" | b"HashSet" | b"BTreeSet"
-        | b"Option"
-        | b"Box" | b"Arc" | b"Rc" | b"Cow"
-        | b"HashMap" | b"BTreeMap"
-        // std::num::NonZero integers (generic + per-width aliases)
-        | b"NonZero"
-        | b"NonZeroI8" | b"NonZeroI16" | b"NonZeroI32" | b"NonZeroI64" | b"NonZeroI128"
-        | b"NonZeroIsize"
-        | b"NonZeroU8" | b"NonZeroU16" | b"NonZeroU32" | b"NonZeroU64" | b"NonZeroU128"
-        | b"NonZeroUsize"
-        // SeaORM relation wrappers
-        | b"HasOne" | b"HasMany" | b"BelongsTo"
-        // Result + axum extractor wrappers that have no schema themselves
-        | b"Result" | b"Json" | b"Path" | b"Query" | b"Header"
-    )
-}
 
 /// Inline schema built from `base` with an OpenAPI `format` string attached.
 ///
@@ -173,7 +103,7 @@ pub(in crate::parser::schema) fn is_external_crate_path(path: &syn::Path) -> boo
         && path
             .segments
             .first()
-            .is_some_and(|root| is_external_crate_root(&root.ident.unraw().to_string()))
+            .is_some_and(|root| is_external_crate_root(&ident_text(&root.ident)))
 }
 
 /// Whether `root` (the first segment of a module-qualified path) names one of
@@ -215,9 +145,10 @@ fn documented_ident(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
     !is_external_crate_path(path)
-        && path.segments.last().is_some_and(|segment| {
-            known_schemas.contains(segment.ident.unraw().to_string().as_str())
-        })
+        && path
+            .segments
+            .last()
+            .is_some_and(|segment| known_schemas.contains(ident_text(&segment.ident).as_str()))
 }
 
 /// Check if a type is a primitive Rust type that maps directly to a JSON Schema type.
@@ -226,7 +157,7 @@ pub fn is_primitive_type(ty: &Type) -> bool {
         Type::Path(type_path) => {
             let path = &type_path.path;
             if path.segments.len() == 1 {
-                let ident = path.segments[0].ident.unraw().to_string();
+                let ident = ident_text(&path.segments[0].ident);
                 ident == "str"
                     || crate::schema_macro::type_utils::PRIMITIVE_TYPE_NAMES
                         .contains(&ident.as_str())
@@ -266,7 +197,9 @@ pub fn parse_type_to_schema_ref(
             }));
         }
         depth.set(current + 1);
-        let result = parse_type_impl(ty, known_schemas, struct_definitions);
+        let result = super::super::item_memo::with_item_memo(|| {
+            parse_type_impl(ty, known_schemas, struct_definitions)
+        });
         depth.set(current);
         result
     })
@@ -294,13 +227,13 @@ fn parse_type_impl(
             let Some(segment) = path.segments.last() else {
                 return SchemaRef::Inline(Box::default());
             };
-            let ident_str = segment.ident.unraw().to_string();
+            let ident_str = ident_text(&segment.ident);
             // A user `#[derive(Schema)]` type named like a builtin (`Date`,
             // `Decimal`, `StatusCode`, `Ipv4Addr`, ...) keeps its `$ref`,
             // unless the path is qualified with the external crate
             // (`chrono::DateTime<Utc>`, `rust_decimal::Decimal`).
-            let user_shadowed =
-                known_schemas.contains(ident_str.as_str()) && !is_external_crate_path(path);
+            let known_ident = known_schemas.contains(ident_str.as_str());
+            let user_shadowed = known_ident && !is_external_crate_path(path);
 
             // Handle generic types. A user type named like a builtin takes no
             // builtin shape for its arguments either (`Result<A, B>` of a user
@@ -490,11 +423,11 @@ fn parse_type_impl(
             // output is byte-identical: every primitive arm still produces the
             // same `SchemaRef`, and the fallback path consumes the same
             // `resolved_name` string.
-            if is_json_value_path(path, segment, known_schemas) {
+            if is_json_value_path(path, segment, &ident_str, known_schemas) {
                 // `serde_json::Value` accepts any JSON value → `{}`.
                 return SchemaRef::Inline(Box::default());
             }
-            if is_serde_json_map_path(path, known_schemas) {
+            if is_serde_json_map_path(path, &ident_str, known_schemas) {
                 // `serde_json::Map<String, V>` is a JSON object whose members
                 // are `V`; a `Value` member (or none written) is any JSON value.
                 return SchemaRef::Inline(Box::new(Schema {
@@ -507,7 +440,10 @@ fn parse_type_impl(
                 }));
             }
             let primitive_result: Option<SchemaRef> = match ident_str.as_str() {
-                _ if is_chrono_time_delta_path(path) => {
+                // (Only a `Duration` / `TimeDelta` can be one: the path walk is skipped.)
+                _ if matches!(ident_str.as_str(), "Duration" | "TimeDelta")
+                    && is_chrono_time_delta_path(path) =>
+                {
                     Some(time_schemas::chrono_time_delta_schema())
                 }
                 _ if user_shadowed => None,
@@ -618,8 +554,15 @@ fn parse_type_impl(
             // `b::Foo` names the `Foo` declared in module `b` (two
             // `#[schema(name)]` renames may share the ident): its module-scoped
             // registry key, when one is registered.
+            // A bare ident has no module to scope it (and no key to look up).
             let scoped_key = || {
-                crate::parser::schema::definition_key(path, |key| known_schemas.contains(key))
+                (path.segments.len() > 1)
+                    .then(|| {
+                        crate::parser::schema::definition_key(path, |key| {
+                            known_schemas.contains(key)
+                        })
+                    })
+                    .flatten()
                     .filter(|key| key.contains("::"))
             };
             // `module::Schema` names its module-scoped key when one is registered:
@@ -628,8 +571,10 @@ fn parse_type_impl(
             // named `ModuleSchema` (or `moduleSchema`). A path keyword parent
             // (`crate::Schema`, `self::Schema`, `super::Schema`) is no module
             // name, so it never selects a `CrateSchema`-style component.
-            let resolved_name = match scoped_key() {
-                Some(key) => key,
+            // With whether it is known: a scoped key is (it was looked up as
+            // one), the ident was checked above.
+            let (resolved_name, known) = match scoped_key() {
+                Some(key) => (key, true),
                 None if type_name == "Schema"
                     && path.segments.len() > 1
                     && !matches!(
@@ -641,10 +586,7 @@ fn parse_type_impl(
                     ) =>
                 {
                     // The parent module name (e.g., "user" from "crate::models::user::Schema")
-                    let parent_name = path.segments[path.segments.len() - 2]
-                        .ident
-                        .unraw()
-                        .to_string();
+                    let parent_name = ident_text(&path.segments[path.segments.len() - 2].ident);
                     // "user" -> "UserSchema", then "userSchema"
                     [
                         format!("{}Schema", capitalize_first(&parent_name)),
@@ -652,12 +594,12 @@ fn parse_type_impl(
                     ]
                     .into_iter()
                     .find(|name| known_schemas.contains(name.as_str()))
-                    .unwrap_or(type_name)
+                    .map_or((type_name, known_ident), |name| (name, true))
                 }
-                None => type_name,
+                None => (type_name, known_ident),
             };
 
-            if known_schemas.contains(resolved_name.as_str()) {
+            if known {
                 // Parse the struct definition lazily, ONLY when the parsed AST
                 // will actually be consumed downstream.  `parsed_def` feeds two
                 // sites: the `#[schema(ref = ...)]` override check below and
@@ -717,7 +659,7 @@ fn parse_type_impl(
                             .type_params()
                             .map(|param| {
                                 let default = param.default.as_ref().map(|(_, ty)| ty.clone());
-                                (param.ident.unraw().to_string(), default)
+                                (ident_text(&param.ident), default)
                             })
                             .unzip();
 
@@ -771,7 +713,8 @@ fn parse_type_impl(
                             // Inline the substituted struct, unless it
                             // contains itself — then it becomes the named
                             // component `Base_Arg..` (see `generic_instances`).
-                            let base = component_name(&resolved_name, def_str);
+                            let base =
+                                component_name_of(&resolved_name, def_str, maybe_has_schema_attr);
                             // A module-scoped argument (`b::Foo`, renamed
                             // apart from `a::Foo`) is spelled by its component.
                             let scoped = |path: &syn::Path| {
@@ -839,7 +782,7 @@ fn parse_type_impl(
                     }
                 }
                 // Non-generic type or generic without parameters - use reference
-                let component = component_name(&resolved_name, def_str);
+                let component = component_name_of(&resolved_name, def_str, maybe_has_schema_attr);
                 let component = request_view::input_component(&component).unwrap_or(component);
                 SchemaRef::Ref(Reference::schema(&component))
             } else {
@@ -919,8 +862,17 @@ pub(in crate::parser::schema) fn scoped_component(
 /// The component name of the known type `ident` (a Rust ident or a module-path
 /// key, `b::Foo`): its definition's `#[schema(name)]`, else the last segment.
 fn component_name(ident: &str, definition: Option<&str>) -> String {
+    component_name_of(
+        ident,
+        definition,
+        definition.is_some_and(|def| def.contains("[schema")),
+    )
+}
+
+/// [`component_name`] with whether the definition holds `[schema` already scanned.
+fn component_name_of(ident: &str, definition: Option<&str>, has_schema_attr: bool) -> String {
     definition
-        .filter(|def| def.contains("[schema") && def.contains("name"))
+        .filter(|def| has_schema_attr && def.contains("name"))
         .and_then(schema_name_of)
         .unwrap_or_else(|| ident.rsplit("::").next().unwrap_or(ident).to_owned())
 }

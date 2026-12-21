@@ -779,6 +779,11 @@ pub fn declared_projection_error(
     concrete_types: &[&Type],
     bounds: &[Vec<syn::Path>],
 ) -> Option<syn::Error> {
+    // Without parameters no path is a projection of one: nothing can be
+    // refused, so the type is not rebuilt to find that out.
+    if generic_params.is_empty() {
+        return None;
+    }
     substitute_with(ty, generic_params, concrete_types, bounds, false).1
 }
 

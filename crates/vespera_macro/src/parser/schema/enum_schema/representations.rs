@@ -64,7 +64,12 @@ fn tagged_variants<'a>(
     rename_all: Option<&str>,
 ) -> Vec<(&'a syn::Variant, SchemaRef)> {
     let request = in_request_view();
-    let known_tags = known_keys(enum_item, rename_all);
+    // Read only by the request view's `#[serde(other)]` variant.
+    let known_tags = if request && emitted_variants(enum_item).any(is_other_variant) {
+        known_keys(enum_item, rename_all)
+    } else {
+        Vec::new()
+    };
     emitted_variants(enum_item)
         .map(|variant| {
             let schema = if request && is_other_variant(variant) {
@@ -124,14 +129,22 @@ pub(super) fn parse_externally_tagged_enum(
             // that one key: serde_json's `deserialize_enum` rejects anything
             // after the variant entry (see `without_single_key_bounds` for
             // the contexts that merge more keys next to it).
-            for key in keys {
-                one_of_schemas.push(SchemaRef::Inline(Box::new(Schema {
+            let branch = |key: String, data: SchemaRef| {
+                SchemaRef::Inline(Box::new(Schema {
                     description: variant_description.clone(),
-                    properties: Some(BTreeMap::from([(key.clone(), data_schema.clone())])),
+                    properties: Some(BTreeMap::from([(key.clone(), data)])),
                     required: Some(vec![key]),
                     max_properties: Some(1),
                     ..Schema::object()
-                })));
+                }))
+            };
+            // The last key (most often the only one) takes the data schema.
+            let mut keys = keys;
+            if let Some(last) = keys.pop() {
+                for key in keys {
+                    one_of_schemas.push(branch(key, data_schema.clone()));
+                }
+                one_of_schemas.push(branch(last, data_schema));
             }
         } else {
             // Unit variant in mixed enum: string with const value
@@ -198,6 +211,12 @@ fn other_map_schema(known: &[serde_json::Value]) -> Schema {
 /// when there is no such branch.
 pub(in crate::parser::schema) fn without_single_key_bounds(schema: &Schema) -> Option<Schema> {
     let branches = schema.one_of.as_ref()?;
+    // Nothing is copied when no branch carries the bound.
+    if !branches.iter().any(
+        |branch| matches!(branch, SchemaRef::Inline(inline) if inline.max_properties == Some(1)),
+    ) {
+        return None;
+    }
     let mut changed = false;
     let one_of = branches
         .iter()
