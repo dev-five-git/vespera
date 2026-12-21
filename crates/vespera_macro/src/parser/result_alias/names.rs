@@ -74,6 +74,11 @@ impl FileNames {
                 after = Some(text);
             }
         }
+        // Lexed with proc-macro2's own lexer: only ident texts leave, and
+        // inside the compiler every token of a bridge-lexed file (and every
+        // `to_string` of one of its idents) is a round trip through the
+        // bridge. Nothing lexed here outlives the hold.
+        let _fallback = file_cache::force_fallback();
         let Ok(tokens) = content.parse::<proc_macro2::TokenStream>() else {
             return Self::default();
         };
@@ -255,10 +260,6 @@ impl AliasNames {
 /// files. `false` means `expand_return_type_alias` would leave the signature
 /// as written, so the caller may skip parsing the file. A file that cannot be
 /// read or lexed may declare any name.
-#[allow(
-    dead_code,
-    reason = "the pre-check of the `#[route]` caller (route_impl)"
-)]
 pub fn return_type_may_name_alias(
     sig: &syn::Signature,
     source_file: &Path,

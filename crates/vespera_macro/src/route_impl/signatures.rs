@@ -49,7 +49,15 @@ struct FileSignatures {
 /// The stored signature string of `sig` (see [`super::stored_signature`]),
 /// served from its file's cached [`FileSignatures`] when it has one.
 pub fn stored_signature_string(sig: &syn::Signature, source_file: Option<&Path>) -> String {
-    if let Some(file) = source_file.filter(|_| crate::parser::needs_alias_expansion(sig))
+    let source_file = source_file.filter(|_| crate::parser::needs_alias_expansion(sig));
+    // No name the return type could expand is an alias: stored as written,
+    // without reading the file's cached signatures (or parsing it).
+    if let Some(file) = source_file
+        && !crate::parser::return_type_may_name_alias(sig, file, super::alias_src_dir().as_deref())
+    {
+        return quote::quote!(#sig).to_string();
+    }
+    if let Some(file) = source_file
         && !has_invisible_group(quote::ToTokens::to_token_stream(sig))
         && let Some(signatures) = file_signatures(file)
         && signatures.stamp == env_stamp()
@@ -177,7 +185,11 @@ mod tests {
                 quote::quote!(#uncached).to_string()
             );
         }
-        assert_eq!(file_cache::derived_computes() - before, 1, "one parse");
+        assert_eq!(
+            file_cache::derived_computes() - before,
+            2,
+            "one parse, and one lex for the alias-name pre-check"
+        );
         assert_eq!(
             stored_signature_string(
                 &handlers(SOURCE)
