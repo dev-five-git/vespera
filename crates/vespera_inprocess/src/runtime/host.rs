@@ -3,9 +3,12 @@
 
 use std::{
     future::Future,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, Waker},
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
@@ -170,6 +173,12 @@ impl Waits {
 ///   `EnterGuard`, no `block_on`): whichever thread drives that runtime
 ///   still does, so a handler that is simply slower than the patience
 ///   completes ([`blocks_its_runtime`]).
+///
+/// What the probe cannot tell is WHICH runtime's `block_on` the thread is
+/// in: with a current-thread runtime's guard held on top of ANOTHER
+/// current-thread runtime's `block_on` the dispatch is refused as well,
+/// although the runtime it is polled under is driven elsewhere.  It does
+/// block the `block_on` below it, which is what Tokio refuses too.
 fn refuse_foreign_current_thread(shared: &Handle) {
     let foreign = Handle::try_current().is_ok_and(|current| {
         current.id() != shared.id() && current.runtime_flavor() == RuntimeFlavor::CurrentThread
@@ -182,17 +191,53 @@ fn refuse_foreign_current_thread(shared: &Handle) {
 
 /// Whether this thread is inside a runtime section that must not block: the
 /// `block_on` of a current-thread runtime (`Runtime::block_on`, which is
-/// what drives it) or one of its tasks.
+/// what drives it), one of its tasks, or a `LocalSet`.
 ///
-/// Tokio keeps that state private; the one public API that reports it is
-/// `block_in_place`, which runs its closure anywhere else (outside every
-/// runtime, under a bare `EnterGuard`, inside `Handle::block_on`) and
-/// panics there — documented behavior.  The probe panic goes through the
-/// panic hook like any other, right before this module's own refusal; it is
-/// reached at most once per drive, and only by a dispatch that is about to
-/// be refused.
-fn blocks_its_runtime() -> bool {
-    std::panic::catch_unwind(|| tokio::task::block_in_place(|| ())).is_err()
+/// Tokio keeps that state private, so it is read through two public
+/// behaviors:
+///
+/// 1. [`inside_a_scheduler`], which does not panic and answers for the
+///    `block_on` of a current-thread runtime — the case the refusal exists
+///    for.  The refusal is then the ONLY panic of the dispatch: a panic hook
+///    (the default one, or a host's that aborts the process) sees
+///    [`FOREIGN_CURRENT_THREAD_MSG`] and nothing else.
+/// 2. `block_in_place`, which runs its closure anywhere blocking is allowed
+///    (outside every runtime, under a bare `EnterGuard`, inside
+///    `Handle::block_on`) and panics where it is not — its documented
+///    contract, so this half does not depend on how Tokio delivers a yield.
+///    It is only asked when the first answered "no", which is where it does
+///    not panic either; the cases it alone catches (a `LocalSet` driven by
+///    `Handle::block_on` or by a multi-thread runtime's `block_on`, a
+///    second thread inside the `block_on` of a current-thread runtime that
+///    another thread is driving) cost one probe panic, which goes through the
+///    panic hook right before the caller's own refusal.  With `panic =
+///    "abort"` that probe ends the process, like the refusal that would
+///    follow it and like the panic of Tokio's own `block_on` there.
+pub(super) fn blocks_its_runtime() -> bool {
+    inside_a_scheduler() || std::panic::catch_unwind(|| tokio::task::block_in_place(|| ())).is_err()
+}
+
+/// Whether a Tokio scheduler is running its loop on this thread right now:
+/// the `block_on` of a current-thread runtime (or a multi-thread worker,
+/// which a host thread never is).
+///
+/// `tokio::task::yield_now` hands its waker to that scheduler, which wakes it
+/// after the poll; without one — outside every runtime, under a bare
+/// `EnterGuard`, inside `Handle::block_on` or a multi-thread runtime's
+/// `block_on` — it wakes the waker before it returns.  So one poll of it with
+/// a waker of our own tells the two apart, without a panic.  (The waker a
+/// scheduler kept is woken, to no effect, when that scheduler next runs.)
+fn inside_a_scheduler() -> bool {
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let _pending = pin!(tokio::task::yield_now()).poll(&mut Context::from_waker(&waker));
+    !woken.0.load(Ordering::Relaxed)
 }
 
 #[cfg(all(test, not(vespera_loom)))]
@@ -358,5 +403,47 @@ mod tests {
         // The refusal left the thread outside every runtime again.
         assert!(!blocks_its_runtime());
         assert!(Handle::try_current().is_err());
+    }
+
+    /// The two halves of the probe.  The scheduler one answers, without a
+    /// panic, for the `block_on` of a current-thread runtime and its tasks —
+    /// and for nothing else; `block_in_place` answers for the sections that
+    /// forbid blocking without a scheduler of their own.
+    #[test]
+    fn the_probe_finds_a_block_on_without_a_panic() {
+        let multi = multi_thread();
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(!inside_a_scheduler(), "no runtime at all");
+        {
+            let _guard = single.enter();
+            assert!(!inside_a_scheduler(), "a bare guard");
+        }
+        multi.block_on(async { assert!(!inside_a_scheduler()) });
+        // `Handle::block_on` does not drive the runtime: blocking is allowed.
+        single.handle().block_on(async {
+            assert!(!inside_a_scheduler());
+            assert!(!blocks_its_runtime());
+        });
+        single.block_on(async {
+            assert!(inside_a_scheduler());
+            assert!(blocks_its_runtime());
+            tokio::spawn(async { assert!(inside_a_scheduler(), "one of its tasks") })
+                .await
+                .unwrap();
+            // Still found under a multi-thread guard held on top of it.
+            let _guard = multi.enter();
+            assert!(inside_a_scheduler());
+        });
+        // A `LocalSet` forbids blocking wherever it runs; under a
+        // multi-thread `block_on` no scheduler loop is on this thread, so
+        // `block_in_place` is what reports it.
+        let local = tokio::task::LocalSet::new();
+        multi.block_on(local.run_until(async {
+            assert!(!inside_a_scheduler());
+            assert!(blocks_its_runtime());
+        }));
+        assert!(!blocks_its_runtime());
     }
 }

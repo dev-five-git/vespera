@@ -24,7 +24,8 @@
 //! heap: both are `&'static` data of the binary).
 //! [`CachedDocument::prepare`](crate::__docs::CachedDocument::prepare) moves
 //! that one-time build (merge, render, compress) from the async worker to the
-//! blocking pool.
+//! blocking pool, and the requests that arrive while it runs wait for it
+//! there too instead of blocking their workers on it.
 //!
 //! Every response carries `Vary: accept-encoding`. A request whose
 //! `If-None-Match` names the tag of the representation it would get (or `*`)
@@ -34,10 +35,10 @@
 
 use std::{
     borrow::Cow,
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    pin::Pin,
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -59,9 +60,107 @@ pub use vespera_core::gzip::gzip;
 pub struct CachedDocument {
     identity: OnceLock<Variant>,
     gzip: OnceLock<Variant>,
-    /// Set by the one [`Self::prepare`] that started the blocking-pool build
-    /// of the representation (identity, gzip); see `start_build`.
-    build_started: [AtomicBool; 2],
+    /// The first build of each representation (identity, gzip): who runs it
+    /// and who waits for it.
+    builds: [Mutex<Build>; 2],
+    /// How long a queued build task is waited for ([`QUEUE_GRACE`]; tests
+    /// set their own).
+    grace: Duration,
+}
+
+/// How long the build task of a representation may sit in the blocking
+/// pool's queue before a request that arrives builds the representation
+/// itself, on its async worker.
+///
+/// A task normally starts within a fraction of a millisecond (a pool thread
+/// is idle, or is spawned for it), and the requests that arrive meanwhile
+/// wait for it without blocking their worker. A task still queued after this
+/// long means the pool is saturated — every thread held by blocked work —
+/// and waiting for it would stall the route for as long as that lasts: the
+/// request builds in place instead, as every request did before the build
+/// moved to the pool, and releases the ones that wait.
+const QUEUE_GRACE: Duration = Duration::from_millis(50);
+
+/// The first build of one representation of a document.
+struct Build {
+    stage: Stage,
+    /// The requests waiting for the build ([`Built`]), woken when it ends.
+    waiters: Vec<Waker>,
+}
+
+impl Build {
+    const NEW: Self = Self {
+        stage: Stage::Idle,
+        waiters: Vec::new(),
+    };
+}
+
+/// How far the first build of a representation got.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// No request selected the representation yet.
+    Idle,
+    /// Its blocking-pool task was started at this instant and has not run.
+    Queued(Instant),
+    /// Somebody is building it: the task, or a request in place.
+    Running,
+    /// Built — or given up (the build panicked, the task was dropped by a
+    /// runtime shutting down): there is nothing to wait for either way, and
+    /// [`CachedDocument::respond`] builds what is missing in place.
+    Done,
+}
+
+/// Ends a build when dropped — by return, by unwind, or with the closure of a
+/// task that never ran: the stage is [`Stage::Done`] and every waiter is
+/// woken.
+struct Release {
+    document: &'static CachedDocument,
+    gzipped: bool,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut build = self.document.build(self.gzipped);
+            build.stage = Stage::Done;
+            std::mem::take(&mut build.waiters)
+        };
+        // Woken outside the lock: a waker may run arbitrary code.
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+}
+
+/// Completes when the first build of a representation has ended (see
+/// [`CachedDocument::prepare`]).
+struct Built {
+    document: &'static CachedDocument,
+    gzipped: bool,
+}
+
+impl Future for Built {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.document.slot(self.gzipped).get().is_some() {
+            return Poll::Ready(());
+        }
+        // `Release` sets the stage and takes the wakers under this lock: a
+        // waiter either sees the build over or is in the list it wakes.
+        let mut build = self.document.build(self.gzipped);
+        if matches!(build.stage, Stage::Done) {
+            return Poll::Ready(());
+        }
+        if !build
+            .waiters
+            .iter()
+            .any(|waiter| waiter.will_wake(cx.waker()))
+        {
+            build.waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
 }
 
 /// Where the gzip representation of a document comes from.
@@ -116,8 +215,17 @@ impl CachedDocument {
         Self {
             identity: OnceLock::new(),
             gzip: OnceLock::new(),
-            build_started: [AtomicBool::new(false), AtomicBool::new(false)],
+            builds: [Mutex::new(Build::NEW), Mutex::new(Build::NEW)],
+            grace: QUEUE_GRACE,
         }
+    }
+
+    /// [`Self::new`] with its own grace for a queued build task.
+    #[cfg(test)]
+    const fn with_grace(grace: Duration) -> Self {
+        let mut document = Self::new();
+        document.grace = grace;
+        document
     }
 
     /// The response to `request`: `200` with the representation its
@@ -176,15 +284,26 @@ impl CachedDocument {
     /// panicked, or the runtime is shutting down), nothing is built here and
     /// [`Self::respond`] builds the representation in place as before.
     ///
-    /// Only the FIRST request for a representation starts a build task and
-    /// waits for it. Requests that arrive while it is queued or running skip
-    /// it: their [`Self::respond`] waits for the build in progress, or runs
-    /// it in place when the task has not started yet. So a burst of first
-    /// requests costs one blocking-pool thread, not one per request, and
-    /// while the blocking pool is saturated (every thread held by blocked
-    /// work, the build task queued behind it) only that first request waits
-    /// for the pool — the next one builds the document on its worker, as
-    /// every request did before the build moved to the pool.
+    /// Only the FIRST request for a representation starts a build task.
+    /// Requests that arrive while it runs wait for the same build, here, and
+    /// not in their [`Self::respond`]: that one would block the async worker
+    /// on the document's `OnceLock` for the rest of the build — every worker
+    /// of the runtime, when a burst of first requests meets a large spec
+    /// (measured: 64 first requests, 2 workers, a 4 MiB merged spec — both
+    /// workers stood still for the whole build). So a burst costs one
+    /// blocking-pool thread and no worker.
+    ///
+    /// While the blocking pool is saturated (every thread held by blocked
+    /// work) the task waits in the pool's queue. The first request waits for
+    /// it, and so do the ones that arrive within [`QUEUE_GRACE`] of it, the
+    /// time a task normally needs to start; a request that finds the task
+    /// still queued after that builds the document on its worker (as every
+    /// request did before the build moved to the pool) and releases the
+    /// waiting ones, so a saturated pool does not stall the route.
+    ///
+    /// A completed `prepare` is to be followed by [`Self::respond`] without
+    /// an await in between (the generated route does that): the request that
+    /// took over a queued build has to run it.
     ///
     /// The returned future does not borrow `request` (a `&Request` is not
     /// `Send`: the body is not `Sync`), so a handler awaiting it stays `Send`.
@@ -194,22 +313,46 @@ impl CachedDocument {
         build: fn() -> Cow<'static, str>,
         compressed: Gzip,
     ) -> impl Future<Output = ()> + Send + use<> {
-        let building = self.start_build(request.headers(), build, compressed);
+        let waiting = self.start_build(request.headers(), build, compressed);
         async move {
-            if let Some(building) = building {
-                let _ = building.await;
+            if let Some(waiting) = waiting {
+                waiting.await;
             }
         }
     }
 
-    /// The blocking-pool task building the representation `headers` select,
-    /// when [`Self::prepare`] has one to wait for.
+    /// The representation's slot.
+    const fn slot(&self, gzipped: bool) -> &OnceLock<Variant> {
+        if gzipped { &self.gzip } else { &self.identity }
+    }
+
+    /// The representation's first build (never held across user code, so a
+    /// poisoned lock still guards consistent data).
+    fn build(&self, gzipped: bool) -> MutexGuard<'_, Build> {
+        self.builds[usize::from(gzipped)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks the representation as being built by the caller, until the
+    /// returned guard is dropped.
+    fn begin(&'static self, gzipped: bool) -> Release {
+        self.build(gzipped).stage = Stage::Running;
+        Release {
+            document: self,
+            gzipped,
+        }
+    }
+
+    /// The build of the representation `headers` select, when
+    /// [`Self::prepare`] has one to wait for; the first call starts its
+    /// blocking-pool task.
     fn start_build(
         &'static self,
         headers: &HeaderMap,
         build: fn() -> Cow<'static, str>,
         compressed: Gzip,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    ) -> Option<Built> {
         // A compile-time member is served from static data: nothing to build.
         if matches!(compressed, Gzip::Static(bytes) if !bytes.is_empty()) {
             return None;
@@ -225,19 +368,41 @@ impl CachedDocument {
         if !gzipped && matches!(compressed, Gzip::Static(_)) {
             return None;
         }
-        let slot = if gzipped { &self.gzip } else { &self.identity };
-        if slot.get().is_some() {
+        if self.slot(gzipped).get().is_some() {
             return None;
         }
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        // One build task per representation (see `prepare`). Never reset: a
-        // task that was cancelled or panicked leaves the build to `respond`.
-        if self.build_started[usize::from(gzipped)].swap(true, Ordering::Relaxed) {
-            return None;
+        let mut progress = self.build(gzipped);
+        match progress.stage {
+            // One build task per representation (see `prepare`). The stage
+            // never returns here: a task that was dropped or panicked leaves
+            // the build to `respond`.
+            Stage::Idle => {
+                let runtime = tokio::runtime::Handle::try_current().ok()?;
+                progress.stage = Stage::Queued(Instant::now());
+                // Not held while spawning: a runtime that is shutting down
+                // drops the closure, and with it the guard, at once.
+                drop(progress);
+                let release = Release {
+                    document: self,
+                    gzipped,
+                };
+                drop(runtime.spawn_blocking(move || {
+                    let _release = release;
+                    self.variant(gzipped, build, compressed);
+                }));
+            }
+            // The pool did not get to the task: this request builds in place.
+            Stage::Queued(since) if since.elapsed() >= self.grace => {
+                progress.stage = Stage::Running;
+                return None;
+            }
+            Stage::Queued(_) | Stage::Running => {}
+            Stage::Done => return None,
         }
-        Some(runtime.spawn_blocking(move || {
-            self.variant(gzipped, build, compressed);
-        }))
+        Some(Built {
+            document: self,
+            gzipped,
+        })
     }
 
     /// The gzip (`gzipped`) or identity representation, built on first use.
@@ -255,6 +420,13 @@ impl CachedDocument {
     }
 
     fn identity_variant(&'static self, build: fn() -> Cow<'static, str>) -> &'static Variant {
+        if let Some(variant) = self.identity.get() {
+            return variant;
+        }
+        // Built here unless another thread is at it (then this waits for it):
+        // either way the requests waiting in `prepare` are released when
+        // this returns or unwinds.
+        let _building = self.begin(false);
         self.identity.get_or_init(|| {
             let body = match build() {
                 Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
@@ -269,6 +441,10 @@ impl CachedDocument {
         build: fn() -> Cow<'static, str>,
         compressed: Gzip,
     ) -> &'static Variant {
+        if let Some(variant) = self.gzip.get() {
+            return variant;
+        }
+        let _building = self.begin(true);
         self.gzip.get_or_init(|| {
             let body = match compressed {
                 Gzip::Static(bytes) if !bytes.is_empty() => Cow::Borrowed(bytes),
