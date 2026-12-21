@@ -486,13 +486,26 @@ pub fn pull_buffer_len(header_wire: &[u8], chunk: usize) -> usize {
 /// It only SIZES the pull array: a wrong or missing answer costs extra
 /// `InputStream.read` round trips (too small) or retained bytes (too large),
 /// never correctness — every read is bounded by the actual array length.  So
-/// a full JSON parse (done again by the dispatch itself) is not worth it.
+/// a full JSON parse (done again by the dispatch itself, inside
+/// `vespera_inprocess`, which does not hand the parsed header back) is not
+/// worth it.
+///
+/// The scan runs once per bidirectional dispatch over the whole header, so it
+/// is vectorised: `memchr::memmem` finds each `":"` (the only case-free part
+/// of the key: one candidate per string-valued member, i.e. per header), and
+/// only the 15 bytes before a candidate are compared case-insensitively with
+/// the name.  The previous `windows(18)` scan compared a window at every byte
+/// offset (see the `content_length_scan_micro_bench` numbers).
 pub fn declared_content_length(header_wire: &[u8]) -> Option<u64> {
-    const KEY: &[u8] = b"\"content-length\":\"";
-    let pos = header_wire
-        .windows(KEY.len())
-        .position(|window| window.eq_ignore_ascii_case(KEY))?;
-    let digits = &header_wire[pos + KEY.len()..];
+    const NAME: &[u8] = b"\"content-length";
+    const SEPARATOR: &[u8] = b"\":\"";
+    static SEPARATORS: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(SEPARATOR));
+    let pos = SEPARATORS.find_iter(header_wire).find(|&pos| {
+        pos.checked_sub(NAME.len())
+            .is_some_and(|start| header_wire[start..pos].eq_ignore_ascii_case(NAME))
+    })?;
+    let digits = &header_wire[pos + SEPARATOR.len()..];
     let end = digits.iter().position(|b| !b.is_ascii_digit())?;
     if end == 0 || digits[end] != b'"' {
         return None;
@@ -596,6 +609,111 @@ mod tests {
         let json = r#"{"headers":{"content-length":"1000000"}}"#;
         assert_eq!(pull_buffer_len(&wire(json), 4096), 4096);
         assert_eq!(pull_buffer_len(&wire(r#"{"headers":{}}"#), 4096), 4096);
+    }
+
+    /// The scan this module used before `memchr::memmem`: the oracle of the
+    /// differential test and the baseline of the micro-bench below.
+    fn declared_content_length_scalar(header_wire: &[u8]) -> Option<u64> {
+        const KEY: &[u8] = b"\"content-length\":\"";
+        let pos = header_wire
+            .windows(KEY.len())
+            .position(|window| window.eq_ignore_ascii_case(KEY))?;
+        let digits = &header_wire[pos + KEY.len()..];
+        let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+        if end == 0 || digits[end] != b'"' {
+            return None;
+        }
+        std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+    }
+
+    /// A request wire header of about `target` bytes in the Java codec's
+    /// shape, with `content-length` as its LAST header (the worst case: the
+    /// whole header is scanned) when `declared` is set.
+    fn sized_header(target: usize, declared: Option<u64>) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let mut json = String::from(r#"{"v":1,"method":"POST","path":"/upload","headers":{"#);
+        let mut n = 0;
+        while json.len() + 48 < target {
+            let _ = write!(json, r#""x-forwarded-header-{n}":"value-{n}-abcdefghij","#);
+            n += 1;
+        }
+        json.push_str(r#""content-type":"application/octet-stream""#);
+        if let Some(len) = declared {
+            let _ = write!(json, r#","content-length":"{len}""#);
+        }
+        json.push_str("}}");
+        wire(&json)
+    }
+
+    /// The vectorised scan answers exactly what the scalar one did.
+    #[rstest]
+    #[case::java_codec(r#"{"headers":{"a":"b","content-length":"65536"}}"#)]
+    #[case::mixed_case(r#"{"headers":{"Content-LENGTH":"12"}}"#)]
+    #[case::absent(r#"{"v":1,"method":"POST","path":"/e","headers":{}}"#)]
+    #[case::empty_value(r#"{"headers":{"content-length":""}}"#)]
+    #[case::not_a_number(r#"{"headers":{"content-length":"12x"}}"#)]
+    #[case::truncated(r#"{"headers":{"content-length":"12"#)]
+    #[case::first_wins(r#"{"headers":{"content-length":"x","Content-Length":"7"}}"#)]
+    #[case::name_suffix_only(r#"{"headers":{"x-content-length":"9"}}"#)]
+    #[case::name_at_the_start(r#""content-length":"3""#)]
+    #[case::separator_at_the_start(r#"":"3""#)]
+    #[case::escaped_in_a_value(r#"{"headers":{"a":"\"content-length\":\"5\""}}"#)]
+    #[case::empty("")]
+    fn the_scan_matches_the_scalar_scan(#[case] json: &str) {
+        let wire = wire(json);
+        assert_eq!(
+            declared_content_length(&wire),
+            declared_content_length_scalar(&wire)
+        );
+        // Without the length prefix too (a candidate at offset 0).
+        assert_eq!(
+            declared_content_length(json.as_bytes()),
+            declared_content_length_scalar(json.as_bytes())
+        );
+    }
+
+    #[rstest]
+    #[case::small(256)]
+    #[case::typical(2 * 1024)]
+    #[case::large(8 * 1024)]
+    fn the_scan_matches_on_sized_headers(#[case] target: usize) {
+        for declared in [None, Some(0), Some(65_536), Some(u64::MAX)] {
+            let header = sized_header(target, declared);
+            assert_eq!(declared_content_length(&header), declared);
+            assert_eq!(declared_content_length_scalar(&header), declared);
+        }
+    }
+
+    /// Micro-bench of the per-dispatch header scan (not a test: timings).
+    /// `cargo test -p vespera_jni --release --lib content_length_scan_micro_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-benchmark: run explicitly with --release --ignored --nocapture"]
+    fn content_length_scan_micro_bench() {
+        fn time(scan: fn(&[u8]) -> Option<u64>, header: &[u8]) -> f64 {
+            const ITERS: u32 = 200_000;
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let started = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    std::hint::black_box(scan(std::hint::black_box(header)));
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e9 / f64::from(ITERS));
+            }
+            best
+        }
+        for target in [256, 2 * 1024, 8 * 1024] {
+            for declared in [Some(65_536), None] {
+                let header = sized_header(target, declared);
+                println!(
+                    "header {:>5} B, content-length {:<7}: scalar {:>8.1} ns, memmem {:>7.1} ns",
+                    header.len(),
+                    if declared.is_some() { "last" } else { "absent" },
+                    time(declared_content_length_scalar, &header),
+                    time(declared_content_length, &header),
+                );
+            }
+        }
     }
 
     /// Only arrays up to 64 KiB stay GC roots between dispatches; anything

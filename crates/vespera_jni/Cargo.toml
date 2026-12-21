@@ -24,6 +24,10 @@ tokio = { version = "1.55", features = ["rt-multi-thread", "time"] }
 # dependency tree via axum/tower, so this adds no new crate to the
 # build — only `std` is needed for the `catch_unwind` combinator.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Vectorised substring search for the per-dispatch `content-length` scan of
+# the request wire header (`jni_impl_streaming_buffer.rs`).  Already in the
+# dependency tree (tokio / axum / regex), so no new crate is built.
+memchr = "2.7"
 # Optional high-performance global allocator for the final cdylib.
 # Opt-in because #[global_allocator] is process-wide and must be the
 # embedding crate's decision.

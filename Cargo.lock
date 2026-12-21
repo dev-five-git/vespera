@@ -3598,6 +3598,7 @@ dependencies = [
  "axum",
  "futures-util",
  "jni",
+ "memchr",
  "mimalloc",
  "rstest",
  "tokio",
