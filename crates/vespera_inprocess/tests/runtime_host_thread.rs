@@ -3,7 +3,8 @@
 //! thread already inside a Tokio context does not, a dispatch nested in a
 //! drive runs on Tokio's own `block_on`, the driver polls without a
 //! cooperative budget, and a streamed upload past the inline budget takes
-//! the spinning wait.  The last test shuts the runtime down from an entered,
+//! the spinning wait, and a future may hold another runtime's `EnterGuard`
+//! across its awaits.  The last test shuts the runtime down from an entered,
 //! idle host thread, which must still drain synchronously.
 //!
 //! One sequential scenario (the runtime is process-global and the last step
@@ -24,7 +25,9 @@ use axum::Router;
 use axum::routing::post;
 use bytes::Bytes;
 use tokio::runtime::Handle;
-use vespera_inprocess::runtime::{block_on_shared_runtime, runtime, shutdown_runtime};
+use vespera_inprocess::runtime::{
+    FOREIGN_CONTEXT_PATIENCE, block_on_shared_runtime, runtime, shutdown_runtime,
+};
 use vespera_inprocess::{RequestChunk, dispatch_bidirectional_streaming, register_app_named};
 
 /// Run `body` on a fresh thread (its per-thread state starts clean).
@@ -41,6 +44,7 @@ fn host_thread_scenario() {
     an_upload_past_the_inline_budget_is_driven_to_completion();
     the_poll_first_entry_enters_a_fresh_thread_once();
     the_poll_first_entry_guards_a_thread_inside_another_context();
+    a_foreign_guard_held_across_an_await_in_a_drive();
     an_entered_idle_host_thread_shuts_down_synchronously();
 }
 
@@ -261,6 +265,85 @@ fn an_upload_past_the_inline_budget_is_driven_to_completion() {
                 "the default budget pulls three times on the host thread"
             );
         }
+    });
+}
+
+/// A future driven on a host thread takes ANOTHER runtime's `EnterGuard`
+/// and holds it across an await (a handler cannot — the guard is not `Send`
+/// — but a future handed to the driver can).  The waits of the drive then
+/// find that runtime as the thread's context, for longer than the patience:
+/// what the future creates under the guard belongs to the guard's runtime
+/// and completes when that runtime is driven elsewhere, a guard of a runtime
+/// nobody drives does not get a wait on the shared runtime refused, and the
+/// shared context is back when the guard goes — dropped by the future, with
+/// the future, or by an unwind through the drive.
+fn a_foreign_guard_held_across_an_await_in_a_drive() {
+    fn current_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+    on_fresh_thread(|| {
+        assert_eq!(block_on_shared_runtime(async { 1 }), Some(1));
+        let shared = Handle::current().id();
+
+        let driven = current_thread();
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| driven.block_on(stop_rx).unwrap());
+            for foreign in [&driven, &multi] {
+                let seen = block_on_shared_runtime(async {
+                    let before = Handle::current().id();
+                    let guard = foreign.enter();
+                    // This timer is the guard's runtime's.
+                    tokio::time::sleep(FOREIGN_CONTEXT_PATIENCE * 2).await;
+                    let during = Handle::current().id();
+                    drop(guard);
+                    // …and this one the shared runtime's again.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    (before, during, Handle::current().id())
+                });
+                assert_eq!(seen, Some((shared, foreign.handle().id(), shared)));
+                assert_eq!(Handle::current().id(), shared);
+            }
+            stop_tx.send(()).unwrap();
+        });
+
+        // A current-thread runtime nobody drives, entered across a wait on a
+        // task of the shared runtime that outlasts the patience: the guard
+        // blocks nothing, so the dispatch is not refused.  The guard is
+        // dropped with the future here.
+        let idle = current_thread();
+        let joined = block_on_shared_runtime(async {
+            let task = tokio::spawn(async {
+                tokio::time::sleep(FOREIGN_CONTEXT_PATIENCE * 2).await;
+                5
+            });
+            let _guard = idle.enter();
+            task.await.unwrap()
+        });
+        assert_eq!(joined, Some(5));
+        assert_eq!(Handle::current().id(), shared);
+
+        // A panic of the future while it holds the guard unwinds through the
+        // drive: the guard goes with the future, the thread is an entered
+        // host thread again.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_shared_runtime(async {
+                let _guard = idle.enter();
+                tokio::task::yield_now().await;
+                panic!("the future panics under a foreign guard");
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(Handle::current().id(), shared);
+        assert_eq!(block_on_shared_runtime(async { 6 }), Some(6));
     });
 }
 

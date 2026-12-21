@@ -265,3 +265,56 @@ async fn random_cuts_around_the_byte_budget_are_byte_exact() {
         }
     }
 }
+
+#[derive(Multipart)]
+struct Form {
+    note: String,
+    tag: String,
+}
+
+async fn form(TypedMultipart(form): TypedMultipart<Form>) -> String {
+    format!("{}|{}", form.note, form.tag)
+}
+
+/// A fully buffered body (every in-process request, any upload the server
+/// had read whole) is parsed without a single `Pending`: the request is
+/// answered by ONE poll.  The guard against multer's first-boundary race
+/// withholds the end of the body for one poll of the BODY, which must never
+/// become a `Pending` of the handler: that would cost every such request a
+/// trip through the executor, and turn a poll-first dispatch (answered inline
+/// when its first poll is ready) into a spawned one.
+#[test]
+fn a_buffered_form_is_answered_by_one_poll() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nworld\r\n\
+         --{BOUNDARY}--\r\n"
+    );
+    let request = Request::post("/form")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .expect("request");
+    let app = Router::new().route("/form", post(form));
+    let mut answered = std::pin::pin!(async {
+        let response = app.oneshot(request).await.expect("infallible");
+        let status = response.status();
+        let answer = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8(answer.to_vec()).expect("utf-8"))
+    });
+    let polled = answered
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert_eq!(
+        polled,
+        Poll::Ready((StatusCode::OK, "hello|world".to_owned())),
+        "one poll answers a buffered form"
+    );
+}

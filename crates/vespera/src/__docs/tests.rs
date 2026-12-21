@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use rstest::rstest;
 use vespera_core::gzip::crc32;
 
@@ -248,6 +250,11 @@ fn prepare_leaves_the_other_documents_to_respond() {
     static COMPILE_TIME: CachedDocument = CachedDocument::new();
     static NO_RUNTIME: CachedDocument = CachedDocument::new();
     static PANICKING: CachedDocument = CachedDocument::new();
+    static PANICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn panicking() -> Cow<'static, str> {
+        PANICS.fetch_add(1, Ordering::SeqCst);
+        panic!("build failed")
+    }
     let request = gzip_request();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -261,8 +268,19 @@ fn prepare_leaves_the_other_documents_to_respond() {
     assert_eq!(prepared, Some(()));
     assert!(NO_RUNTIME.gzip.get().is_none());
 
-    runtime.block_on(PANICKING.prepare(&request, || panic!("build failed"), Gzip::Lazy(gzip)));
+    // Called inside the runtime's context, like a handler: the task is
+    // started, panics on the pool, and releases the request.
+    let _context = runtime.enter();
+    runtime.block_on(PANICKING.prepare(&request, panicking, Gzip::Lazy(gzip)));
     assert!(PANICKING.gzip.get().is_none() && PANICKING.identity.get().is_none());
+    assert_eq!(PANICS.load(Ordering::SeqCst), 1, "the task ran the build");
+    // The build was given up, not forgotten: no second task, nothing to wait
+    // for, for either representation the panicking build touched.
+    for retry in [&request, &Request::new(Body::empty())] {
+        let again = PANICKING.prepare(retry, panicking, Gzip::Lazy(gzip));
+        assert_eq!(again.now_or_never(), Some(()));
+    }
+    assert_eq!(PANICS.load(Ordering::SeqCst), 1);
 }
 
 /// A served document whose compile-time gzip slot is empty is compressed at
@@ -307,14 +325,15 @@ fn one_blocking_thread() -> tokio::runtime::Runtime {
 }
 
 /// A burst of first requests starts ONE build task. With the blocking pool
-/// saturated that task waits in the pool's queue; the first request waits for
-/// it, every later one builds the document in place (as all did before the
-/// build moved to the pool) and is not stalled. Once the pool frees up the
-/// queued task finds the document built and the first request completes.
+/// saturated that task waits in the pool's queue, and so does the first
+/// request; a request that finds the task still queued after the grace (zero
+/// here) builds the document in place (as all did before the build moved to
+/// the pool), which releases the first one too. Once the pool frees up the
+/// queued task finds the document built.
 #[test]
-fn a_saturated_blocking_pool_stalls_only_the_first_request() {
+fn a_saturated_blocking_pool_does_not_stall_the_route() {
     use futures_util::FutureExt;
-    static DOCUMENT: CachedDocument = CachedDocument::new();
+    static DOCUMENT: CachedDocument = CachedDocument::with_grace(Duration::ZERO);
     static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     fn build() -> Cow<'static, str> {
         BUILDS.fetch_add(1, Ordering::SeqCst);
@@ -331,14 +350,24 @@ fn a_saturated_blocking_pool_stalls_only_the_first_request() {
         None,
         "queued behind the holder"
     );
-    // Later requests start no second task and do not wait for the pool.
-    for _ in 0..3 {
+    // The next request starts no second task and does not wait for the
+    // pool: it takes the build over…
+    let later = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
+    assert_eq!(later.now_or_never(), Some(()));
+    assert!(DOCUMENT.gzip.get().is_none(), "nothing was built yet");
+    // …and one that arrives before it got to its `respond` waits for it,
+    // not for the pool.
+    let mut behind = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    assert_eq!((&mut behind).now_or_never(), None, "the build was taken");
+    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    // The in-place build released both, with the pool still saturated.
+    assert_eq!((&mut behind).now_or_never(), Some(()));
+    assert_eq!((&mut first).now_or_never(), Some(()), "released");
+    for _ in 0..2 {
         let later = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
         assert_eq!(later.now_or_never(), Some(()));
     }
-    assert!(DOCUMENT.gzip.get().is_none(), "nothing was built yet");
-    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
-    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
     // The identity representation has a build task of its own.
     let plain = Request::new(Body::empty());
     let mut identity = Box::pin(DOCUMENT.prepare(&plain, build, Gzip::Lazy(gzip)));
@@ -351,9 +380,123 @@ fn a_saturated_blocking_pool_stalls_only_the_first_request() {
     release.send(()).unwrap();
     runtime.block_on(async {
         holder.await.unwrap();
-        first.await;
+        // The pool has one thread and runs its queue in order: this task
+        // ends after the (now idle) build task did.
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
     });
     assert_eq!(BUILDS.load(Ordering::SeqCst), 1, "built once, in place");
+}
+
+/// Counts the wake-ups it receives.
+#[derive(Default)]
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Requests that arrive while the first build of a representation runs wait
+/// for it in `prepare` — woken once, when it ends — instead of blocking their
+/// async worker in `respond` on the document's `OnceLock` for the rest of the
+/// build (a burst of first requests used to stop every worker for that long).
+#[test]
+fn requests_behind_a_running_build_wait_without_blocking_a_worker() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::task::{Context, Poll};
+
+    use futures_util::FutureExt;
+    static DOCUMENT: CachedDocument = CachedDocument::new();
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Tells the test that the build runs, then waits to be let go.
+    static GATE: std::sync::Mutex<Option<(Sender<()>, Receiver<()>)>> = std::sync::Mutex::new(None);
+    fn build() -> Cow<'static, str> {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        let (started, held) = GATE.lock().unwrap().take().expect("built once");
+        started.send(()).unwrap();
+        held.recv().unwrap();
+        "hello".into()
+    }
+    let (started, running) = channel();
+    let (let_go, held) = channel();
+    *GATE.lock().unwrap() = Some((started, held));
+
+    let runtime = one_blocking_thread();
+    let request = gzip_request();
+    let _context = runtime.enter();
+    let mut first = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    assert_eq!((&mut first).now_or_never(), None);
+    running.recv().unwrap();
+
+    // The build is running on the pool: later requests wait for it, for
+    // either representation (the gzip build builds the identity one too).
+    let counted = std::sync::Arc::new(Wakes::default());
+    let waker: std::task::Waker = std::sync::Arc::clone(&counted).into();
+    let mut cx = Context::from_waker(&waker);
+    let plain = Request::new(Body::empty());
+    let mut waiting = [
+        Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip))),
+        Box::pin(DOCUMENT.prepare(&plain, build, Gzip::Lazy(gzip))),
+    ];
+    for _ in 0..2 {
+        // Polled twice: one waker is kept per waiter.
+        for later in &mut waiting {
+            assert_eq!(later.as_mut().poll(&mut cx), Poll::Pending);
+        }
+    }
+    assert_eq!(counted.0.load(Ordering::SeqCst), 0);
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1, "no second build");
+
+    let_go.send(()).unwrap();
+    runtime.block_on(async {
+        first.await;
+        // The pool has one thread and runs its queue in order: this task
+        // ends after the build task did, wake-ups included.
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+    });
+    // The identity build ended first (inside the gzip one) and woke the
+    // waker registered for it; the gzip build woke the same waker again.
+    assert_eq!(counted.0.load(Ordering::SeqCst), 2, "one wake-up per build");
+    for later in &mut waiting {
+        assert_eq!(later.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+}
+
+/// A request that arrives right behind the first one — the build task was
+/// started and has not run yet — waits for the task instead of building in
+/// place: on a pool that is not saturated the task starts at once, and a
+/// burst of first requests must not put the build on a worker.
+#[test]
+fn a_request_right_behind_the_first_waits_for_the_queued_task() {
+    use futures_util::FutureExt;
+    static DOCUMENT: CachedDocument = CachedDocument::with_grace(Duration::MAX);
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn build() -> Cow<'static, str> {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        "hello".into()
+    }
+    let runtime = one_blocking_thread();
+    let (release, holder) = hold_the_blocking_pool(&runtime);
+    let request = gzip_request();
+    let _context = runtime.enter();
+    let mut first = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    let mut second = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    assert_eq!((&mut first).now_or_never(), None);
+    assert_eq!((&mut second).now_or_never(), None, "within the grace");
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 0);
+
+    release.send(()).unwrap();
+    runtime.block_on(async {
+        holder.await.unwrap();
+        first.await;
+        second.await;
+    });
+    assert!(DOCUMENT.gzip.get().is_some(), "built by the task");
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
 }
 
 /// A build task still queued when the runtime shuts down releases the
@@ -379,4 +522,57 @@ fn a_build_queued_at_shutdown_still_releases_the_request() {
     one_blocking_thread().block_on(queued);
     let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
     assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+}
+
+/// The first request is cancelled (its client went away) while its build
+/// task is still queued: the task is not cancelled with it, so the document
+/// is built as soon as the pool frees up — and whichever comes first, that
+/// task or a later request's `respond`, the document is built once and no
+/// later `prepare` waits for anything.
+#[test]
+fn a_cancelled_first_request_does_not_leave_the_document_unbuilt() {
+    use futures_util::FutureExt;
+    static DOCUMENT: CachedDocument = CachedDocument::with_grace(Duration::ZERO);
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn build() -> Cow<'static, str> {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        "hello".into()
+    }
+    let runtime = one_blocking_thread();
+    let (release, holder) = hold_the_blocking_pool(&runtime);
+    let request = gzip_request();
+    let _context = runtime.enter();
+
+    let mut first = Box::pin(DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip)));
+    assert_eq!((&mut first).now_or_never(), None, "queued");
+    drop(first);
+    // A request right behind the cancelled one is not stalled either.
+    let later = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
+    assert_eq!(later.now_or_never(), Some(()));
+    assert!(DOCUMENT.gzip.get().is_none(), "nothing was built yet");
+
+    // The pool frees up: the queued task runs although nobody awaits it.
+    release.send(()).unwrap();
+    runtime.block_on(async {
+        holder.await.unwrap();
+        // The pool has one thread and runs its queue in order: this task
+        // ends after the build task did.
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+    });
+    assert!(DOCUMENT.gzip.get().is_some(), "built by the orphaned task");
+    let ready = DOCUMENT.prepare(&request, build, Gzip::Lazy(gzip));
+    assert_eq!(ready.now_or_never(), Some(()));
+    let response = DOCUMENT.respond(&request, "text/plain", build, Gzip::Lazy(gzip));
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+}
+
+/// The grace of a document is the default one unless a test sets its own
+/// (`with_grace` is otherwise only evaluated at compile time, in statics).
+#[test]
+fn a_document_waits_the_default_grace_for_a_queued_task() {
+    assert_eq!(CachedDocument::default().grace, QUEUE_GRACE);
+    let patient = CachedDocument::with_grace(Duration::MAX);
+    assert_eq!(patient.grace, Duration::MAX);
+    assert!(patient.identity.get().is_none() && patient.gzip.get().is_none());
 }

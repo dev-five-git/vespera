@@ -101,6 +101,14 @@ final class ServletProxyFakes {
                 return VesperaDirectBufferPool.dispatchDirectPooledForBench(
                         state, app, method, path, query, headers, body, retry, fake);
             }
+
+            @Override
+            public ByteBuffer dispatch(BridgeThreadState state, String app, String method, String path,
+                    String query, VesperaBridge.HeaderSource headers, VesperaDirectBufferPool.PooledBody body,
+                    boolean retry, boolean virtual) {
+                return VesperaDirectBufferPool.dispatchDirectPooledForBench(
+                        state, app, method, path, query, headers, body, retry, fake);
+            }
         });
     }
 

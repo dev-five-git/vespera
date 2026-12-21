@@ -101,7 +101,7 @@ class VesperaProxyControllerCoverageTest {
         // of what the body holds, never a 413 (readBody refuses anything above the
         // frame bound before this read, so the array always fits).
         long declared = 64L * 1024 * 1024 + 1;
-        assertEquals(10, VesperaProxyController.readBufferedBody(
+        assertEquals(10, ProxyRequestBody.readBufferedBody(
                 new java.io.ByteArrayInputStream(new byte[10]), declared, 0).length);
     }
 
@@ -124,7 +124,7 @@ class VesperaProxyControllerCoverageTest {
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(request, 0));
+                () -> ProxyRequestBody.readBody(request, 0));
 
         assertEquals(413, exception.getStatusCode().value());
         assertFalse(read.get());
@@ -155,7 +155,7 @@ class VesperaProxyControllerCoverageTest {
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(request, 0));
+                () -> ProxyRequestBody.readBody(request, 0));
 
         assertEquals(413, exception.getStatusCode().value());
         assertFalse(read.get());
@@ -203,7 +203,7 @@ class VesperaProxyControllerCoverageTest {
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(request, 0));
+                () -> ProxyRequestBody.readBody(request, 0));
 
         assertEquals(400, exception.getStatusCode().value());
         assertEquals("request body ended after 9 of the declared " + declared + " bytes",
@@ -216,13 +216,13 @@ class VesperaProxyControllerCoverageTest {
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.rejectAboveDefaultBufferedLimit(defaultLimit + 1));
+                () -> ProxyRequestBody.rejectAboveDefaultBufferedLimit(defaultLimit + 1));
 
         assertEquals(413, exception.getStatusCode().value());
         assertEquals("buffered request body of unknown length exceeds the built-in "
                 + defaultLimit + "-byte bound (vespera.bridge.max-buffered-request-bytes=0; more than "
                 + defaultLimit + " bytes, length not declared)", exception.getReason());
-        VesperaProxyController.rejectAboveDefaultBufferedLimit(defaultLimit);
+        ProxyRequestBody.rejectAboveDefaultBufferedLimit(defaultLimit);
     }
 
     @Test
@@ -231,7 +231,7 @@ class VesperaProxyControllerCoverageTest {
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(request, 0));
+                () -> ProxyRequestBody.readBody(request, 0));
 
         assertEquals(413, exception.getStatusCode().value());
         assertTrue(exception.getReason().contains("2147483640"));
@@ -243,7 +243,7 @@ class VesperaProxyControllerCoverageTest {
                 -1, "unknown".getBytes(StandardCharsets.UTF_8));
         assertArrayEquals(
                 "unknown".getBytes(StandardCharsets.UTF_8),
-                VesperaProxyController.readBody(unknown, 0));
+                ProxyRequestBody.readBody(unknown, 0));
 
     }
 
@@ -254,7 +254,7 @@ class VesperaProxyControllerCoverageTest {
         // complete request with a rewritten Content-Length.
         MockHttpServletRequest truncated = requestReportingLength(1000L, new byte[9]);
         ResponseStatusException failure = assertThrows(ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(truncated, 0));
+                () -> ProxyRequestBody.readBody(truncated, 0));
         assertEquals(org.springframework.http.HttpStatus.BAD_REQUEST, failure.getStatusCode());
         assertTrue(failure.getReason().contains("9 of the declared 1000"), failure.getReason());
 
@@ -262,20 +262,20 @@ class VesperaProxyControllerCoverageTest {
                 "short-eof".getBytes(StandardCharsets.UTF_8));
         assertEquals(org.springframework.http.HttpStatus.BAD_REQUEST,
                 assertThrows(ResponseStatusException.class,
-                        () -> VesperaProxyController.readBody(truncatedLarge, 0)).getStatusCode());
+                        () -> ProxyRequestBody.readBody(truncatedLarge, 0)).getStatusCode());
     }
 
     @Test
     void tryWithResourcePreservesCloseAndSuppressedReadFailures() {
         IOException closeOnly = assertThrows(
                 IOException.class,
-                () -> VesperaProxyController.readBody(
+                () -> ProxyRequestBody.readBody(
                         requestWithStream(new FailingServletInputStream(false)), 0));
         assertEquals("close failure", closeOnly.getMessage());
 
         IOException readAndClose = assertThrows(
                 IOException.class,
-                () -> VesperaProxyController.readBody(
+                () -> ProxyRequestBody.readBody(
                         requestWithStream(new FailingServletInputStream(true)), 0));
         assertEquals("read failure", readAndClose.getMessage());
         assertEquals(1, readAndClose.getSuppressed().length);
@@ -283,7 +283,7 @@ class VesperaProxyControllerCoverageTest {
 
         // Only the type is asserted: helpful NPE messages can be switched off.
         assertThrows(NullPointerException.class,
-                () -> VesperaProxyController.readBody(requestWithStream(null), 0));
+                () -> ProxyRequestBody.readBody(requestWithStream(null), 0));
     }
 
     @Test
@@ -470,16 +470,16 @@ class VesperaProxyControllerCoverageTest {
         // CL 0 + Transfer-Encoding (not provably bodyless): the cap still applies.
         org.springframework.web.server.ResponseStatusException tooLarge = org.junit.jupiter.api.Assertions.assertThrows(
                 org.springframework.web.server.ResponseStatusException.class,
-                () -> VesperaProxyController.readBufferedBody(
+                () -> ProxyRequestBody.readBufferedBody(
                         new java.io.ByteArrayInputStream(new byte[20]), 0, 10));
         assertEquals(413, tooLarge.getStatusCode().value());
         // The read stops at cap + 1: the 20-byte body's real size is unknown,
         // so the reason must not report the 11-byte read limit as its size.
         assertEquals("buffered request body exceeds vespera.bridge.max-buffered-request-bytes=10"
                 + " (more than 10 bytes, length not declared)", tooLarge.getReason());
-        assertEquals(5, VesperaProxyController.readBufferedBody(
+        assertEquals(5, ProxyRequestBody.readBufferedBody(
                 new java.io.ByteArrayInputStream(new byte[5]), 0, 10).length);
-        assertEquals(20, VesperaProxyController.readBufferedBody(
+        assertEquals(20, ProxyRequestBody.readBufferedBody(
                 new java.io.ByteArrayInputStream(new byte[20]), 0, 0).length);
     }
 
@@ -558,25 +558,25 @@ class VesperaProxyControllerCoverageTest {
     @Test
     void directBodyScratchStaysFixedWhilePreservingBytes() throws Exception {
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
-        assertEquals(0, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        assertEquals(0, DirectBodyCopy.directBodyScratchCapacityForTest());
         ByteBuffer large = ByteBuffer.allocateDirect(300 * 1024);
         for (int i = 0; i < large.capacity(); i++) {
             large.put(i, (byte) (i * 31));
         }
         ByteArrayOutputStream largeOut = new ByteArrayOutputStream();
-        VesperaDirectBufferPool.writeDirectBody(large.duplicate(), largeOut);
+        DirectBodyCopy.writeDirectBody(large.duplicate(), largeOut);
         byte[] expected = new byte[large.capacity()];
         large.get(0, expected);
         assertArrayEquals(expected, largeOut.toByteArray());
-        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
-                VesperaDirectBufferPool.directBodyScratchCapacityForTest(), "never grows to the body");
+        assertEquals(DirectBodyCopy.DIRECT_BODY_SCRATCH,
+                DirectBodyCopy.directBodyScratchCapacityForTest(), "never grows to the body");
 
         // A heap body is written from its array: no scratch at all.
         VesperaDirectBufferPool.clearCurrentThreadBuffers();
         ByteArrayOutputStream heapOut = new ByteArrayOutputStream();
-        VesperaDirectBufferPool.writeDirectBody(ByteBuffer.wrap(expected, 5, 100), heapOut);
+        DirectBodyCopy.writeDirectBody(ByteBuffer.wrap(expected, 5, 100), heapOut);
         assertArrayEquals(java.util.Arrays.copyOfRange(expected, 5, 105), heapOut.toByteArray());
-        assertEquals(0, VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        assertEquals(0, DirectBodyCopy.directBodyScratchCapacityForTest());
     }
 
     @Test

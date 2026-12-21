@@ -62,14 +62,19 @@ class VesperaClientAsyncTest {
             out.thenRun(() -> continuationThread.set(Thread.currentThread() == completer ? 1 : 2));
             // The native completion: the handler ran and answered 201.
             pending.async.complete(wire(201, "created"));
-            assertEquals(201, out.get(5, TimeUnit.SECONDS).status());
-            assertEquals("created", out.get().bodyString());
+            // Before this thread waits on the future: a thread that returns from
+            // get() helps run the dependents still stacked on it
+            // (CompletableFuture.postComplete), which would put the continuation
+            // on this thread although the decode ran elsewhere. A Rust worker
+            // never waits on the future it completes.
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (continuationThread.get() == 0 && System.nanoTime() < deadline) {
                 Thread.onSpinWait();
             }
             assertEquals(2, continuationThread.get(),
                     "decoded on the default executor: dependents stay off the completing (Rust worker) thread");
+            assertEquals(201, out.get(5, TimeUnit.SECONDS).status());
+            assertEquals("created", out.get().bodyString());
 
             // The response already there when sendAsync is called: same rule.
             Recording ready = new Recording();

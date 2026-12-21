@@ -19,6 +19,14 @@
 //! the stream ended, which is the order every other stage already assumes.
 //! A stream that ends without having just delivered data ends at once, so a
 //! truly incomplete body is still reported as such.
+//!
+//! The withheld end does not make the extractor wait: multer reads the stream
+//! until `Pending` or its end and then parses what it has buffered, so a
+//! complete body is still parsed by the same poll (a buffered form is answered
+//! by ONE poll of its handler, `tests/multipart_split_points.rs`), and the
+//! end is picked up by the next read.  What it costs is the wake-up, which is
+//! spurious then, and the allocation of the body wrapper: axum's extractor
+//! takes an `axum::body::Body`, which boxes whatever it wraps.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -99,6 +107,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
+    use axum::http::HeaderMap;
+
     use super::*;
 
     /// Counts the wake-ups it receives.
@@ -177,5 +187,73 @@ mod tests {
         assert_eq!(guard.size_hint().exact(), Some(0));
         assert_eq!(poll(&mut guard, &mut cx), Seen::End, "an empty body");
         assert_eq!(counter.0.load(Ordering::SeqCst), 1, "no further wake-up");
+    }
+
+    /// `Pending`, a data frame, a trailers frame, the end; counts its polls.
+    struct WithTrailers(Arc<AtomicUsize>);
+    impl HttpBody for WithTrailers {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-checksum", "1".parse().unwrap());
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Poll::Pending,
+                1 => Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"data"))))),
+                2 => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+                _ => Poll::Ready(None),
+            }
+        }
+    }
+
+    /// Errors and trailers are frames like any other: passed on unchanged,
+    /// a withheld end follows them too, and a body that reported its end is
+    /// never polled again.
+    #[test]
+    fn errors_and_trailers_pass_through() {
+        let counter = Arc::new(Wakes::default());
+        let waker = Arc::clone(&counter).into();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut failed = false;
+        let failing = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            let item = (!failed).then(|| Err::<Bytes, _>(std::io::Error::other("cut off")));
+            failed = true;
+            Poll::Ready(item)
+        }));
+        let mut guard = EofGuard::new(failing);
+        assert!(matches!(
+            Pin::new(&mut guard).poll_frame(&mut cx),
+            Poll::Ready(Some(Err(error))) if format!("{error:?}").contains("cut off")
+        ));
+        assert_eq!(poll(&mut guard, &mut cx), Seen::Pending, "end withheld");
+        assert_eq!(poll(&mut guard, &mut cx), Seen::End);
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut guard = EofGuard::new(Body::new(WithTrailers(Arc::clone(&polls))));
+        assert_eq!(poll(&mut guard, &mut cx), Seen::Pending);
+        assert_eq!(poll(&mut guard, &mut cx), Seen::Data("data".to_owned()));
+        assert!(matches!(
+            Pin::new(&mut guard).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(frame))) if frame.trailers_ref().is_some_and(|sent| sent["x-checksum"] == "1")
+        ));
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "only the error's end so far"
+        );
+        assert_eq!(poll(&mut guard, &mut cx), Seen::Pending, "end withheld");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        assert_eq!(poll(&mut guard, &mut cx), Seen::End);
+        assert_eq!(poll(&mut guard, &mut cx), Seen::End);
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            4,
+            "the finished body is not polled again"
+        );
     }
 }

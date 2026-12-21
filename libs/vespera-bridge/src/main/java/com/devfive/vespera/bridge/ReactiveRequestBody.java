@@ -225,7 +225,7 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
      * The {@code 413} for a declared length above the built-in single-array
      * bound: names that bound and the cap as configured ({@code 0} or above
      * the bound), never the bound as if it were the property's value
-     * (servlet parity, {@code VesperaProxyController.declaredAboveSingleArrayBound}).
+     * (servlet parity, {@code ProxyRequestBody.declaredAboveSingleArrayBound}).
      */
     static ResponseStatusException declaredAboveSingleArrayBound(long actualBytes, long cap) {
         return new ResponseStatusException(

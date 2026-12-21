@@ -90,7 +90,7 @@ class MultipartPassthroughTest {
             DispatchMode mode = DispatchMode.valueOf(request.getHeader("x-test-mode"));
             byte[] body = mode == DispatchMode.BIDIRECTIONAL_STREAMING
                     ? streamingRequestBody(request, shape).readAllBytes()
-                    : readBody(request, shape, DEFAULT_MAX_BUFFERED_REQUEST_BYTES);
+                    : ProxyRequestBody.readBody(request, shape, DEFAULT_MAX_BUFFERED_REQUEST_BYTES);
             Map<String, String> headers = HeaderPolicy.collectHeaders(request);
             String contentLength = forwardedContentLength(shape, body);
             response.setStatus(200);

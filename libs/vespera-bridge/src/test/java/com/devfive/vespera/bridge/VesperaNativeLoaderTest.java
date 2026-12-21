@@ -322,17 +322,17 @@ class VesperaNativeLoaderTest {
             Files.createDirectory(shared);
             Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxrwxr-x"));
             Path base = shared.resolve("native");
-            assertThrows(VesperaNativeLoader.UnsafeDirectoryException.class, () -> {
+            assertThrows(NativeExtractionDir.UnsafeDirectoryException.class, () -> {
                 Files.createDirectory(base, PosixFilePermissions.asFileAttribute(
                         PosixFilePermissions.fromString("rwx------")));
-                VesperaNativeLoader.requireSafeAncestors(base);
+                NativeExtractionDir.requireSafeAncestors(base);
             });
             extracted = extractLib(base);
             assertFalse(inside(extracted, base), "a base whose ancestor others can rename into is never used");
 
             Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxr-xr-x"));
-            VesperaNativeLoader.requireSafeAncestors(base);
-            assertFalse(VesperaNativeLoader.sticky(shared));
+            NativeExtractionDir.requireSafeAncestors(base);
+            assertFalse(NativeExtractionDir.sticky(shared));
         } finally {
             if (extracted != null) {
                 deleteTree(extracted.getParent());
@@ -379,7 +379,7 @@ class VesperaNativeLoaderTest {
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             Path link = Files.createSymbolicLink(root.resolve("app"), real);
             Path base = link.resolve("native");
-            VesperaNativeLoader.ExtractionDir prepared = VesperaNativeLoader.prepareDir(base, "vespera-native-abc");
+            NativeExtractionDir.ExtractionDir prepared = NativeExtractionDir.prepareDir(base, "vespera-native-abc");
             assertTrue(prepared.reusable(), "the resolved chain is private");
             Path expected = real.toRealPath().resolve("native").resolve("vespera-native-abc");
             assertEquals(expected, prepared.dir(), "no symbolic link left in the extraction path");
@@ -431,8 +431,8 @@ class VesperaNativeLoaderTest {
         Path second = null;
         try {
             Files.setPosixFilePermissions(base, PosixFilePermissions.fromString("rwxrwxrwx"));
-            assertThrows(VesperaNativeLoader.UnsafeDirectoryException.class,
-                    () -> VesperaNativeLoader.requirePrivateDirectory(base));
+            assertThrows(NativeExtractionDir.UnsafeDirectoryException.class,
+                    () -> NativeExtractionDir.requirePrivateDirectory(base));
             first = extractLib(base);
             second = extractLib(base);
             assertFalse(inside(first, base), "a shared base dir is never used");
@@ -481,8 +481,8 @@ class VesperaNativeLoaderTest {
             Path real = Files.createDirectory(root.resolve("real"),
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             Path link = Files.createSymbolicLink(root.resolve("link"), real);
-            assertThrows(VesperaNativeLoader.UnsafeDirectoryException.class,
-                    () -> VesperaNativeLoader.requirePrivateDirectory(link));
+            assertThrows(NativeExtractionDir.UnsafeDirectoryException.class,
+                    () -> NativeExtractionDir.requirePrivateDirectory(link));
             lib = extractLib(link);
             assertFalse(inside(lib, link));
             assertFalse(inside(lib, real));
@@ -625,9 +625,9 @@ class VesperaNativeLoaderTest {
         var append = java.nio.file.attribute.AclEntryPermission.APPEND_DATA;
         java.util.Set<java.nio.file.attribute.AclEntryFlag> none = java.util.Set.of();
         java.util.function.Predicate<java.nio.file.attribute.UserPrincipal> trusted =
-                p -> p.equals(me) || VesperaNativeLoader.isWellKnownAdmin(p);
+                p -> p.equals(me) || NativeExtractionDir.isWellKnownAdmin(p);
 
-        assertNull(VesperaNativeLoader.aclProblem(List.of(
+        assertNull(NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write),
                 allow(new Principal("NT AUTHORITY\\SYSTEM"), none, write),
                 allow(new Principal("BUILTIN\\Administrators"), none, write),
@@ -638,11 +638,11 @@ class VesperaNativeLoaderTest {
                 // An app-container / capability SID: no account can log on as it.
                 allow(new Principal("S-1-15-2-1"), none, write)), trusted, List.of()));
         // An unresolvable domain-account SID may log on later: its write rights count.
-        String unresolved = VesperaNativeLoader.aclProblem(List.of(
+        String unresolved = NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write),
                 allow(new Principal("S-1-5-21-1-2-3-1001"), none, write)), trusted, List.of());
         assertTrue(unresolved != null && unresolved.contains("S-1-5-21-1-2-3-1001"), unresolved);
-        assertNull(VesperaNativeLoader.aclProblem(List.of(
+        assertNull(NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write),
                 allow(new Principal("S-1-5-21-1-2-3-1001"), none, read)), trusted, List.of()),
                 "read-only rights of an unresolved SID are fine");
@@ -650,20 +650,20 @@ class VesperaNativeLoaderTest {
         // domain-joined machine: not refused, so the directory is still reused.
         var stale = new Principal("S-1-5-21-1-2-3-1001");
         var parent = List.of(allow(stale, none, write));
-        assertNull(VesperaNativeLoader.aclProblem(List.of(
+        assertNull(NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write), allow(stale, none, write)), trusted, parent),
                 "an inherited unresolved write grant is not an explicit one");
         // Explicit on the directory (the parent grants only read) is refused.
-        assertTrue(VesperaNativeLoader.aclProblem(List.of(
+        assertTrue(NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write), allow(stale, none, write)), trusted,
                 List.of(allow(stale, none, read))) != null,
                 "an unresolved write the parent grants only read is explicit");
         // A named principal inherited with write is still refused (unchanged rule).
-        assertTrue(VesperaNativeLoader.aclProblem(List.of(allow(users, none, write)), trusted, parent) != null);
-        String problem = VesperaNativeLoader.aclProblem(List.of(
+        assertTrue(NativeExtractionDir.aclProblem(List.of(allow(users, none, write)), trusted, parent) != null);
+        String problem = NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write), allow(users, none, read, append)), trusted, List.of());
         assertTrue(problem != null && problem.contains("BUILTIN\\Users"), problem);
-        assertTrue(VesperaNativeLoader.aclProblem(List.of(java.nio.file.attribute.AclEntry.newBuilder()
+        assertTrue(NativeExtractionDir.aclProblem(List.of(java.nio.file.attribute.AclEntry.newBuilder()
                 .setType(java.nio.file.attribute.AclEntryType.DENY).setPrincipal(users)
                 .setPermissions(write).build()), trusted, List.of()) == null, "DENY entries are ignored");
     }
@@ -673,7 +673,7 @@ class VesperaNativeLoaderTest {
     void windowsReusesAnOwnedPrivateDirAndFallsBackWhenOthersMayWrite() throws Exception {
         Path base = Files.createTempDirectory("vespera-native-acl-");
         try {
-            VesperaNativeLoader.ExtractionDir owned = VesperaNativeLoader.prepareDir(base, "vespera-native-abc");
+            NativeExtractionDir.ExtractionDir owned = NativeExtractionDir.prepareDir(base, "vespera-native-abc");
             assertTrue(owned.reusable(), "a fresh per-user temp dir is private");
             assertEquals(base.toRealPath().resolve("vespera-native-abc"), owned.dir());
 
@@ -694,8 +694,8 @@ class VesperaNativeLoaderTest {
                     java.nio.file.attribute.AclEntryPermission.APPEND_DATA));
             view.setAcl(acl);
 
-            VesperaNativeLoader.ExtractionDir fallback =
-                    VesperaNativeLoader.prepareDir(base, "vespera-native-abc");
+            NativeExtractionDir.ExtractionDir fallback =
+                    NativeExtractionDir.prepareDir(base, "vespera-native-abc");
             assertFalse(fallback.reusable());
             assertFalse(inside(fallback.dir(), base), "a fresh, randomly named directory");
             Files.deleteIfExists(fallback.dir());
@@ -929,6 +929,8 @@ class VesperaNativeLoaderTest {
                     || name.startsWith("com.devfive.vespera.bridge.CurrentUser")
                     || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
                     || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")
+                    || name.startsWith("com.devfive.vespera.bridge.NativeExtractionDir")
+                    || name.startsWith("com.devfive.vespera.bridge.StaleSidecarNote")
                     || name.startsWith("com.devfive.vespera.bridge.NativeCacheSweep")
                     || name.startsWith("com.devfive.vespera.bridge.BundledNativeIndex")
                     || name.startsWith("com.devfive.vespera.bridge.NativeDigestSidecar")

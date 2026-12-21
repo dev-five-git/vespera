@@ -338,15 +338,21 @@ impl RuntimeLease {
     ///   context, because looking at the current handle is the very clone
     ///   this avoids: what the handler spawns, its timers and the dispatch
     ///   deadline belong to that runtime.  Under a multi-thread runtime that
-    ///   still completes.  Under a current-thread one nothing of it can
-    ///   advance while the dispatch blocks the thread, so a dispatch that
-    ///   has waited [`FOREIGN_CONTEXT_PATIENCE`] looks at the context once
-    ///   and panics ([`FOREIGN_CURRENT_THREAD_MSG`]; a host's guard answers
-    ///   its `500` panic wire) — the refusal Tokio's `block_on` gives there
-    ///   at once, instead of a wait that never ends.  Only a thread that had
-    ///   already dispatched outside any context can get there; a thread
-    ///   whose first dispatch is made inside a Tokio context takes the path
-    ///   below, as before;
+    ///   still completes.  Inside the `block_on` of a current-thread one
+    ///   nothing of it can advance while the dispatch blocks the thread, so
+    ///   a dispatch that has waited [`FOREIGN_CONTEXT_PATIENCE`] looks at
+    ///   the context once and panics ([`FOREIGN_CURRENT_THREAD_MSG`]; a
+    ///   host's guard answers its `500` panic wire) — the refusal Tokio's
+    ///   `block_on` gives there at once, instead of a wait that never ends.
+    ///   It is the dispatch's only panic (the `block_on` is found without
+    ///   one), so a panic hook sees that message alone; in a library built
+    ///   with `panic = "abort"` it ends the process, as Tokio's would.
+    ///   A current-thread runtime the thread only holds an `EnterGuard` of
+    ///   is not refused, however long the handler takes: the thread that
+    ///   drives it is not this one.  Only a thread that had already
+    ///   dispatched outside any context can get there; a thread whose first
+    ///   dispatch is made inside a Tokio context takes the path below, as
+    ///   before;
     /// * `vespera::cron` jobs started from such a thread after
     ///   [`shutdown_runtime`] are refused like on any other host thread
     ///   ([`is_shared_runtime`]), not spawned onto the stopped runtime;
@@ -552,13 +558,22 @@ pub fn shutdown_runtime(timeout: Duration) -> bool {
 
 /// Whether the calling thread must not wait for the runtime's drain: it is
 /// a runtime worker / inside a `block_on` (the drain would wait for the very
-/// thread it blocks), or a host thread inside its own dispatch (whose lease
-/// the drain waits for).  A host thread that merely stays entered between
-/// dispatches ([`RuntimeLease::block_on`]) is neither: `Handle::try_current`
-/// answers there too, but nothing the drain needs runs on that thread.
+/// thread it blocks, and Tokio refuses to stop a runtime from inside an
+/// asynchronous context), or a host thread inside its own dispatch (whose
+/// lease the drain waits for).  A host thread that merely stays entered
+/// between dispatches ([`RuntimeLease::block_on`]) is neither:
+/// `Handle::try_current` answers the shared runtime there, but nothing the
+/// drain needs runs on that thread.  With ANOTHER runtime's context on top of
+/// it (that runtime's `block_on`, or a guard of it) such a thread is inside
+/// a Tokio context like any other, and so it is with the shared context back
+/// on top inside a section that must not block (a guard of the shared runtime
+/// held inside another runtime's `block_on`, a `LocalSet`).
 fn must_not_block_here() -> bool {
     match HOST_THREAD.get() {
-        HostThread::Entered => false,
+        HostThread::Entered => {
+            tokio::runtime::Handle::try_current().is_ok_and(|current| !is_shared_runtime(&current))
+                || host::blocks_its_runtime()
+        }
         HostThread::Driving => true,
         HostThread::Fresh => tokio::runtime::Handle::try_current().is_ok(),
     }
@@ -588,7 +603,12 @@ pub fn shutdown_runtime_then(timeout: Duration, cleanup: fn()) -> bool {
         let _ = spawned.map_err(|_| eprintln!("{NO_SHUTDOWN_THREAD_MSG}"));
         return true;
     }
-    finish_shutdown(timeout, cleanup);
+    // `block_in_place`: an entered host thread may be inside the shared
+    // runtime's own `Handle::block_on` here (blocking is fine on it, it is
+    // the host's), where Tokio would refuse to stop a runtime; this leaves
+    // that section for the duration.  Anywhere else the inline path is taken
+    // (no runtime section at all) it simply runs the closure.
+    tokio::task::block_in_place(|| finish_shutdown(timeout, cleanup));
     true
 }
 
@@ -821,7 +841,11 @@ mod tests {
         let claim = Claim(0);
         assert!(!drain_in_flight(Instant::now() + Duration::from_millis(5)));
         drop(claim);
-        assert!(drain_in_flight(Instant::now()));
+        // The gate is the process's: a test running beside this one may hold
+        // a lease of its own at this instant (a dispatch through the shared
+        // runtime), so the drain is given time to see it go.  It returns as
+        // soon as the count is zero.
+        assert!(drain_in_flight(Instant::now() + Duration::from_secs(60)));
     }
 
     /// Round 31: the closed check and the push are one step under the queue

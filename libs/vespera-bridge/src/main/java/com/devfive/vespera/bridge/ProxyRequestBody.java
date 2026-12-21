@@ -120,6 +120,17 @@ final class ProxyRequestBody {
         }
     }
 
+    /** {@link #readBody(HttpServletRequest, RequestShape, long)} without a cap, for the request's own shape. */
+    static byte[] readBody(HttpServletRequest request) throws IOException {
+        return readBody(request, 0);
+    }
+
+    /** {@link #readBody(HttpServletRequest, RequestShape, long)} for the request's own shape. */
+    static byte[] readBody(HttpServletRequest request, long maxBufferedRequestBytes)
+            throws IOException {
+        return readBody(request, RequestShape.from(request), maxBufferedRequestBytes);
+    }
+
     static byte[] readBody(
             HttpServletRequest request, RequestShape shape, long maxBufferedRequestBytes)
             throws IOException {
@@ -180,15 +191,30 @@ final class ProxyRequestBody {
     }
 
     /** {@code 400} for a body of known length that ended early (client-triggerable: stackless). */
-    private static ResponseStatusException shortBody(long read, long contentLength) {
+    static ResponseStatusException shortBody(long read, long contentLength) {
         return new ProxyRejection(HttpStatus.BAD_REQUEST,
                 "request body ended after " + read + " of the declared " + contentLength + " bytes");
     }
 
+    /** {@link #readBufferedBody(InputStream, long, long, long)} with the production frame bound. */
+    static byte[] readBufferedBody(InputStream in, long contentLength, long cap)
+            throws IOException {
+        return readBufferedBody(in, contentLength, cap, VesperaWireCodec.MAX_FRAME_BODY);
+    }
+
     /**
-     * {@link VesperaProxyController#readBufferedBody(InputStream, long, long)}
-     * with the frame bound as a parameter (tests pass a small one; production
-     * passes {@link VesperaWireCodec#MAX_FRAME_BODY}).
+     * {@code 413} for a declared length the single-array bound cannot hold;
+     * names the built-in bound, never a {@code max-buffered-request-bytes}
+     * value the user did not set.
+     */
+    static ResponseStatusException declaredAboveSingleArrayBound(long actualBytes, long cap) {
+        return declaredAboveFrameBound(actualBytes, cap, VesperaWireCodec.MAX_FRAME_BODY);
+    }
+
+    /**
+     * Read a buffered request body from {@code in} under the cap and the frame
+     * bound (tests pass a small {@code frameBound}; production passes
+     * {@link VesperaWireCodec#MAX_FRAME_BODY}).
      */
     static byte[] readBufferedBody(InputStream in, long contentLength, long cap, long frameBound)
             throws IOException {
