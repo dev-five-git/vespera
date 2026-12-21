@@ -104,10 +104,20 @@ pub fn collect_files(folder_path: &Path) -> io::Result<Vec<PathBuf>> {
 /// route and operationId diagnostics that name the "earlier" handler) follows
 /// this list.
 pub fn collect_files_with_mtimes(folder_path: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    collect_files_fingerprinted(folder_path, file_fingerprint)
+}
+
+/// [`collect_files_with_mtimes`] with the fingerprint of each `.rs` file taken
+/// by `fingerprint` ([`file_fingerprint`], or [`metadata_fingerprint`] for a
+/// scan whose files have no content hash to fall back on).
+pub fn collect_files_fingerprinted(
+    folder_path: &Path,
+    fingerprint: fn(&std::fs::Metadata) -> u64,
+) -> io::Result<Vec<(PathBuf, u64)>> {
     let mut files = Vec::new();
     let mut ancestors = std::collections::HashSet::new();
     ancestors.insert(canonical_dir(folder_path));
-    collect_with_mtimes_into(folder_path, &mut files, &mut ancestors)?;
+    collect_with_mtimes_into(folder_path, &mut files, &mut ancestors, fingerprint)?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
 }
@@ -174,20 +184,31 @@ pub fn combine_fingerprint(mtime: u64, len: u64) -> u64 {
 // `clippy::redundant_pub_crate`; visibility is still crate-internal because
 // `mod file_utils` itself is private.
 pub fn file_fingerprint(meta: &std::fs::Metadata) -> u64 {
-    combine_fingerprint(mtime_fingerprint(meta.modified().ok()), meta.len())
+    metadata_fingerprint(meta)
         ^ crate::trust::change_stamp(meta).wrapping_mul(0xA24B_AED4_963E_E407)
 }
 
-/// [`file_fingerprint`] for a directory entry whose metadata lookup may have
-/// failed, keeping the `0` sentinel on failure rather than aborting the walk.
+/// [`file_fingerprint`] without the change stamp: mtime and length alone. For
+/// a fingerprint that no content hash backs (the macro's own sources, see
+/// `vespera_impl::cache::compute_macro_dev_fingerprint`): there a rewrite of
+/// identical bytes with the mtime restored (a CI cache restoring a git
+/// checkout) must stay a hit, and nothing could verify it by content.
+pub fn metadata_fingerprint(meta: &std::fs::Metadata) -> u64 {
+    combine_fingerprint(mtime_fingerprint(meta.modified().ok()), meta.len())
+}
+
+/// `fingerprint` of a directory entry whose metadata lookup may have failed,
+/// keeping the `0` sentinel on failure rather than aborting the walk.
 ///
 /// The `Result` is a parameter rather than being fetched here so the failure
 /// arm is reachable from a test: a scan-time `metadata()` error (the entry
 /// vanished, or permissions changed mid-walk) cannot be provoked through a
-/// real `DirEntry`. Shared by both compile-time scanners so the sentinel
-/// cannot drift between them.
-pub fn entry_fingerprint(meta: &std::io::Result<std::fs::Metadata>) -> u64 {
-    meta.as_ref().map_or(0, file_fingerprint)
+/// real `DirEntry`.
+pub fn entry_fingerprint(
+    meta: &std::io::Result<std::fs::Metadata>,
+    fingerprint: fn(&std::fs::Metadata) -> u64,
+) -> u64 {
+    meta.as_ref().map_or(0, fingerprint)
 }
 
 /// Walk `folder_path`, following symlinks like rustc's module loader does: a
@@ -200,6 +221,7 @@ fn collect_with_mtimes_into(
     folder_path: &Path,
     out: &mut Vec<(PathBuf, u64)>,
     ancestors: &mut std::collections::HashSet<PathBuf>,
+    fingerprint: fn(&std::fs::Metadata) -> u64,
 ) -> io::Result<()> {
     for entry in std::fs::read_dir(folder_path)? {
         let entry = entry?;
@@ -227,9 +249,10 @@ fn collect_with_mtimes_into(
             // list with mtime `0` (never read for non-`.rs` paths).
             let mtime = if path.extension().is_some_and(|e| e == "rs") {
                 // A link's own metadata says nothing about the file's edits.
-                target
-                    .as_ref()
-                    .map_or_else(|| entry_fingerprint(&entry.metadata()), file_fingerprint)
+                target.as_ref().map_or_else(
+                    || entry_fingerprint(&entry.metadata(), fingerprint),
+                    fingerprint,
+                )
             } else {
                 0
             };
@@ -237,7 +260,7 @@ fn collect_with_mtimes_into(
         } else if is_dir {
             let canonical = canonical_dir(&path);
             if ancestors.insert(canonical.clone()) {
-                collect_with_mtimes_into(&path, out, ancestors)?;
+                collect_with_mtimes_into(&path, out, ancestors, fingerprint)?;
                 ancestors.remove(&canonical);
             }
         }
@@ -620,10 +643,14 @@ mod tests {
         let file = temp.path().join("lib.rs");
         fs::write(&file, "pub struct App;").expect("write fixture");
 
-        assert_ne!(entry_fingerprint(&fs::metadata(&file)), 0);
+        assert_ne!(entry_fingerprint(&fs::metadata(&file), file_fingerprint), 0);
+        let vanished = Err(std::io::Error::other("metadata vanished mid-scan"));
+        assert_eq!(entry_fingerprint(&vanished, metadata_fingerprint), 0);
+        // The change stamp (Unix) is the only difference between the two.
+        let meta = fs::metadata(&file).expect("fixture metadata");
         assert_eq!(
-            entry_fingerprint(&Err(std::io::Error::other("metadata vanished mid-scan"))),
-            0
+            file_fingerprint(&meta) == metadata_fingerprint(&meta),
+            cfg!(not(unix))
         );
     }
 

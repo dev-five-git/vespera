@@ -638,7 +638,7 @@ fn rs_fingerprints_skip_other_extensions_and_survive_nesting() {
     std::fs::write(temp.path().join("README.md"), "fixture").unwrap();
     std::fs::write(nested.join("users.rs"), "pub fn list() {}").unwrap();
 
-    let scanned = collect_files_with_mtimes(temp.path()).unwrap();
+    let scanned = collect_files_fingerprinted(temp.path(), metadata_fingerprint).unwrap();
     let rust_only: Vec<_> = scanned
         .iter()
         .filter(|(path, _)| path.extension().is_some_and(|e| e == "rs"))
@@ -824,14 +824,14 @@ fn concurrent_writers_never_tear_the_cache() {
                 }
             });
         }
+        // A read that is no fresh cache is only a file that could not be
+        // opened mid-rename (Windows): read again, it is empty or whole.
+        let whole = |raw: String| raw.is_empty() || texts.iter().any(|text| raw.ends_with(text));
         for _ in 0..200 {
-            if let Some(read) = read_fresh_cache(&path, &key) {
-                assert!(matches!(read.metadata.routes.len(), 0 | 500));
-            } else {
-                // Only a file that could not be opened mid-rename is a miss.
-                let raw = std::fs::read_to_string(&path).unwrap_or_default();
-                assert!(raw.is_empty() || raw.ends_with(&texts[0]) || raw.ends_with(&texts[1]));
-            }
+            let read = read_fresh_cache(&path, &key);
+            let routes = read.map(|read| read.metadata.routes.len());
+            let raw = || std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(routes.map_or_else(|| whole(raw()), |routes| matches!(routes, 0 | 500)));
         }
     });
 }

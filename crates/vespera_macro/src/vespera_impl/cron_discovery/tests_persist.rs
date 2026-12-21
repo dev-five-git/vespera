@@ -172,8 +172,16 @@ fn bad_cache_files_and_missing_files() {
 #[test]
 fn check_and_build_share_the_stored_summaries() {
     let krate = crate_with(&[("lib.rs", "mod jobs;"), ("jobs.rs", TICK)]);
-    let check = "rustc\n--crate-name\napp\n--emit=dep-info,metadata\n-C\nmetadata=1111\n--out-dir\n/t/debug/deps\n--extern\nother=/t/debug/deps/libother-aaaa.rmeta";
-    let build = "rustc\n--crate-name\napp\n--emit=dep-info,link\n-C\nmetadata=2222\n-C\nextra-filename=-2222\n--out-dir\n/t/debug/deps\n--extern\nother=/t/debug/deps/libother-bbbb.rlib";
+    // The build directory of both: `<crate>/target/debug/deps` (an absolute
+    // `--out-dir` names the target directory the cache file lives in).
+    let deps = krate.path().join("target").join("debug").join("deps");
+    let deps = deps.to_string_lossy();
+    let check = &format!(
+        "rustc\n--crate-name\napp\n--emit=dep-info,metadata\n-C\nmetadata=1111\n--out-dir\n{deps}\n--extern\nother={deps}/libother-aaaa.rmeta"
+    );
+    let build = &format!(
+        "rustc\n--crate-name\napp\n--emit=dep-info,link\n-C\nmetadata=2222\n-C\nextra-filename=-2222\n--out-dir\n{deps}\n--extern\nother={deps}/libother-bbbb.rlib"
+    );
     assert_eq!(expand(&krate, Some(check)), (vec![job("jobs", "tick")], 2));
     assert_eq!(expand(&krate, Some(build)).1, 0, "the same key");
     assert_eq!(expand(&krate, Some(check)).1, 0);

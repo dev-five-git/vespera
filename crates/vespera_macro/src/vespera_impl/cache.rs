@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use vespera_core::schema::SecurityScheme;
 
 use crate::{
-    file_utils::collect_files_with_mtimes,
+    file_utils::{collect_files_fingerprinted, metadata_fingerprint},
     metadata::{CollectedMetadata, StructMetadata},
     router_codegen::ProcessedVesperaInput,
 };
@@ -702,15 +702,18 @@ fn macro_src_dirs(macro_manifest_dir: &Path) -> [PathBuf; 2] {
 /// Fingerprints only Rust files below the supplied directory, taking the root
 /// explicitly so callers and tests share identical ordering and hashing.
 fn fingerprint_rs_directory(macro_src: &Path) -> u64 {
-    collect_files_with_mtimes(macro_src).map_or(0, hash_rs_fingerprints)
+    collect_files_fingerprinted(macro_src, metadata_fingerprint).map_or(0, hash_rs_fingerprints)
 }
 
 /// Order-independent fingerprint over the `.rs` entries of a completed scan.
 ///
-/// The fingerprint is the canonical mtime+size [`file_fingerprint`] the scan
-/// already computed, so a timestamp-preserving edit to macro source (git
-/// checkout, `cp -p`, build-cache restore) invalidates downstream route caches
-/// instead of silently serving a stale spec.
+/// The fingerprint is the mtime+size [`metadata_fingerprint`] the scan already
+/// computed, so a timestamp-preserving edit to macro source that changes a
+/// file's size (git checkout, `cp -p`, build-cache restore) invalidates
+/// downstream route caches instead of silently serving a stale spec. The
+/// change time is deliberately not part of it: no content hash backs this
+/// fingerprint, so an identical restore (a CI cache of a git checkout) would
+/// miss every cache for nothing.
 fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
     let mut entries: Vec<(String, u64)> = files
         .into_iter()
