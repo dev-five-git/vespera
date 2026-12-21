@@ -66,6 +66,19 @@ final class DirectModeDispatcher {
                 boolean retryOnOverflow, boolean currentThreadIsVirtual) {
             return dispatch(appName, method, path, query, headers, body, retryOnOverflow, currentThreadIsVirtual);
         }
+
+        /**
+         * {@link #dispatch(BridgeThreadState, String, String, String, String, VesperaBridge.HeaderSource, byte[], boolean, boolean)}
+         * for a body the production dispatch copies straight into the pooled
+         * request buffer; a seam without pooled buffers gets it as an array.
+         */
+        default ByteBuffer dispatch(BridgeThreadState state,
+                String appName, String method, String path, String query,
+                VesperaBridge.HeaderSource headers, VesperaDirectBufferPool.PooledBody body,
+                boolean retryOnOverflow, boolean currentThreadIsVirtual) {
+            return dispatch(state, appName, method, path, query, headers, body.toBytes(),
+                    retryOnOverflow, currentThreadIsVirtual);
+        }
     }
 
     /** The production {@link PooledDispatch}: the native pooled dispatch. */
@@ -85,6 +98,18 @@ final class DirectModeDispatcher {
             BridgeInputChecks.requireRequest(method, path);
             return VesperaDirectBufferPool.dispatchProxyPooled(
                     state, appName, method, path, query, headers, body, retryOnOverflow,
+                    currentThreadIsVirtual,
+                    currentThreadIsVirtual ? ParkingDispatch::park : VesperaBridge::dispatchBytes,
+                    DirectStash.RESUMABLE, DirectStash.NATIVE, true);
+        }
+
+        @Override
+        public ByteBuffer dispatch(BridgeThreadState state, String appName, String method, String path,
+                String query, VesperaBridge.HeaderSource headers, VesperaDirectBufferPool.PooledBody body,
+                boolean retryOnOverflow, boolean currentThreadIsVirtual) {
+            BridgeInputChecks.requireRequest(method, path);
+            return VesperaDirectBufferPool.dispatchProxyPooled(
+                    state, appName, method, path, query, headers, null, body, retryOnOverflow,
                     currentThreadIsVirtual,
                     currentThreadIsVirtual ? ParkingDispatch::park : VesperaBridge::dispatchBytes,
                     DirectStash.RESUMABLE, DirectStash.NATIVE, true);
@@ -138,6 +163,22 @@ final class DirectModeDispatcher {
             String appName, String method, String path, String query,
             VesperaBridge.HeaderSource headers, byte[] body,
             Boolean currentThreadIsVirtual, ProxyExchange exchange) throws IOException {
+        dispatch(response, appName, method, path, query, headers, body, null, currentThreadIsVirtual, exchange);
+    }
+
+    /**
+     * {@link #dispatch(HttpServletResponse, String, String, String, String, VesperaBridge.HeaderSource, byte[], Boolean, ProxyExchange)}
+     * for a request body that is either the array {@code body} or, when
+     * {@code source} is not {@code null}, read by it straight into the pooled
+     * request buffer ({@link DirectRequestBody}: no body-sized array). A
+     * fallback that has to send the request again asks {@code source} for the
+     * array then.
+     */
+    void dispatch(
+            HttpServletResponse response,
+            String appName, String method, String path, String query,
+            VesperaBridge.HeaderSource headers, byte[] body, VesperaDirectBufferPool.PooledBody source,
+            Boolean currentThreadIsVirtual, ProxyExchange exchange) throws IOException {
         boolean retry = shouldRetry(retryOnOverflow, method);
         boolean virtual = currentThreadIsVirtual == null
                 ? VesperaDirectBufferPool.currentThreadIsVirtual()
@@ -149,7 +190,12 @@ final class DirectModeDispatcher {
         try {
             // Encodes straight into the pooled direct buffer — no
             // intermediate wire-sized byte[].
-            wireResp = pooled.dispatch(state, appName, method, path, query, headers, body, retry, virtual);
+            wireResp = source != null
+                    ? pooled.dispatch(state, appName, method, path, query, headers, source, retry, virtual)
+                    : pooled.dispatch(state, appName, method, path, query, headers, body, retry, virtual);
+        } catch (DirectRequestBody.ReadFailure unread) {
+            // The request body could not be read: nothing was dispatched.
+            throw unread.getCause();
         } catch (StashedOverflowException stashed) {
             // The finished response (an event stream, or larger than the
             // pooled buffer cap) is still held on the Rust side: stream it
@@ -183,7 +229,7 @@ final class DirectModeDispatcher {
             // request (any method — it runs once) without remembering the
             // route as an overflowing one.
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
-            streamResponse(response, appName, method, path, query, headers, body, exchange);
+            streamResponse(response, appName, method, path, query, headers, bytes(body, source), exchange);
             return;
         } catch (VesperaDirectBufferPool.ResponseLostException lost) {
             markHandlerRan(exchange, response);
@@ -204,7 +250,7 @@ final class DirectModeDispatcher {
                 // front — recorded only here, where we actually fall back.
                 overflowMemory.recordOverflow(appName, method, path, query);
                 ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
-                streamResponse(response, appName, method, path, query, headers, body, exchange);
+                streamResponse(response, appName, method, path, query, headers, bytes(body, source), exchange);
                 return;
             }
             // Retry disabled: re-running could return a different response,
@@ -245,7 +291,19 @@ final class DirectModeDispatcher {
             // state is null on a virtual thread, which never gets one: a heap
             // response is written from its array, anything else through a
             // scratch of its own.
-            VesperaDirectBufferPool.writeDirectBody(wireResp, response.getOutputStream(), state);
+            DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+        }
+    }
+
+    /** The request body as an array: {@code body}, or what {@code source} (nullable) holds or reads now. */
+    private static byte[] bytes(byte[] body, VesperaDirectBufferPool.PooledBody source) throws IOException {
+        if (source == null) {
+            return body;
+        }
+        try {
+            return source.toBytes();
+        } catch (DirectRequestBody.ReadFailure unread) {
+            throw unread.getCause();
         }
     }
 

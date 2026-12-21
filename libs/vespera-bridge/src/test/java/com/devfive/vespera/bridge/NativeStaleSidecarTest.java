@@ -136,11 +136,90 @@ class NativeStaleSidecarTest {
                 assertFalse(Files.exists(staleDir.resolve("demo.dll")), "nothing published under the stale digest");
                 if (Files.isDirectory(staleDir)) {
                     try (var entries = Files.list(staleDir)) {
-                        assertEquals(0, entries.count(), "no temp copy left behind");
+                        // Only the note that spares the next start the extraction (a
+                        // digest-only sidecar, which is found stale by extracting).
+                        assertEquals(List.of("demo.dll" + StaleSidecarNote.SUFFIX),
+                                entries.map(entry -> entry.getFileName().toString()).toList(),
+                                "no temp copy left behind");
                     }
                 }
                 // The next start is an ordinary warm start of the right build.
                 assertEquals(loaded[0], extract(loader, base, new AtomicInteger()));
+            }
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    /**
+     * A stale digest-only sidecar is found by extracting the library. That one
+     * read of the resource is all a cold start does (the extracted bytes are
+     * published under their own digest, not read again), and every later start
+     * reads it once to hash it, like a JAR without a sidecar, and writes
+     * nothing: before, each start read it twice and wrote it out once.
+     */
+    @Test
+    void aStaleDigestOnlySidecarCostsNoSecondReadAndNoRewritePerStart() throws Exception {
+        Path dir = Files.createTempDirectory("vespera-stale-cost-");
+        try {
+            Path base = dir.resolve("base");
+            try (URLClassLoader loader = classpath(dir, true, NEW, staleSidecar(false))) {
+                AtomicInteger cold = new AtomicInteger();
+                Path[] loaded = new Path[1];
+                assertEquals(1, warningsDuring(() -> loaded[0] = extract(loader, base, cold)).size());
+                assertArrayEquals(NEW, Files.readAllBytes(loaded[0]));
+                assertEquals(base.toRealPath().resolve("vespera-native-" + sha256Hex(NEW).substring(0, 16)),
+                        loaded[0].getParent(), "published under the digest of the bytes the JAR holds");
+                assertEquals(1, cold.get(), "the extracted bytes are published, not read again");
+
+                Path staleDir = base.toRealPath().resolve("vespera-native-" + sha256Hex(OLD).substring(0, 16));
+                Path note = staleDir.resolve("demo.dll" + StaleSidecarNote.SUFFIX);
+                assertTrue(Files.isRegularFile(note), "the stale sidecar is noted");
+                java.nio.file.attribute.FileTime staleDirTime = Files.getLastModifiedTime(staleDir);
+                java.nio.file.attribute.FileTime libraryTime = Files.getLastModifiedTime(loaded[0]);
+
+                AtomicInteger warm = new AtomicInteger();
+                List<String> warnings = warningsDuring(() -> assertEquals(loaded[0], extract(loader, base, warm)));
+                assertEquals(1, warm.get(), "one read to hash the resource, as without a sidecar");
+                assertEquals(1, warnings.size(), "the stale sidecar is still reported on every start");
+                assertEquals(staleDirTime, Files.getLastModifiedTime(staleDir), "nothing was written there again");
+                assertEquals(libraryTime, Files.getLastModifiedTime(loaded[0]));
+
+                // The note is keyed on the JAR entry: another library under the same
+                // sidecar is judged afresh (extracted once, then noted in turn).
+                Files.writeString(note, "size=1 crc32=00000000\n");
+                AtomicInteger other = new AtomicInteger();
+                assertEquals(loaded[0], extract(loader, base, other));
+                assertEquals(1, other.get(), "extracted once; the copy cached under its digest is reused");
+                assertEquals("size=" + NEW.length + " crc32=" + String.format("%08x", crc32(NEW)) + "\n",
+                        Files.readString(note));
+            }
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    /** An accurate digest-only sidecar is never noted, and a note cannot be forged into trust. */
+    @Test
+    void aNoteOnlyEverMakesTheLoaderHashTheResource() throws Exception {
+        Path dir = Files.createTempDirectory("vespera-stale-note-");
+        try {
+            Path base = dir.resolve("base");
+            try (URLClassLoader loader = classpath(dir, true, NEW, legacySidecar(NEW, "demo.dll"))) {
+                AtomicInteger opens = new AtomicInteger();
+                Path library = extract(loader, base, opens);
+                assertEquals(1, opens.get());
+                Path note = library.resolveSibling("demo.dll" + StaleSidecarNote.SUFFIX);
+                assertFalse(Files.exists(note));
+                // A note next to a verified copy changes nothing: the copy is checked first.
+                Files.writeString(note, "size=" + NEW.length + " crc32=" + String.format("%08x", crc32(NEW)) + "\n");
+                assertEquals(List.of(), warningsDuring(() -> assertEquals(library, extract(loader, base, opens))));
+                assertEquals(1, opens.get(), "the warm start still reads nothing");
+                // Without the copy, the note sends the start down the hashing path, which
+                // extracts the library the JAR holds: the same bytes, verified.
+                Files.delete(library);
+                assertEquals(library, extract(loader, base, opens));
+                assertArrayEquals(NEW, Files.readAllBytes(library));
             }
         } finally {
             deleteTree(dir);

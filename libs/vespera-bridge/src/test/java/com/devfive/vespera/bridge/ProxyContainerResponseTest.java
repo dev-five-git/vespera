@@ -199,19 +199,19 @@ class ProxyContainerResponseTest {
         out.setWriteListener(null);
 
         ByteBuffer body = ByteBuffer.allocateDirect(5).put("hello".getBytes(StandardCharsets.UTF_8)).flip();
-        VesperaDirectBufferPool.writeDirectBody(body, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(body, out, BridgeThreadState.current());
         assertEquals("hello", container.stream.bytes.toString(StandardCharsets.UTF_8));
         boolean servlet61 = ServletByteBufferWrite.available();
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
                 "Servlet 6.1: no copy through the heap scratch");
-        assertEquals(servlet61 ? 0 : VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
-                VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        assertEquals(servlet61 ? 0 : DirectBodyCopy.DIRECT_BODY_SCRATCH,
+                DirectBodyCopy.directBodyScratchCapacityForTest());
 
         // A failing buffer write is translated like any other write.
         container.stream.fail = true;
         ByteBuffer again = ByteBuffer.allocateDirect(2).put((byte) 'o').put((byte) 'k').flip();
         AsyncRequestNotUsableException failure = assertThrows(AsyncRequestNotUsableException.class,
-                () -> VesperaDirectBufferPool.writeDirectBody(again, out, BridgeThreadState.current()));
+                () -> DirectBodyCopy.writeDirectBody(again, out, BridgeThreadState.current()));
         assertEquals("ServletOutputStream failed to write: Broken pipe", failure.getMessage());
         assertThrows(AsyncRequestNotUsableException.class, () -> ServletByteBufferWrite.tryWrite(out, again));
     }
@@ -235,21 +235,21 @@ class ProxyContainerResponseTest {
         boolean servlet61 = ServletByteBufferWrite.available();
 
         ByteBuffer small = ByteBuffer.allocateDirect(bufferSize);
-        VesperaDirectBufferPool.writeDirectBody(small, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(small, out, BridgeThreadState.current());
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites, "fits the response buffer: handed over");
 
         ByteBuffer large = ByteBuffer.allocateDirect(64 * 1024);
-        VesperaDirectBufferPool.writeDirectBody(large, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(large, out, BridgeThreadState.current());
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
                 "larger than the response buffer: through the heap scratch, no direct chunk for the gzip filter");
         assertEquals(bufferSize + 64 * 1024, container.stream.bytes.size());
-        assertEquals(VesperaDirectBufferPool.DIRECT_BODY_SCRATCH,
-                VesperaDirectBufferPool.directBodyScratchCapacityForTest());
+        assertEquals(DirectBodyCopy.DIRECT_BODY_SCRATCH,
+                DirectBodyCopy.directBodyScratchCapacityForTest());
 
         // Without compression the large body goes straight to the container.
         proxy.containerMayCompress = false;
         large.clear();
-        VesperaDirectBufferPool.writeDirectBody(large, out, BridgeThreadState.current());
+        DirectBodyCopy.writeDirectBody(large, out, BridgeThreadState.current());
         assertEquals(servlet61 ? 2 : 0, container.stream.byteBufferWrites);
     }
 
@@ -450,5 +450,66 @@ class ProxyContainerResponseTest {
         async.returnWrittenStorage();
         async.resetProxyOutput();
         assertFalse(async.containsHeader("x-late"), "the record survived returnWrittenStorage");
+    }
+
+    private static ByteBuffer headerWire(String headersJson) {
+        byte[] header = ("{\"v\":1,\"status\":200,\"headers\":{" + headersJson + "},\"metadata\":{}}")
+                .getBytes(StandardCharsets.UTF_8);
+        ByteBuffer wire = ByteBuffer.allocateDirect(4 + header.length);
+        wire.putInt(header.length).put(header).flip();
+        return wire;
+    }
+
+    private static void assertAllNull(HeaderPolicy.ResponseHeaderAccumulator pooled, String when) {
+        for (int i = 0; i < pooled.names.length; i++) {
+            assertEquals(null, pooled.names[i], when + ": name slot " + i);
+            assertEquals(null, pooled.values[i], when + ": value slot " + i);
+        }
+    }
+
+    /**
+     * Only the slots a request can have written are cleared when the arrays come
+     * back (a 64-slot pair kept from one response with many headers is not
+     * cleared in full for every later request), and that is still every one of
+     * them: after a response with many headers, after a small one in the large
+     * arrays, and when a second header was applied to the same response.
+     */
+    @Test
+    void pooledHeaderArraysAreClearedExactlyAsFarAsTheyWereFilled() {
+        BridgeThreadState state = BridgeThreadState.current();
+        StringBuilder many = new StringBuilder("\"transfer-encoding\":\"chunked\"");
+        for (int i = 0; i < 40; i++) {
+            many.append(",\"x-h").append(i).append("\":\"v").append(i).append('\"');
+        }
+        ProxyServletResponse large = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        WireResponseWriter.applyDirectHeaderAndPositionBody(headerWire(many.toString()), large, "GET", state);
+        HeaderPolicy.ResponseHeaderAccumulator pooled = (HeaderPolicy.ResponseHeaderAccumulator) state.accumulator;
+        assertEquals("v39", large.getHeader("x-h39"));
+        large.returnWrittenStorage();
+        assertEquals(64, pooled.names.length, "41 headers: the pair grew to 64 slots and is kept");
+        assertAllNull(pooled, "after the large response");
+        String[] kept = pooled.names;
+
+        // A small response in the large arrays; the hop-by-hop header leaves a stale last slot.
+        ProxyServletResponse small = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        WireResponseWriter.applyDirectHeaderAndPositionBody(headerWire(
+                "\"content-type\":\"text/plain\",\"keep-alive\":\"timeout=5\",\"x-a\":\"1\""), small, "GET", state);
+        small.returnWrittenStorage();
+        assertSame(kept, pooled.names, "the same arrays");
+        assertAllNull(pooled, "after a small response");
+
+        // Two headers on one response: the first is adopted (9 entries, 7 of
+        // them recorded), the second is replayed into the same record without
+        // being adopted. Whatever the pool holds afterwards holds no string.
+        ProxyServletResponse twice = new ProxyServletResponse(new MockHttpServletResponse(), null, null);
+        StringBuilder first = new StringBuilder("\"connection\":\"close\"");
+        for (int i = 0; i < 8; i++) {
+            first.append(",\"te").append(i == 0 ? "" : "x" + i).append("\":\"t").append(i).append('\"');
+        }
+        WireResponseWriter.applyDirectHeaderAndPositionBody(headerWire(first.toString()), twice, "GET", state);
+        WireResponseWriter.applyDirectHeaderAndPositionBody(headerWire("\"x-b\":\"2\""), twice, "GET", state);
+        twice.returnWrittenStorage();
+        assertAllNull(pooled, "after two headers on one response");
+        assertAllNull((HeaderPolicy.ResponseHeaderAccumulator) state.accumulator, "the pooled accumulator");
     }
 }

@@ -44,6 +44,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * one that really stopped gives it back. At most one buffer pair per thread
  * and idle period is ever released.
  *
+ * <p><strong>Shutdown.</strong> The thread is a daemon and ends by itself once
+ * nothing is watched, which without help is up to one (backed-off) idle period
+ * after the last grown buffer was used: up to 16 minutes in which it would keep
+ * the class loader of a stopped web application alive. {@link #drain()},
+ * called when the last Spring context that uses the bridge closes, makes it
+ * release every parked pair at once and end as soon as nothing is left.
+ *
  * <p>Cost on the dispatch path: none for a thread at the floors beyond a read
  * of two owner-only fields; one uncontended compare-and-set and one ordered
  * store per dispatch for a thread that holds a grown buffer.
@@ -82,6 +89,10 @@ final class DirectIdleSweep {
     /** The idle period doubles at most this many times. */
     static final int MAX_BACKOFF_SHIFT = 4;
 
+    /** How long {@link #drain()} keeps the sweeper releasing at once, and how often it then looks. */
+    static final long DRAIN_NANOS = TimeUnit.SECONDS.toNanos(5);
+    static final long DRAIN_INTERVAL_MILLIS = 20;
+
     /** Pause before another attempt to start the sweeper thread after one failed. */
     private static final long START_RETRY_NANOS = TimeUnit.SECONDS.toNanos(10);
 
@@ -115,6 +126,9 @@ final class DirectIdleSweep {
     private static Thread thread;
     private static long nextStartAttempt;
     private static boolean startFailed;
+    /** Set by {@link #drain()} until {@link #drainUntil} (or until the thread ends). Guarded by {@link #LOCK}. */
+    private static boolean draining;
+    private static long drainUntil;
 
     /** Serialises passes (the background thread and a test calling {@link #pass}). */
     private static final Object PASS = new Object();
@@ -164,6 +178,37 @@ final class DirectIdleSweep {
         }
     }
 
+    /**
+     * Release every parked grown pair now instead of after its idle period,
+     * and let the sweeper thread end as soon as nothing is watched (see the
+     * class comment). The buffers of a thread that is dispatching right now
+     * are released when it parks them, for {@link #DRAIN_NANOS}; after that
+     * the ordinary idle period applies again. A no-op without a sweeper
+     * thread. Safe at any time: a claim still goes through the hand-over of
+     * {@link BridgeThreadState#releaseIfParked}, so nothing is taken from a
+     * thread that uses it, and a thread that grows a buffer later is watched
+     * (and a sweeper started) as always.
+     */
+    static void drain() {
+        synchronized (LOCK) {
+            Thread sweeper = thread;
+            if (sweeper == null) {
+                return;
+            }
+            draining = true;
+            drainUntil = System.nanoTime() + DRAIN_NANOS;
+            // Out of its sleep: the pass runs now.
+            sweeper.interrupt();
+        }
+    }
+
+    /** Whether a sweeper thread is running (tests). */
+    static boolean running() {
+        synchronized (LOCK) {
+            return thread != null;
+        }
+    }
+
     /** Watched thread states (tests). */
     static int watchedCount() {
         synchronized (LOCK) {
@@ -192,13 +237,24 @@ final class DirectIdleSweep {
         boolean ended = false;
         try {
             for (;;) {
-                try {
-                    Thread.sleep(INTERVAL_MILLIS);
-                } catch (InterruptedException ignored) {
-                    // Nobody owns this thread but this class: keep sweeping.
+                boolean drain;
+                synchronized (LOCK) {
+                    drain = draining;
                 }
                 try {
-                    pass(System.nanoTime());
+                    Thread.sleep(drain ? DRAIN_INTERVAL_MILLIS : INTERVAL_MILLIS);
+                } catch (InterruptedException ignored) {
+                    // drain() (nobody else owns this thread): sweep now.
+                }
+                try {
+                    long now = System.nanoTime();
+                    synchronized (LOCK) {
+                        if (draining && now - drainUntil >= 0) {
+                            draining = false;
+                        }
+                        drain = draining;
+                    }
+                    pass(now, drain);
                 } catch (Throwable bestEffort) {
                     // Releasing is optional; try again at the next pass. An
                     // Error (out of memory) must not end this thread either:
@@ -208,6 +264,7 @@ final class DirectIdleSweep {
                 synchronized (LOCK) {
                     if (ENTRIES.isEmpty()) {
                         thread = null;
+                        draining = false;
                         ended = true;
                         return;
                     }
@@ -219,6 +276,7 @@ final class DirectIdleSweep {
                 synchronized (LOCK) {
                     if (thread == Thread.currentThread()) {
                         thread = null;
+                        draining = false;
                     }
                 }
             }
@@ -233,6 +291,15 @@ final class DirectIdleSweep {
      * @return the direct buffer capacity released by this pass, in bytes
      */
     static long pass(long now) {
+        return pass(now, false);
+    }
+
+    /**
+     * {@link #pass(long)}; with {@code releaseNow} ({@link #drain()}) every
+     * parked pair is released whatever its idle time, and the back-off
+     * bookkeeping is left alone.
+     */
+    static long pass(long now, boolean releaseNow) {
         synchronized (PASS) {
             Entry[] snapshot;
             synchronized (LOCK) {
@@ -250,6 +317,12 @@ final class DirectIdleSweep {
                 if (stamp <= 0) {
                     // Dispatching right now (or being swept by an earlier pass).
                     entry.seenStamp = 0;
+                    continue;
+                }
+                if (releaseNow) {
+                    long freed = state.releaseIfParked(stamp);
+                    entry.seenStamp = 0;
+                    released += Math.max(0, freed);
                     continue;
                 }
                 if (stamp != entry.seenStamp) {

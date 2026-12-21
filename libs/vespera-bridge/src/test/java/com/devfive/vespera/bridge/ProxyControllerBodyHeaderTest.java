@@ -324,14 +324,14 @@ class ProxyControllerBodyHeaderTest {
                 throw new AssertionError("a provably bodyless request must not open the stream");
             }
         };
-        assertEquals(0, VesperaProxyController.readBody(req).length);
+        assertEquals(0, ProxyRequestBody.readBody(req).length);
     }
 
     @Test
     void contentLengthZeroReadsEmpty() throws IOException {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", "/x");
         req.setContent(new byte[0]);
-        assertEquals(0, VesperaProxyController.readBody(req).length);
+        assertEquals(0, ProxyRequestBody.readBody(req).length);
     }
 
     @Test
@@ -340,7 +340,7 @@ class ProxyControllerBodyHeaderTest {
         req.setContent("hello".getBytes(StandardCharsets.UTF_8));
         assertEquals(
                 "hello",
-                new String(VesperaProxyController.readBody(req), StandardCharsets.UTF_8));
+                new String(ProxyRequestBody.readBody(req), StandardCharsets.UTF_8));
     }
 
     @Test
@@ -350,7 +350,7 @@ class ProxyControllerBodyHeaderTest {
 
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(req, 4));
+                () -> ProxyRequestBody.readBody(req, 4));
 
         assertEquals(413, e.getStatusCode().value());
     }
@@ -367,7 +367,7 @@ class ProxyControllerBodyHeaderTest {
 
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(req, 4));
+                () -> ProxyRequestBody.readBody(req, 4));
 
         assertEquals(413, e.getStatusCode().value());
     }
@@ -382,7 +382,7 @@ class ProxyControllerBodyHeaderTest {
         };
         req.setContent("hello".getBytes(StandardCharsets.UTF_8));
 
-        byte[] body = VesperaProxyController.readBody(req, Long.MAX_VALUE);
+        byte[] body = ProxyRequestBody.readBody(req, Long.MAX_VALUE);
 
         assertEquals("hello", new String(body, StandardCharsets.UTF_8));
     }
@@ -392,7 +392,7 @@ class ProxyControllerBodyHeaderTest {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", "/x");
         req.setContent("hello".getBytes(StandardCharsets.UTF_8));
 
-        assertEquals(5, VesperaProxyController.readBody(req, 0).length);
+        assertEquals(5, ProxyRequestBody.readBody(req, 0).length);
     }
 
     @Test
@@ -407,7 +407,7 @@ class ProxyControllerBodyHeaderTest {
 
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(req, RequestShape.from(req), 4));
+                () -> ProxyRequestBody.readBody(req, RequestShape.from(req), 4));
 
         assertEquals(413, e.getStatusCode().value());
     }
@@ -418,7 +418,7 @@ class ProxyControllerBodyHeaderTest {
         // too large to allocate in a unit test). The stream never ends: the read must stop
         // one byte past the bound, not run on toward the single-array ceiling.
         byte[] atBound = new byte[16];
-        assertEquals(16, VesperaProxyController.readBufferedBody(
+        assertEquals(16, ProxyRequestBody.readBufferedBody(
                 new ByteArrayInputStream(atBound), -1, 100, 16).length);
 
         InputStream endless = new InputStream() {
@@ -429,7 +429,7 @@ class ProxyControllerBodyHeaderTest {
         };
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBufferedBody(endless, -1, 100, 16));
+                () -> ProxyRequestBody.readBufferedBody(endless, -1, 100, 16));
 
         assertEquals(413, e.getStatusCode().value());
         assertTrue(e.getReason().contains("built-in 16-byte single-array bound"), e.getReason());
@@ -447,7 +447,7 @@ class ProxyControllerBodyHeaderTest {
 
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> VesperaProxyController.readBody(
+                () -> ProxyRequestBody.readBody(
                         req,
                         RequestShape.from(req),
                         VesperaProxyController.DEFAULT_MAX_BUFFERED_REQUEST_BYTES));

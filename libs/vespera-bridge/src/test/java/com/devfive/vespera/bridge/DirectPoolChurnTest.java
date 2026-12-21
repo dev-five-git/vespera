@@ -290,12 +290,12 @@ class DirectPoolChurnTest {
         assertSame(wire, response.array());
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         response.position(5);
-        VesperaDirectBufferPool.writeDirectBody(response, out, null);
+        DirectBodyCopy.writeDirectBody(response, out, null);
         assertEquals("response", out.toString(StandardCharsets.UTF_8));
         // A direct body without a state (a virtual thread) copies through a scratch of its own.
         ByteBuffer direct = ByteBuffer.allocateDirect(40 * KIB);
         java.io.ByteArrayOutputStream copied = new java.io.ByteArrayOutputStream();
-        VesperaDirectBufferPool.writeDirectBody(direct, copied, null);
+        DirectBodyCopy.writeDirectBody(direct, copied, null);
         assertEquals(40 * KIB, copied.size());
         BridgeThreadState state = BridgeThreadState.peek();
         assertTrue(state == null || state.bodyScratch == null, "no per-thread body scratch was created");

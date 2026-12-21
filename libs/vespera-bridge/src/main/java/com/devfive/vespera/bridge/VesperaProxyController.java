@@ -481,10 +481,20 @@ public class VesperaProxyController {
         // Every other mode materialises the REQUEST body (STREAMING only
         // streams the response), so all of them honour the same
         // vespera.bridge.max-buffered-request-bytes cap.
-        if (effectiveMode != DispatchMode.DIRECT && nativeRequestTap == null
+        if ((effectiveMode != DispatchMode.DIRECT || !virtualThread) && nativeRequestTap == null
                 && ProxyRequestBody.singleCopy(request, shape, maxBufferedRequestBytes,
                         smartResolver != null ? smartResolver.maxSyncBytes()
                                 : SmartDispatchModeResolver.DEFAULT_MAX_SYNC_BYTES)) {
+            if (effectiveMode == DispatchMode.DIRECT) {
+                // Read straight into the pooled direct request buffer, behind
+                // the wire header: no body-sized array (a virtual thread has
+                // no pooled buffers and takes the array path below).
+                direct.dispatch(response, appName, method, path, query,
+                        forwardedHeaders(request, null, exchange), null,
+                        new DirectRequestBody(request, shape, maxBufferedRequestBytes, exchange),
+                        Boolean.FALSE, exchange);
+                return null;
+            }
             // A declared, gated length: read the servlet stream straight into
             // the wire request (one array, no body-sized copy).
             byte[] wireReq = ProxyRequestBody.encodeWithBody(appName, method, path, query,
@@ -638,24 +648,6 @@ public class VesperaProxyController {
         return mode == DispatchMode.DIRECT && avoidDirect ? DispatchMode.STREAMING : mode;
     }
 
-    // Package-private (not private) so unit tests can exercise the
-    // bodyless fast path and length-based reads with MockHttpServletRequest.
-    // The reading itself lives in ProxyRequestBody.
-    static byte[] readBody(HttpServletRequest request) throws IOException {
-        return readBody(request, 0);
-    }
-
-    static byte[] readBody(HttpServletRequest request, long maxBufferedRequestBytes)
-            throws IOException {
-        return readBody(request, RequestShape.from(request), maxBufferedRequestBytes);
-    }
-
-    static byte[] readBody(
-            HttpServletRequest request, RequestShape shape, long maxBufferedRequestBytes)
-            throws IOException {
-        return ProxyRequestBody.readBody(request, shape, maxBufferedRequestBytes);
-    }
-
     /**
      * The servlet request stream handed to {@code BIDIRECTIONAL_STREAMING},
      * after checking that a multipart body was not already consumed (see
@@ -666,34 +658,6 @@ public class VesperaProxyController {
         InputStream in = request.getInputStream();
         MultipartBodySupport.rejectIfConsumed(request, shape, in);
         return in;
-    }
-
-    static byte[] readBufferedBody(InputStream in, long contentLength, long cap)
-            throws IOException {
-        return readBufferedBody(in, contentLength, cap, VesperaWireCodec.MAX_FRAME_BODY);
-    }
-
-    /**
-     * {@link #readBufferedBody(InputStream, long, long)} with the frame bound as a
-     * parameter (tests pass a small one; production passes
-     * {@link VesperaWireCodec#MAX_FRAME_BODY}).
-     */
-    static byte[] readBufferedBody(InputStream in, long contentLength, long cap, long frameBound)
-            throws IOException {
-        return ProxyRequestBody.readBufferedBody(in, contentLength, cap, frameBound);
-    }
-
-    static void rejectAboveDefaultBufferedLimit(long bodyLength) {
-        ProxyRequestBody.rejectAboveDefaultBufferedLimit(bodyLength);
-    }
-
-    /**
-     * {@code 413} for a declared length the single-array bound cannot hold;
-     * names the built-in bound, never a {@code max-buffered-request-bytes}
-     * value the user did not set.
-     */
-    static ResponseStatusException declaredAboveSingleArrayBound(long actualBytes, long cap) {
-        return ProxyRequestBody.declaredAboveFrameBound(actualBytes, cap, VesperaWireCodec.MAX_FRAME_BODY);
     }
 
     /**

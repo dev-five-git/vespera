@@ -198,7 +198,7 @@ class HandlerRanTest {
         ByteBuffer body = ByteBuffer.allocateDirect(5).put("hello".getBytes(StandardCharsets.UTF_8)).flip();
         ByteBufferStream stream = new ByteBufferStream();
         boolean servlet61 = ServletByteBufferWrite.available();
-        VesperaDirectBufferPool.writeDirectBody(body, stream);
+        DirectBodyCopy.writeDirectBody(body, stream);
         assertEquals("hello", stream.bytes.toString(StandardCharsets.UTF_8));
         assertEquals(servlet61 ? 1 : 0, stream.byteBufferWrites);
 
@@ -208,7 +208,7 @@ class HandlerRanTest {
         PlainStream plain = new PlainStream();
         ByteBuffer again = ByteBuffer.allocateDirect(2).put((byte) 'o').put((byte) 'k').flip();
         assertFalse(ServletByteBufferWrite.tryWrite(plain, again));
-        VesperaDirectBufferPool.writeDirectBody(again, plain);
+        DirectBodyCopy.writeDirectBody(again, plain);
         assertEquals("ok", plain.bytes.toString(StandardCharsets.UTF_8));
         assertFalse(ServletByteBufferWrite.tryWrite(new ByteArrayOutputStream(), again));
     }

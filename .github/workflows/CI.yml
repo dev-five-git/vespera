@@ -580,6 +580,12 @@ jobs:
           # changepacks diffs against the merge-base with baseBranch (main);
           # a shallow clone has no merge-base, which breaks stacked PRs.
           fetch-depth: 0
+      # This job runs both committed Gradle wrappers (the warm-up below and the
+      # action's own metadata discovery), on a pull request's tree: check the
+      # wrapper jars first, like every other job that runs a gradlew.
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          min-wrapper-count: 3
       # `changepacks check --remote` runs `./gradlew` metadata discovery in
       # both Java wrapper projects (libs/vespera-bridge, libs/vespera-bridge-gradle-plugin)
       # and resolves their plugins from the Plugin Portal / Maven Central. The

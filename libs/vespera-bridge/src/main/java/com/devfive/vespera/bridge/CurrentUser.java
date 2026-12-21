@@ -168,11 +168,11 @@ final class CurrentUser {
      * another user owns is never trusted, even when it is 0755: its owner can
      * rename the probe before it is read. Non-POSIX file systems trust it only
      * when {@code self} owns it and its ACL passes the extraction-directory
-     * rule ({@link VesperaNativeLoader#aclTrustedFor}): an overridden
+     * rule ({@link NativeExtractionDir#aclTrustedFor}): an overridden
      * {@code java.io.tmpdir} that another user can write to is refused.
      */
     static boolean trustedTmpdir(Path dir, UserPrincipal self) throws IOException {
-        if (!VesperaNativeLoader.posixSupported(dir)) {
+        if (!NativeExtractionDir.posixSupported(dir)) {
             return aclTrustedTmpdir(dir, self);
         }
         PosixFileAttributes attrs = Files.readAttributes(dir, PosixFileAttributes.class);
@@ -198,7 +198,7 @@ final class CurrentUser {
             return false;
         }
         return self.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
-                && VesperaNativeLoader.aclTrustedFor(dir, self, self);
+                && NativeExtractionDir.aclTrustedFor(dir, self, self);
     }
 
     /** The sticky bit, read through the {@code unix} view (absent on some file systems: not sticky). */

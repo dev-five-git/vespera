@@ -989,13 +989,21 @@ servlet pool (e.g. 200 Tomcat threads) the steady-state cost is:
   their memory is returned by the next GC that processes them, like any direct
   buffer. A thread at the starting sizes is never touched and pays nothing for
   this; one holding a grown buffer pays one compare-and-set per dispatch.
+  The sweeper thread ends by itself once nothing is left to watch; when the
+  last Spring context that uses the bridge closes (or the runtime is shut
+  down) the idle grown buffers are released at once and the thread ends with
+  them, so a stopped web application does not keep it for an idle period.
   A response larger than the response buffer costs one native stash fetch,
   not a second handler run; if the grown buffer cannot be allocated (direct
   memory exhausted) the response is streamed from the stash instead of lost.
   The heap scratches (512 B header parse, 256 B header encode) follow the
   same rule; the body-copy scratch is a fixed 16 KiB (only used when the
   container stream takes no `ByteBuffer`, i.e. Servlet 6.0 / Boot 3 or a
-  filter-wrapped stream). Lower `vespera.direct.maxBufferBytes` if off-heap
+  filter-wrapped stream). The request body goes the other way through the
+  same means: a body with a declared length up to the 256 KiB DIRECT gate
+  (other than a form or multipart body) is read from the servlet stream
+  straight into the pooled request buffer, so a DIRECT request allocates no
+  array of its body's size. Lower `vespera.direct.maxBufferBytes` if off-heap
   pressure matters more than the DIRECT copy savings.
 - **Runtime workers**: one fixed set of async workers for the whole process
   (default: logical CPUs). `SYNC`/`DIRECT` drive their request future on the
