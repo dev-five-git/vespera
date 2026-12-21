@@ -722,8 +722,8 @@ async fn bidirectional_with_header_break_when_receiver_dropped_mid_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bidirectional_with_header_slow_producer_delivers_every_chunk() {
     // The handler (`echo_bytes`) reads the whole body before it responds, so
-    // the first two pulls run inline on this thread (the small-body fast
-    // path; their sleeps block the caller). Pull 3 and `End` come from the
+    // the first three pulls run inline on this thread (the small-body fast
+    // path; their sleeps block the caller). Pull 4 and `End` come from the
     // producer thread; the Data pulls sleep before sending (`End` does not),
     // so the handler's body
     // read really waits (`Poll::Pending`) across those sleeps. The pending
@@ -741,7 +741,7 @@ async fn bidirectional_with_header_slow_producer_delivers_every_chunk() {
     let counter_clone = Arc::clone(&counter);
     let pull = move || -> RequestChunk {
         let mut g = counter_clone.lock().unwrap();
-        if *g >= 3 {
+        if *g >= 4 {
             return RequestChunk::End;
         }
         *g += 1;
@@ -775,13 +775,13 @@ async fn bidirectional_with_header_slow_producer_delivers_every_chunk() {
     assert_header_before_chunks(&events);
     let (header_json, _) = decode_wire(&single_header(&header_buf));
     assert_eq!(header_json["status"].as_u64(), Some(200));
-    assert_eq!(body_buf.lock().unwrap().as_slice(), b"chunkchunkchunk");
+    assert_eq!(body_buf.lock().unwrap().as_slice(), b"chunkchunkchunkchunk");
 }
 
 /// Pull sequence `Data(empty)`, `Data("X")`, `End`: the empty read must be
 /// skipped, not treated as EOF or as an abort.  `spawned = false` dispatches
 /// on the test's `block_on` thread, where the inline fast path serves the
-/// first two pulls, and the pull records its thread so that variant checks
+/// first pulls, and the pull records its thread so that variant checks
 /// they ran there.  `spawned = true` runs inside `tokio::spawn`, where the
 /// producer serves the pulls (its empty-pull back-off skip).  A spawned
 /// dispatch never runs on the `block_on` thread, so a thread check would pass
@@ -847,7 +847,7 @@ async fn run_empty_pull_chunk_skip(spawned: bool) {
         assert_eq!(
             on_caller[..2],
             [true, true],
-            "the first two pulls must run inline on the block_on thread"
+            "the first pulls must run inline on the block_on thread"
         );
     }
 }

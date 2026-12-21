@@ -5,8 +5,8 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bidirectional_closing_invokes_close_after_full_read() {
     // M3 regression: when the handler reads the request body (the inline
-    // fast path serves the first two pulls, `foo` and `bar`, on this
-    // `block_on` thread; the third pull, EOF, lazily starts the producer),
+    // fast path serves the first three pulls, `foo`, `bar` and `baz`, on this
+    // `block_on` thread; the fourth pull, EOF, lazily starts the producer),
     // the `request_close` hook fires exactly once after the response is
     // drained. This is what lets the
     // JNI layer close a Java `InputStream` so a producer parked in a
@@ -19,7 +19,7 @@ async fn bidirectional_closing_invokes_close_after_full_read() {
         &[],
     );
 
-    let chunks = vec![b"foo".to_vec(), b"bar".to_vec()];
+    let chunks = vec![b"foo".to_vec(), b"bar".to_vec(), b"baz".to_vec()];
     let chunks_iter = Mutex::new(chunks.into_iter());
     let pull = move || -> RequestChunk {
         chunks_iter
@@ -49,7 +49,7 @@ async fn bidirectional_closing_invokes_close_after_full_read() {
 
     let (header_json, _) = decode_wire(&header);
     assert_eq!(header_json["status"].as_u64(), Some(200));
-    assert_eq!(body_buf.lock().unwrap().as_slice(), b"foobar");
+    assert_eq!(body_buf.lock().unwrap().as_slice(), b"foobarbaz");
     assert_eq!(
         close_calls.load(Ordering::SeqCst),
         1,

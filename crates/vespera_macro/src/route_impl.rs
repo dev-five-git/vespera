@@ -445,8 +445,8 @@ pub fn process_route_attribute(
     // read source files through the file cache: a fresh epoch re-checks
     // their mtimes (rust-analyzer's long-lived proc-macro server).
     crate::schema_macro::file_cache::bump_epoch();
-    let item_fn: RouteFnHead =
-        syn::parse2(item.clone()).map_err(|error| route_item_error(&item, &error))?;
+    let item_fn =
+        item_error::parse_route_fn(&item).map_err(|error| route_item_error(&item, &error))?;
     validate_route_fn(&item_fn)?;
     let source_file = proc_macro2::Span::call_site().local_file();
     let inline_module = crate::cron_impl::inline_module_of(

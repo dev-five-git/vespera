@@ -88,12 +88,17 @@ pub enum ResumableDirectWrite {
 /// Holds the serialized wire header, the body bytes already produced, and
 /// the **unread** remainder of the response body.  At most the one body
 /// frame that does not fit is read and kept (bounded by
-/// `max_buffered_response_bytes`); nothing after it is drained, so an
-/// unbounded body (a long download, an event stream) can be handed to a
-/// streaming sink instead.  Dropping it drops the response.
+/// `max_buffered_response_bytes`) — as the body produced it, without a copy;
+/// nothing after it is drained, so an unbounded body (a long download, an
+/// event stream) can be handed to a streaming sink instead.  Dropping it
+/// drops the response.
 pub struct PendingDirectResponse {
-    header: Vec<u8>,
-    prefix: Vec<u8>,
+    /// The wire header (`..header_len`), then the body bytes produced before
+    /// the frame that did not fit: one allocation, sized exactly.
+    head: Vec<u8>,
+    header_len: usize,
+    /// The body frame that did not fit, kept zero-copy (empty when none).
+    tail: Bytes,
     body: Option<Body>,
     exact_remaining: Option<u64>,
     prefers_streaming: bool,
@@ -116,21 +121,21 @@ impl std::fmt::Debug for PendingDirectResponse {
 impl PendingDirectResponse {
     /// An already fully materialised wire response (no body left to read).
     ///
-    /// The wire is split at its header boundary (`4 + u32 BE len`): the
-    /// header half is what [`Self::stream`] hands `on_header`, the body half
-    /// is the `prefix` it hands `on_chunk` (writes copy both halves).
-    fn materialized(mut wire: Vec<u8>) -> Self {
-        let header_end = wire
+    /// The wire is kept whole; its header boundary (`4 + u32 BE len`) splits
+    /// what [`Self::stream`] hands `on_header` from the body it hands
+    /// `on_chunk` (writes copy the wire as is).
+    fn materialized(wire: Vec<u8>) -> Self {
+        let header_len = wire
             .first_chunk::<4>()
             .map_or(0, |len| {
                 4usize
                     .saturating_add(usize::try_from(u32::from_be_bytes(*len)).unwrap_or(usize::MAX))
             })
             .min(wire.len());
-        let prefix = wire.split_off(header_end);
         Self {
-            header: wire,
-            prefix,
+            head: wire,
+            header_len,
+            tail: Bytes::new(),
             body: None,
             exact_remaining: Some(0),
             prefers_streaming: false,
@@ -139,17 +144,31 @@ impl PendingDirectResponse {
         }
     }
 
-    fn with_body(header: Vec<u8>, prefix: Vec<u8>, body: Body, prefers_streaming: bool) -> Self {
+    /// `head` = header (`..header_len`) + body bytes produced so far, `tail`
+    /// the frame that did not fit, `body` the unread rest.
+    fn with_body(
+        head: Vec<u8>,
+        header_len: usize,
+        tail: Bytes,
+        body: Body,
+        prefers_streaming: bool,
+    ) -> Self {
         let exact_remaining = body.size_hint().exact();
         Self {
-            header,
-            prefix,
+            head,
+            header_len,
+            tail,
             body: Some(body),
             exact_remaining,
             prefers_streaming,
             #[cfg(feature = "tracing")]
             span: tracing::Span::current(),
         }
+    }
+
+    /// Body bytes already read (after the header).
+    fn prefix_len(&self) -> usize {
+        (self.head.len() - self.header_len).saturating_add(self.tail.len())
     }
 
     /// Size of the complete wire response in bytes: exact when
@@ -159,13 +178,12 @@ impl PendingDirectResponse {
     /// Saturates at `usize::MAX`.
     #[must_use]
     pub fn required_bytes(&self) -> usize {
-        let known = self.header.len().saturating_add(self.prefix.len());
         let rest = match (&self.body, self.exact_remaining) {
             (None, _) => 0,
             (Some(_), Some(exact)) => usize::try_from(exact).unwrap_or(usize::MAX),
             (Some(_), None) => 1,
         };
-        known.saturating_add(rest)
+        self.held_bytes().saturating_add(rest)
     }
 
     /// Bytes this response holds in memory now: the serialized header plus
@@ -173,7 +191,7 @@ impl PendingDirectResponse {
     /// counted (it stays with the response's body stream).
     #[must_use]
     pub fn held_bytes(&self) -> usize {
-        self.header.len().saturating_add(self.prefix.len())
+        self.head.len().saturating_add(self.tail.len())
     }
 
     /// Whether [`Self::required_bytes`] is the exact final size.
@@ -205,13 +223,14 @@ impl PendingDirectResponse {
         done.unwrap_or_else(|| Self::materialized(timeout_wire()).copy_into(out))
     }
 
-    /// Copy the known bytes (header + prefix) into `out`, or report overflow.
+    /// Copy the known bytes (header + body read so far) into `out`, or
+    /// report overflow.
     fn copy_known(&self, out: &mut [u8]) -> Option<usize> {
-        let header_len = self.header.len();
-        let known = header_len.checked_add(self.prefix.len())?;
+        let head_len = self.head.len();
+        let known = head_len.checked_add(self.tail.len())?;
         let dst = out.get_mut(..known)?;
-        dst[..header_len].copy_from_slice(&self.header);
-        dst[header_len..].copy_from_slice(&self.prefix);
+        dst[..head_len].copy_from_slice(&self.head);
+        dst[head_len..].copy_from_slice(&self.tail);
         Some(known)
     }
 
@@ -236,13 +255,14 @@ impl PendingDirectResponse {
             return ResumableDirectWrite::Complete(written);
         };
         let max = max_buffered_response_bytes();
+        let header_len = self.header_len;
         loop {
             match body.frame().await {
                 Some(Ok(frame)) => {
                     let Ok(data) = frame.into_data() else {
                         continue;
                     };
-                    if exceeds_cap(max, written - self.header.len(), data.len()) {
+                    if exceeds_cap(max, written - header_len, data.len()) {
                         return Self::materialized(response_too_large_wire(max)).copy_into(out);
                     }
                     if let Some(dst) = written
@@ -252,12 +272,13 @@ impl PendingDirectResponse {
                         dst.copy_from_slice(&data);
                         written += data.len();
                     } else {
-                        // Keep everything produced so far for the next call.
-                        let mut prefix = out[self.header.len()..written].to_vec();
-                        prefix.extend_from_slice(&data);
+                        // Keep everything produced so far for the next call:
+                        // what `out` holds (exact-size copy) and the frame
+                        // that did not fit (as is).
                         return ResumableDirectWrite::Overflow(Self::with_body(
-                            self.header,
-                            prefix,
+                            out[..written].to_vec(),
+                            header_len,
+                            data,
                             body,
                             self.prefers_streaming,
                         ));
@@ -283,7 +304,7 @@ impl PendingDirectResponse {
         H: FnMut(&[u8]),
         F: FnMut(&[u8]) -> ControlFlow<()>,
     {
-        on_header(&self.header);
+        on_header(&self.head[..self.header_len]);
         #[cfg(feature = "tracing")]
         let span = self.span.clone();
         let tail = self.stream_tail(&mut on_chunk);
@@ -298,8 +319,12 @@ impl PendingDirectResponse {
     where
         F: FnMut(&[u8]) -> ControlFlow<()>,
     {
-        if !self.prefix.is_empty() && on_chunk(&self.prefix).is_break() {
-            return StreamOutcome::SinkStopped;
+        // The body read so far: the bytes after the header, then the kept
+        // frame (two sink calls at most, each without a copy).
+        for read in [&self.head[self.header_len..], &self.tail[..]] {
+            if !read.is_empty() && on_chunk(read).is_break() {
+                return StreamOutcome::SinkStopped;
+            }
         }
         match self.body {
             Some(body) => stream_body_tail(body, on_chunk, true).await,
@@ -315,20 +340,21 @@ impl PendingDirectResponse {
     /// known up front from an exact size hint or counted by draining (so an
     /// unbounded body can no longer be drained forever either).
     async fn into_exact_overflow(self, out: &mut [u8]) -> DirectWriteResult {
-        let known = self.header.len().saturating_add(self.prefix.len());
+        let known = self.held_bytes();
+        let prefix_len = self.prefix_len();
         let Some(mut body) = self.body else {
             return DirectWriteResult::Overflow(known);
         };
         let max = max_buffered_response_bytes();
         if let Some(exact) = self.exact_remaining {
             let exact = usize::try_from(exact).unwrap_or(usize::MAX);
-            if exceeds_cap(max, self.prefix.len(), exact) {
+            if exceeds_cap(max, prefix_len, exact) {
                 return write_wire_into(out, &response_too_large_wire(max));
             }
             return DirectWriteResult::Overflow(known.saturating_add(exact));
         }
-        let header_len = self.header.len();
-        let mut body_len = self.prefix.len();
+        let header_len = self.header_len;
+        let mut body_len = prefix_len;
         loop {
             match body.frame().await {
                 Some(Ok(frame)) => {
@@ -477,9 +503,11 @@ pub async fn finish_resumable(
             || build_wire_header_bytes(status, &headers, &metadata),
             <[u8]>::to_vec,
         );
+        let header_len = header.len();
         return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
             header,
-            Vec::new(),
+            header_len,
+            Bytes::new(),
             body,
             prefers_streaming,
         ));
@@ -507,13 +535,13 @@ pub async fn finish_resumable(
                     dst.copy_from_slice(&data);
                     written += data.len();
                 } else {
-                    // Stop draining: keep what was produced and the unread
-                    // rest of the body for the caller.
-                    let mut prefix = out[header_total..written].to_vec();
-                    prefix.extend_from_slice(&data);
+                    // Stop draining: keep what was produced (header and body
+                    // so far in ONE exact-size copy, the frame that did not
+                    // fit as is) and the unread rest of the body.
                     return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
-                        out[..header_total].to_vec(),
-                        prefix,
+                        out[..written].to_vec(),
+                        header_total,
+                        data,
                         body,
                         false,
                     ));

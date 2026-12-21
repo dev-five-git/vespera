@@ -26,7 +26,8 @@
 //! path-loaded file, however deep. Ungated edges only, for the modules every
 //! build loads ([`Reach::OpenOnly`]).
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use syn::Item;
@@ -82,30 +83,27 @@ struct PathBlock {
 
 /// The `mod` declarations of a file.
 #[derive(Default)]
-struct ModDecls {
+pub(in crate::collector) struct ModDecls {
     decls: Vec<ModDecl>,
     path_blocks: Vec<PathBlock>,
 }
 
 /// The `mod` declarations of `file` (none when it is unreadable or does not
-/// parse, or holds no `mod` text at all).
-fn mod_decls(file: &Path) -> std::rc::Rc<ModDecls> {
-    file_cache::derived(file, |content| {
-        let mut collector = Collector::default();
-        if content.contains("mod")
-            && let Ok(ast) = syn::parse_file(content)
-        {
-            // The file's own inner `#![cfg(..)]` gates every `mod` it declares
-            // (R93-MR1-M1), as an outer `cfg` on each would.
-            let inner = attrs_test_only(&ast.attrs);
-            collector.items(&ast.items, &mut Vec::new(), inner);
-        }
-        ModDecls {
-            decls: collector.decls,
-            path_blocks: collector.path_blocks,
-        }
-    })
-    .unwrap_or_default()
+/// parse), read off its `file_facts`.
+fn mod_decls(file: &Path) -> std::rc::Rc<crate::collector::file_facts::FileFacts> {
+    crate::collector::file_facts::of(file).unwrap_or_default()
+}
+
+/// The [`ModDecls`] of a file's `items`. `inner_test_only`: the file's own
+/// inner `#![cfg(..)]` is test-only, which gates every `mod` it declares
+/// (R93-MR1-M1), as an outer `cfg` on each would.
+pub(in crate::collector) fn mod_decls_of(items: &[Item], inner_test_only: bool) -> ModDecls {
+    let mut collector = Collector::default();
+    collector.items(items, &mut Vec::new(), inner_test_only);
+    ModDecls {
+        decls: collector.decls,
+        path_blocks: collector.path_blocks,
+    }
 }
 
 /// Gathers a file's [`ModDecls`] while walking its items.
@@ -248,8 +246,8 @@ fn start_nodes(root: &TreeRoot, reach: Reach) -> Vec<Node> {
 /// that id.
 fn children(file: &Path, children_dir: &Path, reach: Reach, within: Option<usize>) -> Vec<Node> {
     let mut nodes = Vec::new();
-    let mods = mod_decls(file);
-    for decl in mods.decls.iter().filter(|decl| {
+    let facts = mod_decls(file);
+    for decl in facts.mod_decls.decls.iter().filter(|decl| {
         (reach == Reach::Any || !decl.gated)
             && within.is_none_or(|id| decl.inline.iter().any(|block| block.id == id))
     }) {
@@ -319,7 +317,31 @@ pub(super) struct PathDecl {
 /// rustc's directory rules and every `cfg` ignored (a gated declaration is
 /// listed with `gated`). A file no declaration reaches is not compiled, so its
 /// declarations are not listed.
-pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
+///
+/// The walk reads every module file of the crate, and each `vespera!`
+/// expansion classifies files through several scopes (the route cache key,
+/// the collector, the documented view): it is kept while none of the files
+/// it read changed (`file_cache::Tracked`, confirmed once per epoch).
+pub(super) fn path_declarations(src_dir: &Path) -> std::rc::Rc<Vec<PathDecl>> {
+    type Memo = HashMap<PathBuf, file_cache::Tracked<std::rc::Rc<Vec<PathDecl>>>>;
+    thread_local! {
+        static MEMO: RefCell<Memo> = RefCell::new(HashMap::new());
+    }
+    if let Some(decls) = MEMO.with(|memo| {
+        memo.borrow_mut()
+            .get_mut(src_dir)
+            .and_then(file_cache::Tracked::get)
+    }) {
+        return decls;
+    }
+    let entry = file_cache::Tracked::compute(|| std::rc::Rc::new(walk_path_declarations(src_dir)));
+    let decls = std::rc::Rc::clone(entry.peek());
+    MEMO.with(|memo| memo.borrow_mut().insert(src_dir.to_path_buf(), entry));
+    decls
+}
+
+/// [`path_declarations`], walked.
+fn walk_path_declarations(src_dir: &Path) -> Vec<PathDecl> {
     let mut decls = Vec::new();
     // Visited by (file, children_dir), as in `tree_of` (R82-MR1-L1, canonical
     // directories R83-MR1-L1).
@@ -334,7 +356,8 @@ pub(super) fn path_declarations(src_dir: &Path) -> Vec<PathDecl> {
     while let Some(Node { file, children_dir }) = pending.pop() {
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
         if visited.insert(visit_key(&key, &children_dir)) {
-            let mods = mod_decls(&file);
+            let facts = mod_decls(&file);
+            let mods = &facts.mod_decls;
             for decl in &mods.decls {
                 if let Some(target) = path_target(&file, &children_dir, decl) {
                     decls.push(PathDecl {

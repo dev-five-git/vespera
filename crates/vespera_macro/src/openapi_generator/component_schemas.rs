@@ -53,10 +53,23 @@ pub(super) fn input_names(
     }) {
         return std::sync::Arc::default();
     }
+    // Only names leave this function, so the definitions are parsed with
+    // proc-macro2's fallback forced: no token crosses the compiler bridge
+    // (declared first, so the hold outlives every parsed item).
+    let _forced = crate::schema_macro::file_cache::force_fallback();
     let items: Vec<Option<syn::Item>> = documented
         .iter()
         .map(|s| syn::parse_str::<syn::Item>(&s.definition).ok())
         .collect();
+    // Each type's scoped keys, in `scoped` order (one pass, not one scan of
+    // `scoped` per type).
+    let mut scoped_keys: HashMap<&str, Vec<&str>> = HashMap::new();
+    for entry in scoped {
+        scoped_keys
+            .entry(entry.name)
+            .or_default()
+            .extend(entry.keys.iter().map(String::as_str));
+    }
     let sources: Vec<request_view::ViewSource<'_>> = documented
         .iter()
         .zip(&items)
@@ -64,11 +77,10 @@ pub(super) fn input_names(
             Some(request_view::ViewSource {
                 name: &meta.name,
                 rust_ident: meta.rust_ident.as_deref(),
-                scoped_keys: scoped
-                    .iter()
-                    .filter(|entry| entry.name == meta.name)
-                    .flat_map(|entry| entry.keys.iter().map(String::as_str))
-                    .collect(),
+                scoped_keys: scoped_keys
+                    .get(meta.name.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
                 item: item.as_ref()?,
             })
         })
@@ -83,12 +95,26 @@ pub(super) fn without_identical_inputs(
     input_names: &request_view::InputNames,
     schemas: &BTreeMap<String, vespera_core::schema::Schema>,
 ) -> Option<request_view::InputNames> {
-    let as_json = |name: &str| schemas.get(name).map(serde_json::to_value);
+    // Both views serialize through one `Serialize` impl, so equal JSON is
+    // equal text: they are compared as bytes written into two reused buffers
+    // (no JSON value tree per view). A view that does not serialize matches
+    // only another that does not either.
+    let (mut component_json, mut input_json) = (Vec::new(), Vec::new());
+    let serialize = |schema: &vespera_core::schema::Schema, out: &mut Vec<u8>| {
+        out.clear();
+        serde_json::to_writer(&mut *out, schema).is_ok()
+    };
     let identical: BTreeSet<&String> = input_names
         .iter()
         .filter(|(component, input)| {
-            schemas.contains_key(component.as_str())
-                && as_json(component).map(Result::ok) == as_json(input).map(Result::ok)
+            let (Some(component), Some(input)) =
+                (schemas.get(component.as_str()), schemas.get(input.as_str()))
+            else {
+                return false;
+            };
+            let component_ok = serialize(component, &mut component_json);
+            let input_ok = serialize(input, &mut input_json);
+            component_ok == input_ok && (!component_ok || component_json == input_json)
         })
         .map(|(_, input)| input)
         .collect();
@@ -229,127 +255,6 @@ pub(super) fn collapse_request_only_inputs(
             )
         })?;
     Ok(())
-}
-
-/// Every component reachable from `pending` (its `$ref`s, transitively).
-fn reach(
-    schemas: &BTreeMap<String, vespera_core::schema::Schema>,
-    mut pending: Vec<String>,
-) -> BTreeSet<String> {
-    let mut reached: BTreeSet<String> = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if let Some(schema) = schemas.get(&name)
-            && reached.insert(name)
-        {
-            let value = serde_json::to_value(schema).unwrap_or_default();
-            collect_component_refs(&value, &mut pending);
-        }
-    }
-    reached
-}
-
-/// The component `$ref`s of `paths`, split by side.
-struct PathRefs {
-    /// Request parameters and bodies (see [`collect_path_item_refs`]).
-    request: Vec<String>,
-    /// Everything else (responses, callbacks, ...).
-    other: Vec<String>,
-}
-
-fn path_refs(paths: &BTreeMap<String, vespera_core::route::PathItem>) -> PathRefs {
-    let mut refs = PathRefs {
-        request: Vec::new(),
-        other: Vec::new(),
-    };
-    for item in paths.values() {
-        // Serialization of these plain data types cannot fail.
-        let value = serde_json::to_value(item).unwrap_or_default();
-        collect_path_item_refs(&value, &mut refs);
-    }
-    refs
-}
-
-/// Keys whose value is literal data (an example or a default value), not a
-/// schema: a `$ref` inside one is not a reference.
-const LITERAL_DATA_KEYS: [&str; 6] = ["example", "examples", "default", "const", "enum", "value"];
-
-/// Keys whose value maps names (property, status, media type, ...) to schemas
-/// or OpenAPI objects: the keys inside are names, never keywords, so a
-/// property literally named `example` still counts.
-const NAME_MAP_KEYS: [&str; 10] = [
-    "properties",
-    "patternProperties",
-    "dependentSchemas",
-    "$defs",
-    "definitions",
-    "responses",
-    "callbacks",
-    "content",
-    "headers",
-    "encoding",
-];
-
-/// Component names of every `$ref` inside `value`, skipping literal data.
-fn collect_component_refs(value: &serde_json::Value, out: &mut Vec<String>) {
-    collect_refs_in(value, false, out);
-}
-
-/// [`collect_component_refs`] for `value`; `names` marks a name map (see
-/// [`NAME_MAP_KEYS`]) whose keys are not checked.
-fn collect_refs_in(value: &serde_json::Value, names: bool, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(map) if names => {
-            for child in map.values() {
-                collect_refs_in(child, false, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, child) in map {
-                if LITERAL_DATA_KEYS.contains(&key.as_str()) {
-                    continue;
-                }
-                if key == "$ref"
-                    && let Some(name) = child.as_str().and_then(schema_name_of_ref)
-                {
-                    out.push(name);
-                }
-                collect_refs_in(child, NAME_MAP_KEYS.contains(&key.as_str()), out);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for child in items {
-                collect_refs_in(child, false, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The `$ref`s of one serialized path item, split into [`PathRefs`]: the
-/// request side is the path-level `parameters`, and each operation's
-/// `parameters` and `requestBody` (both deserialized). Only operation-level
-/// keys count: a response schema with a property named `parameters` or
-/// `requestBody` is not a request.
-fn collect_path_item_refs(item: &serde_json::Value, refs: &mut PathRefs) {
-    const METHODS: [&str; 8] = [
-        "get", "put", "post", "delete", "options", "head", "patch", "trace",
-    ];
-    for (key, child) in item.as_object().into_iter().flatten() {
-        if key == "parameters" {
-            collect_component_refs(child, &mut refs.request);
-        } else if METHODS.contains(&key.as_str())
-            && let Some(operation) = child.as_object()
-        {
-            for (op_key, op_child) in operation {
-                let out = if op_key == "parameters" || op_key == "requestBody" {
-                    &mut refs.request
-                } else {
-                    &mut refs.other
-                };
-                collect_refs_in(op_child, NAME_MAP_KEYS.contains(&op_key.as_str()), out);
-            }
-        }
-    }
 }
 
 /// Build schema name and definition lookup maps from metadata.
@@ -676,12 +581,13 @@ pub(super) fn build_struct_file_index(
 /// used only for a struct without a source identity.
 fn struct_default_file<'a>(
     struct_meta: &crate::metadata::StructMetadata,
-    file_cache: &'a HashMap<String, syn::File>,
+    file_cache: &FileLookup<'a>,
     struct_file_index: &HashMap<String, &str>,
 ) -> Option<&'a syn::File> {
     if let Some(identity) = struct_meta.source_identity.as_deref() {
-        return identity_file(identity).and_then(|path| file_for_path(file_cache, path));
+        return identity_file(identity).and_then(|path| file_cache.file_for_path(path));
     }
+    let file_cache = file_cache.file_cache;
     struct_file_index
         .get(&struct_meta.name)
         .or_else(|| {
@@ -699,24 +605,48 @@ fn identity_file(identity: &str) -> Option<&str> {
     base.rsplit_once("::").map(|(file, _ident)| file)
 }
 
-/// The cached file AST at `path`. The identity spells its file as the
-/// compiler reported it (cwd-relative, `\` on Windows, `.` components), while
-/// `file_cache` is keyed by the collector's normalized route paths, so an
-/// exact miss falls back to the entry with the same comparison key
-/// ([`normalize_path_key`]). The exact lookup stays the fast path.
-fn file_for_path<'a>(
+/// The route-file ASTs of one generation, looked up by a struct identity's
+/// file (see [`FileLookup::file_for_path`]).
+struct FileLookup<'a> {
     file_cache: &'a HashMap<String, syn::File>,
-    path: &str,
-) -> Option<&'a syn::File> {
-    if let Some(ast) = file_cache.get(path) {
-        return Some(ast);
+    /// The working directory and every entry by its comparison key, built on
+    /// the first exact miss (the first entry of a key wins, as a scan in map
+    /// order finds it).
+    normalized: std::cell::OnceCell<(std::path::PathBuf, HashMap<String, &'a syn::File>)>,
+}
+
+impl<'a> FileLookup<'a> {
+    fn new(file_cache: &'a HashMap<String, syn::File>) -> Self {
+        Self {
+            file_cache,
+            normalized: std::cell::OnceCell::new(),
+        }
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let wanted = crate::file_utils::normalize_path_key(path, &cwd);
-    file_cache
-        .iter()
-        .find(|(key, _)| crate::file_utils::normalize_path_key(key, &cwd) == wanted)
-        .map(|(_, ast)| ast)
+
+    /// The cached file AST at `path`. The identity spells its file as the
+    /// compiler reported it (cwd-relative, `\` on Windows, `.` components),
+    /// while `file_cache` is keyed by the collector's normalized route paths,
+    /// so an exact miss falls back to the entry with the same comparison key
+    /// ([`normalize_path_key`]). The exact lookup stays the fast path; the
+    /// keys are normalized once per generation, not once per struct.
+    fn file_for_path(&self, path: &str) -> Option<&'a syn::File> {
+        if let Some(ast) = self.file_cache.get(path) {
+            return Some(ast);
+        }
+        let (cwd, by_key) = self.normalized.get_or_init(|| {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let mut by_key = HashMap::with_capacity(self.file_cache.len());
+            for (key, ast) in self.file_cache {
+                by_key
+                    .entry(crate::file_utils::normalize_path_key(key, &cwd))
+                    .or_insert(ast);
+            }
+            (cwd, by_key)
+        });
+        by_key
+            .get(&crate::file_utils::normalize_path_key(path, cwd))
+            .copied()
+    }
 }
 
 /// Parse struct and enum definitions into `OpenAPI` component schemas.
@@ -820,6 +750,7 @@ pub(super) fn parse_component_schemas(
     // (non-`Send`) AST for Priority-2 default extraction and run on
     // this thread; everything else parses + builds on workers
     // returning plain `Schema` data.
+    let file_lookup = FileLookup::new(file_cache);
     let mut ast_backed: Vec<(&crate::metadata::StructMetadata, &syn::File)> = Vec::new();
     let mut parallel_jobs: Vec<&crate::metadata::StructMetadata> = Vec::new();
     for struct_meta in metadata.structs.iter().filter(|s| s.include_in_openapi) {
@@ -830,7 +761,7 @@ pub(super) fn parse_component_schemas(
         // wrong OpenAPI default; a struct whose file is not indexed now
         // simply forgoes Priority-2 extraction (other default sources still
         // apply) rather than risking an incorrect value.
-        let file_ast = struct_default_file(struct_meta, file_cache, struct_file_index);
+        let file_ast = struct_default_file(struct_meta, &file_lookup, struct_file_index);
         match file_ast {
             Some(ast) => ast_backed.push((struct_meta, ast)),
             None => parallel_jobs.push(struct_meta),
@@ -875,7 +806,7 @@ pub(super) fn reject_internally_tagged_in_document(
                 .flat_map(BTreeMap::values);
             for media in request.chain(responses) {
                 if let Some(vespera_core::schema::SchemaRef::Inline(schema)) = &media.schema {
-                    check_internally_tagged(&format!("{method} {path}"), schema, schemas)?;
+                    check_internally_tagged(&format_args!("{method} {path}"), schema, schemas)?;
                 }
             }
         }
@@ -895,14 +826,14 @@ fn reject_internally_tagged_non_object_refs(
     schemas: &BTreeMap<String, vespera_core::schema::Schema>,
 ) -> syn::Result<()> {
     for (enum_name, schema) in schemas {
-        check_internally_tagged(enum_name, schema, schemas)?;
+        check_internally_tagged(&enum_name, schema, schemas)?;
     }
     Ok(())
 }
 
 /// The internally tagged non-object check of one schema named `enum_name`.
 fn check_internally_tagged(
-    enum_name: &str,
+    enum_name: &dyn std::fmt::Display,
     schema: &vespera_core::schema::Schema,
     schemas: &BTreeMap<String, vespera_core::schema::Schema>,
 ) -> syn::Result<()> {
@@ -964,10 +895,16 @@ fn check_internally_tagged(
     Ok(())
 }
 
+mod refs;
 mod rust_scope;
+
+use refs::{path_refs, reach};
 
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod tests_literal_refs;
+
+#[cfg(test)]
+mod tests_identical_inputs;

@@ -43,6 +43,9 @@ publish = false
 
 [workspace]
 
+[features]
+extra = []
+
 [dependencies]
 vespera = { path = "$repoFwd/crates/vespera" }
 serde = { version = "1", features = ["derive"] }
@@ -87,6 +90,18 @@ for ($f = 0; $f -lt $files; $f++) {
     [void]$sb.AppendLine("use vespera::Validated;`nuse vespera::axum::extract::{Path, Query};`nuse crate::models::{AppError, AppResult, ItemPath, SharedPagination};`nuse crate::models::AppResult as ApiResult;`n")
   }
   $lo = $f * $per; $hi = [Math]::Min($Routes, $lo + $per) - 1
+  # Per-file extras that exercise the collector's pre-filters and the
+  # request-view fixpoint / collapse: a `not_found`-style identifier (the
+  # `not` + `cfg` text pre-filters), a request-only DTO (its `{Name}Input`
+  # view is collapsed back onto `{Name}`), a `cfg(not(test))` / `cfg(test)`
+  # twin route pair, a feature-gated route and a `#[cfg(test)] mod tests`.
+  [void]$sb.AppendLine("pub fn not_found_g$f() -> &'static str { `"cannot find`" }`n")
+  [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct Create$f { pub name: String, pub note: Option<String>, pub tags: Vec<String> }`n")
+  [void]$sb.AppendLine("#[vespera::route(post, path = `"/create$f`")]`npub async fn create$f(Json(body): Json<Create$f>) -> Json<u64> { Json(body.tags.len() as u64) }`n")
+  [void]$sb.AppendLine("#[cfg(not(test))]`n#[vespera::route(get, path = `"/twin$f`")]`npub async fn twin$f() -> &'static str { `"prod`" }`n")
+  [void]$sb.AppendLine("#[cfg(test)]`n#[vespera::route(get, path = `"/twin$f`")]`npub async fn twin$f() -> &'static str { `"test`" }`n")
+  [void]$sb.AppendLine("#[cfg(feature = `"extra`")]`n#[vespera::route(get, path = `"/gated$f`")]`npub async fn gated$f() -> &'static str { `"gated`" }`n")
+  [void]$sb.AppendLine("#[cfg(test)]`nmod tests {`n    use super::*;`n    #[test]`n    fn not_found_is_text() { assert_eq!(not_found_g$f(), `"cannot find`"); }`n}`n")
   for ($i = $lo; $i -le $hi; $i++) {
     $rule = if ($Extended) { "#[schema(min_length = 1)] " } else { "" }
     [void]$sb.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct Req$i { pub id: u64, $($rule)pub name: String, pub note: Option<String>, pub tags: Vec<String>, pub score: f64, pub active: bool }`n")
@@ -127,6 +142,14 @@ for ($f = 0; $f -lt $files; $f++) {
   }
   [IO.File]::WriteAllText("$Out\src\routes\g$f.rs", $sb.ToString())
 }
+# A `#[cfg]`-gated route module: its routes reach the router as gated
+# `.route(..)` statements (checked against the ungated claims).
+[void]$modLines.AppendLine("#[cfg(feature = `"extra`")]`npub mod gated;")
+$gated = New-Object Text.StringBuilder
+for ($g = 0; $g -lt 3; $g++) {
+  [void]$gated.AppendLine("#[vespera::route(get, path = `"/g$g`")]`npub async fn extra$g() -> &'static str { `"extra`" }`n")
+}
+[IO.File]::WriteAllText("$Out\src\routes\gated.rs", $gated.ToString())
 [IO.File]::WriteAllText("$Out\src\routes\mod.rs", $modLines.ToString())
 
 if ($Control) {

@@ -169,6 +169,7 @@ impl WireRequestHeader<'_> {
     /// into the request extensions dispatch inserts (see
     /// [`ConnectionInfo`]); the principal is cloned.
     #[must_use]
+    #[cfg(test)]
     pub fn connection_info(&self) -> ConnectionInfo {
         ConnectionInfo {
             principal: self.principal.clone(),
@@ -176,8 +177,10 @@ impl WireRequestHeader<'_> {
         }
     }
 
-    /// [`Self::connection_info`], moving the principal out instead of
-    /// cloning it (the parser already built it owned).
+    /// The optional `remote_addr` / `scheme` / `principal` fields, parsed
+    /// into the request extensions dispatch inserts (see [`ConnectionInfo`]),
+    /// moving the principal out instead of cloning it (the parser already
+    /// built it owned).
     #[must_use]
     pub fn take_connection_info(&mut self) -> ConnectionInfo {
         ConnectionInfo {

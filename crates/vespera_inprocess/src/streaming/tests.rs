@@ -1,7 +1,6 @@
-use super::inline_pull::InlineState;
+use super::shared::BidiShared;
 use super::{
-    ChannelBody, Delivery, RequestProducerHandle, RequestSourceCloser, StreamOutcome,
-    emit_header_then_stream_body,
+    ChannelBody, Delivery, RequestSourceCloser, StreamOutcome, emit_header_then_stream_body,
 };
 use crate::bounded::Deadline;
 use crate::envelope::ResponseMetadata;
@@ -11,8 +10,18 @@ use http_body::{Body as HttpBody, Frame};
 use http_body_util::BodyExt;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
+
+/// A producer-slot semaphore of `$permits` for one call site: the production
+/// cap is a `'static` semaphore, so the test seam takes a `static` of its
+/// own (one per expansion; nothing is leaked, which Miri would report).
+macro_rules! slots {
+    ($permits:expr) => {{
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new($permits);
+        &SLOTS
+    }};
+}
 
 /// A panicking user close hook must be CONTAINED by `close_if_started`:
 /// the method also runs from `Drop` during unwind, where an escaping panic
@@ -33,18 +42,15 @@ fn close_hook_panic_is_contained() {
     // runtime (the empty task is never driven or awaited) — we only need a
     // handle present so the producer counts as "started".
     let join_handle = runtime.spawn(async {});
-    let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(Some(join_handle)));
+    let shared = BidiShared::new(false);
+    shared.lock_slot().handle = Some(join_handle);
 
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hook_runs = Arc::clone(&runs);
-    let mut closer = RequestSourceCloser::new(
-        Arc::clone(&producer_handle),
-        InlineState::new(false),
-        move || {
-            hook_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            panic!("hook boom");
-        },
-    );
+    let mut closer = RequestSourceCloser::new(&shared, move || {
+        hook_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("hook boom");
+    });
     // Returns normally — the panic is caught inside `close_if_started`.
     closer.close_if_started();
     // The hook really ran (and panicked): a skipped hook must not pass.
@@ -203,39 +209,39 @@ async fn trailers_and_empty_data_frames_are_ignored_before_payload() {
 
 #[tokio::test]
 async fn channel_body_without_a_producer_is_clean_eof() {
-    let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
-    let mut body = ChannelBody {
+    let mut body: ChannelBody<BoxedPull> = ChannelBody {
         rx: None,
         pull_chunk: None,
         capacity: 1,
-        producer_handle,
         max_bytes: 0,
         received: 0,
-        limit_exceeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        clean_end: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        slots: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        slots: Some(slots!(1)),
         permit_wait: None,
         inline_budget: 0,
         inline_pending: Bytes::new(),
-        inline: InlineState::new(false),
+        shared: BidiShared::new(false),
         failed: false,
     };
 
     assert!(body.frame().await.is_none());
 }
 
-fn channel_body<P>(pull: P) -> ChannelBody
+/// A pull closure behind one type, so differently built bodies unify.
+type BoxedPull = Box<dyn FnMut() -> crate::RequestChunk + Send>;
+
+fn channel_body<P>(pull: P) -> ChannelBody<BoxedPull>
 where
     P: FnMut() -> crate::RequestChunk + Send + 'static,
 {
-    ChannelBody::new(
-        pull,
-        Arc::new(Mutex::new(None)),
-        0,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        // Closed inline gate: these tests exercise the spawned producer.
-        InlineState::new(false),
-    )
+    // Closed inline gate: these tests exercise the spawned producer.
+    body_with(pull, 0, BidiShared::new(false))
+}
+
+fn body_with<P>(pull: P, max_bytes: usize, shared: Arc<BidiShared>) -> ChannelBody<BoxedPull>
+where
+    P: FnMut() -> crate::RequestChunk + Send + 'static,
+{
+    ChannelBody::new(Box::new(pull), max_bytes, shared)
 }
 
 /// While the producer has not sent anything, the body reports `Pending` (the
@@ -299,20 +305,21 @@ async fn channel_close_is_eof_only_after_a_clean_end(
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     drop(tx);
-    let mut body = ChannelBody {
+    let shared = BidiShared::new(false);
+    shared
+        .clean_end
+        .store(clean_end, std::sync::atomic::Ordering::Release);
+    let mut body: ChannelBody<BoxedPull> = ChannelBody {
         rx: Some(rx),
         pull_chunk: None,
         capacity: 1,
-        producer_handle: Arc::new(Mutex::new(None)),
         max_bytes: 0,
         received: 0,
-        limit_exceeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        clean_end: Arc::new(std::sync::atomic::AtomicBool::new(clean_end)),
-        slots: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        slots: Some(slots!(1)),
         permit_wait: None,
         inline_budget: 0,
         inline_pending: Bytes::new(),
-        inline: InlineState::new(false),
+        shared,
         failed: false,
     };
     let first = body.frame().await;
@@ -345,7 +352,7 @@ async fn failed_body_keeps_failing_on_every_poll(#[case] which: u8) {
         // Producer delivers two bytes against a cap of one.
         1 => {
             let mut sent = false;
-            let mut body = ChannelBody::new(
+            let mut body = body_with(
                 move || {
                     if sent {
                         crate::RequestChunk::End
@@ -354,35 +361,21 @@ async fn failed_body_keeps_failing_on_every_poll(#[case] which: u8) {
                         crate::RequestChunk::Data(b"ab".to_vec())
                     }
                 },
-                Arc::new(Mutex::new(None)),
                 1,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                InlineState::new(false),
+                BidiShared::new(false),
             );
             body.capacity = 1;
             body
         }
         // The dispatch finished before the producer could start.
         2 => {
-            let inline = InlineState::new(false);
-            inline.finish();
-            ChannelBody::new(
-                || crate::RequestChunk::End,
-                Arc::new(Mutex::new(None)),
-                0,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                inline,
-            )
+            let shared = BidiShared::new(false);
+            shared.finish();
+            body_with(|| crate::RequestChunk::End, 0, shared)
         }
         // Inline pull reports `Error` (multi-thread `block_on`, no task id).
         _ => {
-            let mut body = ChannelBody::new(
-                || crate::RequestChunk::Error,
-                Arc::new(Mutex::new(None)),
-                0,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                InlineState::new(true),
-            );
+            let mut body = body_with(|| crate::RequestChunk::Error, 0, BidiShared::new(true));
             body.inline_budget = 2;
             body
         }
@@ -403,9 +396,9 @@ fn pre_header_error_body_sink_stop_is_reported() {
     let mut header = Vec::new();
     let outcome = super::pre_header_error(
         Delivery::HeaderFirst,
-        &mut |bytes: &[u8]| header.extend_from_slice(bytes),
+        &mut |bytes: &mut Vec<u8>| header.extend_from_slice(bytes),
         &mut |_: &[u8]| ControlFlow::Break(()),
-        &wire,
+        wire,
     );
     assert_eq!(outcome, StreamOutcome::SinkStopped);
     assert_eq!(decode_status(&header), 400);
@@ -447,15 +440,15 @@ async fn validation_body_error_sends_its_message_through_chunks() {
 /// boxing, and a saturated cap leaves the body pending until a slot frees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn producer_slot_waits_while_saturated() {
-    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let slots = slots!(1);
     let mut first = channel_body(|| crate::RequestChunk::End);
-    first.slots = Some(Arc::clone(&slots));
+    first.slots = Some(slots);
     let held = std::future::poll_fn(|cx| first.poll_producer_slot(cx)).await;
     assert!(held.is_some(), "uncontended slot");
     assert!(first.permit_wait.is_none(), "fast path does not box");
 
     let mut second = channel_body(|| crate::RequestChunk::End);
-    second.slots = Some(Arc::clone(&slots));
+    second.slots = Some(slots);
     let pending =
         std::future::poll_fn(|cx| Poll::Ready(second.poll_producer_slot(cx).is_pending())).await;
     assert!(pending, "saturated cap waits");
@@ -467,7 +460,7 @@ async fn producer_slot_waits_while_saturated() {
 
     slots.close();
     let mut third = channel_body(|| crate::RequestChunk::End);
-    third.slots = Some(Arc::clone(&slots));
+    third.slots = Some(slots);
     let closed = std::future::poll_fn(|cx| third.poll_producer_slot(cx)).await;
     assert!(closed.is_none(), "a closed semaphore runs uncapped");
 }
@@ -476,7 +469,7 @@ async fn producer_slot_waits_while_saturated() {
 /// thread) and starts once a slot frees up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn body_waits_for_a_producer_slot() {
-    let slots = Arc::new(tokio::sync::Semaphore::new(0));
+    let slots = slots!(0);
     let mut sent = false;
     let mut body = channel_body(move || {
         if std::mem::replace(&mut sent, true) {
@@ -485,7 +478,7 @@ async fn body_waits_for_a_producer_slot() {
             crate::RequestChunk::Data(b"x".to_vec())
         }
     });
-    body.slots = Some(Arc::clone(&slots));
+    body.slots = Some(slots);
     let mut pinned = std::pin::Pin::new(&mut body);
     let first =
         std::future::poll_fn(|cx| Poll::Ready(pinned.as_mut().poll_frame(cx).is_pending())).await;
@@ -505,29 +498,25 @@ async fn body_waits_for_a_producer_slot() {
 async fn body_polled_after_the_dispatch_finished_never_reads_the_source() {
     let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pulls_in_source = Arc::clone(&pulls);
-    let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
-    let inline = InlineState::new(false);
-    let mut body = ChannelBody::new(
+    let shared = BidiShared::new(false);
+    let mut body = body_with(
         move || {
             pulls_in_source.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             crate::RequestChunk::End
         },
-        Arc::clone(&producer_handle),
         0,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        Arc::clone(&inline),
+        Arc::clone(&shared),
     );
     let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let closes_in_hook = Arc::clone(&hook_calls);
-    let mut source_closer =
-        RequestSourceCloser::new(Arc::clone(&producer_handle), inline, move || {
-            closes_in_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
+    let mut source_closer = RequestSourceCloser::new(&shared, move || {
+        closes_in_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
     source_closer.close_if_started();
 
     assert!(matches!(body.frame().await, Some(Err(_))));
     assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(producer_handle.lock().unwrap().is_none(), "no producer");
+    assert!(shared.lock_slot().handle.is_none(), "no producer");
     assert!(
         matches!(body.frame().await, Some(Err(_))),
         "still a failed body after the abort, never a clean EOF"
@@ -543,20 +532,18 @@ async fn body_polled_after_the_dispatch_finished_never_reads_the_source() {
 async fn a_finished_dispatch_does_not_wait_for_a_producer_slot() {
     let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pulls_in_source = Arc::clone(&pulls);
-    let inline = InlineState::new(false);
-    let mut body = ChannelBody::new(
+    let shared = BidiShared::new(false);
+    let mut body = body_with(
         move || {
             pulls_in_source.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             crate::RequestChunk::End
         },
-        Arc::new(Mutex::new(None)),
         0,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        Arc::clone(&inline),
+        Arc::clone(&shared),
     );
     // Every slot is held by another upload.
-    body.slots = Some(Arc::new(tokio::sync::Semaphore::new(0)));
-    inline.finish();
+    body.slots = Some(slots!(0));
+    shared.finish();
     let polled = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
     assert!(
         matches!(polled, Ok(Some(Err(_)))),
@@ -573,28 +560,25 @@ async fn a_finished_dispatch_does_not_wait_for_a_producer_slot() {
 async fn a_dispatch_finished_while_waiting_never_starts_the_producer() {
     let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pulls_in_source = Arc::clone(&pulls);
-    let producer_handle: RequestProducerHandle = Arc::new(Mutex::new(None));
-    let inline = InlineState::new(false);
-    let mut body = ChannelBody::new(
+    let shared = BidiShared::new(false);
+    let mut body = body_with(
         move || {
             pulls_in_source.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             crate::RequestChunk::End
         },
-        Arc::clone(&producer_handle),
         0,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        Arc::clone(&inline),
+        Arc::clone(&shared),
     );
-    let slots = Arc::new(tokio::sync::Semaphore::new(0));
-    body.slots = Some(Arc::clone(&slots));
+    let slots = slots!(0);
+    body.slots = Some(slots);
     let waiting =
         std::future::poll_fn(|cx| Poll::Ready(body.poll_start_producer(cx).is_pending())).await;
     assert!(waiting, "no slot: the body waits");
-    inline.finish();
+    shared.finish();
     slots.add_permits(1);
     let aborted = std::future::poll_fn(|cx| Poll::Ready(body.poll_start_producer(cx))).await;
     assert!(matches!(aborted, Poll::Ready(Err(_))), "{aborted:?}");
-    assert!(producer_handle.lock().unwrap().is_none(), "no producer");
+    assert!(shared.lock_slot().handle.is_none(), "no producer");
     assert!(body.permit_wait.is_none(), "the slot wait is dropped");
     assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(slots.available_permits(), 1, "the freed slot was returned");
@@ -618,16 +602,10 @@ impl std::task::Wake for CountingWake {
 /// finish itself must be what resolves the wait.
 #[test]
 fn a_dispatch_finishing_wakes_a_body_parked_for_a_slot() {
-    let inline = InlineState::new(false);
-    let mut body = ChannelBody::new(
-        || crate::RequestChunk::End,
-        Arc::new(Mutex::new(None)),
-        0,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        Arc::clone(&inline),
-    );
+    let shared = BidiShared::new(false);
+    let mut body = body_with(|| crate::RequestChunk::End, 0, Arc::clone(&shared));
     // Every slot is held by another upload, and none is released.
-    body.slots = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    body.slots = Some(slots!(0));
     let counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
     let waker = std::task::Waker::from(Arc::clone(&counter));
     let mut cx = Context::from_waker(&waker);
@@ -636,7 +614,7 @@ fn a_dispatch_finishing_wakes_a_body_parked_for_a_slot() {
         "parked for a slot"
     );
     assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-    inline.finish();
+    shared.finish();
     assert_eq!(
         counter.0.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -896,42 +874,92 @@ fn send_frame_waits_for_space_until_the_dispatch_finished(
     #[case] finish: bool,
     #[case] expected: bool,
 ) {
+    use super::producer::{ProducerWake, send_frame};
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let inline = InlineState::new(false);
-    assert!(super::producer::send_frame(
-        &tx,
-        Ok(Bytes::from_static(b"a")),
-        &inline
-    ));
+    let shared = BidiShared::new(false);
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
     let sender = {
-        let inline = Arc::clone(&inline);
-        std::thread::spawn(move || super::producer::send_frame(&tx, Ok(Bytes::new()), &inline))
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            // The producer thread registers its wake-up once, like
+            // `spawn_request_producer`.
+            let wake = ProducerWake::register(&shared);
+            assert!(send_frame(
+                &tx,
+                Ok(Bytes::from_static(b"a")),
+                &shared,
+                &wake
+            ));
+            parked_tx.send(()).unwrap();
+            let blocked = send_frame(&tx, Ok(Bytes::new()), &shared, &wake);
+            let (closed_tx, closed_rx) = tokio::sync::mpsc::channel(1);
+            drop(closed_rx);
+            assert!(!send_frame(&closed_tx, Ok(Bytes::new()), &shared, &wake));
+            blocked
+        })
     };
+    parked_rx.recv().unwrap();
     // Let the sender park on the full channel first (either order is
     // correct: `send_frame` re-checks after arming its wake-ups).
     std::thread::sleep(std::time::Duration::from_millis(20));
     if finish {
-        inline.finish();
+        shared.finish();
     } else {
         assert!(rx.try_recv().is_ok());
     }
     assert_eq!(sender.join().unwrap(), expected);
-    let (closed_tx, closed_rx) = tokio::sync::mpsc::channel(1);
-    drop(closed_rx);
-    assert!(!super::producer::send_frame(
-        &closed_tx,
-        Ok(Bytes::new()),
-        &inline
-    ));
 }
 
 /// A channel already full when the dispatch has finished is given up on
 /// without parking.
 #[test]
 fn send_frame_on_a_full_channel_after_finish_gives_up_at_once() {
+    use super::producer::{ProducerWake, send_frame};
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let inline = InlineState::new(false);
-    assert!(super::producer::send_frame(&tx, Ok(Bytes::new()), &inline));
-    inline.finish();
-    assert!(!super::producer::send_frame(&tx, Ok(Bytes::new()), &inline));
+    let shared = BidiShared::new(false);
+    let wake = ProducerWake::register(&shared);
+    assert!(send_frame(&tx, Ok(Bytes::new()), &shared, &wake));
+    shared.finish();
+    assert!(!send_frame(&tx, Ok(Bytes::new()), &shared, &wake));
+}
+
+/// Finish racing a send blocked on a full channel, many times over: the
+/// sender always returns (no lost wake-up) — `false` when the finish won,
+/// `true` when the receiver made room first.  Each round races the two from
+/// separate threads with no sleep, so both orders and the window between
+/// the sender's `finished` check and its park are exercised.
+#[test]
+fn finish_racing_a_blocked_send_never_hangs() {
+    use super::producer::{ProducerWake, send_frame};
+    // Fewer rounds under Miri, which interprets every thread switch.
+    let rounds = if cfg!(miri) { 4 } else { 200 };
+    for round in 0..rounds {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let shared = BidiShared::new(false);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sender = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let wake = ProducerWake::register(&shared);
+                assert!(send_frame(&tx, Ok(Bytes::new()), &shared, &wake));
+                let sent = send_frame(&tx, Ok(Bytes::new()), &shared, &wake);
+                done_tx.send(sent).unwrap();
+            })
+        };
+        if round % 2 == 0 {
+            shared.finish();
+        } else {
+            // Make room only after the first frame landed.
+            while rx.try_recv().is_err() {
+                std::thread::yield_now();
+            }
+        }
+        let sent = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a finish or free slot must wake the blocked sender");
+        if round % 2 == 1 {
+            assert!(sent, "the receiver made room and nothing finished");
+        }
+        sender.join().unwrap();
+    }
 }
