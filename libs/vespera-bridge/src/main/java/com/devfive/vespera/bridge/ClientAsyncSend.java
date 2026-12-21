@@ -14,6 +14,10 @@ import org.jspecify.annotations.Nullable;
  * of the native future {@code raw}, decodes the wire response (inline, or on
  * {@code executor}), and completes with it or with the bare failure.
  *
+ * <p>The bridge's own native future ({@link AsyncDispatch.ListeningFuture})
+ * calls it directly; any other future (a test transport) through one
+ * {@code whenComplete} stage.
+ *
  * <p>Once it completes exceptionally (cancelled, {@code orTimeout},
  * {@code completeExceptionally}, {@code obtrudeException}) it cancels
  * {@code raw}, which aborts the native dispatch ({@code cancel0}); a no-op once
@@ -34,7 +38,11 @@ final class ClientAsyncSend extends CompletableFuture<VesperaResponse>
 
     ClientAsyncSend start() {
         if (!raw.isDone()) {
-            raw.whenComplete(this);
+            if (raw instanceof AsyncDispatch.ListeningFuture listening) {
+                listening.onComplete(this);
+            } else {
+                raw.whenComplete(this);
+            }
             return this;
         }
         // Already answered (inline rejection, failed encode, fast handler): no stage to

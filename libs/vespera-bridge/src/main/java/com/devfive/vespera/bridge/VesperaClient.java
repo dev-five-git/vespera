@@ -83,7 +83,8 @@ public final class VesperaClient {
         @Override
         public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
             requireInitialized();
-            return VesperaBridge.dispatch(wireRequest);
+            // The bridge future that calls the client's future itself (no whenComplete stage).
+            return AsyncDispatch.dispatchListening(wireRequest);
         }
 
         @Override

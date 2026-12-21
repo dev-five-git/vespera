@@ -1,6 +1,11 @@
 package com.devfive.vespera.bridge;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.BiConsumer;
 import java.util.function.LongPredicate;
 
 /**
@@ -53,7 +58,7 @@ final class AsyncDispatch {
      * result that still arrives. Dependent stages are plain
      * {@link CompletableFuture}s.
      */
-    static final class CancellingFuture extends CompletableFuture<byte[]> {
+    static class CancellingFuture extends CompletableFuture<byte[]> {
         private final LongPredicate canceller;
         /** The native task token; {@code 0} until linked, and when nothing was spawned. */
         private volatile long token;
@@ -105,6 +110,122 @@ final class AsyncDispatch {
             if (t != 0) {
                 canceller.test(t);
             }
+        }
+    }
+
+    /**
+     * {@link #dispatch(byte[])} for a caller that wants its outcome through
+     * {@link ListeningFuture#onComplete} (the programmatic client).
+     */
+    static ListeningFuture dispatchListening(byte[] wireRequest) {
+        ListeningFuture future = new ListeningFuture(AsyncDispatch::cancel0);
+        future.link(dispatch0(future, wireRequest));
+        return future;
+    }
+
+    /**
+     * A {@link CancellingFuture} that hands its outcome to ONE listener itself,
+     * in place of a dependent {@code whenComplete} stage (a stage future and a
+     * completion node per dispatch). The listener is called exactly once, with
+     * what {@code whenComplete} would pass (a failure possibly wrapped in a
+     * {@link CompletionException}): on the thread that completes the future
+     * (the Tokio worker's {@code complete}, or whoever cancels / fails it), or
+     * inside {@link #onComplete} when the future is already done. Dependent
+     * stages attached the usual way still work.
+     */
+    static final class ListeningFuture extends CancellingFuture {
+        private static final VarHandle LISTENER;
+        /** In {@link #listener} once the listener was called: it is never called again. */
+        private static final Object TOLD = new Object();
+
+        static {
+            try {
+                LISTENER = MethodHandles.lookup().findVarHandle(ListeningFuture.class, "listener", Object.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
+        /** {@code null}, then the {@link BiConsumer}, then {@link #TOLD}. */
+        @SuppressWarnings("unused") // written through LISTENER
+        private volatile Object listener;
+
+        ListeningFuture(LongPredicate canceller) {
+            super(canceller);
+        }
+
+        /**
+         * Register the listener (at most one).
+         *
+         * @throws IllegalStateException when one was registered before
+         */
+        void onComplete(BiConsumer<? super byte[], ? super Throwable> callback) {
+            if (!LISTENER.compareAndSet(this, null, callback)) {
+                throw new IllegalStateException("this future already has its listener");
+            }
+            // Completed before the listener was visible to the completing thread: tell it here.
+            if (isDone()) {
+                tell();
+            }
+        }
+
+        /** Call the listener unless it was called (or is not registered yet: onComplete then does). */
+        private void tell() {
+            Object registered = listener;
+            if (registered == null || registered == TOLD || !LISTENER.compareAndSet(this, registered, TOLD)) {
+                return;
+            }
+            @SuppressWarnings("unchecked")
+            BiConsumer<? super byte[], ? super Throwable> callback =
+                    (BiConsumer<? super byte[], ? super Throwable>) registered;
+            byte[] value;
+            try {
+                value = join();
+            } catch (CompletionException | CancellationException failure) {
+                callback.accept(null, failure);
+                return;
+            }
+            callback.accept(value, null);
+        }
+
+        /** The native side completes the future through this method (a virtual JNI call). */
+        @Override
+        public boolean complete(byte[] value) {
+            boolean transitioned = super.complete(value);
+            if (transitioned) {
+                tell();
+            }
+            return transitioned;
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable ex) {
+            boolean transitioned = super.completeExceptionally(ex);
+            if (transitioned) {
+                tell();
+            }
+            return transitioned;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            boolean transitioned = super.cancel(mayInterruptIfRunning);
+            if (transitioned) {
+                tell();
+            }
+            return transitioned;
+        }
+
+        @Override
+        public void obtrudeValue(byte[] value) {
+            super.obtrudeValue(value);
+            tell();
+        }
+
+        @Override
+        public void obtrudeException(Throwable ex) {
+            super.obtrudeException(ex);
+            tell();
         }
     }
 

@@ -1,6 +1,8 @@
 package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -114,6 +116,117 @@ class AsyncDispatchTest {
         AsyncDispatch.linkCancellation(callers, TOKEN + 3, canceller);
         callers.obtrudeException(new IllegalStateException("y"));
         assertEquals(List.of(TOKEN, TOKEN + 1, TOKEN + 3), cancelled);
+    }
+
+    // ── ListeningFuture: the outcome goes to one listener, without a stage ──
+
+    private static final class Told implements java.util.function.BiConsumer<byte[], Throwable> {
+        final List<Object> calls = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void accept(byte[] value, Throwable failure) {
+            calls.add(failure != null ? failure : value);
+        }
+    }
+
+    @Test
+    void theListenerIsToldEveryOutcomeExactlyOnce() {
+        byte[] wire = {1, 2, 3};
+
+        // Completed after the listener registered (the native shape): told inside complete().
+        AsyncDispatch.ListeningFuture pending = new AsyncDispatch.ListeningFuture(canceller);
+        Told told = new Told();
+        pending.link(TOKEN);
+        pending.onComplete(told);
+        assertEquals(0, pending.getNumberOfDependents(), "no whenComplete stage");
+        assertTrue(told.calls.isEmpty());
+        assertTrue(pending.complete(wire));
+        assertEquals(List.of(wire), told.calls);
+        // Nothing afterwards reaches it again.
+        assertFalse(pending.complete(new byte[0]));
+        assertFalse(pending.completeExceptionally(new IllegalStateException()));
+        assertFalse(pending.cancel(true));
+        pending.obtrudeValue(new byte[] {9});
+        pending.obtrudeException(new IllegalStateException("late"));
+        assertEquals(List.of(wire), told.calls);
+        assertThrows(IllegalStateException.class, () -> pending.onComplete(new Told()));
+
+        // Completed before the listener registered (an inline rejection): told inside onComplete().
+        AsyncDispatch.ListeningFuture done = new AsyncDispatch.ListeningFuture(canceller);
+        done.complete(wire);
+        Told late = new Told();
+        done.onComplete(late);
+        assertEquals(List.of(wire), late.calls);
+
+        // Failures arrive as whenComplete would pass them, and still cancel the task.
+        cancelled.clear();
+        IllegalStateException boom = new IllegalStateException("boom");
+        AsyncDispatch.ListeningFuture failed = new AsyncDispatch.ListeningFuture(canceller);
+        Told failure = new Told();
+        failed.link(TOKEN + 1);
+        failed.onComplete(failure);
+        assertTrue(failed.completeExceptionally(boom));
+        assertEquals(1, failure.calls.size());
+        assertSame(boom, ((java.util.concurrent.CompletionException) failure.calls.get(0)).getCause());
+        assertEquals(List.of(TOKEN + 1), cancelled);
+
+        AsyncDispatch.ListeningFuture cancelledFuture = new AsyncDispatch.ListeningFuture(canceller);
+        Told cancellation = new Told();
+        cancelledFuture.link(TOKEN + 2);
+        cancelledFuture.onComplete(cancellation);
+        assertTrue(cancelledFuture.cancel(false));
+        assertEquals(1, cancellation.calls.size());
+        assertTrue(cancellation.calls.get(0) instanceof java.util.concurrent.CancellationException);
+        assertEquals(List.of(TOKEN + 1, TOKEN + 2), cancelled);
+
+        AsyncDispatch.ListeningFuture obtruded = new AsyncDispatch.ListeningFuture(canceller);
+        Told forced = new Told();
+        obtruded.link(TOKEN + 3);
+        obtruded.onComplete(forced);
+        obtruded.obtrudeException(boom);
+        assertEquals(1, forced.calls.size());
+        assertEquals(List.of(TOKEN + 1, TOKEN + 2, TOKEN + 3), cancelled);
+
+        AsyncDispatch.ListeningFuture value = new AsyncDispatch.ListeningFuture(canceller);
+        Told valued = new Told();
+        value.onComplete(valued);
+        value.obtrudeValue(wire);
+        assertEquals(List.of(wire), valued.calls);
+
+        // Ordinary dependent stages still work next to the listener.
+        AsyncDispatch.ListeningFuture staged = new AsyncDispatch.ListeningFuture(canceller);
+        CompletableFuture<Integer> length = staged.thenApply(bytes -> bytes.length);
+        staged.onComplete(new Told());
+        staged.complete(wire);
+        assertEquals(3, length.join());
+    }
+
+    /** A completion racing the registration: one of the two threads tells the listener, never both, never none. */
+    @Test
+    void aCompletionRacingTheRegistrationTellsTheListenerOnce() throws Exception {
+        byte[] wire = {7};
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 20_000; i++) {
+                AsyncDispatch.ListeningFuture future = new AsyncDispatch.ListeningFuture(canceller);
+                java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+                java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(2);
+                java.util.concurrent.Future<?> completer = pool.submit(() -> {
+                    start.await();
+                    return future.complete(wire);
+                });
+                java.util.concurrent.Future<?> registrar = pool.submit(() -> {
+                    start.await();
+                    future.onComplete((value, failure) -> calls.incrementAndGet());
+                    return null;
+                });
+                completer.get(10, TimeUnit.SECONDS);
+                registrar.get(10, TimeUnit.SECONDS);
+                assertEquals(1, calls.get(), "iteration " + i);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
