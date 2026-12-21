@@ -196,7 +196,7 @@ impl Precompressed {
     /// back by `include_bytes!`: a file corrupted in between (a truncated
     /// write, a zero-filled file after a crash, another tool's bytes under
     /// the same name) must not become the body a client is sent. Every
-    /// non-empty slot is checked to be one gzip member ([`member`]), and a
+    /// non-empty slot is checked to be one gzip member (`member`), and a
     /// bundle that serves no document at all is rejected: `vespera!` writes
     /// none for a router without docs routes.
     ///
