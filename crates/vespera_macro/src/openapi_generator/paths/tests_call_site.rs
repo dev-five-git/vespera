@@ -28,7 +28,11 @@ fn package() -> tempfile::TempDir {
 
 /// What one job sees: the call-site file, the layout's module directory and
 /// the definition `crate::models::X` resolves to.
-type Seen = (Option<std::path::PathBuf>, Option<std::path::PathBuf>, Option<String>);
+type Seen = (
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Option<String>,
+);
 
 fn see(_: &usize) -> syn::Result<Option<Seen>> {
     Ok(Some((
@@ -51,13 +55,26 @@ fn workers_resolve_crate_paths_in_the_callers_layout() {
     let parallel = parallel_filter_map_on(&jobs, &see, 4).unwrap();
 
     let (file, module_dir, definition) = &sequential[0];
-    assert_eq!(file.as_deref(), Some(temp.path().join("tests/api.rs").as_path()));
-    assert_eq!(module_dir.as_deref(), Some(temp.path().join("tests").as_path()));
-    assert!(definition.as_deref().is_some_and(|text| text.contains("from_tests")));
+    assert_eq!(
+        file.as_deref(),
+        Some(temp.path().join("tests/api.rs").as_path())
+    );
+    assert_eq!(
+        module_dir.as_deref(),
+        Some(temp.path().join("tests").as_path())
+    );
+    assert!(
+        definition
+            .as_deref()
+            .is_some_and(|text| text.contains("from_tests"))
+    );
     assert!(sequential.iter().all(|seen| seen == &sequential[0]));
     assert_eq!(parallel.len(), sequential.len());
     let other = parallel.iter().find(|seen| *seen != &sequential[0]);
-    assert!(other.is_none(), "a worker sees its caller's layout: {other:?}");
+    assert!(
+        other.is_none(),
+        "a worker sees its caller's layout: {other:?}"
+    );
 }
 
 /// The caller keeps its own call site while the fallback is forced on its

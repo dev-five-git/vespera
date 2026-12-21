@@ -553,13 +553,8 @@ fn memoized_collector(path: Option<&Path>) -> Rc<UseCollector> {
         let current = kept
             .map(|index| memo.remove(index))
             .filter(|(_, cached, _)| *cached == fingerprint);
-        let entry = current.unwrap_or_else(|| {
-            (
-                path.to_path_buf(),
-                fingerprint,
-                Rc::new(collector_at(path)),
-            )
-        });
+        let entry = current
+            .unwrap_or_else(|| (path.to_path_buf(), fingerprint, Rc::new(collector_at(path))));
         let collector = Rc::clone(&entry.2);
         if memo.len() >= COLLECTOR_MEMO_FILES {
             memo.remove(0);

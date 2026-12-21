@@ -28,9 +28,9 @@ use vespera_core::{
 
 use super::{
     openapi_io::{PreviousOutputs, vespera_dir, write_sidecar_if_changed},
-    stamps::{fingerprint_holds, note_fallback},
     sidecar_write::{content_addressed_bin, prune_superseded},
     stable_hash::{StableHasher, feed_str},
+    stamps::{fingerprint_holds, note_fallback},
 };
 use crate::router_codegen::ProcessedVesperaInput;
 

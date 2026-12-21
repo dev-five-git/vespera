@@ -858,10 +858,21 @@ fn a_restamped_header_keeps_the_metadata() {
     let read = read_fresh_cache(&path, &key).expect("verified by content");
 
     let restamped = read.header.restamped(&scan);
-    assert_eq!(restamped.files[&name], (Some(fingerprint), hash), "aged: trusted");
-    assert_eq!(restamped.restamped(&scan).files, restamped.files, "kept as recorded");
+    assert_eq!(
+        restamped.files[&name],
+        (Some(fingerprint), hash),
+        "aged: trusted"
+    );
+    assert_eq!(
+        restamped.restamped(&scan).files,
+        restamped.files,
+        "kept as recorded"
+    );
     // A file that left the scan keeps its hash and loses its fingerprint.
-    assert_eq!(restamped.restamped(&HashMap::new()).files[&name], (None, hash));
+    assert_eq!(
+        restamped.restamped(&HashMap::new()).files[&name],
+        (None, hash)
+    );
     // Content mode drops a fingerprint that was trusted.
     {
         let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
@@ -869,7 +880,10 @@ fn a_restamped_header_keeps_the_metadata() {
     }
 
     read.text.rewrite(&path, &read.header, &read.header);
-    assert!(std::fs::read_to_string(&path).unwrap().contains("[null,"), "unchanged: not written");
+    assert!(
+        std::fs::read_to_string(&path).unwrap().contains("[null,"),
+        "unchanged: not written"
+    );
     read.text.rewrite(&path, &read.header, &restamped);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("[null,"), "{text}");

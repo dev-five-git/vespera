@@ -82,7 +82,10 @@ pub async fn list() -> ApiResult<Vec<User>> { todo!() }
 #[test]
 fn signed_fns_follow_the_build_environment() {
     let krate = crate_with(&[
-        ("lib.rs", "pub type ApiResult<T> = Result<Json<T>, AppError>;\nmod env_twins;\n"),
+        (
+            "lib.rs",
+            "pub type ApiResult<T> = Result<Json<T>, AppError>;\nmod env_twins;\n",
+        ),
         (
             "env_twins.rs",
             "#[cfg(test)]\n#[route(get)]\npub async fn list() -> crate::ApiResult<TestUser> { todo!() }\n\
@@ -98,9 +101,16 @@ fn signed_fns_follow_the_build_environment() {
     let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", "tool");
     let binary = fn_definitions(&file)[0].signature.clone();
     assert_eq!(binary, stored_form(&file, 0), "computed for this build");
-    assert_ne!(binary, library, "the two builds expand the alias differently");
+    assert_ne!(
+        binary, library,
+        "the two builds expand the alias differently"
+    );
     // A file that vanished meanwhile has no fns under the new environment.
     let _pkg = crate::env_access::test_env::set_var("CARGO_PKG_NAME", "other");
     fs::remove_file(&file).unwrap();
-    assert_eq!(fn_definitions(&file).len(), 2, "same epoch: the content as read");
+    assert_eq!(
+        fn_definitions(&file).len(),
+        2,
+        "same epoch: the content as read"
+    );
 }

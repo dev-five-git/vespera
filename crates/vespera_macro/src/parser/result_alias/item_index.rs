@@ -151,7 +151,10 @@ mod tests {
         assert!(names(inner).expect("inline list").aliases.contains("Inner"));
         assert!(names(&other.items).is_none(), "unregistered");
         // A prefix of a registered list shares its address, not its names.
-        assert!(names(&file.items[..1]).is_none(), "a prefix is another list");
+        assert!(
+            names(&file.items[..1]).is_none(),
+            "a prefix is another list"
+        );
         set_open(false);
         assert!(names(&file.items).is_none(), "closed again");
         // Registering while closed is a no-op.

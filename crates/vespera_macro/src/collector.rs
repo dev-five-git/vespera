@@ -890,9 +890,9 @@ mod tests;
 #[cfg(test)]
 mod tests_inline_cfg;
 #[cfg(test)]
-mod tests_inner_cfg;
-#[cfg(test)]
 mod tests_inner_attrs;
+#[cfg(test)]
+mod tests_inner_cfg;
 #[cfg(test)]
 mod tests_not_test;
 #[cfg(test)]

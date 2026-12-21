@@ -73,10 +73,7 @@ enum Inputs {
 /// `hash`: its metadata only when it can be trusted.
 fn stamp(fingerprint: FileFingerprint, hash: Option<u64>, content_mode: bool) -> FileStamp {
     let trusted = !content_mode && !fingerprint.racy(file_cache::read_floor());
-    (
-        trusted.then(|| fingerprint.to_parts()).flatten(),
-        hash,
-    )
+    (trusted.then(|| fingerprint.to_parts()).flatten(), hash)
 }
 
 impl Record {
@@ -169,8 +166,7 @@ pub(super) fn storage_verdicts(
         }
     }
     profile::bump(profile::Counter::PersistedMiss);
-    let (value, deps) =
-        file_cache::tracked(|| compute(schema_storage, route_storage, folder_path));
+    let (value, deps) = file_cache::tracked(|| compute(schema_storage, route_storage, folder_path));
     if let Some(record) = deps.plain().and_then(|deps| record_of(key, value, &deps)) {
         write_record(record_path, &record);
     }

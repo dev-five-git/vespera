@@ -17,9 +17,18 @@ fn keeps_the_last_few_files() {
     bump_epoch();
     let first = memoized_collector(Some(&file(0)));
     let second = memoized_collector(Some(&file(1)));
-    assert!(Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))), "the last file");
-    assert!(Rc::ptr_eq(&first, &memoized_collector(Some(&file(0)))), "switching back");
-    assert!(Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))), "and forth");
+    assert!(
+        Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))),
+        "the last file"
+    );
+    assert!(
+        Rc::ptr_eq(&first, &memoized_collector(Some(&file(0)))),
+        "switching back"
+    );
+    assert!(
+        Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))),
+        "and forth"
+    );
 
     // An edit (another length) replaces the file's entry.
     std::fs::write(file(0), "pub struct Edited;").unwrap();
@@ -33,7 +42,10 @@ fn keeps_the_last_few_files() {
     }
     COLLECTOR_MEMO.with(|memo| assert_eq!(memo.borrow().len(), COLLECTOR_MEMO_FILES));
     assert!(Rc::ptr_eq(&kept, &memoized_collector(Some(&file(0)))));
-    assert!(!Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))), "evicted");
+    assert!(
+        !Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))),
+        "evicted"
+    );
     // No file: no bindings, nothing kept for it.
     assert!(memoized_collector(None).declarations.is_none());
 }

@@ -108,9 +108,7 @@ mod lookups;
 #[cfg(test)]
 pub use derived::derived_computes;
 pub use derived::derived_cutoff;
-pub use derived::{
-    Forced, canonicalize_cached, derived, force_fallback, with_fallback_parse,
-};
+pub use derived::{Forced, canonicalize_cached, derived, force_fallback, with_fallback_parse};
 /// Line-accurate per-file data, all from one fallback parse.
 mod facets;
 /// The metadata fingerprint the caches compare.
@@ -893,4 +891,3 @@ pub fn fk_lookup_contains(schema_path: &str, via_rel: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
-

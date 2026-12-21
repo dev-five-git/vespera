@@ -332,7 +332,6 @@ fn relative_to(file: &Path, dir: &Path) -> Option<String> {
     Some(names[skip..].join("/"))
 }
 
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;

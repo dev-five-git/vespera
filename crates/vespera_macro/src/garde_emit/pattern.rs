@@ -60,7 +60,9 @@ mod tests {
     fn a_syntax_error_names_the_field_and_the_fault() {
         let error = pattern_error("(", "name").expect("unclosed group");
         assert!(
-            error.starts_with(r#"vespera: `#[schema(pattern = "(")]` on field `name` is not a valid regex: "#),
+            error.starts_with(
+                r#"vespera: `#[schema(pattern = "(")]` on field `name` is not a valid regex: "#
+            ),
             "{error}"
         );
     }

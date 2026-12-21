@@ -17,7 +17,9 @@ use super::{
     cache::{ChildSpecError, MergeSpecCache},
     path_utils::{find_target_dir, resolve_manifest_relative},
     schema_merge::SchemaMergeGuard,
-    stamps::{fingerprint_holds, note_fallback, path_fingerprint, recordable_as, recordable_fingerprint},
+    stamps::{
+        fingerprint_holds, note_fallback, path_fingerprint, recordable_as, recordable_fingerprint,
+    },
 };
 
 pub(super) fn display_merge_path(path: &syn::Path) -> String {

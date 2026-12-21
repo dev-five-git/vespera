@@ -146,7 +146,10 @@ mod tests {
         });
         assert_eq!((file, dir, gone), (true, false, false));
         assert_eq!(deps.count(), 3, "each probe is an input");
-        assert_eq!(content_hash(&path), Some(crate::trust::content_hash(b"abc")));
+        assert_eq!(
+            content_hash(&path),
+            Some(crate::trust::content_hash(b"abc"))
+        );
         assert_eq!(
             content_hash(&binary),
             Some(crate::trust::content_hash(&[0xff, 0xfe]))
@@ -163,8 +166,14 @@ mod tests {
         std::fs::write(&path, "abc").unwrap();
         let file = FileFingerprint::of(&std::fs::metadata(&path).unwrap()).unwrap();
         assert!(file.is_file());
-        assert_eq!(FileFingerprint::from_parts(file.to_parts().unwrap()), Some(file));
-        assert_eq!(FileFingerprint::from_parts((0, 1_000_000_000, 0, 0, true)), None);
+        assert_eq!(
+            FileFingerprint::from_parts(file.to_parts().unwrap()),
+            Some(file)
+        );
+        assert_eq!(
+            FileFingerprint::from_parts((0, 1_000_000_000, 0, 0, true)),
+            None
+        );
         assert_eq!(FileFingerprint::from_parts((u64::MAX, 0, 0, 0, true)), None);
         let before_epoch = FileFingerprint {
             mtime: SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1),

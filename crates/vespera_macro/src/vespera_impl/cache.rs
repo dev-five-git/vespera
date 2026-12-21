@@ -830,8 +830,7 @@ pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json
     super::profile::bump(super::profile::Counter::SpecSerialize);
     // An unserializable header leaves an empty first line: a miss next time.
     let header = serde_json::to_string(cache).unwrap_or_default();
-    let _ =
-        super::sidecar_write::replace_record(cache_path, format!("{header}\n{metadata_json}"));
+    let _ = super::sidecar_write::replace_record(cache_path, format!("{header}\n{metadata_json}"));
 }
 
 #[cfg(test)]

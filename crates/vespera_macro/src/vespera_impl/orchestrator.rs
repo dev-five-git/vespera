@@ -36,7 +36,9 @@ use super::{
     path_utils::{find_folder_path, find_target_dir},
     route_merge::merge_route_storage_data,
     sidecar_write::{content_addressed, prune_superseded},
-    stamps::{file_stamps, fingerprint_holds, note_fallback, recordable_fingerprint, take_fallbacks},
+    stamps::{
+        file_stamps, fingerprint_holds, note_fallback, recordable_fingerprint, take_fallbacks,
+    },
     storage_verdicts::storage_verdicts,
 };
 
@@ -321,9 +323,8 @@ pub fn process_vespera_macro(
         let (spec_tokens, spec_json_fingerprint) =
             embed_spec.map_or((None, None), |spec| (Some(spec.tokens), spec.fingerprint));
         stage("write_spec_for_embedding");
-        let (docs_gzip_key, docs_gzip_fingerprint, docs_gzip_hash) = gzip
-            .as_ref()
-            .map_or((None, None, None), |gzip| {
+        let (docs_gzip_key, docs_gzip_fingerprint, docs_gzip_hash) =
+            gzip.as_ref().map_or((None, None, None), |gzip| {
                 (Some(gzip.key), gzip.fingerprint, gzip.hash)
             });
         let embedded = spec_tokens.map(|spec| EmbeddedDocs {
@@ -584,13 +585,12 @@ pub fn process_export_app(
             && c.spec_json_hash.is_some_and(|hash| {
                 let include = content_addressed(&export_dir, &include_stem, hash);
                 // The copy written with this sidecar, untouched since: no read.
-                fingerprint_holds(&include, c.include_fingerprint)
-                    || {
-                        note_fallback();
-                        super::profile::bump(super::profile::Counter::FileRead);
-                        std::fs::read_to_string(&spec_file)
-                            .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
-                    }
+                fingerprint_holds(&include, c.include_fingerprint) || {
+                    note_fallback();
+                    super::profile::bump(super::profile::Counter::FileRead);
+                    std::fs::read_to_string(&spec_file)
+                        .is_ok_and(|sidecar| export_include_matches(&include, &sidecar))
+                }
             })
     });
     stage("read_cache + validate_sidecars");

@@ -150,6 +150,9 @@ fn an_inner_cfg_of_the_body_gates_the_job_like_an_outer_one() {
     let src = krate.path().join("src");
     assert_eq!(
         summary(&discover(&[], Some(&src), Some(&src.join("lib.rs")))),
-        rows(&[("inner", "live", "2 * * * * *"), ("outer", "live", "2 * * * * *")])
+        rows(&[
+            ("inner", "live", "2 * * * * *"),
+            ("outer", "live", "2 * * * * *")
+        ])
     );
 }

@@ -140,7 +140,13 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     assert!(load_docs_gzip("t", Some(docs), Some(7), recorded).is_err());
     let _mode = test_env::set_var("VESPERA_CACHE_VERIFY", "content");
     assert!(
-        load_docs_gzip("t", Some(docs), Some(7), (Some(written.key), aged, written.hash)).is_err(),
+        load_docs_gzip(
+            "t",
+            Some(docs),
+            Some(7),
+            (Some(written.key), aged, written.hash)
+        )
+        .is_err(),
         "content mode never trusts the fingerprint"
     );
     drop(_mode);

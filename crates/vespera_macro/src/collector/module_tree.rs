@@ -46,8 +46,7 @@ impl ModuleTable {
     /// epoch): a `vespera!` cache miss asks for it twice, for the route-cache
     /// key and for the collection.
     pub(super) fn shared(folder_path: &Path) -> std::rc::Rc<Self> {
-        type Memo =
-            crate::schema_macro::file_cache::TrackedMemo<PathBuf, std::rc::Rc<ModuleTable>>;
+        type Memo = crate::schema_macro::file_cache::TrackedMemo<PathBuf, std::rc::Rc<ModuleTable>>;
         thread_local! {
             // Swept like every path-keyed cache (`file_cache::sweep`).
             static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::new());

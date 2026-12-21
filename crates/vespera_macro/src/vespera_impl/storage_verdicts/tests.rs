@@ -51,12 +51,8 @@ impl Crate {
                 .spawn(|| {
                     crate::env_access::test_env::install(env);
                     bump_epoch();
-                    let value = storage_verdicts(
-                        &self.record,
-                        &HashMap::new(),
-                        &self.routes,
-                        &self.folder,
-                    );
+                    let value =
+                        storage_verdicts(&self.record, &HashMap::new(), &self.routes, &self.folder);
                     (value, file_cache::read_attempt_count())
                 })
                 .join()
@@ -217,7 +213,11 @@ fn listings_are_recorded() {
 /// by a record written now).
 fn backdate_all(krate: &Crate) {
     let src = krate.folder.parent().unwrap();
-    for file in [src.join("lib.rs"), krate.folder.join("mod.rs"), krate.users.clone()] {
+    for file in [
+        src.join("lib.rs"),
+        krate.folder.join("mod.rs"),
+        krate.users.clone(),
+    ] {
         crate::trust::test_support::backdate(&file);
     }
 }
@@ -311,8 +311,7 @@ fn a_record_built_on_a_cached_walk_keeps_its_canonical_answers() {
     );
     let read = || -> Record { serde_json::from_slice(&fs::read(&krate.record).unwrap()).unwrap() };
     bump_epoch();
-    let compute =
-        || storage_verdicts(&krate.record, &HashMap::new(), &krate.routes, &krate.folder);
+    let compute = || storage_verdicts(&krate.record, &HashMap::new(), &krate.routes, &krate.folder);
     let computed = compute();
     let first = read();
     assert!(!first.canonical.is_empty());

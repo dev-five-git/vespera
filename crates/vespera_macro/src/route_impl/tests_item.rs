@@ -110,9 +110,20 @@ fn inner_attributes_of_the_body_reach_the_stored_route() {
     process_route_attribute(quote!(get), inner).unwrap();
     process_route_attribute(quote!(get), outer).unwrap();
     let storage = current_crate_routes();
-    let stored = |name: &str| storage.iter().find(|stored| stored.fn_name == name).unwrap();
+    let stored = |name: &str| {
+        storage
+            .iter()
+            .find(|stored| stored.fn_name == name)
+            .unwrap()
+    };
     let (inner, outer) = (stored("l6_inner_documented"), stored("l6_outer_documented"));
-    assert_eq!(inner.summary.as_deref().or(inner.description.as_deref()), Some("Lists everything."));
-    assert_eq!((&inner.summary, &inner.description), (&outer.summary, &outer.description));
+    assert_eq!(
+        inner.summary.as_deref().or(inner.description.as_deref()),
+        Some("Lists everything.")
+    );
+    assert_eq!(
+        (&inner.summary, &inner.description),
+        (&outer.summary, &outer.description)
+    );
     assert!(inner.own_test_only && outer.own_test_only);
 }

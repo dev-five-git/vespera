@@ -86,14 +86,19 @@ fn a_route_file_rewritten_inside_the_racy_window_is_scanned_again() {
     build(processed);
     assert!(fs::read_to_string(&openapi).unwrap().contains("list_users"));
     assert!(
-        fs::read_to_string(cache_of(dir.path())).unwrap().contains("[null,"),
+        fs::read_to_string(cache_of(dir.path()))
+            .unwrap()
+            .contains("[null,"),
         "the fresh route file is recorded without a trusted fingerprint"
     );
 
     rewrite_keeping_mtime(&route, FIND);
     let counters = build(processed);
     let written = fs::read_to_string(&openapi).unwrap();
-    assert!(written.contains("find_users") && !written.contains("list_users"), "{written}");
+    assert!(
+        written.contains("find_users") && !written.contains("list_users"),
+        "{written}"
+    );
     assert!(!counters.contains("content_verify=0"), "{counters}");
 }
 
@@ -115,7 +120,10 @@ fn aged_route_files_are_trusted_until_their_content_changes() {
     assert!(!fs::read_to_string(&cache).unwrap().contains("[null,"));
     crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
     let counters = build(processed);
-    assert!(counters.contains("file_read=1 "), "only the cache: {counters}");
+    assert!(
+        counters.contains("file_read=1 "),
+        "only the cache: {counters}"
+    );
     assert!(counters.contains("content_verify=0"), "{counters}");
     assert!(fs::read_to_string(&cache).unwrap().contains("hit_probe"));
 
@@ -126,7 +134,10 @@ fn aged_route_files_are_trusted_until_their_content_changes() {
     set_mtime(&route, touched);
     let counters = build(processed);
     assert!(counters.contains("content_verify=1"), "{counters}");
-    assert!(counters.contains("spec_serialize=1"), "the header only: {counters}");
+    assert!(
+        counters.contains("spec_serialize=1"),
+        "the header only: {counters}"
+    );
     assert!(!fs::read_to_string(&cache).unwrap().contains("hit_probe"));
     assert!(build(processed).contains("content_verify=0"));
 
@@ -143,7 +154,11 @@ fn aged_route_files_are_trusted_until_their_content_changes() {
     build(processed);
     assert!(fs::read_to_string(&openapi).unwrap().contains("find_users"));
     // Content mode records no fingerprint and verifies every time.
-    assert!(fs::read_to_string(cache_of(dir.path())).unwrap().contains("[null,"));
+    assert!(
+        fs::read_to_string(cache_of(dir.path()))
+            .unwrap()
+            .contains("[null,")
+    );
     assert!(!build(processed).contains("content_verify=0"));
 }
 
@@ -162,7 +177,11 @@ fn an_output_edited_to_the_same_length_is_restored() {
 
     rewrite_keeping_mtime(&openapi, &edited);
     build(processed);
-    assert_eq!(fs::read_to_string(&openapi).unwrap(), written, "racy window");
+    assert_eq!(
+        fs::read_to_string(&openapi).unwrap(),
+        written,
+        "racy window"
+    );
 
     // Aged and re-recorded, then edited again with the old mtime restored.
     backdate_tree(dir.path());
@@ -213,14 +232,26 @@ fn an_export_hit_restamps_what_it_verified_by_content() {
     let (first, _) = export();
     let cache = get_export_cache_path("TrustApp", &folder, "");
     let header = || fs::read_to_string(&cache).unwrap();
-    assert!(header().contains("\"include_fingerprint\":null"), "{}", header());
+    assert!(
+        header().contains("\"include_fingerprint\":null"),
+        "{}",
+        header()
+    );
 
     backdate_tree(temp.path());
     let (again, counters) = export();
     assert_eq!(again, first);
     assert!(!counters.contains("content_verify=0"), "{counters}");
-    assert!(!header().contains("\"include_fingerprint\":null"), "{}", header());
-    assert!(!header().contains("\"spec_json_fingerprint\":null"), "{}", header());
+    assert!(
+        !header().contains("\"include_fingerprint\":null"),
+        "{}",
+        header()
+    );
+    assert!(
+        !header().contains("\"spec_json_fingerprint\":null"),
+        "{}",
+        header()
+    );
 
     crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
     let (again, counters) = export();

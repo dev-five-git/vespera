@@ -164,7 +164,8 @@ fn candidate<L: LookupTable>(
         let mut cache = cache.borrow_mut();
         let (epoch, stable) = (cache.epoch, cache.sources_stable);
         let entry = L::entry(&mut cache, key)?;
-        let usable = entry.layout == *layout && (!this_epoch || entry.last_epoch_validated == epoch);
+        let usable =
+            entry.layout == *layout && (!this_epoch || entry.last_epoch_validated == epoch);
         usable.then(|| (entry.deps.clone(), entry.value.clone(), stable))
     })
 }
@@ -403,7 +404,10 @@ mod tests {
         assert!(definition().contains("from_src"));
         {
             let _site = test_call_site::set(temp.path().join("tests/api.rs"));
-            assert!(definition().contains("from_tests"), "the test target's tree");
+            assert!(
+                definition().contains("from_tests"),
+                "the test target's tree"
+            );
         }
         assert!(definition().contains("from_src"), "and back");
     }
