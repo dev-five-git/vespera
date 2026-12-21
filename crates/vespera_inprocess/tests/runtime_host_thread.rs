@@ -39,7 +39,50 @@ fn host_thread_scenario() {
     a_dispatch_nested_in_a_drive_completes();
     the_driver_polls_without_a_cooperative_budget();
     an_upload_past_the_inline_budget_is_driven_to_completion();
+    the_poll_first_entry_enters_a_fresh_thread_once();
+    the_poll_first_entry_guards_a_thread_inside_another_context();
     an_entered_idle_host_thread_shuts_down_synchronously();
+}
+
+/// The poll-first entry (`RuntimeLease::enter_host`) takes the shared
+/// context once for a fresh thread and then returns no guard: later calls
+/// neither clone the handle nor change the context.
+fn the_poll_first_entry_enters_a_fresh_thread_once() {
+    on_fresh_thread(|| {
+        let lease = runtime().expect("runtime");
+        assert!(
+            Handle::try_current().is_err(),
+            "a fresh thread has no context"
+        );
+        assert!(lease.enter_host().is_none(), "first call enters for good");
+        let shared = lease.handle().id();
+        for _ in 0..3 {
+            assert!(lease.enter_host().is_none(), "entered: no guard, no clone");
+        }
+        assert_eq!(Handle::current().id(), shared);
+        // The driver still drives futures on this thread afterwards.
+        assert_eq!(block_on_shared_runtime(async { 9 }), Some(9));
+    });
+}
+
+/// A thread already inside another runtime's context gets a guard that
+/// restores that context when dropped, as before.
+fn the_poll_first_entry_guards_a_thread_inside_another_context() {
+    on_fresh_thread(|| {
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let other_id = other.handle().id();
+        let _outer = other.enter();
+        let lease = runtime().expect("runtime");
+        let shared = lease.handle().id();
+        {
+            let guard = lease.enter_host();
+            assert!(guard.is_some(), "a foreign context gets a guard");
+            assert_eq!(Handle::current().id(), shared);
+        }
+        assert_eq!(Handle::current().id(), other_id, "restored on drop");
+    });
 }
 
 fn a_host_thread_stays_entered_after_its_first_drive() {
