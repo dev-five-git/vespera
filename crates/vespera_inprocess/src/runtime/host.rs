@@ -24,7 +24,7 @@ use crate::park::Parker;
 /// interleaved rounds): parks per dispatch 1.0 → 0.01 and the dispatch
 /// 20 µs → 12 µs.
 ///
-/// A spin that ends without a chunk backs off (see [`MAX_SPIN_BACKOFF`]), so
+/// A spin that ends without a chunk backs off (see `MAX_SPIN_BACKOFF`), so
 /// a slow producer does not pay it on every chunk.
 pub const PRODUCER_WAIT_SPIN: Duration = Duration::from_micros(50);
 
@@ -48,12 +48,12 @@ const SPINS_PER_CLOCK_READ: u32 = 64;
 const MAX_SPIN_BACKOFF: u32 = 6;
 
 /// How long a wait lasts before the driver looks at the thread's Tokio
-/// context once (see [`refuse_foreign_current_thread`]).  A dispatch that
+/// context once (see [`super::RuntimeLease::block_on`]).  A dispatch that
 /// never waits this long never pays for the look.
 pub const FOREIGN_CONTEXT_PATIENCE: Duration = Duration::from_millis(100);
 
 /// Panic message of a dispatch found waiting inside another current-thread
-/// runtime's `block_on` (see [`refuse_foreign_current_thread`]).
+/// runtime's `block_on` (see [`super::RuntimeLease::block_on`]).
 pub const FOREIGN_CURRENT_THREAD_MSG: &str = "vespera: a synchronous dispatch is waiting inside another current-thread Tokio \
      runtime's block_on on this thread; that runtime cannot make progress while the \
      dispatch blocks it (dispatch from outside the runtime, or from spawn_blocking)";

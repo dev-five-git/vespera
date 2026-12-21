@@ -152,8 +152,8 @@ mod tests {
     /// body, is reported at once; the end is reported again when asked again.
     #[test]
     fn an_end_right_after_data_is_reported_one_poll_later() {
-        let wakes = Arc::new(Wakes::default());
-        let waker = Arc::clone(&wakes).into();
+        let counter = Arc::new(Wakes::default());
+        let waker = Arc::clone(&counter).into();
         let mut cx = Context::from_waker(&waker);
 
         let mut guard = EofGuard::new(scripted(&[Step::Pending, Step::Data("a"), Step::Data("b")]));
@@ -161,9 +161,9 @@ mod tests {
         assert_eq!(poll(&mut guard, &mut cx), Seen::Pending);
         assert_eq!(poll(&mut guard, &mut cx), Seen::Data("a".to_owned()));
         assert_eq!(poll(&mut guard, &mut cx), Seen::Data("b".to_owned()));
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
         assert_eq!(poll(&mut guard, &mut cx), Seen::Pending, "end withheld");
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "and the task woken");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "and the task woken");
         assert_eq!(poll(&mut guard, &mut cx), Seen::End);
         assert_eq!(poll(&mut guard, &mut cx), Seen::End, "stays ended");
 
@@ -176,6 +176,6 @@ mod tests {
         let mut guard = EofGuard::new(Body::empty());
         assert_eq!(guard.size_hint().exact(), Some(0));
         assert_eq!(poll(&mut guard, &mut cx), Seen::End, "an empty body");
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "no further wake-up");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "no further wake-up");
     }
 }
