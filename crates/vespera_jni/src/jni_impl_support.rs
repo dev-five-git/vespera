@@ -4,9 +4,10 @@
 //! can use them: the module is mounted as `pub mod support` inside the
 //! crate-private `jni_impl`, so nothing outside the crate can name them.
 
+use std::cell::Cell;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering, fence},
+    atomic::{Ordering, fence},
 };
 
 use jni::objects::{Global, JObject};
@@ -161,12 +162,16 @@ where
     (move || tracked.next(), PullToken(token))
 }
 
+/// Gate of the header-first push sinks: once the header callback failed, no
+/// body chunk is written.  `header_failed` is a caller-thread `Cell` (see
+/// `StreamingFlags`): the header callback that sets it and the sink that
+/// reads it both run on the Java caller thread.
 pub fn push_unless_header_failed(
-    header_failed: &AtomicBool,
+    header_failed: &Cell<bool>,
     push: &mut impl FnMut(&[u8]) -> std::ops::ControlFlow<()>,
     chunk: &[u8],
 ) -> std::ops::ControlFlow<()> {
-    if header_failed.load(Ordering::Acquire) {
+    if header_failed.get() {
         std::ops::ControlFlow::Break(())
     } else {
         push(chunk)

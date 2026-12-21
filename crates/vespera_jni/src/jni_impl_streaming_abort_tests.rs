@@ -1,5 +1,5 @@
+use std::cell::Cell;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::support::{
     AbortReason, PanicHeaderAction, STREAM_ABORTED_CLASS, header_failure_reason,
@@ -23,7 +23,7 @@ fn typed_throw_is_kept_when_jni_reports_the_pending_exception() {
 #[test]
 fn push_gate_aborts_without_writing_when_header_delivery_failed() {
     // Given: the JNI header callback already failed before the first body chunk.
-    let header_failed = AtomicBool::new(true);
+    let header_failed = Cell::new(true);
     let mut wrote = false;
 
     // When: the response body pump tries to deliver a chunk.
@@ -44,7 +44,7 @@ fn push_gate_aborts_without_writing_when_header_delivery_failed() {
 #[test]
 fn push_gate_delegates_when_header_delivery_succeeded() {
     // Given: the header callback succeeded and body streaming may proceed.
-    let header_failed = AtomicBool::new(false);
+    let header_failed = Cell::new(false);
     let mut delivered = Vec::new();
 
     // When: the response body pump receives a chunk.
@@ -61,7 +61,7 @@ fn push_gate_delegates_when_header_delivery_succeeded() {
     assert!(outcome.is_continue());
     assert_eq!(delivered, b"body");
 
-    header_failed.store(true, Ordering::SeqCst);
+    header_failed.set(true);
     let stopped =
         push_unless_header_failed(&header_failed, &mut |_| ControlFlow::Continue(()), b"x");
     assert!(stopped.is_break());
