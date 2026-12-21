@@ -5,6 +5,7 @@ pub mod generic_instances;
 pub mod nullable;
 
 pub(in crate::parser) use conversion::is_external_crate_root;
+pub use conversion::{LIMITS, merge_stopped, take_stopped};
 pub use conversion::{attribute_types, rewrite_attribute_types};
 pub(in crate::parser) use conversion::{const_argument_exprs, substitute_const_type};
 pub use conversion::{

@@ -553,3 +553,32 @@ fn flatten_chain_past_the_recursion_limit_stops() {
     assert!(json.contains("#/components/schemas/Link0"), "{json}");
     assert!(!json.contains("\"end\""), "{json}");
 }
+
+/// The resolution budget is per conversion, not per thread: a generic wrapper
+/// with a flattened member (`Page<T> { #[serde(flatten)] meta: Meta, .. }`)
+/// used by thousands of handlers on one thread documents its member every
+/// time. The count used to start over only for a flatten resolved outside any
+/// type conversion, so the 1025th instance on a thread lost its member.
+#[rstest]
+#[case::plain("struct Page<T> { #[serde(flatten)] meta: Meta, items: Vec<T> }")]
+#[case::deny_unknown_fields(
+    "#[serde(deny_unknown_fields)] struct Page<T> { #[serde(flatten)] meta: Meta, items: Vec<T> }"
+)]
+fn the_resolution_budget_starts_over_with_each_conversion(#[case] page: &str) {
+    let known = HashSet::from(["Page".to_string(), "Meta".to_string()]);
+    let definitions = HashMap::from([
+        ("Page".to_string(), page.to_string()),
+        ("Meta".to_string(), "struct Meta { total: u32 }".to_string()),
+    ]);
+    let ty: syn::Type = syn::parse_str("Page<u8>").unwrap();
+    let convert = || {
+        request_view::with_request_view(|| {
+            serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &definitions))
+        })
+    };
+    let first = convert().unwrap();
+    // Twice the budget of one conversion (`MAX_DEFINITION_RESOLUTIONS`).
+    for _ in 0..2_100 {
+        assert_eq!(convert().unwrap(), first);
+    }
+}

@@ -790,8 +790,13 @@ fn run_parallel<T: Sync, R: Send>(
                     let results: syn::Result<Vec<R>> =
                         chunk.iter().filter_map(|job| f(job).transpose()).collect();
                     // Recursive generic components built on this worker
-                    // travel back to the calling thread.
-                    (results, generic_instances::take_materialized())
+                    // travel back to the calling thread, and so do the
+                    // types its conversions stopped at.
+                    (
+                        results,
+                        generic_instances::take_materialized(),
+                        crate::parser::schema::take_stopped(),
+                    )
                 }))
             }));
         }
@@ -800,9 +805,10 @@ fn run_parallel<T: Sync, R: Send>(
             let worker_result = handle
                 .join()
                 .map_err(|panic| panic_message(panic.as_ref()))?;
-            let (chunk_results, materialized) =
+            let (chunk_results, materialized, stopped) =
                 worker_result.map_err(|panic| panic_message(panic.as_ref()))?;
             generic_instances::merge_materialized(materialized);
+            crate::parser::schema::merge_stopped(stopped);
             match chunk_results {
                 Ok(chunk_results) => results.extend(chunk_results),
                 Err(error) => return Ok(Err(error)),

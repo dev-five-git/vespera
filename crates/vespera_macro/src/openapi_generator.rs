@@ -15,6 +15,7 @@ use crate::{
 
 mod component_schemas;
 mod defaults;
+mod limits;
 mod paths;
 mod route_claims;
 #[cfg(test)]
@@ -150,6 +151,8 @@ pub fn try_generate_openapi_doc_with_metadata(
     // schemas and paths are built; start from a clean slate (a previous
     // expansion on this thread may have left some behind).
     crate::parser::schema::generic_instances::take_materialized();
+    // So do the types a conversion stopped at (reported below).
+    crate::parser::schema::take_stopped();
     // Generic instances (`Tree_i32`) document the generic component's
     // `#[serde(default = "fn")]` values (installed for this generation only).
     install_stored_defaults(defaults::stored_defaults_of(metadata));
@@ -220,6 +223,7 @@ pub fn try_generate_openapi_doc_with_metadata(
         &generated,
     )?;
     component_schemas::reject_internally_tagged_in_document(&schemas, &paths)?;
+    limits::warn_stopped();
     let security_config = security_config.unwrap_or_default();
     let tags = build_tags(all_tags, security_config.tag_descriptions.as_ref());
 
