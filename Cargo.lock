@@ -3535,6 +3535,7 @@ dependencies = [
  "insta",
  "miniz_oxide",
  "regex",
+ "regex-syntax",
  "rstest",
  "serde",
  "serde_json",

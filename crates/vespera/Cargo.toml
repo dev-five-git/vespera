@@ -90,7 +90,7 @@ mimalloc = ["vespera_jni?/mimalloc"]
 # Runtime validation: `#[derive(Schema)]` additionally emits
 # `impl garde::Validate` and the `Validated<T>` extractor is enabled.
 # The `garde` crate is bundled internally and never named by user code.
-validation = ["dep:garde", "dep:regex", "dep:serde_path_to_error", "vespera_macro/validation"]
+validation = ["dep:garde", "dep:regex", "dep:regex-syntax", "dep:serde_path_to_error", "vespera_macro/validation"]
 # axum's `MatchedPath` extractor (`vespera::axum::extract::MatchedPath`, the
 # route template a request matched). Off by default: with it on, axum inserts
 # the extension into every routed request (a boxed `Arc<str>` clone), whether
@@ -133,12 +133,19 @@ garde = { workspace = true, optional = true }
 # so without this a user app whose one dependency is `vespera` would get no
 # Unicode tables: `\w`, `\d`, `\s`, `\b`, `(?i)` or `\p{..}` pass the macro's
 # compile-time `regex-syntax` check (default features = full Unicode) and then
-# panic in `Regex::new` on the first request. `unicode` makes the runtime accept
-# exactly what the macro accepts. The cheap `perf-*` engines are on; `perf-dfa`
+# fail in `Regex::new` on the first request. `unicode` makes the runtime accept
+# exactly what the macro accepts (`\d`, `\w`, `\s`, `\b` are then compiled with
+# their ECMA-262 meaning, see `__validation::pattern`). The cheap `perf-*` engines are on; `perf-dfa`
 # (the lazy DFA, a per-regex-per-thread cache) is deliberately not, and the
 # emitted regex caps that cache anyway in case a user enables it
 # (`__validation::compile_pattern`).
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode", "perf-literal", "perf-onepass", "perf-backtrack", "perf-cache", "perf-inline"], optional = true }
+# The parser behind `regex` (already in the graph through it): its AST locates
+# `\d`, `\w`, `\s`, `\b` in a `#[schema(pattern = "...")]` so they are compiled
+# with the ECMA-262 meaning the published JSON Schema `pattern` has
+# (`__validation::pattern`). Only the AST parser is used, which needs no
+# Unicode table.
+regex-syntax = { version = "0.8.12", default-features = false, features = ["std"], optional = true }
 # Recovers the field path from axum's Json/Form/Query deserialization
 # rejections so `Validated<T>` can report them in the 422 envelope (already in
 # the graph via axum's json/form/query features).

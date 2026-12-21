@@ -97,33 +97,10 @@ pub fn report_error(
     report.append(path(), error);
 }
 
-/// Cap on the lazy-DFA cache of a `#[schema(pattern = "...")]` regex.
-///
-/// vespera's own `regex` dependency leaves `perf-dfa` off, so no lazy DFA is
-/// built at all; a user crate that turns it on would otherwise get `regex`'s
-/// default (2 MiB, per regex, per thread that matches it). A pattern whose
-/// minimum cache does not fit simply runs on the other engines.
-pub const PATTERN_DFA_SIZE_LIMIT: usize = 256 * 1024;
-
-/// Compile the regex of a `#[schema(pattern = "...")]` rule (the emitted
-/// `LazyLock` calls this once per pattern).
-///
-/// The macro already parsed `pattern` with `regex-syntax` (full Unicode, like
-/// this crate's `regex`), so only a valid pattern over `regex`'s compiled-size
-/// limit reaches the panic, which names the pattern.
-///
-/// # Panics
-///
-/// When `regex` cannot compile `pattern`.
-#[must_use]
-pub fn compile_pattern(pattern: &str) -> ::regex::Regex {
-    ::regex::RegexBuilder::new(pattern)
-        .dfa_size_limit(PATTERN_DFA_SIZE_LIMIT)
-        .build()
-        .unwrap_or_else(|error| {
-            panic!("vespera: `#[schema(pattern = {pattern:?})]` is not a valid regex: {error}")
-        })
-}
+// The regex of a `#[schema(pattern = "...")]` rule: ECMA-262 classes, and a
+// compile failure that neither panics nor poisons the emitted `LazyLock`.
+mod pattern;
+pub use pattern::{PATTERN_DFA_SIZE_LIMIT, compile_pattern, ecma_pattern};
 
 /// The error for a fractional `minimum` / `maximum` no value of the field's
 /// (aliased) type can satisfy, checked before `garde`'s `range` rule so the
@@ -363,19 +340,6 @@ impl RangeBound for f32 {
 #[cfg(test)]
 mod tests {
     use super::RangeBound;
-
-    /// A pattern `regex` cannot compile panics with the pattern named; a
-    /// valid one compiles with Unicode classes available.
-    #[test]
-    fn compile_pattern_names_the_pattern_it_cannot_compile() {
-        assert!(super::compile_pattern(r"^\w+$").is_match("héllo"));
-        let panic = std::panic::catch_unwind(|| super::compile_pattern("(")).unwrap_err();
-        let message = panic.downcast_ref::<String>().unwrap();
-        assert!(
-            message.starts_with(r#"vespera: `#[schema(pattern = "(")]` is not a valid regex: "#),
-            "{message}"
-        );
-    }
 
     /// Integers round inward (saturating), floats keep the bound.
     #[test]
