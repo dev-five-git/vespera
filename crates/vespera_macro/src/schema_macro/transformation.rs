@@ -382,7 +382,7 @@ fn path_text(path: &syn::Path) -> String {
 /// supplies `helper`, R66-SM4-L3). A prelude or path-root name, and a module
 /// with several external globs (which one supplies the name is a guess), give
 /// `None`: the path stays as written.
-fn glob_supplied(segments: &[String], module_path: &[String]) -> Option<Vec<String>> {
+pub(super) fn glob_supplied(segments: &[String], module_path: &[String]) -> Option<Vec<String>> {
     let first = segments.first()?;
     // A std-resolved root (`Default::default`, `std::u32::MAX`, `Some`) or a
     // `--extern` crate root (`codec_crate::as_hex`) names the same item in every

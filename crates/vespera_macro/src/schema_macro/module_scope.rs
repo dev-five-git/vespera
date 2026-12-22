@@ -311,6 +311,35 @@ pub fn unique_nested_struct(items: &[syn::Item], name: &str) -> Option<(String, 
     if found.len() == 1 { found.pop() } else { None }
 }
 
+/// What a name of a module's value namespace is: an identifier pattern names
+/// a constant or a unit struct, and binds over a function (`garde_paths`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::schema_macro) enum ValueKind {
+    Const,
+    Static,
+    Fn,
+    UnitStruct,
+    TupleStruct,
+}
+
+impl ValueKind {
+    /// The value-namespace kind of `item` (`None` for a braced struct and
+    /// every other item that names no value).
+    fn of(item: &syn::Item) -> Option<Self> {
+        match item {
+            syn::Item::Const(_) => Some(Self::Const),
+            syn::Item::Static(_) => Some(Self::Static),
+            syn::Item::Fn(_) => Some(Self::Fn),
+            syn::Item::Struct(item) => match item.fields {
+                syn::Fields::Unit => Some(Self::UnitStruct),
+                syn::Fields::Unnamed(_) => Some(Self::TupleStruct),
+                syn::Fields::Named(_) => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// The names visible inside one module.
 #[derive(Debug, Default)]
 pub struct ModuleScope {
@@ -351,8 +380,8 @@ pub struct ModuleScope {
     /// The variant names of each enum the module defines (a glob import of
     /// the enum names them; `garde_paths` reads them from this cached scope).
     enum_variants: HashMap<String, Vec<String>>,
-    /// The constants the module defines (a `fn` of the same name is not one).
-    consts: HashSet<String>,
+    /// What each value-namespace name the module defines is.
+    value_kinds: HashMap<String, ValueKind>,
 }
 
 impl ModuleScope {
@@ -369,8 +398,8 @@ impl ModuleScope {
                 continue;
             };
             let name = ident_name(ident);
-            if matches!(item, syn::Item::Const(_)) {
-                scope.consts.insert(name.clone());
+            if let Some(kind) = ValueKind::of(item) {
+                scope.value_kinds.insert(name.clone(), kind);
             }
             if let syn::Item::Enum(item_enum) = item {
                 let variants = item_enum
@@ -529,9 +558,23 @@ impl ModuleScope {
         })
     }
 
-    /// Whether the module defines a constant named `name` (any case).
-    pub fn defines_const(&self, name: &str) -> bool {
-        self.consts.contains(name)
+    /// What the value `name` the module defines is (`None`: it defines no
+    /// value of that name).
+    pub(in crate::schema_macro) fn value_kind(&self, name: &str) -> Option<ValueKind> {
+        self.value_kinds.get(name).copied()
+    }
+
+    /// The glob imports of this module a name used in `importer` comes
+    /// through (a private glob re-exports nothing outside its scope).
+    pub(in crate::schema_macro) fn globs_readable_from<'a>(
+        &'a self,
+        importer: &'a [String],
+    ) -> impl Iterator<Item = &'a Vec<String>> {
+        self.globs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.glob_admits(*index, importer))
+            .map(|(_, glob)| glob)
     }
 
     /// Whether the module defines the enum `enum_name` with a variant `variant`.
