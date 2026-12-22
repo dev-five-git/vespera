@@ -29,7 +29,11 @@
 //! types into scope without naming them, so its types are not checked. Globs
 //! stay lenient on purpose; name the type in the `use` to have it checked.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use proc_macro2::{Span, TokenTree};
 use syn::{Type, ext::IdentExt};
@@ -48,7 +52,7 @@ use qualified::{collect_qualified_route_types, module_aliases};
 /// Per file: the local non-`Schema` types, the imported non-`Schema` route types,
 /// and the route-module aliases (see `qualified::module_aliases`).
 type FileAnalysis = (
-    HashSet<String>,
+    Rc<HashSet<String>>,
     HashSet<String>,
     HashMap<String, Vec<String>>,
 );
@@ -94,12 +98,18 @@ pub fn validate_schema_backed_extractors_with_cache(
             missing.insert(route.file_path.clone(), ast);
         }
     }
-    check_extractors(metadata, &Both(file_cache, &missing))
+    check_extractors(metadata, &Both(file_cache, &missing, RefCell::default()))
 }
 
-/// Route-file ASTs by file path.
+/// Route-file ASTs by file path, and the non-`Schema` type names of each.
 trait AstLookup {
     fn ast(&self, path: &str) -> Option<&syn::File>;
+
+    /// The non-`Schema` struct and enum names of the route file at `path`.
+    fn non_schema(&self, path: &str) -> Option<Rc<HashSet<String>>> {
+        self.ast(path)
+            .map(|ast| Rc::new(non_schema_type_names(ast)))
+    }
 }
 
 impl AstLookup for HashMap<String, syn::File> {
@@ -108,15 +118,29 @@ impl AstLookup for HashMap<String, syn::File> {
     }
 }
 
-/// The collector's ASTs, then the ones parsed here.
+/// The collector's ASTs, then the ones parsed here. The non-`Schema` names of a
+/// file are kept once computed: an import from a file is checked against them,
+/// so the file is scanned once per validation, not once per imported name.
 struct Both<'a>(
     &'a HashMap<String, syn::File>,
     &'a HashMap<String, syn::File>,
+    RefCell<HashMap<String, Rc<HashSet<String>>>>,
 );
 
 impl AstLookup for Both<'_> {
     fn ast(&self, path: &str) -> Option<&syn::File> {
         self.0.get(path).or_else(|| self.1.get(path))
+    }
+
+    fn non_schema(&self, path: &str) -> Option<Rc<HashSet<String>>> {
+        if let Some(names) = self.2.borrow().get(path) {
+            return Some(Rc::clone(names));
+        }
+        let names = Rc::new(non_schema_type_names(self.ast(path)?));
+        self.2
+            .borrow_mut()
+            .insert(path.to_owned(), Rc::clone(&names));
+        Some(names)
     }
 }
 
@@ -161,7 +185,7 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
             .entry(route.file_path.as_str())
             .or_insert_with(|| {
                 // Non-`Schema` types physically declared in this route file.
-                let local_types = non_schema_type_names(ast);
+                let local_types = file_cache.non_schema(&route.file_path).unwrap_or_default();
                 // Non-`Schema` types imported from another route file via a
                 // `crate`/`self`/`super` path (resolved against this file's module).
                 let mut imported_route_types = HashSet::new();
@@ -566,8 +590,8 @@ fn record_route_type(
 ) {
     let module = module_segments.join("::");
     if let Some(&file_path) = route_module_files.get(module.as_str())
-        && let Some(file_ast) = file_cache.ast(file_path)
-        && non_schema_type_names(file_ast).contains(&declared.unraw().to_string())
+        && let Some(names) = file_cache.non_schema(file_path)
+        && names.contains(&declared.unraw().to_string())
     {
         out.insert(bound.unraw().to_string());
     }
