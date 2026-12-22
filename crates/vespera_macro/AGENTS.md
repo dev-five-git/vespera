@@ -149,3 +149,4 @@ cargo insta review
   (`trust::test_support::backdate`).
 - Schema storage is process-global via LazyLock<Mutex<>>
 - Filesystem I/O happens at compile time (can affect IDE)
+- KNOWN COST (cycle 2 round 1; `gen-stress-app.ps1 -Routes 500 -Rich`, `VESPERA_PROFILE=1`, `cargo check`, interleaved): `storage_module_path` (`schema_macro/file_lookup/lookup.rs`) runs 5169 times, 5.3-5.7 s summed. The `Span::local_file` round trips (6896) cost 6.4 ms in total and are not the cost. The cost is `file_cache::derived` recomputing the `FileLines` facet (132 of 181 derived computes, about 30 ms each). `derived` is thread-local, so each of the ~25 parallel path workers (`openapi_generator/paths.rs`) re-derives the route-file facets it touches. A `file_cache::Shared` table for `storage_module_path` measured no gain (3.79 / 4.16 s against 4.00 / 3.89 s) and was dropped. Open: make the facets `Send` (they are `Rc` today) or share derived values across the workers.

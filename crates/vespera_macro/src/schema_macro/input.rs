@@ -71,7 +71,9 @@ impl Parse for SchemaInput {
                     for lit in &fields {
                         spans.record_source("omit", lit);
                     }
-                    omit = Some(fields.iter().map(source_field_name).collect());
+                    // The spelling written (as `schema_type!` keeps it): a raw
+                    // name (`r#type`) can name a field by its JSON name.
+                    omit = Some(fields.iter().map(LitStr::value).collect());
                 }
                 "pick" => {
                     if pick.is_some() {
@@ -94,7 +96,7 @@ impl Parse for SchemaInput {
                     for lit in &fields {
                         spans.record_source("pick", lit);
                     }
-                    pick = Some(fields.iter().map(source_field_name).collect());
+                    pick = Some(fields.iter().map(LitStr::value).collect());
                 }
                 _ => {
                     return Err(syn::Error::new(

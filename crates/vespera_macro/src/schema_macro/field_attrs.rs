@@ -26,6 +26,10 @@ pub struct CarriedAttrs {
     /// `#[cfg_attr(pred, serde(..))]` items (paths re-rooted at the source
     /// module), emitted after `other`.
     pub cfg_serde: Vec<(Predicate, Vec<syn::Meta>)>,
+    /// The `with` / `serialize_with` / `deserialize_with` items of `cfg_serde`
+    /// once a `partial` wrap took them out (see [`Self::for_option_wrap`]): the
+    /// DTO carries them under the same predicate through its `Option` adapters.
+    pub cfg_codecs: Vec<(Predicate, Vec<syn::Meta>)>,
     /// `#[cfg_attr(pred, schema(..))]` items, as `#[schema(..)]` attributes:
     /// `partial` rewrites them like [`Self::schema`]. Emitted only where
     /// `Schema` is derived; otherwise the registered metadata (which reads
@@ -267,9 +271,10 @@ impl CarriedAttrs {
     /// source's serde default function is dropped too, so its documented
     /// default no longer holds) and `value_type = T` becomes
     /// `value_type = Option<T>`. An attribute left empty is removed; one
-    /// that does not parse is kept as written. A `cfg_attr` serde codec /
-    /// default no longer fits the `Option` field and is dropped; its
-    /// `skip_serializing_if` predicate becomes `Option::is_none` (the
+    /// that does not parse is kept as written. A `cfg_attr` serde default no
+    /// longer fits the `Option` field and is dropped; a `cfg_attr` serde codec
+    /// moves to [`Self::cfg_codecs`] (kept under its predicate, through
+    /// adapters); its `skip_serializing_if` predicate becomes `Option::is_none` (the
     /// source's predicate takes the unwrapped type). The `#[garde(..)]`
     /// rules (`cfg_attr` ones too) move into `inner(..)`, which garde runs
     /// on the `Some` value ([`option_wrap_garde_meta`]; `wrapped`: whether
@@ -297,20 +302,31 @@ impl CarriedAttrs {
             .into_iter()
             .filter_map(|(predicate, attr)| Some((predicate, option_wrap_schema(attr)?)))
             .collect();
-        for (_, items) in &mut self.cfg_serde {
-            items.retain(|item| {
-                !matches!(
-                    serde_key(item).as_str(),
-                    "with" | "serialize_with" | "deserialize_with" | "default"
-                )
-            });
-            for item in items.iter_mut() {
+        // A codec keeps its predicate in `cfg_codecs` (the DTO's `Option`
+        // adapters carry it); a `default` no longer fits the `Option` field.
+        let mut codecs = Vec::new();
+        for (predicate, items) in std::mem::take(&mut self.cfg_serde) {
+            let (codec, mut rest): (Vec<syn::Meta>, Vec<syn::Meta>) =
+                items.into_iter().partition(|item| {
+                    matches!(
+                        serde_key(item).as_str(),
+                        "with" | "serialize_with" | "deserialize_with"
+                    )
+                });
+            if !codec.is_empty() {
+                codecs.push((predicate.clone(), codec));
+            }
+            rest.retain(|item| serde_key(item) != "default");
+            for item in &mut rest {
                 if serde_key(item) == "skip_serializing_if" {
                     *item = syn::parse_quote!(skip_serializing_if = "Option::is_none");
                 }
             }
+            if !rest.is_empty() {
+                self.cfg_serde.push((predicate, rest));
+            }
         }
-        self.cfg_serde.retain(|(_, items)| !items.is_empty());
+        self.cfg_codecs = codecs;
         self.schema_default = false;
         self.schema_default_cfgs.clear();
         self
