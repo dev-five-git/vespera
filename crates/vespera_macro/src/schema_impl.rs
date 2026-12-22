@@ -922,40 +922,82 @@ fn cached_default_functions(file_path: &Path) -> Option<Arc<BTreeMap<String, ser
     Some(values)
 }
 
+/// The literal defaults of `file_ast`'s functions, keyed by their qualified name
+/// (`name` at the file's top level, `inner::name` inside `mod inner`). Only what
+/// `default_fns` resolves to one function in one active module is kept: a name
+/// with several active items in its module is a cfg twin pair, and a module
+/// name with several active declarations is a twin module, neither entered
+/// (both are left to the parse-based lookup, which reports them as ambiguous).
 fn extract_default_functions_from_file(
     file_ast: &syn::File,
 ) -> BTreeMap<String, serde_json::Value> {
-    let active: Vec<&syn::ItemFn> = file_ast
-        .items
+    let mut values = BTreeMap::new();
+    collect_module_defaults(&file_ast.items, "", &mut values);
+    values
+}
+
+/// [`extract_default_functions_from_file`] for the items of the module `module`
+/// (`""` = the file's top level), recursing into its unique inline modules.
+fn collect_module_defaults(
+    items: &[syn::Item],
+    module: &str,
+    values: &mut BTreeMap<String, serde_json::Value>,
+) {
+    use crate::schema_macro::cfg_eval::compiled_out;
+    let active_fns: Vec<&syn::ItemFn> = items
         .iter()
         .filter_map(|item| match item {
-            syn::Item::Fn(func) if !crate::schema_macro::cfg_eval::compiled_out(&func.attrs) => {
-                Some(func)
-            }
+            syn::Item::Fn(func) if !compiled_out(&func.attrs) => Some(func),
             _ => None,
         })
         .collect();
-    // A name with several active items is a cfg twin pair the static check
-    // cannot decide (`unix` / `windows`): unresolved, as `default_fns` treats
-    // it everywhere else (R23-SM3). Keeping the last twin here (the collect
-    // below) documented a different default than an inline module's lookup.
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for func in &active {
+    for func in &active_fns {
         *counts
             .entry(strip_raw_prefix_owned(func.sig.ident.to_string()))
             .or_default() += 1;
     }
-    active
-        .into_iter()
-        .filter_map(|func| {
-            let name = strip_raw_prefix_owned(func.sig.ident.to_string());
-            if counts.get(&name) != Some(&1) {
-                return None;
-            }
-            crate::openapi_generator::extract_default_value_from_function(func)
-                .map(|value| (name, value))
+    for func in active_fns {
+        let name = strip_raw_prefix_owned(func.sig.ident.to_string());
+        if counts.get(&name) != Some(&1) {
+            continue;
+        }
+        if let Some(value) = crate::openapi_generator::extract_default_value_from_function(func) {
+            values.insert(qualified_name(module, &name), value);
+        }
+    }
+    let active_mods: Vec<&syn::ItemMod> = items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(module) if !compiled_out(&module.attrs) => Some(module),
+            _ => None,
         })
-        .collect()
+        .collect();
+    let mut module_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &active_mods {
+        *module_counts
+            .entry(strip_raw_prefix_owned(item.ident.to_string()))
+            .or_default() += 1;
+    }
+    for item in active_mods {
+        let name = strip_raw_prefix_owned(item.ident.to_string());
+        if module_counts.get(&name) != Some(&1) {
+            continue;
+        }
+        if let Some((_, inner)) = &item.content {
+            collect_module_defaults(inner, &qualified_name(module, &name), values);
+        }
+    }
+}
+
+/// `name` qualified by the module path `module` (`""` = the top level), the key
+/// [`extract_default_functions_from_file`] stores a default under.
+fn qualified_name(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{module}::{name}")
+    }
 }
 
 mod default_fns;
