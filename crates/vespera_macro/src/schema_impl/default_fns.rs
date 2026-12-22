@@ -267,20 +267,20 @@ fn in_file(
             child => chain.push(child.to_string()),
         }
     }
-    if chain.is_empty() {
-        // The file's top level has no item of a name its text lacks. A
-        // non-empty chain is still walked: a platform twin pair of a module on
-        // it is `Ambiguous` whatever the function's name (R65-SM0-2).
-        if !named_in_file {
-            return Found::Missing;
-        }
-        // The per-file cache holds the unique literal defaults; any other
-        // name is classified from the parsed file.
-        if let Some(value) = super::cached_default_functions(file_path)
-            .and_then(|values| values.get(fn_name).cloned())
-        {
-            return Found::Unique(Some(value));
-        }
+    if chain.is_empty() && !named_in_file {
+        // The file's top level has no item of a name its text lacks.
+        return Found::Missing;
+    }
+    // The per-file cache holds the unique literal defaults of every module
+    // (keyed by qualified name): a hit is the one active function of that name
+    // in the module, so the parse below is needed only for the other cases
+    // (non-literal, twins), where it classifies them.
+    if let Some(value) = super::cached_default_functions(file_path).and_then(|values| {
+        values
+            .get(&super::qualified_name(&chain.join("::"), fn_name))
+            .cloned()
+    }) {
+        return Found::Unique(Some(value));
     }
     let Some(file) = file_cache::get_parsed_file(file_path) else {
         return Found::Missing;

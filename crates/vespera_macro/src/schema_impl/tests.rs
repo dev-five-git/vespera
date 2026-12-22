@@ -927,3 +927,27 @@ fn empty_schema_name_is_compile_error() {
     };
     assert!(err.to_string().contains("must not be empty"), "{err}");
 }
+
+/// The per-module default cache keys literal defaults by their qualified name and
+/// leaves out cfg-twin functions and twin modules (those stay with the parse).
+#[test]
+fn default_cache_keys_module_defaults_and_skips_twins() {
+    let file: syn::File = syn::parse_str(
+        r"
+        fn top() -> u32 { 1 }
+        fn twin() -> u32 { 2 }
+        #[cfg(unix)] fn twin() -> u32 { 3 }
+        fn computed() -> u32 { compute() }
+        mod inner { fn nested() -> u32 { 4 } }
+        #[cfg(unix)] mod dup { fn a() -> u32 { 5 } }
+        #[cfg(windows)] mod dup { fn a() -> u32 { 6 } }
+        ",
+    )
+    .expect("fixture parses");
+    let values = extract_default_functions_from_file(&file);
+    assert_eq!(values.get("top"), Some(&serde_json::json!(1)));
+    assert_eq!(values.get("inner::nested"), Some(&serde_json::json!(4)));
+    assert!(!values.contains_key("twin"));
+    assert!(!values.contains_key("computed"));
+    assert!(!values.contains_key("dup::a"));
+}
