@@ -295,7 +295,13 @@ const INLINE_HOST: Bound = by_features(
     bound((20, 1_997), (0, 0)),
     bound(per_os((22, 4_101), (23, 4_165)), (0, 0)),
 );
-const INLINE_OTHER: Bound = bound((0, 0), (4, 256));
+// Round 3 (CI `Rust branch coverage`, run 51048669178, Windows, llvm-cov build):
+// one of 200 uploads had 4 allocations / 900 B on the runtime's other threads
+// while the host stayed at its exact 22 / 4101 B in every upload; the floor
+// (0 / 0) is a worker that had nothing to do. The old allowance (4, 256)
+// covered the count but not the bytes. Only the worker figure of the inline
+// case is widened: the host figure has no allowance.
+const INLINE_OTHER: Bound = bound((0, 0), (8, 2_048));
 const PRODUCER_HOST: Bound = by_features(
     bound((25, 790_199), (12, 2_048)),
     bound(per_os((27, 792_303), (30, 792_623)), (12, 2_048)),

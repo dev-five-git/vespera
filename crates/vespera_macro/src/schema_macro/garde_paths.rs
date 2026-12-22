@@ -295,9 +295,10 @@ fn reroot_expr(expr: &mut syn::Expr, ctx: &mut Reroot) {
     syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(ctx, Vec::new()), expr);
 }
 
-/// The [`reroot_expr`] walker: the re-rooting context, and every name the
-/// closures being walked bind (parameters and body patterns; a name a closure
-/// binds is not a path of the source module).
+/// The [`reroot_expr`] walker: the re-rooting context, and the names bound in
+/// scope at the expression being walked (closure parameters, `let`, match arms,
+/// `if let` / `while let`, `for`; a name in scope is a local, not a path of the
+/// source module). Each binding ends with its own block, arm or branch.
 struct RerootExpr<'a>(&'a mut Reroot, Vec<String>);
 
 impl RerootExpr<'_> {
@@ -310,11 +311,12 @@ impl RerootExpr<'_> {
     }
 }
 
-/// Every name a closure binds: its parameters and any pattern of its body
-/// (`let`, `match` arms, `for`, `if let`), however nested the pattern is
-/// (tuple-struct, struct, slice, or-patterns). A walk over a copy, so the
-/// closure is not changed.
-fn closure_bindings(closure: &syn::ExprClosure) -> Vec<String> {
+/// The names `pat` binds, however nested the pattern is (tuple-struct, struct,
+/// slice, or-patterns). Every `Pat::Ident` counts: syn reads a constant
+/// pattern such as `MAX` as an identifier too, so it is taken as a binding.
+/// Guard expressions are not walked (they name no binding). A walk over a
+/// copy, so `pat` is not changed.
+fn pat_bindings(pat: &syn::Pat) -> Vec<String> {
     struct Binders(Vec<String>);
 
     impl syn::visit_mut::VisitMut for Binders {
@@ -322,11 +324,13 @@ fn closure_bindings(closure: &syn::ExprClosure) -> Vec<String> {
             self.0.push(pat.ident.unraw().to_string());
             syn::visit_mut::visit_pat_ident_mut(self, pat);
         }
+
+        fn visit_expr_mut(&mut self, _expr: &mut syn::Expr) {}
     }
 
-    let mut copy = closure.clone();
+    let mut copy = pat.clone();
     let mut binders = Binders(Vec::new());
-    syn::visit_mut::VisitMut::visit_expr_closure_mut(&mut binders, &mut copy);
+    syn::visit_mut::VisitMut::visit_pat_mut(&mut binders, &mut copy);
     binders.0
 }
 
@@ -345,12 +349,73 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
             // names they bind for the body only.
             syn::Expr::Closure(closure) => {
                 let depth = self.1.len();
-                self.1.extend(closure_bindings(closure));
+                self.1.extend(closure.inputs.iter().flat_map(pat_bindings));
                 syn::visit_mut::visit_expr_closure_mut(self, closure);
                 self.1.truncate(depth);
             }
             _ => syn::visit_mut::visit_expr_mut(self, expr),
         }
+    }
+
+    /// A `let` binds its names for the rest of its block: its initialiser (and
+    /// `else`) still sees the outer names.
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        let depth = self.1.len();
+        for stmt in &mut block.stmts {
+            if let syn::Stmt::Local(local) = stmt {
+                syn::visit_mut::visit_local_mut(self, local);
+                self.1.extend(pat_bindings(&local.pat));
+            } else {
+                syn::visit_mut::visit_stmt_mut(self, stmt);
+            }
+        }
+        self.1.truncate(depth);
+    }
+
+    /// A match arm's pattern binds its names for its guard and body only.
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        let depth = self.1.len();
+        self.1.extend(pat_bindings(&arm.pat));
+        syn::visit_mut::visit_arm_mut(self, arm);
+        self.1.truncate(depth);
+    }
+
+    /// An `if let` binds its names in the then-branch only (`else` does not see
+    /// them).
+    fn visit_expr_if_mut(&mut self, expr: &mut syn::ExprIf) {
+        let depth = self.1.len();
+        syn::visit_mut::VisitMut::visit_expr_mut(self, &mut expr.cond);
+        syn::visit_mut::VisitMut::visit_block_mut(self, &mut expr.then_branch);
+        self.1.truncate(depth);
+        if let Some((_, else_branch)) = &mut expr.else_branch {
+            syn::visit_mut::VisitMut::visit_expr_mut(self, else_branch);
+        }
+    }
+
+    /// The names of a `let` condition, after its scrutinee (the `if` / `while`
+    /// that holds it scopes them).
+    fn visit_expr_let_mut(&mut self, expr: &mut syn::ExprLet) {
+        syn::visit_mut::visit_expr_let_mut(self, expr);
+        self.1.extend(pat_bindings(&expr.pat));
+    }
+
+    /// A `while let` binds its names in its body only.
+    fn visit_expr_while_mut(&mut self, expr: &mut syn::ExprWhile) {
+        let depth = self.1.len();
+        syn::visit_mut::VisitMut::visit_expr_mut(self, &mut expr.cond);
+        syn::visit_mut::VisitMut::visit_block_mut(self, &mut expr.body);
+        self.1.truncate(depth);
+    }
+
+    /// A `for` pattern binds its names in the body only (the iterated
+    /// expression does not see them).
+    fn visit_expr_for_loop_mut(&mut self, expr: &mut syn::ExprForLoop) {
+        syn::visit_mut::VisitMut::visit_expr_mut(self, &mut expr.expr);
+        let depth = self.1.len();
+        syn::visit_mut::VisitMut::visit_pat_mut(self, &mut expr.pat);
+        self.1.extend(pat_bindings(&expr.pat));
+        syn::visit_mut::VisitMut::visit_block_mut(self, &mut expr.body);
+        self.1.truncate(depth);
     }
 
     /// A type in the expression (`x as Wire`, `collect::<Vec<Wire>>()`) names a
@@ -763,6 +828,45 @@ mod tests {
     #[case::closure_tuple_struct_parameter_shadows(
         "#[garde(custom(|Wrapper(check_name): &Wrapper| check_name > 0))]",
         "# [garde (custom (| Wrapper (check_name) : & Wrapper | check_name > 0))]"
+    )]
+    // Scope, not the whole closure: a name is a local only where Rust sees its
+    // binding (round 2 bound closure-wide, so a use outside the scope was
+    // left bare and broke the generated validator: round 3, R3-GARDE-1).
+    #[case::let_scope_ends_with_its_block(
+        "#[garde(custom(|v: &String| { let x = { let MAX_NAME = 3usize; MAX_NAME }; MAX_NAME > v.len() }))]",
+        "# [garde (custom (| v : & String | { let x = { let MAX_NAME = 3usize ; MAX_NAME } ; crate :: models :: user :: MAX_NAME > v . len () }))]"
+    )]
+    #[case::let_initialiser_sees_the_outer_name(
+        "#[garde(custom(|v: &usize| { let MAX_NAME = MAX_NAME + *v; MAX_NAME }))]",
+        "# [garde (custom (| v : & usize | { let MAX_NAME = crate :: models :: user :: MAX_NAME + * v ; MAX_NAME }))]"
+    )]
+    #[case::if_let_binding_scopes_the_then_branch(
+        "#[garde(custom(|v: &usize| { if let Some(MAX_NAME) = Some(*v) { 1 } else { MAX_NAME } }))]",
+        "# [garde (custom (| v : & usize | { if let Some (MAX_NAME) = Some (* v) { 1 } else { crate :: models :: user :: MAX_NAME } }))]"
+    )]
+    #[case::match_arm_binding_scopes_the_arm(
+        "#[garde(custom(|v: &usize| { match *v { MAX_NAME => 1, _ => MAX_NAME } }))]",
+        "# [garde (custom (| v : & usize | { match * v { MAX_NAME => 1 , _ => crate :: models :: user :: MAX_NAME } }))]"
+    )]
+    #[case::match_guard_sees_the_arm_binding(
+        "#[garde(custom(|v: &usize| { match *v { n if n > MAX_NAME => n, _ => MAX_NAME } }))]",
+        "# [garde (custom (| v : & usize | { match * v { n if n > crate :: models :: user :: MAX_NAME => n , _ => crate :: models :: user :: MAX_NAME } }))]"
+    )]
+    #[case::for_binding_scopes_the_body(
+        "#[garde(custom(|v: &Vec<usize>| { let mut t = 0; for MAX_NAME in v.iter() { t += MAX_NAME; } t + MAX_NAME }))]",
+        "# [garde (custom (| v : & Vec < usize > | { let mut t = 0 ; for MAX_NAME in v . iter () { t += MAX_NAME ; } t + crate :: models :: user :: MAX_NAME }))]"
+    )]
+    #[case::while_let_binding_scopes_the_body(
+        "#[garde(custom(|v: &Vec<usize>| { let mut it = v.iter(); while let Some(MAX_NAME) = it.next() { } MAX_NAME }))]",
+        "# [garde (custom (| v : & Vec < usize > | { let mut it = v . iter () ; while let Some (MAX_NAME) = it . next () { } crate :: models :: user :: MAX_NAME }))]"
+    )]
+    #[case::if_condition_path_rerooted(
+        "#[garde(custom(|v: &usize| if MAX_NAME > 0 { MAX_NAME } else { 0 }))]",
+        "# [garde (custom (| v : & usize | if crate :: models :: user :: MAX_NAME > 0 { crate :: models :: user :: MAX_NAME } else { 0 }))]"
+    )]
+    #[case::inner_closure_parameter_shadows_only_its_body(
+        "#[garde(custom(|v: &usize| { let w = |MAX_NAME: usize| MAX_NAME; w(1) + MAX_NAME }))]",
+        "# [garde (custom (| v : & usize | { let w = | MAX_NAME : usize | MAX_NAME ; w (1) + crate :: models :: user :: MAX_NAME }))]"
     )]
     #[case::unparseable_macro_kept(
         "#[garde(custom(make_check(vec![MAX_NAME 1])))]",
