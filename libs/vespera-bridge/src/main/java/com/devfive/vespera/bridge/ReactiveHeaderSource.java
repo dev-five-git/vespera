@@ -141,7 +141,7 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
      */
     static Set<String> connectionTokens(HttpHeaders headers) {
         Set<String> tokens = null;
-        List<String> lines = ReactiveHeaderLines.get(headers, HttpHeaders.CONNECTION);
+        List<String> lines = ReactiveHeaderLines.get(headers, "connection");
         for (int i = 0, n = lines.size(); i < n; i++) {
             String value = lines.get(i);
             if (value != null) {

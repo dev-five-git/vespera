@@ -235,7 +235,7 @@ final class ReactiveFormBodySupport {
         }
         return contentLength < 0
                 && HttpMethods.isSafe(method)
-                && request.getHeaders().getFirst(HttpHeaders.TRANSFER_ENCODING) == null
+                && request.getHeaders().getFirst(VesperaReactiveProxyHandler.TRANSFER_ENCODING_LOWER) == null
                 && reactorHttpVersion(request).startsWith("HTTP/1.");
     }
 

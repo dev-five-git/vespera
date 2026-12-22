@@ -16,6 +16,11 @@ import java.util.Set;
 public final class ReactiveHeaderAppNameResolver implements ReactiveAppNameResolver {
 
     private final AppHeaderSelection selection;
+    /**
+     * The selection header in lower case, computed once: a lookup with it does not
+     * copy the name (a case-insensitive header map lower-cases every mixed-case key).
+     */
+    private final String lowerHeaderName;
 
     /** Unrestricted resolver: every non-blank header value is selectable. */
     public ReactiveHeaderAppNameResolver(String headerName) {
@@ -33,11 +38,12 @@ public final class ReactiveHeaderAppNameResolver implements ReactiveAppNameResol
     public ReactiveHeaderAppNameResolver(String headerName, Collection<String> exposedApps) {
         this.selection = new AppHeaderSelection(
             LoggerFactory.getLogger(ReactiveHeaderAppNameResolver.class), headerName, exposedApps);
+        this.lowerHeaderName = selection.lowerHeaderName();
     }
 
     @Override
     public String resolveAppName(ServerWebExchange exchange) {
-        return selection.resolve(exchange.getRequest().getHeaders().getFirst(selection.headerName()));
+        return selection.resolve(exchange.getRequest().getHeaders().getFirst(lowerHeaderName));
     }
 
     /** The allowlist (including {@code _default}), or {@code null} when unrestricted. */
@@ -52,6 +58,6 @@ public final class ReactiveHeaderAppNameResolver implements ReactiveAppNameResol
 
     @Override
     public String selectionHeaderName() {
-        return selection.lowerHeaderName();
+        return lowerHeaderName;
     }
 }

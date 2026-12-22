@@ -2,6 +2,7 @@ package com.devfive.vespera.bridge;
 
 import java.util.List;
 import org.slf4j.LoggerFactory;
+import org.springdoc.api.AbstractOpenApiResource;
 import org.springdoc.core.customizers.OpenApiCustomizer;
 import org.springdoc.core.models.GroupedOpenApi;
 import org.springdoc.core.properties.SpringDocConfigProperties;
@@ -59,9 +60,14 @@ import org.springframework.context.annotation.ImportRuntimeHints;
 public class VesperaSpringdocAutoConfiguration {
 
     public VesperaSpringdocAutoConfiguration() {
-        // The proxy's `/**` catch-all is not an API operation.
-        SpringDocUtils.getConfig().addHiddenRestControllers(
-                VesperaProxyController.class, VesperaOpenApiDocsController.class);
+        // The proxy's `/**` catch-all is not an API operation. springdoc keeps the hidden
+        // controllers in one JVM-wide list that every add appends to, so a class already
+        // listed (an earlier context of this class loader) is not added again.
+        for (Class<?> hidden : new Class<?>[] {VesperaProxyController.class, VesperaOpenApiDocsController.class}) {
+            if (!AbstractOpenApiResource.isHiddenRestControllers(hidden)) {
+                SpringDocUtils.getConfig().addHiddenRestControllers(hidden);
+            }
+        }
     }
 
     @Configuration(proxyBeanMethods = false)

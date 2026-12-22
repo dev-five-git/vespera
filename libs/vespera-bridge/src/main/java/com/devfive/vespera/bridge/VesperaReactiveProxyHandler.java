@@ -258,8 +258,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     @Override
     public Mono<Void> handle(ServerWebExchange exchange) {
         ServerHttpRequest request = exchange.getRequest();
-        String requestId = requestIdHeader == null
-                ? null : RequestIds.resolve(request.getHeaders().getFirst(requestIdHeader));
+        String requestId = requestIdHeaderLower == null
+                ? null : RequestIds.resolve(request.getHeaders().getFirst(requestIdHeaderLower));
         String method = request.getMethod().name();
         ProxyExchange px = new ProxyExchange(log, observers, appTags, method, requestId);
         ReactiveProxyResponse out = new ReactiveProxyResponse(
@@ -296,7 +296,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         HttpHeaders requestHeaders = request.getHeaders();
         // Every Accept field line counts (RFC 9110 section 5.3), not just the first.
         int accept = ReactiveAccept.classify(requestHeaders);
-        long declared = requestHeaders.getContentLength();
+        long declared = declaredLength(requestHeaders);
         call.streaming = !"HEAD".equals(method) && (accept & ReactiveAccept.STREAMING) != 0;
         // A bodyless GET that did not ask for a stream may still get one (an
         // SSE / NDJSON endpoint fetched with `Accept: */*`): buffered, it would
@@ -338,12 +338,26 @@ public class VesperaReactiveProxyHandler implements WebHandler {
 
     /** No request body: {@code Content-Length} absent or {@code 0}, no {@code Transfer-Encoding}. */
     static boolean bodyless(HttpHeaders headers) {
-        return bodyless(headers, headers.getContentLength());
+        return bodyless(headers, declaredLength(headers));
     }
 
     /** {@link #bodyless(HttpHeaders)} with the {@code Content-Length} already read. */
     static boolean bodyless(HttpHeaders headers, long declared) {
-        return declared <= 0 && headers.getFirst(HttpHeaders.TRANSFER_ENCODING) == null;
+        return declared <= 0 && headers.getFirst(TRANSFER_ENCODING_LOWER) == null;
+    }
+
+    /** Lower-case header names: a lookup with one does not copy it (see {@link ReactiveHeaderAppNameResolver}). */
+    static final String TRANSFER_ENCODING_LOWER = "transfer-encoding";
+    static final String CONTENT_LENGTH_LOWER = "content-length";
+
+    /**
+     * {@code HttpHeaders#getContentLength()} with the lower-case name: the same value (the
+     * field's first line, parsed as a {@code long}; {@code -1} when absent), without the copy
+     * of the name every mixed-case lookup makes.
+     */
+    static long declaredLength(HttpHeaders headers) {
+        String value = headers.getFirst(CONTENT_LENGTH_LOWER);
+        return value != null ? Long.parseLong(value) : -1;
     }
 
     /** Who owns CORS ({@code vespera.bridge.cors}), or {@code null} when unset. */
