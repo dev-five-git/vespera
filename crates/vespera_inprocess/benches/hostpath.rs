@@ -34,7 +34,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use http_body_util::BodyExt;
 use vespera_inprocess::runtime::{block_on_shared_runtime, runtime};
 use vespera_inprocess::{
-    RequestChunk, cancellable, dispatch_bidirectional_streaming, dispatch_from_bytes_async,
+    RequestChunk, cancel, cancellable, dispatch_bidirectional_streaming, dispatch_from_bytes_async,
     dispatch_streaming_with_header_async,
 };
 
@@ -449,6 +449,13 @@ fn bench_scaling(_c: &mut Criterion) {
     });
     let post = wire("POST", "/sink");
     scaling("bidi_inline_64b", &|| upload(&post, 64, CHUNK));
+    // The cancel registry alone: register, cancel and drop one token per op
+    // (two shard locks), the contended path of every `dispatchAsync`.
+    scaling("cancellable", &|| {
+        let (token, fut) = cancellable(std::future::ready(()));
+        std::hint::black_box(cancel(token));
+        drop(fut);
+    });
     // The poll-first host entry's own cost: a lease plus its context guard,
     // against the lease alone.  `lease_and_enter` is the former per-call
     // `enter()` (a handle clone per call); `lease_and_enter_host` is the
