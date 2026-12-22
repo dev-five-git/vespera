@@ -8,6 +8,7 @@
 )]
 
 mod cron;
+pub mod legacy_paths;
 mod models;
 mod routes;
 // A route file of the route folder that `routes/mod.rs` does not declare: this
