@@ -295,9 +295,9 @@ fn reroot_expr(expr: &mut syn::Expr, ctx: &mut Reroot) {
     syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(ctx, Vec::new()), expr);
 }
 
-/// The [`reroot_expr`] walker: the re-rooting context, and the parameter names
-/// of the closures being walked (a name a closure binds is not a path of the
-/// source module).
+/// The [`reroot_expr`] walker: the re-rooting context, and every name the
+/// closures being walked bind (parameters and body patterns; a name a closure
+/// binds is not a path of the source module).
 struct RerootExpr<'a>(&'a mut Reroot, Vec<String>);
 
 impl RerootExpr<'_> {
