@@ -9,24 +9,121 @@ import {
 
 # Migration Guide
 
-This page lists the changes that can affect an existing application, newest release first (0.9, which is not released yet, then 0.8, 0.7, 0.6). Upgrade the `vespera` crate, `vespera-bridge` and the Gradle plugin together — they share one version.
+This page lists the changes that can affect an existing application, newest release first (0.10, 0.9, 0.8, 0.7, 0.6). Upgrade the `vespera` crate, `vespera-bridge` and the Gradle plugin together — they share one version. The full list of each release is in the [changelog](https://github.com/dev-five-git/vespera/blob/main/CHANGELOG.md).
 
-## Migrating to 0.9 (not yet released)
+## Migrating to 0.10
 
-The next minor release carries these breaking changes (0.x: a minor bump is breaking). They are listed in the Unreleased section of the changelog.
-
-### New compile errors
-
-- **Serde codecs.** A field whose `with` / `serialize_with` / `deserialize_with` codec has no well-known wire shape, and whose type is not a string, is a compile error on the `#[serde(..)]` attribute unless `#[schema(value_type = ..)]` is given. Well-known codecs keep their documented shape: chrono `ts_*` integers, `time` `rfc3339` / `iso8601` / `timestamp`, `humantime_serde` strings, `serde_with` `display_fromstr` strings and `serde_bytes` integer arrays. A string type behind a codec is documented as a string. Responses no longer document such fields as `{}`, and a codec on one side only changes that side's schema. **Migration:** add `#[schema(value_type = T)]` to each reported field, for example `value_type = String` for a hex-string codec, or `value_type = serde_json::Value` for any JSON.
+The 0.10 release carries these breaking changes (0.x: a minor bump is breaking).
 
 ### Rust API
 
 - **axum `matched-path` / `original-uri` are opt-in.** `vespera` no longer turns on these axum features: each inserted a boxed extension into every routed request (the in-process / JNI dispatch included) that nothing in vespera reads — together 3 allocations and 128 bytes per request. **Migration:** code extracting `vespera::axum::extract::MatchedPath` or `OriginalUri` enables the vespera feature of the same name, `vespera = { features = ["matched-path", "original-uri"] }`. `tracing` with `inprocess` / `jni` keeps `matched-path` on.
-- **`Principal` is a shared handle.** `vespera::inprocess::Principal` wraps the new `PrincipalData` (the former `name` / `authorities` / `attributes` fields) in an `Arc` and derefs to it, so extracting it (`Principal`, `Option<Principal>`, `Extension<Principal>`) no longer copies every field. Field reads, the scope helpers, serde and the wire format are unchanged. **Migration:** replace a `Principal { .. }` literal with `Principal::from(PrincipalData { .. })`; move a field out with `principal.name.clone()` or `principal.into_data()`; change one through `principal.make_mut()`.
+- **`Principal` is a shared handle.** `vespera::inprocess::Principal` wraps the new `PrincipalData` (the former `name` / `authorities` / `attributes` fields) in an `Arc` and derefs to it, so extracting it (`Principal`, `Option<Principal>`, `Extension<Principal>`) no longer copies every field. Field reads, the scope helpers, serde and the wire format are unchanged. `Debug` prints attribute keys only. **Migration:** replace a `Principal { .. }` literal with `Principal::from(PrincipalData { .. })`; move a field out with `principal.name.clone()` or `principal.into_data()`; change one through `principal.make_mut()`.
+- **`#[schema(pattern)]` uses ECMA-262 classes.** `\d`, `\w`, `\s` and `\b` match ASCII digits and word characters, as the published JSON Schema `pattern` promises. A value with non-ASCII digits or word characters that used to pass now answers `422`. **Migration:** a pattern that matched Unicode characters on purpose names the Unicode class (for example `\p{Nd}` or `\p{L}`).
 
 ### Docs routes
 
-- **gzip.** `docs_url` / `redoc_url` / `spec_url` send `Content-Encoding: gzip` (with an `ETag` of its own) when `Accept-Encoding` prefers it, and `Vary: accept-encoding` always. `vespera!` compresses the documents at compile time; a `merge = [...]` spec is compressed once at runtime. Requests without `Accept-Encoding`, such as the in-process JNI dispatch, get the same identity document and `ETag` as before.
+- **gzip.** `docs_url` / `redoc_url` / `spec_url` send `Content-Encoding: gzip` (with an `ETag` of its own) when `Accept-Encoding` prefers it, and `Vary: accept-encoding` always. `vespera!` compresses the documents at compile time; a `merge = [...]` spec is compressed once at runtime. Requests without `Accept-Encoding`, such as the in-process JNI dispatch, get the same identity document and `ETag` as before. **Migration:** none for `vespera!` users.
+
+### Java bridge (`vespera-bridge`)
+
+- **DIRECT overflow refused by the stash answers `500`.** When the native stash is full or a runtime shutdown closed it, the response is a `500` with `"handler_ran":"true"` instead of a retryable `503`: the handler already ran. **Migration:** a client or retry policy that retried the `503` must check `VesperaResponse.handlerRan()` (or the `handler_ran` metadata key on the wire) first. The stash ceilings are configurable (`vespera.bridge.native.direct-stash-*`).
+
+## Migrating to 0.9
+
+The 0.9 release carries these breaking changes. Route URLs changed, so read the first entry before upgrading the clients.
+
+### Route URLs
+
+- **`path = "/"` and `path = ""` routes lose the trailing slash.** A route whose `path` is `"/"` or `""` is served at its file's URL, without the slash. 0.8.0 served `/users/`; 0.9.0 and later serve `/users`, and the old URL now returns `404`. The change was listed only in the 0.9.0 GitHub release notes, which is why it had no migration entry. Routes that declare a slash on purpose, and the routes-root route, do not change.
+
+<Table>
+  <TableHead>
+    <TableRow>
+      <TableHeaderCell>Route declaration</TableHeaderCell>
+      <TableHeaderCell>0.8.0</TableHeaderCell>
+      <TableHeaderCell>0.9.0 and later</TableHeaderCell>
+    </TableRow>
+  </TableHead>
+  <TableBody>
+    <TableRow>
+      <TableCell>`src/routes/users.rs` with `path = "/"` or `path = ""`</TableCell>
+      <TableCell>`/users/`</TableCell>
+      <TableCell>`/users`</TableCell>
+    </TableRow>
+    <TableRow>
+      <TableCell>`src/routes/users/mod.rs` with `path = "/"`</TableCell>
+      <TableCell>`/users/`</TableCell>
+      <TableCell>`/users`</TableCell>
+    </TableRow>
+    <TableRow>
+      <TableCell>`src/routes/users.rs` with `path = "/{id}/"` (explicit slash)</TableCell>
+      <TableCell>`/users/{id}/`</TableCell>
+      <TableCell>`/users/{id}/` (unchanged)</TableCell>
+    </TableRow>
+    <TableRow>
+      <TableCell>`src/routes/mod.rs` with the routes-root route (no `path`, or `path = "/"`)</TableCell>
+      <TableCell>`/`</TableCell>
+      <TableCell>`/` (unchanged)</TableCell>
+    </TableRow>
+  </TableBody>
+</Table>
+
+**Who is affected:** browsers and mobile apps calling these routes, reverse proxies and gateway rules that match the old path, external callers, and typed clients. A typed client keeps calling the old URL until its `openapi.json` is regenerated, and plain `fetch` calls fail at runtime. The generated `openapi.json` and `paths` now use `/users`, so regenerate the client after upgrading. **Migration:** change every caller and proxy rule from `/users/` to `/users`, then regenerate the typed clients.
+
+**Keeping the old URLs during a rolling deploy.** Serve the old and new URLs at the same time with a router fallback. A request that matches no route is retried once with its trailing slash removed. The fallback lives inside the router, so it also covers in-process (JNI / C ABI) dispatch, which registers the router and not an outer service. Requests that match a route as written are never rewritten, so `path = "/{id}/"` routes keep working. Add this file to the app (the example app ships it as `examples/axum-example/src/legacy_paths.rs`):
+
+```rust
+use vespera::axum::{Router, extract::Request, http::Uri};
+use vespera::tower_service::Service;
+
+/// Adds the trailing-slash fallback: an unmatched request is retried once
+/// without its trailing slash.
+pub fn with_legacy_trailing_slash(app: Router) -> Router {
+    let retry = app.clone();
+    app.fallback(move |request: Request| {
+        let mut retry = retry.clone();
+        async move {
+            let request = without_trailing_slash(request);
+            match Service::call(&mut retry, request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            }
+        }
+    })
+}
+
+/// Drops one trailing `/` from the path (the root `/` stays), keeping the query.
+fn without_trailing_slash(mut request: Request) -> Request {
+    let path = request.uri().path();
+    if path.len() > 1 && path.ends_with('/') {
+        let base = &path[..path.len() - 1];
+        let trimmed = request
+            .uri()
+            .query()
+            .map_or_else(|| base.to_owned(), |query| format!("{base}?{query}"));
+        if let Ok(uri) = trimmed.parse::<Uri>() {
+            *request.uri_mut() = uri;
+        }
+    }
+    request
+}
+```
+
+Wrap the app the deploy serves, for example `with_legacy_trailing_slash(create_app().await).serve("0.0.0.0:3000")`. For JNI or the C ABI, build the same wrapped router in the factory that `jni_app!` / `ffi_app!` registers. Remove the wrapper once no client calls the old URLs.
+
+Caveats:
+
+- The fallback accepts a trailing slash on any unmatched path, including paths that never had one before 0.9 (for example `/users/42/` for `/users/{id}`). It only adds the slash-less retry; it does not add routes.
+- Do not use `tower_http`'s `NormalizePathLayer::trim_trailing_slash()` around the whole service instead. It trims before routing, so a route that declares a slash on purpose (`path = "/{id}/"`) would stop matching, and an outer service is not applied to in-process or JNI dispatch. This recipe was not compared against it by running it; the reasons are the two points above.
+
+The recipe is covered by `examples/axum-example/tests/integration_trailing_slash.rs`, which fetches the old URLs through the wrapped router and checks that the explicit-slash routes and unknown paths are unchanged.
+
+### New compile errors
+
+- **Serde codecs.** A field whose `with` / `serialize_with` / `deserialize_with` codec has no well-known wire shape, and whose type is not a string, is a compile error on the `#[serde(..)]` attribute unless `#[schema(value_type = ..)]` is given. Well-known codecs keep their documented shape: chrono `ts_*` integers, `time` `rfc3339` / `iso8601` / `timestamp`, `humantime_serde` strings, `serde_with` `display_fromstr` strings and `serde_bytes` integer arrays. A string type behind a codec is documented as a string. Responses no longer document such fields as `{}`, and a codec on one side only changes that side's schema. **Migration:** add `#[schema(value_type = T)]` to each reported field, for example `value_type = String` for a hex-string codec, or `value_type = serde_json::Value` for any JSON.
+- **Duplicate routes and merges.** A duplicate `(method, path)` route is a compile error, with or without a spec, and so is a route that a merged child app also serves. **Migration:** rename or remove the duplicate.
+- **Route options.** `dir` must be a module folder under `src/` (nested `"api/v1"` works); duplicate `tags` or `security_schemes` are errors; an unknown `#[route]` key is an error that lists the valid keys. `#[route]` argument keys are case-sensitive; only HTTP method names fold case.
 
 ### Cron
 
@@ -34,10 +131,10 @@ The next minor release carries these breaking changes (0.x: a minor bump is brea
 
 ### OpenAPI Output
 
-- **Request-only types keep their name (0.9.0).** A type whose request view differs but that no response returns (directly or through another type) is emitted once, as its request view, under `{Name}` — 0.8.0 emitted an unused `{Name}` plus `{Name}Input`. Clients generated from 0.8.0 that use `PortfolioUpdateRequestInput`-style names go back to `PortfolioUpdateRequest`. Types used on both sides keep `{Name}` + `{Name}Input`.
-- **`Option<T>` fields are `required` in responses (0.9.0)**: serde always writes them (`null` for `None`), so the response view requires them with a nullable type (`bio: string | null` instead of `bio?: string | null` in generated clients); a `skip_serializing_if` field stays optional, and with `skip_serializing_if = "Option::is_none"` (serde_with's `#[skip_serializing_none]` too) its type is no longer nullable (`email?: string`) — serde never writes `null` for it. Request views keep `Option<T>` optional, so a type with `Option` fields used in both requests and responses now gets a `{Name}Input`.
-- **`skip_serializing` fields are absent from responses (0.9.0)** instead of an optional `writeOnly` property — serde never writes them; request views keep them.
-- **Codec fields in request views (0.9.0).** A `deserialize_with` / `with` field is documented on the request side by the codec rule above (its well-known shape or string type, or `#[schema(value_type = T)]`), not as an untyped `{}`. A `{Name}Input` view is created only when the two sides' documented shapes differ.
+- **Request-only types keep their name.** A type whose request view differs but that no response returns (directly or through another type) is emitted once, as its request view, under `{Name}` — 0.8.0 emitted an unused `{Name}` plus `{Name}Input`. Clients generated from 0.8.0 that use `PortfolioUpdateRequestInput`-style names go back to `PortfolioUpdateRequest`. Types used on both sides keep `{Name}` + `{Name}Input`.
+- **`Option<T>` fields are `required` in responses**: serde always writes them (`null` for `None`), so the response view requires them with a nullable type (`bio: string | null` instead of `bio?: string | null` in generated clients); a `skip_serializing_if` field stays optional, and with `skip_serializing_if = "Option::is_none"` (serde_with's `#[skip_serializing_none]` too) its type is no longer nullable (`email?: string`) — serde never writes `null` for it. Request views keep `Option<T>` optional, so a type with `Option` fields used in both requests and responses now gets a `{Name}Input`.
+- **`skip_serializing` fields are absent from responses** instead of an optional `writeOnly` property — serde never writes them; request views keep them.
+- **Codec fields in request views.** A `deserialize_with` / `with` field is documented on the request side by the codec rule above (its well-known shape or string type, or `#[schema(value_type = T)]`), not as an untyped `{}`.
 
 ## Migrating to 0.8
 
