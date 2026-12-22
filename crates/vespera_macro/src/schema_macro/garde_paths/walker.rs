@@ -83,27 +83,30 @@ impl<'a> Walker<'a> {
     /// call site cannot see the source's `super::T`). The generic arguments of
     /// every segment name types too (`Vec::<Wire>::new()`).
     fn qualified(&mut self, qself: &mut Option<syn::QSelf>, path: &mut syn::Path, ns: Namespace) {
-        match qself {
-            None => {
-                self.reroot(path, ns);
-            }
-            Some(qself) => {
-                self.visit_type_mut(&mut qself.ty);
-                let mut segments: Vec<syn::PathSegment> =
-                    std::mem::take(&mut path.segments).into_iter().collect();
-                let member = segments.split_off(qself.position);
-                path.segments = segments.into_iter().collect();
-                // `<T>::f` names no trait.
-                if qself.position > 0 {
-                    self.reroot(path, Namespace::Type);
-                }
-                qself.position = path.segments.len();
-                path.segments.extend(member);
-            }
+        if let Some(qself) = qself {
+            self.qualifier(qself, path);
+        } else {
+            self.reroot(path, ns);
         }
         for segment in &mut path.segments {
             self.visit_path_arguments_mut(&mut segment.arguments);
         }
+    }
+
+    /// The `<T as Trait>::` of [`Self::qualified`]: the trait is the path up to
+    /// the qualifier's position, which moves with the re-rooted trait.
+    fn qualifier(&mut self, qself: &mut syn::QSelf, path: &mut syn::Path) {
+        self.visit_type_mut(&mut qself.ty);
+        let mut segments: Vec<syn::PathSegment> =
+            std::mem::take(&mut path.segments).into_iter().collect();
+        let member = segments.split_off(qself.position);
+        path.segments = segments.into_iter().collect();
+        // `<T>::f` names no trait.
+        if qself.position > 0 {
+            self.reroot(path, Namespace::Type);
+        }
+        qself.position = path.segments.len();
+        path.segments.extend(member);
     }
 
     /// The names `pat` binds are values in scope from here on.
@@ -313,7 +316,7 @@ fn item_names(stmts: &[syn::Stmt]) -> Vec<Local> {
                 _ => (&item.ident, TYPE | VALUE),
             },
             syn::Item::Use(item) => {
-                use_names(&item.tree, &mut Vec::new(), stmts, &mut names);
+                use_names(&item.tree, None, false, stmts, &mut names);
                 continue;
             }
             _ => continue,
@@ -323,37 +326,40 @@ fn item_names(stmts: &[syn::Stmt]) -> Vec<Local> {
     names
 }
 
-/// The names a `use` tree brings in, in either namespace. A glob of an enum
-/// the block declares brings in its variants; any other glob brings in names
-/// nobody can list.
+/// The names a `use` tree brings in, in either namespace: `parent` is the
+/// segment the tree hangs from, `first` whether that segment starts the path.
+/// A glob of an enum the block declares (`use Loc::*;`) brings in its
+/// variants; any other glob brings in names nobody can list.
 fn use_names<'ast>(
     tree: &'ast syn::UseTree,
-    parents: &mut Vec<&'ast syn::Ident>,
-    stmts: &[syn::Stmt],
+    parent: Option<&'ast syn::Ident>,
+    first: bool,
+    stmts: &'ast [syn::Stmt],
     names: &mut Vec<Local>,
 ) {
+    let both = TYPE | VALUE;
     match tree {
-        syn::UseTree::Path(path) => {
-            parents.push(&path.ident);
-            use_names(&path.tree, parents, stmts, names);
-            parents.pop();
-        }
+        syn::UseTree::Path(path) => use_names(
+            &path.tree,
+            Some(&path.ident),
+            parent.is_none(),
+            stmts,
+            names,
+        ),
         // `use a::{self};` imports `a`.
         syn::UseTree::Name(name) if name.ident == "self" => {
-            names.extend(parents.last().map(|ident| Local::new(ident, TYPE | VALUE)));
+            names.extend(parent.map(|ident| Local::new(ident, both)));
         }
-        syn::UseTree::Name(name) => names.push(Local::new(&name.ident, TYPE | VALUE)),
-        syn::UseTree::Rename(rename) => names.push(Local::new(&rename.rename, TYPE | VALUE)),
+        syn::UseTree::Name(name) => names.push(Local::new(&name.ident, both)),
+        syn::UseTree::Rename(rename) => names.push(Local::new(&rename.rename, both)),
         syn::UseTree::Glob(_) => {
-            if let [parent] = parents.as_slice() {
-                names.extend(block_variants(stmts, parent));
-            }
+            let block_enum = parent.filter(|_| first).into_iter();
+            names.extend(block_enum.flat_map(|parent| block_variants(stmts, parent)));
         }
-        syn::UseTree::Group(group) => {
-            for tree in &group.items {
-                use_names(tree, parents, stmts, names);
-            }
-        }
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .for_each(|tree| use_names(tree, parent, first, stmts, names)),
     }
 }
 
@@ -509,7 +515,7 @@ impl VisitMut for Walker<'_> {
         if let syn::Item::Use(item) = item {
             if item.leading_colon.is_none() {
                 let mut own = Vec::new();
-                use_names(&item.tree, &mut Vec::new(), &[], &mut own);
+                use_names(&item.tree, None, false, &[], &mut own);
                 self.reroot_use(&mut item.tree, &own);
             }
             return;
