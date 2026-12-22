@@ -11,7 +11,7 @@ use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 
 use super::cfg_eval::{cfg_attr_metas, statically_false};
-use super::module_scope::{Namespace, path_readable_from};
+use super::module_scope::{Namespace, module_scope, path_readable_from};
 use super::transformation::reroot_syn_path as shared_reroot;
 use crate::parser::strip_raw_prefix_owned;
 
@@ -205,15 +205,21 @@ pub fn reroot_type(ty: &mut syn::Type, module_path: &[String]) {
 }
 
 fn reroot_type_in(ty: &mut syn::Type, ctx: &mut Reroot) {
-    syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(ctx), ty);
+    syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(ctx, &[]), ty);
 }
 
-/// The [`reroot_type`] walker.
-struct RerootType<'a>(&'a mut Reroot);
+/// The [`reroot_type`] walker; `locals` are the names a block of the
+/// expression declares (a struct or alias declared there is not a path of the
+/// source module).
+struct RerootType<'a, 'b>(&'a mut Reroot, &'b [String]);
 
-impl syn::visit_mut::VisitMut for RerootType<'_> {
+impl syn::visit_mut::VisitMut for RerootType<'_, '_> {
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
-        if node.qself.is_none() {
+        let local = node
+            .path
+            .get_ident()
+            .is_some_and(|ident| self.1.iter().any(|name| ident.unraw() == name.as_str()));
+        if node.qself.is_none() && !local {
             reroot_syn_path(&mut node.path, self.0, Namespace::Type);
         }
         syn::visit_mut::visit_type_path_mut(self, node);
@@ -288,8 +294,8 @@ fn parse_context(
 /// The paths of `expr` resolved in `module_path` (`f` / `f(args)` of a
 /// `custom(..)`, a `MAX` / `EMAIL_RE` constant) wherever they sit: calls,
 /// operators, casts (`MAX as usize`), indexing, arrays, tuples, ranges,
-/// blocks. `self` (the validated value) and closures stay as written; a
-/// `Self::..` was already spelled with the source's name
+/// blocks, macro arguments. `self` (the validated value) and closures stay as
+/// written; a `Self::..` was already spelled with the source's name
 /// ([`super::transformation::name_self_in_paths`]).
 fn reroot_expr(expr: &mut syn::Expr, ctx: &mut Reroot) {
     syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(ctx, Vec::new()), expr);
@@ -297,25 +303,28 @@ fn reroot_expr(expr: &mut syn::Expr, ctx: &mut Reroot) {
 
 /// The [`reroot_expr`] walker: the re-rooting context, and the names bound in
 /// scope at the expression being walked (closure parameters, `let`, match arms,
-/// `if let` / `while let`, `for`; a name in scope is a local, not a path of the
-/// source module). Each binding ends with its own block, arm or branch.
+/// `if let` / `while let`, `for`, the items a block declares; a name in scope
+/// is a local, not a path of the source module). Each binding ends with its
+/// own block, arm or branch.
 struct RerootExpr<'a>(&'a mut Reroot, Vec<String>);
 
 impl RerootExpr<'_> {
-    /// Whether `path` is a single name a closure being walked binds.
+    /// Whether the first segment of `path` is a name in scope (`Local(x)`,
+    /// `Local::get()`: a local struct or module shadows the source's name).
     fn is_bound(&self, path: &syn::Path) -> bool {
-        path.get_ident().is_some_and(|ident| {
-            let ident = ident.unraw();
-            self.1.iter().any(|name| ident == name.as_str())
-        })
+        path.leading_colon.is_none()
+            && path.segments.first().is_some_and(|segment| {
+                let ident = segment.ident.unraw();
+                self.1.iter().any(|name| ident == name.as_str())
+            })
     }
 }
 
 /// The names `pat` binds, however nested the pattern is (tuple-struct, struct,
-/// slice, or-patterns). Every `Pat::Ident` counts: syn reads a constant
-/// pattern such as `MAX` as an identifier too, so it is taken as a binding.
-/// Guard expressions are not walked (they name no binding). A walk over a
-/// copy, so `pat` is not changed.
+/// slice, or-patterns). Only the identifiers [`reroot_const_pats`] left as
+/// they are bind: a constant, unit struct or variant pattern is a path by
+/// then. Guard expressions are not walked (they name no binding). A walk over
+/// a copy, so `pat` is not changed.
 fn pat_bindings(pat: &syn::Pat) -> Vec<String> {
     struct Binders(Vec<String>);
 
@@ -334,22 +343,127 @@ fn pat_bindings(pat: &syn::Pat) -> Vec<String> {
     binders.0
 }
 
+/// rustc reads a plain identifier pattern (`MAX`, `Unit`, `Low`, `x @ MAX`)
+/// as a constant, unit struct or unit variant when the scope it is written in
+/// names an item of that name, and as a binding otherwise. The walker reads it
+/// the same way, by the convention rustc itself lints on: an uppercase
+/// identifier that re-roots ([`rerooted_name`]) becomes a path pattern of the
+/// source module; any other identifier is a binding. (A binding named like an
+/// uppercase function or type of the source module is read as that item.)
+fn reroot_const_pats(pat: &mut syn::Pat, ctx: &mut Reroot, locals: &[String]) {
+    syn::visit_mut::VisitMut::visit_pat_mut(&mut ConstPats(ctx, locals), pat);
+}
+
+/// The [`reroot_const_pats`] walker. An identifier with a subpattern or a
+/// `ref` / `mut` binding is never a constant; its subpattern still is one
+/// (`x @ MAX`). A name the expression's scope declares (a block's `const`) is
+/// the local item, never the source module's.
+struct ConstPats<'a, 'b>(&'a mut Reroot, &'b [String]);
+
+impl syn::visit_mut::VisitMut for ConstPats<'_, '_> {
+    fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
+        if let syn::Pat::Ident(ident) = pat
+            && ident.by_ref.is_none()
+            && ident.mutability.is_none()
+            && ident.subpat.is_none()
+            && ident
+                .ident
+                .unraw()
+                .to_string()
+                .starts_with(char::is_uppercase)
+            && !self
+                .1
+                .iter()
+                .any(|name| ident.ident.unraw() == name.as_str())
+            && let Some(path) = rerooted_name(&ident.ident, self.0)
+        {
+            *pat = syn::Pat::Path(syn::PatPath {
+                attrs: ident.attrs.clone(),
+                qself: None,
+                path,
+            });
+            return;
+        }
+        syn::visit_mut::visit_pat_mut(self, pat);
+    }
+}
+
+/// `ident` re-rooted in the value namespace (a constant, a unit struct, a
+/// variant), with the readability check of the path it names.
+fn rerooted_name(ident: &syn::Ident, ctx: &mut Reroot) -> Option<syn::Path> {
+    let path = syn::Path::from(ident.clone());
+    let rerooted = reroot_path(&path, &ctx.module, Namespace::Value)?;
+    ctx.check(&path, &rerooted.checked, rerooted.ns);
+    Some(rerooted.path)
+}
+
+/// The names the items of `stmts` declare, and the names its `use` items
+/// import: items are visible in their whole block, before their declaration.
+fn item_names(stmts: &[syn::Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in stmts {
+        let syn::Stmt::Item(item) = stmt else {
+            continue;
+        };
+        let ident = match item {
+            syn::Item::Const(item) => Some(&item.ident),
+            syn::Item::Enum(item) => Some(&item.ident),
+            syn::Item::Fn(item) => Some(&item.sig.ident),
+            syn::Item::Mod(item) => Some(&item.ident),
+            syn::Item::Static(item) => Some(&item.ident),
+            syn::Item::Struct(item) => Some(&item.ident),
+            syn::Item::Trait(item) => Some(&item.ident),
+            syn::Item::Type(item) => Some(&item.ident),
+            syn::Item::Union(item) => Some(&item.ident),
+            syn::Item::Use(item) => {
+                use_names(&item.tree, &mut names);
+                None
+            }
+            _ => None,
+        };
+        names.extend(ident.map(|ident| ident.unraw().to_string()));
+    }
+    names
+}
+
+/// The names a `use` tree brings in (a glob brings in names nobody can list).
+fn use_names(tree: &syn::UseTree, names: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(path) => use_names(&path.tree, names),
+        syn::UseTree::Name(name) => names.push(name.ident.unraw().to_string()),
+        syn::UseTree::Rename(rename) => names.push(rename.rename.unraw().to_string()),
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                use_names(tree, names);
+            }
+        }
+    }
+}
+
 impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
         match expr {
-            syn::Expr::Path(path) => match &mut path.qself {
-                Some(qself) => reroot_qself(qself, &mut path.path, self.0),
-                None if !path.path.is_ident("self") && !self.is_bound(&path.path) => {
-                    reroot_syn_path(&mut path.path, self.0, Namespace::Value);
+            syn::Expr::Path(path) => {
+                if let Some(qself) = &mut path.qself {
+                    reroot_qself(qself, &mut path.path, self.0);
+                } else {
+                    if !path.path.is_ident("self") && !self.is_bound(&path.path) {
+                        reroot_syn_path(&mut path.path, self.0, Namespace::Value);
+                    }
+                    // The generic arguments name types too (`Vec::<Wire>::new()`).
+                    syn::visit_mut::visit_path_mut(self, &mut path.path);
                 }
-                None => {}
-            },
+            }
             // The body names the source module's constants like any other
             // expression (`|v| v.len() <= MAX`); the parameters shadow the
             // names they bind for the body only.
             syn::Expr::Closure(closure) => {
                 let depth = self.1.len();
-                self.1.extend(closure.inputs.iter().flat_map(pat_bindings));
+                for input in &mut closure.inputs {
+                    reroot_const_pats(input, self.0, &self.1);
+                    self.1.extend(pat_bindings(input));
+                }
                 syn::visit_mut::visit_expr_closure_mut(self, closure);
                 self.1.truncate(depth);
             }
@@ -358,11 +472,14 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     }
 
     /// A `let` binds its names for the rest of its block: its initialiser (and
-    /// `else`) still sees the outer names.
+    /// `else`) still sees the outer names. The items the block declares are in
+    /// scope for all of it.
     fn visit_block_mut(&mut self, block: &mut syn::Block) {
         let depth = self.1.len();
+        self.1.extend(item_names(&block.stmts));
         for stmt in &mut block.stmts {
             if let syn::Stmt::Local(local) = stmt {
+                reroot_const_pats(&mut local.pat, self.0, &self.1);
                 syn::visit_mut::visit_local_mut(self, local);
                 self.1.extend(pat_bindings(&local.pat));
             } else {
@@ -372,9 +489,23 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
         self.1.truncate(depth);
     }
 
+    /// A nested `fn`'s parameters bind in its body only, as a closure's do.
+    fn visit_item_fn_mut(&mut self, item: &mut syn::ItemFn) {
+        let depth = self.1.len();
+        for input in &mut item.sig.inputs {
+            if let syn::FnArg::Typed(typed) = input {
+                reroot_const_pats(&mut typed.pat, self.0, &self.1);
+                self.1.extend(pat_bindings(&typed.pat));
+            }
+        }
+        syn::visit_mut::visit_item_fn_mut(self, item);
+        self.1.truncate(depth);
+    }
+
     /// A match arm's pattern binds its names for its guard and body only.
     fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
         let depth = self.1.len();
+        reroot_const_pats(&mut arm.pat, self.0, &self.1);
         self.1.extend(pat_bindings(&arm.pat));
         syn::visit_mut::visit_arm_mut(self, arm);
         self.1.truncate(depth);
@@ -395,6 +526,7 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     /// The names of a `let` condition, after its scrutinee (the `if` / `while`
     /// that holds it scopes them).
     fn visit_expr_let_mut(&mut self, expr: &mut syn::ExprLet) {
+        reroot_const_pats(&mut expr.pat, self.0, &self.1);
         syn::visit_mut::visit_expr_let_mut(self, expr);
         self.1.extend(pat_bindings(&expr.pat));
     }
@@ -412,6 +544,7 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     fn visit_expr_for_loop_mut(&mut self, expr: &mut syn::ExprForLoop) {
         syn::visit_mut::VisitMut::visit_expr_mut(self, &mut expr.expr);
         let depth = self.1.len();
+        reroot_const_pats(&mut expr.pat, self.0, &self.1);
         syn::visit_mut::VisitMut::visit_pat_mut(self, &mut expr.pat);
         self.1.extend(pat_bindings(&expr.pat));
         syn::visit_mut::VisitMut::visit_block_mut(self, &mut expr.body);
@@ -419,25 +552,40 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     }
 
     /// A type in the expression (`x as Wire`, `collect::<Vec<Wire>>()`) names a
-    /// type of the source module like a type of a field does.
+    /// type of the source module like a type of a field does, unless a block
+    /// of the expression declares it.
     fn visit_type_mut(&mut self, ty: &mut syn::Type) {
-        syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(&mut *self.0), ty);
+        syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(&mut *self.0, &self.1), ty);
     }
 
-    /// A struct-literal path (`Hidden { .. }`) names a type; the value paths
-    /// are re-rooted in [`Self::visit_expr_mut`].
+    /// A struct-literal path (`Hidden { .. }`) or a pattern's path names a type
+    /// or a variant; the value paths are re-rooted in [`Self::visit_expr_mut`].
+    /// Its generic arguments name types too.
     fn visit_path_mut(&mut self, path: &mut syn::Path) {
         if !self.is_bound(path) {
             reroot_syn_path(path, &mut *self.0, Namespace::Type);
         }
+        syn::visit_mut::visit_path_mut(self, path);
     }
 
     /// A macro's argument tokens are not visited by syn's default walker, so
     /// `vec![MAX_NAME]` / `format!("{}", PREFIX)` kept a bare const name the
     /// call site cannot resolve (R84-SM2B-L1). The arguments are re-rooted
     /// when they parse as a comma list (`vec![a, b]`, `format!(..)`) or as
-    /// an array repeat (`vec![x; n]`); other tokens stay as written.
+    /// an array repeat (`vec![x; n]`); `matches!` is walked as its pattern and
+    /// guard; other tokens stay as written.
     fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        let name = mac
+            .path
+            .segments
+            .last()
+            .map_or_else(String::new, |segment| segment.ident.to_string());
+        if NON_EXPRESSION_MACROS.contains(&name.as_str()) {
+            return;
+        }
+        if name == "matches" && self.matches_macro(mac) {
+            return;
+        }
         let list = syn::parse::Parser::parse2(
             Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
             mac.tokens.clone(),
@@ -457,9 +605,14 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
                 }
                 let ident = syn::Ident::new(&capture, Span::call_site());
                 let path = syn::Path::from(ident.clone());
-                if let Some(rerooted) = shared_reroot(&path, &self.0.module, Namespace::Value) {
-                    self.0.check(&path, &rerooted, Namespace::Value);
-                    args.push(syn::parse_quote!(#ident = #rerooted));
+                if let Some(Rerooted {
+                    path: target,
+                    checked,
+                    ns,
+                }) = reroot_path(&path, &self.0.module, Namespace::Value)
+                {
+                    self.0.check(&path, &checked, ns);
+                    args.push(syn::parse_quote!(#ident = #target));
                     named.push(capture);
                 }
             }
@@ -494,7 +647,65 @@ impl RerootExpr<'_> {
             _ => syn::visit_mut::VisitMut::visit_expr_mut(self, arg),
         }
     }
+
+    /// `matches!(scrutinee, pattern if guard)`: the pattern's names bind in the
+    /// guard only, and the guard is walked (a plain argument list does not
+    /// parse a guard). `false` when the arguments are not that shape.
+    fn matches_macro(&mut self, mac: &mut syn::Macro) -> bool {
+        let Ok((mut scrutinee, mut pat, mut guard)) =
+            syn::parse::Parser::parse2(matches_args, mac.tokens.clone())
+        else {
+            return false;
+        };
+        syn::visit_mut::VisitMut::visit_expr_mut(self, &mut scrutinee);
+        reroot_const_pats(&mut pat, self.0, &self.1);
+        let depth = self.1.len();
+        syn::visit_mut::VisitMut::visit_pat_mut(self, &mut pat);
+        self.1.extend(pat_bindings(&pat));
+        if let Some(guard) = guard.as_mut() {
+            syn::visit_mut::VisitMut::visit_expr_mut(self, guard);
+        }
+        self.1.truncate(depth);
+        let guard = guard.map(|guard| quote!(if #guard));
+        mac.tokens = quote!(#scrutinee, #pat #guard);
+        true
+    }
 }
+
+/// The arguments of `matches!`: a scrutinee, a pattern (with its leading and
+/// `|` alternatives) and an optional `if` guard.
+fn matches_args(
+    input: syn::parse::ParseStream<'_>,
+) -> syn::Result<(syn::Expr, syn::Pat, Option<syn::Expr>)> {
+    let scrutinee: syn::Expr = input.parse()?;
+    input.parse::<syn::Token![,]>()?;
+    let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+    let guard = input
+        .parse::<Option<syn::Token![if]>>()?
+        .map(|_| input.parse::<syn::Expr>())
+        .transpose()?;
+    input.parse::<Option<syn::Token![,]>>()?;
+    Ok((scrutinee, pat, guard))
+}
+
+/// Macros whose arguments are not expressions of the source module: their
+/// tokens are kept, since re-rooting a name would change what they produce
+/// (`stringify!(MAX)` is the text `"MAX"`).
+const NON_EXPRESSION_MACROS: &[&str] = &[
+    "stringify",
+    "concat",
+    "env",
+    "option_env",
+    "include",
+    "include_str",
+    "include_bytes",
+    "file",
+    "module_path",
+    "line",
+    "column",
+    "cfg",
+    "compile_error",
+];
 
 /// Macros whose first string-literal argument is a format string.
 const FORMAT_MACROS: &[&str] = &[
@@ -616,353 +827,68 @@ fn reroot_qself(qself: &mut syn::QSelf, path: &mut syn::Path, ctx: &mut Reroot) 
 /// `path` resolved in `module_path` (its last segment in `ns`), when the
 /// module knows it.
 fn reroot_syn_path(path: &mut syn::Path, ctx: &mut Reroot, ns: Namespace) {
-    if let Some(rerooted) = shared_reroot(path, &ctx.module, ns) {
-        ctx.check(path, &rerooted, ns);
-        *path = rerooted;
+    if let Some(rerooted) = reroot_path(path, &ctx.module, ns) {
+        ctx.check(path, &rerooted.checked, rerooted.ns);
+        *path = rerooted.path;
     }
+}
+
+/// A path re-rooted at the source module: `path` is what the call site
+/// writes; `checked` is the item its readability is checked by, read in `ns`.
+struct Rerooted {
+    path: syn::Path,
+    checked: syn::Path,
+    ns: Namespace,
+}
+
+/// [`shared_reroot`] of `path` in `ns`. A single name the module does not
+/// name in `ns` is tried in the other namespace first (a tuple or unit struct
+/// is a value under the struct's name: `Wire(x)`, `Unit`), then as a variant of
+/// an enum the module glob-imports (`use self::Kind::*;`, `High(x)`); a variant
+/// is readable where its enum is, so the enum is the item checked.
+fn reroot_path(path: &syn::Path, module: &[String], ns: Namespace) -> Option<Rerooted> {
+    if let Some(rerooted) = shared_reroot(path, module, ns) {
+        return Some(Rerooted {
+            path: rerooted.clone(),
+            checked: rerooted,
+            ns,
+        });
+    }
+    let name = path.get_ident()?.unraw().to_string();
+    if ns == Namespace::Value
+        && let Some(rerooted) = shared_reroot(path, module, Namespace::Type)
+    {
+        return Some(Rerooted {
+            path: rerooted.clone(),
+            checked: rerooted,
+            ns: Namespace::Type,
+        });
+    }
+    let enum_path = glob_enum(&name, module)?;
+    let mut variant = enum_path.join("::");
+    variant.push_str("::");
+    variant.push_str(&name);
+    Some(Rerooted {
+        path: syn::parse_str(&variant).ok()?,
+        checked: syn::parse_str(&enum_path.join("::")).ok()?,
+        ns: Namespace::Type,
+    })
+}
+
+/// The enum (its re-rooted path) that `module` glob-imports from the crate and
+/// that has a variant `name`, for an uppercase `name` only (variants are).
+fn glob_enum(name: &str, module: &[String]) -> Option<Vec<String>> {
+    if !name.starts_with(char::is_uppercase) {
+        return None;
+    }
+    module_scope(module)?.globs.iter().find_map(|glob| {
+        let (enum_name, parent) = glob.split_last()?;
+        let crate_glob = glob.first().is_some_and(|root| root.as_str() == "crate");
+        let names_variant = crate_glob
+            && module_scope(parent).is_some_and(|scope| scope.has_variant(enum_name, name));
+        names_variant.then(|| glob.clone())
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::*;
-
-    /// `crate::models::user` defines `check_name` / `Ctx` and imports
-    /// `crate::util::{make_check, Check}`; `crate::models` defines `Limits`
-    /// (`super::Limits`); `std_fn` is unknown there.
-    fn garde_crate() -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir_all(src.join("models")).unwrap();
-        std::fs::write(src.join("lib.rs"), "pub mod models; pub mod util;").unwrap();
-        std::fs::write(src.join("models.rs"), "pub mod user; pub struct Limits;").unwrap();
-        std::fs::write(
-            src.join("util.rs"),
-            "pub fn make_check() {} pub trait Check {}",
-        )
-        .unwrap();
-        std::fs::write(
-            src.join("models").join("user.rs"),
-            "use crate::util::{make_check, Check}; fn check_name() {} pub struct Ctx; \
-             struct Hidden; pub(crate) fn crate_check() {} \
-             pub const MAX_NAME: usize = 50; static EMAIL_RE: u8 = 0; \
-             pub mod checks { pub fn apply() {} }",
-        )
-        .unwrap();
-        let guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
-        super::super::file_cache::bump_epoch();
-        (dir, guard)
-    }
-
-    #[rstest]
-    #[case::custom_fn(
-        "#[garde(length(min = 1), custom(check_name))]",
-        "# [garde (length (min = 1) , custom (crate :: models :: user :: check_name))]"
-    )]
-    #[case::custom_call(
-        "#[garde(custom(make_check(&self.other)))]",
-        "# [garde (custom (crate :: util :: make_check (& self . other)))]"
-    )]
-    #[case::nested_inner(
-        "#[garde(inner(custom(check_name)))]",
-        "# [garde (inner (custom (crate :: models :: user :: check_name)))]"
-    )]
-    #[case::context(
-        "#[garde(context(Ctx))]",
-        "# [garde (context (crate :: models :: user :: Ctx))]"
-    )]
-    #[case::context_binding(
-        "#[garde(context(Ctx as ctx))]",
-        "# [garde (context (crate :: models :: user :: Ctx as ctx))]"
-    )]
-    #[case::adapt_module(
-        "#[garde(adapt(checks), length(min = 1))]",
-        "# [garde (adapt (crate :: models :: user :: checks) , length (min = 1))]"
-    )]
-    #[case::unknown_kept("#[garde(custom(std_fn))]", "# [garde (custom (std_fn))]")]
-    #[case::closure_kept(
-        "#[garde(custom(|v: &str, _| Ok(())))]",
-        "# [garde (custom (| v : & str , _ | Ok (())))]"
-    )]
-    #[case::generic_context(
-        "#[garde(context(Ctx<u8>))]",
-        "# [garde (context (crate :: models :: user :: Ctx < u8 >))]"
-    )]
-    #[case::cast(
-        "#[garde(length(max = MAX_NAME as usize))]",
-        "# [garde (length (max = crate :: models :: user :: MAX_NAME as usize))]"
-    )]
-    #[case::index_array_tuple(
-        "#[garde(custom(make_check([MAX_NAME][0], (MAX_NAME, 1), MAX_NAME..)))]",
-        "# [garde (custom (crate :: util :: make_check ([crate :: models :: user :: MAX_NAME] [0] , (crate :: models :: user :: MAX_NAME , 1) , crate :: models :: user :: MAX_NAME ..)))]"
-    )]
-    #[case::block(
-        "#[garde(range(max = { MAX_NAME }))]",
-        "# [garde (range (max = { crate :: models :: user :: MAX_NAME }))]"
-    )]
-    #[case::generic_fn(
-        "#[garde(custom(Ctx::<u8>::check))]",
-        "# [garde (custom (crate :: models :: user :: Ctx :: < u8 > :: check))]"
-    )]
-    #[case::qself_trait(
-        "#[garde(custom(<super::Limits as Check>::check))]",
-        "# [garde (custom (< crate :: models :: Limits as crate :: util :: Check > :: check))]"
-    )]
-    #[case::qself_bare_type(
-        "#[garde(custom(<super::Limits>::check))]",
-        "# [garde (custom (< crate :: models :: Limits > :: check))]"
-    )]
-    #[case::qself_unknown_kept(
-        "#[garde(custom(<std_ty as std_tr>::f))]",
-        "# [garde (custom (< std_ty as std_tr > :: f))]"
-    )]
-    #[case::non_meta_list_kept(
-        r#"#[garde(pattern(r"^a"), skip)]"#,
-        "# [garde (pattern (r\"^a\") , skip)]"
-    )]
-    #[case::unparseable_kept("#[garde(= 1)]", "# [garde (= 1)]")]
-    #[case::bad_custom_kept("#[garde(custom(,))]", "# [garde (custom (,))]")]
-    #[case::bad_context_kept("#[garde(context(Ctx as))]", "# [garde (context (Ctx as))]")]
-    #[case::path_attr_kept("#[garde]", "# [garde]")]
-    #[case::length_const(
-        "#[garde(length(min = 1, max = MAX_NAME))]",
-        "# [garde (length (min = 1 , max = crate :: models :: user :: MAX_NAME))]"
-    )]
-    #[case::range_expr(
-        "#[garde(range(max = MAX_NAME * 2 + (-MAX_NAME)))]",
-        "# [garde (range (max = crate :: models :: user :: MAX_NAME * 2 + (- crate :: models :: user :: MAX_NAME)))]"
-    )]
-    #[case::pattern_static(
-        "#[garde(pattern(EMAIL_RE))]",
-        "# [garde (pattern (crate :: models :: user :: EMAIL_RE))]"
-    )]
-    #[case::pattern_deref(
-        "#[garde(pattern(&*EMAIL_RE))]",
-        "# [garde (pattern (& * crate :: models :: user :: EMAIL_RE))]"
-    )]
-    #[case::contains_method(
-        "#[garde(contains(EMAIL_RE.to_string()), prefix(\"a\"), suffix(Ctx::x()))]",
-        "# [garde (contains (crate :: models :: user :: EMAIL_RE . to_string ()) , prefix (\"a\") , suffix (crate :: models :: user :: Ctx :: x ()))]"
-    )]
-    #[case::if_cond(
-        "#[garde(if(cond = self.n > MAX_NAME, length(max = MAX_NAME)))]",
-        "# [garde (if (cond = self . n > crate :: models :: user :: MAX_NAME , length (max = crate :: models :: user :: MAX_NAME)))]"
-    )]
-    #[case::custom_const_arg(
-        "#[garde(custom(make_check(MAX_NAME, Self::X, self)))]",
-        "# [garde (custom (crate :: util :: make_check (crate :: models :: user :: MAX_NAME , Self :: X , self)))]"
-    )]
-    #[case::vec_macro_const(
-        "#[garde(custom(make_check(vec![MAX_NAME])))]",
-        "# [garde (custom (crate :: util :: make_check (vec ! [crate :: models :: user :: MAX_NAME])))]"
-    )]
-    #[case::format_macro_const(
-        r#"#[garde(custom(make_check(format!("{}", MAX_NAME))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{}" , crate :: models :: user :: MAX_NAME))))]"#
-    )]
-    // R89-SM2-L1: an implicit `{NAME}` capture is an argument of the source
-    // module too; it becomes an explicit `NAME = path` argument.
-    #[case::format_inline_capture(
-        r#"#[garde(custom(make_check(format!("{MAX_NAME}"))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{MAX_NAME}" , MAX_NAME = crate :: models :: user :: MAX_NAME))))]"#
-    )]
-    #[case::format_escaped_braces_kept(
-        r#"#[garde(custom(make_check(format!("{{MAX_NAME}}"))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{{MAX_NAME}}"))))]"#
-    )]
-    #[case::format_explicit_named_kept(
-        r#"#[garde(custom(make_check(format!("{check_name}", check_name = MAX_NAME))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{check_name}" , check_name = crate :: models :: user :: MAX_NAME))))]"#
-    )]
-    #[case::format_spec_width_capture(
-        r#"#[garde(custom(make_check(format!("{}{:>MAX_NAME$}", MAX_NAME, 1))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{}{:>MAX_NAME$}" , crate :: models :: user :: MAX_NAME , 1 , MAX_NAME = crate :: models :: user :: MAX_NAME))))]"#
-    )]
-    #[case::format_unknown_capture_kept(
-        r#"#[garde(custom(make_check(format!("{nope}"))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{nope}"))))]"#
-    )]
-    #[case::format_unclosed_brace_kept(
-        r#"#[garde(custom(make_check(format!("{MAX_NAME"))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{MAX_NAME"))))]"#
-    )]
-    #[case::format_non_path_named_arg_kept(
-        r#"#[garde(custom(make_check(format!("{}", self.n = MAX_NAME))))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (format ! ("{}" , self . n = crate :: models :: user :: MAX_NAME))))]"#
-    )]
-    #[case::non_format_literal_kept(
-        r#"#[garde(custom(make_check(vec!["{MAX_NAME}"])))]"#,
-        r#"# [garde (custom (crate :: util :: make_check (vec ! ["{MAX_NAME}"])))]"#
-    )]
-    #[case::vec_repeat_const(
-        "#[garde(custom(make_check(vec![MAX_NAME; 3])))]",
-        "# [garde (custom (crate :: util :: make_check (vec ! [crate :: models :: user :: MAX_NAME ; 3])))]"
-    )]
-    #[case::closure_body_rerooted(
-        "#[garde(custom(|v: &String, _: &()| v.len() <= MAX_NAME))]",
-        "# [garde (custom (| v : & String , _ : & () | v . len () <= crate :: models :: user :: MAX_NAME))]"
-    )]
-    #[case::struct_literal_path_rerooted(
-        "#[garde(custom(check(&Hidden {})))]",
-        "# [garde (custom (check (& crate :: models :: user :: Hidden { })))]"
-    )]
-    #[case::cast_type_rerooted(
-        "#[garde(custom(check(x as Hidden)))]",
-        "# [garde (custom (check (x as crate :: models :: user :: Hidden)))]"
-    )]
-    #[case::closure_tuple_and_reference_parameters_shadow(
-        "#[garde(custom(|(MAX_NAME, _): (usize, u8), &_: &u8| MAX_NAME > 0))]",
-        "# [garde (custom (| (MAX_NAME , _) : (usize , u8) , & _ : & u8 | MAX_NAME > 0))]"
-    )]
-    #[case::closure_parameter_shadows_the_constant(
-        "#[garde(custom(|MAX_NAME: &String, _: &()| MAX_NAME.len() > 0))]",
-        "# [garde (custom (| MAX_NAME : & String , _ : & () | MAX_NAME . len () > 0))]"
-    )]
-    // A name a closure body binds with `let` / a tuple-struct parameter pattern
-    // is a local, not the source module's `check_name` (round 2, R2-GARDE-1).
-    #[case::closure_let_binding_shadows(
-        "#[garde(custom(|v: &String, _: &()| { let check_name = 3usize; check_name > v.len() }))]",
-        "# [garde (custom (| v : & String , _ : & () | { let check_name = 3usize ; check_name > v . len () }))]"
-    )]
-    #[case::closure_tuple_struct_parameter_shadows(
-        "#[garde(custom(|Wrapper(check_name): &Wrapper| check_name > 0))]",
-        "# [garde (custom (| Wrapper (check_name) : & Wrapper | check_name > 0))]"
-    )]
-    // Scope, not the whole closure: a name is a local only where Rust sees its
-    // binding (round 2 bound closure-wide, so a use outside the scope was
-    // left bare and broke the generated validator: round 3, R3-GARDE-1).
-    #[case::let_scope_ends_with_its_block(
-        "#[garde(custom(|v: &String| { let x = { let MAX_NAME = 3usize; MAX_NAME }; MAX_NAME > v.len() }))]",
-        "# [garde (custom (| v : & String | { let x = { let MAX_NAME = 3usize ; MAX_NAME } ; crate :: models :: user :: MAX_NAME > v . len () }))]"
-    )]
-    #[case::let_initialiser_sees_the_outer_name(
-        "#[garde(custom(|v: &usize| { let MAX_NAME = MAX_NAME + *v; MAX_NAME }))]",
-        "# [garde (custom (| v : & usize | { let MAX_NAME = crate :: models :: user :: MAX_NAME + * v ; MAX_NAME }))]"
-    )]
-    #[case::if_let_binding_scopes_the_then_branch(
-        "#[garde(custom(|v: &usize| { if let Some(MAX_NAME) = Some(*v) { 1 } else { MAX_NAME } }))]",
-        "# [garde (custom (| v : & usize | { if let Some (MAX_NAME) = Some (* v) { 1 } else { crate :: models :: user :: MAX_NAME } }))]"
-    )]
-    #[case::match_arm_binding_scopes_the_arm(
-        "#[garde(custom(|v: &usize| { match *v { MAX_NAME => 1, _ => MAX_NAME } }))]",
-        "# [garde (custom (| v : & usize | { match * v { MAX_NAME => 1 , _ => crate :: models :: user :: MAX_NAME } }))]"
-    )]
-    #[case::match_guard_sees_the_arm_binding(
-        "#[garde(custom(|v: &usize| { match *v { n if n > MAX_NAME => n, _ => MAX_NAME } }))]",
-        "# [garde (custom (| v : & usize | { match * v { n if n > crate :: models :: user :: MAX_NAME => n , _ => crate :: models :: user :: MAX_NAME } }))]"
-    )]
-    #[case::for_binding_scopes_the_body(
-        "#[garde(custom(|v: &Vec<usize>| { let mut t = 0; for MAX_NAME in v.iter() { t += MAX_NAME; } t + MAX_NAME }))]",
-        "# [garde (custom (| v : & Vec < usize > | { let mut t = 0 ; for MAX_NAME in v . iter () { t += MAX_NAME ; } t + crate :: models :: user :: MAX_NAME }))]"
-    )]
-    #[case::while_let_binding_scopes_the_body(
-        "#[garde(custom(|v: &Vec<usize>| { let mut it = v.iter(); while let Some(MAX_NAME) = it.next() { } MAX_NAME }))]",
-        "# [garde (custom (| v : & Vec < usize > | { let mut it = v . iter () ; while let Some (MAX_NAME) = it . next () { } crate :: models :: user :: MAX_NAME }))]"
-    )]
-    #[case::if_condition_path_rerooted(
-        "#[garde(custom(|v: &usize| if MAX_NAME > 0 { MAX_NAME } else { 0 }))]",
-        "# [garde (custom (| v : & usize | if crate :: models :: user :: MAX_NAME > 0 { crate :: models :: user :: MAX_NAME } else { 0 }))]"
-    )]
-    #[case::inner_closure_parameter_shadows_only_its_body(
-        "#[garde(custom(|v: &usize| { let w = |MAX_NAME: usize| MAX_NAME; w(1) + MAX_NAME }))]",
-        "# [garde (custom (| v : & usize | { let w = | MAX_NAME : usize | MAX_NAME ; w (1) + crate :: models :: user :: MAX_NAME }))]"
-    )]
-    #[case::unparseable_macro_kept(
-        "#[garde(custom(make_check(vec![MAX_NAME 1])))]",
-        "# [garde (custom (crate :: util :: make_check (vec ! [MAX_NAME 1])))]"
-    )]
-    #[case::bad_pattern_kept("#[garde(pattern(,))]", "# [garde (pattern (,))]")]
-    #[case::bad_list_kept("#[garde(length(min 1))]", "# [garde (length (min 1))]")]
-    #[case::literal_kept(
-        "#[garde(length(max = 5), dive, matches(other))]",
-        "# [garde (length (max = 5) , dive , matches (other))]"
-    )]
-    fn reroots_custom_and_context(#[case] attr: &str, #[case] expected: &str) {
-        let (_dir, _guard) = garde_crate();
-        let attr = syn::parse_str::<syn::DeriveInput>(&format!("{attr} struct S;"))
-            .unwrap()
-            .attrs
-            .remove(0);
-        let module = ["crate", "models", "user"].map(String::from);
-        let rerooted = reroot_garde_attr(&attr, &module);
-        assert_eq!(quote!(#rerooted).to_string(), expected);
-    }
-
-    /// SM2-2-M1: `custom(check_name)` names the private `check_name` of
-    /// `crate::models::user`: a DTO emitted in another module is refused (its
-    /// `impl Validate` would be E0603), one in the source module is not. A
-    /// `pub(crate)` item, an unknown name and a closure are never refused.
-    #[rstest]
-    #[case::private_fn_elsewhere(
-        "#[garde(custom(check_name))]",
-        Some("crate::routes"),
-        Some("check_name")
-    )]
-    #[case::private_fn_same_module(
-        "#[garde(custom(check_name))]",
-        Some("crate::models::user"),
-        None
-    )]
-    #[case::pub_crate_fn_elsewhere("#[garde(custom(crate_check))]", Some("crate::routes"), None)]
-    #[case::private_static_pattern(
-        "#[garde(pattern(EMAIL_RE))]",
-        Some("crate::routes"),
-        Some("EMAIL_RE")
-    )]
-    #[case::private_struct_context(
-        "#[garde(context(Hidden))]",
-        Some("crate::routes"),
-        Some("Hidden")
-    )]
-    #[case::private_path_in_macro(
-        r#"#[garde(custom(make_check(format!("{}", EMAIL_RE))))]"#,
-        Some("crate::routes"),
-        Some("EMAIL_RE")
-    )]
-    #[case::public_const_elsewhere("#[garde(length(max = MAX_NAME))]", Some("crate::routes"), None)]
-    #[case::unknown_kept("#[garde(custom(std_fn))]", Some("crate::routes"), None)]
-    #[case::closure_kept("#[garde(custom(|v: &str, _| Ok(())))]", Some("crate::routes"), None)]
-    #[case::unknown_call_site("#[garde(custom(check_name))]", None, None)]
-    fn refuses_private_garde_paths(
-        #[case] attr: &str,
-        #[case] call_site: Option<&str>,
-        #[case] refused: Option<&str>,
-    ) {
-        let (_dir, _guard) = garde_crate();
-        let attrs = syn::parse_str::<syn::DeriveInput>(&format!("{attr} struct S;"))
-            .unwrap()
-            .attrs;
-        let module = ["crate", "models", "user"].map(String::from);
-        let call_site: Option<Vec<String>> =
-            call_site.map(|site| site.split("::").map(String::from).collect());
-        let error = unreadable_garde_path(&attrs, &module, call_site.as_deref(), true);
-        assert_eq!(
-            error.map(|error| error.to_string()),
-            refused.map(|name| format!(
-                "garde path `{name}` names an item private to its module: make it `pub(crate)`, or declare the DTO in that module"
-            ))
-        );
-    }
-
-    /// A `cfg_attr` garde rule counts only when `conditional` (the container
-    /// emits no `cfg_attr` garde item) and its predicate is not statically false.
-    #[rstest]
-    #[case::plain_only(false, false)]
-    #[case::conditional_refused(true, true)]
-    fn cfg_attr_garde_path_follows_the_conditional_flag(
-        #[case] conditional: bool,
-        #[case] refused: bool,
-    ) {
-        let (_dir, _guard) = garde_crate();
-        let attrs = syn::parse_str::<syn::DeriveInput>(
-            "#[cfg_attr(unix, garde(custom(check_name)))] struct S;",
-        )
-        .unwrap()
-        .attrs;
-        let module = ["crate", "models", "user"].map(String::from);
-        let call_site = ["crate", "routes"].map(String::from);
-        let error = unreadable_garde_path(&attrs, &module, Some(&call_site), conditional);
-        assert_eq!(error.is_some(), refused);
-    }
-}
+mod tests;

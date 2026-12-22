@@ -188,24 +188,66 @@ fn range(
     (values.clone().min().unwrap(), values.max().unwrap())
 }
 
+/// `uploads` synthetic samples: the host at its inline floor, the other threads
+/// as `other(i)` for upload `i` (the gate's self-test, see the test).
+fn synthetic(uploads: usize, other: impl Fn(usize) -> (usize, usize)) -> Vec<Sample> {
+    (0..uploads)
+        .map(|i| Sample {
+            host: (20, 1_997),
+            other: other(i),
+        })
+        .collect()
+}
+
+/// The component-wise median of `pick` over `samples`: what a typical upload
+/// allocated (a worker woken by scheduling in one upload of many does not move
+/// it).
+fn median(samples: &[Sample], pick: fn(&Sample) -> (usize, usize)) -> (usize, usize) {
+    let mut allocs: Vec<usize> = samples.iter().map(|s| pick(s).0).collect();
+    let mut bytes: Vec<usize> = samples.iter().map(|s| pick(s).1).collect();
+    allocs.sort_unstable();
+    bytes.sort_unstable();
+    (allocs[allocs.len() / 2], bytes[bytes.len() / 2])
+}
+
 /// One per-thread figure of a case: its exact floor (the minimum over the
-/// uploads, which must not rise) and the scheduling allowance on top of it.
+/// uploads, which must not rise), the allowance of a typical upload on top of
+/// it (the median), and the allowance of the worst upload (scheduling outliers).
+/// A regression every upload makes raises the minimum and fails the floor; one
+/// that most uploads make raises the median; the worst-case allowance only
+/// bounds the outliers.
 struct Bound {
     floor: (usize, usize),
+    typical: (usize, usize),
     extra: (usize, usize),
+}
+
+/// A figure whose typical upload is no more than its worst one allows.
+const fn bound(floor: (usize, usize), extra: (usize, usize)) -> Bound {
+    Bound {
+        floor,
+        typical: extra,
+        extra,
+    }
 }
 
 /// Check `pick` over `samples` against `bound`; returns the observed range.
 fn check(name: &str, samples: &[Sample], pick: fn(&Sample) -> (usize, usize), bound: &Bound) {
     let (min, max) = range(samples, pick);
+    let typical = median(samples, pick);
     eprintln!(
-        "VESPERA_ALLOC bidi {name}: {min:?}..={max:?} (floor {:?}, + at most {:?})",
-        bound.floor, bound.extra
+        "VESPERA_ALLOC bidi {name}: {min:?}..={max:?} median {typical:?} (floor {:?}, typical + at most {:?}, worst + at most {:?})",
+        bound.floor, bound.typical, bound.extra
     );
     assert!(
         min.0 <= bound.floor.0 && min.1 <= bound.floor.1,
         "{name}: the floor regressed to {min:?} (budget {:?})",
         bound.floor
+    );
+    assert!(
+        typical.0 <= min.0 + bound.typical.0 && typical.1 <= min.1 + bound.typical.1,
+        "{name}: the typical upload {typical:?} exceeds the floor {min:?} by more than {:?}",
+        bound.typical
     );
     assert!(
         max.0 <= min.0 + bound.extra.0 && max.1 <= min.1 + bound.extra.1,
@@ -246,6 +288,51 @@ fn bidirectional_allocation_budgets() {
         |s| s.other,
         &PRODUCER_OTHER,
     );
+
+    // The gate itself, on synthetic figures, after the measurements (so these
+    // allocations are not counted): a quiet worker passes; one scheduling
+    // outlier within the worst-case allowance passes; an outlier above it
+    // fails; a typical upload above the typical allowance fails with the
+    // minimum still at the floor; a worker allocation in every upload fails
+    // the floor.
+    let passes = |samples: &[Sample]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check("gate", samples, |s| s.other, &INLINE_OTHER);
+        }))
+        .is_ok()
+    };
+    assert!(
+        passes(&synthetic(ITERS, |_| (0, 0))),
+        "a quiet worker passes"
+    );
+    assert!(
+        passes(&synthetic(ITERS, |i| if i == 0 {
+            (8, 2_048)
+        } else {
+            (0, 0)
+        })),
+        "one outlier within the worst-case allowance passes"
+    );
+    assert!(
+        !passes(&synthetic(ITERS, |i| if i == 0 {
+            (9, 2_049)
+        } else {
+            (0, 0)
+        })),
+        "an outlier above the worst-case allowance fails"
+    );
+    assert!(
+        !passes(&synthetic(ITERS, |i| if i < 120 {
+            (5, 300)
+        } else {
+            (0, 0)
+        })),
+        "a typical upload above the typical allowance fails with the floor intact"
+    );
+    assert!(
+        !passes(&synthetic(ITERS, |_| (1, 64))),
+        "a worker allocation in every upload fails the floor"
+    );
 }
 
 // Per upload, debug test build. `tracing` selects the workspace figures, as
@@ -278,9 +365,6 @@ const fn by_features(package: Bound, workspace: Bound) -> Bound {
         package
     }
 }
-const fn bound(floor: (usize, usize), extra: (usize, usize)) -> Bound {
-    Bound { floor, extra }
-}
 /// A workspace host floor: as measured on Windows and Linux, or on macOS CI,
 /// whose host thread allocates a little more in every upload (the same count
 /// in each one, so still an exact floor).
@@ -295,13 +379,20 @@ const INLINE_HOST: Bound = by_features(
     bound((20, 1_997), (0, 0)),
     bound(per_os((22, 4_101), (23, 4_165)), (0, 0)),
 );
-// Round 3 (CI `Rust branch coverage`, run 51048669178, Windows, llvm-cov build):
-// one of 200 uploads had 4 allocations / 900 B on the runtime's other threads
-// while the host stayed at its exact 22 / 4101 B in every upload; the floor
-// (0 / 0) is a worker that had nothing to do. The old allowance (4, 256)
-// covered the count but not the bytes. Only the worker figure of the inline
-// case is widened: the host figure has no allowance.
-const INLINE_OTHER: Bound = bound((0, 0), (8, 2_048));
+// The inline worker figure. Round 3 (CI `Rust branch coverage`, run
+// 51048669178, Windows, llvm-cov build) saw one of 200 uploads with 4 allocations
+// / 900 B on the runtime's other threads, the host at its exact 22 / 4101 B in
+// every upload; the floor (0 / 0) is a worker that had nothing to do. A
+// genuine per-dispatch allocation on a worker is in EVERY upload, so it raises
+// the minimum and fails the exact floor, whatever the allowance. The typical
+// allowance (the median: a regression most uploads make) keeps the old
+// (4, 256); the worst-case allowance (8, 2_048) covers only the outliers of
+// that run.
+const INLINE_OTHER: Bound = Bound {
+    floor: (0, 0),
+    typical: (4, 256),
+    extra: (8, 2_048),
+};
 const PRODUCER_HOST: Bound = by_features(
     bound((25, 790_199), (12, 2_048)),
     bound(per_os((27, 792_303), (30, 792_623)), (12, 2_048)),
