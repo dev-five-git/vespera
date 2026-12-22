@@ -63,7 +63,7 @@ pub struct FileLines {
     /// The inline `mod { .. }` blocks: name, brace line range, children.
     pub(super) mods: Vec<InlineMod>,
     /// Its `mod` items as the module tree walks read them (`declared.rs`).
-    pub(super) decls: std::rc::Rc<[declared::ModEntry]>,
+    pub(super) decls: std::sync::Arc<[declared::ModEntry]>,
     /// The imports it renames (see [`renamed_imports`]).
     renamed: Vec<(String, String)>,
 }
@@ -139,8 +139,8 @@ pub fn renamed_imports(file: &Path) -> Vec<(String, String)> {
 }
 
 /// `file`'s [`FileLines`]; `None` when it cannot be read or parsed.
-pub(super) fn file_lines(file: &Path) -> Option<std::rc::Rc<FileLines>> {
-    file_cache::facet::<FileLines>(file)
+pub(super) fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
+    file_cache::line_index(file)
 }
 
 /// The inline `mod` chain whose braces enclose `line` of `file` — where a
