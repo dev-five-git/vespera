@@ -163,14 +163,8 @@ mod tests {
         );
         let ty = quote!(u8);
         let check_name = |owner: &proc_macro2::Ident, name: &str| {
-            let tokens = default_check(
-                owner,
-                &format_ident!("{name}"),
-                &item.attrs,
-                &ty,
-                false,
-            )
-            .expect("a skipped field has a check");
+            let tokens = default_check(owner, &format_ident!("{name}"), &item.attrs, &ty, false)
+                .expect("a skipped field has a check");
             let text = tokens.to_string();
             text.split("fn ")
                 .nth(1)
@@ -187,10 +181,7 @@ mod tests {
         // length prefix must count that text: `r#ab` + `n_ame` and `ab_n` +
         // `ame` both spell `ab_n_ame` (round 2, R2-CHECK-1).
         let raw = proc_macro2::Ident::new_raw("ab", proc_macro2::Span::call_site());
-        assert_ne!(
-            check_name(&raw, "n_ame"),
-            check_name(&owner("ab_n"), "ame")
-        );
+        assert_ne!(check_name(&raw, "n_ame"), check_name(&owner("ab_n"), "ame"));
     }
 
     fn field_check(source: &str) -> Option<String> {

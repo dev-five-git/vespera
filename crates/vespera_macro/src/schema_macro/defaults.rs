@@ -688,6 +688,8 @@ mod tests_alias;
 #[cfg(test)]
 mod tests_allow;
 #[cfg(test)]
+mod tests_c2r2;
+#[cfg(test)]
 mod tests_round59;
 #[cfg(test)]
 mod tests_round65;
@@ -695,5 +697,3 @@ mod tests_round65;
 mod tests_round69;
 #[cfg(test)]
 mod tests_round72;
-#[cfg(test)]
-mod tests_c2r2;
