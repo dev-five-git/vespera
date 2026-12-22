@@ -179,13 +179,20 @@ fn warm_blocking_pool(rt: &tokio::runtime::Runtime, threads: usize) {
     }
 }
 
-/// The `(min, max)` of `pick` over `samples`.
+/// The component-wise `(min, max)` of `pick` over `samples`: each figure over
+/// all the uploads, like [`median`]. (The order of the pairs compares the
+/// bytes only between uploads that allocated equally often, so the bytes of
+/// an outlier were not gated when another upload allocated once more.)
 fn range(
     samples: &[Sample],
     pick: fn(&Sample) -> (usize, usize),
 ) -> ((usize, usize), (usize, usize)) {
-    let values = samples.iter().map(pick);
-    (values.clone().min().unwrap(), values.max().unwrap())
+    let allocs = || samples.iter().map(|s| pick(s).0);
+    let bytes = || samples.iter().map(|s| pick(s).1);
+    (
+        (allocs().min().unwrap(), bytes().min().unwrap()),
+        (allocs().max().unwrap(), bytes().max().unwrap()),
+    )
 }
 
 /// `uploads` synthetic samples: the host at its inline floor, the other threads
@@ -351,6 +358,14 @@ fn bidirectional_allocation_budgets() {
             (0, 0)
         })),
         "the bytes of an outlier gate alone"
+    );
+    assert!(
+        !passes(&synthetic(ITERS, |i| match i {
+            0 => (1, 0),
+            1 => (0, 2_049),
+            _ => (0, 0),
+        })),
+        "the bytes of an outlier gate beside an upload that allocates more often"
     );
     assert!(
         !passes(&synthetic(ITERS, |_| (0, 1))),
