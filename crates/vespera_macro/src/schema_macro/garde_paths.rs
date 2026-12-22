@@ -292,24 +292,67 @@ fn parse_context(
 /// `Self::..` was already spelled with the source's name
 /// ([`super::transformation::name_self_in_paths`]).
 fn reroot_expr(expr: &mut syn::Expr, ctx: &mut Reroot) {
-    syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(ctx), expr);
+    syn::visit_mut::VisitMut::visit_expr_mut(&mut RerootExpr(ctx, Vec::new()), expr);
 }
 
-/// The [`reroot_expr`] walker.
-struct RerootExpr<'a>(&'a mut Reroot);
+/// The [`reroot_expr`] walker: the re-rooting context, and the parameter names
+/// of the closures being walked (a name a closure binds is not a path of the
+/// source module).
+struct RerootExpr<'a>(&'a mut Reroot, Vec<String>);
+
+impl RerootExpr<'_> {
+    /// Whether `path` is a single name a closure being walked binds.
+    fn is_bound(&self, path: &syn::Path) -> bool {
+        path.get_ident()
+            .is_some_and(|ident| self.1.iter().any(|name| ident == name.as_str()))
+    }
+}
+
+/// The names a closure parameter pattern binds.
+fn pat_names(pat: &syn::Pat) -> Vec<String> {
+    match pat {
+        syn::Pat::Ident(ident) => vec![ident.ident.to_string()],
+        syn::Pat::Type(typed) => pat_names(&typed.pat),
+        syn::Pat::Reference(reference) => pat_names(&reference.pat),
+        syn::Pat::Tuple(tuple) => tuple.elems.iter().flat_map(pat_names).collect(),
+        _ => Vec::new(),
+    }
+}
 
 impl syn::visit_mut::VisitMut for RerootExpr<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
         match expr {
             syn::Expr::Path(path) => match &mut path.qself {
                 Some(qself) => reroot_qself(qself, &mut path.path, self.0),
-                None if !path.path.is_ident("self") => {
+                None if !path.path.is_ident("self") && !self.is_bound(&path.path) => {
                     reroot_syn_path(&mut path.path, self.0, Namespace::Value);
                 }
                 None => {}
             },
-            syn::Expr::Closure(_) => {}
+            // The body names the source module's constants like any other
+            // expression (`|v| v.len() <= MAX`); the parameters shadow the
+            // names they bind for the body only.
+            syn::Expr::Closure(closure) => {
+                let depth = self.1.len();
+                self.1.extend(closure.inputs.iter().flat_map(pat_names));
+                syn::visit_mut::visit_expr_closure_mut(self, closure);
+                self.1.truncate(depth);
+            }
             _ => syn::visit_mut::visit_expr_mut(self, expr),
+        }
+    }
+
+    /// A type in the expression (`x as Wire`, `collect::<Vec<Wire>>()`) names a
+    /// type of the source module like a type of a field does.
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        syn::visit_mut::VisitMut::visit_type_mut(&mut RerootType(&mut *self.0), ty);
+    }
+
+    /// A struct-literal path (`Hidden { .. }`) names a type; the value paths
+    /// are re-rooted in [`Self::visit_expr_mut`].
+    fn visit_path_mut(&mut self, path: &mut syn::Path) {
+        if !self.is_bound(path) {
+            reroot_syn_path(path, &mut *self.0, Namespace::Type);
         }
     }
 
@@ -679,6 +722,26 @@ mod tests {
     #[case::vec_repeat_const(
         "#[garde(custom(make_check(vec![MAX_NAME; 3])))]",
         "# [garde (custom (crate :: util :: make_check (vec ! [crate :: models :: user :: MAX_NAME ; 3])))]"
+    )]
+    #[case::closure_body_rerooted(
+        "#[garde(custom(|v: &String, _: &()| v.len() <= MAX_NAME))]",
+        "# [garde (custom (| v : & String , _ : & () | v . len () <= crate :: models :: user :: MAX_NAME))]"
+    )]
+    #[case::struct_literal_path_rerooted(
+        "#[garde(custom(check(&Hidden {})))]",
+        "# [garde (custom (check (& crate :: models :: user :: Hidden { })))]"
+    )]
+    #[case::cast_type_rerooted(
+        "#[garde(custom(check(x as Hidden)))]",
+        "# [garde (custom (check (x as crate :: models :: user :: Hidden)))]"
+    )]
+    #[case::closure_tuple_and_reference_parameters_shadow(
+        "#[garde(custom(|(MAX_NAME, _): (usize, u8), &_: &u8| MAX_NAME > 0))]",
+        "# [garde (custom (| (MAX_NAME , _) : (usize , u8) , & _ : & u8 | MAX_NAME > 0))]"
+    )]
+    #[case::closure_parameter_shadows_the_constant(
+        "#[garde(custom(|MAX_NAME: &String, _: &()| MAX_NAME.len() > 0))]",
+        "# [garde (custom (| MAX_NAME : & String , _ : & () | MAX_NAME . len () > 0))]"
     )]
     #[case::unparseable_macro_kept(
         "#[garde(custom(make_check(vec![MAX_NAME 1])))]",

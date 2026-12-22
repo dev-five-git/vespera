@@ -83,11 +83,7 @@ pub fn analyze_circular_refs(
             Some(_) if module_aware => relation_target_module(&field.ty, related_module_path)
                 .is_some_and(|target| {
                     target == source_module_path
-                        || reaches_module(
-                            &target,
-                            source_module_path,
-                            &mut HashSet::from([related_module_path.to_vec()]),
-                        )
+                        || reaches_module(&target, source_module_path, &mut HashSet::new())
                 }),
             Some(_) => seaorm_relation_inner_type(&field.ty).is_some_and(|inner| {
                 type_targets_source_schema(inner, source_module, &capitalized_pattern)
@@ -479,6 +475,59 @@ mod tests {
             analyze_circular_refs(&path(source), &path(related), definition).circular_fields,
             expected
         );
+    }
+
+    /// A cycle that passes THROUGH the related model: `a.next` targets `c`,
+    /// `c.next` targets `b` (the related model), `b.next` targets `a`. The
+    /// walk must not stop at the related module (it used to seed its visited
+    /// set with it, which missed this cycle).
+    #[test]
+    fn cycle_through_the_related_model_is_circular() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let models = temp.path().join("src").join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(
+            models.join("b.rs"),
+            "pub struct Model { pub id: i32, pub next: BelongsTo<super::a::Entity> }",
+        )
+        .unwrap();
+        std::fs::write(
+            models.join("c.rs"),
+            "pub struct Model { pub id: i32, pub next: BelongsTo<super::b::Entity> }",
+        )
+        .unwrap();
+        let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+        crate::schema_macro::file_cache::bump_epoch();
+        let found = analyze_circular_refs(
+            &path(&["crate", "models", "a"]),
+            &path(&["crate", "models", "b"]),
+            "pub struct Model { pub id: i32, pub next: BelongsTo<super::c::Entity> }",
+        )
+        .circular_fields;
+        assert_eq!(found, ["next"], "cycle a->c->b->a must be circular");
+    }
+
+    /// A direct mutual cycle `a <-> b`: the field targets the related model
+    /// itself, and that model points back at the source.
+    #[test]
+    fn direct_mutual_cycle_is_circular() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let models = temp.path().join("src").join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(
+            models.join("b.rs"),
+            "pub struct Model { pub id: i32, pub next: BelongsTo<super::a::Entity> }",
+        )
+        .unwrap();
+        let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+        crate::schema_macro::file_cache::bump_epoch();
+        let found = analyze_circular_refs(
+            &path(&["crate", "models", "a"]),
+            &path(&["crate", "models", "b"]),
+            "pub struct Model { pub id: i32, pub next: BelongsTo<super::b::Entity> }",
+        )
+        .circular_fields;
+        assert_eq!(found, ["next"], "a->b->a must be circular");
     }
 
     /// `a -> b -> c -> a`: from `a`, the related `b`'s `next` reaches `a`

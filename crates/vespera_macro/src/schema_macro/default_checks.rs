@@ -125,7 +125,14 @@ pub(super) fn default_check(
     let parts = default_call_cfg(attrs, container_default)?;
     let cfgs = field_cfgs(attrs);
     let gate = (!parts.is_empty()).then(|| quote! { #[cfg(all(#(#parts),*))] });
-    let check = format_ident!("__vespera_default_{}_{}", owner, name);
+    // The owner's length leads the name (as `defaults::default_fn_name` does),
+    // so `Order_item` + `id` and `Order` + `item_id` are two names.
+    let check = format_ident!(
+        "__vespera_default_{}_{}_{}",
+        owner.to_string().len(),
+        owner,
+        name
+    );
     Some(quote_spanned! { ty.span() =>
         #(#cfgs)*
         #gate
@@ -142,6 +149,38 @@ mod tests {
     use quote::quote;
 
     use super::*;
+
+    /// Two DTOs of one module whose owner and field names join to the same
+    /// text (`Order_item` + `id`, `Order` + `item_id`) must not declare one
+    /// check function (a duplicate definition, E0428).
+    #[test]
+    fn check_names_do_not_collide_across_owner_and_field() {
+        let item: syn::ItemStruct = syn::parse_quote!(
+            #[serde(skip)]
+            struct S;
+        );
+        let ty = quote!(u8);
+        let check_name = |owner: &str, name: &str| {
+            let tokens = default_check(
+                &format_ident!("{owner}"),
+                &format_ident!("{name}"),
+                &item.attrs,
+                &ty,
+                false,
+            )
+            .expect("a skipped field has a check");
+            let text = tokens.to_string();
+            text.split("fn ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_ne!(
+            check_name("Order_item", "id"),
+            check_name("Order", "item_id")
+        );
+    }
 
     fn field_check(source: &str) -> Option<String> {
         field_check_with(source, false)
@@ -182,7 +221,10 @@ mod tests {
                 check.contains("assert_default :: < Secret >"),
                 "{source}: {check}"
             );
-            assert!(check.contains("__vespera_default_Proxy_secret"), "{check}");
+            assert!(
+                check.contains("__vespera_default_5_Proxy_secret"),
+                "{check}"
+            );
         }
     }
 
