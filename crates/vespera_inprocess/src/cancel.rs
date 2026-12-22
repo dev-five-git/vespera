@@ -36,7 +36,14 @@ use std::{
 
 use tokio::sync::oneshot;
 
-const SHARDS: usize = 16;
+/// Registry shards.  Every async dispatch locks its shard twice (register,
+/// then deregister or cancel), from whichever threads run it, so with few
+/// shards the threads collide on a lock.  Measured on a 12-core Ryzen, 16
+/// threads each doing registration + cancel/drop: 16 shards ~80 ns per
+/// operation of wall time across the threads (slower than one thread's
+/// ~49 ns), 64 shards ~38 ns, 256 shards ~28 ns (the static costs 8 KiB at 64
+/// shards, 32 KiB at 256).  One thread stays at ~49 ns either way.
+const SHARDS: usize = 64;
 
 type ShardMap = HashMap<u64, oneshot::Sender<Infallible>, NoHash>;
 
@@ -137,7 +144,7 @@ fn shard(token: u64) -> &'static Shard {
     // `SHARDS` is a power of two; the modulo keeps the index in range.
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "the value is reduced modulo SHARDS (16) first"
+        reason = "the value is reduced modulo SHARDS (64) first"
     )]
     &REGISTRY[(token % SHARDS as u64) as usize]
 }

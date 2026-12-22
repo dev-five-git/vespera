@@ -29,7 +29,6 @@
 //! behaviour beyond latency:
 //! - **before the handler returned its response** ([`BidiShared::open`],
 //!   cleared by the dispatcher): a body polled while the response streams may be
-//!   by the dispatcher): a body polled while the response streams may be
 //!   an interactive protocol whose client waits for response bytes (and the
 //!   "flush before waiting" hint) before sending more — such a read must
 //!   never block the thread that delivers the response;
