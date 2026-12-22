@@ -443,3 +443,33 @@ fn schema_type_of_the_same_name_elsewhere_does_not_hide_an_import() {
     .expect_err("a crate-wide `Schema` `Bar` must not hide the non-`Schema` import");
     assert!(err.to_string().contains("Bar"), "{err}");
 }
+
+/// `Both::non_schema` scans a route file once: the second ask answers the same
+/// names (the same `Rc`), a plain map answers through the trait's default, and a
+/// file with no AST answers nothing.
+#[test]
+fn non_schema_names_are_computed_once_per_file() {
+    let file: syn::File = syn::parse_quote! {
+        pub struct Plain { pub a: u8 }
+        #[derive(Schema)]
+        pub struct Documented { pub b: u8 }
+    };
+    let asts = HashMap::from([("routes/a.rs".to_string(), file)]);
+    let none = HashMap::new();
+    let lookup = Both(&asts, &none, RefCell::default());
+    let first = lookup
+        .non_schema("routes/a.rs")
+        .expect("the file has an AST");
+    let second = lookup
+        .non_schema("routes/a.rs")
+        .expect("the names are kept");
+    assert!(Rc::ptr_eq(&first, &second), "a file is scanned once");
+    assert_eq!(*first, HashSet::from(["Plain".to_string()]));
+    assert_eq!(
+        asts.non_schema("routes/a.rs").as_deref(),
+        Some(&*first),
+        "a plain map scans the same names"
+    );
+    assert!(lookup.non_schema("routes/missing.rs").is_none());
+    assert!(asts.non_schema("routes/missing.rs").is_none());
+}
