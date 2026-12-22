@@ -88,7 +88,7 @@ final class ClientStreamedBody {
     /**
      * The body of a streamed response, collected in memory. Up to
      * {@link #FLAT_BYTES} it grows as one array (doubling, like a
-     * {@link ByteArrayOutputStream}); beyond that it is kept in
+     * {@code ByteArrayOutputStream}); beyond that it is kept in
      * {@link #FLAT_BYTES}-sized chunks, and {@link #array()} copies them into one
      * array of the body's exact size. Doubling a large body held two arrays at
      * once and then copied it again to trim the spare capacity: a 12 MiB response
@@ -133,9 +133,12 @@ final class ClientStreamedBody {
             this.limit = limit;
         }
 
-        /** Body bytes written so far. */
-        int size() {
-            return (int) (chunks == null ? count : chunkedBytes + count);
+        /**
+         * Body bytes written so far. A {@code long}: past 2 GiB an {@code int} would
+         * wrap negative and the {@link #MAX_BODY} guard of {@link #admit} would pass.
+         */
+        long size() {
+            return chunks == null ? count : chunkedBytes + count;
         }
 
         private void admit(int more) {
@@ -215,7 +218,7 @@ final class ClientStreamedBody {
         byte[] array() {
             List<byte[]> full = chunks;
             if (full != null) {
-                byte[] all = new byte[size()];
+                byte[] all = new byte[(int) size()]; // at most MAX_BODY: admit bounds every write
                 int p = 0;
                 for (byte[] chunk : full) {
                     System.arraycopy(chunk, 0, all, p, chunk.length);
@@ -232,12 +235,12 @@ final class ClientStreamedBody {
 
         /** The body as a read-only view of {@link #array()}. */
         ByteBuffer view() {
-            return ByteBuffer.wrap(array(), 0, size()).slice().asReadOnlyBuffer();
+            return ByteBuffer.wrap(array(), 0, (int) size()).slice().asReadOnlyBuffer();
         }
 
         /** A copy of the body (diagnostics and tests). */
         byte[] toByteArray() {
-            return java.util.Arrays.copyOf(array(), size());
+            return java.util.Arrays.copyOf(array(), (int) size());
         }
     }
 }

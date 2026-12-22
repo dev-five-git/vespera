@@ -127,10 +127,12 @@ pub(super) fn default_check(
     let gate = (!parts.is_empty()).then(|| quote! { #[cfg(all(#(#parts),*))] });
     // The owner's length leads the name (as `defaults::default_fn_name` does),
     // so `Order_item` + `id` and `Order` + `item_id` are two names.
+    // The length of the unraw text: a raw owner (`r#ab`) is written `ab`.
+    let owner_text = syn::ext::IdentExt::unraw(owner).to_string();
     let check = format_ident!(
         "__vespera_default_{}_{}_{}",
-        owner.to_string().len(),
-        owner,
+        owner_text.len(),
+        owner_text,
         name
     );
     Some(quote_spanned! { ty.span() =>
@@ -160,9 +162,9 @@ mod tests {
             struct S;
         );
         let ty = quote!(u8);
-        let check_name = |owner: &str, name: &str| {
+        let check_name = |owner: &proc_macro2::Ident, name: &str| {
             let tokens = default_check(
-                &format_ident!("{owner}"),
+                owner,
                 &format_ident!("{name}"),
                 &item.attrs,
                 &ty,
@@ -176,9 +178,18 @@ mod tests {
                 .unwrap_or_default()
                 .to_string()
         };
+        let owner = |text: &str| format_ident!("{text}");
         assert_ne!(
-            check_name("Order_item", "id"),
-            check_name("Order", "item_id")
+            check_name(&owner("Order_item"), "id"),
+            check_name(&owner("Order"), "item_id")
+        );
+        // A raw owner (`struct r#ab`) is named by its unraw text `ab`, so its
+        // length prefix must count that text: `r#ab` + `n_ame` and `ab_n` +
+        // `ame` both spell `ab_n_ame` (round 2, R2-CHECK-1).
+        let raw = proc_macro2::Ident::new_raw("ab", proc_macro2::Span::call_site());
+        assert_ne!(
+            check_name(&raw, "n_ame"),
+            check_name(&owner("ab_n"), "ame")
         );
     }
 

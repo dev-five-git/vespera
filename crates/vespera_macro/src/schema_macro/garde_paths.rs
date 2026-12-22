@@ -303,20 +303,31 @@ struct RerootExpr<'a>(&'a mut Reroot, Vec<String>);
 impl RerootExpr<'_> {
     /// Whether `path` is a single name a closure being walked binds.
     fn is_bound(&self, path: &syn::Path) -> bool {
-        path.get_ident()
-            .is_some_and(|ident| self.1.iter().any(|name| ident == name.as_str()))
+        path.get_ident().is_some_and(|ident| {
+            let ident = ident.unraw();
+            self.1.iter().any(|name| ident == name.as_str())
+        })
     }
 }
 
-/// The names a closure parameter pattern binds.
-fn pat_names(pat: &syn::Pat) -> Vec<String> {
-    match pat {
-        syn::Pat::Ident(ident) => vec![ident.ident.to_string()],
-        syn::Pat::Type(typed) => pat_names(&typed.pat),
-        syn::Pat::Reference(reference) => pat_names(&reference.pat),
-        syn::Pat::Tuple(tuple) => tuple.elems.iter().flat_map(pat_names).collect(),
-        _ => Vec::new(),
+/// Every name a closure binds: its parameters and any pattern of its body
+/// (`let`, `match` arms, `for`, `if let`), however nested the pattern is
+/// (tuple-struct, struct, slice, or-patterns). A walk over a copy, so the
+/// closure is not changed.
+fn closure_bindings(closure: &syn::ExprClosure) -> Vec<String> {
+    struct Binders(Vec<String>);
+
+    impl syn::visit_mut::VisitMut for Binders {
+        fn visit_pat_ident_mut(&mut self, pat: &mut syn::PatIdent) {
+            self.0.push(pat.ident.unraw().to_string());
+            syn::visit_mut::visit_pat_ident_mut(self, pat);
+        }
     }
+
+    let mut copy = closure.clone();
+    let mut binders = Binders(Vec::new());
+    syn::visit_mut::VisitMut::visit_expr_closure_mut(&mut binders, &mut copy);
+    binders.0
 }
 
 impl syn::visit_mut::VisitMut for RerootExpr<'_> {
@@ -334,7 +345,7 @@ impl syn::visit_mut::VisitMut for RerootExpr<'_> {
             // names they bind for the body only.
             syn::Expr::Closure(closure) => {
                 let depth = self.1.len();
-                self.1.extend(closure.inputs.iter().flat_map(pat_names));
+                self.1.extend(closure_bindings(closure));
                 syn::visit_mut::visit_expr_closure_mut(self, closure);
                 self.1.truncate(depth);
             }
@@ -742,6 +753,16 @@ mod tests {
     #[case::closure_parameter_shadows_the_constant(
         "#[garde(custom(|MAX_NAME: &String, _: &()| MAX_NAME.len() > 0))]",
         "# [garde (custom (| MAX_NAME : & String , _ : & () | MAX_NAME . len () > 0))]"
+    )]
+    // A name a closure body binds with `let` / a tuple-struct parameter pattern
+    // is a local, not the source module's `check_name` (round 2, R2-GARDE-1).
+    #[case::closure_let_binding_shadows(
+        "#[garde(custom(|v: &String, _: &()| { let check_name = 3usize; check_name > v.len() }))]",
+        "# [garde (custom (| v : & String , _ : & () | { let check_name = 3usize ; check_name > v . len () }))]"
+    )]
+    #[case::closure_tuple_struct_parameter_shadows(
+        "#[garde(custom(|Wrapper(check_name): &Wrapper| check_name > 0))]",
+        "# [garde (custom (| Wrapper (check_name) : & Wrapper | check_name > 0))]"
     )]
     #[case::unparseable_macro_kept(
         "#[garde(custom(make_check(vec![MAX_NAME 1])))]",

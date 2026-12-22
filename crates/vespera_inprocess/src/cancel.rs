@@ -38,11 +38,11 @@ use tokio::sync::oneshot;
 
 /// Registry shards.  Every async dispatch locks its shard twice (register,
 /// then deregister or cancel), from whichever threads run it, so with few
-/// shards the threads collide on a lock.  Measured on a 12-core Ryzen, 16
-/// threads each doing registration + cancel/drop: 16 shards ~80 ns per
-/// operation of wall time across the threads (slower than one thread's
-/// ~49 ns), 64 shards ~38 ns, 256 shards ~28 ns (the static costs 8 KiB at 64
-/// shards, 32 KiB at 256).  One thread stays at ~49 ns either way.
+/// shards the threads collide on a lock.  Round 2 re-measured a standalone model
+/// of this registry (16 threads, register + cancel per op, free-running,
+/// Windows host): 16 shards ~54 ns per operation of wall time, 64 shards ~17 ns;
+/// one thread ~19 ns either way.  The earlier figures (80 / 38 / 28 ns on a
+/// 12-core Ryzen) were not reproduced.  64 shards cost 8 KiB of statics.
 const SHARDS: usize = 64;
 
 type ShardMap = HashMap<u64, oneshot::Sender<Infallible>, NoHash>;
@@ -85,7 +85,12 @@ thread_local! {
 
 /// A fresh, never-before-issued, non-zero token.
 fn next_token() -> u64 {
-    let claim_block = || NEXT_TOKEN.0.fetch_add(TOKEN_BLOCK, Ordering::Relaxed);
+    // Each claim advances by one more than a block: the next block then starts
+    // on the next shard (`token % SHARDS`) instead of on the same one. Blocks
+    // stride `TOKEN_BLOCK` apart, all congruent mod SHARDS, so the j-th token of
+    // every thread's block landed on one shard and threads in step collided
+    // (round 2, R2-CANCEL-1). The skipped token is never issued.
+    let claim_block = || NEXT_TOKEN.0.fetch_add(TOKEN_BLOCK + 1, Ordering::Relaxed);
     // `with`, not `try_with`: a `const` `Cell` has no destructor, so it is
     // reachable for the whole life of the thread.
     TOKENS.with(|range| {
@@ -371,6 +376,26 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), 4 * per_thread, "no token issued twice");
+    }
+
+    /// The j-th token of 16 consecutive blocks must land on many shards, or
+    /// threads doing their j-th registration in step collide on one lock (the
+    /// blocks used to start on one shard: round 2, R2-CANCEL-1).
+    #[test]
+    fn the_same_offset_of_different_blocks_spreads_over_the_shards() {
+        for offset in 0..8u64 {
+            let shards: std::collections::HashSet<usize> = (0..16u64)
+                .map(|block| {
+                    let start = 1 + block * (TOKEN_BLOCK + 1);
+                    std::ptr::from_ref(shard(start + offset)) as usize
+                })
+                .collect();
+            assert!(
+                shards.len() >= 12,
+                "offset {offset}: 16 blocks use only {} shards",
+                shards.len()
+            );
+        }
     }
 
     #[test]
