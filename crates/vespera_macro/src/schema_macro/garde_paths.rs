@@ -253,7 +253,7 @@ pub fn unreadable_garde_path(
 /// at `module_path`: a `value_type = Vec<Wire>` of the source module names
 /// `Wire` where the call site cannot see it (SM35-3-M1).
 pub fn reroot_type(ty: &mut syn::Type, module_path: &[String]) {
-    Walker::new(&mut Resolver::new(module_path)).visit_type_mut(ty);
+    Walker::of_type(&mut Resolver::new(module_path)).visit_type_mut(ty);
 }
 
 /// A rule list re-rooted (`None` when it is not one).
@@ -286,7 +286,7 @@ fn reroot_rule(rule: Rule, names: &mut Resolver) -> Rule {
                 // `adapt(path)` names a module (or item) of the source module,
                 // a path like `custom`'s function (R27-SM2-L2).
                 "adapt" => syn::parse2::<syn::Path>(args.clone()).ok().map(|mut path| {
-                    names.reroot(&mut path, Namespace::Type);
+                    names.reroot_or_guess(&mut path, Namespace::Type);
                     path.into_token_stream()
                 }),
                 "context" => syn::parse::Parser::parse2(parse_context, args.clone())
@@ -295,7 +295,7 @@ fn reroot_rule(rule: Rule, names: &mut Resolver) -> Rule {
                         if let syn::Type::Path(type_path) = &mut ty
                             && type_path.qself.is_none()
                         {
-                            names.reroot(&mut type_path.path, Namespace::Type);
+                            names.reroot_or_guess(&mut type_path.path, Namespace::Type);
                         }
                         let binding = binding.map(|name| quote!(as #name));
                         quote!(#ty #binding)
@@ -340,3 +340,5 @@ mod tests;
 mod tests_round5;
 #[cfg(test)]
 mod tests_round6;
+#[cfg(test)]
+mod tests_round7;

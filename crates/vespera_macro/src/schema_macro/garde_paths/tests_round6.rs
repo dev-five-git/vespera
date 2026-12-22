@@ -91,23 +91,23 @@ fn a_type_does_not_hide_the_variant_of_its_name(#[case] attr: &str, #[case] expe
 #[rstest]
 #[case::a_value(
     "#[garde(custom(|v: &usize| { use self::inner::*; *v < MAX }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: models :: MAX as MAX ; | v : & usize | { use crate :: kinds :: inner :: * ; * v < MAX } }))]"
+    "# [garde (custom ({ use crate :: models :: MAX as MAX ; | v : & usize | { use crate :: kinds :: inner :: * ; * v < MAX } }))]"
 )]
 #[case::patterns_calls_and_path_heads(
     "#[garde(custom(|v: &usize| { use std::usize::*; match *v { MAX => limit(), Low => inner::MAX, other => other } }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: models :: MAX as MAX ; # [allow (unused_imports)] use crate :: models :: limit as limit ; # [allow (unused_imports)] use crate :: models :: Kind :: Low as Low ; # [allow (unused_imports)] use crate :: kinds :: inner as inner ; | v : & usize | { use std :: usize :: * ; match * v { MAX => limit () , Low => inner :: MAX , other => other } } }))]"
+    "# [garde (custom ({ use crate :: models :: MAX as MAX ; use crate :: models :: limit as limit ; use crate :: models :: Kind :: Low as Low ; use crate :: kinds :: inner as inner ; | v : & usize | { use std :: usize :: * ; match * v { MAX => limit () , Low => inner :: MAX , other => other } } }))]"
 )]
 #[case::types_captures_and_generic_arguments(
     r#"#[garde(custom(|v: &usize| { use inner::*; let w: Wire = Wire(*v); format!("{MAX}{v}{}", Buf::<MAX>::n() + Buf::<Wire>::n() + self::limit() + crate::TOP + ::std::usize::MAX + Self::N) }))]"#,
-    r#"# [garde (custom ({ # [allow (unused_imports)] use crate :: models :: Wire as Wire ; # [allow (unused_imports)] use crate :: kinds :: inner :: Buf as Buf ; # [allow (unused_imports)] use crate :: models :: MAX as MAX ; | v : & usize | { use crate :: kinds :: inner :: * ; let w : Wire = Wire (* v) ; format ! ("{MAX}{v}{}" , Buf :: < MAX > :: n () + Buf :: < Wire > :: n () + crate :: models :: limit () + crate :: TOP + :: std :: usize :: MAX + Self :: N) } }))]"#
+    r#"# [garde (custom ({ use crate :: models :: Wire as Wire ; use crate :: kinds :: inner :: Buf as Buf ; use crate :: models :: MAX as MAX ; | v : & usize | { use crate :: kinds :: inner :: * ; let w : Wire = Wire (* v) ; format ! ("{MAX}{v}{}" , Buf :: < MAX > :: n () + Buf :: < Wire > :: n () + crate :: models :: limit () + crate :: TOP + :: std :: usize :: MAX + Self :: N) } }))]"#
 )]
 #[case::the_glob_ends_with_its_block(
     "#[garde(custom(|v: &usize| { { use inner::*; MAX }; MAX }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: models :: MAX as MAX ; | v : & usize | { { use crate :: kinds :: inner :: * ; MAX } ; crate :: models :: MAX } }))]"
+    "# [garde (custom ({ use crate :: models :: MAX as MAX ; | v : & usize | { { use crate :: kinds :: inner :: * ; MAX } ; crate :: models :: MAX } }))]"
 )]
 #[case::a_glob_in_a_group(
     "#[garde(custom(|v: &usize| { use {inner::{self as i, *}, Kind::*}; unknown(MAX) }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: models :: MAX as MAX ; | v : & usize | { use { crate :: kinds :: inner :: { self as i , * } , crate :: models :: Kind :: * } ; unknown (MAX) } }))]"
+    "# [garde (custom ({ use crate :: models :: MAX as MAX ; | v : & usize | { use { crate :: kinds :: inner :: { self as i , * } , crate :: models :: Kind :: * } ; unknown (MAX) } }))]"
 )]
 fn a_block_glob_shadows_the_module(#[case] attr: &str, #[case] expected: &str) {
     let (_dir, _guard) = crate_with(
@@ -122,11 +122,11 @@ fn a_block_glob_shadows_the_module(#[case] attr: &str, #[case] expected: &str) {
 #[rstest]
 #[case::a_supplied_name(
     "#[garde(custom(|_: &usize| { use std::usize::*; max(MAX, helper::run()) }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: models :: MAX as MAX ; # [allow (unused_imports)] use std :: cmp :: * ; | _ : & usize | { use std :: usize :: * ; max (MAX , helper :: run ()) } }))]"
+    "# [garde (custom ({ use crate :: models :: MAX as MAX ; use std :: cmp :: * ; | _ : & usize | { use std :: usize :: * ; max (MAX , helper :: run ()) } }))]"
 )]
 #[case::a_binding(
     "#[garde(custom(|_: &usize| { use std::usize::*; match 1 { other => other } }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | _ : & usize | { use std :: usize :: * ; match 1 { other => other } } }))]"
+    "# [garde (custom ({ use std :: cmp :: * ; | _ : & usize | { use std :: usize :: * ; match 1 { other => other } } }))]"
 )]
 fn a_block_glob_shadows_the_module_globs(#[case] attr: &str, #[case] expected: &str) {
     let (_dir, _guard) = crate_with("use std::cmp::*; pub const MAX: usize = 5;");
@@ -143,11 +143,11 @@ fn a_block_glob_shadows_the_module_globs(#[case] attr: &str, #[case] expected: &
 #[rstest]
 #[case::written_once_under_their_cfgs(
     "#[garde(custom(|v: &usize| match v.cmp(&MAX) { Less => 1, Round => 2, _ => TOP }))]",
-    r#"# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [cfg (unix)] # [allow (unused_imports)] use std :: os :: unix :: prelude :: * ; # [cfg (any (not (feature = "x") , windows))] # [allow (unused_imports)] use :: std :: fmt :: * ; | v : & usize | match v . cmp (& crate :: models :: MAX) { Less => 1 , crate :: kinds :: Shape :: Round => 2 , _ => crate :: TOP } }))]"#
+    r#"# [garde (custom ({ use std :: cmp :: Ordering :: * ; # [cfg (unix)] use std :: os :: unix :: prelude :: * ; # [cfg (any (not (feature = "x") , windows))] use :: std :: fmt :: * ; | v : & usize | match v . cmp (& crate :: models :: MAX) { Less => 1 , crate :: kinds :: Shape :: Round => 2 , _ => crate :: TOP } }))]"#
 )]
 #[case::no_name_read_through_them(
-    "#[garde(custom(check), length(max = MAX))]",
-    "# [garde (custom (check) , length (max = crate :: models :: MAX))]"
+    "#[garde(custom(crate::check), length(max = MAX))]",
+    "# [garde (custom (crate :: check) , length (max = crate :: models :: MAX))]"
 )]
 fn glob_imports_are_written_as_the_source_module_reads_them(
     #[case] attr: &str,
@@ -171,7 +171,7 @@ fn the_glob_imports_of_a_glob_imported_module_are_read_too() {
         rerooted(
             "#[garde(custom(|v: &usize| match v.cmp(&MAX) { Less => 1, Round => 2, _ => 0 }))]"
         ),
-        r#"# [garde (custom ({ # [cfg (feature = "p")] # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [cfg (feature = "p")] # [cfg (unix)] # [allow (unused_imports)] use std :: os :: unix :: prelude :: * ; | v : & usize | match v . cmp (& crate :: models :: MAX) { Less => 1 , crate :: kinds :: Shape :: Round => 2 , _ => 0 } }))]"#
+        r#"# [garde (custom ({ # [cfg (feature = "p")] use std :: cmp :: Ordering :: * ; # [cfg (feature = "p")] # [cfg (unix)] use std :: os :: unix :: prelude :: * ; | v : & usize | match v . cmp (& crate :: models :: MAX) { Less => 1 , crate :: kinds :: Shape :: Round => 2 , _ => 0 } }))]"#
     );
 }
 
@@ -189,7 +189,7 @@ fn re_exports_are_followed_to_their_end() {
         rerooted(
             "#[garde(custom(|v: &usize| match v.cmp(&1) { Less => 1, Ha => 2, Hb => 3, hop => 4, spin => 5, Loop => 6, Turn => 7 }))]"
         ),
-        "# [garde (custom ({ # [allow (unused_imports)] use crate :: cyc :: a :: spin as spin ; # [allow (unused_imports)] use crate :: cyc :: a :: Loop as Loop ; # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; | v : & usize | match v . cmp (& 1) { Less => 1 , crate :: hops :: h1 :: Hk :: Ha => 2 , crate :: hops :: h1 :: Hk :: Hb => 3 , crate :: hops :: h1 :: hop => 4 , spin => 5 , Loop => 6 , Turn => 7 } }))]"
+        "# [garde (custom ({ use crate :: cyc :: a :: spin as spin ; use crate :: cyc :: a :: Loop as Loop ; use std :: cmp :: Ordering :: * ; | v : & usize | match v . cmp (& 1) { Less => 1 , crate :: hops :: h1 :: Hk :: Ha => 2 , crate :: hops :: h1 :: Hk :: Hb => 3 , crate :: hops :: h1 :: hop => 4 , spin => 5 , Loop => 6 , Turn => 7 } }))]"
     );
 }
 

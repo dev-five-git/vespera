@@ -729,6 +729,73 @@ mod tests {
         assert_eq!(inner.count(), 1);
     }
 
+    /// Taking a cached value's inputs once is per computation, never per
+    /// value: every computation the value is served to depends on them, and is
+    /// invalidated by an edit. A computation nested in one that was served
+    /// already, two side by side, one served after an untracked read of the
+    /// same value, one that starts after another panicked while holding the
+    /// list, and an input list that grew (a new list, another address) all
+    /// record the inputs.
+    #[test]
+    fn every_computation_served_a_cached_value_records_its_inputs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (path, extra) = (temp.path().join("a.rs"), temp.path().join("b.rs"));
+        std::fs::write(&path, "x").unwrap();
+        std::fs::write(&extra, "y").unwrap();
+        super::super::bump_epoch();
+        let mut value = Tracked::compute(|| super::super::get_file_content(&path).is_some());
+        let (_, more) = tracked(|| super::super::get_file_content(&extra).is_some());
+
+        let (nested, outer) = tracked(|| {
+            value.get();
+            tracked(|| value.get()).1
+        });
+        let ((first, second), around) = tracked(|| {
+            let first = tracked(|| value.get()).1;
+            (first, tracked(|| value.get()).1)
+        });
+        let ((), after_untracked) = tracked(|| {
+            untracked(|| value.get());
+            value.get();
+        });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracked(|| {
+                value.get();
+                panic!("boom")
+            })
+        }));
+        assert!(panicked.is_err());
+        let (_, after_panic) = tracked(|| value.get());
+        let mut grown = first.clone();
+        grown.extend(&more);
+        let ((), both) = tracked(|| {
+            replay(&first);
+            replay(&grown);
+            replay(&grown);
+        });
+        assert_eq!(both.count(), 2);
+
+        let served = [
+            nested,
+            outer,
+            first,
+            second,
+            around,
+            after_untracked,
+            after_panic,
+            both,
+        ];
+        assert!(
+            served
+                .iter()
+                .all(|deps| deps.count() >= 1 && deps.still_valid())
+        );
+        std::fs::write(&path, "xy").unwrap();
+        super::super::bump_epoch();
+        assert!(served.iter().all(|deps| !deps.still_valid()));
+        assert_eq!(value.get(), None);
+    }
+
     #[test]
     fn nested_tracking_propagates_and_survives_panics() {
         let temp = tempfile::TempDir::new().unwrap();
