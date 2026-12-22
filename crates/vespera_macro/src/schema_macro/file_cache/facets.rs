@@ -101,10 +101,7 @@ pub fn facet<T: Facet>(path: &Path) -> Option<T::Ptr> {
 /// one, else this thread's facet cache.
 pub fn line_index(path: &Path) -> Option<Arc<FileLines>> {
     let shared = SHARED.with(|table| table.borrow().clone());
-    match shared {
-        Some(table) => table.lines_of(path),
-        None => facet::<FileLines>(path),
-    }
+    shared.map_or_else(|| facet::<FileLines>(path), |table| table.lines_of(path))
 }
 
 /// The line index of each file, derived once and shared by the workers of one
@@ -233,7 +230,10 @@ mod tests {
 
         let first = derive_on_worker(&file, &table, &snapshot).unwrap();
         let second = derive_on_worker(&file, &table, &snapshot).unwrap();
-        assert!(Arc::ptr_eq(&first, &second), "one value per content version");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "one value per content version"
+        );
 
         // A thread that did not inherit the caller's read has its own
         // allocation of the content: its own key, its own value.
