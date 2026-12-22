@@ -42,6 +42,11 @@
 # script ends (a failed expansion, Ctrl-C): a build that found it would mount
 # the control's route paths.
 #
+# One run at a time per cache directory: the run takes `<target>/vespera/
+# .expand-diff.lock` (a directory, mkdir) and a second run on the same caches
+# exits 2 at once. Two runs would delete each other's planted control and fail
+# it (the control then "expanded like the cold run", a false failure).
+#
 # Needs bash 4+ and GNU `touch` / `sed` (Linux, WSL, Git Bash on Windows). The
 # tools macOS ships (bash 3.2, BSD `touch` / `sed`) are refused before anything
 # is touched: install `bash`, `coreutils` and `gnu-sed` and put them first in
@@ -55,7 +60,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --each) each=1 ;;
     --sample) shift; sample="$1" ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) crates+=("$1") ;;
   esac
   shift
@@ -87,8 +92,14 @@ drop_planted() {
   fi
 }
 
+# The lock of the cache directory this run is using (a directory, so no file
+# matches the cache patterns above): a second run on the same caches would
+# delete this run's planted control and fail it, so it is refused instead.
+held_lock=""
+
 cleanup() {
   drop_planted
+  if [ -n "$held_lock" ]; then rmdir "$held_lock" 2> /dev/null || true; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -178,6 +189,12 @@ for dir in "${crates[@]}"; do
   dir="${dir%/}"
   package="$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)"
   vespera_dir="${VESPERA_TARGET_DIR:-$(metadata_value "$dir" target_directory)}/vespera"
+  mkdir -p "$vespera_dir"
+  if ! mkdir "$vespera_dir/.expand-diff.lock" 2> /dev/null; then
+    echo "expand-diff: $dir: another run uses the caches in $vespera_dir (lock $vespera_dir/.expand-diff.lock); run one at a time" >&2
+    exit 2
+  fi
+  held_lock="$vespera_dir/.expand-diff.lock"
   out="$work/$package"
   mkdir -p "$out"
   mapfile -t sources < <(find "$dir/src" -name '*.rs' | LC_ALL=C sort)
@@ -224,6 +241,8 @@ for dir in "${crates[@]}"; do
     rm -rf "$out/touch$index.rs" "$out/touch$index.rs.err" "$out/touch$index.out"
   done
   echo "expand-diff: $dir: cold, warm, control, checkout and ${#touched[@]} touched run(s) compared"
+  rmdir "$held_lock"
+  held_lock=""
 done
 
 if [ "$failures" -ne 0 ]; then
