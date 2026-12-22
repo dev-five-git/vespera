@@ -55,7 +55,9 @@ fn rerooted(attr: &str) -> String {
 /// module names, and a binding over anything else it names (rustc's reading):
 /// the round-4 rule read every uppercase name the module knows as the item,
 /// so a binding named like a braced struct, a function, an alias, an enum or
-/// a trait became a path pattern that does not compile.
+/// a trait became a path pattern that does not compile. An imported item
+/// whose kind cannot be read (another crate's, a module that is not found) is
+/// imported around the rule, where rustc reads the pattern.
 #[rstest]
 #[case::braced_struct_name_binds(
     "#[garde(custom(|v: &usize| { let Pair = *v; Pair < 5 }))]",
@@ -105,21 +107,21 @@ fn rerooted(attr: &str) -> String {
     "#[garde(custom(|v: &usize| matches!(*v, deep_lim)))]",
     "# [garde (custom (| v : & usize | matches ! (* v , crate :: reexp :: deep_lim)))]"
 )]
-#[case::lowercase_name_nobody_defines_binds(
+#[case::lowercase_name_nobody_defines_is_imported(
     "#[garde(custom(|v: &usize| match *v { ghost => ghost }))]",
-    "# [garde (custom (| v : & usize | match * v { ghost => ghost }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use crate :: reexp :: ghost as ghost ; | v : & usize | match * v { ghost => ghost } }))]"
 )]
-#[case::uppercase_name_nobody_defines_is_the_item(
+#[case::uppercase_name_nobody_defines_is_imported(
     "#[garde(custom(|v: &usize| matches!(*v, Ghost | Thing)))]",
-    "# [garde (custom (| v : & usize | matches ! (* v , crate :: kinds :: ghost | crate :: nope :: Thing)))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use crate :: kinds :: ghost as Ghost ; # [allow (unused_imports)] use crate :: nope :: Thing as Thing ; | v : & usize | matches ! (* v , Ghost | Thing) }))]"
 )]
-#[case::external_function_binds(
+#[case::external_function_is_imported(
     "#[garde(custom(|v: &usize| match *v { max => max }))]",
-    "# [garde (custom (| v : & usize | match * v { max => max }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: max as max ; | v : & usize | match * v { max => max } }))]"
 )]
-#[case::external_uppercase_import_is_the_item(
+#[case::external_uppercase_import_is_imported(
     "#[garde(custom(|v: &u8| matches!(*v, TOP)))]",
-    "# [garde (custom (| v : & u8 | matches ! (* v , std :: u8 :: MAX)))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: u8 :: MAX as TOP ; | v : & u8 | matches ! (* v , TOP) }))]"
 )]
 #[case::constants_nested_in_patterns(
     "#[garde(custom(|v: &usize| matches!((*v, Pair { a: 1 }), (MAX | 1, Pair { a: MAX }) | (x @ 0..=MAX, _))))]",
@@ -264,30 +266,34 @@ fn module_glob_of_an_enum_glob(#[case] attr: &str, #[case] expected: &str) {
     assert_eq!(rerooted(attr), expected);
 }
 
-/// An uppercase identifier pattern the crate does not name, in a module
-/// with external glob imports, is whatever those globs make it: they are
-/// imported where the rule is emitted (the pattern was a silent catch-all
-/// binding in the DTO's module).
+/// An identifier pattern the crate does not name, in a module with external
+/// glob imports, is whatever those globs make it: they are imported around
+/// the rule (the pattern was a silent catch-all binding in the DTO's module),
+/// in a block the rule's expression is the value of.
 #[rstest]
 #[case::closure(
     "#[garde(custom(|v: &usize, _: &()| match v.cmp(&MAX) { Less => 1, _ => 0 }))]",
-    "# [garde (custom (| v : & usize , _ : & () | { let __garde_parameters = (v ,) ; { # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; let (v ,) = __garde_parameters ; match v . cmp (& crate :: models :: MAX) { Less => 1 , _ => 0 } } }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | v : & usize , _ : & () | match v . cmp (& crate :: models :: MAX) { Less => 1 , _ => 0 } }))]"
 )]
-#[case::closure_parameters_are_bound_again(
+#[case::closure_parameters_read_the_imports(
     "#[garde(custom(|mut a: usize, ref b: usize, (c, Wire(d)): (usize, Wire), _: u8| match a.cmp(b) { Less => 1, _ => 0 }))]",
-    "# [garde (custom (| a : usize , ref b : usize , (c , crate :: models :: Wire (d)) : (usize , crate :: models :: Wire) , _ : u8 | { let __garde_parameters = (a , b , c , d ,) ; { # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; let (mut a , b , c , d ,) = __garde_parameters ; match a . cmp (b) { Less => 1 , _ => 0 } } }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | mut a : usize , ref b : usize , (c , crate :: models :: Wire (d)) : (usize , crate :: models :: Wire) , _ : u8 | match a . cmp (b) { Less => 1 , _ => 0 } }))]"
 )]
 #[case::closure_without_parameters(
     "#[garde(custom(|| match 1.cmp(&2) { Less => 1, _ => 0 }))]",
-    "# [garde (custom (| | { let __garde_parameters = () ; { # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; let () = __garde_parameters ; match 1 . cmp (& 2) { Less => 1 , _ => 0 } } }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | | match 1 . cmp (& 2) { Less => 1 , _ => 0 } }))]"
 )]
 #[case::expression(
     "#[garde(custom(check(match 1.cmp(&2) { Less => 1, _ => 0 })), length(max = match 1.cmp(&2) { Less => 1, less => 0 }))]",
     "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; check (match 1 . cmp (& 2) { Less => 1 , _ => 0 }) }) , length (max = { # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; match 1 . cmp (& 2) { Less => 1 , less => 0 } }))]"
 )]
-#[case::lowercase_and_resolved_patterns_import_nothing(
+#[case::lowercase_patterns_read_the_imports_too(
     "#[garde(custom(|v: &usize| match *v { MAX => 1, Round => 2, other => other }))]",
-    "# [garde (custom (| v : & usize | match * v { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , other => other }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | v : & usize | match * v { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , other => other } }))]"
+)]
+#[case::resolved_patterns_import_nothing(
+    "#[garde(custom(|_: &usize| match 1 { MAX => 1, Round => 2, _ => 3 }), custom(check))]",
+    "# [garde (custom (| _ : & usize | match 1 { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , _ => 3 }) , custom (check))]"
 )]
 fn external_globs_are_imported_for_unresolved_patterns(#[case] attr: &str, #[case] expected: &str) {
     let (_dir, _guard) = crate_with(
@@ -302,15 +308,15 @@ fn external_globs_are_imported_for_unresolved_patterns(#[case] attr: &str, #[cas
 #[rstest]
 #[case::crate_names_win(
     "#[garde(custom(|v: &usize| { let k = if Wire(*v).0 < 5 { Low } else { High(max(*v, 1)) }; (Unit, k) }))]",
-    "# [garde (custom (| v : & usize | { let k = if crate :: models :: Wire (* v) . 0 < 5 { crate :: models :: Kind :: Low } else { crate :: models :: Kind :: High (std :: cmp :: max (* v , 1)) } ; (crate :: models :: Unit , k) }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | v : & usize | { let k = if crate :: models :: Wire (* v) . 0 < 5 { crate :: models :: Kind :: Low } else { crate :: models :: Kind :: High (std :: cmp :: max (* v , 1)) } ; (crate :: models :: Unit , k) } }))]"
 )]
 #[case::uppercase_binding_stays(
     "#[garde(custom(|v: &usize| { let N = max(*v, 1); N < 5 }))]",
-    "# [garde (custom (| v : & usize | { let __garde_parameters = (v ,) ; { # [allow (unused_imports)] use std :: cmp :: * ; let (v ,) = __garde_parameters ; { let N = std :: cmp :: max (* v , 1) ; N < 5 } } }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | v : & usize | { let N = std :: cmp :: max (* v , 1) ; N < 5 } }))]"
 )]
 #[case::supplied_use_and_type(
     "#[garde(custom(|v: &usize| { use helper::run; let o: Ordering = Ordering::Less; 1 }))]",
-    "# [garde (custom (| v : & usize | { use std :: cmp :: helper :: run ; let o : std :: cmp :: Ordering = std :: cmp :: Ordering :: Less ; 1 }))]"
+    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | v : & usize | { use std :: cmp :: helper :: run ; let o : std :: cmp :: Ordering = std :: cmp :: Ordering :: Less ; 1 } }))]"
 )]
 fn one_external_glob_supplies_values_not_bindings(#[case] attr: &str, #[case] expected: &str) {
     let (_dir, _guard) = crate_with(

@@ -27,7 +27,7 @@ mod resolve;
 mod walker;
 
 use resolve::{Check, Resolver};
-use walker::{Walker, import_globs};
+use walker::{Walker, import_around};
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
 /// so the list is not parsed as `syn::Meta`).
@@ -118,6 +118,25 @@ pub fn option_wrap_garde_meta(meta: &syn::Meta, wrapped: &dyn Fn(&str) -> bool) 
 struct Walked {
     rules: Option<String>,
     checks: Vec<Check>,
+    /// Per call site, the first of `checks` it cannot read (its index), while
+    /// the modules that decide are unchanged: every DTO of one module asks.
+    unreadable: RefCell<TrackedMemo<Option<Vec<String>>, Option<usize>>>,
+}
+
+impl Walked {
+    /// The first re-rooted path `call_site` cannot read.
+    fn unreadable_from(&self, call_site: Option<&[String]>) -> Option<&Check> {
+        let key = call_site.map(<[String]>::to_vec);
+        let known = self.unreadable.borrow_mut().get(&key);
+        let index = known.unwrap_or_else(|| {
+            let unreadable = |check: &Check| !path_readable_from(&check.item, check.ns, call_site);
+            let entry = Tracked::compute(|| self.checks.iter().position(unreadable));
+            let index = *entry.peek();
+            self.unreadable.borrow_mut().insert(key, entry);
+            index
+        });
+        index.map(|index| &self.checks[index])
+    }
 }
 
 /// [`Walked`] for the rule list `tokens` of the module at `module_path`.
@@ -150,6 +169,7 @@ fn walked(tokens: &TokenStream, module_path: &[String]) -> Rc<Walked> {
         Rc::new(Walked {
             rules: rules.map(|rules| rules.to_string()),
             checks: names.checks,
+            unreadable: RefCell::new(TrackedMemo::new()),
         })
     });
     let walked = Rc::clone(entry.peek());
@@ -160,7 +180,8 @@ fn walked(tokens: &TokenStream, module_path: &[String]) -> Rc<Walked> {
 /// A `garde(..)` meta (the attribute's, or one inside a `cfg_attr`) with the
 /// source module's paths re-rooted at `module_path`. The rule list is read
 /// back from its text on a first walk as on a memo hit, so both emit the same
-/// tokens.
+/// tokens. The meta is built around them, not parsed: syn reads every token of
+/// what it parses, which cost a hit more than the walk it saved the next DTO.
 pub fn reroot_garde_meta(meta: &syn::Meta, module_path: &[String]) -> syn::Meta {
     let syn::Meta::List(list) = meta else {
         return meta.clone();
@@ -172,17 +193,24 @@ pub fn reroot_garde_meta(meta: &syn::Meta, module_path: &[String]) -> syn::Meta 
         .and_then(|rules| rules.parse::<TokenStream>().ok());
     rules.map_or_else(
         || meta.clone(),
-        |rules| {
-            let path = &list.path;
-            syn::parse_quote!(#path(#rules))
+        |tokens| {
+            syn::Meta::List(syn::MetaList {
+                path: list.path.clone(),
+                delimiter: list.delimiter.clone(),
+                tokens,
+            })
         },
     )
 }
 
 /// [`reroot_garde_meta`] for a whole `#[garde(..)]` attribute.
 pub fn reroot_garde_attr(attr: &syn::Attribute, module_path: &[String]) -> syn::Attribute {
-    let meta = reroot_garde_meta(&attr.meta, module_path);
-    syn::parse_quote!(#[#meta])
+    syn::Attribute {
+        pound_token: attr.pound_token,
+        style: attr.style,
+        bracket_token: attr.bracket_token,
+        meta: reroot_garde_meta(&attr.meta, module_path),
+    }
 }
 
 /// The first garde rule path of `attrs` (the plain `#[garde(..)]`s, and with
@@ -211,11 +239,7 @@ pub fn unreadable_garde_path(
             return None;
         };
         let walked = walked(&list.tokens, module_path);
-        let unreadable = walked
-            .checks
-            .iter()
-            .find(|check| !path_readable_from(&check.item, check.ns, call_site))?;
-        let name = &unreadable.written;
+        let name = &walked.unreadable_from(call_site)?.written;
         Some(syn::Error::new_spanned(
             &meta,
             format!(
@@ -305,8 +329,8 @@ fn parse_context(
 /// ([`super::transformation::name_self_in_paths`]).
 fn reroot_expr(expr: &mut syn::Expr, names: &mut Resolver) {
     Walker::new(names).visit_expr_mut(expr);
-    if std::mem::take(&mut names.needs_globs) {
-        import_globs(expr, &names.external_globs());
+    if let Some(imports) = names.take_imports() {
+        import_around(expr, &imports);
     }
 }
 
@@ -314,3 +338,5 @@ fn reroot_expr(expr: &mut syn::Expr, names: &mut Resolver) {
 mod tests;
 #[cfg(test)]
 mod tests_round5;
+#[cfg(test)]
+mod tests_round6;

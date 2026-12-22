@@ -364,6 +364,10 @@ pub struct ModuleScope {
     /// its scope, so a name re-exported through it is not followed there
     /// (R87-SM3-B3-L1).
     glob_read_scopes: Vec<Option<Vec<String>>>,
+    /// Each glob's `#[cfg(..)]` conditions as text, index-aligned with
+    /// `globs`: a glob import written out again elsewhere (`garde_paths`)
+    /// keeps the conditions the compiler reads it under.
+    glob_cfgs: Vec<Vec<String>>,
     /// Each type / module item's readable scope (`visibility.rs`): `None` for a
     /// `pub` item. An import keeps its own in `import_read_scopes`.
     read_scopes: HashMap<String, Option<Vec<String>>>,
@@ -440,10 +444,15 @@ impl ModuleScope {
                     // The globs this `use` added read at its own visibility
                     // (R87-SM3-B3-L1).
                     let glob_scope = visibility::read_scope(&item_use.vis, module_path);
-                    scope.glob_read_scopes.extend(std::iter::repeat_n(
-                        glob_scope,
-                        scope.globs.len() - globs_before,
-                    ));
+                    let added = scope.globs.len() - globs_before;
+                    scope
+                        .glob_read_scopes
+                        .extend(std::iter::repeat_n(glob_scope, added));
+                    let cfgs: Vec<String> = super::field_attrs::field_cfgs(&item_use.attrs)
+                        .iter()
+                        .map(|cfg| quote!(#cfg).to_string())
+                        .collect();
+                    scope.glob_cfgs.extend(std::iter::repeat_n(cfgs, added));
                     (
                         std::mem::replace(&mut scope.imports, earlier),
                         &item_use.vis,
@@ -565,16 +574,30 @@ impl ModuleScope {
     }
 
     /// The glob imports of this module a name used in `importer` comes
-    /// through (a private glob re-exports nothing outside its scope).
+    /// through (a private glob re-exports nothing outside its scope), each
+    /// with its `#[cfg(..)]` conditions (as text).
     pub(in crate::schema_macro) fn globs_readable_from<'a>(
         &'a self,
         importer: &'a [String],
-    ) -> impl Iterator<Item = &'a Vec<String>> {
-        self.globs
-            .iter()
+    ) -> impl Iterator<Item = (&'a Vec<String>, &'a [String])> {
+        self.globs_with_cfgs()
             .enumerate()
             .filter(|(index, _)| self.glob_admits(*index, importer))
             .map(|(_, glob)| glob)
+    }
+
+    /// Every glob import of this module with its `#[cfg(..)]` conditions (as
+    /// text).
+    pub(in crate::schema_macro) fn globs_with_cfgs(
+        &self,
+    ) -> impl Iterator<Item = (&Vec<String>, &[String])> {
+        let cfgs = self.glob_cfgs.iter().map(Vec::as_slice);
+        self.globs.iter().zip(cfgs)
+    }
+
+    /// Whether the module defines an enum `name`.
+    pub(in crate::schema_macro) fn is_enum(&self, name: &str) -> bool {
+        self.enum_variants.contains_key(name)
     }
 
     /// Whether the module defines the enum `enum_name` with a variant `variant`.
