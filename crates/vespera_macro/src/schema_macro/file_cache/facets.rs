@@ -139,13 +139,17 @@ pub fn install_shared(table: Option<Arc<SharedLines>>) {
     SHARED.with(|slot| *slot.borrow_mut() = table);
 }
 
+/// The line index of `content`, from a fallback parse (`None` when it does not
+/// parse).
+fn derive_lines(content: &str) -> Option<Arc<FileLines>> {
+    super::with_fallback_parse(content, |file| Arc::new(FileLines::of(file)))
+}
+
 impl SharedLines {
     /// The line index of `path`'s current content, derived at most once per
     /// content version across the threads holding this table.
     fn lines_of(&self, path: &Path) -> Option<Arc<FileLines>> {
-        self.lines_with(path, |content| {
-            super::with_fallback_parse(content, |file| Arc::new(FileLines::of(file)))
-        })
+        self.lines_with(path, derive_lines)
     }
 
     /// [`Self::lines_of`] with the derivation of a missing value given: the
