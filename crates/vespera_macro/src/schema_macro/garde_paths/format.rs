@@ -84,7 +84,8 @@ fn implicit_captures(format: &str) -> Vec<String> {
         let (placeholder, after) = rest.split_at(close);
         rest = &after[1..];
         let (arg, spec) = placeholder.split_once(':').unwrap_or((placeholder, ""));
-        captures.extend(identifier(arg));
+        // Whitespace may follow the argument (`{MAX }`).
+        captures.extend(identifier(arg.trim_end()));
         // Every `$`-terminated word of the spec is a reference (`width$`).
         let mut parts: Vec<&str> = spec.split('$').collect();
         parts.pop();

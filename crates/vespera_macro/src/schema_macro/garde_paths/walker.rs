@@ -49,6 +49,18 @@ fn is_local(locals: &[Local], ident: &syn::Ident, spaces: u8) -> bool {
 pub(super) struct Walker<'a> {
     names: &'a mut Resolver,
     locals: Vec<Local>,
+    /// The blocks around the node being walked that glob-import names nobody
+    /// can list (`use self::inner::*;`): such a glob shadows the names of the
+    /// source module, so a name under it is not re-rooted
+    /// ([`Resolver::keep`]).
+    shadowed: usize,
+}
+
+/// Whether `path` starts at a root no glob import can shadow.
+fn rooted(path: &syn::Path) -> bool {
+    let head = path.segments.first().map(|head| head.ident.to_string());
+    path.leading_colon.is_some()
+        || matches!(head.as_deref(), Some("crate" | "self" | "super" | "Self"))
 }
 
 impl<'a> Walker<'a> {
@@ -56,6 +68,7 @@ impl<'a> Walker<'a> {
         Self {
             names,
             locals: Vec::new(),
+            shadowed: 0,
         }
     }
 
@@ -75,7 +88,14 @@ impl<'a> Walker<'a> {
     /// `path` re-rooted unless the expression declares its head; `self` is the
     /// validated value. Whether it was re-rooted.
     fn reroot(&mut self, path: &mut syn::Path, ns: Namespace) -> bool {
-        !path.is_ident("self") && !self.bound(path, ns) && self.names.reroot(path, ns)
+        if path.is_ident("self") || self.bound(path, ns) {
+            return false;
+        }
+        if self.shadowed > 0 && !rooted(path) {
+            self.names.keep(path, ns);
+            return false;
+        }
+        self.names.reroot(path, ns)
     }
 
     /// A path with its optional `<T as Trait>::` qualifier: `T` (a type) and
@@ -133,7 +153,7 @@ impl<'a> Walker<'a> {
     /// one: `x @ MAX`), and a name in scope (a block's `const`) is the local
     /// one.
     fn constant_patterns(&mut self, pat: &mut syn::Pat) {
-        ConstantPatterns(self.names, &self.locals).visit_pat_mut(pat);
+        ConstantPatterns(self.names, &self.locals, self.shadowed > 0).visit_pat_mut(pat);
     }
 
     /// A block's `use` is written where the block is: its path resolves in the
@@ -234,9 +254,9 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// The [`Walker::constant_patterns`] walker: the names of the source module
-/// and the names in scope.
-struct ConstantPatterns<'a>(&'a mut Resolver, &'a [Local]);
+/// The [`Walker::constant_patterns`] walker: the names of the source module,
+/// the names in scope, and whether a block's glob import shadows the module.
+struct ConstantPatterns<'a>(&'a mut Resolver, &'a [Local], bool);
 
 impl VisitMut for ConstantPatterns<'_> {
     fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
@@ -245,7 +265,7 @@ impl VisitMut for ConstantPatterns<'_> {
             && ident.mutability.is_none()
             && ident.subpat.is_none()
             && !is_local(self.1, &ident.ident, VALUE)
-            && let Some(path) = self.0.pattern(&ident.ident)
+            && let Some(path) = self.0.pattern(&ident.ident, self.2)
         {
             *pat = syn::Pat::Path(syn::PatPath {
                 attrs: ident.attrs.clone(),
@@ -293,10 +313,18 @@ fn pat_bindings(pat: &syn::Pat) -> Vec<&syn::Ident> {
     binders.0
 }
 
+/// The names a block declares: the ones that can be listed, and whether a
+/// glob import brings in more (`opaque`).
+#[derive(Default)]
+struct BlockNames {
+    locals: Vec<Local>,
+    opaque: bool,
+}
+
 /// The names the items of `stmts` declare, and the names its `use` items
 /// import: items are visible in their whole block, before their declaration.
-fn item_names(stmts: &[syn::Stmt]) -> Vec<Local> {
-    let mut names = Vec::new();
+fn item_names(stmts: &[syn::Stmt]) -> BlockNames {
+    let mut names = BlockNames::default();
     for stmt in stmts {
         let syn::Stmt::Item(item) = stmt else {
             continue;
@@ -321,7 +349,7 @@ fn item_names(stmts: &[syn::Stmt]) -> Vec<Local> {
             }
             _ => continue,
         };
-        names.push(Local::new(ident, spaces));
+        names.locals.push(Local::new(ident, spaces));
     }
     names
 }
@@ -335,7 +363,7 @@ fn use_names<'ast>(
     parent: Option<&'ast syn::Ident>,
     first: bool,
     stmts: &'ast [syn::Stmt],
-    names: &mut Vec<Local>,
+    names: &mut BlockNames,
 ) {
     let both = TYPE | VALUE;
     match tree {
@@ -348,13 +376,17 @@ fn use_names<'ast>(
         ),
         // `use a::{self};` imports `a`.
         syn::UseTree::Name(name) if name.ident == "self" => {
-            names.extend(parent.map(|ident| Local::new(ident, both)));
+            let module = parent.map(|ident| Local::new(ident, both));
+            names.locals.extend(module);
         }
-        syn::UseTree::Name(name) => names.push(Local::new(&name.ident, both)),
-        syn::UseTree::Rename(rename) => names.push(Local::new(&rename.rename, both)),
+        syn::UseTree::Name(name) => names.locals.push(Local::new(&name.ident, both)),
+        syn::UseTree::Rename(rename) => names.locals.push(Local::new(&rename.rename, both)),
         syn::UseTree::Glob(_) => {
             let block_enum = parent.filter(|_| first).into_iter();
-            names.extend(block_enum.flat_map(|parent| block_variants(stmts, parent)));
+            let listed = names.locals.len();
+            let variants = block_enum.flat_map(|parent| block_variants(stmts, parent));
+            names.locals.extend(variants);
+            names.opaque |= names.locals.len() == listed;
         }
         syn::UseTree::Group(group) => group
             .items
@@ -437,8 +469,11 @@ impl VisitMut for Walker<'_> {
         }
     }
 
+    /// A tuple-struct pattern names a constructor, a value: the variant a glob
+    /// import brings in, not the braced struct of that name (`Circle(c)` with
+    /// `struct Circle { .. }` beside `enum Shape { Circle(Circle) }`).
     fn visit_pat_tuple_struct_mut(&mut self, node: &mut syn::PatTupleStruct) {
-        self.qualified(&mut node.qself, &mut node.path, Namespace::Type);
+        self.qualified(&mut node.qself, &mut node.path, Namespace::Value);
         for elem in &mut node.elems {
             self.visit_pat_mut(elem);
         }
@@ -480,6 +515,11 @@ impl VisitMut for Walker<'_> {
             && !is_local(&self.locals, ident, TYPE | VALUE)
             && let Some(path) = self.names.const_argument(ident)
         {
+            // Under a block's glob import the name stays, a type or a value.
+            if self.shadowed > 0 {
+                self.names.keep(&ty.path, Namespace::Value);
+                return;
+            }
             *argument = syn::GenericArgument::Const(syn::Expr::Path(syn::ExprPath {
                 attrs: Vec::new(),
                 qself: None,
@@ -495,7 +535,9 @@ impl VisitMut for Walker<'_> {
     /// scope for all of it.
     fn visit_block_mut(&mut self, block: &mut syn::Block) {
         let depth = self.locals.len();
-        self.locals.extend(item_names(&block.stmts));
+        let names = item_names(&block.stmts);
+        self.locals.extend(names.locals);
+        self.shadowed += usize::from(names.opaque);
         for stmt in &mut block.stmts {
             if let syn::Stmt::Local(local) = stmt {
                 self.constant_patterns(&mut local.pat);
@@ -505,6 +547,7 @@ impl VisitMut for Walker<'_> {
                 visit_mut::visit_stmt_mut(self, stmt);
             }
         }
+        self.shadowed -= usize::from(names.opaque);
         self.locals.truncate(depth);
     }
 
@@ -514,9 +557,9 @@ impl VisitMut for Walker<'_> {
         let depth = self.locals.len();
         if let syn::Item::Use(item) = item {
             if item.leading_colon.is_none() {
-                let mut own = Vec::new();
+                let mut own = BlockNames::default();
                 use_names(&item.tree, None, false, &[], &mut own);
-                self.reroot_use(&mut item.tree, &own);
+                self.reroot_use(&mut item.tree, &own.locals);
             }
             return;
         }
@@ -633,13 +676,15 @@ impl VisitMut for Walker<'_> {
             // `format!("{MAX_NAME}")` names its constant inside the literal: the
             // capture becomes an explicit `MAX_NAME = <re-rooted path>` argument
             // (the literal stays as written). A capture of a name in scope is
-            // that local.
+            // that local, and under a block's glob import the capture stays.
             for capture in captures {
                 let ident = syn::Ident::new(&capture, Span::call_site());
                 if named.contains(&capture) || is_local(&self.locals, &ident, VALUE) {
                     continue;
                 }
-                if let Some(target) = self.names.value(&ident) {
+                if self.shadowed > 0 {
+                    self.names.keep(&ident.into(), Namespace::Value);
+                } else if let Some(target) = self.names.value(&ident) {
                     args.push(syn::parse_quote!(#ident = #target));
                     named.push(capture);
                 }
@@ -700,51 +745,12 @@ const NON_EXPRESSION_MACROS: &[&str] = &[
     "macro_rules",
 ];
 
-/// The external glob imports of the source module (`globs`) imported where
-/// `expr` is emitted: an uppercase identifier pattern the crate does not name
-/// (`Less`, with `use std::cmp::Ordering::*;`) is the variant or constant one
-/// of them names, or a binding, and the DTO's module could only read it as a
-/// binding, a catch-all. A closure imports them in its body, where its
-/// parameters are bound again (moved through a block the imports are not in):
-/// a name of a glob never shadows a parameter, as in the source module.
-pub(super) fn import_globs(expr: &mut syn::Expr, globs: &[syn::Path]) {
-    let uses = quote!(#(#[allow(unused_imports)] use #globs::*;)*);
-    let syn::Expr::Closure(closure) = expr else {
-        *expr = syn::parse_quote!({ #uses #expr });
-        return;
-    };
-    let mut parameters = Rebind::default();
-    for input in &mut closure.inputs {
-        parameters.visit_pat_mut(input);
-    }
-    let Rebind { moved, bound } = parameters;
-    let body = &closure.body;
-    let body: syn::Expr = syn::parse_quote!({
-        let __garde_parameters = (#(#moved,)*);
-        {
-            #uses
-            let (#(#bound,)*) = __garde_parameters;
-            #body
-        }
-    });
-    *closure.body = body;
-}
-
-/// The names a closure's parameters bind: `moved` as they are read, `bound`
-/// as they are bound again. A `mut` parameter moves its `mut` to the new
-/// binding.
-#[derive(Default)]
-struct Rebind {
-    moved: Vec<syn::Ident>,
-    bound: Vec<TokenStream>,
-}
-
-impl VisitMut for Rebind {
-    fn visit_pat_ident_mut(&mut self, pat: &mut syn::PatIdent) {
-        let mutability = pat.mutability.take_if(|_| pat.by_ref.is_none());
-        let ident = &pat.ident;
-        self.bound.push(quote!(#mutability #ident));
-        self.moved.push(ident.clone());
-        visit_mut::visit_pat_ident_mut(self, pat);
-    }
+/// `expr` in a block that starts with `imports` ([`Resolver::take_imports`]):
+/// the names of the source module rustc has to read itself where the rule is
+/// emitted (`Less`, with `use std::cmp::Ordering::*;`, is a variant there and
+/// a catch-all binding in the DTO's module). The block stands where the
+/// expression stood, so a closure's parameters and their types read the
+/// imports too, as they read the source module's.
+pub(super) fn import_around(expr: &mut syn::Expr, imports: &TokenStream) {
+    *expr = syn::parse_quote!({ #imports #expr });
 }
