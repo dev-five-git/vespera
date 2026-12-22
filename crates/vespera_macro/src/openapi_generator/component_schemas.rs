@@ -228,26 +228,25 @@ pub(super) fn collapse_request_only_inputs(
             schemas.insert(component.clone(), schema);
         }
     }
-    // A plain-data round-trip (cannot fail) through JSON text, like
-    // `export_app!`'s: the text reader is already instantiated for every
-    // OpenAPI type, a `from_value` one would compile a second copy.
-    let rename = |text: serde_json::Result<String>| {
-        text.and_then(|text| serde_json::from_str::<serde_json::Value>(&text))
-            .map(|mut value| {
-                crate::router_codegen::rewrite_schema_refs(&mut value, &renames);
-                value.to_string()
-            })
+    // A plain-data round-trip through a value tree (cannot fail): the document
+    // is serialised once, its `$ref`s rewritten, and read back as its typed form.
+    // No JSON text is built or parsed in between.
+    let rename = |value: serde_json::Result<serde_json::Value>| {
+        value.map(|mut value| {
+            crate::router_codegen::rewrite_schema_refs(&mut value, &renames);
+            value
+        })
     };
-    *schemas = rename(serde_json::to_string(&*schemas))
-        .and_then(|text| serde_json::from_str(&text))
+    *schemas = rename(serde_json::to_value(&*schemas))
+        .and_then(serde_json::from_value)
         .map_err(|error| {
             syn::Error::new(
                 proc_macro2::Span::call_site(),
                 format!("vespera: failed to rename request-only input components: {error}"),
             )
         })?;
-    *paths = rename(serde_json::to_string(&*paths))
-        .and_then(|text| serde_json::from_str(&text))
+    *paths = rename(serde_json::to_value(&*paths))
+        .and_then(serde_json::from_value)
         .map_err(|error| {
             syn::Error::new(
                 proc_macro2::Span::call_site(),
@@ -599,6 +598,18 @@ fn struct_default_file<'a>(
         .and_then(|path| file_cache.get(*path))
 }
 
+/// Whether a struct `definition` may name a `#[serde(default = "fn")]` function,
+/// the only default that reads the file AST (`process_default_functions_for`,
+/// Priority 2). Such a function is written `default = ..` (token text: the
+/// name, spaces, `=`); a bare `#[serde(default)]` is not. A definition that
+/// assigns `default` anywhere, a `#[schema(default = ..)]` included, is kept on
+/// the AST path: the check only has to be conservative.
+fn may_name_default_fn(definition: &str) -> bool {
+    definition
+        .match_indices("default")
+        .any(|(at, word)| definition[at + word.len()..].trim_start().starts_with('='))
+}
+
 /// The file part of a `source_identity` (`file::Ident@line:col`).
 fn identity_file(identity: &str) -> Option<&str> {
     let (base, _position) = identity.rsplit_once('@')?;
@@ -762,14 +773,12 @@ pub(super) fn parse_component_schemas(
         // simply forgoes Priority-2 extraction (other default sources still
         // apply) rather than risking an incorrect value.
         //
-        // Only a definition that spells `default` can name such a function.
+        // Only a definition that assigns `default` can name such a function.
         // Any other one reads nothing off the AST, so it builds on a worker
         // even when the collector kept its file's AST (a route file with a
         // handler behind a `#[cfg(..)]` the build cannot count on is read
         // whole, and every struct of it was built on this thread).
-        let file_ast = struct_meta
-            .definition
-            .contains("default")
+        let file_ast = may_name_default_fn(&struct_meta.definition)
             .then(|| struct_default_file(struct_meta, &file_lookup, struct_file_index))
             .flatten();
         match file_ast {
@@ -919,3 +928,6 @@ mod tests_literal_refs;
 
 #[cfg(test)]
 mod tests_identical_inputs;
+
+#[cfg(test)]
+mod tests_default_fn;
