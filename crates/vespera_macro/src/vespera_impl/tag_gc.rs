@@ -157,6 +157,10 @@ mod tests {
             format!(".vespera_gzip-{tag}-0123456789abcdef.bin.12-3.tmp"),
             format!(".vespera_spec-{tag}-0123456789abcdef.json.12-3.tmp"),
             format!(".openapi_pretty-{tag}.selected.12-3.tmp"),
+            // The exclusive temp name of today (`<pid>-<16 hex token>-<n>`), left by
+            // a build that died between the write and the rename.
+            format!(".routes-{tag}.cache.4242-0123456789abcdef-7.tmp"),
+            format!(".routes-{tag}.verdicts.4242-0123456789abcdef-8.tmp"),
         ]
     }
 

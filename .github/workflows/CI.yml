@@ -490,7 +490,10 @@ jobs:
   # Hit == miss for the compile-time caches (scripts/expand-diff.sh): the two
   # example crates expanded cold, warm, after every mtime was reset and after
   # touching source files must give the same tokens and the same openapi.json.
-  # Not a release gate (it is not in the release job's `needs`).
+  # The script plants a stale route cache as its negative control and fails
+  # when that goes unnoticed, so a green run is a comparison that can fail.
+  # A release gate: it builds two crates and compares files, with no timing
+  # and no network beyond the dependency fetch every job makes.
   cache-differential:
     name: Cache differential (hit == miss)
     runs-on: ubuntu-latest
@@ -649,9 +652,10 @@ jobs:
     runs-on: ubuntu-latest
     # Every gate must pass before a release: a release must never ship with
     # unformatted/lint-failing code, a broken MSRV, a disallowed dependency,
-    # a platform-specific test failure, or a broken JNI dispatch path on any
+    # a platform-specific test failure, a compile-time cache whose hit differs
+    # from its miss, or a broken JNI dispatch path on any
     # supported OS.
-    needs: [lint, msrv, deny, sbom, test, test-os, jni-e2e, miri, loom, features]
+    needs: [lint, msrv, deny, sbom, test, test-os, cache-differential, jni-e2e, miri, loom, features]
     permissions:
       # Actions > General > Workflow permissions for creating pull request:
       # push the version branch + create GitHub releases / tags (and attach

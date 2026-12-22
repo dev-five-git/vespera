@@ -461,3 +461,85 @@ fn the_key_covers_the_types_sharing_a_rust_name() {
     );
     assert_ne!(key(&two), key(&one));
 }
+
+/// A `vespera!` expanded before its route modules documents their handlers
+/// from the files, expanding a return-type alias through its definition
+/// outside the route folder: that definition is part of the hash. Once
+/// `#[route]` stored the file's handlers, their stored (expanded) signatures
+/// are keyed with the storage instead, and nothing is asked here.
+#[test]
+fn the_alias_of_an_unstored_handler_is_part_of_the_hash() {
+    let krate = new_crate();
+    let src = krate.folder.parent().unwrap();
+    let error = src.join("error.rs");
+    fs::write(src.join("lib.rs"), "pub mod error;\npub mod routes;\n").unwrap();
+    fs::write(&error, "pub type ApiResult<T> = Result<Json<T>, String>;\n").unwrap();
+    fs::write(
+        &krate.users,
+        "use crate::error::ApiResult;\n#[vespera::route(get)]\n\
+         pub async fn list() -> ApiResult<u32> { todo!() }\n",
+    )
+    .unwrap();
+    let _manifest =
+        crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", src.parent().unwrap());
+    let scanned = [(krate.users.clone(), 0)];
+    let verdicts = |routes: &[StoredRouteInfo]| {
+        let env = crate::env_access::test_env::snapshot();
+        std::thread::scope(|scope| {
+            let run = || {
+                crate::env_access::test_env::install(env);
+                bump_epoch();
+                let storage = HashMap::new();
+                storage_verdicts(&krate.record, &storage, routes, &krate.folder, &scanned)
+            };
+            scope.spawn(run).join().unwrap()
+        })
+    };
+
+    let unstored = verdicts(&[]);
+    assert!(
+        !krate.record.exists(),
+        "an alias lookup compares by value: nothing is recorded"
+    );
+    let stored = verdicts(&krate.routes);
+    assert_eq!(verdicts(&[]), unstored, "unchanged: the same hash");
+    fs::write(
+        &error,
+        "pub type ApiResult<T> = Result<Json<Vec<T>>, String>;\n",
+    )
+    .unwrap();
+    assert_ne!(verdicts(&[]), unstored, "the alias names another type");
+    assert_eq!(verdicts(&krate.routes), stored, "stored: keyed elsewhere");
+
+    // A route module behind a `cfg` this build cannot count on is unstored in
+    // every build and documented in none: with the handler-less `mod.rs` and
+    // an unreadable file it asks for nothing, so the hash is recorded.
+    let admin = krate.folder.join("admin.rs");
+    fs::write(&admin, fs::read_to_string(&krate.users).unwrap()).unwrap();
+    fs::write(
+        krate.folder.join("mod.rs"),
+        "pub mod users;\n#[cfg(feature = \"admin\")]\npub mod admin;\n",
+    )
+    .unwrap();
+    let files = ["users.rs", "admin.rs", "mod.rs", "gone.rs"];
+    let scanned: Vec<(PathBuf, u64)> = files.map(|file| (krate.folder.join(file), 0)).into();
+    let gated = {
+        let env = crate::env_access::test_env::snapshot();
+        let run = || {
+            crate::env_access::test_env::install(env);
+            bump_epoch();
+            let storage = HashMap::new();
+            storage_verdicts(
+                &krate.record,
+                &storage,
+                &krate.routes,
+                &krate.folder,
+                &scanned,
+            )
+        };
+        std::thread::scope(|scope| scope.spawn(run).join().unwrap())
+    };
+    assert!(krate.record.exists(), "recorded");
+    krate.plant("value", 42.into());
+    assert_ne!(gated, 42);
+}

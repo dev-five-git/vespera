@@ -18,7 +18,9 @@ const FILES: &[(&str, &str)] = &[
     (
         "src/lib.rs",
         "pub mod a;\npub mod b;\npub mod uses_a;\npub mod uses_b;\npub mod none;\n\
-         pub mod rooted;\npub mod routes;\npub struct Item;\n",
+         pub mod rooted;\npub mod routes;\npub struct Item;\n\
+         pub mod reexport;\npub mod uses_reexport;\npub mod parent;\npub mod local;\n\
+         pub mod cycle_a;\npub mod cycle_b;\npub mod uses_cycle;\npub mod uses_external;\n",
     ),
     (
         "src/a.rs",
@@ -32,6 +34,18 @@ const FILES: &[(&str, &str)] = &[
     ("src/uses_b.rs", "use crate::b::{Item, Page};\n"),
     ("src/none.rs", "\n"),
     ("src/rooted.rs", "use crate::Item;\n"),
+    ("src/reexport.rs", "pub use crate::b::{Item, Page};\n"),
+    (
+        "src/uses_reexport.rs",
+        "use crate::reexport::Page;\nuse crate::b as m;\nuse crate::reexport as r;\n",
+    ),
+    ("src/parent.rs", "use crate::b::Page;\npub mod child;\n"),
+    ("src/parent/child.rs", "use super::Page;\n"),
+    ("src/local.rs", "pub struct Page;\n"),
+    ("src/cycle_a.rs", "pub use crate::cycle_b::Page;\n"),
+    ("src/cycle_b.rs", "pub use crate::cycle_a::Page;\n"),
+    ("src/uses_cycle.rs", "use crate::cycle_a::Page;\n"),
+    ("src/uses_external.rs", "use external::Page;\n"),
     ("src/routes/mod.rs", "pub mod one;\npub mod two;\n"),
     (
         "src/routes/one.rs",
@@ -160,6 +174,30 @@ fn shared_idents_are_the_ones_two_modules_declare() {
 #[case::not_named("crate::uses_b", "Vec<u8>", None)]
 #[case::named_only_in_a_longer_ident("crate::uses_b", "PageSize", None)]
 #[case::not_a_type("crate::uses_b", "Page<", None)]
+#[case::re_export("crate::uses_reexport", "Page<u8>", Some("crate :: b :: Page < u8 >"))]
+#[case::import_of_the_parent_module(
+    "crate::parent::child",
+    "Page<u8>",
+    Some("crate :: b :: Page < u8 >")
+)]
+#[case::super_path(
+    "crate::parent::child",
+    "super::Page<u8>",
+    Some("crate :: b :: Page < u8 >")
+)]
+#[case::self_path("crate::uses_b", "self::Item", Some("crate :: b :: Item"))]
+#[case::renamed_module("crate::uses_reexport", "m::Item", Some("crate :: b :: Item"))]
+#[case::renamed_re_exporting_module(
+    "crate::uses_reexport",
+    "Vec<r::Page<u8>>",
+    Some("Vec < crate :: b :: Page < u8 > >")
+)]
+#[case::path_of_a_re_export("crate::none", "crate::reexport::Item", Some("crate :: b :: Item"))]
+#[case::path_of_a_crate_root_declaration("crate::none", "crate::Item", Some("RootItem"))]
+#[case::uses_naming_each_other("crate::uses_cycle", "Page<u8>", None)]
+#[case::an_undocumented_local_type("crate::local", "Page", None)]
+#[case::an_external_item("crate::uses_external", "Page", None)]
+#[case::arguments_before_the_last_segment("crate::uses_b", "Wrapper<u8>::Page", None)]
 fn bare_shared_idents_are_named_through_the_module_scope(
     #[case] module_path: &str,
     #[case] ty: &str,
@@ -311,7 +349,7 @@ fn key_material_follows_the_import() {
         crate::schema_macro::file_cache::bump_epoch();
         let all: Vec<&StructMetadata> = structs.iter().collect();
         let routes = [route.as_path()];
-        crate::openapi_generator::shared_ident_key(&all, resolved.then_some(&routes[..]))
+        crate::openapi_generator::shared_ident_key(&all, resolved.then_some((&routes[..], &[])))
     };
     let stored = material(false);
     let resolved = material(true);
@@ -351,7 +389,7 @@ fn key_material_follows_the_import() {
 
     let one = [&structs[0]];
     assert_eq!(
-        crate::openapi_generator::shared_ident_key(&one, Some(&[route.as_path()])),
+        crate::openapi_generator::shared_ident_key(&one, Some((&[route.as_path()], &[]))),
         Vec::<String>::new()
     );
 }
@@ -439,5 +477,85 @@ fn the_document_follows_each_use_sites_imports() {
     assert_eq!(
         json["components"]["schemas"]["Holder"]["properties"]["item"]["$ref"],
         "#/components/schemas/RowItem"
+    );
+}
+
+/// A stored signature naming a shared ident by a path, and its `responses`
+/// types, are part of the resolved key material as the handler's module
+/// resolves them: the re-export the path passes through decides.
+#[test]
+fn stored_signatures_are_keyed_as_their_module_resolves_them() {
+    let krate = krate();
+    let structs = krate.structs(Vec::new());
+    let all: Vec<&StructMetadata> = structs.iter().collect();
+    let file = |name: &str| krate.temp.path().join(format!("src/{name}.rs"));
+    let stored = |name: &str, file_path: Option<&str>, sig: &str, responses: &[&str]| {
+        let responses: Vec<(u16, String)> = responses
+            .iter()
+            .map(|ty| (404, (*ty).to_string()))
+            .collect();
+        StoredRouteInfo {
+            fn_name: name.to_string(),
+            file_path: file_path.map(|name| file(name).display().to_string()),
+            fn_sig_str: sig.to_string(),
+            typed_responses: (!responses.is_empty()).then_some(responses),
+            ..Default::default()
+        }
+    };
+    let routes = [
+        stored(
+            "by_path",
+            Some("uses_reexport"),
+            "async fn by_path () -> Json < r :: Page < u8 > >",
+            &["m :: Item", "u8"],
+        ),
+        stored(
+            "no_file",
+            None,
+            "async fn no_file () -> Json < Page < u8 > >",
+            &[],
+        ),
+        stored(
+            "unnamed",
+            Some("uses_b"),
+            "async fn unnamed () -> u8",
+            &["u8"],
+        ),
+        stored(
+            "unparsable",
+            Some("uses_b"),
+            "async fn unparsable ( -> Page",
+            &["Item"],
+        ),
+    ];
+    let material = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        let files = [file("uses_reexport")];
+        let files = [files[0].as_path()];
+        crate::openapi_generator::shared_ident_key(&all, Some((&files[..], &routes[..])))
+    };
+    let of = |material: &[String], name: &str| -> Vec<String> {
+        let resolved = |item: &String| {
+            let mut parts = item.split('\u{0}');
+            (parts.nth(1) == Some(name)).then(|| parts.next().unwrap_or_default().to_string())
+        };
+        material.iter().filter_map(resolved).collect()
+    };
+    let first = material();
+    assert_eq!(
+        of(&first, "by_path"),
+        [
+            "async fn by_path () -> Json < crate :: b :: Page < u8 > >",
+            "crate :: b :: Item"
+        ]
+    );
+    assert_eq!(of(&first, "unparsable"), ["crate :: b :: Item"]);
+    assert!(of(&first, "no_file").is_empty() && of(&first, "unnamed").is_empty());
+
+    // The re-export the path goes through names the other declaration.
+    fs::write(file("reexport"), "pub use crate::a::{Item, Page};\n").unwrap();
+    assert_eq!(
+        of(&material(), "by_path")[0],
+        "async fn by_path () -> Json < crate :: a :: Page < u8 > >"
     );
 }

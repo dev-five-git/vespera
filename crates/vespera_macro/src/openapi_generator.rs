@@ -124,14 +124,15 @@ pub fn generate_openapi_doc_with_metadata(
 /// stored text of the definitions naming one. With them, how the names
 /// resolve: each definition as its own file's imports resolve it, and each
 /// name as the module of each route file resolves it (a handler signature is
-/// resolved there), read through the file cache, so a tracked computation
+/// resolved there) and as each stored signature of `routes` names it, read
+/// through the file cache, so a tracked computation
 /// records the files that decide. Empty for a crate in which no two
 /// documented types share a Rust name.
 pub fn shared_ident_key(
     structs: &[&crate::metadata::StructMetadata],
-    route_files: Option<&[&std::path::Path]>,
+    route_files: Option<(&[&std::path::Path], &[crate::route_impl::StoredRouteInfo])>,
 ) -> Vec<String> {
-    use component_schemas::shared_idents::{SharedIdents, resolutions_in};
+    use component_schemas::shared_idents::{SharedIdents, resolutions_in, stored_resolutions};
     let shared = SharedIdents::of(structs.iter().copied());
     // The usual crate: nothing is shared, and nothing else is asked (this
     // runs on every expansion, a cache hit included).
@@ -140,12 +141,14 @@ pub fn shared_ident_key(
     }
     let mut key = shared.key_material(structs.iter().copied(), route_files.is_some());
     let layout = route_files.and_then(|_| crate::schema_macro::crate_layout::crate_layout());
-    if let (Some(files), Some(layout)) = (route_files, layout) {
+    if let (Some((files, routes)), Some(layout)) = (route_files, layout) {
         let modules: Vec<Vec<String>> = files
             .iter()
             .map(|file| layout.module_path_of(file))
             .collect();
         key.extend(resolutions_in(&shared, &modules));
+        let module_of = |file: &std::path::Path| layout.module_path_of(file);
+        key.extend(stored_resolutions(&shared, routes, module_of));
     }
     key
 }

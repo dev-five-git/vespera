@@ -498,7 +498,8 @@ bun run changepacks                   # @changepacks/cli version bumps
 
 # --- Cache differential (hit == miss) ---
 # Cold, warm, mtime-reset and touched-file expansions of a crate must give the
-# same tokens and the same openapi.json (`--each` touches every source file).
+# same tokens and the same openapi.json (`--each` touches every source file);
+# a planted stale route cache must be detected (the negative control).
 scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
 scripts/expand-diff.sh target/stress-app/r500   # after gen-stress-app.ps1 -Routes 500
 
@@ -634,7 +635,8 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 
 # Other CI gates (.github/workflows/CI.yml). The main-only changepacks release
 # job, the only job that receives publish secrets, waits for exactly its `needs:`
-# list: lint, msrv, deny, sbom, test, test-os, jni-e2e, miri, loom, features.
+# list: lint, msrv, deny, sbom, test, test-os, cache-differential, jni-e2e, miri,
+# loom, features.
 # The gates below that are not in that list are not release gates (see each
 # entry: semver is PR-only; minimal-versions, fuzz-build and native-image are
 # not gates; rust-branch-coverage is observational):
@@ -654,9 +656,13 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 #            hash-pinned cargo-cyclonedx; both Java libs via org.cyclonedx.bom
 #            `cyclonedxDirectBom`), uploaded as the `sbom` workflow artifact
 #   test-os  cargo test --workspace on windows-latest + macos-latest
-#   cache-differential (not a release gate) scripts/expand-diff.sh over the two
+#   cache-differential scripts/expand-diff.sh over the two
 #            example crates: cold, warm, mtime-reset and touched-file expansions
-#            must give the same tokens and the same openapi.json (hit == miss)
+#            must give the same tokens and the same openapi.json (hit == miss),
+#            and a planted stale route cache must NOT (its negative control: a
+#            comparison that cannot fail proves nothing). A release gate since
+#            the control exists: it builds two crates and compares files, no
+#            timing and no network beyond the dependency fetch every job makes
 #   semver   (PRs only, not a release gate) cargo-semver-checks per published
 #            crate; release type is read from .changepacks/changepack_log_*.json,
 #            so an intentional break must be declared as a Minor (0.x) / Major bump

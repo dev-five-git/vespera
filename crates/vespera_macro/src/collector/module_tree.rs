@@ -320,7 +320,12 @@ fn chains_from_root(
         .iter()
         .find(|root| crate::schema_macro::file_cache::is_file(root));
     if let Some(root) = root {
-        walk.declarer(&fold_dots(root), &fold_dots(&layout.module_dir));
+        // A custom target root (`[lib] path = ".."`) is the compiler's own
+        // argument, which cargo gives relative to the directory it runs rustc
+        // in. The folder is absolute, so the files of the walk must be too.
+        let cwd = crate::schema_macro::file_cache::current_dir();
+        let absolute = |path: &Path| fold_dots(&cwd.join(path));
+        walk.declarer(&absolute(root), &absolute(&layout.module_dir));
     }
     walk.by_segments
 }

@@ -75,9 +75,17 @@ pub fn take_stopped() -> BTreeSet<String> {
     STOPPED.with(RefCell::take)
 }
 
-/// Add the stops of another thread (a parallel worker's [`take_stopped`]).
+/// Add the stops of another thread (a parallel worker's [`take_stopped`]),
+/// within the same bound: sixteen workers each at their cap are still one
+/// warning naming `MAX_STOPPED` types.
 pub fn merge_stopped(stopped: BTreeSet<String>) {
-    STOPPED.with(|own| own.borrow_mut().extend(stopped));
+    STOPPED.with(|own| {
+        let mut own = own.borrow_mut();
+        own.extend(stopped);
+        while own.len() > MAX_STOPPED {
+            own.pop_last();
+        }
+    });
 }
 
 /// Runs `body` as the resolution of one stored definition inside the current
@@ -167,6 +175,15 @@ mod tests {
 
         merge_stopped(BTreeSet::from(["FromWorker".to_string()]));
         assert_eq!(take_stopped(), BTreeSet::from(["FromWorker".to_string()]));
+
+        let worker = |prefix: &str| -> BTreeSet<String> {
+            (0..MAX_STOPPED)
+                .map(|index| format!("{prefix}{index:02}"))
+                .collect()
+        };
+        merge_stopped(worker("A"));
+        merge_stopped(worker("B"));
+        assert_eq!(take_stopped(), worker("A"), "merged within the cap");
     }
 
     /// Past the depth the fallback answers; a panic inside a level restores
