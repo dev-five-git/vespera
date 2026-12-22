@@ -134,6 +134,65 @@ class ClientStreamedResponseTest {
         assertEquals(4, out.size(), "a refused write stores nothing");
     }
 
+    /**
+     * A body past the flat array's size is kept in chunks: the bytes come back in
+     * the order written, across the chunk boundaries, with the array of exactly the
+     * body's size; a write after the body was read (the array made flat) keeps
+     * counting correctly.
+     */
+    @Test
+    void aChunkedBodyIsTheBytesWrittenInOrder() throws Exception {
+        byte[] expected = new byte[3 * ClientStreamedBody.ExposedOutput.FLAT_BYTES + 777];
+        new java.util.Random(7).nextBytes(expected);
+        ClientStreamedBody.ExposedOutput out = new ClientStreamedBody.ExposedOutput(0);
+        int[] sizes = {1, 8191, 65_536, ClientStreamedBody.ExposedOutput.FLAT_BYTES, 300_000};
+        int off = 0;
+        for (int i = 0; off < expected.length; i++) {
+            int n = Math.min(sizes[i % sizes.length], expected.length - off);
+            out.write(expected, off, n);
+            off += n;
+        }
+        assertEquals(expected.length, out.size());
+        assertArrayEquals(expected, out.toByteArray());
+        assertEquals(expected.length, out.array().length, "the body's exact size, not a doubled array");
+        out.write(7);
+        assertEquals(expected.length + 1, out.size());
+        byte[] withSeven = out.toByteArray();
+        assertEquals(7, withSeven[expected.length]);
+        assertArrayEquals(expected, java.util.Arrays.copyOf(withSeven, expected.length));
+    }
+
+    /**
+     * Collecting a large body allocates about twice its size (the chunks, then the
+     * one exact array), not the three times of a doubling array plus its trim.
+     */
+    @Test
+    void collectingALargeBodyAllocatesAboutTwiceItsSize() throws Exception {
+        java.lang.management.ThreadMXBean base = java.lang.management.ManagementFactory.getThreadMXBean();
+        org.junit.jupiter.api.Assumptions.assumeTrue(base instanceof com.sun.management.ThreadMXBean,
+                "no com.sun.management.ThreadMXBean");
+        com.sun.management.ThreadMXBean tmx = (com.sun.management.ThreadMXBean) base;
+        org.junit.jupiter.api.Assumptions.assumeTrue(tmx.isThreadAllocatedMemorySupported(),
+                "thread allocation not supported");
+        if (!tmx.isThreadAllocatedMemoryEnabled()) {
+            tmx.setThreadAllocatedMemoryEnabled(true);
+        }
+        final int size = 12 << 20;
+        byte[] chunk = new byte[8192];
+        long best = Long.MAX_VALUE;
+        for (int round = 0; round < 3; round++) {
+            long thread = Thread.currentThread().getId();
+            long before = tmx.getThreadAllocatedBytes(thread);
+            ClientStreamedBody.ExposedOutput out = new ClientStreamedBody.ExposedOutput(0);
+            for (int written = 0; written < size; written += chunk.length) {
+                out.write(chunk, 0, chunk.length);
+            }
+            assertEquals(size, out.array().length);
+            best = Math.min(best, tmx.getThreadAllocatedBytes(thread) - before);
+        }
+        assertTrue(best < 5L * size / 2, "allocated " + best + " bytes for a " + size + "-byte body");
+    }
+
     /** Answered up front (401 / 404): the handler never read the body. */
     @Test
     void aStreamTheHandlerNeverReadStaysOpenAndSendable() throws Exception {

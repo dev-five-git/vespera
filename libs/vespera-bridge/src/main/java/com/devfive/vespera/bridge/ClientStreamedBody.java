@@ -1,9 +1,11 @@
 package com.devfive.vespera.bridge;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 /** The stream wrappers of a {@link VesperaRequest} sent with an {@link InputStream} body. */
 final class ClientStreamedBody {
@@ -83,15 +85,39 @@ final class ClientStreamedBody {
         }
     }
 
-    /** A {@link ByteArrayOutputStream} whose bytes become the body view without a copy. */
-    static final class ExposedOutput extends ByteArrayOutputStream {
+    /**
+     * The body of a streamed response, collected in memory. Up to
+     * {@link #FLAT_BYTES} it grows as one array (doubling, like a
+     * {@link ByteArrayOutputStream}); beyond that it is kept in
+     * {@link #FLAT_BYTES}-sized chunks, and {@link #array()} copies them into one
+     * array of the body's exact size. Doubling a large body held two arrays at
+     * once and then copied it again to trim the spare capacity: a 12 MiB response
+     * allocated about 46 MiB, the chunks about 25 MiB.
+     */
+    static final class ExposedOutput extends OutputStream {
         /** Unused capacity a finished response may keep; beyond it the body is copied to its exact size. */
         static final int MAX_RETAINED_WASTE = 64 * 1024;
+
+        /** Body bytes held in one growing array before the body switches to chunks. */
+        static final int FLAT_BYTES = 1 << 20;
+
+        /** The largest array a body can take ({@link ByteArrayOutputStream}'s bound). */
+        private static final long MAX_BODY = Integer.MAX_VALUE - 8L;
+
+        private static final byte[] NONE = {};
 
         /** Most body bytes this response may collect; {@code 0} = unlimited. */
         private final long limit;
         /** Set once a write was refused because of {@link #limit}. */
         boolean overflowed;
+        /** The flat body, or the chunk being filled. Empty until the first byte: a bodyless response allocates nothing. */
+        private byte[] buf = NONE;
+        /** Bytes used in {@link #buf}. */
+        private int count;
+        /** The full chunks before {@link #buf}; {@code null} while the body is flat. */
+        private List<byte[]> chunks;
+        /** Bytes in {@link #chunks} (their lengths: {@link #FLAT_BYTES}, or the flat array {@link #array()} made). */
+        private long chunkedBytes;
 
         ExposedOutput() {
             this(0);
@@ -104,31 +130,66 @@ final class ClientStreamedBody {
          *              response would be collected until the heap is exhausted
          */
         ExposedOutput(long limit) {
-            // Empty until the first chunk: a bodyless response allocates nothing.
-            super(0);
             this.limit = limit;
         }
 
+        /** Body bytes written so far. */
+        int size() {
+            return (int) (chunks == null ? count : chunkedBytes + count);
+        }
+
         private void admit(int more) {
-            if (limit > 0 && (long) count + more > limit) {
+            long size = size();
+            if (limit > 0 && size + more > limit) {
                 overflowed = true;
                 // Reaches the native sink as a failed write: it stops pulling
                 // the response body and the dispatch ends.
                 throw new java.io.UncheckedIOException(new IOException(
                         "response body exceeds the buffered-response cap of " + limit + " bytes"));
             }
+            if (size + more > MAX_BODY) {
+                throw new OutOfMemoryError("Required array size too large");
+            }
+        }
+
+        /** {@link #buf} is full: grow the flat array, or move on to a new chunk. */
+        private void makeRoom() {
+            if (chunks == null && buf.length < FLAT_BYTES) {
+                buf = java.util.Arrays.copyOf(buf, (int) Math.min(FLAT_BYTES, Math.max(8192L, 2L * buf.length)));
+                return;
+            }
+            if (chunks == null) {
+                chunks = new ArrayList<>();
+            }
+            chunks.add(buf);
+            chunkedBytes += count;
+            buf = new byte[FLAT_BYTES];
+            count = 0;
         }
 
         @Override
         public synchronized void write(int b) {
             admit(1);
-            super.write(b);
+            if (count == buf.length) {
+                makeRoom();
+            }
+            buf[count++] = (byte) b;
         }
 
         @Override
         public synchronized void write(byte[] b, int off, int len) {
+            java.util.Objects.checkFromIndexSize(off, len, b.length);
             admit(len);
-            super.write(b, off, len);
+            while (len > 0) {
+                if (count == buf.length) {
+                    makeRoom();
+                }
+                int n = Math.min(len, buf.length - count);
+                System.arraycopy(b, off, buf, count, n);
+                count += n;
+                off += n;
+                len -= n;
+            }
         }
 
         long limit() {
@@ -136,23 +197,47 @@ final class ClientStreamedBody {
         }
 
         /**
-         * Shrink the array to the body when more than {@link #MAX_RETAINED_WASTE}
+         * Shrink the flat array to the body when more than {@link #MAX_RETAINED_WASTE}
          * bytes of it are unused (one body-sized copy, so a long-lived response
-         * never pins up to twice its body).
+         * never pins up to twice its body). A chunked body is exact in {@link #array()}.
          */
         void trimIfWasteful() {
-            if (buf.length - count > MAX_RETAINED_WASTE) {
+            if (chunks == null && buf.length - count > MAX_RETAINED_WASTE) {
                 buf = java.util.Arrays.copyOf(buf, count);
             }
         }
 
-        ByteBuffer view() {
-            return ByteBuffer.wrap(buf, 0, count).slice().asReadOnlyBuffer();
+        /**
+         * The array the body is in: its first {@link #size()} bytes are the body.
+         * Not a copy while the body is flat; a chunked body is copied once into one
+         * array of its exact size (then flat, so repeated calls cost nothing).
+         */
+        byte[] array() {
+            List<byte[]> full = chunks;
+            if (full != null) {
+                byte[] all = new byte[size()];
+                int p = 0;
+                for (byte[] chunk : full) {
+                    System.arraycopy(chunk, 0, all, p, chunk.length);
+                    p += chunk.length;
+                }
+                System.arraycopy(buf, 0, all, p, count);
+                buf = all;
+                count = all.length;
+                chunks = null;
+                chunkedBytes = 0;
+            }
+            return buf;
         }
 
-        /** The array {@link #view()} reads (its first {@code size()} bytes); not a copy. */
-        byte[] array() {
-            return buf;
+        /** The body as a read-only view of {@link #array()}. */
+        ByteBuffer view() {
+            return ByteBuffer.wrap(array(), 0, size()).slice().asReadOnlyBuffer();
+        }
+
+        /** A copy of the body (diagnostics and tests). */
+        byte[] toByteArray() {
+            return java.util.Arrays.copyOf(array(), size());
         }
     }
 }

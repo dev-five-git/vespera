@@ -50,7 +50,7 @@ final class ReactiveAccept {
 
     /** {@link #STREAMING} / {@link #MAY_STREAM} flags of the request's {@code Accept} lines. */
     static int classify(HttpHeaders headers) {
-        List<String> lines = ReactiveHeaderLines.get(headers, HttpHeaders.ACCEPT);
+        List<String> lines = ReactiveHeaderLines.get(headers, "accept");
         int n = lines.size();
         if (n == 0) {
             return MAY_STREAM; // no Accept: mayAcceptStreaming(null)
