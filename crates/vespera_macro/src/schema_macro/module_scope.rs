@@ -348,6 +348,11 @@ pub struct ModuleScope {
     value_read_scopes: HashMap<String, Option<Vec<String>>>,
     /// The module's `type` aliases with a path target (`aliases.rs`).
     type_aliases: HashMap<String, AliasTarget>,
+    /// The variant names of each enum the module defines (a glob import of
+    /// the enum names them; `garde_paths` reads them from this cached scope).
+    enum_variants: HashMap<String, Vec<String>>,
+    /// The constants the module defines (a `fn` of the same name is not one).
+    consts: HashSet<String>,
 }
 
 impl ModuleScope {
@@ -364,6 +369,17 @@ impl ModuleScope {
                 continue;
             };
             let name = ident_name(ident);
+            if matches!(item, syn::Item::Const(_)) {
+                scope.consts.insert(name.clone());
+            }
+            if let syn::Item::Enum(item_enum) = item {
+                let variants = item_enum
+                    .variants
+                    .iter()
+                    .map(|variant| ident_name(&variant.ident))
+                    .collect();
+                scope.enum_variants.insert(name.clone(), variants);
+            }
             // A `fn` / `const` / `static` lives in the value namespace, apart
             // from the types and modules a path segment names: its visibility
             // must not overwrite a same-named `mod` / type entry (R69-SM3-L1).
@@ -511,6 +527,18 @@ impl ModuleScope {
                 .chain([name.to_string()])
                 .collect()
         })
+    }
+
+    /// Whether the module defines a constant named `name` (any case).
+    pub fn defines_const(&self, name: &str) -> bool {
+        self.consts.contains(name)
+    }
+
+    /// Whether the module defines the enum `enum_name` with a variant `variant`.
+    pub fn has_variant(&self, enum_name: &str, variant: &str) -> bool {
+        self.enum_variants
+            .get(enum_name)
+            .is_some_and(|variants| variants.iter().any(|name| name == variant))
     }
 
     /// Whether the module glob-imports a `sea_orm` prelude (`DateTime`,
