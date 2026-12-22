@@ -77,7 +77,7 @@ pub fn take_stopped() -> BTreeSet<String> {
 
 /// Add the stops of another thread (a parallel worker's [`take_stopped`]),
 /// within the same bound: sixteen workers each at their cap are still one
-/// warning naming [`MAX_STOPPED`] types.
+/// warning naming `MAX_STOPPED` types.
 pub fn merge_stopped(stopped: BTreeSet<String>) {
     STOPPED.with(|own| {
         let mut own = own.borrow_mut();

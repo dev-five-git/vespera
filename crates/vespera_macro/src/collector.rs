@@ -712,7 +712,7 @@ fn unloadable_route_file(file: &Path) -> String {
 /// scan `files`) itself: it cannot be read, declares no `#[route]` fn, or its
 /// declaration chain or inner attributes carry a `#[cfg(..)]` the build
 /// cannot count on (its routes are mounted under that gate and never
-/// documented, see [`production_gated_route_file`]).
+/// documented, see `production_gated_route_file`).
 pub fn undocumented_route_file(folder_path: &Path, files: &[&Path], file: &Path) -> bool {
     let Some(facts) = file_facts::of(file).filter(|facts| !facts.route_fns.is_empty()) else {
         return true;
