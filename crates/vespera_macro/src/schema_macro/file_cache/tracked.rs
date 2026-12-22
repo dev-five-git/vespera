@@ -109,6 +109,21 @@ impl Dep {
             Self::Canonical(path, _) => (4, path, 0, None),
         }
     }
+
+    /// This input as plain data; `None` for a group or a cut-off.
+    fn plain(&self) -> Option<PlainDep> {
+        match self {
+            Self::File(path, fingerprint, _) => {
+                Some(PlainDep::File(path.to_path_buf(), *fingerprint))
+            }
+            Self::Dir(path, fingerprint) => Some(PlainDep::Dir(path.to_path_buf(), *fingerprint)),
+            Self::Canonical(path, canonical) => Some(PlainDep::Canonical(
+                path.to_path_buf(),
+                canonical.as_deref().map(Path::to_path_buf),
+            )),
+            Self::Group(_) | Self::Cutoff(_) => None,
+        }
+    }
 }
 
 /// The inputs of one [`tracked`] computation, sorted without duplicates;
@@ -137,20 +152,24 @@ impl Deps {
     /// is not part of the plain form (its fingerprint is): a holder of the plain
     /// form must judge that file itself ([`Self::plain_shareable`] does).
     pub fn plain(&self) -> Option<Vec<PlainDep>> {
+        self.0.iter().map(Dep::plain).collect()
+    }
+
+    /// [`Self::plain`] for a record a later process checks: a cut-off, which
+    /// only this thread can compare, is recorded as the file its value was
+    /// derived from (with the fingerprint that file has in this epoch, the one
+    /// the value was read under). The file reading the same implies the value
+    /// is the same, so the record is only invalidated more often than the
+    /// cut-off would be, never less. `None` when an input is a group.
+    pub fn plain_by_file(&self) -> Option<Vec<PlainDep>> {
         self.0
             .iter()
             .map(|dep| match dep {
-                Dep::File(path, fingerprint, _) => {
-                    Some(PlainDep::File(path.to_path_buf(), *fingerprint))
-                }
-                Dep::Dir(path, fingerprint) => {
-                    Some(PlainDep::Dir(path.to_path_buf(), *fingerprint))
-                }
-                Dep::Canonical(path, canonical) => Some(PlainDep::Canonical(
-                    path.to_path_buf(),
-                    canonical.as_deref().map(Path::to_path_buf),
+                Dep::Cutoff(cutoff) => Some(PlainDep::File(
+                    cutoff.path.to_path_buf(),
+                    untracked(|| super::get_file_fingerprint(&cutoff.path)),
                 )),
-                Dep::Group(_) | Dep::Cutoff(_) => None,
+                other => other.plain(),
             })
             .collect()
     }

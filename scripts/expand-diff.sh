@@ -37,7 +37,15 @@
 #   scripts/expand-diff.sh target/stress-app/r500
 #
 # `-Zunpretty=expanded` needs `RUSTC_BOOTSTRAP=1` on a stable toolchain (set
-# below); nothing is installed and no source file's content is changed.
+# below); nothing is installed and no source file's content is changed (their
+# modification times are). The planted cache of step 3 is removed however the
+# script ends (a failed expansion, Ctrl-C): a build that found it would mount
+# the control's route paths.
+#
+# Needs bash 4+ and GNU `touch` / `sed` (Linux, WSL, Git Bash on Windows). The
+# tools macOS ships (bash 3.2, BSD `touch` / `sed`) are refused before anything
+# is touched: install `bash`, `coreutils` and `gnu-sed` and put them first in
+# `PATH`.
 set -euo pipefail
 
 each=0
@@ -47,7 +55,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --each) each=1 ;;
     --sample) shift; sample="$1" ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) crates+=("$1") ;;
   esac
   shift
@@ -56,11 +64,35 @@ if [ ${#crates[@]} -eq 0 ]; then
   echo "usage: $0 [--each] [--sample N] <crate dir>..." >&2
   exit 2
 fi
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || ! touch -d '-3 minutes' --version > /dev/null 2>&1 \
+    || ! sed --version > /dev/null 2>&1; then
+  echo "expand-diff: needs bash 4+ and GNU touch / sed (see the header of $0)" >&2
+  exit 2
+fi
 
 export RUSTC_BOOTSTRAP=1
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 failures=0
+# Where a stale route cache is planted right now (the cache directory and the
+# package whose files it is), empty otherwise.
+planted_dir=""
+planted_package=""
+
+# Drop the crate's cache files of a planted control: the next build is a cold
+# one instead of a hit on the planted metadata.
+drop_planted() {
+  if [ -n "$planted_dir" ]; then
+    find "$planted_dir" -maxdepth 1 -type f -name "*-${planted_package}*" -delete 2> /dev/null || true
+    planted_dir=""
+  fi
+}
+
+cleanup() {
+  drop_planted
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 # The value of a top-level `key` of `cargo metadata`'s JSON (a path: `\\` is a
 # JSON-escaped backslash).
@@ -95,6 +127,9 @@ differs() {
 # plant a stale route cache, expect a difference, then drop the planted files.
 negative_control() {
   local dir="$1" vespera_dir="$2" package="$3" out="$4" planted=0 cache
+  # From here on the exit trap removes what is planted.
+  planted_dir="$vespera_dir"
+  planted_package="$package"
   while IFS= read -r cache; do
     # Line 2 of a route cache is the cached route metadata (line 1: the header
     # that decides freshness, which stays as it is).
@@ -106,6 +141,7 @@ negative_control() {
   if [ "$planted" -eq 0 ]; then
     echo "expand-diff: $dir: negative control: no route cache with a route under $vespera_dir" >&2
     failures=$((failures + 1))
+    planted_dir=""
     return
   fi
   expand "$dir" "$out/control.rs"
@@ -117,7 +153,7 @@ negative_control() {
     failures=$((failures + 1))
   fi
   # Back to the caches of a cold run for the steps below.
-  find "$vespera_dir" -maxdepth 1 -type f -name "*-${package}*" -delete
+  drop_planted
   expand "$dir" "$out/restored.rs"
   snapshot_outputs "$dir" "$out/restored.out"
   compare "$dir" "restored after the negative control" "$out/cold" "$out/restored"

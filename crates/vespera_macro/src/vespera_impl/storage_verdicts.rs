@@ -29,13 +29,15 @@
 //! within the racy window of the read, a fingerprint that changed without the
 //! content, `VESPERA_CACHE_VERIFY=content`); a record verified by content is
 //! rewritten with the fingerprints it can trust now. Anything else recomputes
-//! the hash and rewrites the record. An input `file_cache` cannot express as
-//! plain data leaves the hash unrecorded: so far only the alias names an
-//! unstored handler's expansion compares by value (`derived_cutoff`), in a
-//! crate whose `vespera!` is expanded before a route module this build
-//! documents. Such a crate
-//! computes the hash on every expansion; the signature expansions it asks for
-//! are the ones `#[route]` reuses a moment later in the same process.
+//! the hash and rewrites the record. An input the computation compared by value
+//! (`derived_cutoff`: the alias names an unstored handler's expansion reads off
+//! every source file, in a crate whose `vespera!` is expanded before a route
+//! module this build documents) is recorded as the file that value was derived
+//! from (`Deps::plain_by_file`): a later process cannot compare the value, and
+//! the file reading the same implies it. Leaving such a hash unrecorded made
+//! every expansion of that crate compute it again, a cache hit included. An
+//! input `file_cache` cannot express as plain data at all (a group) still
+//! leaves the hash unrecorded.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -181,7 +183,8 @@ pub(super) fn storage_verdicts(
     profile::bump(profile::Counter::PersistedMiss);
     let (value, deps) =
         file_cache::tracked(|| compute(schema_storage, route_storage, folder_path, &route_files));
-    if let Some(record) = deps.plain().and_then(|deps| record_of(key, value, &deps)) {
+    let inputs = deps.plain_by_file();
+    if let Some(record) = inputs.and_then(|deps| record_of(key, value, &deps)) {
         write_record(record_path, &record);
     }
     value
@@ -205,9 +208,9 @@ fn compute(
     // The handlers `#[route]` has not stored yet are documented from their
     // files, their return-type aliases expanded through definitions outside
     // the route folder (`route_impl::unstored_signatures`). Only a file this
-    // build documents from is asked: the alias lookup compares other files by
-    // value, which leaves the hash unrecorded (see the module docs), and a
-    // module behind a `cfg` that is off is unstored in every build.
+    // build documents from is asked: the alias lookup makes every source file
+    // an input of the record (see the module docs), and a module behind a
+    // `cfg` that is off is unstored in every build.
     let cwd = file_cache::current_dir();
     let stored: std::collections::HashSet<String> = route_storage
         .iter()

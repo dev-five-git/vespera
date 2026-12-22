@@ -761,7 +761,17 @@ pub(super) fn parse_component_schemas(
         // wrong OpenAPI default; a struct whose file is not indexed now
         // simply forgoes Priority-2 extraction (other default sources still
         // apply) rather than risking an incorrect value.
-        let file_ast = struct_default_file(struct_meta, &file_lookup, struct_file_index);
+        //
+        // Only a definition that spells `default` can name such a function.
+        // Any other one reads nothing off the AST, so it builds on a worker
+        // even when the collector kept its file's AST (a route file with a
+        // handler behind a `#[cfg(..)]` the build cannot count on is read
+        // whole, and every struct of it was built on this thread).
+        let file_ast = struct_meta
+            .definition
+            .contains("default")
+            .then(|| struct_default_file(struct_meta, &file_lookup, struct_file_index))
+            .flatten();
         match file_ast {
             Some(ast) => ast_backed.push((struct_meta, ast)),
             None => parallel_jobs.push(struct_meta),

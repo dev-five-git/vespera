@@ -118,11 +118,8 @@ pub(super) fn build_path_items(
     // space (separator/relativity/case can differ, especially on Windows).
     let cwd = std::env::current_dir().unwrap_or_default();
 
-    // Build the file-AST function index FIRST so the storage path
-    // below can skip any function whose AST is already reachable through
-    // `file_cache`.  `collector::collect_metadata` has already walked
-    // these files via `syn::parse_file`, so re-parsing `fn_sig_str`
-    // from ROUTE_STORAGE for the same function is pure duplicated work.
+    // Build the file-AST function index FIRST so the storage path below can
+    // leave a production twin to its file's AST (see `build_storage_fn_sigs`).
     //
     // Keyed by the NORMALIZED path so the `already_in_ast` storage check
     // and the main-loop AST lookup match regardless of path format — a raw
@@ -139,13 +136,11 @@ pub(super) fn build_path_items(
         .map(|(path, ast)| (normalize_path_key(path, &cwd), ast))
         .collect();
 
-    // ROUTE_STORAGE-backed function signatures (skipped when the same
-    // function is already covered by `fn_index` — re-parsing would be
-    // duplicated work).  These are plain *strings*, so the expensive
-    // `syn::parse_str` + operation build runs on worker threads below;
-    // `syn` ASTs are not `Send`, which is also why fn_index-backed
-    // routes stay on this thread.
-    let storage_fn_sigs = build_storage_fn_sigs(route_storage, &fn_index, &cwd);
+    // ROUTE_STORAGE-backed function signatures.  These are plain *strings*,
+    // so the expensive `syn::parse_str` + operation build runs on worker
+    // threads below; `syn` ASTs are not `Send`, which is also why
+    // fn_index-backed routes stay on this thread.
+    let storage_fn_sigs = build_storage_fn_sigs(route_storage, &fn_index, &test_only_files, &cwd);
 
     // Split routes by signature source. `idx` preserves the original
     // route order so PathItem operations are applied deterministically
@@ -197,7 +192,7 @@ pub(super) fn build_path_items(
         }
     }
 
-    let shared = super::component_schemas::shared_idents::SharedIdents::of(&metadata.structs);
+    let shared = super::component_schemas::shared_idents::SharedIdents::of_metadata(metadata);
     let build_one = |route_meta: &crate::metadata::RouteMetadata,
                      fn_sig: &syn::Signature|
      -> syn::Result<Option<(HttpMethod, vespera_core::route::Operation)>> {
@@ -580,9 +575,23 @@ pub fn find_duplicate_operation_id(
     None
 }
 
+/// The stored signature of each `#[route]` handler, by file and fn name
+/// (`None` for a name stored twice).
+///
+/// A handler of a file that declares a test-only route (`test_only_files`) is
+/// left to the file's AST when `fn_index` resolves its name: the stored entry
+/// may be the test-only twin, and the document describes the production one
+/// (R96-MR0-M1). In every other file the stored entry is the fn the AST shows
+/// under that name, so its signature is used even when the collector kept the
+/// AST (a file with a handler behind a `#[cfg(..)]` the build cannot count on
+/// is read whole): it is alias-expanded already and its operation is built on
+/// a worker. Building those from the AST instead ran every route of such a
+/// file on the calling thread, alias lookup included (500 routes: 66 ms
+/// against 11 ms).
 fn build_storage_fn_sigs<'a>(
     route_storage: &'a [StoredRouteInfo],
     fn_index: &FnIndex<'_>,
+    test_only_files: &HashSet<String>,
     cwd: &std::path::Path,
 ) -> StorageFnSigs<'a> {
     let mut storage = HashMap::with_capacity(route_storage.len());
@@ -594,6 +603,7 @@ fn build_storage_fn_sigs<'a>(
         let norm_fp = s.file_path.as_deref().map(|fp| normalize_path_key(fp, cwd));
         let already_in_ast = norm_fp
             .as_ref()
+            .filter(|fp| test_only_files.contains(*fp))
             .and_then(|fp| fn_index.get(fp))
             .is_some_and(|fns| fns.get(&s.fn_name).is_some_and(Option::is_some));
         if already_in_ast {

@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use super::module_scope::{cfg_predicates, path_arms, sibling_rs_file};
+use super::module_scope::{cfg_predicates, gated_path_arms, sibling_rs_file, undecided_cfgs};
 use super::test_scope::same_spelling_key;
 use crate::file_utils::file_to_segments;
 
@@ -507,11 +507,14 @@ pub(super) fn declared_items(items: &[syn::Item]) -> Vec<DeclaredMod> {
 }
 
 /// The declarations one `mod` item makes. A `#[path]` (direct, or a
-/// `cfg_attr(p, path = ..)`) loads the file its path names. A `cfg_attr` whose
-/// `p` is statically decided contributes its path or nothing; an undecided `p`
+/// `cfg_attr(p, path = ..)`) loads the file its path names. Every `cfg_attr`
 /// makes the two declarations the cfg-disjoint twins `#[cfg(p)] #[path]` and
 /// `#[cfg(not(p))]` would: the file under the path while `p` holds, the file
-/// under its own name otherwise (R71-MR1-L1).
+/// under its own name otherwise (R71-MR1-L1). A `p` this build decides gates
+/// only the file it does not load (`gated_path_arms`), which is then mounted
+/// under that `#[cfg(..)]` like any gated module; the predicates the build
+/// satisfies are dropped (`module_scope::undecided_cfgs`), so the file it does
+/// load is declared as before.
 fn declared_variants(module: &syn::ItemMod) -> Vec<DeclaredMod> {
     let name = crate::parser::strip_raw_prefix_owned(module.ident.to_string());
     let cfgs = cfg_predicates(&module.attrs);
@@ -529,17 +532,21 @@ fn declared_variants(module: &syn::ItemMod) -> Vec<DeclaredMod> {
         return vec![declare(declared_path(module), cfgs)];
     }
     // rustc loads the first `path` its `cfg_attr`s leave (R73-MR1-L1): each
-    // arm's file carries the negations of the undecided arms before it, and
-    // the own-name file (present only with no statically true arm) is gated
-    // by the negation of every undecided one.
-    let arms = path_arms(&module.attrs);
+    // arm's file carries the negations of the arms before it, and the
+    // own-name file is gated by the negation of every one.
+    let arms = gated_path_arms(&module.attrs);
     let mut variants: Vec<DeclaredMod> = arms
         .arms
         .into_iter()
-        .map(|arm| declare(Some(arm.path), [cfgs.clone(), arm.cfgs].concat()))
+        .map(|arm| {
+            declare(
+                Some(arm.path),
+                [cfgs.clone(), undecided_cfgs(arm.cfgs)].concat(),
+            )
+        })
         .collect();
     if let Some(own_name) = arms.own_name {
-        variants.push(declare(None, [cfgs, own_name].concat()));
+        variants.push(declare(None, [cfgs, undecided_cfgs(own_name)].concat()));
     }
     variants
 }

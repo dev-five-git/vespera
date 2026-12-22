@@ -496,19 +496,25 @@ fn the_alias_of_an_unstored_handler_is_part_of_the_hash() {
         })
     };
 
-    let unstored = verdicts(&[]);
-    assert!(
-        !krate.record.exists(),
-        "an alias lookup compares by value: nothing is recorded"
-    );
     let stored = verdicts(&krate.routes);
-    assert_eq!(verdicts(&[]), unstored, "unchanged: the same hash");
+    fs::remove_file(&krate.record).unwrap();
+    let unstored = verdicts(&[]);
+    // The alias lookup compares the names of every source file by value; the
+    // record keeps the files they were read from, so the hash is recorded
+    // (and a hit of this crate does not compute it again).
+    assert!(krate.record.exists(), "recorded");
+    krate.plant("value", 42.into());
+    assert_eq!(verdicts(&[]), 42, "unchanged: the record is reused");
     fs::write(
         &error,
         "pub type ApiResult<T> = Result<Json<Vec<T>>, String>;\n",
     )
     .unwrap();
-    assert_ne!(verdicts(&[]), unstored, "the alias names another type");
+    let edited = verdicts(&[]);
+    assert!(
+        edited != 42 && edited != unstored,
+        "the alias names another type: its file is an input of the record"
+    );
     assert_eq!(verdicts(&krate.routes), stored, "stored: keyed elsewhere");
 
     // A route module behind a `cfg` this build cannot count on is unstored in
