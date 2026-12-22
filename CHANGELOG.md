@@ -11,9 +11,9 @@ marked *Additive* need none); see the
 [migration guide](https://vespera.devfive.kr/documentation/migration) for
 details.
 
-## Unreleased
+## 0.10.0
 
-Pending breaking changes (0.x `Minor`) that are not in a release yet.
+Breaking changes (0.x `Minor`) since 0.9.1.
 
 ### axum `matched-path` / `original-uri` (`vespera`)
 
@@ -34,28 +34,125 @@ Pending breaking changes (0.x `Minor`) that are not in a release yet.
   `PrincipalData` (`name` / `authorities` / `attributes`, the former fields),
   which it derefs to. Extracting it (`Principal`, `Option<Principal>`,
   `Extension<Principal>`) no longer deep-copies the name, authorities and
-  attributes per extraction (about 10 allocations for a typical principal).
-  Field reads, `has_authority` / `has_scope` / `require_scopes` / `attribute`,
-  `PartialEq`, `Debug`, serde (the same JSON object) and the wire format are
-  unchanged.
+  attributes per extraction. Field reads, `has_authority` / `has_scope` /
+  `require_scopes` / `attribute`, `PartialEq`, serde (the same JSON object) and
+  the wire format are unchanged. `Principal` / `PrincipalData` `Debug` prints
+  attribute keys only (values are `<redacted>`).
   **Migration:** build one with `Principal::from(PrincipalData { .. })` (or
   `Principal::new`) instead of a `Principal { .. }` literal; move a field out
   with `principal.name.clone()` or `principal.into_data().name`; change one
   with `principal.make_mut()` (clone-on-write).
 
+### DIRECT overflow refused by the stash answers `500` (`vespera_inprocess`, `vespera-bridge`)
+
+- A DIRECT overflow that the native stash refuses (the stash is full, or a
+  runtime shutdown closed it) is answered `500` with `"handler_ran":"true"`
+  metadata instead of a retryable `503`. The handler already ran, so the
+  request must not be retried blindly. A stashed response lost to a shutdown or
+  to expiry carries the flag too. The Java side exposes it as
+  `VesperaResponse.handlerRan()`, and the Spring proxy logs one WARN worded for
+  unsafe methods. The stash ceilings are configurable
+  (`vespera.direct.stash.maxEntries` / `maxBytes` / `ttlMillis`,
+  `VESPERA_DIRECT_STASH_*`, `vespera.bridge.native.direct-stash-*`); the default
+  byte ceiling is now 4 x the native buffered-response cap instead of a fixed
+  1 GiB.
+  **Migration:** clients or retry policies that treated the `503` of a full
+  stash as safe to retry must check `handler_ran` first (`handlerRan()` in
+  Java, the `handler_ran` metadata key on the wire).
+
+### `#[schema(pattern)]` is matched with ECMA-262 classes (`vespera`, `vespera_core`)
+
+- `#[schema(pattern)]` is matched at run time with ECMA-262 `\d` `\w` `\s` `\b`
+  (ASCII digit and word classes, ECMA whitespace), which is what the published
+  JSON Schema `pattern` promises. Values with non-ASCII digits or word
+  characters that used to pass now answer `422`. A pattern whose regex cannot
+  compile (over its size limit) no longer panics the handler: it rejects every
+  value with the usual `422` and logs one ERROR (target `vespera::validation`).
+  The compile-time check and the run-time validator share one builder
+  (`vespera_core::pattern::build`), so a pattern that compiles at expansion
+  compiles at run time to the same regex.
+  **Migration:** a pattern that matched Unicode digits or word characters on
+  purpose should name the Unicode class explicitly (for example `\p{Nd}` or
+  `\p{L}`); otherwise no change is needed.
+
 ### Docs routes serve gzip (`vespera`, `vespera_macro`, `vespera_core`)
 
 - `docs_url` / `redoc_url` / `spec_url` answer a request whose
   `Accept-Encoding` prefers gzip with `Content-Encoding: gzip` and an `ETag`
-  of its own (`"…-gzip"`); every response now carries
-  `Vary: accept-encoding` and a `Content-Length` (also on `304`). A request
-  without `Accept-Encoding` (the in-process JNI / C ABI dispatch) still gets
-  the identity document with the same `ETag` as before. `vespera!` compresses
-  the documents at compile time (a `vespera_gzip-<tag>-<hash>.bin` bundle in
-  `target/vespera`); with `merge = [...]` each is compressed once at runtime.
+  of its own (`"…-gzip"`). Every docs response carries `Vary: accept-encoding`
+  and a `Content-Length` (also on `304`). A request without `Accept-Encoding`
+  (the in-process JNI / C ABI dispatch) still gets the identity document with
+  the same `ETag` as before. `vespera!` compresses the documents at compile
+  time; with `merge = [...]` each is compressed once at runtime.
   **Migration:** none for `vespera!` users. Code calling the hidden
   `vespera::__docs::CachedDocument::respond` directly passes the new `Gzip`
   argument.
+
+## 0.9.1
+
+Patch release, no breaking change. Use it to pick up the fixes below.
+
+- Security: `serde_json` 1.0.157 or later is required (RUSTSEC-2026-0649: a
+  `RawValue` deserialized from a `Map` could hold invalid JSON;
+  RUSTSEC-2026-0650: a crafted `RawValue` payload could bypass the nesting
+  limit and overflow the stack). `vespera_inprocess` enables `serde_json`'s
+  `raw_value` feature.
+- Schema derive: renamed `serde_json::Map` / `Value` and SeaORM `JsonValue`
+  imports (`use serde_json::Map as M;`, the group, `pub use` spellings) document
+  a JSON object instead of failing to compile with a `Schema` bound. A crate
+  glob that cannot be followed now asserts the `Schema` bound instead of
+  documenting the type as an object.
+- CI only: the release job's changepacks action trims release bodies and PR
+  comments, so a large changeset no longer fails the release. No package change.
+
+## 0.9.0
+
+Breaking changes that need migration work since 0.8.0. The release also
+changed route URLs: read the trailing-slash entry first.
+
+### Route URLs: `path = "/"` and `path = ""` lose the trailing slash (`vespera_macro`)
+
+This is a breaking URL change. It was announced only in the 0.9.0 GitHub
+release notes (inside a Patch bullet), not here until now, so it is listed in
+full.
+
+A route whose `path` is `"/"` or `""` is served at its file's URL, without
+the trailing slash. 0.8.0 appended a slash to the file path. The old URL
+returns `404` in 0.9.0 and later.
+
+| Route declaration | 0.8.0 served | 0.9.0+ serves | `openapi.json` path (0.9.0+) |
+| --- | --- | --- | --- |
+| `src/routes/users.rs`, `path = "/"` | `/users/` | `/users` | `/users` |
+| `src/routes/users.rs`, `path = ""` | `/users/` | `/users` | `/users` |
+| `src/routes/users/mod.rs`, `path = "/"` | `/users/` | `/users` | `/users` |
+| `src/routes/users.rs`, `path = "/{id}/"` (explicit slash) | `/users/{id}/` | `/users/{id}/` (unchanged) | `/users/{id}/` |
+| `src/routes/mod.rs`, `path = "/"` (routes root) | `/` | `/` (unchanged) | `/` |
+
+**Migration:** clients, reverse-proxy rules, external callers and typed
+clients generated from the old `openapi.json` must drop the slash for these
+routes. For a rolling deploy that must accept both forms, see the migration
+guide, which has a tested fallback recipe.
+
+### Route compile errors (`vespera_macro`)
+
+- A duplicate `(method, path)` route is a compile error, with or without a
+  `openapi` spec, and so is a route that a merged child app also serves (or two
+  children serve).
+- `dir` must be a module folder under `src/` (nested `"api/v1"` is supported);
+  the bare-string `dir` duplicate check is stricter.
+- Duplicate `tags` or `security_schemes` are errors. Declared tags keep their
+  order.
+- An unknown `#[route]` key is an error that lists the valid keys. `#[route]`
+  argument keys are case-sensitive; only HTTP method names fold case.
+- `export_app!` specs are crate-scoped under `target/vespera/export/<crate>/`,
+  and `merge` resolves `use .. as Alias` and the crate segment.
+- Route-collector changes: a `#[path]` module in a non-`mod.rs` route file
+  resolves relative to that file's directory; cfg-disjoint twin module
+  declarations mount under `any(..)`; `cfg_attr`-wrapped `cfg` gates are honoured.
+  Symlinked route files and directories are followed (with a cycle guard).
+
+**Migration:** rename or remove the duplicate routes, give each `dir` a
+module folder, and fix the `#[route]` keys reported by the new errors.
 
 ### Serde codecs (`vespera_macro`)
 
@@ -90,32 +187,51 @@ Pending breaking changes (0.x `Minor`) that are not in a release yet.
   **Migration:** clients generated from 0.8.0 that use `{Name}Input`-style names
   for such a type go back to `{Name}`, for example `PortfolioUpdateRequest`.
 - `Option<T>` fields are `required` in responses, because serde always writes
-  them (`null` for `None`). The response view requires them with a nullable
-  type. A `skip_serializing_if` field stays optional, and with
-  `skip_serializing_if = "Option::is_none"` (or serde_with's
-  `#[skip_serializing_none]`) its type is no longer nullable.
+  them (`null` for `None`). A `skip_serializing_if` field stays optional, and
+  with `skip_serializing_if = "Option::is_none"` (or serde_with's
+  `#[skip_serializing_none]`) its type is no longer nullable. Request views keep
+  `Option<T>` optional, so a type with `Option` fields used in both requests and
+  responses now gets a `{Name}Input`.
   **Migration:** generated clients change `bio?: string | null` to
   `bio: string | null`, and `email?: string | null` to `email?: string`.
-  Request views keep `Option<T>` optional, so a type with `Option` fields used
-  in both requests and responses now gets a `{Name}Input`.
 - `skip_serializing` fields are absent from responses instead of an optional
   `writeOnly` property, because serde never writes them. Request views keep them.
-  **Migration:** generated clients drop these properties from response types;
-  keep reading them from the request side only.
+  **Migration:** generated clients drop these properties from response types.
 - A `deserialize_with` / `with` field is documented on the request side by the
-  serde codec rule (its well-known shape or string type, or
-  `#[schema(value_type = T)]`), not as an untyped `{}`.
-  **Migration:** the same `#[schema(value_type = T)]` as the serde codec entry
-  above, where a codec field has no well-known shape.
+  serde codec rule above, not as an untyped `{}`.
 
-### Dependencies (`vespera`, `vespera_core`, `vespera_macro`, `vespera_inprocess`, `vespera_jni`)
+### Behaviour changes in `vespera_core` and `vespera-bridge`
 
-- Dependency lower bounds were raised to the releases the crates are tested
-  with: `tokio` 1.54, `axum` 0.8.9, `serde` 1.0.229, `serde_json` 1.0.154,
-  `chrono` 0.4.45, `bytes` 1.12, `proc-macro2` 1.0.107, `syn` 3.0.10, `quote`
-  1.0.47, `mimalloc` 0.1.52 and others (`croner` 5 is the cron entry above).
-  **Migration:** a build that resolves older versions of these must update
-  them (`cargo update -p <crate>`).
+- `OpenApi::merge` pushes a merged document's top-level `security` / `servers`
+  down onto its own operations instead of adopting them for every operation.
+  A merged unauthenticated operation gets an explicit empty `security` list.
+  **Migration:** check the merged `openapi.json` for the security requirements
+  of each child app.
+- The servlet proxy forwards a multipart body to Rust byte-for-byte (a
+  `multipartResolver` decorator); a WebFlux explicit stream that fails before
+  its first flush answers the proxy `500`; a servlet client disconnect during
+  `ASYNC` is reported as `499`.
+- `vespera-bridge` on virtual threads streams the response of safe requests
+  (`SmartDispatchModeResolver`) instead of buffering it.
+- A float field with `#[schema(minimum / maximum)]` (`f32`, `f64`, `Option` of
+  them, or an alias) rejects NaN and infinities with `422` ("not a finite
+  number"). Query, form and path parsing admitted NaN before.
+
+### Dependencies
+
+- Lower bounds were raised to the latest compatible releases (dcu): a build that
+  resolves older versions must update them (`cargo update -p <crate>`).
+- Spring Boot 4.2.0, Spring Framework 7.1.0 and Micrometer 1.18.0 (bridge
+  build), and springdoc 3.2.1 (optional integration).
+
+### Additive (no migration needed)
+
+- `vespera_inprocess::set_default_json_content_type` /
+  `VESPERA_DEFAULT_JSON_CONTENT_TYPE` (and the Java / Spring knobs) control the
+  `application/json` default for a body without `Content-Type`.
+- `vespera_core` `Schema` gains `property_names` (OpenAPI `propertyNames`).
+- `TypedMultipartWithLimits<T, ..>` documents a `multipart/form-data` request
+  body and derefs to `T`.
 
 ## 0.8.0
 

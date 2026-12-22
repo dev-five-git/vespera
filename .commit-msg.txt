@@ -1,0 +1,14 @@
+docs: document the 0.9.0 trailing-slash change and a rollout fallback
+
+- CHANGELOG: add 0.10.0, 0.9.1 and 0.9.0 sections (newest heading was 0.8.0).
+  The 0.9.0 trailing-slash change of path = "/" and path = "" routes is listed
+  as breaking, with a before/after table.
+- Migration guide: split the unreleased 0.9 section into Migrating to 0.10 and
+  Migrating to 0.9; add the route URL entry with a tested router fallback that
+  keeps the old URLs answering during a rolling deploy.
+- axum-example: add the fallback (src/legacy_paths.rs), trailing-slash fixture
+  routes and tests/integration_trailing_slash.rs, which pins the URL shape of
+  router and OpenAPI and the fallback recipe. Snapshot of openapi updated.
+- Changepack (Patch, all seven packages). No routing behaviour change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
