@@ -635,10 +635,7 @@ pub fn generate_schema_type_code(
                                 syn::parse::Parser::parse2(syn::Attribute::parse_outer, serde_attr)
                                     .ok()?
                                     .pop()?;
-                            let syn::Meta::List(list) = &attr.meta else {
-                                return None;
-                            };
-                            let tokens = &list.tokens;
+                            let tokens = attr.meta.require_list().ok()?.tokens.clone();
                             Some(quote! { #[cfg_attr(#predicate, serde(#tokens))] })
                         }));
                     }
