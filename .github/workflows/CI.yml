@@ -487,6 +487,31 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+  # A musl BUILD HOST (`rust:alpine`, the usual base of a Rust service image).
+  # Proc macros run on the host, and there `std` gives a dynamic library no
+  # argv: the macros once saw no `--extern` crate and refused every chrono
+  # field (E0277), which no glibc job can notice. The example app must build,
+  # pass its tests and write the committed openapi.json there as well.
+  test-alpine:
+    name: Test (Alpine, musl build host)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      # Pinned like the tarpaulin image: version tag plus image index digest.
+      image: rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32
+    steps:
+      - name: Install the C toolchain and git
+        run: apk add --no-cache musl-dev git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: cargo test (vespera_macro unit tests, axum-example)
+        run: |
+          cargo test --locked -p vespera_macro --lib
+          cargo test --locked -p axum-example
+      - name: openapi.json is the committed one
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --exit-code -- examples/axum-example/openapi.json
+
   # Hit == miss for the compile-time caches (scripts/expand-diff.sh): the two
   # example crates expanded cold, warm, after every mtime was reset and after
   # touching source files must give the same tokens and the same openapi.json.
@@ -655,7 +680,7 @@ jobs:
     # a platform-specific test failure, a compile-time cache whose hit differs
     # from its miss, or a broken JNI dispatch path on any
     # supported OS.
-    needs: [lint, msrv, deny, sbom, test, test-os, cache-differential, jni-e2e, miri, loom, features]
+    needs: [lint, msrv, deny, sbom, test, test-os, test-alpine, cache-differential, jni-e2e, miri, loom, features]
     permissions:
       # Actions > General > Workflow permissions for creating pull request:
       # push the version branch + create GitHub releases / tags (and attach

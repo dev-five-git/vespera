@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::env::VarError;
 use std::ffi::OsString;
+use std::path::Path;
 
 /// [`std::env::var_os`], honouring the per-thread test overrides.
 pub fn var_os(key: &str) -> Option<OsString> {
@@ -86,7 +87,8 @@ pub const COMPILER_ARGS_KEY: &str = "\u{0}vespera:compiler-args";
 /// place a macro can observe what cargo is building: `--test` for a test
 /// harness build (`cfg(test)` is otherwise invisible to proc macros) and
 /// `--out-dir <target>/<profile>/deps` for the real target directory.  In a
-/// proc-macro server (rust-analyzer) it is the server's command line.
+/// proc-macro server (rust-analyzer) it is the server's command line.  Read
+/// through [`process_args`], since `std` sees no arguments on a musl host.
 /// Honours the per-thread test override [`COMPILER_ARGS_KEY`].
 ///
 /// Borrowed from a process-wide memo outside tests: the argv (hundreds of
@@ -108,8 +110,36 @@ pub fn compiler_args() -> Cow<'static, [String]> {
         );
     }
     Cow::Borrowed(ARGS.get_or_init(|| {
-        expand_argfiles(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()))
+        expand_argfiles(process_args(std::env::args_os(), Path::new(PROC_CMDLINE)).into_iter())
     }))
+}
+
+/// This process's argv as the kernel keeps it (Linux only).
+const PROC_CMDLINE: &str = "/proc/self/cmdline";
+
+/// `args` (`std::env::args_os()`), or the arguments of the `cmdline` file when
+/// `std` has none.
+///
+/// A proc macro is a dynamic library with its own copy of `std`. On Linux that
+/// copy gets argv only from the library initialisers, and musl, unlike glibc,
+/// passes them none: on a musl host (`rust:alpine`) `args_os()` is empty in
+/// every macro. No `--extern` crate was recognised there, so
+/// `chrono::NaiveDate` was asserted like a user module's type (E0277).
+/// Without the file (any other OS) the list stays empty.
+fn process_args(args: impl Iterator<Item = OsString>, cmdline: &Path) -> Vec<String> {
+    let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+    if !args.is_empty() {
+        return args;
+    }
+    std::fs::read(cmdline).map_or_else(|_| Vec::new(), |raw| split_cmdline(&raw))
+}
+
+/// The arguments of a `/proc/<pid>/cmdline`: each one ends with a NUL. An empty
+/// argument is kept, so an option never pairs with the wrong value.
+fn split_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split_inclusive(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg.strip_suffix(&[0]).unwrap_or(arg)).into_owned())
+        .collect()
 }
 
 /// Whether [`compiler_args`] currently reads a per-thread test override (so
@@ -242,6 +272,7 @@ pub mod test_env {
 mod tests {
     use super::test_env::{install, remove_var, set_var, snapshot};
     use super::*;
+    use rstest::rstest;
 
     const KEY: &str = "__VESPERA_ENV_ACCESS_TEST__";
 
@@ -309,6 +340,34 @@ mod tests {
         }
         let _args = remove_var(COMPILER_ARGS_KEY);
         assert!(compiler_args().is_empty());
+    }
+
+    /// On a musl host `std::env::args_os()` is empty inside a proc macro: the
+    /// kernel's copy of argv is read instead, argument for argument.
+    #[rstest]
+    #[case::std_has_none(
+        &[],
+        Some(b"rustc\0--cfg\0\0--extern\0chrono=/deps/libchrono.rlib\0".as_slice()),
+        &["rustc", "--cfg", "", "--extern", "chrono=/deps/libchrono.rlib"]
+    )]
+    #[case::last_argument_without_nul(&[], Some(b"rustc\0--test".as_slice()), &["rustc", "--test"])]
+    #[case::std_arguments_win(&["rustc"], Some(b"other\0--test\0".as_slice()), &["rustc"])]
+    #[case::empty_command_line(&[], Some(b"".as_slice()), &[])]
+    #[case::no_command_line_file(&[], None, &[])]
+    fn process_args_fall_back_to_the_kernel_command_line(
+        #[case] args: &[&str],
+        #[case] cmdline: Option<&[u8]>,
+        #[case] expected: &[&str],
+    ) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("cmdline");
+        if let Some(raw) = cmdline {
+            std::fs::write(&path, raw).unwrap();
+        }
+        assert_eq!(
+            process_args(args.iter().map(OsString::from), &path),
+            expected
+        );
     }
 
     /// A developer's exported `CARGO_TARGET_DIR` / `VESPERA_*` never reach a
