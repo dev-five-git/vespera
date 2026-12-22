@@ -613,3 +613,30 @@ mod c47 {
         super::agree::<models::Src, routes::Dto>();
     }
 }
+
+// c48: a lowercase constant used as a match pattern (a constant pattern: the
+// module defines it as a `const`, so rustc reads the arm as the constant).
+#[allow(non_upper_case_globals)]
+mod c48 {
+    pub mod models {
+        pub const max: usize = 5;
+        #[derive(serde::Deserialize, Clone, garde::Validate)]
+        pub struct Src {
+            #[garde(custom(|v: &usize, _: &()| -> garde::Result {
+                let ok: bool = match *v {
+                    max => true,
+                    _ => false,
+                };
+                if ok { Ok(()) } else { Err(garde::Error::new("e")) }
+            }))]
+            pub n: usize,
+        }
+    }
+    pub mod routes {
+        vespera::schema_type!(Dto from crate::c48::models::Src, ignore);
+    }
+    #[test]
+    fn agrees() {
+        super::agree::<models::Src, routes::Dto>();
+    }
+}

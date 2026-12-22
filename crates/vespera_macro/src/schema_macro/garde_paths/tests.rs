@@ -21,7 +21,7 @@ fn garde_crate() -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
         "use crate::util::{make_check, Check}; fn check_name() {} pub struct Ctx; \
          struct Hidden; pub(crate) fn crate_check() {} \
          pub const MAX_NAME: usize = 50; static EMAIL_RE: u8 = 0; \
-         pub mod checks { pub fn apply() {} } pub struct Wire(pub usize); pub struct Unit; \
+         pub mod checks { pub fn apply() {} } pub const max_len: usize = 5; pub struct Wire(pub usize); pub struct Unit; \
              pub enum Kind { Low, High(usize) } use self::Kind::*; pub fn helper() {}",
     )
     .unwrap();
@@ -268,6 +268,10 @@ fn garde_crate() -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
 #[case::block_const_shadows_a_module_const_pattern(
     "#[garde(custom(|v: &usize| { const MAX_NAME: usize = 1; match *v { MAX_NAME => 1, _ => 0 } }))]",
     "# [garde (custom (| v : & usize | { const MAX_NAME : usize = 1 ; match * v { MAX_NAME => 1 , _ => 0 } }))]"
+)]
+#[case::lowercase_module_const_pattern_rerooted(
+    "#[garde(custom(|v: &usize| match *v { max_len => 1, _ => 0 }))]",
+    "# [garde (custom (| v : & usize | match * v { crate :: models :: user :: max_len => 1 , _ => 0 }))]"
 )]
 #[case::const_if_let_pattern_rerooted(
     "#[garde(custom(|v: &usize| if let MAX_NAME = *v { 1 } else { 0 }))]",

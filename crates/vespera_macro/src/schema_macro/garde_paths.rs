@@ -347,11 +347,22 @@ fn pat_bindings(pat: &syn::Pat) -> Vec<String> {
 /// as a constant, unit struct or unit variant when the scope it is written in
 /// names an item of that name, and as a binding otherwise. The walker reads it
 /// the same way, by the convention rustc itself lints on: an uppercase
-/// identifier that re-roots ([`rerooted_name`]) becomes a path pattern of the
-/// source module; any other identifier is a binding. (A binding named like an
-/// uppercase function or type of the source module is read as that item.)
+/// identifier that re-roots ([`rerooted_name`]), or any name the module defines
+/// as a `const` ([`may_be_constant`]), becomes a path pattern of the source
+/// module; any other identifier is a binding. (A binding named like an uppercase
+/// function or type of the source module is read as that item, and a constant
+/// the module imports under a lowercase name is read as a binding.)
 fn reroot_const_pats(pat: &mut syn::Pat, ctx: &mut Reroot, locals: &[String]) {
     syn::visit_mut::VisitMut::visit_pat_mut(&mut ConstPats(ctx, locals), pat);
+}
+
+/// Whether `ident` may be a constant of `module`: an uppercase name (the
+/// convention above), or a name the module defines as a `const` in any case (a
+/// lowercase constant is a constant pattern too, with rustc's lint only).
+fn may_be_constant(ident: &syn::Ident, module: &[String]) -> bool {
+    let name = ident.unraw().to_string();
+    name.starts_with(char::is_uppercase)
+        || module_scope(module).is_some_and(|scope| scope.defines_const(&name))
 }
 
 /// The [`reroot_const_pats`] walker. An identifier with a subpattern or a
@@ -366,11 +377,7 @@ impl syn::visit_mut::VisitMut for ConstPats<'_, '_> {
             && ident.by_ref.is_none()
             && ident.mutability.is_none()
             && ident.subpat.is_none()
-            && ident
-                .ident
-                .unraw()
-                .to_string()
-                .starts_with(char::is_uppercase)
+            && may_be_constant(&ident.ident, &self.0.module)
             && !self
                 .1
                 .iter()

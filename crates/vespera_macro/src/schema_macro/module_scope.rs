@@ -351,6 +351,8 @@ pub struct ModuleScope {
     /// The variant names of each enum the module defines (a glob import of
     /// the enum names them; `garde_paths` reads them from this cached scope).
     enum_variants: HashMap<String, Vec<String>>,
+    /// The constants the module defines (a `fn` of the same name is not one).
+    consts: HashSet<String>,
 }
 
 impl ModuleScope {
@@ -367,6 +369,9 @@ impl ModuleScope {
                 continue;
             };
             let name = ident_name(ident);
+            if matches!(item, syn::Item::Const(_)) {
+                scope.consts.insert(name.clone());
+            }
             if let syn::Item::Enum(item_enum) = item {
                 let variants = item_enum
                     .variants
@@ -522,6 +527,11 @@ impl ModuleScope {
                 .chain([name.to_string()])
                 .collect()
         })
+    }
+
+    /// Whether the module defines a constant named `name` (any case).
+    pub fn defines_const(&self, name: &str) -> bool {
+        self.consts.contains(name)
     }
 
     /// Whether the module defines the enum `enum_name` with a variant `variant`.
