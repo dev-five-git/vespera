@@ -31,22 +31,30 @@
 
 use serde::de::DeserializeOwned;
 
-/// The DTO and the source accept or reject every probe input alike.
+/// The DTO and the source accept or reject every probe input alike, and the
+/// source accepts some of them and rejects others: a rule that answers all of
+/// them alike could not show a DTO that reads a name differently.
 fn agree<S, D>()
 where
     S: DeserializeOwned + garde::Validate<Context = ()>,
     D: DeserializeOwned + garde::Validate<Context = ()>,
 {
+    let mut seen = [false; 2];
     for n in [0usize, 1, 2, 3, 4, 5, 6, 7, 9, 50] {
         let body = format!(r#"{{"n":{n}}}"#);
         let source: S = serde_json::from_str(&body).unwrap();
         let dto: D = serde_json::from_str(&body).unwrap();
+        seen[usize::from(source.validate().is_ok())] = true;
         assert_eq!(
             source.validate().is_ok(),
             dto.validate().is_ok(),
             "n = {n}: the DTO validator disagrees with the source"
         );
     }
+    assert_eq!(
+        seen, [true; 2],
+        "the probe inputs do not straddle the bound"
+    );
 }
 
 // c24: a unit struct used as a match pattern.
@@ -143,7 +151,7 @@ mod c27 {
                     const LOCALC: usize = 2;
                     struct LocalT(usize);
                     let t = LocalT(*v);
-                    t.0 + LOCALC > 0 && LOCALC < 9 && MAX > 0
+                    t.0 + LOCALC < 9 && MAX > 0
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -235,7 +243,7 @@ mod c31 {
         #[derive(serde::Deserialize, Clone, garde::Validate)]
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
-                let ok: bool = matches!(Some(*v), Some(k)) && MAX > 0;
+                let ok: bool = matches!(Some(*v), Some(k)) && *v < MAX;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -257,7 +265,7 @@ mod c32 {
         #[derive(serde::Deserialize, Clone, garde::Validate)]
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
-                let ok: bool = format!("{}", MAX).len() == 1 && format!("{MAX}").len() == 1 && *v < 100;
+                let ok: bool = format!("{}", MAX).len() == 1 && format!("{MAX}").len() == 1 && *v < 5;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -283,7 +291,7 @@ mod c33 {
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
                 assert!(MAX > 0);
-                let ok: bool = vec![MAX; 2].len() == 2 && vec![limit(); 2].len() == 2 && *v < 100;
+                let ok: bool = vec![MAX; 2].len() == 2 && vec![limit(); 2].len() == 2 && *v < 5;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -305,7 +313,7 @@ mod c34 {
         #[derive(serde::Deserialize, Clone, garde::Validate)]
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
-                let ok: bool = Vec::<Wire>::new().len() == 0 && *v < 100;
+                let ok: bool = Vec::<Wire>::new().len() == 0 && *v < 5;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -327,7 +335,7 @@ mod c35 {
         #[derive(serde::Deserialize, Clone, garde::Validate)]
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
-                let ok: bool = (*v as Alias) < 100;
+                let ok: bool = (*v as Alias) < 5;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -350,7 +358,7 @@ mod c36 {
         #[derive(serde::Deserialize, Clone, garde::Validate)]
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
-                let ok: bool = super::TOP > 0 && self::MAX > 0 && ::std::cmp::max(1usize, *v) < 100;
+                let ok: bool = super::TOP > 0 && self::MAX > 0 && ::std::cmp::max(1usize, *v) < 5;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -371,7 +379,7 @@ mod c37 {
         #[derive(serde::Deserialize, Clone, garde::Validate)]
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
-                let ok: bool = Some(*v).is_some() && usize::MAX > *v && Ok::<usize, ()>(1).is_ok();
+                let ok: bool = Some(*v).is_some() && usize::MAX > *v && Ok::<usize, ()>(*v).is_ok_and(|x| x < 5);
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
@@ -398,7 +406,7 @@ mod c38 {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
                 let ok: bool = {
                     let a = *v;
-                    Pair { a, b: 1 }.a < 100
+                    Pair { a, b: 1 }.a < 5
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -480,7 +488,7 @@ mod c41 {
                     t += x0;
                     let x1 = { let limit = 1usize; limit };
                     t += x1 + limit();
-                    t > 0 && t < MAX + 1000
+                    t < MAX + 6
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -534,7 +542,7 @@ mod c43 {
         pub struct Src {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
                 let text = stringify!(MAX);
-                let ok: bool = text.len() == 3 && *v < 100;
+                let ok: bool = text.len() == 3 && *v < 5;
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
             pub n: usize,
