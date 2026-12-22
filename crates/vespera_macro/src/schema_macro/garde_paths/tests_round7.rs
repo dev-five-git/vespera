@@ -41,7 +41,7 @@ fn rerooted(attr: &str) -> String {
         .attrs
         .remove(0);
     let module = ["crate", "models"].map(String::from);
-    let rerooted = reroot_garde_attr(&attr, &module);
+    let rerooted = reroot_garde_attr(&attr, (&module, &[]));
     quote!(#rerooted).to_string()
 }
 
@@ -69,8 +69,8 @@ fn rerooted(attr: &str) -> String {
     r#"# [garde (custom ({ use std :: cmp :: Ordering :: * ; | | { use helper :: run ; let w : Wire = format ! ("{LIMIT}{0}" , 1) ; w } }))]"#
 )]
 #[case::rooted_paths_crates_and_the_validated_value_read_no_glob(
-    "#[garde(custom(Self::check), length(max = ::std::usize::MAX, min = core::usize::MIN), custom(self.check), custom(|| { use std::cmp::max; alloc::fmt::format }))]",
-    "# [garde (custom (Self :: check) , length (max = :: std :: usize :: MAX , min = core :: usize :: MIN) , custom (self . check) , custom (| | { use std :: cmp :: max ; alloc :: fmt :: format }))]"
+    "#[garde(custom(Self::check), length(max = ::std::usize::MAX, min = core::usize::MIN), custom(self.check), custom(|| { use std::cmp::max; std::fmt::format }))]",
+    "# [garde (custom (Self :: check) , length (max = :: std :: usize :: MAX , min = core :: usize :: MIN) , custom (self . check) , custom (| | { use std :: cmp :: max ; std :: fmt :: format }))]"
 )]
 #[case::a_name_alone_is_no_crate(
     "#[garde(custom(std), custom(|| { use core; 1 }))]",
@@ -249,15 +249,15 @@ fn the_imports_around_a_rule_follow_the_files_that_decide_them() {
             "custom ({{ {imports}| v : & usize | matches ! (v . cmp (& crate :: models :: MAX) , Less) }})"
         )
     };
-    let first = walked(&rule, &module);
+    let first = walked(&rule, &module, &[]);
     assert_eq!(
         first.rules,
         Some(wrapped("use std :: cmp :: Ordering :: * ; "))
     );
-    assert!(Rc::ptr_eq(&first, &walked(&rule, &module)));
+    assert!(Rc::ptr_eq(&first, &walked(&rule, &module, &[])));
     // Another rule list of the module shares its glob imports, not its imports.
     assert_eq!(
-        walked(&plain, &module).rules.as_deref(),
+        walked(&plain, &module, &[]).rules.as_deref(),
         Some("length (max = crate :: models :: MAX)")
     );
 
@@ -265,7 +265,7 @@ fn the_imports_around_a_rule_follow_the_files_that_decide_them() {
     std::fs::write(&prelude, "#[cfg(unix)] pub use std::cmp::Ordering::*;").unwrap();
     super::super::file_cache::bump_epoch();
     assert_eq!(
-        walked(&rule, &module).rules,
+        walked(&rule, &module, &[]).rules,
         Some(wrapped("# [cfg (unix)] use std :: cmp :: Ordering :: * ; "))
     );
 
@@ -276,7 +276,7 @@ fn the_imports_around_a_rule_follow_the_files_that_decide_them() {
     .unwrap();
     super::super::file_cache::bump_epoch();
     assert_eq!(
-        walked(&rule, &module).rules.as_deref(),
+        walked(&rule, &module, &[]).rules.as_deref(),
         Some(
             "custom (| v : & usize | matches ! (v . cmp (& crate :: models :: MAX) , crate :: prelude :: Ordering :: Less))"
         )
@@ -285,9 +285,11 @@ fn the_imports_around_a_rule_follow_the_files_that_decide_them() {
 
 /// Re-exports and glob imports are followed however many there are: a
 /// constant and an enum re-exported through 50 modules, and a variant behind
-/// 2000 modules that glob-import each other in a ring. The ring is read from
-/// a list, not by recursion: with one stack frame of the reader per module,
-/// this walk overflowed the 2 MiB stack a test runs on.
+/// 2000 modules that glob-import each other in a ring. This locks the result,
+/// not the stack: the round-6 reader, one stack frame per module, passes it
+/// too (round 8 ran it), and a ring of 20000 overflows the 2 MiB stack of a
+/// test with either reader (the lookup of a name through glob imports,
+/// `module_scope::glob_lookup_through`, recurses as well).
 #[test]
 fn long_chains_of_re_exports_and_glob_imports_end() {
     use std::fmt::Write;

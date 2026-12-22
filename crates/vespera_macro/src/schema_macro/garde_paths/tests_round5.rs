@@ -47,7 +47,7 @@ fn rerooted(attr: &str) -> String {
         .attrs
         .remove(0);
     let module = ["crate", "models"].map(String::from);
-    let rerooted = reroot_garde_attr(&attr, &module);
+    let rerooted = reroot_garde_attr(&attr, (&module, &[]));
     quote!(#rerooted).to_string()
 }
 
@@ -334,7 +334,7 @@ fn a_module_that_is_not_found_keeps_every_name() {
     let attr: syn::Attribute =
         syn::parse_quote!(#[garde(custom(|v: &usize| match check(*v) { Low => MAX, _ => 0 }))]);
     let module = ["crate", "nope"].map(String::from);
-    let rerooted = reroot_garde_attr(&attr, &module);
+    let rerooted = reroot_garde_attr(&attr, (&module, &[]));
     assert_eq!(quote!(#rerooted).to_string(), quote!(#attr).to_string());
 }
 
@@ -346,8 +346,8 @@ fn a_rule_list_is_walked_once_until_its_module_changes() {
     let (dir, _guard) = crate_with("pub const MAX: usize = 5;");
     let tokens = quote!(length(max = MAX));
     let module = ["crate", "models"].map(String::from);
-    let first = walked(&tokens, &module);
-    assert!(Rc::ptr_eq(&first, &walked(&tokens, &module)));
+    let first = walked(&tokens, &module, &[]);
+    assert!(Rc::ptr_eq(&first, &walked(&tokens, &module, &[])));
     assert_eq!(
         first.rules.as_deref(),
         Some("length (max = crate :: models :: MAX)")
@@ -355,7 +355,7 @@ fn a_rule_list_is_walked_once_until_its_module_changes() {
     let models = dir.path().join("src").join("models.rs");
     std::fs::write(models, "pub const ANOTHER_NAME: usize = 5;").unwrap();
     super::super::file_cache::bump_epoch();
-    let second = walked(&tokens, &module);
+    let second = walked(&tokens, &module, &[]);
     assert_eq!(second.rules.as_deref(), Some("length (max = MAX)"));
 }
 
@@ -375,7 +375,7 @@ fn unreadable_variants_are_refused(#[case] attr: &str, #[case] refused: Option<&
         .attrs;
     let module = ["crate", "models"].map(String::from);
     let call_site = ["crate", "kinds"].map(String::from);
-    let error = unreadable_garde_path(&attrs, &module, Some(&call_site), true);
+    let error = unreadable_garde_path(&attrs, (&module, &[]), Some(&call_site), true);
     assert_eq!(
         error.map(|error| error.to_string()),
         refused.map(|name| format!(

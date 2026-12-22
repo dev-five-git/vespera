@@ -6,8 +6,9 @@
 //! imports are kept as written, like the re-rooted serde paths.
 //!
 //! The walk over an expression lives in `walker.rs`, the meaning of a name in
-//! the source module in `resolve.rs`, the names a format string captures in
-//! `format.rs`.
+//! the source module in `resolve.rs`, the names the expression declares in
+//! `scope.rs`, the names garde binds around it in `locals.rs`, the names a
+//! format string captures in `format.rs`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,11 +24,15 @@ use super::file_cache::{Tracked, TrackedMemo};
 use super::module_scope::{Namespace, path_readable_from};
 
 mod format;
+mod locals;
 mod resolve;
+mod scope;
 mod walker;
 
 use resolve::{Check, Resolver};
 use walker::{Walker, import_around};
+
+pub use locals::{GardeSource, RuleScope};
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
 /// so the list is not parsed as `syn::Meta`).
@@ -139,16 +144,18 @@ impl Walked {
     }
 }
 
-/// [`Walked`] for the rule list `tokens` of the module at `module_path`.
+/// [`Walked`] for the rule list `tokens` of the module at `module_path`, with
+/// the names garde binds around it (`locals`, [`GardeSource`]).
 ///
-/// Memoized per crate layout, module and rule list while every file the walk
-/// read is unchanged (`file_cache::Tracked`): one `schema_type!` walks each
-/// rule twice (the readability check, then the emitted attribute), and every
-/// DTO of one source walks the same rules again.
-fn walked(tokens: &TokenStream, module_path: &[String]) -> Rc<Walked> {
+/// Memoized per crate layout, module, bound names and rule list while every
+/// file the walk read is unchanged (`file_cache::Tracked`): one `schema_type!`
+/// walks each rule twice (the readability check, then the emitted attribute),
+/// and every DTO of one source walks the same rules again.
+fn walked(tokens: &TokenStream, module_path: &[String], locals: &[String]) -> Rc<Walked> {
     type Key = (
         Option<super::crate_layout::CrateLayout>,
         Vec<String>,
+        String,
         String,
     );
     thread_local! {
@@ -158,13 +165,15 @@ fn walked(tokens: &TokenStream, module_path: &[String]) -> Rc<Walked> {
     let key: Key = (
         super::crate_layout::crate_layout(),
         module_path.to_vec(),
+        // One string: every rule of every DTO asks, and no name holds a space.
+        locals.join(" "),
         tokens.to_string(),
     );
     if let Some(walked) = WALKS.with(|memo| memo.borrow_mut().get(&key)) {
         return walked;
     }
     let entry = Tracked::compute(|| {
-        let mut names = Resolver::new(module_path);
+        let mut names = Resolver::new(module_path, locals);
         let rules = reroot_rules(tokens.clone(), &mut names);
         Rc::new(Walked {
             rules: rules.map(|rules| rules.to_string()),
@@ -182,11 +191,12 @@ fn walked(tokens: &TokenStream, module_path: &[String]) -> Rc<Walked> {
 /// back from its text on a first walk as on a memo hit, so both emit the same
 /// tokens. The meta is built around them, not parsed: syn reads every token of
 /// what it parses, which cost a hit more than the walk it saved the next DTO.
-pub fn reroot_garde_meta(meta: &syn::Meta, module_path: &[String]) -> syn::Meta {
+/// `locals` are the names garde binds around the rules ([`GardeSource`]).
+pub fn reroot_garde_meta(meta: &syn::Meta, (module_path, locals): RuleScope<'_>) -> syn::Meta {
     let syn::Meta::List(list) = meta else {
         return meta.clone();
     };
-    let walked = walked(&list.tokens, module_path);
+    let walked = walked(&list.tokens, module_path, locals);
     let rules = walked
         .rules
         .as_ref()
@@ -204,12 +214,12 @@ pub fn reroot_garde_meta(meta: &syn::Meta, module_path: &[String]) -> syn::Meta 
 }
 
 /// [`reroot_garde_meta`] for a whole `#[garde(..)]` attribute.
-pub fn reroot_garde_attr(attr: &syn::Attribute, module_path: &[String]) -> syn::Attribute {
+pub fn reroot_garde_attr(attr: &syn::Attribute, scope: RuleScope<'_>) -> syn::Attribute {
     syn::Attribute {
         pound_token: attr.pound_token,
         style: attr.style,
         bracket_token: attr.bracket_token,
-        meta: reroot_garde_meta(&attr.meta, module_path),
+        meta: reroot_garde_meta(&attr.meta, scope),
     }
 }
 
@@ -217,10 +227,11 @@ pub fn reroot_garde_attr(attr: &syn::Attribute, module_path: &[String]) -> syn::
 /// `conditional` the `cfg_attr` ones unless statically false) naming an item
 /// of `module_path` the call site cannot read: the DTO carrying the attribute
 /// is emitted there, where a private `check_name` is `E0603`. `None` for an
-/// unknown name, which stays as written (documented).
+/// unknown name, which stays as written (documented). `locals` are the names
+/// garde binds around the rules ([`GardeSource`]).
 pub fn unreadable_garde_path(
     attrs: &[syn::Attribute],
-    module_path: &[String],
+    (module_path, locals): RuleScope<'_>,
     call_site: Option<&[String]>,
     conditional: bool,
 ) -> Option<syn::Error> {
@@ -238,7 +249,7 @@ pub fn unreadable_garde_path(
         let syn::Meta::List(list) = &meta else {
             return None;
         };
-        let walked = walked(&list.tokens, module_path);
+        let walked = walked(&list.tokens, module_path, locals);
         let name = &walked.unreadable_from(call_site)?.written;
         Some(syn::Error::new_spanned(
             &meta,
@@ -253,7 +264,7 @@ pub fn unreadable_garde_path(
 /// at `module_path`: a `value_type = Vec<Wire>` of the source module names
 /// `Wire` where the call site cannot see it (SM35-3-M1).
 pub fn reroot_type(ty: &mut syn::Type, module_path: &[String]) {
-    Walker::of_type(&mut Resolver::new(module_path)).visit_type_mut(ty);
+    Walker::of_type(&mut Resolver::new(module_path, &[])).visit_type_mut(ty);
 }
 
 /// A rule list re-rooted (`None` when it is not one).
@@ -330,6 +341,9 @@ fn parse_context(
 fn reroot_expr(expr: &mut syn::Expr, names: &mut Resolver) {
     Walker::new(names).visit_expr_mut(expr);
     if let Some(imports) = names.take_imports() {
+        if !imports.bound.is_empty() {
+            Walker::reborrowing(names).visit_expr_mut(expr);
+        }
         import_around(expr, &imports);
     }
 }
@@ -342,3 +356,5 @@ mod tests_round5;
 mod tests_round6;
 #[cfg(test)]
 mod tests_round7;
+#[cfg(test)]
+mod tests_round8;

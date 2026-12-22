@@ -10,7 +10,7 @@ use syn::punctuated::Punctuated;
 
 use super::cfg_eval::Predicate;
 use super::garde_paths::{
-    garde_meta_pins_rules, option_wrap_garde_meta, reroot_garde_attr, reroot_garde_meta,
+    RuleScope, garde_meta_pins_rules, option_wrap_garde_meta, reroot_garde_attr, reroot_garde_meta,
     reroot_type,
 };
 use super::transformation::{reroot_serde_metas, serde_key};
@@ -54,11 +54,12 @@ pub struct CarriedAttrs {
 
 /// Collects the carried attributes of one source field (defined in
 /// `module_path`); `renamed`: the `rename` parameter renames the field (its
-/// wire name is then pinned by `schema_type!`).
+/// wire name is then pinned by `schema_type!`). With `module_path` come the
+/// names garde binds around the field's rules (`GardeSource::field`).
 pub fn carried_field_attrs(
     attrs: &[syn::Attribute],
     schema_derived: bool,
-    module_path: &[String],
+    (module_path, garde_locals): RuleScope<'_>,
     renamed: bool,
 ) -> CarriedAttrs {
     let mut carried = CarriedAttrs::default();
@@ -72,7 +73,9 @@ pub fn carried_field_attrs(
             carried.schema.push(reroot_schema_attr(attr, module_path));
         } else if path.is_ident("garde") {
             carried.garde = true;
-            carried.other.push(reroot_garde_attr(attr, module_path));
+            carried
+                .other
+                .push(reroot_garde_attr(attr, (module_path, garde_locals)));
         } else if path.is_ident("deprecated") {
             carried.deprecated = true;
             carried.other.push(attr.clone());
@@ -80,7 +83,7 @@ pub fn carried_field_attrs(
             carried.cfgs.push(attr.clone());
             carried.other.push(attr.clone());
         } else if path.is_ident("cfg_attr") {
-            let context = (schema_derived, keep_rename, module_path);
+            let context = (schema_derived, keep_rename, module_path, garde_locals);
             filtered_cfg_attr(attr, context, &mut carried);
         }
     }
@@ -105,7 +108,7 @@ fn has_serde_rename(attrs: &[syn::Attribute]) -> bool {
 /// nothing when it does not parse.
 fn filtered_cfg_attr(
     attr: &syn::Attribute,
-    context: (bool, bool, &[String]),
+    context: (bool, bool, &[String], &[String]),
     carried: &mut CarriedAttrs,
 ) {
     if let Ok((predicate, metas)) = attr.parse_args_with(parse_cfg_attr) {
@@ -129,10 +132,10 @@ fn parse_cfg_attr(
 fn filtered_cfg_items(
     predicate: &Predicate,
     metas: &Punctuated<syn::Meta, syn::Token![,]>,
-    context: (bool, bool, &[String]),
+    context: (bool, bool, &[String], &[String]),
     carried: &mut CarriedAttrs,
 ) {
-    let (schema_derived, keep_rename, module_path) = context;
+    let (schema_derived, keep_rename, module_path, garde_locals) = context;
     let mut kept: Vec<syn::Meta> = Vec::new();
     for meta in metas {
         let path = meta.path();
@@ -159,7 +162,7 @@ fn filtered_cfg_items(
             }
             carried.cfg_schema.push((predicate.clone(), attr));
         } else if path.is_ident("garde") {
-            kept.push(reroot_garde_meta(meta, module_path));
+            kept.push(reroot_garde_meta(meta, (module_path, garde_locals)));
         } else if path.is_ident("deprecated") || path.is_ident("doc") {
             kept.push(meta.clone());
         }
@@ -568,7 +571,7 @@ mod tests {
         crate::schema_macro::file_cache::bump_epoch();
         let module = ["crate", "models", "user"].map(String::from);
         let attrs = field(quote!(#[schema(value_type = Vec<Wire>, nullable)]));
-        let carried = carried_field_attrs(&attrs, true, &module, false);
+        let carried = carried_field_attrs(&attrs, true, (&module, &[]), false);
         assert_eq!(
             render(&carried),
             "# [schema (value_type = Vec < crate :: models :: user :: Wire > , nullable)]"
@@ -580,7 +583,7 @@ mod tests {
     #[test]
     fn schema_without_a_value_type_is_carried_unchanged() {
         let attrs = field(quote!(#[schema = 1] #[schema(nullable)]));
-        let carried = carried_field_attrs(&attrs, true, &[], false);
+        let carried = carried_field_attrs(&attrs, true, (&[], &[]), false);
         assert_eq!(render(&carried), "# [schema = 1] # [schema (nullable)]");
     }
 
@@ -667,7 +670,7 @@ mod tests {
             render(&carried_field_attrs(
                 &field(attrs),
                 schema_derived,
-                &module,
+                (&module, &[]),
                 false
             )),
             expected
@@ -693,7 +696,7 @@ mod tests {
     #[case::cfg_attr_default(quote!(#[cfg_attr(feature = "x", schema(default = 5))]), false)]
     fn detects_schema_default(#[case] attrs: TokenStream, #[case] expected: bool) {
         assert_eq!(
-            carried_field_attrs(&field(attrs), true, &[], false).schema_default,
+            carried_field_attrs(&field(attrs), true, (&[], &[]), false).schema_default,
             expected
         );
     }
@@ -705,7 +708,7 @@ mod tests {
             #[cfg_attr(feature = "y", serde(default))]
             #[cfg_attr(feature = "z", serde(alias = "q"))]
         ));
-        let carried = carried_field_attrs(&attrs, true, &[], false);
+        let carried = carried_field_attrs(&attrs, true, (&[], &[]), false);
         let schema: Vec<String> = carried
             .schema_default_cfgs
             .iter()
@@ -731,7 +734,10 @@ mod tests {
     #[test]
     fn renamed_field_drops_cfg_rename() {
         let attrs = field(quote!(#[cfg_attr(all(), serde(rename = "a"))]));
-        assert_eq!(render(&carried_field_attrs(&attrs, true, &[], true)), "");
+        assert_eq!(
+            render(&carried_field_attrs(&attrs, true, (&[], &[]), true)),
+            ""
+        );
     }
 
     #[rstest]
@@ -769,7 +775,7 @@ mod tests {
     )]
     fn option_wrap_attrs(#[case] attrs: TokenStream, #[case] expected: &str) {
         let carried =
-            carried_field_attrs(&field(attrs), true, &[], false).for_option_wrap(&|_| false);
+            carried_field_attrs(&field(attrs), true, (&[], &[]), false).for_option_wrap(&|_| false);
         assert!(!carried.schema_default);
         assert_eq!(render(&carried), expected);
     }
@@ -811,7 +817,7 @@ mod tests {
     #[case::skip_pins(quote!(#[garde(skip)]), "# [garde (skip)]")]
     #[case::not_a_list(quote!(#[garde] #[garde(= 1)]), "# [garde] # [garde (= 1)]")]
     fn option_wrap_garde(#[case] attrs: TokenStream, #[case] expected: &str) {
-        let carried = carried_field_attrs(&field(attrs), true, &[], false)
+        let carried = carried_field_attrs(&field(attrs), true, (&[], &[]), false)
             .for_option_wrap(&|name| name == "peer");
         assert_eq!(render(&carried), expected);
     }
@@ -825,7 +831,7 @@ mod tests {
             #[cfg_attr(feature = "x", serde(default, skip, skip_deserializing))]
             #[cfg_attr(feature = "y", serde(with = "codec"))]
         ));
-        let carried = carried_field_attrs(&attrs, true, &[], false);
+        let carried = carried_field_attrs(&attrs, true, (&[], &[]), false);
         let rendered = carried.multipart_cfg_serde_attrs();
         assert_eq!(
             quote!(#(#rendered)*).to_string(),
@@ -846,7 +852,7 @@ mod tests {
     #[case::deprecated(quote!(#[deprecated]), false, true)]
     #[case::cfg_attr_deprecated(quote!(#[cfg_attr(all(), deprecated)]), false, true)]
     fn flags(#[case] attrs: TokenStream, #[case] garde: bool, #[case] deprecated: bool) {
-        let carried = carried_field_attrs(&field(attrs), true, &[], false);
+        let carried = carried_field_attrs(&field(attrs), true, (&[], &[]), false);
         assert_eq!((carried.garde, carried.deprecated), (garde, deprecated));
     }
 
@@ -859,7 +865,7 @@ mod tests {
             #[cfg_attr(any(), schema(maximum = 2))]
             #[cfg_attr(unix_like_unknown, schema(maximum = 3))]
         ));
-        let carried = carried_field_attrs(&attrs, false, &[], false);
+        let carried = carried_field_attrs(&attrs, false, (&[], &[]), false);
         let active = carried.active_cfg_schema();
         assert_eq!(quote!(#(#active)*).to_string(), "# [schema (minimum = 1)]");
         assert!(carried.schema_default_cfgs.is_empty());
@@ -867,7 +873,7 @@ mod tests {
 
     #[test]
     fn collects_cfgs() {
-        let carried = carried_field_attrs(&field(quote!(#[cfg(test)])), true, &[], false);
+        let carried = carried_field_attrs(&field(quote!(#[cfg(test)])), true, (&[], &[]), false);
         assert_eq!(carried.cfgs.len(), 1);
     }
 

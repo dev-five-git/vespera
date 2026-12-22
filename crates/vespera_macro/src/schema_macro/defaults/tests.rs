@@ -905,7 +905,8 @@ fn cfg_gated_overrides_gate_the_sea_orm_default(#[case] field: &str, #[case] exp
 #[test]
 fn cfg_serde_default_without_schema_derive_gates_serde_only() {
     let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[cfg_attr(a, serde(default))])];
-    let carried = crate::schema_macro::field_attrs::carried_field_attrs(&attrs, false, &[], false);
+    let carried =
+        crate::schema_macro::field_attrs::carried_field_attrs(&attrs, false, (&[], &[]), false);
     let (serde, schema) = gate_sea_orm_defaults(
         (
             quote!(#[serde(default = "f")]),

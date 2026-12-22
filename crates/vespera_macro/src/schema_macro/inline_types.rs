@@ -360,7 +360,8 @@ fn generate_inline_type_core(
             serde_path_error = serde_path_error.or_else(|| {
                 unreadable_serde_path(&field.attrs, effective_module_path, call_site.as_deref())
             });
-            let carried = carried_field_attrs(&field.attrs, true, effective_module_path, false);
+            let scope = (effective_module_path, [].as_slice());
+            let carried = carried_field_attrs(&field.attrs, true, scope, false);
             let cfg_attrs = carried.cfg_serde_attrs().into_iter();
             kept_attrs.extend(
                 cfg_attrs

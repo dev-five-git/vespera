@@ -16,7 +16,7 @@ use super::file_lookup::call_site_module;
 use super::from_model::{
     FieldMapping, generate_from_model_with_relations, source_column_read, source_field_named,
 };
-use super::garde_paths::reroot_garde_attr;
+use super::garde_paths::{GardeSource, reroot_garde_attr};
 use super::garde_peers::{PeerContext, PeerRef, check_garde_peers};
 use super::inline_types::{
     InlineTypeClaims, generate_inline_relation_type, generate_inline_relation_type_no_relations,
@@ -100,6 +100,7 @@ pub fn generate_schema_type_code(
     let self_path = self_path(&parsed_struct.ident, bindings.as_ref(), &source_module_path);
     super::transformation::name_self_in_paths(&mut parsed_struct, &self_path);
     super::field_attrs::hoist_cfg_attr_cfgs(&mut parsed_struct);
+    let garde = GardeSource::of(&source_module_path, &parsed_struct);
 
     // Extract all field names from source struct for validation
     // Include relation fields since they can be converted to Schema types
@@ -256,8 +257,7 @@ pub fn generate_schema_type_code(
                 .attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("cfg_attr"))
-                && carried_field_attrs(&field.attrs, schema_derived, &source_module_path, false)
-                    .garde)
+                && carried_field_attrs(&field.attrs, schema_derived, garde.field(), false).garde)
     });
     // A carried `#[deprecated]` field: the struct (and so its serde
     // derives) `#[allow(deprecated)]`.
@@ -513,7 +513,7 @@ pub fn generate_schema_type_code(
             let doc_attrs = extract_doc_attrs(&field.attrs);
             let renamed = new_name.is_some();
             let mut carried =
-                carried_field_attrs(&field.attrs, schema_derived, &source_module_path, renamed);
+                carried_field_attrs(&field.attrs, schema_derived, garde.field(), renamed);
             if should_wrap_option {
                 carried = carried.for_option_wrap(&|name| wrapped_fields.contains(name));
             }
@@ -737,7 +737,7 @@ pub fn generate_schema_type_code(
         wrapped: &wrapped_fields,
     };
     checks::check_serde_paths(&parsed_struct.fields, &peer_context, &source_module_path)?;
-    checks::check_field_garde_paths(&parsed_struct.fields, &peer_context, &source_module_path)?;
+    checks::check_field_garde_paths(&parsed_struct.fields, &peer_context, garde.field())?;
     check_garde_peers(&garde_peer_refs, &peer_context, &at)?;
     // Add new fields from `add` parameter
     let add_garde_skip = any_garde.then(|| quote! { #[garde(skip)] });
@@ -771,7 +771,7 @@ pub fn generate_schema_type_code(
             .attrs
             .iter()
             .filter(|attr| attr.path().is_ident("garde"))
-            .map(|attr| reroot_garde_attr(attr, &source_module_path))
+            .map(|attr| reroot_garde_attr(attr, garde.container()))
             .collect()
     } else {
         Vec::new()
@@ -819,7 +819,7 @@ pub fn generate_schema_type_code(
     // E0616; the `From` is left out instead).
     let buildable = input.add.is_none() && !has_relation_fields && all_readable;
     checks::check_container_default_path(&parsed_struct.attrs, buildable, &source_module_path)?;
-    checks::check_container_garde_path(&parsed_struct.attrs, any_garde, &source_module_path)?;
+    checks::check_container_garde_path(&parsed_struct.attrs, any_garde, garde.container())?;
 
     // In multipart mode, skip From and from_model impls entirely
     let source_type: &syn::Type = &input.source_type;

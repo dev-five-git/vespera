@@ -10,7 +10,7 @@ use crate::parser::strip_raw_prefix_owned;
 
 use super::super::field_selection::resolve_name;
 use super::super::from_model::FieldMapping;
-use super::super::garde_paths::unreadable_garde_path;
+use super::super::garde_paths::{RuleScope, unreadable_garde_path};
 use super::super::garde_peers::PeerContext;
 use super::super::input::SchemaTypeInput;
 use super::super::transformation::{
@@ -204,11 +204,12 @@ fn emitted_field(field: &syn::Field, name: Option<&String>, peer: &PeerContext<'
 
 /// The garde rule paths of the emitted fields must name items the call site can
 /// read: a private `check_name` of the source module is E0603 in the DTO
-/// emitted elsewhere (SM2-2-M1).
+/// emitted elsewhere (SM2-2-M1). `source` is the source module and the names
+/// garde binds around the rules (`GardeSource`).
 pub(super) fn check_field_garde_paths(
     fields: &syn::Fields,
     peer: &PeerContext<'_>,
-    source_module: &[String],
+    source: RuleScope<'_>,
 ) -> syn::Result<()> {
     let call_site = super::super::file_lookup::call_site_module();
     let refused = fields.iter().find_map(|field| {
@@ -216,9 +217,8 @@ pub(super) fn check_field_garde_paths(
             .ident
             .as_ref()
             .map(|ident| strip_raw_prefix_owned(ident.to_string()));
-        emitted_field(field, name.as_ref(), peer).then(|| {
-            unreadable_garde_path(&field.attrs, source_module, call_site.as_deref(), true)
-        })?
+        emitted_field(field, name.as_ref(), peer)
+            .then(|| unreadable_garde_path(&field.attrs, source, call_site.as_deref(), true))?
     });
     refused.map_or(Ok(()), Err)
 }
@@ -228,11 +228,11 @@ pub(super) fn check_field_garde_paths(
 pub(super) fn check_container_garde_path(
     attrs: &[syn::Attribute],
     any_garde: bool,
-    source_module: &[String],
+    source: RuleScope<'_>,
 ) -> syn::Result<()> {
     let call_site = super::super::file_lookup::call_site_module();
     let container: &[syn::Attribute] = if any_garde { attrs } else { &[] };
-    unreadable_garde_path(container, source_module, call_site.as_deref(), false).map_or(Ok(()), Err)
+    unreadable_garde_path(container, source, call_site.as_deref(), false).map_or(Ok(()), Err)
 }
 
 /// `#[serde(transparent)]` (copied from the source) is serde's newtype form:

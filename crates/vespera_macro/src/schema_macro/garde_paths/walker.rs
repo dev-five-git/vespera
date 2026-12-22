@@ -12,36 +12,10 @@ use super::super::file_lookup::is_extern_crate;
 use super::super::module_scope::Namespace;
 use super::format::{format_captures, ident_of, named_arg};
 use super::resolve::{Imports, Resolver};
-
-/// The value namespace: bindings, functions, constants, constructors.
-const VALUE: u8 = 1;
-/// The type namespace: types, traits, modules.
-const TYPE: u8 = 2;
-
-/// A name the walked expression declares, and the namespaces it is in: a
-/// `let` binds a value only, so the type or module of that name is still the
-/// source module's (`let checks = checks::load();`).
-struct Local {
-    name: String,
-    spaces: u8,
-}
-
-impl Local {
-    fn new(ident: &syn::Ident, spaces: u8) -> Self {
-        Self {
-            name: ident.unraw().to_string(),
-            spaces,
-        }
-    }
-}
-
-/// Whether `locals` declares `ident` in one of `spaces`.
-fn is_local(locals: &[Local], ident: &syn::Ident, spaces: u8) -> bool {
-    let ident = ident.unraw();
-    locals
-        .iter()
-        .any(|local| local.spaces & spaces != 0 && ident == local.name.as_str())
-}
+use super::scope::{
+    BlockNames, Local, TYPE, VALUE, block_items, globs_out, is_local, item_generics, item_names,
+    pat_bindings, use_names,
+};
 
 /// The walker: the names of the source module, and the names in scope at the
 /// node being walked (closure and `fn` parameters, `let`, match arms, `if let`
@@ -60,10 +34,17 @@ pub(super) struct Walker<'a> {
     /// and reaches the source module by `super::` alone
     /// ([`Self::reroot_in_mod`]).
     mods: usize,
+    /// The innermost of those `mod`s glob-imports the source module (`use
+    /// super::*;`): the names it does not declare are read as the source
+    /// module's ([`Self::visit_block_mod`]).
+    open: bool,
     /// Nothing can be imported around what is walked (a type outside any
     /// expression): a name the crate does not name is guessed
     /// ([`Resolver::reroot_or_guess`]).
     guess: bool,
+    /// The second walk over an expression that reads names garde binds and
+    /// needs imports around it ([`Self::reborrowing`]): nothing is re-rooted.
+    reborrow: bool,
 }
 
 /// Whether `path` starts at a root no glob import can shadow.
@@ -75,12 +56,14 @@ fn rooted(path: &syn::Path) -> bool {
 
 /// Whether the head of `path` is a crate (`std::..`, an `--extern` one) when
 /// more follows it (`more`): it names the same item in every module, so no
-/// glob import is read for it. A name alone is no crate.
+/// glob import is read for it. A name alone is no crate, and neither is
+/// `alloc` unless it is linked by that name: without an `extern crate alloc;`
+/// it is a module a glob import supplies (`use std::*;`).
 fn crate_rooted(path: &syn::Path, more: bool) -> bool {
     let head = path.segments.first().filter(|_| more);
     head.is_some_and(|head| {
         let head = head.ident.unraw().to_string();
-        matches!(head.as_str(), "std" | "core" | "alloc") || is_extern_crate(&head)
+        matches!(head.as_str(), "std" | "core") || is_extern_crate(&head)
     })
 }
 
@@ -92,8 +75,45 @@ impl<'a> Walker<'a> {
             locals: Vec::new(),
             shadowed: 0,
             mods: 0,
+            open: false,
             guess: false,
+            reborrow: false,
         }
+    }
+
+    /// A walker over an expression already walked, whose imports
+    /// ([`import_around`]) bind again the names garde binds that it reads.
+    /// Those bindings end with the block of the imports, and a closure that
+    /// reads one as it is (`check(v, ctx)`, `"{ctx}"`) borrows the binding
+    /// itself, which it then outlives (E0597; `ctx.max` borrows what the
+    /// binding refers to). Every such name is a reference: each read becomes
+    /// `(&*name)`, the same reference, borrowed from what it refers to. A
+    /// name under a block's glob import, which may be that import's, stays.
+    pub const fn reborrowing(names: &'a mut Resolver) -> Self {
+        let mut walker = Self::new(names);
+        walker.reborrow = true;
+        walker
+    }
+
+    /// Whether the value `ident` is a name garde binds around the rule
+    /// ([`Resolver::local`], which the first walk tells of each one it reads).
+    fn garde_binds(&mut self, ident: &syn::Ident) -> bool {
+        if self.reborrow {
+            self.names.binds(ident)
+        } else {
+            self.names.local(ident)
+        }
+    }
+
+    /// Whether the second walk reads the expression `path` as a name garde
+    /// binds.
+    fn reborrows(&self, path: &syn::ExprPath) -> bool {
+        let ident = path.path.get_ident().filter(|_| path.qself.is_none());
+        let unshadowed = self.reborrow && self.mods == 0 && self.shadowed == 0;
+        unshadowed
+            && ident.is_some_and(|ident| {
+                !self.bound(&path.path, Namespace::Value) && self.names.binds(ident)
+            })
     }
 
     /// A walker over a type outside any expression.
@@ -119,10 +139,23 @@ impl<'a> Walker<'a> {
     /// `path` re-rooted unless the expression declares its head; `self` is the
     /// validated value. Whether it was re-rooted.
     fn reroot(&mut self, path: &mut syn::Path, ns: Namespace) -> bool {
-        if self.mods > 0 {
+        if self.reborrow {
+            return false;
+        }
+        if self.sealed(path) {
             return self.reroot_in_mod(path, ns);
         }
         if path.is_ident("self") || self.bound(path, ns) {
+            return false;
+        }
+        // A value garde binds around the rule (the context, a sibling field)
+        // is that binding, whatever the source module names. A `mod` sees no
+        // binding.
+        if self.mods == 0
+            && ns == Namespace::Value
+            && let Some(ident) = path.get_ident()
+            && self.garde_binds(ident)
+        {
             return false;
         }
         if self.guess {
@@ -133,6 +166,54 @@ impl<'a> Walker<'a> {
             return false;
         }
         self.known(path, ns)
+    }
+
+    /// Whether `path` is read by [`Self::reroot_in_mod`]: any path inside a
+    /// `mod` a block declares, unless that `mod` glob-imports the source
+    /// module and the path starts at a name (which that import may supply).
+    fn sealed(&self, path: &syn::Path) -> bool {
+        self.mods > 0 && (!self.open || rooted(path))
+    }
+
+    /// Whether a name alone is read as the source module names it: outside
+    /// every `mod` a block declares, or in one that glob-imports the source
+    /// module.
+    const fn reads_source(&self) -> bool {
+        !self.reborrow && (self.mods == 0 || self.open)
+    }
+
+    /// A `mod` a block declares. It sees nothing around it: not the names of
+    /// the rule's blocks, not what garde binds, not what is imported around
+    /// the rule. One that glob-imports the source module (`use super::*;`)
+    /// reads every name it does not declare as that module names it, private
+    /// items and imports included, which the same glob import does not bring
+    /// where the rule is emitted: its body is walked like the rule itself,
+    /// with the names it declares in scope, and what such a walk imports
+    /// around a rule is imported into the `mod`, with every glob import of
+    /// the source module that cannot be read.
+    fn visit_block_mod(&mut self, module: &mut syn::ItemMod) {
+        let Some((_, items)) = module.content.as_mut().filter(|_| !self.reborrow) else {
+            return;
+        };
+        self.mods += 1;
+        let depth = self.mods;
+        let leaves = |item: &syn::Item| matches!(item, syn::Item::Use(item) if item.leading_colon.is_none() && globs_out(&item.tree, depth));
+        let open = items.iter().any(leaves);
+        let declared = open.then(|| item_names(&items.iter().collect::<Vec<_>>()).locals);
+        let locals = std::mem::replace(&mut self.locals, declared.unwrap_or_default());
+        let shadowed = std::mem::take(&mut self.shadowed);
+        let around = open.then(|| self.names.enter_mod());
+        let was_open = std::mem::replace(&mut self.open, open);
+        for item in items.iter_mut() {
+            self.visit_item_mut(item);
+        }
+        if let Some(around) = around {
+            let imports = self.names.leave_mod(around);
+            let imports: syn::File = syn::parse_quote!(#imports);
+            items.extend(imports.items);
+        }
+        (self.locals, self.shadowed, self.open) = (locals, shadowed, was_open);
+        self.mods -= 1;
     }
 
     /// `path` re-rooted when the crate names it in the source module. A name
@@ -231,9 +312,10 @@ impl<'a> Walker<'a> {
     /// ([`Resolver::pattern`]); the others bind. An identifier with a subpattern
     /// or a `ref` / `mut` binding is never a constant (its subpattern still is
     /// one: `x @ MAX`), and a name in scope (a block's `const`) is the local
-    /// one. Inside a `mod` a block declares, a name is that module's own.
+    /// one. Inside a `mod` a block declares, a name is that module's own, unless
+    /// the `mod` glob-imports the source module.
     fn constant_patterns(&mut self, pat: &mut syn::Pat) {
-        if self.mods == 0 {
+        if self.reads_source() {
             ConstantPatterns(self.names, &self.locals, self.shadowed > 0).visit_pat_mut(pat);
         }
     }
@@ -281,7 +363,7 @@ impl<'a> Walker<'a> {
             let named = |local: &&Local| local.spaces & spaces != 0 && head == local.name.as_str();
             locals.iter().filter(named).count()
         };
-        let found = if self.mods > 0 {
+        let found = if self.sealed(&path) {
             self.reroot_in_mod(&mut path, Namespace::Type)
         } else {
             let mine = declared(&self.locals) == declared(own);
@@ -383,144 +465,15 @@ impl VisitMut for ConstantPatterns<'_> {
     fn visit_expr_mut(&mut self, _expr: &mut syn::Expr) {}
 }
 
-/// The identifiers `pat` binds, however nested the pattern is (tuple-struct,
-/// struct, slice, or-patterns). Only the identifiers
-/// [`Walker::constant_patterns`] left as they are bind: a constant, unit
-/// struct or variant pattern is a path by then. The expressions of the pattern
-/// name no binding.
-fn pat_bindings(pat: &syn::Pat) -> Vec<&syn::Ident> {
-    struct Binders<'ast>(Vec<&'ast syn::Ident>);
-
-    impl<'ast> syn::visit::Visit<'ast> for Binders<'ast> {
-        fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-            self.0.push(&pat.ident);
-            syn::visit::visit_pat_ident(self, pat);
-        }
-
-        fn visit_expr(&mut self, _expr: &'ast syn::Expr) {}
-    }
-
-    let mut binders = Binders(Vec::new());
-    syn::visit::Visit::visit_pat(&mut binders, pat);
-    binders.0
-}
-
-/// The names a block declares: the ones that can be listed, and whether a
-/// glob import brings in more (`opaque`).
-#[derive(Default)]
-struct BlockNames {
-    locals: Vec<Local>,
-    opaque: bool,
-}
-
-/// The names the items of `stmts` declare, and the names its `use` items
-/// import: items are visible in their whole block, before their declaration.
-fn item_names(stmts: &[syn::Stmt]) -> BlockNames {
-    let mut names = BlockNames::default();
-    for stmt in stmts {
-        let syn::Stmt::Item(item) = stmt else {
-            continue;
-        };
-        let (ident, spaces) = match item {
-            syn::Item::Const(item) => (&item.ident, VALUE),
-            syn::Item::Static(item) => (&item.ident, VALUE),
-            syn::Item::Fn(item) => (&item.sig.ident, VALUE),
-            syn::Item::Enum(item) => (&item.ident, TYPE),
-            syn::Item::Mod(item) => (&item.ident, TYPE),
-            syn::Item::Trait(item) => (&item.ident, TYPE),
-            syn::Item::Type(item) => (&item.ident, TYPE),
-            syn::Item::Union(item) => (&item.ident, TYPE),
-            // A tuple or unit struct is its own constructor, a value.
-            syn::Item::Struct(item) => match item.fields {
-                syn::Fields::Named(_) => (&item.ident, TYPE),
-                _ => (&item.ident, TYPE | VALUE),
-            },
-            syn::Item::Use(item) => {
-                use_names(&item.tree, None, false, stmts, &mut names);
-                continue;
-            }
-            _ => continue,
-        };
-        names.locals.push(Local::new(ident, spaces));
-    }
-    names
-}
-
-/// The names a `use` tree brings in, in either namespace: `parent` is the
-/// segment the tree hangs from, `first` whether that segment starts the path.
-/// A glob of an enum the block declares (`use Loc::*;`) brings in its
-/// variants; any other glob brings in names nobody can list.
-fn use_names<'ast>(
-    tree: &'ast syn::UseTree,
-    parent: Option<&'ast syn::Ident>,
-    first: bool,
-    stmts: &'ast [syn::Stmt],
-    names: &mut BlockNames,
-) {
-    let both = TYPE | VALUE;
-    match tree {
-        syn::UseTree::Path(path) => use_names(
-            &path.tree,
-            Some(&path.ident),
-            parent.is_none(),
-            stmts,
-            names,
-        ),
-        // `use a::{self};` imports `a`.
-        syn::UseTree::Name(name) if name.ident == "self" => {
-            let module = parent.map(|ident| Local::new(ident, both));
-            names.locals.extend(module);
-        }
-        syn::UseTree::Name(name) => names.locals.push(Local::new(&name.ident, both)),
-        syn::UseTree::Rename(rename) => names.locals.push(Local::new(&rename.rename, both)),
-        syn::UseTree::Glob(_) => {
-            let block_enum = parent.filter(|_| first).into_iter();
-            let listed = names.locals.len();
-            let variants = block_enum.flat_map(|parent| block_variants(stmts, parent));
-            names.locals.extend(variants);
-            names.opaque |= names.locals.len() == listed;
-        }
-        syn::UseTree::Group(group) => group
-            .items
-            .iter()
-            .for_each(|tree| use_names(tree, parent, first, stmts, names)),
-    }
-}
-
-/// The variants of the enum `name` that `stmts` declares.
-fn block_variants<'ast>(
-    stmts: &'ast [syn::Stmt],
-    name: &'ast syn::Ident,
-) -> impl Iterator<Item = Local> + 'ast {
-    stmts
-        .iter()
-        .filter_map(move |stmt| match stmt {
-            syn::Stmt::Item(syn::Item::Enum(item)) if item.ident == *name => Some(&item.variants),
-            _ => None,
-        })
-        .flatten()
-        .map(|variant| Local::new(&variant.ident, TYPE | VALUE))
-}
-
-/// The generic parameters an item declares for its fields, methods or body
-/// (a `fn` declares its own with its signature).
-const fn item_generics(item: &syn::Item) -> Option<&syn::Generics> {
-    match item {
-        syn::Item::Enum(item) => Some(&item.generics),
-        syn::Item::Impl(item) => Some(&item.generics),
-        syn::Item::Struct(item) => Some(&item.generics),
-        syn::Item::Trait(item) => Some(&item.generics),
-        syn::Item::Type(item) => Some(&item.generics),
-        syn::Item::Union(item) => Some(&item.generics),
-        _ => None,
-    }
-}
-
 impl VisitMut for Walker<'_> {
     fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
         match expr {
             syn::Expr::Path(path) => {
                 self.qualified(&mut path.qself, &mut path.path, Namespace::Value);
+                if self.reborrows(path) {
+                    let name = &path.path;
+                    *expr = syn::parse_quote!((&*#name));
+                }
             }
             // The body names the source module's constants like any other
             // expression (`|v| v.len() <= MAX`); the parameters shadow the
@@ -601,7 +554,7 @@ impl VisitMut for Walker<'_> {
     /// A generic argument that is a single name parses as a type: a constant
     /// of the source module (`Buf::<MAX>`) is re-rooted as the value it is.
     fn visit_generic_argument_mut(&mut self, argument: &mut syn::GenericArgument) {
-        if self.mods == 0
+        if self.reads_source()
             && let syn::GenericArgument::Type(syn::Type::Path(ty)) = argument
             && ty.qself.is_none()
             && let Some(ident) = ty.path.get_ident()
@@ -628,7 +581,7 @@ impl VisitMut for Walker<'_> {
     /// scope for all of it.
     fn visit_block_mut(&mut self, block: &mut syn::Block) {
         let depth = self.locals.len();
-        let names = item_names(&block.stmts);
+        let names = item_names(&block_items(&block.stmts));
         self.locals.extend(names.locals);
         self.shadowed += usize::from(names.opaque);
         for stmt in &mut block.stmts {
@@ -649,7 +602,7 @@ impl VisitMut for Walker<'_> {
     fn visit_item_mut(&mut self, item: &mut syn::Item) {
         let depth = self.locals.len();
         if let syn::Item::Use(item) = item {
-            if item.leading_colon.is_none() {
+            if item.leading_colon.is_none() && !self.reborrow {
                 let mut own = BlockNames::default();
                 use_names(&item.tree, None, false, &[], &mut own);
                 self.reroot_use(&mut item.tree, &own.locals);
@@ -659,10 +612,11 @@ impl VisitMut for Walker<'_> {
         if let Some(generics) = item_generics(item) {
             self.declare(generics);
         }
-        let module = usize::from(matches!(item, syn::Item::Mod(_)));
-        self.mods += module;
+        if let syn::Item::Mod(module) = item {
+            self.visit_block_mod(module);
+            return;
+        }
         visit_mut::visit_item_mut(self, item);
-        self.mods -= module;
         self.locals.truncate(depth);
     }
 
@@ -778,7 +732,19 @@ impl VisitMut for Walker<'_> {
             for capture in captures {
                 let ident = syn::Ident::new(&capture, Span::call_site());
                 let local = is_local(&self.locals, &ident, VALUE);
-                if named.contains(&capture) || local || self.mods > 0 {
+                if named.contains(&capture) || local {
+                    continue;
+                }
+                // What garde binds is captured as written (no `mod` sees it),
+                // and on the second walk by an argument of its name.
+                if self.mods == 0 && self.garde_binds(&ident) {
+                    if self.reborrow && self.shadowed == 0 {
+                        args.push(syn::parse_quote!(#ident = (&*#ident)));
+                        named.push(capture);
+                    }
+                    continue;
+                }
+                if !self.reads_source() {
                     continue;
                 }
                 if self.shadowed > 0 {
@@ -852,11 +818,27 @@ const NON_EXPRESSION_MACROS: &[&str] = &[
 /// a catch-all binding in the DTO's module). The block stands where the
 /// expression stood, so a closure's parameters and their types read the
 /// imports too, as they read the source module's.
+///
+/// A glob import of a block shadows what is bound outside the block, which a
+/// glob import of a module does not: the names garde binds that the
+/// expression reads (`bound`: the context, a sibling field) are kept in a
+/// tuple before the imports and bound again after them, where a `let` shadows
+/// every import of its block.
 pub(super) fn import_around(expr: &mut syn::Expr, imports: &Imports) {
-    let Imports { outer, inner } = imports;
-    *expr = if inner.is_empty() {
-        syn::parse_quote!({ #outer #expr })
+    let Imports {
+        outer,
+        inner,
+        bound,
+    } = imports;
+    let again = (!bound.is_empty()).then(|| quote!(let (#(#bound,)*) = __vespera_bound;));
+    let imported: syn::Expr = if inner.is_empty() {
+        syn::parse_quote!({ #outer #again #expr })
     } else {
-        syn::parse_quote!({ #outer { #inner #expr } })
+        syn::parse_quote!({ #outer { #inner #again #expr } })
+    };
+    *expr = if again.is_some() {
+        syn::parse_quote!({ let __vespera_bound = (#(#bound,)*); #imported })
+    } else {
+        imported
     };
 }
