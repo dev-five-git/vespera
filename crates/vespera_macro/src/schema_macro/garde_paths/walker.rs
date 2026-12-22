@@ -363,30 +363,35 @@ fn use_names<'ast>(
     parent: Option<&'ast syn::Ident>,
     first: bool,
     stmts: &'ast [syn::Stmt],
-    out: &mut BlockNames,
+    names: &mut BlockNames,
 ) {
     let both = TYPE | VALUE;
-    let names = &mut out.locals;
     match tree {
-        syn::UseTree::Path(path) => {
-            use_names(&path.tree, Some(&path.ident), parent.is_none(), stmts, out);
-        }
+        syn::UseTree::Path(path) => use_names(
+            &path.tree,
+            Some(&path.ident),
+            parent.is_none(),
+            stmts,
+            names,
+        ),
         // `use a::{self};` imports `a`.
         syn::UseTree::Name(name) if name.ident == "self" => {
-            names.extend(parent.map(|ident| Local::new(ident, both)));
+            let module = parent.map(|ident| Local::new(ident, both));
+            names.locals.extend(module);
         }
-        syn::UseTree::Name(name) => names.push(Local::new(&name.ident, both)),
-        syn::UseTree::Rename(rename) => names.push(Local::new(&rename.rename, both)),
+        syn::UseTree::Name(name) => names.locals.push(Local::new(&name.ident, both)),
+        syn::UseTree::Rename(rename) => names.locals.push(Local::new(&rename.rename, both)),
         syn::UseTree::Glob(_) => {
             let block_enum = parent.filter(|_| first).into_iter();
-            let listed = names.len();
-            names.extend(block_enum.flat_map(|parent| block_variants(stmts, parent)));
-            out.opaque |= out.locals.len() == listed;
+            let listed = names.locals.len();
+            let variants = block_enum.flat_map(|parent| block_variants(stmts, parent));
+            names.locals.extend(variants);
+            names.opaque |= names.locals.len() == listed;
         }
         syn::UseTree::Group(group) => group
             .items
             .iter()
-            .for_each(|tree| use_names(tree, parent, first, stmts, out)),
+            .for_each(|tree| use_names(tree, parent, first, stmts, names)),
     }
 }
 
