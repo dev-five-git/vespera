@@ -27,6 +27,7 @@ pub mod path;
 pub mod rejection;
 pub mod secured;
 pub mod shapes;
+pub mod trailing_slash;
 pub mod r#type;
 pub mod typed_form;
 pub mod typed_header;
