@@ -269,4 +269,50 @@ mod tests {
         install_shared(None);
         assert!(line_index(&file).is_some());
     }
+
+    /// A derivation that panics leaves its slot empty (`OnceLock` does not
+    /// poison): the next worker that needs the file derives it, and the table
+    /// still answers. A worker that dies holding the table's lock poisons the
+    /// `Mutex`; the table recovers it instead of panicking the expansion.
+    #[test]
+    fn a_dead_worker_leaves_the_table_usable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("a.rs");
+        std::fs::write(&file, "pub struct Short;").unwrap();
+        super::super::bump_epoch();
+        let content = super::super::get_file_content(&file).unwrap();
+        let table = Arc::new(SharedLines::default());
+
+        // A slot whose derivation panics.
+        let slot = Arc::new(Slot {
+            _content: Arc::clone(&content),
+            lines: OnceLock::new(),
+        });
+        let key = (file.clone(), Arc::as_ptr(&content).addr());
+        table.slots.lock().unwrap().insert(key, Arc::clone(&slot));
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot.lines.get_or_init(|| panic!("derivation died"));
+        }));
+        assert!(died.is_err());
+        assert!(slot.lines.get().is_none(), "the slot stays empty");
+        assert!(
+            table.lines_of(&file).is_some(),
+            "the next worker derives it"
+        );
+
+        // A worker that dies holding the table's lock.
+        let poisoner = Arc::clone(&table);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = poisoner.slots.lock().unwrap();
+            panic!("worker died holding the table");
+        }));
+        assert!(table.slots.is_poisoned());
+        let bad = temp.path().join("bad.rs");
+        std::fs::write(&bad, "mod {").unwrap();
+        assert!(
+            table.lines_of(&bad).is_none(),
+            "a poisoned table still answers"
+        );
+        assert!(table.lines_of(&file).is_some());
+    }
 }
