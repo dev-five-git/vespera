@@ -151,6 +151,20 @@ fn declared_module_names(#[case] segments: &[&str], #[case] expected: &[&str]) {
     "#[cfg_attr(false, path = \"users_unix.rs\")] pub mod users;",
     &["users"], &["users"], &[]
 )]
+// A file a decided `cfg_attr` does not load in this build is the module under
+// the `#[cfg(..)]` that would load it (never a module no `mod` declares).
+#[case::statically_false_path_file(
+    "#[cfg_attr(false, path = \"users_unix.rs\")] pub mod users;",
+    &["users_unix"], &["users"], &["false"]
+)]
+#[case::own_name_file_beside_a_true_arm(
+    "#[cfg_attr(all(), path = \"users_all.rs\")] pub mod users;",
+    &["users"], &["users"], &["not(all ())"]
+)]
+#[case::arm_after_a_true_one(
+    "#[cfg_attr(all(), path = \"users_all.rs\")] #[cfg_attr(unix, path = \"users_unix.rs\")] pub mod users;",
+    &["users_unix"], &["users"], &["not(all ())", "unix"]
+)]
 #[case::undecided_path_file(
     "#[cfg_attr(unix, path = \"users_unix.rs\")] pub mod users;",
     &["users_unix"], &["users"], &["unix"]

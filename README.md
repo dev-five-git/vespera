@@ -689,7 +689,11 @@ honoured and a module qualifier picks between same-named types. When two
 documented types share a Rust name and one keeps it as its schema name
 (`a::Page`, and `b::Page` renamed with `#[schema(name = "RowPage")]`), a bare
 `Page` means the one the module writing it imports, in a handler signature, a
-`responses` entry and a struct field alike. A bare name that two renamed types
+`responses` entry and a struct field alike. A documented type imported under
+another name (`use crate::models::User as UserModel;`) is documented as that
+type wherever the new name is written; the rename must be written in a route
+file or in a file that declares a documented type (a rename made only in some
+other module and imported from there is documented as any value, `{}`). A bare name that two renamed types
 share is a compile error: write the module-qualified path. A JSON `$ref` to that schema is emitted
 under that status; a type defined elsewhere (a merged child app) is referenced by
 its last path segment. `error_status = [400, 404]` remains available for schema-less extra

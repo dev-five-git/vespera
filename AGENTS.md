@@ -499,7 +499,9 @@ bun run changepacks                   # @changepacks/cli version bumps
 # --- Cache differential (hit == miss) ---
 # Cold, warm, mtime-reset and touched-file expansions of a crate must give the
 # same tokens and the same openapi.json (`--each` touches every source file);
-# a planted stale route cache must be detected (the negative control).
+# a planted stale route cache must be detected (the negative control) and is
+# removed however the script ends. Needs bash 4+ and GNU touch / sed (Linux,
+# WSL, Git Bash; refused up front with the tools macOS ships).
 scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
 scripts/expand-diff.sh target/stress-app/r500   # after gen-stress-app.ps1 -Routes 500
 

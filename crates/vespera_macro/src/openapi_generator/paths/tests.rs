@@ -315,20 +315,19 @@ fn find_duplicate_operation_id_reports_both_locations() {
     );
 }
 
-#[test]
-fn route_storage_dedup_skips_already_in_ast() {
-    // When a route's `fn_sig_str` was already discovered by parsing the
-    // source file via `file_cache`, the storage-parse step must skip
-    // re-parsing it — exercises the `already_in_ast → return None`
-    // branch inside `route_fn_cache` construction.
-    //
-    // The stored signature returns `i32` while the file returns `String`: only
-    // the file's signature may be used, so the response schema must be a
-    // string. Had the storage entry been parsed instead, it would be an
-    // integer.
+// A route with both a stored signature and its file's AST (the stored one
+// returns `i32`, the file's `String`, so the response schema tells which was
+// read). In a file that declares a test-only route the AST decides: the stored
+// entry may be the test-only twin (R96-MR0-M1). In any other file the stored
+// signature is the handler's own and is built on a worker, whatever AST the
+// collector kept (a gated handler makes it read the file whole).
+#[rstest]
+#[case::file_with_a_test_only_route(true, "string")]
+#[case::any_other_file(false, "integer")]
+fn route_storage_and_file_ast_of_one_handler(#[case] test_only_file: bool, #[case] expected: &str) {
     let route_file_path = "/virtual/users.rs".to_string();
     let route_src = "pub fn get_users() -> String { \"users\".to_string() }";
-    let stored_src = "pub fn get_users() -> i32 { 1 }";
+    let stored_src = "fn get_users () -> i32";
     let parsed: syn::File = syn::parse_str(route_src).expect("route src parses");
     let mut file_cache: HashMap<String, syn::File> = HashMap::new();
     file_cache.insert(route_file_path.clone(), parsed);
@@ -337,6 +336,15 @@ fn route_storage_dedup_skips_already_in_ast() {
     metadata
         .routes
         .push(route_meta("GET", "/users", "get_users", &route_file_path));
+    if test_only_file {
+        metadata
+            .test_only_routes
+            .push(crate::metadata::TestOnlyRoute {
+                file_path: route_file_path.clone(),
+                function_name: "only_in_tests".to_string(),
+                method: "get".to_string(),
+            });
+    }
 
     let route_storage = vec![StoredRouteInfo {
         own_test_only: false,
@@ -384,7 +392,7 @@ fn route_storage_dedup_skips_already_in_ast() {
         .and_then(|media| media.schema.as_ref())
         .expect("response schema");
     let schema = serde_json::to_value(schema).expect("schema serialises");
-    assert_eq!(schema["type"], "string", "{schema}");
+    assert_eq!(schema["type"], expected, "{schema}");
 }
 
 #[test]

@@ -21,6 +21,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use syn::visit_mut::VisitMut;
 
@@ -28,11 +29,6 @@ use super::rust_scope;
 use crate::metadata::{CollectedMetadata, StructMetadata};
 use crate::parser::ident_text;
 use crate::schema_macro::module_scope::{Resolved, resolve_name, segment_ident};
-
-/// How many `use`s a name is followed through to its declaration
-/// ([`SharedIdents::declaration_of`]): a re-export chain is a few links, and
-/// two `use`s naming each other (which rustc rejects) must not loop.
-const MAX_USE_HOPS: usize = 8;
 
 /// The Rust idents more than one declaration shares, and the crate paths of
 /// those declarations (`crate::b::Page`) with the schema name of each.
@@ -49,6 +45,13 @@ fn declared_ident(meta: &StructMetadata) -> Option<&str> {
         let (base, _) = meta.source_identity.as_deref()?.rsplit_once('@')?;
         Some(base.rsplit_once("::")?.1.trim_start_matches("r#"))
     })
+}
+
+/// The file a struct is declared in, as its source identity
+/// (`file::Ident@line:column`) spells it.
+fn source_file(meta: &StructMetadata) -> Option<&str> {
+    let (base, _) = meta.source_identity.as_deref()?.rsplit_once('@')?;
+    Some(base.rsplit_once("::")?.0)
 }
 
 /// The module (`["crate", ..]`) a struct is declared in, from its source
@@ -100,28 +103,111 @@ impl SharedIdents {
         shared
     }
 
+    /// The shared idents of `metadata` with the imports its files rename
+    /// ([`Self::with_renames`]): what a generation resolves names with.
+    pub fn of_metadata(metadata: &CollectedMetadata) -> Self {
+        let routes = metadata.routes.iter();
+        Self::of(&metadata.structs).with_renames(
+            &metadata.structs,
+            routes.map(|route| Path::new(route.file_path.as_str())),
+        )
+    }
+
+    /// With the imports that rename a documented type (`use
+    /// crate::models::User as UserModel;`): the new name is no component, so
+    /// the type conversion documented a use of it as any value. It is resolved
+    /// like a shared ident instead, through the scope of the module that
+    /// writes it, down to the declaration it renames.
+    ///
+    /// Only a rename written in a file of a documented type or in one of
+    /// `route_files` counts (the route-cache key reads those files already),
+    /// and only one of an ident some documented type declares, or of such a
+    /// rename. The usual crate has none: it pays one lookup of each file's
+    /// renames (`module_scope::renamed_imports`, off the parse its other facets
+    /// share: the verdicts and `#[route]` ask for those of the same files) and one
+    /// pass over its struct idents.
+    pub fn with_renames<'a>(
+        mut self,
+        structs: impl IntoIterator<Item = &'a StructMetadata>,
+        route_files: impl IntoIterator<Item = &'a Path>,
+    ) -> Self {
+        let structs: Vec<&StructMetadata> = structs.into_iter().collect();
+        let declaring: HashSet<&str> = structs
+            .iter()
+            .filter_map(|meta| source_file(meta))
+            .collect();
+        let files: HashSet<&Path> = declaring
+            .into_iter()
+            .map(Path::new)
+            .chain(route_files)
+            .collect();
+        let mut renamed: Vec<(String, String)> = files
+            .into_iter()
+            .flat_map(crate::schema_macro::module_scope::renamed_imports)
+            .collect();
+        if renamed.is_empty() {
+            return self;
+        }
+        renamed.sort_unstable();
+        // The declarations of the idents the renames name, on either side.
+        let mut declared: HashMap<&str, Vec<(String, String)>> = renamed
+            .iter()
+            .flat_map(|(source, name)| [source.as_str(), name.as_str()])
+            .map(|ident| (ident, Vec::new()))
+            .collect();
+        for meta in structs {
+            if let Some(ident) = declared_ident(meta)
+                && let Some(declarations) = declared.get_mut(ident)
+                && let Some(module) = declaring_module(meta)
+            {
+                declarations.push((format!("{}::{ident}", module.join("::")), meta.name.clone()));
+            }
+        }
+        // A rename of a rename (`use api::U as UserModel;` after `use
+        // models::User as U;`) is found once the first one is.
+        loop {
+            let before = self.idents.len();
+            for (source, name) in &renamed {
+                if declared[source.as_str()].is_empty() && !self.idents.contains(source) {
+                    continue;
+                }
+                self.idents.insert(name.clone());
+                // The new name may be another type's own ident too.
+                for ident in [source, name] {
+                    self.paths.extend(declared[ident.as_str()].iter().cloned());
+                }
+            }
+            if self.idents.len() == before {
+                return self;
+            }
+        }
+    }
+
     /// The crate path of the declaration of a shared ident that the path
     /// `segments`, written in `module` (`["crate", ..]`), names. The path is
     /// resolved in the module's scope, then followed through the `use`s that
     /// only pass the name on: `crate::api::Page` for a `pub use
     /// crate::b::Page;` in `api`, or a parent's private import named by
     /// `super::Page`, is what that module means by `Page`. `None` when the
-    /// path leads to no such declaration within [`MAX_USE_HOPS`].
+    /// path leads to no such declaration. However long the chain of `use`s,
+    /// it is followed to its end: a name left unresolved is looked up by its
+    /// ident alone, which may be another module's type. Two `use`s naming each
+    /// other (which rustc rejects) end at the path seen twice.
     fn declaration_of(&self, segments: &[String], module: &[String]) -> Option<Vec<String>> {
         let Resolved::Path(mut path) = resolve_name(segments, module) else {
             return None;
         };
-        for _ in 0..MAX_USE_HOPS {
-            if self.paths.contains_key(&path.join("::")) {
-                return Some(path);
-            }
+        let mut seen = HashSet::new();
+        while !self.paths.contains_key(&path.join("::")) {
             let (name, owner) = path.split_last()?;
-            match resolve_name(std::slice::from_ref(name), owner) {
-                Resolved::Path(next) if next != path => path = next,
-                _ => return None,
+            let Resolved::Path(next) = resolve_name(std::slice::from_ref(name), owner) else {
+                return None;
+            };
+            if !seen.insert(std::mem::replace(&mut path, next)) {
+                return None;
             }
         }
-        None
+        Some(path)
     }
 
     /// Whether no ident is shared (the usual crate): nothing is ever rewritten.
@@ -300,7 +386,7 @@ pub fn stored_resolutions(
 /// `metadata` with every struct definition's bare shared idents resolved (see
 /// [`SharedIdents::qualified`]); borrowed in the usual crate.
 pub fn resolved(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadata> {
-    SharedIdents::of(&metadata.structs).qualified(metadata)
+    SharedIdents::of_metadata(metadata).qualified(metadata)
 }
 
 /// Rewrites the bare shared idents of the types it visits (see the module

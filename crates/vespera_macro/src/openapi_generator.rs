@@ -126,16 +126,22 @@ pub fn generate_openapi_doc_with_metadata(
 /// name as the module of each route file resolves it (a handler signature is
 /// resolved there) and as each stored signature of `routes` names it, read
 /// through the file cache, so a tracked computation
-/// records the files that decide. Empty for a crate in which no two
-/// documented types share a Rust name.
+/// records the files that decide; the imports that rename a documented type
+/// (`SharedIdents::with_renames`) are resolved the same way. Empty for a crate
+/// in which no two documented types share a Rust name and no import renames
+/// one.
 pub fn shared_ident_key(
     structs: &[&crate::metadata::StructMetadata],
     route_files: Option<(&[&std::path::Path], &[crate::route_impl::StoredRouteInfo])>,
 ) -> Vec<String> {
     use component_schemas::shared_idents::{SharedIdents, resolutions_in, stored_resolutions};
-    let shared = SharedIdents::of(structs.iter().copied());
-    // The usual crate: nothing is shared, and nothing else is asked (this
-    // runs on every expansion, a cache hit included).
+    let mut shared = SharedIdents::of(structs.iter().copied());
+    if let Some((files, _)) = route_files {
+        shared = shared.with_renames(structs.iter().copied(), files.iter().copied());
+    }
+    // The usual crate: nothing is shared or renamed, and nothing else is
+    // asked (without the files this runs on every expansion, a cache hit
+    // included).
     if shared.is_empty() {
         return Vec::new();
     }

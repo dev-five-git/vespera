@@ -20,8 +20,28 @@ const FILES: &[(&str, &str)] = &[
         "pub mod a;\npub mod b;\npub mod uses_a;\npub mod uses_b;\npub mod none;\n\
          pub mod rooted;\npub mod routes;\npub struct Item;\n\
          pub mod reexport;\npub mod uses_reexport;\npub mod parent;\npub mod local;\n\
-         pub mod cycle_a;\npub mod cycle_b;\npub mod uses_cycle;\npub mod uses_external;\n",
+         pub mod cycle_a;\npub mod cycle_b;\npub mod uses_cycle;\npub mod uses_external;\n\
+         pub mod hops;\npub mod uses_hops;\npub mod models;\npub mod team;\npub mod prelude;\n\
+         pub mod uses_prelude;\n",
     ),
+    ("src/models.rs", "pub struct User;\n"),
+    ("src/team.rs", "use crate::models::User as Member;\n"),
+    ("src/prelude.rs", "pub use crate::models::User as U;\n"),
+    (
+        "src/uses_prelude.rs",
+        "use crate::prelude::U;\nuse crate::prelude::U as Lead;\n",
+    ),
+    // Twelve re-exports in a row, down to `b::Page`.
+    (
+        "src/hops.rs",
+        "pub mod h0 { pub use super::h1::Page; }\npub mod h1 { pub use super::h2::Page; }\n\
+         pub mod h2 { pub use super::h3::Page; }\npub mod h3 { pub use super::h4::Page; }\n\
+         pub mod h4 { pub use super::h5::Page; }\npub mod h5 { pub use super::h6::Page; }\n\
+         pub mod h6 { pub use super::h7::Page; }\npub mod h7 { pub use super::h8::Page; }\n\
+         pub mod h8 { pub use super::h9::Page; }\npub mod h9 { pub use super::h10::Page; }\n\
+         pub mod h10 { pub use super::h11::Page; }\npub mod h11 { pub use crate::b::Page; }\n",
+    ),
+    ("src/uses_hops.rs", "use crate::hops::h0::Page;\n"),
     (
         "src/a.rs",
         "pub struct Page<T> { pub items: Vec<T> }\npub struct Item;\n",
@@ -46,7 +66,14 @@ const FILES: &[(&str, &str)] = &[
     ("src/cycle_b.rs", "pub use crate::cycle_a::Page;\n"),
     ("src/uses_cycle.rs", "use crate::cycle_a::Page;\n"),
     ("src/uses_external.rs", "use external::Page;\n"),
-    ("src/routes/mod.rs", "pub mod one;\npub mod two;\n"),
+    (
+        "src/routes/mod.rs",
+        "pub mod one;\npub mod two;\npub mod three;\n",
+    ),
+    (
+        "src/routes/three.rs",
+        "use crate::models::User as UserModel;\nuse crate::models::Missing as Gone;\n",
+    ),
     (
         "src/routes/one.rs",
         "use crate::a::Page;\nuse crate::a::Item;\n",
@@ -195,6 +222,11 @@ fn shared_idents_are_the_ones_two_modules_declare() {
 #[case::path_of_a_re_export("crate::none", "crate::reexport::Item", Some("crate :: b :: Item"))]
 #[case::path_of_a_crate_root_declaration("crate::none", "crate::Item", Some("RootItem"))]
 #[case::uses_naming_each_other("crate::uses_cycle", "Page<u8>", None)]
+#[case::a_long_chain_of_re_exports(
+    "crate::uses_hops",
+    "Page<u8>",
+    Some("crate :: b :: Page < u8 >")
+)]
 #[case::an_undocumented_local_type("crate::local", "Page", None)]
 #[case::an_external_item("crate::uses_external", "Page", None)]
 #[case::arguments_before_the_last_segment("crate::uses_b", "Wrapper<u8>::Page", None)]
@@ -557,5 +589,139 @@ fn stored_signatures_are_keyed_as_their_module_resolves_them() {
     assert_eq!(
         of(&material(), "by_path")[0],
         "async fn by_path () -> Json < crate :: a :: Page < u8 > >"
+    );
+}
+
+/// An import that renames a documented type (`use crate::models::User as
+/// UserModel;`) makes the new name resolve to that type's declaration, in the
+/// module that imports it. A name that renames nothing documented, a module
+/// that does not import the rename and a crate without one are left alone.
+#[test]
+fn an_import_renaming_a_documented_type_is_resolved() {
+    let krate = krate();
+    let user = krate.schema(
+        "src/models.rs",
+        "User",
+        "User",
+        "pub struct User { pub id : u32 }",
+    );
+    let structs = krate.structs(vec![user]);
+    let file = |name: &str| krate.temp.path().join(name);
+    let files = [
+        file("src/routes/three.rs"),
+        file("src/team.rs"),
+        file("src/prelude.rs"),
+        file("src/uses_prelude.rs"),
+        file("src/missing.rs"),
+    ];
+    let with = |files: &[std::path::PathBuf]| {
+        let files = files.iter().map(std::path::PathBuf::as_path);
+        SharedIdents::of(&structs).with_renames(&structs, files)
+    };
+    let shared = with(&files);
+    let named = |module_path: &str, ty: &str| shared.qualify_type(ty, &module(module_path));
+    let user = Some("crate :: models :: User");
+    assert_eq!(
+        named("crate::routes::three", "Vec<UserModel>").as_deref(),
+        Some("Vec < crate :: models :: User >")
+    );
+    assert_eq!(named("crate::team", "Member").as_deref(), user);
+    // A re-export under another name, and a rename of that name.
+    assert_eq!(named("crate::uses_prelude", "U").as_deref(), user);
+    assert_eq!(named("crate::uses_prelude", "Lead").as_deref(), user);
+    assert_eq!(named("crate::routes::three", "Gone"), None);
+    assert_eq!(named("crate::none", "UserModel"), None);
+
+    // Without a file that renames one, nothing but the shared idents is named.
+    let plain = with(&[file("src/none.rs")]);
+    assert_eq!(plain.idents.len(), 2);
+    assert_eq!(
+        plain.qualify_type("UserModel", &module("crate::routes::three")),
+        None
+    );
+    // A crate that shares no ident either stays empty.
+    let alone = SharedIdents::of(&structs[..1])
+        .with_renames(&structs[..1], [file("src/none.rs").as_path()]);
+    assert!(alone.is_empty());
+}
+
+/// End to end: a handler's request body and response, and a struct field,
+/// written with the new name of a renamed import are documented as the type
+/// it renames (they were any value, `{}`), and the rename is part of the
+/// resolved key material.
+#[test]
+fn the_document_follows_a_renamed_import() {
+    let krate = krate();
+    let user = krate.schema(
+        "src/models.rs",
+        "User",
+        "User",
+        "pub struct User { pub id : u32 }",
+    );
+    let team = krate.schema(
+        "src/team.rs",
+        "Team",
+        "Team",
+        "pub struct Team { pub lead : Member , pub all : Vec < Member > }",
+    );
+    let three = krate.temp.path().join("src/routes/three.rs");
+    let mut metadata = CollectedMetadata::new();
+    metadata.structs = krate.structs(vec![user, team]);
+    metadata.routes.push(
+        serde_json::from_value(serde_json::json!({
+            "method": "post", "path": "/three", "function_name": "three",
+            "module_path": "routes::three", "file_path": three.display().to_string(),
+        }))
+        .unwrap(),
+    );
+    let storage = [StoredRouteInfo {
+        fn_name: "three".to_string(),
+        method: Some("post".to_string()),
+        file_path: Some(three.display().to_string()),
+        fn_sig_str:
+            "async fn three (Json (body) : Json < UserModel >) -> Json < Vec < UserModel > >"
+                .to_string(),
+        ..Default::default()
+    }];
+
+    let doc =
+        try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, None, &storage)
+            .expect("the document builds");
+    let json = serde_json::to_value(&doc).unwrap();
+    let user = "#/components/schemas/User";
+    let operation = &json["paths"]["/three"]["post"];
+    let content = |part: &serde_json::Value| part["content"]["application/json"]["schema"].clone();
+    assert_eq!(content(&operation["requestBody"])["$ref"], user);
+    assert_eq!(
+        content(&operation["responses"]["200"])["items"]["$ref"],
+        user
+    );
+    let team = &json["components"]["schemas"]["Team"]["properties"];
+    assert_eq!(team["lead"]["$ref"], user);
+    assert_eq!(team["all"]["items"]["$ref"], user);
+
+    // The key: the stored signature and the definition as resolved, which
+    // follow the import the rename is written with.
+    let all: Vec<&StructMetadata> = metadata.structs.iter().collect();
+    let material = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        crate::openapi_generator::shared_ident_key(&all, Some((&[three.as_path()], &storage)))
+    };
+    let first = material();
+    let resolved =
+        |material: &[String], text: &str| material.iter().any(|item| item.contains(text));
+    assert!(
+        resolved(&first, "Json < crate :: models :: User >"),
+        "{first:?}"
+    );
+    assert!(
+        resolved(&first, "pub lead : crate :: models :: User"),
+        "{first:?}"
+    );
+    fs::write(&three, "use crate::a::Item as UserModel;\n").unwrap();
+    let second = material();
+    assert!(
+        resolved(&second, "Json < crate :: a :: Item >"),
+        "{second:?}"
     );
 }

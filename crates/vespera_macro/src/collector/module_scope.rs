@@ -131,10 +131,27 @@ pub(super) struct PathArm {
 /// ends the list (its path is the one loaded, no own-name file); a statically
 /// false one was already dropped by [`cfg_attr_paths`].
 pub(super) fn path_arms(attrs: &[syn::Attribute]) -> PathArms {
+    arms_of(attrs, true)
+}
+
+/// [`path_arms`] with nothing decided by this build: every arm, one whose
+/// predicate is known false or that follows a known true one included, and
+/// the own-name file beside a known true arm, each under the cfgs that load
+/// it. The declaration walk reads these, so a route file this build does not
+/// load (`cfg_attr(feature = "pg", path = "pg.rs")` with the feature off) is
+/// mounted under the `#[cfg(..)]` that would load it, like the module of a
+/// `#[cfg(feature = "pg")] mod pg;`. Left out, it had no declaration at all
+/// and its handlers were called through a module that does not exist (E0433).
+pub(super) fn gated_path_arms(attrs: &[syn::Attribute]) -> PathArms {
+    arms_of(attrs, false)
+}
+
+/// The arms of [`path_arms`] (`decided`) or [`gated_path_arms`].
+fn arms_of(attrs: &[syn::Attribute], decided: bool) -> PathArms {
     let mut arms = Vec::new();
     let mut earlier_negated: Vec<String> = Vec::new();
-    for (predicate, path) in cfg_attr_paths(attrs) {
-        if statically_active(&predicate) {
+    for (predicate, path) in cfg_attr_paths(attrs, decided) {
+        if decided && statically_active(&predicate) {
             arms.push(PathArm {
                 path,
                 cfgs: earlier_negated,
@@ -164,8 +181,8 @@ pub(super) fn path_arms(attrs: &[syn::Attribute]) -> PathArms {
 /// The `(predicate, path)` of every `cfg_attr(predicate, path = "..")` of
 /// `attrs`, in source order (R72-MR1-L1: a `mod` may carry several, as
 /// `cfg_attr(unix, path = ..)` beside `cfg_attr(not(unix), path = ..)`). A
-/// statically false predicate names nothing and is left out.
-pub(super) fn cfg_attr_paths(attrs: &[syn::Attribute]) -> Vec<(Predicate, String)> {
+/// statically false predicate names nothing and is left out when `decided`.
+fn cfg_attr_paths(attrs: &[syn::Attribute], decided: bool) -> Vec<(Predicate, String)> {
     let mut paths = Vec::new();
     for attr in attrs {
         if !attr.path().is_ident("cfg_attr") {
@@ -178,7 +195,7 @@ pub(super) fn cfg_attr_paths(attrs: &[syn::Attribute]) -> Vec<(Predicate, String
         else {
             continue;
         };
-        if statically_false(&predicate) {
+        if decided && statically_false(&predicate) {
             continue;
         }
         for meta in &metas {
