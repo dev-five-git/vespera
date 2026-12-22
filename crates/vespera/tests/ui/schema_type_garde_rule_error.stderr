@@ -1,0 +1,23 @@
+error[E0425]: cannot find value `LIMIT` in this scope
+  --> tests/ui/schema_type_garde_rule_error.rs:23:5
+   |
+23 |     vespera::schema_type!(First from crate::models::Src, ignore);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+   |
+   = note: this error originates in the macro `vespera::schema_type` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider importing this constant
+   |
+23 +     use crate::models::LIMIT;
+   |
+
+error[E0425]: cannot find value `LIMIT` in this scope
+  --> tests/ui/schema_type_garde_rule_error.rs:24:5
+   |
+24 |     vespera::schema_type!(Second from crate::models::Src, ignore);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+   |
+   = note: this error originates in the macro `vespera::schema_type` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider importing this constant
+   |
+23 +     use crate::models::LIMIT;
+   |

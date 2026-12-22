@@ -66,4 +66,8 @@ fn ui_diagnostics() {
     t.compile_fail("tests/ui/schema_glob_inherited_alias.rs");
     t.compile_fail("tests/ui/schema_glob_unfollowed_map.rs");
     t.compile_fail("tests/ui/schema_cfg_serde_alias_pair.rs");
+    // An error inside a copied `#[garde(..)]` rule points at the `schema_type!`
+    // that emitted it, on a first walk and on a reused one alike.
+    #[cfg(feature = "validation")]
+    t.compile_fail("tests/ui/schema_type_garde_rule_error.rs");
 }
