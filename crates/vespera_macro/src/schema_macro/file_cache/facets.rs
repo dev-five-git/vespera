@@ -158,7 +158,7 @@ impl SharedLines {
     fn lines_with(
         &self,
         path: &Path,
-        derive: impl FnOnce(&str) -> Option<Arc<FileLines>>,
+        derive: fn(&str) -> Option<Arc<FileLines>>,
     ) -> Option<Arc<FileLines>> {
         let content = super::get_file_content(path)?;
         let key = (path.to_path_buf(), Arc::as_ptr(&content).addr());
