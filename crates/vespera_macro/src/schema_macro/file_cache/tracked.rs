@@ -262,9 +262,22 @@ fn normalize(deps: &mut Vec<Dep>) {
     });
 }
 
+/// One active [`tracked`] computation: the inputs recorded so far, and the
+/// input lists of the cached values already replayed into it (kept alive, so
+/// a list's address is its identity). A computation that asks for one cached
+/// value many times (a garde walk asks for a module's scope once per name it
+/// resolves) records that value's inputs once: a second copy adds nothing
+/// [`normalize`] keeps, and made the frame, and the sort that ends it, grow
+/// with every lookup.
+#[derive(Default)]
+struct Recording {
+    deps: Vec<Dep>,
+    replayed: std::collections::HashMap<*const Dep, Deps>,
+}
+
 thread_local! {
     /// One frame per active [`tracked`] computation, innermost last.
-    static FRAMES: RefCell<Vec<Vec<Dep>>> = const { RefCell::new(Vec::new()) };
+    static FRAMES: RefCell<Vec<Recording>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Push the input `make` builds onto the innermost frame. Outside any
@@ -273,7 +286,7 @@ fn record_with(make: impl FnOnce() -> Dep) {
     FRAMES.with(|frames| {
         if let Some(frame) = frames.borrow_mut().last_mut() {
             profile::bump(Counter::DepsReplayed);
-            frame.push(make());
+            frame.deps.push(make());
         }
     });
 }
@@ -293,6 +306,7 @@ pub(super) fn attach_content(path: &Path, content: &Arc<String>) {
             return;
         };
         let recorded = frame
+            .deps
             .iter_mut()
             .rev()
             .find(|dep| matches!(dep, Dep::File(recorded, _, _) if **recorded == *path));
@@ -340,9 +354,14 @@ pub(super) fn record_cutoff(
 /// memo built on such a lookup would miss the source file it depends on.
 pub(super) fn replay(deps: &Deps) {
     FRAMES.with(|frames| {
-        if let Some(frame) = frames.borrow_mut().last_mut() {
+        if let Some(frame) = frames.borrow_mut().last_mut()
+            && frame
+                .replayed
+                .insert(deps.0.as_ptr(), deps.clone())
+                .is_none()
+        {
             profile::add(Counter::DepsReplayed, deps.0.len());
-            frame.extend(deps.0.iter().cloned());
+            frame.deps.extend(deps.0.iter().cloned());
         }
     });
 }
@@ -359,14 +378,15 @@ impl Drop for Frame {
 
 /// Run `compute` in a fresh frame and return its sorted, deduplicated inputs.
 fn in_frame<T>(compute: impl FnOnce() -> T) -> (T, Vec<Dep>) {
-    FRAMES.with(|frames| frames.borrow_mut().push(Vec::new()));
+    FRAMES.with(|frames| frames.borrow_mut().push(Recording::default()));
     let frame = Frame;
     let value = compute();
     // Popped here instead of by the guard (which only covers a panic).
     std::mem::forget(frame);
     let mut deps = FRAMES
         .with(|frames| frames.borrow_mut().pop())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .deps;
     normalize(&mut deps);
     (value, deps)
 }
@@ -381,7 +401,7 @@ pub(super) fn untracked<T>(compute: impl FnOnce() -> T) -> T {
 fn extend_parent(deps: &Deps) {
     FRAMES.with(|frames| {
         if let Some(parent) = frames.borrow_mut().last_mut() {
-            parent.extend(deps.0.iter().cloned());
+            parent.deps.extend(deps.0.iter().cloned());
         }
     });
 }
@@ -679,6 +699,34 @@ mod tests {
             "a racy text is not shared"
         );
         assert!(deps.still_valid());
+    }
+
+    /// A computation that is served one cached value many times records that
+    /// value's inputs once: every further copy made the frame grow (a garde
+    /// walk over a module with 20 glob imports recorded 12 000 inputs, 400 of
+    /// them distinct, and sorted them all).
+    #[test]
+    fn a_cached_values_inputs_are_replayed_once_per_computation() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (first, second) = (temp.path().join("a.rs"), temp.path().join("b.rs"));
+        std::fs::write(&first, "x").unwrap();
+        std::fs::write(&second, "y").unwrap();
+        super::super::bump_epoch();
+        let mut one = Tracked::compute(|| super::super::get_file_content(&first).is_some());
+        let mut other = Tracked::compute(|| super::super::get_file_content(&second).is_some());
+        let recorded =
+            || FRAMES.with(|frames| frames.borrow().last().map(|frame| frame.deps.len()));
+        let (counts, deps) = tracked(|| {
+            let served = (one.get(), recorded());
+            let again = (one.get(), one.get(), recorded());
+            let both = (other.get(), other.get(), recorded());
+            (served.1, again.2, both.2)
+        });
+        assert_eq!(counts, (Some(1), Some(1), Some(2)));
+        assert_eq!(deps.count(), 2);
+        // Each computation records them for itself.
+        let (_, inner) = tracked(|| one.get());
+        assert_eq!(inner.count(), 1);
     }
 
     #[test]
