@@ -149,31 +149,27 @@ impl SharedLines {
     /// The line index of `path`'s current content, derived at most once per
     /// content version across the threads holding this table.
     fn lines_of(&self, path: &Path) -> Option<Arc<FileLines>> {
-        self.lines_with(path, derive_lines)
-    }
-
-    /// [`Self::lines_of`] with the derivation of a missing value given: the
-    /// slot runs `derive` on the content once, the seam the tests use to make
-    /// a derivation panic on the real slot path.
-    fn lines_with(
-        &self,
-        path: &Path,
-        derive: fn(&str) -> Option<Arc<FileLines>>,
-    ) -> Option<Arc<FileLines>> {
-        let content = super::get_file_content(path)?;
-        let key = (path.to_path_buf(), Arc::as_ptr(&content).addr());
-        let slot = {
-            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(slots.entry(key).or_insert_with(|| {
-                Arc::new(Slot {
-                    _content: Arc::clone(&content),
-                    lines: OnceLock::new(),
-                })
-            }))
-        };
+        let (slot, content) = self.slot(path)?;
         // The derivation runs with no lock held: a waiting worker blocks on
         // this slot only, never on the table.
-        slot.lines.get_or_init(|| derive(&content)).clone()
+        slot.lines.get_or_init(|| derive_lines(&content)).clone()
+    }
+
+    /// The slot of `path`'s current content, with that content (`None` when
+    /// the file cannot be read). The tests make a derivation panic on the slot
+    /// this returns, the one [`Self::lines_of`] fills.
+    fn slot(&self, path: &Path) -> Option<(Arc<Slot>, Arc<String>)> {
+        let content = super::get_file_content(path)?;
+        let key = (path.to_path_buf(), Arc::as_ptr(&content).addr());
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = Arc::clone(slots.entry(key).or_insert_with(|| {
+            Arc::new(Slot {
+                _content: Arc::clone(&content),
+                lines: OnceLock::new(),
+            })
+        }));
+        drop(slots);
+        Some((slot, content))
     }
 }
 
@@ -295,10 +291,11 @@ mod tests {
         super::super::bump_epoch();
         let table = Arc::new(SharedLines::default());
 
-        // A derivation that panics on the slot path `lines_of` takes: the
-        // slot stays empty and the next worker derives the value.
+        // A derivation that panics on the slot `lines_of` fills: the slot
+        // stays empty and the next worker derives the value.
+        let (slot, _content) = table.slot(&file).unwrap();
         let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            table.lines_with(&file, |_| panic!("derivation died"))
+            slot.lines.get_or_init(|| panic!("derivation died")).clone()
         }));
         assert!(died.is_err());
         assert!(

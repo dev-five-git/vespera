@@ -329,6 +329,33 @@ fn bidirectional_allocation_budgets() {
         })),
         "a typical upload above the typical allowance fails with the floor intact"
     );
+    // Each allowance is inclusive, and each of its two figures gates alone.
+    let most =
+        |figure: (usize, usize)| synthetic(ITERS, move |i| if i < 120 { figure } else { (0, 0) });
+    assert!(
+        passes(&most((4, 256))),
+        "a typical upload at the typical allowance passes"
+    );
+    assert!(
+        !passes(&most((0, 257))),
+        "the bytes of a typical upload gate alone"
+    );
+    assert!(
+        !passes(&most((5, 0))),
+        "the allocations of a typical upload gate alone"
+    );
+    assert!(
+        !passes(&synthetic(ITERS, |i| if i == 0 {
+            (0, 2_049)
+        } else {
+            (0, 0)
+        })),
+        "the bytes of an outlier gate alone"
+    );
+    assert!(
+        !passes(&synthetic(ITERS, |_| (0, 1))),
+        "a byte more in every upload fails the floor"
+    );
     assert!(
         !passes(&synthetic(ITERS, |_| (1, 64))),
         "a worker allocation in every upload fails the floor"

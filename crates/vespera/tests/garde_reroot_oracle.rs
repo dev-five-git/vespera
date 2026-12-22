@@ -31,22 +31,30 @@
 
 use serde::de::DeserializeOwned;
 
-/// The DTO and the source accept or reject every probe input alike.
+/// The DTO and the source accept or reject every probe input alike, and the
+/// source accepts some of them and rejects others: a rule that answers all of
+/// them alike could not show a DTO that reads a name differently.
 fn agree<S, D>()
 where
     S: DeserializeOwned + garde::Validate<Context = ()>,
     D: DeserializeOwned + garde::Validate<Context = ()>,
 {
+    let mut seen = [false; 2];
     for n in [0usize, 1, 2, 3, 4, 5, 6, 7, 9, 50] {
         let body = format!(r#"{{"n":{n}}}"#);
         let source: S = serde_json::from_str(&body).unwrap();
         let dto: D = serde_json::from_str(&body).unwrap();
+        seen[usize::from(source.validate().is_ok())] = true;
         assert_eq!(
             source.validate().is_ok(),
             dto.validate().is_ok(),
             "n = {n}: the DTO validator disagrees with the source"
         );
     }
+    assert_eq!(
+        seen, [true; 2],
+        "the probe inputs do not straddle the bound"
+    );
 }
 
 // c01: a `let` ends with its block; a use after the block is a path again.
@@ -143,7 +151,7 @@ mod c04 {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
                 let ok: bool = {
                     let Some(limit) = Some(*v) else { unreachable!() };
-                    limit < 100 && MAX > 0
+                    limit < MAX
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -256,7 +264,7 @@ mod c08 {
                 let ok: bool = match *v {
                     x => match x {
                         0 => limit() > 0,
-                        _ => limit() < MAX + x,
+                        _ => limit() + x < MAX + 2,
                     },
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
@@ -349,7 +357,7 @@ mod c11 {
                     while let Some(limit) = it.next() {
                         t += limit;
                     }
-                    t > 2 && limit() > 0
+                    t < 9 && limit() > 0
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -380,7 +388,7 @@ mod c12 {
                     for limit in [limit(), *v] {
                         t += limit;
                     }
-                    t > 2
+                    t < 9
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -439,7 +447,7 @@ mod c14 {
                         let h = |limit: usize| limit + a;
                         h(1) + limit()
                     };
-                    g(*v) > 0 && MAX > 0
+                    g(*v) < 9 && MAX > 0
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -509,7 +517,7 @@ mod c16 {
                     let c = const { MAX > 0 };
                     let _f = async move { MAX };
                     let u = unsafe { limit() };
-                    c && u > 0 && *v < 100
+                    c && u > 0 && *v < MAX
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]
@@ -542,7 +550,7 @@ mod c17 {
             #[garde(custom(|v: &usize, _: &()| -> garde::Result {
                 let ok: bool = {
                     let Pair { a, b: other } = Pair { a: *v, b: 2 };
-                    a < 100 && other > 0 && MAX > 0 && limit() > 0
+                    a < MAX && other > 0 && limit() > 0
                 };
                 if ok { Ok(()) } else { Err(garde::Error::new("e")) }
             }))]

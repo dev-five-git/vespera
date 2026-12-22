@@ -19,7 +19,7 @@
       "dependencies": {
         "@devup-api/fetch": "^0.1",
         "@devup-api/react-query": "^0.1",
-        "@devup-ui/components": "^1.1.2",
+        "@devup-ui/components": "^1.1.4",
         "@devup-ui/react": "^1",
         "@devup-ui/reset-css": "^1",
         "@mdx-js/loader": "^3.1.1",
@@ -134,7 +134,7 @@
 
     "@devup-ui/bun-plugin": ["@devup-ui/bun-plugin@1.1.2", "", { "dependencies": { "@devup-ui/plugin-utils": "^1.1.2", "@devup-ui/wasm": "^1.1.1" } }, "sha512-hZazmnDxB0UIdmCQlRdsLnWDzvgNYN79ETQ1Efv/TUEi54Nu7OzldTq1fVqFm8MVbQogEILTZHh3VQ3zE6mPpw=="],
 
-    "@devup-ui/components": ["@devup-ui/components@1.1.2", "", { "dependencies": { "@devup-ui/react": "^1.1.1", "clsx": "^2.1.1" }, "peerDependencies": { "react": "^18 || ^19" } }, "sha512-iqf1nXw40R88yMjsNVwRy/u8EsdKfRg1+Euy9/vYzqb21NsM3GS6mXPsnoepLlI6nWCw9TyR6JszhowE+upu7w=="],
+    "@devup-ui/components": ["@devup-ui/components@1.1.4", "", { "dependencies": { "@devup-ui/react": "^1.1.2", "clsx": "^2.1.1" }, "peerDependencies": { "react": "^18 || ^19" } }, "sha512-rHOFToSDec7M3w7QbSYYpNO1Z6nVoA11NU0amm9nQz4AiPbiHWe6UCJogkXQATmvwWxvxqaZ3knzfxHNCcFm7g=="],
 
     "@devup-ui/eslint-plugin": ["@devup-ui/eslint-plugin@1.1.1", "", { "dependencies": { "@typescript-eslint/utils": "^8.76.0", "typescript-eslint": "^8.76.0" }, "peerDependencies": { "eslint": "^8.57.0 || ^9.0.0 || ^10.0.0" } }, "sha512-tz78T7D0HGnGQZAtPkwK9d5s9s9YXPY4Qm+KqbFnDv4xdjB/tent0pFqRgwnAhCDwedCSvR0Jrd0mRzuJqGJmQ=="],
 
@@ -142,7 +142,7 @@
 
     "@devup-ui/plugin-utils": ["@devup-ui/plugin-utils@1.1.2", "", { "dependencies": { "@devup-ui/binding": "^1.1.1", "@devup-ui/wasm": "^1.1.1" } }, "sha512-/UxaCT2K1AHjkj2aNHRop6/E0Pt0sBVGbwMlQimp22tu4BLzVl0QrIEKVi7YdLudF/kOaqGO6dhCGg+6lwAh3A=="],
 
-    "@devup-ui/react": ["@devup-ui/react@1.1.1", "", { "dependencies": { "csstype-extra": "latest" }, "peerDependencies": { "react": "^18 || ^19", "react-native": "*" }, "optionalPeers": ["react-native"] }, "sha512-ZHmLGTx9PrGw/g9gb8k2Wf3kof5Wc+wtGy73NcKJKrtkw6GunrSbCXrRCPd24JZ5W488w3MZkQgy6rpxGURIrg=="],
+    "@devup-ui/react": ["@devup-ui/react@1.1.2", "", { "dependencies": { "csstype-extra": "latest" }, "peerDependencies": { "react": "^18 || ^19", "react-native": "*" }, "optionalPeers": ["react-native"] }, "sha512-jt13mmW+FfLd+RP1ohv7tsCysv3hdc4iGhAssM6D0Mr6cMHz9IXegAolAgZ20wfX39JMi0ZYA3gy31hot85+hg=="],
 
     "@devup-ui/reset-css": ["@devup-ui/reset-css@1.1.1", "", { "dependencies": { "@devup-ui/react": "^1.1.1" } }, "sha512-SVX9uHzeqHkd1mJ+IadBdo2INKtQTEfwvm9zLu/jluSH5INfKKGj1OSPwtoCE7ZIclG3WD++qxzIc6I9gxA4Zg=="],
 
