@@ -3,6 +3,7 @@
 //! constant of the module or a binding, and the imports of the source module
 //! a rule needs around it where the macro cannot tell.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::ext::IdentExt;
 
+use super::super::crate_layout::{CrateLayout, crate_layout};
+use super::super::file_cache::{Tracked, TrackedMemo};
 use super::super::module_scope::{
     ModuleScope, Namespace, Resolved, ValueKind, module_scope, resolve_name, resolve_value_name,
     segment_ident,
@@ -63,61 +66,148 @@ struct OpaqueGlob {
     cfgs: Vec<String>,
 }
 
-/// The glob imports of the source module: the ones of the crate (an enum's
-/// variants, a module's names) and the ones that cannot be read.
+/// Whether what is read under the conditions `cfgs` is read under `weaker`
+/// too: every condition of `weaker` is one of `cfgs`.
+fn implied(weaker: &[String], cfgs: &[String]) -> bool {
+    weaker.iter().all(|cfg| cfgs.contains(cfg))
+}
+
+/// The glob imports of the source module: the variants the crate's enums
+/// bring in through them (each with its enum, as the first glob that brings it
+/// in names it), and the glob imports that cannot be read.
 #[derive(Default)]
 struct Globs {
-    of_crate: Vec<Vec<String>>,
+    variants: HashMap<String, Vec<String>>,
     opaque: Vec<OpaqueGlob>,
 }
 
+/// The glob-imported modules already read, each with the conditions it was
+/// read under.
+type Seen = Vec<(Vec<String>, Vec<String>)>;
+
 impl Globs {
-    /// The glob imports that cannot be read among the ones `importer` reads
-    /// names through by `glob` (written under `cfgs`): `glob` itself when it
-    /// is another crate's, an enum another crate defines that the crate
-    /// re-exports (`pub use std::cmp::Ordering;`) by that crate's path, and
-    /// the same for every glob import a glob-imported module re-exports to
-    /// `importer` (a crate prelude that globs another crate's). `seen` ends a
-    /// cycle of glob imports. One glob written twice is imported once.
-    fn read(
-        &mut self,
-        glob: &[String],
-        cfgs: Vec<String>,
-        importer: &[String],
-        seen: &mut Vec<Vec<String>>,
-    ) {
-        let module = module_scope(glob).filter(|_| !is_external(glob));
-        let path = match enum_at(glob, &mut Vec::new()) {
-            EnumAt::External(path) if module.is_none() => path,
-            _ => Vec::new(),
-        };
-        if let Some(module) = module.filter(|_| !seen.iter().any(|known| known == glob)) {
-            seen.push(glob.to_vec());
-            for (inner, inner_cfgs) in module.globs_readable_from(importer) {
-                let cfgs = cfgs.iter().chain(inner_cfgs).cloned().collect();
-                self.read(inner, cfgs, importer, seen);
-            }
+    /// The glob imports of the module at `module`, read once per module while
+    /// every file that decides them is unchanged (`file_cache::Tracked`): each
+    /// rule list of a module asks. The head of a glob the module names (`use
+    /// super::*; use kinds::Shape::*;`) is the crate's.
+    fn of(module: &[String]) -> Rc<Self> {
+        type Key = (Option<CrateLayout>, Vec<String>);
+        thread_local! {
+            // Swept like every path-keyed cache (`file_cache::sweep`).
+            static GLOBS: RefCell<TrackedMemo<Key, Rc<Globs>>> = RefCell::new(TrackedMemo::new());
         }
-        let opaque = OpaqueGlob { path, cfgs };
-        if !opaque.path.is_empty() && !self.opaque.contains(&opaque) {
-            self.opaque.push(opaque);
+        let key: Key = (crate_layout(), module.to_vec());
+        if let Some(globs) = GLOBS.with(|memo| memo.borrow_mut().get(&key)) {
+            return globs;
+        }
+        let entry = Tracked::compute(|| {
+            let mut globs = Self::default();
+            let scope = module_scope(module);
+            for (glob, cfgs) in scope.iter().flat_map(|scope| scope.globs_with_cfgs()) {
+                let named = glob.split_first().and_then(|(head, rest)| {
+                    let head = explicit(std::slice::from_ref(head), Namespace::Type, module)?;
+                    Some(head.into_iter().chain(rest.iter().cloned()).collect())
+                });
+                let glob: Vec<String> = named.unwrap_or_else(|| glob.clone());
+                globs.read(glob, cfgs.to_vec(), module);
+            }
+            Rc::new(globs)
+        });
+        let globs = Rc::clone(entry.peek());
+        GLOBS.with(|memo| memo.borrow_mut().insert(key, entry));
+        globs
+    }
+
+    /// What `importer` reads through the glob import `glob` (written under
+    /// `cfgs`): the variants of an enum of the crate, through the re-exports
+    /// of its name; `glob` itself when it is another crate's, or an enum
+    /// another crate defines that the crate re-exports (`pub use
+    /// std::cmp::Ordering;`) by that crate's path; and the same for every glob
+    /// import a glob-imported module re-exports to `importer` (a crate prelude
+    /// that globs another crate's), under the conditions of both. A module
+    /// already read under conditions these imply (`seen`) is not read again,
+    /// which ends a cycle of glob imports; one reached again under other
+    /// conditions is (a prelude globbed twice, once under a `#[cfg]`: the
+    /// names it brings in are there without that `#[cfg]` too). The modules
+    /// are read in the order of their imports, depth first, from a list: a
+    /// long chain of glob imports costs no stack.
+    fn read(&mut self, glob: Vec<String>, cfgs: Vec<String>, importer: &[String]) {
+        let mut seen: Seen = Vec::new();
+        let mut unread = vec![(glob, cfgs)];
+        while let Some((glob, cfgs)) = unread.pop() {
+            let module = module_scope(&glob).filter(|_| !is_external(&glob));
+            match enum_at(&glob, &mut Vec::new()) {
+                EnumAt::Found(scope, of) => {
+                    for variant in scope.variants(&of) {
+                        let enum_path = || glob.clone();
+                        self.variants
+                            .entry(variant.clone())
+                            .or_insert_with(enum_path);
+                    }
+                }
+                EnumAt::External(path) if module.is_none() => self.read_opaque(path, cfgs.clone()),
+                _ => {}
+            }
+            let known = |(known, under): &(Vec<String>, Vec<String>)| {
+                *known == glob && implied(under, &cfgs)
+            };
+            let Some(module) = module.filter(|_| !seen.iter().any(known)) else {
+                continue;
+            };
+            let inner = module
+                .globs_readable_from(importer)
+                .map(|(inner, inner_cfgs)| {
+                    let more = inner_cfgs.iter().filter(|cfg| !cfgs.contains(cfg));
+                    (inner.clone(), cfgs.iter().chain(more).cloned().collect())
+                });
+            // Last in, first out: the module's first glob import is read next.
+            let inner: Seen = inner.collect();
+            unread.extend(inner.into_iter().rev());
+            seen.push((glob, cfgs));
         }
     }
+
+    /// The glob import `path` cannot be read and is written under `cfgs`: kept
+    /// once, under its weakest conditions (one glob written twice is imported
+    /// once, and one also read without a `#[cfg]` is imported without it).
+    fn read_opaque(&mut self, path: Vec<String>, cfgs: Vec<String>) {
+        let weaker = |known: &OpaqueGlob| known.path == path && implied(&known.cfgs, &cfgs);
+        if self.opaque.iter().any(weaker) {
+            return;
+        }
+        self.opaque
+            .retain(|known| !(known.path == path && implied(&cfgs, &known.cfgs)));
+        self.opaque.push(OpaqueGlob { path, cfgs });
+    }
+}
+
+/// The imports a walked expression needs around it
+/// ([`Resolver::take_imports`]): `outer` starts the block the expression is
+/// the value of; `inner`, when not empty, starts a block of its own inside it.
+pub(super) struct Imports {
+    pub outer: TokenStream,
+    pub inner: TokenStream,
+}
+
+/// A name imported around a walked expression: `path` as `name`, which the
+/// expression reads as a value (`value`) or as a type or module.
+struct Import {
+    name: String,
+    path: Rc<[String]>,
+    value: bool,
 }
 
 /// The names of one source module, each looked up once per walked rule list.
 pub(super) struct Resolver {
     module: Vec<String>,
-    scope: Option<Arc<ModuleScope>>,
-    /// A path per namespace (`true`: a value): where it re-roots to, and
-    /// whether that is a guess (the one external glob import of the module).
-    memo: HashMap<(bool, String), Option<Rerooted>>,
+    /// A path per namespace (`true`: a value): where it re-roots to.
+    memo: HashMap<(bool, String), Option<Rc<[String]>>>,
     patterns: HashMap<String, Reading>,
     globs: Option<Rc<Globs>>,
     /// The re-rooted paths, in the order they were first met.
     pub checks: Vec<Check>,
     /// The names imported around the expression being walked.
-    imports: Vec<(String, Rc<[String]>)>,
+    imports: Vec<Import>,
     /// The expression being walked reads a name through the glob imports of
     /// the module that cannot be read.
     needs_globs: bool,
@@ -127,7 +217,6 @@ impl Resolver {
     pub fn new(module: &[String]) -> Self {
         Self {
             module: module.to_vec(),
-            scope: module_scope(module),
             memo: HashMap::new(),
             patterns: HashMap::new(),
             globs: None,
@@ -138,7 +227,7 @@ impl Resolver {
     }
 
     /// `path` resolved in the source module (its last segment in `ns`), when
-    /// the module knows it; its generic arguments stay on their segments.
+    /// the crate names it there; its generic arguments stay on their segments.
     /// Whether it was re-rooted.
     pub fn reroot(&mut self, path: &mut syn::Path, ns: Namespace) -> bool {
         if path.leading_colon.is_some() {
@@ -146,7 +235,29 @@ impl Resolver {
         }
         let rerooted = self
             .lookup(ns, &segments_of(path))
-            .and_then(|(resolved, _)| with_arguments(&resolved, path));
+            .and_then(|resolved| with_arguments(&resolved, path));
+        rerooted.is_some_and(|rerooted| {
+            *path = rerooted;
+            true
+        })
+    }
+
+    /// [`Self::reroot`] for a path nothing can be imported around (a type of
+    /// `context(..)`, a module of `adapt(..)`, a `value_type`): a name the
+    /// crate does not name is taken from the one glob import of the module
+    /// that cannot be read ([`glob_supplied`]), a guess.
+    pub fn reroot_or_guess(&mut self, path: &mut syn::Path, ns: Namespace) -> bool {
+        if self.reroot(path, ns) {
+            return true;
+        }
+        let segments = segments_of(path);
+        let unrooted = path.leading_colon.is_none();
+        let supplied = unrooted.then(|| glob_supplied(&segments, &self.module));
+        let rerooted = supplied.flatten().and_then(|supplied| {
+            let rerooted = with_arguments(&supplied, path)?;
+            self.check(&segments.join("::"), supplied, ns);
+            Some(rerooted)
+        });
         rerooted.is_some_and(|rerooted| {
             *path = rerooted;
             true
@@ -159,19 +270,19 @@ impl Resolver {
     /// the block's glob shadows it as it does in the source module.
     pub fn keep(&mut self, path: &syn::Path, ns: Namespace) {
         let segments = segments_of(path);
-        match self.lookup(ns, &segments) {
-            Some((resolved, false)) => {
-                // The written segments after the head end the resolved path.
-                let head = resolved.len().saturating_sub(segments.len() - 1).max(1);
-                self.import(&segments[0], resolved[..head].into());
-            }
-            _ => self.read_globs(),
-        }
+        let Some(resolved) = self.lookup(ns, &segments) else {
+            self.read_globs();
+            return;
+        };
+        // The written segments after the head end the resolved path.
+        let head = resolved.len().saturating_sub(segments.len() - 1).max(1);
+        let value = ns == Namespace::Value && segments.len() == 1;
+        self.import(&segments[0], resolved[..head].into(), value);
     }
 
     /// The path `ident` names as a value (a constant, a function).
     pub fn value(&mut self, ident: &syn::Ident) -> Option<syn::Path> {
-        let (resolved, _) = self.lookup(Namespace::Value, &[ident.unraw().to_string()])?;
+        let resolved = self.lookup(Namespace::Value, &[ident.unraw().to_string()])?;
         Some(path_of(&resolved))
     }
 
@@ -191,7 +302,7 @@ impl Resolver {
         };
         match reading {
             Reading::Item(path) if !shadowed => return Some(path_of(&path)),
-            Reading::Item(path) | Reading::Import(path) => self.import(&name, path),
+            Reading::Item(path) | Reading::Import(path) => self.import(&name, path, true),
             Reading::Globs => self.read_globs(),
             Reading::Binding if shadowed => self.read_globs(),
             Reading::Binding => {}
@@ -203,10 +314,10 @@ impl Resolver {
     /// type: a generic argument `MAX` parses as a type.
     pub fn const_argument(&mut self, ident: &syn::Ident) -> Option<syn::Path> {
         let name = [ident.unraw().to_string()];
-        if self.explicit(&name, Namespace::Type).is_some() {
+        if explicit(&name, Namespace::Type, &self.module).is_some() {
             return None;
         }
-        self.explicit(&name, Namespace::Value)?;
+        explicit(&name, Namespace::Value, &self.module)?;
         self.value(ident)
     }
 
@@ -214,83 +325,83 @@ impl Resolver {
     /// the names rustc has to read itself: `use path as name;` for each name
     /// kept as written, then the glob imports of the module that cannot be
     /// read, under their `#[cfg(..)]`s. In one block an import by name shadows
-    /// a glob import, as in the source module.
-    pub fn take_imports(&mut self) -> Option<TokenStream> {
+    /// a glob import, as in the source module. A name the source module reads
+    /// as one item in the value namespace and as another in the type namespace
+    /// (a `fn` beside a module of its name, a variant beside a struct) is
+    /// imported twice: the type's in a block of its own inside the other's,
+    /// where it shadows that namespace only (one block cannot import a name
+    /// twice, E0252). No `#[allow(unused_imports)]`: the imports are read back
+    /// from text where the rule is emitted, so they are the macro's, which
+    /// rustc reports no lint in, and an `allow` is an error where the crate
+    /// forbids the lint (E0453).
+    pub fn take_imports(&mut self) -> Option<Imports> {
         let imports = std::mem::take(&mut self.imports);
         let globs = std::mem::take(&mut self.needs_globs).then(|| self.globs());
         if imports.is_empty() && globs.is_none() {
             return None;
         }
-        let imports = imports.iter().map(|(name, path)| {
-            let (name, path) = (segment_ident(name), path_of(path));
-            quote!(#[allow(unused_imports)] use #path as #name;)
-        });
+        let other = |import: &Import| {
+            let twin = |twin: &Import| twin.name == import.name && twin.path != import.path;
+            !import.value && imports.iter().any(twin)
+        };
+        let named = |inner: bool| {
+            let block = imports.iter().filter(move |import| other(import) == inner);
+            block.map(|import| {
+                let (name, path) = (segment_ident(&import.name), path_of(&import.path));
+                quote!(use #path as #name;)
+            })
+        };
         let globs = globs.iter().flat_map(|globs| &globs.opaque).map(|glob| {
             let cfgs = glob.cfgs.iter().filter_map(|cfg| cfg.parse().ok());
             let cfgs: Vec<TokenStream> = cfgs.collect();
             let path = path_of(&glob.path);
-            quote!(#(#cfgs)* #[allow(unused_imports)] use #path::*;)
+            quote!(#(#cfgs)* use #path::*;)
         });
-        Some(quote!(#(#imports)* #(#globs)*))
+        let (outer, inner) = (named(false), named(true));
+        Some(Imports {
+            outer: quote!(#(#outer)* #(#globs)*),
+            inner: quote!(#(#inner)*),
+        })
     }
 
     /// `name` is imported around the walked expression as `path`.
-    fn import(&mut self, name: &str, path: Rc<[String]>) {
-        let known = |(known, at): &(String, Rc<[String]>)| known == name && *at == path;
+    fn import(&mut self, name: &str, path: Rc<[String]>, value: bool) {
+        let known = |known: &Import| known.name == name && known.path == path;
         if !self.imports.iter().any(known) {
-            self.imports.push((name.to_string(), path));
+            self.imports.push(Import {
+                name: name.to_string(),
+                path,
+                value,
+            });
         }
     }
 
     /// The walked expression reads a name the module's glob imports that
     /// cannot be read may supply.
-    fn read_globs(&mut self) {
+    pub fn read_globs(&mut self) {
         self.needs_globs |= !self.globs().opaque.is_empty();
     }
 
-    /// The module's glob imports, sorted once per walk. The head of a glob the
-    /// module names (`use super::*; use kinds::Shape::*;`) is the crate's.
+    /// The module's glob imports, asked for once per walk.
     fn globs(&mut self) -> Rc<Globs> {
-        if let Some(globs) = &self.globs {
-            return Rc::clone(globs);
-        }
-        let mut globs = Globs::default();
-        let scope = self.scope.clone();
-        for (glob, cfgs) in scope.iter().flat_map(|scope| scope.globs_with_cfgs()) {
-            let named = glob.split_first().and_then(|(head, rest)| {
-                let head = self.explicit(std::slice::from_ref(head), Namespace::Type)?;
-                Some(head.into_iter().chain(rest.iter().cloned()).collect())
-            });
-            let glob: Vec<String> = named.unwrap_or_else(|| glob.clone());
-            globs.read(&glob, cfgs.to_vec(), &self.module, &mut Vec::new());
-            if !is_external(&glob) {
-                globs.of_crate.push(glob);
-            }
-        }
-        let globs = Rc::new(globs);
+        let globs = self.globs.take().unwrap_or_else(|| Globs::of(&self.module));
         self.globs = Some(Rc::clone(&globs));
         globs
     }
 
     /// The crate-wide path of `segments` (its last one in `ns`), looked up
-    /// once, and whether it is the guess of [`glob_supplied`]: a single name
-    /// the module does not name in `ns` is a tuple or unit struct used as a
-    /// value (`Wire(x)`, `Unit`), then a variant of an enum the module
-    /// glob-imports (`High(x)`), then a name only one external glob import can
-    /// supply.
-    fn lookup(&mut self, ns: Namespace, segments: &[String]) -> Option<Rerooted> {
+    /// once: a single name the module does not name in `ns` is a tuple or unit
+    /// struct used as a value (`Wire(x)`, `Unit`), then a variant of an enum
+    /// the module glob-imports (`High(x)`). `None` for a name the crate does
+    /// not name: it stays as written.
+    fn lookup(&mut self, ns: Namespace, segments: &[String]) -> Option<Rc<[String]>> {
         let key = (ns == Namespace::Value, segments.join("::"));
         if let Some(known) = self.memo.get(&key) {
             return known.clone();
         }
-        let found = self.item(segments, ns).map(|found| (found, false));
-        let found = found.or_else(|| {
-            let path = glob_supplied(segments, &self.module)?;
-            Some(((path.clone(), path, ns), true))
-        });
-        let resolved = found.map(|((path, item, ns), guessed)| {
+        let resolved = self.item(segments, ns).map(|(path, item, ns)| {
             self.check(&key.1, item, ns);
-            (Rc::from(path), guessed)
+            Rc::from(path)
         });
         self.memo.insert(key, resolved.clone());
         resolved
@@ -304,30 +415,17 @@ impl Resolver {
         });
     }
 
-    /// `segments` as the module's imports, items and crate glob imports name
-    /// it, its last segment in `ns`.
-    fn explicit(&self, segments: &[String], ns: Namespace) -> Option<Vec<String>> {
-        let resolved = match ns {
-            Namespace::Type => resolve_name(segments, &self.module),
-            Namespace::Value => resolve_value_name(segments, &self.module),
-        };
-        match resolved {
-            Resolved::Path(path) => Some(path),
-            Resolved::Unknown => None,
-        }
-    }
-
     /// A path of the crate: the path, the item its readability is checked by
     /// and that item's namespace.
     fn item(&mut self, segments: &[String], ns: Namespace) -> Option<Found> {
-        if let Some(path) = self.explicit(segments, ns) {
+        if let Some(path) = explicit(segments, ns, &self.module) {
             return Some((path.clone(), path, ns));
         }
         let [name] = segments else {
             return None;
         };
         if ns == Namespace::Value
-            && let Some(path) = self.explicit(segments, Namespace::Type)
+            && let Some(path) = explicit(segments, Namespace::Type, &self.module)
             && item_kind(&path, &mut Vec::new()) != Kind::Other
         {
             return Some((path.clone(), path, Namespace::Type));
@@ -344,7 +442,7 @@ impl Resolver {
     fn read_pattern(&mut self, name: &str) -> Reading {
         let single = [name.to_string()];
         for ns in [Namespace::Value, Namespace::Type] {
-            let Some(path) = self.explicit(&single, ns) else {
+            let Some(path) = explicit(&single, ns, &self.module) else {
                 continue;
             };
             match item_kind(&path, &mut Vec::new()) {
@@ -372,57 +470,36 @@ impl Resolver {
     }
 
     /// The variant `name` of an enum the module glob-imports from the crate
-    /// (`use self::Kind::*;`).
+    /// (`use self::Kind::*;`), or through a module of the crate that
+    /// glob-imports it in turn where the module can read that import.
     fn variant(&mut self, name: &str) -> Option<Found> {
-        let globs = self.globs();
-        let mut direct = globs.of_crate.iter();
-        let enum_path = glob_variant(&mut direct, name, &self.module, &mut Vec::new())?;
+        let enum_path = self.globs().variants.get(name)?.clone();
         let path = enum_path.iter().cloned().chain([name.to_string()]);
         Some((path.collect(), enum_path, Namespace::Type))
     }
 }
 
-/// Where a path re-roots to, and whether that is a guess.
-type Rerooted = (Rc<[String]>, bool);
-
 /// A resolved path, the item its readability is checked by, and the
 /// namespace that item is read in.
 type Found = (Vec<String>, Vec<String>, Namespace);
+
+/// `segments` as the imports, items and crate glob imports of the module at
+/// `module` name it, its last segment in `ns`.
+fn explicit(segments: &[String], ns: Namespace, module: &[String]) -> Option<Vec<String>> {
+    let resolved = match ns {
+        Namespace::Type => resolve_name(segments, module),
+        Namespace::Value => resolve_value_name(segments, module),
+    };
+    match resolved {
+        Resolved::Path(path) => Some(path),
+        Resolved::Unknown => None,
+    }
+}
 
 /// Whether a glob import's base is outside the crate.
 fn is_external(glob: &[String]) -> bool {
     let root = glob.iter().find(|segment| !segment.is_empty());
     root.is_some_and(|root| !matches!(root.as_str(), "crate" | "self" | "super"))
-}
-
-/// The enum (as the glob names it) with a variant `name` among `globs`: a
-/// glob of the enum itself, or of a module that glob-imports it in turn where
-/// `importer` can read that import. `seen` are the modules already searched: a
-/// cycle of glob imports ends, and a module many reach is read once.
-fn glob_variant(
-    globs: &mut dyn Iterator<Item = &Vec<String>>,
-    name: &str,
-    importer: &[String],
-    seen: &mut Vec<Vec<String>>,
-) -> Option<Vec<String>> {
-    for glob in globs.filter(|glob| glob.first().is_some_and(|root| root == "crate")) {
-        if matches!(enum_at(glob, &mut Vec::new()), EnumAt::Found(scope, of) if scope.has_variant(&of, name))
-        {
-            return Some(glob.clone());
-        }
-        if seen.contains(glob) {
-            continue;
-        }
-        seen.push(glob.clone());
-        let nested = module_scope(glob).and_then(|nested| {
-            let mut globs = nested.globs_readable_from(importer).map(|(glob, _)| glob);
-            glob_variant(&mut globs, name, importer, seen)
-        });
-        if nested.is_some() {
-            return nested;
-        }
-    }
-    None
 }
 
 /// What the crate path of an enum leads to.

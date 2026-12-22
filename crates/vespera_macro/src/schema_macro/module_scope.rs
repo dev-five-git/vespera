@@ -600,11 +600,15 @@ impl ModuleScope {
         self.enum_variants.contains_key(name)
     }
 
+    /// The variants of the enum `enum_name` the module defines (none when it
+    /// defines no such enum).
+    pub(in crate::schema_macro) fn variants(&self, enum_name: &str) -> &[String] {
+        self.enum_variants.get(enum_name).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether the module defines the enum `enum_name` with a variant `variant`.
     pub fn has_variant(&self, enum_name: &str, variant: &str) -> bool {
-        self.enum_variants
-            .get(enum_name)
-            .is_some_and(|variants| variants.iter().any(|name| name == variant))
+        self.variants(enum_name).iter().any(|name| name == variant)
     }
 
     /// Whether the module glob-imports a `sea_orm` prelude (`DateTime`,

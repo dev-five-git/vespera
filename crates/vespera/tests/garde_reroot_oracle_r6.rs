@@ -736,7 +736,10 @@ mod d27 {
     }
 }
 
-// d22: the imports around a rule raise no lint where the DTO denies them.
+// d22: the imports around a rule raise no lint where the DTO denies them, and
+// carry no `allow` where it forbids the lint (E0453). `deny(warnings)` alone
+// could not see either: this file allows `unused_imports`, which `warnings`
+// then no longer covers.
 mod d22 {
     pub mod models {
         use std::cmp::Ordering::*;
@@ -750,6 +753,7 @@ mod d22 {
             pub n: usize,
         }
     }
+    #[forbid(unused_imports)]
     #[deny(warnings, clippy::all)]
     pub mod routes {
         vespera::schema_type!(Dto from crate::d22::models::Src, ignore);

@@ -109,19 +109,19 @@ fn rerooted(attr: &str) -> String {
 )]
 #[case::lowercase_name_nobody_defines_is_imported(
     "#[garde(custom(|v: &usize| match *v { ghost => ghost }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: reexp :: ghost as ghost ; | v : & usize | match * v { ghost => ghost } }))]"
+    "# [garde (custom ({ use crate :: reexp :: ghost as ghost ; | v : & usize | match * v { ghost => ghost } }))]"
 )]
 #[case::uppercase_name_nobody_defines_is_imported(
     "#[garde(custom(|v: &usize| matches!(*v, Ghost | Thing)))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use crate :: kinds :: ghost as Ghost ; # [allow (unused_imports)] use crate :: nope :: Thing as Thing ; | v : & usize | matches ! (* v , Ghost | Thing) }))]"
+    "# [garde (custom ({ use crate :: kinds :: ghost as Ghost ; use crate :: nope :: Thing as Thing ; | v : & usize | matches ! (* v , Ghost | Thing) }))]"
 )]
 #[case::external_function_is_imported(
     "#[garde(custom(|v: &usize| match *v { max => max }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: max as max ; | v : & usize | match * v { max => max } }))]"
+    "# [garde (custom ({ use std :: cmp :: max as max ; | v : & usize | match * v { max => max } }))]"
 )]
 #[case::external_uppercase_import_is_imported(
     "#[garde(custom(|v: &u8| matches!(*v, TOP)))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: u8 :: MAX as TOP ; | v : & u8 | matches ! (* v , TOP) }))]"
+    "# [garde (custom ({ use std :: u8 :: MAX as TOP ; | v : & u8 | matches ! (* v , TOP) }))]"
 )]
 #[case::constants_nested_in_patterns(
     "#[garde(custom(|v: &usize| matches!((*v, Pair { a: 1 }), (MAX | 1, Pair { a: MAX }) | (x @ 0..=MAX, _))))]",
@@ -273,27 +273,27 @@ fn module_glob_of_an_enum_glob(#[case] attr: &str, #[case] expected: &str) {
 #[rstest]
 #[case::closure(
     "#[garde(custom(|v: &usize, _: &()| match v.cmp(&MAX) { Less => 1, _ => 0 }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | v : & usize , _ : & () | match v . cmp (& crate :: models :: MAX) { Less => 1 , _ => 0 } }))]"
+    "# [garde (custom ({ use std :: cmp :: Ordering :: * ; use :: std :: fmt :: * ; | v : & usize , _ : & () | match v . cmp (& crate :: models :: MAX) { Less => 1 , _ => 0 } }))]"
 )]
 #[case::closure_parameters_read_the_imports(
     "#[garde(custom(|mut a: usize, ref b: usize, (c, Wire(d)): (usize, Wire), _: u8| match a.cmp(b) { Less => 1, _ => 0 }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | mut a : usize , ref b : usize , (c , crate :: models :: Wire (d)) : (usize , crate :: models :: Wire) , _ : u8 | match a . cmp (b) { Less => 1 , _ => 0 } }))]"
+    "# [garde (custom ({ use std :: cmp :: Ordering :: * ; use :: std :: fmt :: * ; | mut a : usize , ref b : usize , (c , crate :: models :: Wire (d)) : (usize , crate :: models :: Wire) , _ : u8 | match a . cmp (b) { Less => 1 , _ => 0 } }))]"
 )]
 #[case::closure_without_parameters(
     "#[garde(custom(|| match 1.cmp(&2) { Less => 1, _ => 0 }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | | match 1 . cmp (& 2) { Less => 1 , _ => 0 } }))]"
+    "# [garde (custom ({ use std :: cmp :: Ordering :: * ; use :: std :: fmt :: * ; | | match 1 . cmp (& 2) { Less => 1 , _ => 0 } }))]"
 )]
 #[case::expression(
     "#[garde(custom(check(match 1.cmp(&2) { Less => 1, _ => 0 })), length(max = match 1.cmp(&2) { Less => 1, less => 0 }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; check (match 1 . cmp (& 2) { Less => 1 , _ => 0 }) }) , length (max = { # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; match 1 . cmp (& 2) { Less => 1 , less => 0 } }))]"
+    "# [garde (custom ({ use std :: cmp :: Ordering :: * ; use :: std :: fmt :: * ; check (match 1 . cmp (& 2) { Less => 1 , _ => 0 }) }) , length (max = { use std :: cmp :: Ordering :: * ; use :: std :: fmt :: * ; match 1 . cmp (& 2) { Less => 1 , less => 0 } }))]"
 )]
 #[case::lowercase_patterns_read_the_imports_too(
     "#[garde(custom(|v: &usize| match *v { MAX => 1, Round => 2, other => other }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: Ordering :: * ; # [allow (unused_imports)] use :: std :: fmt :: * ; | v : & usize | match * v { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , other => other } }))]"
+    "# [garde (custom ({ use std :: cmp :: Ordering :: * ; use :: std :: fmt :: * ; | v : & usize | match * v { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , other => other } }))]"
 )]
 #[case::resolved_patterns_import_nothing(
-    "#[garde(custom(|_: &usize| match 1 { MAX => 1, Round => 2, _ => 3 }), custom(check))]",
-    "# [garde (custom (| _ : & usize | match 1 { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , _ => 3 }) , custom (check))]"
+    "#[garde(custom(|_: &Wire| match 1 { MAX => 1, Round => 2, _ => 3 }), length(max = MAX))]",
+    "# [garde (custom (| _ : & crate :: models :: Wire | match 1 { crate :: models :: MAX => 1 , crate :: kinds :: Shape :: Round => 2 , _ => 3 }) , length (max = crate :: models :: MAX))]"
 )]
 fn external_globs_are_imported_for_unresolved_patterns(#[case] attr: &str, #[case] expected: &str) {
     let (_dir, _guard) = crate_with(
@@ -302,23 +302,25 @@ fn external_globs_are_imported_for_unresolved_patterns(#[case] attr: &str, #[cas
     assert_eq!(rerooted(attr), expected);
 }
 
-/// One external glob supplies the names the module does not know, but never
-/// a name the crate does name (a tuple struct's constructor, a variant), and
-/// never an identifier pattern (an uppercase binding stays a binding).
+/// A name the module does not know stays as written, with the module's
+/// external glob imported around the rule (the one glob of a module is not
+/// guessed to supply it: rustc reads the name there as it does in the source
+/// module), but never a name the crate does name (a tuple struct's
+/// constructor, a variant); an uppercase binding stays a binding.
 #[rstest]
 #[case::crate_names_win(
     "#[garde(custom(|v: &usize| { let k = if Wire(*v).0 < 5 { Low } else { High(max(*v, 1)) }; (Unit, k) }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | v : & usize | { let k = if crate :: models :: Wire (* v) . 0 < 5 { crate :: models :: Kind :: Low } else { crate :: models :: Kind :: High (std :: cmp :: max (* v , 1)) } ; (crate :: models :: Unit , k) } }))]"
+    "# [garde (custom ({ use std :: cmp :: * ; | v : & usize | { let k = if crate :: models :: Wire (* v) . 0 < 5 { crate :: models :: Kind :: Low } else { crate :: models :: Kind :: High (max (* v , 1)) } ; (crate :: models :: Unit , k) } }))]"
 )]
 #[case::uppercase_binding_stays(
     "#[garde(custom(|v: &usize| { let N = max(*v, 1); N < 5 }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | v : & usize | { let N = std :: cmp :: max (* v , 1) ; N < 5 } }))]"
+    "# [garde (custom ({ use std :: cmp :: * ; | v : & usize | { let N = max (* v , 1) ; N < 5 } }))]"
 )]
 #[case::supplied_use_and_type(
     "#[garde(custom(|v: &usize| { use helper::run; let o: Ordering = Ordering::Less; 1 }))]",
-    "# [garde (custom ({ # [allow (unused_imports)] use std :: cmp :: * ; | v : & usize | { use std :: cmp :: helper :: run ; let o : std :: cmp :: Ordering = std :: cmp :: Ordering :: Less ; 1 } }))]"
+    "# [garde (custom ({ use std :: cmp :: * ; | v : & usize | { use helper :: run ; let o : Ordering = Ordering :: Less ; 1 } }))]"
 )]
-fn one_external_glob_supplies_values_not_bindings(#[case] attr: &str, #[case] expected: &str) {
+fn one_external_glob_is_imported_not_guessed(#[case] attr: &str, #[case] expected: &str) {
     let (_dir, _guard) = crate_with(
         "use std::cmp::*; pub struct Wire(pub usize); pub struct Unit; pub enum Kind { Low, High(usize) } use self::Kind::*;",
     );
