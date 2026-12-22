@@ -614,6 +614,35 @@ pub fn generate_schema_type_code(
                     renamed,
                 );
                 codec_adapters.push(assignments::gate_items(&field_cfg, adapters));
+                // A `cfg_attr` codec of a `partial` field: the same `Option`
+                // adapters as an unconditional codec, gated by its predicate, so
+                // the DTO serializes like its source whenever the codec is on.
+                let mut codec_attrs: Vec<TokenStream> = Vec::new();
+                if let Some(inner_ty) = wrapped_inner_ty.as_ref() {
+                    for (index, (predicate, metas)) in carried.cfg_codecs.iter().enumerate() {
+                        let attr: syn::Attribute = syn::parse_quote!(#[serde(#(#metas),*)]);
+                        let codec_prefix = format!("{adapter_prefix}_c{index}");
+                        let codec_wrap = OptionWrap {
+                            adapter_prefix: &codec_prefix,
+                            inner_ty,
+                        };
+                        let (codec_serde, codec_adapter) =
+                            field_serde_attrs(&[attr], Some(&codec_wrap), renamed);
+                        let gate = quote! { #[cfg(#predicate)] };
+                        codec_adapters.push(assignments::gate_items(&gate, codec_adapter));
+                        codec_attrs.extend(codec_serde.into_iter().filter_map(|serde_attr| {
+                            let attr =
+                                syn::parse::Parser::parse2(syn::Attribute::parse_outer, serde_attr)
+                                    .ok()?
+                                    .pop()?;
+                            let syn::Meta::List(list) = &attr.meta else {
+                                return None;
+                            };
+                            let tokens = &list.tokens;
+                            Some(quote! { #[cfg_attr(#predicate, serde(#tokens))] })
+                        }));
+                    }
+                }
 
                 // Generate serde default + schema(default) from sea_orm(default_value) or primary_key
                 // Handles literal defaults, SQL function defaults, and implicit auto-increment
@@ -659,6 +688,7 @@ pub fn generate_schema_type_code(
                     #carried_attrs
                     #(#serde_field_attrs)*
                     #(#cfg_serde)*
+                    #(#codec_attrs)*
                     #serde_default_attr
                     #schema_default_attr
                     #rename_attr

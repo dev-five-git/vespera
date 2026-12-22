@@ -247,7 +247,15 @@ fn literal_kind(ty: &syn::Type) -> LiteralKind {
         {
             LiteralKind::Decimal
         }
-        syn::Type::Path(path) if path.path.is_ident("f32") || path.path.is_ident("f64") => {
+        // The last segment, as `is_parseable_type` reads it: `std::primitive::f64`
+        // is the same float (a qualified spelling used to compare as text).
+        syn::Type::Path(path)
+            if path
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| last.ident == "f32" || last.ident == "f64") =>
+        {
             LiteralKind::Float
         }
         _ => LiteralKind::Text,

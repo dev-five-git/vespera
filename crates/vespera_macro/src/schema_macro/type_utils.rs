@@ -124,15 +124,27 @@ pub fn extract_type_name(ty: &Type) -> Result<String, syn::Error> {
 
 /// Extract the inner `T` from `Option<T>`.
 ///
-/// Uses the last path segment so qualified forms such as
-/// `std::option::Option<T>` and `core::option::Option<T>` are treated the same
-/// as a bare `Option<T>`.
+/// The std `Option`: a bare `Option<T>` or `std::option::Option<T>` /
+/// `core::option::Option<T>`. Another path ending in `Option` (a user type,
+/// `crate::types::Option<T>`) is not the std one, so its field is not an
+/// optional field.
 pub fn option_inner(ty: &Type) -> Option<&Type> {
     let Type::Path(type_path) = ty else {
         return None;
     };
-    let segment = type_path.path.segments.last()?;
+    let segments = &type_path.path.segments;
+    let segment = segments.last()?;
     if segment.ident != "Option" {
+        return None;
+    }
+    let prefix: Vec<String> = segments
+        .iter()
+        .take(segments.len() - 1)
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let std_prefix =
+        prefix.is_empty() || prefix == ["std", "option"] || prefix == ["core", "option"];
+    if !std_prefix {
         return None;
     }
     let PathArguments::AngleBracketed(args) = &segment.arguments else {

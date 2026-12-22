@@ -136,7 +136,7 @@ fn rename_tokens(
                 TokenTree::Ident(receiver),
                 Some(TokenTree::Punct(dot)),
                 Some(TokenTree::Ident(peer)),
-            ) if receiver == "self" && dot.as_char() == '.' => {
+            ) if receiver == "self" && dot.as_char() == '.' && !is_call_at(&tokens, index + 3) => {
                 refs.push((peer.unraw().to_string(), false));
                 out.extend([
                     tokens[index].clone(),
@@ -172,6 +172,12 @@ fn rename_tokens(
         index += 1;
     }
     out.into_iter().collect()
+}
+
+/// Whether the token at `index` opens a parenthesised argument list, so the
+/// `self.name` before it is a method call (`self.len()`), not a field.
+fn is_call_at(tokens: &[TokenTree], index: usize) -> bool {
+    matches!(tokens.get(index), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis)
 }
 
 /// Whether the token before `index` is `.` or `:`: `matches` is then a method

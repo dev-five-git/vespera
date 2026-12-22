@@ -27,6 +27,8 @@ mod requested_variant_tests;
 mod same_file_override;
 mod seaorm;
 #[cfg(test)]
+mod tests_c2r1;
+#[cfg(test)]
 mod tests_round40;
 #[cfg(test)]
 mod tests_round41;
