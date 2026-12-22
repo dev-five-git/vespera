@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use quote::ToTokens;
 use rstest::rstest;
 
-use super::may_name_default_fn;
+use super::{FileLookup, may_name_default_fn, struct_default_file};
+use crate::metadata::StructMetadata;
 use crate::openapi_generator::defaults::process_default_functions_for;
 use crate::parser::{extract_default, parse_struct_to_schema, schema::SerdeSide};
 use vespera_core::schema::{Schema, SchemaRef};
@@ -69,11 +70,7 @@ fn file_with_make() -> syn::File {
 #[case::unspaced("struct S { #[serde(default=\"make\")] x: u8 }", true, true)]
 #[case::newline_around_eq("struct S { #[serde(default\n= \"make\")] x: u8 }", true, true)]
 #[case::comment_around_eq("struct S { #[serde(default /* c */ = \"make\")] x: u8 }", true, true)]
-#[case::raw_string(
-    "struct S { #[serde(default = r#\"make\"#)] x: u8 }",
-    true,
-    true
-)]
+#[case::raw_string("struct S { #[serde(default = r#\"make\"#)] x: u8 }", true, true)]
 #[case::raw_identifier("struct S { #[serde(r#default = \"make\")] x: u8 }", true, true)]
 #[case::separate_serde_attrs(
     "struct S { #[serde(rename = \"a\")] #[serde(default = \"make\")] x: u8 }",
@@ -106,8 +103,16 @@ fn classifier_is_never_false_where_priority_two_reads_a_function(
     #[case] reads_fn: bool,
 ) {
     let (definition, item) = stored(source);
-    assert_eq!(reads_default_fn(&item), reads_fn, "Priority 2 reads: {source}");
-    assert_eq!(may_name_default_fn(&definition), classified, "classifier: {definition}");
+    assert_eq!(
+        reads_default_fn(&item),
+        reads_fn,
+        "Priority 2 reads: {source}"
+    );
+    assert_eq!(
+        may_name_default_fn(&definition),
+        classified,
+        "classifier: {definition}"
+    );
     assert!(
         !reads_fn || may_name_default_fn(&definition),
         "a function default the classifier misses: {definition}"
@@ -144,7 +149,9 @@ fn worker_spellings_give_the_same_schema_without_the_ast(#[case] source: &str) {
 #[case::newline_around_eq("struct S { #[serde(default\n= \"make\")] x: u8 }")]
 #[case::comment_around_eq("struct S { #[serde(default /* c */ = \"make\")] x: u8 }")]
 #[case::raw_string("struct S { #[serde(default = r#\"make\"#)] x: u8 }")]
-#[case::separate_serde_attrs("struct S { #[serde(alias = \"y\")] #[serde(default = \"make\")] x: u8 }")]
+#[case::separate_serde_attrs(
+    "struct S { #[serde(alias = \"y\")] #[serde(default = \"make\")] x: u8 }"
+)]
 fn function_defaults_need_the_ast_and_resolve_through_it(#[case] source: &str) {
     let (definition, item) = stored(source);
     assert!(may_name_default_fn(&definition), "{definition}");
@@ -154,4 +161,21 @@ fn function_defaults_need_the_ast_and_resolve_through_it(#[case] source: &str) {
         Some(serde_json::json!(3))
     );
     assert_eq!(default_of(&schema_with(&item, None), "x"), None);
+}
+
+/// A struct with no source identity finds its file by its Rust ident when its
+/// schema name is not indexed (the fallback a definition-level default reaches).
+#[test]
+fn a_struct_without_an_identity_finds_its_file_by_its_ident() {
+    let mut meta = StructMetadata::new(
+        "Renamed".to_string(),
+        "struct Ident { #[serde(default = \"make\")] x: u8 }".to_string(),
+    );
+    meta.rust_ident = Some("Ident".to_string());
+    let cache = HashMap::from([("routes/a.rs".to_string(), file_with_make())]);
+    let index = HashMap::from([("Ident".to_string(), "routes/a.rs")]);
+    let lookup = FileLookup::new(&cache);
+    assert!(struct_default_file(&meta, &lookup, &index).is_some());
+    meta.rust_ident = None;
+    assert!(struct_default_file(&meta, &lookup, &index).is_none());
 }
