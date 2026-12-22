@@ -129,7 +129,7 @@ mod shared;
 mod sweep;
 /// Results read off several files, reused while none of them changed.
 mod tracked;
-pub use facets::facet;
+pub use facets::{SharedLines, facet, install_shared, line_index};
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,

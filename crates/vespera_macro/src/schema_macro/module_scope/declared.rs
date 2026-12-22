@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{file_cache, ident_name};
 use crate::schema_macro::crate_layout::{CrateLayout, path_key};
@@ -72,14 +72,14 @@ pub(super) struct ModEntry {
     compiled_out: bool,
     pub(super) path: Option<String>,
     pub(super) undecided: bool,
-    pub(super) inline: Option<Rc<[Self]>>,
+    pub(super) inline: Option<Arc<[Self]>>,
 }
 
 /// The `mod` items of `items`, kept in a file's cached index
 /// (`FileLines::decls`, one fallback parse per content version): the walk
 /// below reads only these, so it no longer parses the crate root and every
 /// module file down to each file it places.
-pub(super) fn mod_entries(items: &[syn::Item]) -> Rc<[ModEntry]> {
+pub(super) fn mod_entries(items: &[syn::Item]) -> Arc<[ModEntry]> {
     items
         .iter()
         .filter_map(|item| match item {
@@ -98,7 +98,7 @@ pub(super) fn mod_entries(items: &[syn::Item]) -> Rc<[ModEntry]> {
 /// [`super::Cursor`] over a file's [`ModEntry`] index.
 #[derive(Clone)]
 struct ModCursor {
-    mods: Rc<[ModEntry]>,
+    mods: Arc<[ModEntry]>,
     file_dir: PathBuf,
     mod_rs: bool,
     stem: String,
@@ -109,7 +109,7 @@ struct ModCursor {
 /// [`super::open_file`] over the file's [`ModEntry`] index (`None`: the file
 /// cannot be read or does not parse).
 fn open_index(path: &Path, force_mod_rs: bool) -> Option<ModCursor> {
-    let mods = Rc::clone(&super::file_lines(path)?.decls);
+    let mods = Arc::clone(&super::file_lines(path)?.decls);
     let stem = path.file_stem()?.to_string_lossy().into_owned();
     Some(ModCursor {
         mods,
@@ -135,7 +135,7 @@ fn descend_index(cursor: ModCursor, segment: &str) -> Option<ModCursor> {
         let mut inline = cursor.inline.clone();
         inline.push(module.path.clone().unwrap_or_else(|| segment.to_string()));
         return Some(ModCursor {
-            mods: Rc::clone(items),
+            mods: Arc::clone(items),
             inline,
             ..cursor
         });
