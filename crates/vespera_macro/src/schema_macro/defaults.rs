@@ -245,12 +245,15 @@ fn names_float(path: &syn::Path) -> bool {
         .iter()
         .map(|s| syn::ext::IdentExt::unraw(&s.ident).to_string())
         .collect();
-    let Some((last, prefix)) = names.split_last() else {
-        return false;
+    let is_float = names
+        .last()
+        .is_some_and(|last| matches!(last.as_str(), "f32" | "f64"));
+    let primitive_prefix = match names.as_slice() {
+        [_] => true,
+        [a, b, _] => (a == "std" || a == "core") && b == "primitive",
+        _ => false,
     };
-    matches!(last.as_str(), "f32" | "f64")
-        && (prefix.is_empty()
-            || matches!(prefix, [a, b] if (a == "std" || a == "core") && b == "primitive"))
+    is_float && primitive_prefix
 }
 
 fn literal_kind(ty: &syn::Type) -> LiteralKind {
