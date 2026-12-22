@@ -236,6 +236,26 @@ enum LiteralKind {
     Decimal,
 }
 
+/// `f32` / `f64` by name: bare, or under `std::primitive` / `core::primitive`
+/// (`std::primitive::f64` is the same float). A user type of that name
+/// (`units::f64`) is not a float.
+fn names_float(path: &syn::Path) -> bool {
+    let names: Vec<String> = path
+        .segments
+        .iter()
+        .map(|s| syn::ext::IdentExt::unraw(&s.ident).to_string())
+        .collect();
+    let is_float = names
+        .last()
+        .is_some_and(|last| matches!(last.as_str(), "f32" | "f64"));
+    let primitive_prefix = match names.as_slice() {
+        [_] => true,
+        [a, b, _] => (a == "std" || a == "core") && b == "primitive",
+        _ => false,
+    };
+    is_float && primitive_prefix
+}
+
 fn literal_kind(ty: &syn::Type) -> LiteralKind {
     match ty {
         syn::Type::Path(path)
@@ -247,17 +267,7 @@ fn literal_kind(ty: &syn::Type) -> LiteralKind {
         {
             LiteralKind::Decimal
         }
-        // The last segment, as `is_parseable_type` reads it: `std::primitive::f64`
-        // is the same float (a qualified spelling used to compare as text).
-        syn::Type::Path(path)
-            if path
-                .path
-                .segments
-                .last()
-                .is_some_and(|last| last.ident == "f32" || last.ident == "f64") =>
-        {
-            LiteralKind::Float
-        }
+        syn::Type::Path(path) if names_float(&path.path) => LiteralKind::Float,
         _ => LiteralKind::Text,
     }
 }
@@ -680,6 +690,8 @@ mod tests;
 mod tests_alias;
 #[cfg(test)]
 mod tests_allow;
+#[cfg(test)]
+mod tests_c2r2;
 #[cfg(test)]
 mod tests_round59;
 #[cfg(test)]

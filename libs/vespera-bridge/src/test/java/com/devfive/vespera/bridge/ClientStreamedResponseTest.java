@@ -193,6 +193,24 @@ class ClientStreamedResponseTest {
         assertTrue(best < 5L * size / 2, "allocated " + best + " bytes for a " + size + "-byte body");
     }
 
+    /**
+     * The collected size is a {@code long}: past 2 GiB, with an unlimited cap, a
+     * write that would overrun the largest array is still refused with the
+     * {@code OutOfMemoryError} of {@code admit}, instead of the size wrapping
+     * negative and the guard passing (round 2, R2-CLIENT-1).
+     */
+    @Test
+    void aBodyPast2GiBIsRefusedAndNotWrapped() throws Exception {
+        ClientStreamedBody.ExposedOutput out = new ClientStreamedBody.ExposedOutput(0);
+        // One full chunk makes the body chunked, so its total is the chunk sum.
+        byte[] oneChunk = new byte[ClientStreamedBody.ExposedOutput.FLAT_BYTES + 1];
+        out.write(oneChunk, 0, oneChunk.length);
+        java.lang.reflect.Field chunked = ClientStreamedBody.ExposedOutput.class.getDeclaredField("chunkedBytes");
+        chunked.setAccessible(true);
+        chunked.setLong(out, 3L << 30);
+        assertThrows(OutOfMemoryError.class, () -> out.write(new byte[200], 0, 200));
+    }
+
     /** Answered up front (401 / 404): the handler never read the body. */
     @Test
     void aStreamTheHandlerNeverReadStaysOpenAndSendable() throws Exception {
