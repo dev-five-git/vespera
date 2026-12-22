@@ -639,8 +639,8 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 
 # Other CI gates (.github/workflows/CI.yml). The main-only changepacks release
 # job, the only job that receives publish secrets, waits for exactly its `needs:`
-# list: lint, msrv, deny, sbom, test, test-os, cache-differential, jni-e2e, miri,
-# loom, features.
+# list: lint, msrv, deny, sbom, test, test-os, test-alpine, cache-differential,
+# jni-e2e, miri, loom, features.
 # The gates below that are not in that list are not release gates (see each
 # entry: semver is PR-only; minimal-versions, fuzz-build and native-image are
 # not gates; rust-branch-coverage is observational):
@@ -660,6 +660,9 @@ cd examples/rust-jni-demo/java && ./gradlew :demo-app:test  # JNI E2E
 #            hash-pinned cargo-cyclonedx; both Java libs via org.cyclonedx.bom
 #            `cyclonedxDirectBom`), uploaded as the `sbom` workflow artifact
 #   test-os  cargo test --workspace on windows-latest + macos-latest
+#   test-alpine vespera_macro unit tests + axum-example in `rust:alpine` (a musl
+#            build host: `std::env::args_os()` is empty inside a proc macro there,
+#            see `env_access::process_args`) and its openapi.json unchanged
 #   cache-differential scripts/expand-diff.sh over the two
 #            example crates: cold, warm, mtime-reset and touched-file expansions
 #            must give the same tokens and the same openapi.json (hit == miss),
