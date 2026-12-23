@@ -783,4 +783,6 @@ mod tests;
 #[cfg(test)]
 mod tests_round10;
 #[cfg(test)]
+mod tests_round11;
+#[cfg(test)]
 mod tests_scan;

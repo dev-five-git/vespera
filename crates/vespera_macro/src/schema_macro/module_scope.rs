@@ -26,6 +26,7 @@ use quote::quote;
 use super::file_cache;
 
 mod aliases;
+mod attribute_macros;
 mod declared;
 mod file_lines;
 mod import_namespace;
@@ -35,6 +36,7 @@ mod reroot;
 mod struct_index;
 mod tokens;
 pub use aliases::{AliasTarget, SegmentArgs};
+pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
 pub use declared::declared_module_of;
 #[cfg(test)]
 pub use file_lines::item_module_chain;
@@ -377,6 +379,10 @@ pub struct ModuleScope {
     enum_variants: HashMap<String, Vec<String>>,
     /// What each value-namespace name the module defines is.
     value_kinds: HashMap<String, ValueKind>,
+    /// The child modules declared under an attribute that may be an attribute
+    /// macro, which receives the module and may rewrite its items
+    /// (`attribute_macros.rs`).
+    macro_mods: HashSet<String>,
 }
 
 impl ModuleScope {
@@ -395,6 +401,11 @@ impl ModuleScope {
             let name = ident_name(ident);
             if let Some(kind) = ValueKind::of(item) {
                 scope.value_kinds.insert(name.clone(), kind);
+            }
+            if let syn::Item::Mod(module) = item
+                && !module.attrs.iter().all(|attr| inert(&attr.meta))
+            {
+                scope.macro_mods.insert(name.clone());
             }
             if let syn::Item::Enum(item_enum) = item {
                 let variants = item_enum

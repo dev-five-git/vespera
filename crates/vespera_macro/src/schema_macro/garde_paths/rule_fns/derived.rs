@@ -5,59 +5,7 @@
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 
-use super::super::super::module_scope::{Resolved, resolve_name};
-
-/// The attributes that leave the tokens a derive written below them receives
-/// as the file shows them: rustc's own, and the helper attributes of the
-/// derives a source carries (rustc accepts one above its derive, with a
-/// warning). Any other attribute may be an attribute macro, which is
-/// expanded before a derive below it and may rewrite the struct.
-const INERT: [&str; 17] = [
-    "doc",
-    "cfg",
-    "derive",
-    "allow",
-    "warn",
-    "deny",
-    "forbid",
-    "expect",
-    "deprecated",
-    "must_use",
-    "repr",
-    "non_exhaustive",
-    "automatically_derived",
-    "serde",
-    "garde",
-    "schema",
-    "sea_orm",
-];
-
-/// The tools whose attributes rustc keeps as they are (`#[rustfmt::skip]`).
-const TOOLS: [&str; 4] = ["rustfmt", "clippy", "diagnostic", "rust_analyzer"];
-
-/// Whether `meta` is an attribute no macro expands ([`INERT`], [`TOOLS`]),
-/// or a `cfg_attr` that adds only such attributes.
-fn inert(meta: &syn::Meta) -> bool {
-    let path = meta.path();
-    if path.is_ident("cfg_attr") {
-        let metas = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-        let added = meta
-            .require_list()
-            .and_then(|list| list.parse_args_with(metas));
-        // The first is the predicate.
-        return added.is_ok_and(|added| added.iter().skip(1).all(inert));
-    }
-    let first = path.segments.first().map(|segment| &segment.ident);
-    let named = |names: &[&str]| {
-        names
-            .iter()
-            .any(|name| first.is_some_and(|first| first == name))
-    };
-    match path.get_ident() {
-        Some(_) => named(&INERT),
-        None => path.leading_colon.is_none() && named(&TOOLS),
-    }
-}
+use super::super::super::module_scope::{Resolved, inert, resolve_name, under_attribute_macro};
 
 /// Whether `attrs` hold an unconditional `#[derive(..)]` of vespera's
 /// `Schema` that receives the struct as the text shows it:
@@ -71,7 +19,13 @@ fn inert(meta: &syn::Meta) -> bool {
 /// macro runs first, and the derive writes its functions for what the macro
 /// returned (cycle 2 round 10: one that rewrote a rule left the DTO naming a
 /// function the derive never wrote, E0599, where the rule used to be
-/// copied). An attribute below the derive is expanded after it.
+/// copied). An attribute below the derive is expanded after it: the derive
+/// has run by then, on the struct as written (built with a real macro in
+/// both positions, cycle 2 round 11).
+///
+/// A macro on a `mod` around the struct receives the struct too
+/// ([`under_attribute_macro`]; round 11: the same E0599 for
+/// `#[rewrite] mod models { .. }`, at any depth).
 pub(super) fn derives_schema(attrs: &[syn::Attribute], module_path: &[String]) -> bool {
     let is_schema = |path: &syn::Path| {
         let mut segments: Vec<String> = path
@@ -98,5 +52,7 @@ pub(super) fn derives_schema(attrs: &[syn::Attribute], module_path: &[String]) -
                 .is_ok_and(|paths| paths.iter().any(is_schema))
     };
     let mut above = attrs.iter().take_while(|attr| !derives(attr));
-    attrs.iter().any(derives) && above.all(|attr| inert(&attr.meta))
+    attrs.iter().any(derives)
+        && above.all(|attr| inert(&attr.meta))
+        && !under_attribute_macro(module_path)
 }
