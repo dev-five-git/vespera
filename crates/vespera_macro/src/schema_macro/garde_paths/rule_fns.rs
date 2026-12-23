@@ -43,11 +43,18 @@ const DEFAULT_CONTEXT: &str = "__garde_user_ctx";
 /// derive writes no function for them again.
 const NO_RULE_FNS: &str = "__no_rule_fns";
 
-/// What a closure of [`calling`] says its value is where the type is the
-/// DTO's own field's, which the source's text cannot say (a field type that
-/// names a parameter of a generic source, or `Self`): [`name_rule_fns`]
-/// writes the type the call gave the field in its place.
-const FIELD_TYPE: &str = "__vespera_field_type";
+/// What the marker of a rule outside `inner(..)` ends with when a forwarding
+/// DTO wants a closure for it ([`calling`]): garde hands such a rule the
+/// field, so the closure takes the DTO's own field, whose type only the call
+/// knows. [`name_rule_fns`] writes the closure once every pass has read the
+/// rules. The marker stays a string literal until then (cycle 2 round 13:
+/// round 12 wrote the closure with a placeholder type, an unknown name to the
+/// walker, which then repeated the source module's glob imports of other
+/// crates around the closure; the DTO's derive writes no function for a
+/// block, so a DTO of the DTO was refused whenever the source module had
+/// such a glob import. The source's own text for the type, round 10's, did
+/// the same for every type the crate does not name: `Vec<u8>`).
+const FIELD_VALUE: &str = " &";
 
 /// `#[schema(__no_rule_fns)]` ([`NO_RULE_FNS`]).
 pub fn no_rule_fns() -> TokenStream {
@@ -590,8 +597,10 @@ struct FieldMarks {
     /// With the function's name for each rule that has one.
     named: Vec<String>,
     /// The functions a closure can stand for ([`calling`]), each with the
-    /// type of its value as text.
-    closures: Vec<(String, String)>,
+    /// type of its value as text: the annotation of a rule under
+    /// `inner(..)`, `None` for a rule outside one (the DTO's own field,
+    /// [`FIELD_VALUE`]).
+    closures: Vec<(String, Option<String>)>,
     /// With the closure of [`calling`] instead ([`Take::Forwarded`]). Made
     /// when a forwarding DTO first asks: every source with a rule is marked,
     /// few DTOs forward (cycle 2 round 11: round 10 wrote both texts for
@@ -625,12 +634,24 @@ impl FieldMarks {
 /// function).
 type Marks = Vec<Option<FieldMarks>>;
 
-/// `list` with each marker of a function of `closures` (its name, the type
-/// of its value) inside a closure that says its first parameter's type and
-/// calls the function: `|value: <value>, context| ("name")(value, context)`.
-/// A derive can write a function for that closure wherever it stands, under
+/// The closure that takes a value of the type `value` and calls `function`
+/// with it: a derive can write a function for it wherever it stands, under
 /// an `inner(..)` too, where it writes none for a path ([`signature`]).
-fn calling(list: TokenStream, closures: &[(String, String)]) -> TokenStream {
+fn closure(value: &TokenStream, function: &TokenStream) -> TokenStream {
+    quote! {
+        |__vespera_value: #value, __vespera_context| {
+            (#function)(__vespera_value, __vespera_context)
+        }
+    }
+}
+
+/// `list` with each marker of a function of `closures` (its name, the type
+/// of its value) asking for a closure that says its first parameter's type
+/// and calls the function. A rule under `inner(..)` is written as that
+/// closure, `|value: <value>, context| ("name")(value, context)`; one
+/// outside takes the DTO's own field, so its marker says so and stays a
+/// marker ([`FIELD_VALUE`]).
+fn calling(list: TokenStream, closures: &[(String, Option<String>)]) -> TokenStream {
     let mut out = TokenStream::new();
     for tree in list {
         match tree {
@@ -641,18 +662,17 @@ fn calling(list: TokenStream, closures: &[(String, String)]) -> TokenStream {
                 out.extend([TokenTree::Group(inside)]);
             }
             TokenTree::Literal(literal) => {
-                let name = marker(&literal).map(|name| name.to_string());
+                let name = marker_text(&literal);
                 let value = closures
                     .iter()
                     .find(|(rule, _)| name.as_ref() == Some(rule));
-                let value = value.and_then(|(_, value)| value.parse::<TokenStream>().ok());
-                out.extend(match value {
-                    Some(value) => quote! {
-                        |__vespera_value: #value, __vespera_context| {
-                            (#literal)(__vespera_value, __vespera_context)
-                        }
-                    },
-                    None => literal.into_token_stream(),
+                let annotated = value.and_then(|(_, value)| value.as_ref()?.parse().ok());
+                out.extend(match (value, annotated) {
+                    (Some((name, None)), _) => {
+                        Literal::string(&format!("{name}{FIELD_VALUE}")).into_token_stream()
+                    }
+                    (_, Some(value)) => closure(&value, &literal.into_token_stream()),
+                    _ => literal.into_token_stream(),
                 });
             }
             tree => out.extend([tree]),
@@ -685,18 +705,17 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
         return Vec::new();
     };
     let take = |name: &str| derived || recorded.iter().any(|recorded| recorded == name);
-    // A closure of [`calling`] names the value's type as the source writes
-    // it. A DTO of a generic source is declared for the call's arguments
-    // (`Page<User>`), so a type that names one of the source's parameters
-    // (`&T`, `&'a str`, `[u8; N]`) or `Self` means another type there, or
-    // none. One that names none of them is the same type in the DTO (cycle
-    // 2 round 11: round 10 left every rule of a generic source a path, and
-    // a DTO of its `partial` DTO was refused where the closure used to be
-    // copied twice). One that names one is, outside `inner(..)`, the type
-    // of the DTO's own field, which only the call knows ([`FIELD_TYPE`],
-    // round 12: `custom(check)` on a `Vec<T>` was still refused there);
-    // under `inner(..)` it is an annotation naming `T`, which no DTO could
-    // ever copy (E0425): that rule stays a path.
+    // Outside `inner(..)` garde hands a rule the field, so a closure of
+    // [`calling`] takes the DTO's own field, whatever the source's text
+    // calls its type ([`FIELD_VALUE`]). Under `inner(..)` it names the
+    // value's type as the source's closure annotates it. A DTO of a generic
+    // source is declared for the call's arguments (`Page<User>`), so an
+    // annotation that names one of the source's parameters (`&T`,
+    // `&'a str`, `[u8; N]`) or `Self` means another type there, or none: no
+    // DTO could ever copy it (E0425), and that rule stays a path. One that
+    // names none of them is the same type in the DTO (cycle 2 round 11:
+    // round 10 left every rule of a generic source a path, and a DTO of its
+    // `partial` DTO was refused where the closure used to be copied twice).
     let params = item.generics.params.iter().map(|param| match param {
         syn::GenericParam::Type(param) => &param.ident,
         syn::GenericParam::Lifetime(param) => &param.lifetime.ident,
@@ -707,12 +726,11 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
     let field = |field: &syn::Field| {
         let (fns, lists) = walk_field(field, &bound, &take, true)?;
         let closures = fns.iter().filter_map(|rule| {
-            let value = match (names_any(rule.value.clone(), &own), rule.nested) {
-                (false, _) => rule.value.to_string(),
-                (true, false) => format!("& {FIELD_TYPE}"),
-                (true, true) => return None,
-            };
-            Some((rule.name.clone(), value))
+            if !rule.nested {
+                return Some((rule.name.clone(), None));
+            }
+            let own = names_any(rule.value.clone(), &own);
+            (!own).then(|| (rule.name.clone(), Some(rule.value.to_string())))
         });
         Some(FieldMarks {
             named: lists.iter().map(ToString::to_string).collect(),
@@ -770,11 +788,14 @@ pub fn mark_rule_fns(
     });
     let mut marked = false;
     for (field, marks) in item.fields.iter_mut().zip(marks.iter()) {
-        let take = take(field);
-        let Some(marks) = marks.as_ref().filter(|_| take != Take::No) else {
+        // Asked only of a field with a function (cycle 2 round 13: every
+        // field of every DTO was asked, a name written per field under
+        // `partial`).
+        let Some(marks) = marks else {
             continue;
         };
-        let lists = match take {
+        let lists = match take(field) {
+            Take::No => continue,
             Take::Forwarded { wrapped } if wrapped || marks.nested => marks.calling(),
             _ => &marks.named[..],
         };
@@ -800,50 +821,98 @@ pub fn mark_rule_fns(
 /// the type as the `schema_type!` call writes it: `custom(<Source>::name)`.
 /// A marker is replaced wherever it sits in the arguments of a `custom(..)`,
 /// so whatever a later pass writes around a rule's expression keeps it.
-/// `field` is the type the DTO gives the field, before `partial` wraps it:
-/// what a closure that could not say its value's type takes ([`FIELD_TYPE`]).
-pub fn name_rule_fns(attrs: &mut [syn::Attribute], source: &syn::Type, field: &dyn ToTokens) {
+///
+/// `field` is the source's field the attributes were carried from, and `ty`
+/// the type the DTO gives it, before `partial` wraps it: what garde hands a
+/// rule, and what the closure of a marker that asks for one takes
+/// ([`FIELD_VALUE`]). Only a literal that is a function name of that field
+/// (`__vespera_garde_<field>_<n>`) is a marker: any other string of a rule
+/// that was copied is the user's (cycle 2 round 13: every string starting
+/// with the prefix was read as a name, and one that is no identifier, in a
+/// rule beside a marked one, was a panic of the macro).
+pub fn name_rule_fns(
+    attrs: &mut [syn::Attribute],
+    source: &syn::Type,
+    field: &syn::Ident,
+    ty: &dyn ToTokens,
+) {
+    /// What the markers of one field are named with.
+    struct Names<'a> {
+        source: &'a syn::Type,
+        field: &'a syn::Ident,
+        /// What every function name of the field starts with, read off the
+        /// field when a string first starts like a function's name.
+        prefix: OnceCell<String>,
+        ty: &'a dyn ToTokens,
+    }
+    /// The function a marker literal of the field names, and whether the
+    /// marker asks for a closure that takes the field ([`FIELD_VALUE`]);
+    /// `None` for any other literal.
+    fn marker(literal: &Literal, names: &Names<'_>) -> Option<(syn::Ident, bool)> {
+        let text = marker_text(literal)?;
+        let asked = text.strip_suffix(FIELD_VALUE);
+        let (name, takes_field) = (asked.unwrap_or(&text), asked.is_some());
+        let prefix = names
+            .prefix
+            .get_or_init(|| format!("{PREFIX}{}_", names.field.unraw()));
+        // `<prefix><n>`: an identifier, the field's name being one.
+        let ordinal = name.strip_prefix(prefix.as_str())?;
+        let numbered = !ordinal.is_empty() && ordinal.bytes().all(|digit| digit.is_ascii_digit());
+        numbered.then(|| (syn::Ident::new(name, literal.span()), takes_field))
+    }
     /// `tokens` with its markers named; `rule`: inside a `custom(..)`.
-    fn named(tokens: TokenStream, types: (&syn::Type, &dyn ToTokens), rule: bool) -> TokenStream {
-        let (source, field) = types;
+    fn named(tokens: TokenStream, names: &Names<'_>, rule: bool) -> TokenStream {
         let mut out: Vec<TokenTree> = Vec::new();
         for tree in tokens {
             match tree {
                 TokenTree::Group(group) => {
                     let custom = group.delimiter() == Delimiter::Parenthesis
                         && matches!(out.last(), Some(TokenTree::Ident(name)) if name == "custom");
-                    let stream = named(group.stream(), types, rule || custom);
+                    let stream = named(group.stream(), names, rule || custom);
                     let mut renamed = Group::new(group.delimiter(), stream);
                     renamed.set_span(group.span());
                     out.push(TokenTree::Group(renamed));
                 }
-                TokenTree::Literal(literal) if rule => match marker(&literal) {
-                    Some(name) => out.extend(quote!(<#source>::#name)),
+                TokenTree::Literal(literal) if rule => match marker(&literal, names) {
+                    Some((name, takes_field)) => {
+                        let (source, ty) = (names.source, names.ty);
+                        let function = quote!(<#source>::#name);
+                        out.extend(if takes_field {
+                            closure(&quote!(&#ty), &function)
+                        } else {
+                            function
+                        });
+                    }
                     None => out.push(TokenTree::Literal(literal)),
                 },
-                TokenTree::Ident(ident) if rule && ident == FIELD_TYPE => {
-                    out.extend(field.to_token_stream());
-                }
                 tree => out.push(tree),
             }
         }
         out.into_iter().collect()
     }
+    let names = Names {
+        source,
+        field,
+        prefix: OnceCell::new(),
+        ty,
+    };
     for attr in attrs {
         if let syn::Meta::List(list) = &mut attr.meta {
-            list.tokens = named(std::mem::take(&mut list.tokens), (source, field), false);
+            list.tokens = named(std::mem::take(&mut list.tokens), &names, false);
         }
     }
 }
 
-/// The function a marker literal names (`None` for any other literal).
-fn marker(literal: &Literal) -> Option<syn::Ident> {
+/// The string `literal` holds, when it starts like a function's name
+/// (`None` for any other literal, which is not read further: every string
+/// of every rule of a marked struct was lexed again, cycle 2 round 13).
+fn marker_text(literal: &Literal) -> Option<String> {
     let text = literal.to_string();
-    let quoted = text.strip_prefix('"')?.starts_with(PREFIX);
-    let name = syn::parse_str::<syn::LitStr>(&text)
-        .ok()
-        .filter(|_| quoted)?;
-    Some(syn::Ident::new(&name.value(), literal.span()))
+    if !text.strip_prefix('"')?.starts_with(PREFIX) {
+        return None;
+    }
+    let name = syn::parse_str::<syn::LitStr>(&text).ok()?;
+    Some(name.value())
 }
 
 #[cfg(test)]
@@ -854,5 +923,7 @@ mod tests_round10;
 mod tests_round11;
 #[cfg(test)]
 mod tests_round12;
+#[cfg(test)]
+mod tests_round13;
 #[cfg(test)]
 mod tests_scan;

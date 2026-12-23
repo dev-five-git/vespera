@@ -1,22 +1,23 @@
-//! Cycle 2 round 12: the closure of a rule whose field type names a
-//! parameter of its generic source takes the DTO's own field, and the names
-//! that are no helper attribute where they stand.
+//! Cycle 2 round 12: the closure of a rule on a field of a generic source
+//! takes the DTO's own field, and the names that are no helper attribute
+//! where they stand. (Round 13: every rule outside `inner(..)` takes the
+//! DTO's field, so the parameters a type names decide for an annotation
+//! under `inner(..)` only.)
 
 use rstest::rstest;
 
 use super::tests::item;
 use super::tests_round10::marked_as;
-use super::tests_round11::FIELD;
 use super::*;
 use crate::schema_macro::file_cache::bump_epoch;
 
-/// Whether a value type names a parameter of its source is read off its
-/// tokens, at any depth: a projection, a constant expression, a macro's
-/// arguments, a function pointer, a bound, a lifetime, `Self`. Saying "none"
-/// of a type that names one would write a closure with a name the DTO does
-/// not have (E0412). A longer name is another name; a lifetime and a type
-/// of one name are told apart by nothing, which costs a closure its text
-/// and no more.
+/// Whether the annotation of a rule under `inner(..)` names a parameter of
+/// its source is read off its tokens, at any depth: a projection, a constant
+/// expression, a macro's arguments, a function pointer, a bound, a lifetime,
+/// `Self`. Saying "none" of a type that names one would write a closure with
+/// a name the DTO does not have (E0412). A longer name is another name; a
+/// lifetime and a type of one name are told apart by nothing, which costs a
+/// closure its text and no more.
 #[rstest]
 #[case::a_qualified_projection("<T: Tr>", "<T as Tr>::Out", None)]
 #[case::a_projection("<T: Tr>", "T::Out", None)]
@@ -37,23 +38,25 @@ fn the_parameters_a_value_type_names(
     #[case] written: Option<&str>,
 ) {
     let text = format!(
-        "#[derive(vespera::Schema)] struct S{generics} {{ #[garde(custom(check))] pub n: {ty} }}"
+        "#[derive(vespera::Schema)] struct S{generics} {{ \
+         #[garde(inner(custom(|v: &{ty}, _: &()| check(v))))] pub n: Vec<{ty}> }}"
     );
     let marked = marked_as(&text, Take::Forwarded { wrapped: true });
-    let value = written.unwrap_or(FIELD);
-    let expected = format!("| __vespera_value : {value} , __vespera_context |");
+    let closure =
+        written.map(|value| format!("custom (| __vespera_value : {value} , __vespera_context |"));
+    let expected = closure.unwrap_or_else(|| "custom (\"__vespera_garde_n_0\")".to_string());
     assert!(marked.contains(&expected), "{marked}");
 }
 
 /// Outside `inner(..)` garde hands a rule the field, so the closure of a
-/// rule whose field type names a parameter takes the DTO's own field
-/// (`& __vespera_field_type` until the call names it). Round 11 left that
-/// rule a path, which the derive of a `partial` DTO writes no function for:
-/// a DTO of `schema_type!(First from hidden::Page<u8>, partial)` was refused
-/// for `#[garde(custom(check))] items: Vec<T>` ("names an item private to
-/// its module"), where the rule used to be copied twice. Under `inner(..)`
-/// the type is the source closure's annotation: one that names `T` never
-/// compiled in a DTO (E0425), and stays a path.
+/// rule takes the DTO's own field (its marker asks for the closure until the
+/// call names the field). Round 11 left the rule of a field whose type names
+/// a parameter a path, which the derive of a `partial` DTO writes no
+/// function for: a DTO of `schema_type!(First from hidden::Page<u8>,
+/// partial)` was refused for `#[garde(custom(check))] items: Vec<T>` ("names
+/// an item private to its module"), where the rule used to be copied twice.
+/// Under `inner(..)` the type is the source closure's annotation: one that
+/// names `T` never compiled in a DTO (E0425), and stays a path.
 #[test]
 fn a_rule_of_a_generic_field_takes_the_field_of_the_dto() {
     let text = "#[derive(vespera::Schema)] struct S<T> { \
@@ -62,19 +65,15 @@ fn a_rule_of_a_generic_field_takes_the_field_of_the_dto() {
         r#"# [garde (inner (custom ("__vespera_garde_n_0")) , custom ("__vespera_garde_n_1"))]"#;
     assert_eq!(marked_as(text, Take::Named), named);
     let forwarded = marked_as(text, Take::Forwarded { wrapped: false });
-    let closure = format!(
-        "custom (| __vespera_value : {FIELD} , __vespera_context | {{ (\"__vespera_garde_n_1\") \
-         (__vespera_value , __vespera_context) }})"
-    );
     assert_eq!(
         forwarded,
-        format!(r#"# [garde (inner (custom ("__vespera_garde_n_0")) , {closure})]"#)
+        r#"# [garde (inner (custom ("__vespera_garde_n_0")) , custom ("__vespera_garde_n_1 &"))]"#
     );
 }
 
-/// The call names the field's type where the closure left it open, and the
-/// DTO's derive then writes a function for the closure under the `inner(..)`
-/// `partial` moves it to: what a DTO of this DTO names.
+/// The call writes the closure with the field's type where the marker asks
+/// for one, and the DTO's derive then writes a function for the closure
+/// under the `inner(..)` `partial` moves it to: what a DTO of this DTO names.
 #[test]
 fn the_call_names_the_type_of_the_field() {
     let text = "#[derive(vespera::Schema)] struct S<T> { #[garde(custom(check))] pub n: Vec<T> }";
@@ -84,7 +83,8 @@ fn the_call_names_the_type_of_the_field() {
     }));
     let field = source.fields.iter_mut().next().unwrap();
     let source_type: syn::Type = syn::parse_quote!(hidden::S<u8>);
-    name_rule_fns(&mut field.attrs, &source_type, &quote!(Vec<u8>));
+    let n: syn::Ident = syn::parse_quote!(n);
+    name_rule_fns(&mut field.attrs, &source_type, &n, &quote!(Vec<u8>));
     let rules = field.attrs[0]
         .meta
         .require_list()
@@ -102,15 +102,17 @@ fn the_call_names_the_type_of_the_field() {
     assert_eq!(fns.len(), 1);
     assert_eq!(fns[0].value.to_string(), "& Vec < u8 >");
 
-    // Only inside a rule: the same word anywhere else is the user's.
+    // No identifier stands for the type: every word of a rule is the user's
+    // (round 13: round 12's placeholder was replaced in a copied rule too,
+    // E0425 for a rule naming a type of that name beside a marked field).
     let other = "struct D { #[garde(length(min = __vespera_field_type), \
                  custom(|v: &__vespera_field_type, _| ok(v)))] n: u8 }";
     let mut other = item(other);
     let attrs = &mut other.fields.iter_mut().next().unwrap().attrs;
-    name_rule_fns(attrs, &source_type, &quote!(u8));
+    name_rule_fns(attrs, &source_type, &n, &quote!(u8));
     assert_eq!(
         attrs[0].meta.require_list().unwrap().tokens.to_string(),
-        "length (min = __vespera_field_type) , custom (| v : & u8 , _ | ok (v))"
+        "length (min = __vespera_field_type) , custom (| v : & __vespera_field_type , _ | ok (v))"
     );
 }
 

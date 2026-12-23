@@ -489,7 +489,8 @@ pub fn generate_schema_type_code(
                 // The field's type before `partial` wraps it: what garde hands a rule.
                 let plain: &dyn quote::ToTokens =
                     wrapped_inner_ty.as_ref().map_or(&*field_ty, |ty| ty);
-                name_rule_fns(&mut carried.other, &input.source_type, plain);
+                let source = &input.source_type;
+                name_rule_fns(&mut carried.other, source, &source_field_ident, plain);
             }
             any_deprecated |= carried.deprecated;
             let cfg_serde = carried.cfg_serde_attrs();

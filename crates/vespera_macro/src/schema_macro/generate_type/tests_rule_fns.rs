@@ -240,3 +240,63 @@ fn a_named_dto_without_a_derive_gets_its_functions_from_schema_type() {
         assert_eq!(dto.contains("impl Kept {"), !written.is_empty(), "{dto}");
     }
 }
+
+/// Cycle 2 round 13: the closure a forwarding DTO writes for a rule outside
+/// `inner(..)` takes the DTO's own field, and no pass between the marker and
+/// the call reads its type. Rounds 10 to 12 wrote the type into the closure
+/// first (the source's text, then a placeholder), a name the crate does not
+/// name: the walker then repeated the source module's glob imports of other
+/// crates around the closure, the DTO's derive writes no function for a
+/// block, and a DTO of the DTO was refused ("names an item private to its
+/// module") whenever the source module had such a glob import.
+#[test]
+fn a_forwarding_closure_reads_no_glob_import_of_the_source_module() {
+    let source = "#[derive(vespera::Schema)] pub struct Hid<T> { \
+                  #[garde(custom(check))] pub items: Vec<T>, \
+                  #[garde(custom(check))] pub n: usize }";
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod first;").unwrap();
+    // A rule that is copied (it reads a sibling field) shows what the walker
+    // does with a type in this module: the glob import comes with it.
+    let copied = "pub struct Copied { \
+                  #[garde(custom(|v: &Vec<u8>, _: &()| peer(v, n)))] pub items: Vec<u8>, \
+                  #[garde(skip)] pub n: usize }";
+    let hidden = format!("mod hidden {{ use other_crate::prelude::*; {source} {copied} }}");
+    std::fs::write(src.join("first.rs"), hidden).unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let _call_site = set_test_call_site_module("crate::first");
+    let dsl = "Walked from crate::first::hidden::Copied";
+    let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
+    let (walked, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+    let walked = walked.to_string();
+    assert!(
+        walked.contains("custom ({ use other_crate :: prelude :: * ;"),
+        "{walked}"
+    );
+    let dsl = "Kept from crate::first::hidden::Hid<u8>, partial";
+    let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
+    let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+    let dto = tokens.to_string();
+    for (field, ty) in [("items", "Vec < u8 >"), ("n", "usize")] {
+        let closure = format!(
+            "inner (custom (| __vespera_value : & {ty} , __vespera_context | \
+             {{ (< crate :: first :: hidden :: Hid < u8 > > :: __vespera_garde_{field}_0) \
+             (__vespera_value , __vespera_context) }}))"
+        );
+        assert!(dto.contains(&closure), "{dto}");
+    }
+    assert!(!dto.contains("other_crate"), "{dto}");
+    // The derive of the DTO writes a function for each: what a DTO of it names.
+    let emitted: syn::File = syn::parse2(tokens).unwrap();
+    let kept = emitted.items.iter().find_map(|item| match item {
+        syn::Item::Struct(item) if item.ident == "Kept" => Some(item),
+        _ => None,
+    });
+    let kept = kept.unwrap();
+    let functions = rule_fns(&kept.attrs, &kept.fields);
+    let names: Vec<&str> = functions.iter().map(|rule| rule.name.as_str()).collect();
+    assert_eq!(names, ["__vespera_garde_items_0", "__vespera_garde_n_0"]);
+}

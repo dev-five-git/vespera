@@ -128,4 +128,29 @@ mod tests {
         }));
         assert_ne!(layout, roots);
     }
+
+    /// Paths that compare equal without being spelled alike (a trailing
+    /// separator, a `.` on the way) are one layout and hash alike: the hash
+    /// is the paths' own, which goes by their components as their equality
+    /// does. A hash of the spelling would make one layout two keys of every
+    /// memo (cycle 2 round 13: nothing held the two together).
+    #[test]
+    fn equal_paths_hash_alike_however_they_are_spelled() {
+        let spelled =
+            |dir: &str, root: &str| CrateLayout::new(PathBuf::from(dir), vec![PathBuf::from(root)]);
+        let layout = spelled("crate/src", "crate/src/lib.rs");
+        let mut keyed: HashMap<CrateLayout, usize> = HashMap::new();
+        keyed.insert(layout.clone(), 0);
+        for other in [
+            spelled("crate/src/", "crate/src/lib.rs"),
+            spelled("crate/./src", "crate/src/./lib.rs"),
+            spelled("crate//src", "crate/src//lib.rs"),
+        ] {
+            assert_eq!(layout.module_dir, other.module_dir);
+            assert_eq!(layout, other, "{other:?}");
+            assert_eq!(layout.hash, other.hash, "{other:?}");
+            assert_eq!(keyed.get(&other), Some(&0), "{other:?}");
+        }
+        assert_ne!(layout, spelled("crate/src", "crate/SRC/lib.rs"));
+    }
 }

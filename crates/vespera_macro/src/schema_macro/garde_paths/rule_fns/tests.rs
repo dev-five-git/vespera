@@ -113,7 +113,8 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
 
     let source_type: syn::Type = syn::parse_quote!(crate::models::Shapes<'static, User, 3>);
     for field in &mut marked.fields {
-        name_rule_fns(&mut field.attrs, &source_type, &quote!(Field));
+        let ident = field.ident.clone().unwrap();
+        name_rule_fns(&mut field.attrs, &source_type, &ident, &quote!(Field));
     }
     let signatures: Vec<String> = fns
         .iter()
@@ -434,7 +435,9 @@ fn markers_are_named_as_functions_of_the_source() {
         }"#,
     );
     let mut attrs = item.fields.iter().next().unwrap().attrs.clone();
-    name_rule_fns(&mut attrs, &syn::parse_quote!(Page<User>), &quote!(Field));
+    let (source, n): (syn::Type, syn::Ident) =
+        (syn::parse_quote!(Page<User>), syn::parse_quote!(n));
+    name_rule_fns(&mut attrs, &source, &n, &quote!(Field));
     let named: Vec<String> = attrs.iter().map(|attr| quote!(#attr).to_string()).collect();
     assert_eq!(
         named,
