@@ -15,11 +15,14 @@ vespera:
     dispatch-mode: smart                 # smart | bidirectional-streaming
     cors: rust                           # rust | spring
     direct-retry-on-overflow: true
-    max-buffered-request-bytes: 67108864 # 64 MiB, 0 = unlimited
+    max-buffered-request-bytes: 67108864 # 64 MiB; 0 = no configured cap, see the table
     max-buffered-response-bytes: 67108864 # 64 MiB, 0 = unlimited
     async-pool-size: 0                   # 0 = max(2, min(4, CPUs))
     clear-threadlocals-after-request: false
     forward-principal: true              # authenticated principal → Rust Principal
+    multipart-passthrough: true          # proxied multipart bodies reach Rust raw
+    fast-handler-adapter: true           # skip RequestMappingHandlerAdapter where equivalent
+    # container-compression: true        # unset = follows server.compression.enabled
     reactive-streaming:                  # WebFlux only, see below
       max-threads: 0                     # 0 = 10 x available processors
       max-queued: 100
@@ -39,6 +42,11 @@ vespera:
       dispatch-timeout: 30s
       async-max-in-flight: 4096
       max-request-producers: 256
+      streaming-inline-pulls: 3
+      direct-stash-max-entries: 4096
+      direct-stash-max-bytes: 268435456
+      direct-stash-ttl: 30s
+      default-json-content-type: false   # default true
       worker-threads: 8
       max-blocking-threads: 512
 ```
@@ -53,11 +61,14 @@ vespera:
 | `dispatch-mode` | `smart` | `smart` = `SmartDispatchModeResolver`; `bidirectional-streaming` restores the pre-0.2.0 default |
 | `cors` | `rust` | Who answers CORS preflights and owns `Access-Control-*` headers |
 | `direct-retry-on-overflow` | `true` | Only matters when a `DIRECT` overflow cannot use the native stash; `false` answers `500` instead of re-dispatching |
-| `max-buffered-request-bytes` | 64 MiB | Request body cap for the buffered modes (`SYNC` / `ASYNC` / `DIRECT` / `STREAMING`) → `413`. Bidirectional streaming is exempt |
+| `max-buffered-request-bytes` | 64 MiB | Request body cap for the buffered modes (`SYNC` / `ASYNC` / `DIRECT` / `STREAMING`) → `413`. `0` removes only the configured cap: a body of unknown length stays bounded at 64 MiB. Bidirectional streaming is exempt |
 | `max-buffered-response-bytes` | 64 MiB | Response cap for `SYNC` / `ASYNC` → `500`. Forwarded to the native buffered-response cap unless that is set explicitly |
 | `async-pool-size` | `0` | Threads of the executor that parses `ASYNC` responses; `0` keeps `max(2, min(4, CPUs))` |
 | `clear-threadlocals-after-request` | `false` | `true` clears the per-thread direct/header buffers after every request (redeploy-heavy containers) |
 | `forward-principal` | `true` | Forward the authenticated principal to Rust in the trusted `principal` wire field, see below; `false` forwards none |
+| `multipart-passthrough` | `true` | A multipart request the proxy serves reaches the Rust `Multipart` / `TypedMultipart` extractor raw, and Spring's `spring.servlet.multipart.*` limits do not apply to it. With `false` Spring parses the body first |
+| `fast-handler-adapter` | `true` | Call the proxy method without Spring's `RequestMappingHandlerAdapter` where the result is provably the same |
+| `container-compression` | follows `server.compression.enabled` | Set `true` when the container compresses on its own (a WAR): large `DIRECT` bodies then skip the write that Tomcat's gzip filter would copy into fresh arrays |
 | `reactive-streaming.max-threads` / `.max-queued` | `0` (= 10 × CPUs) / `100` | WebFlux only: streamed responses that run / wait; beyond both → `503`, see below |
 | `request-id.enabled` / `.header` | `true` / `X-Request-Id` | Request-id propagation, see below |
 | `library-name` | none | Crate name the autoconfiguration loads with `VesperaBridge.init(...)` when the application has not done it |
@@ -115,7 +126,10 @@ vespera:
     springdoc:
       enabled: true                      # false = no integration
       mode: group                        # group | merge
-      spec-path: /openapi.json           # Rust spec_url (spec-paths.<app> per app)
+      spec-path: /openapi.json           # Rust spec_url
+      spec-paths:                        # per-app override
+        admin: /admin/openapi.json
+        "[my_app]": /my/openapi.json     # bracket a name with `_`
       apps: [_default, admin]            # default: _default + exposed-apps
       docs-path: /v3/api-docs/vespera    # group mode: <docs-path>/<app>
       display-name: vespera              # group mode: Swagger UI label
@@ -132,20 +146,25 @@ Only the default app and `exposed-apps` are documented unless `apps` is set. To 
 
 ## Native Limits, Timeouts and Runtime
 
-`vespera.bridge.native.*` is forwarded to the `VesperaBridge.configure*` methods during context startup, before the proxy serves a request. A value that arrives after the first native dispatch is logged and ignored. Precedence for every knob (first hit wins, then fixed for the process): `vespera.bridge.native.*` / programmatic `configure*` → system property → environment variable → default.
+`vespera.bridge.native.*` is forwarded to the `VesperaBridge.configure*` methods during context startup, before the proxy serves a request. Precedence for every knob (first hit wins, then fixed for the process): `vespera.bridge.native.*` / programmatic `configure*` → system property → environment variable → default. A value that arrives after a knob was fixed is logged and ignored. The first native dispatch fixes every knob, and `VesperaBridge.init(...)` already fixes the ones whose system property is set: with `init` in `main` before `SpringApplication.run`, `-Dvespera.limits.maxRequestBytes=...` therefore beats `vespera.bridge.native.max-request-bytes`. Let Spring load the library (`library-name`) for the order above.
 
 | Spring property | System property / env var | Default | On violation |
 |-----------------|---------------------------|---------|--------------|
 | `max-request-bytes` | `vespera.limits.maxRequestBytes` / `VESPERA_MAX_REQUEST_BYTES` | 64 MiB | `413` |
 | `max-streaming-request-bytes` | `vespera.limits.maxStreamingRequestBytes` / `VESPERA_MAX_STREAMING_REQUEST_BYTES` | unlimited | `413` |
-| `max-buffered-response-bytes` | `vespera.limits.maxBufferedResponseBytes` / `VESPERA_MAX_BUFFERED_RESPONSE_BYTES` | 256 MiB | `500` |
+| `max-buffered-response-bytes` | `vespera.limits.maxBufferedResponseBytes` / `VESPERA_MAX_BUFFERED_RESPONSE_BYTES` | the proxy's `max-buffered-response-bytes` (outside Spring 256 MiB) | `500` |
 | `dispatch-timeout` | `vespera.dispatch.timeoutMillis` / `VESPERA_DISPATCH_TIMEOUT_MS` | disabled | `504` |
 | `async-max-in-flight` | `vespera.async.maxInFlight` / `VESPERA_ASYNC_MAX_IN_FLIGHT` | 4096 | `503` |
 | `max-request-producers` | `vespera.streaming.maxRequestProducers` / `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | further bidirectional uploads wait for a slot |
+| `streaming-inline-pulls` | `vespera.streaming.inlinePulls` / `VESPERA_STREAMING_INLINE_PULLS` | 3 | — (request-body reads on the calling thread before the upload producer starts; `0` = off) |
+| `direct-stash-max-entries` | `vespera.direct.stash.maxEntries` / `VESPERA_DIRECT_STASH_MAX_ENTRIES` | 4096 | `500` for the overflowing `DIRECT` response |
+| `direct-stash-max-bytes` | `vespera.direct.stash.maxBytes` / `VESPERA_DIRECT_STASH_MAX_BYTES` | 4 × the buffered-response cap | `500` for the overflowing `DIRECT` response |
+| `direct-stash-ttl` | `vespera.direct.stash.ttlMillis` / `VESPERA_DIRECT_STASH_TTL_MS` | 30 s | an unredeemed response is dropped |
+| `default-json-content-type` | `vespera.request.defaultJsonContentType` / `VESPERA_DEFAULT_JSON_CONTENT_TYPE` | `true` | — (a non-empty body without `Content-Type` is given `application/json`; use `false` for browser-facing apps) |
 | `worker-threads` | `vespera.runtime.workerThreads` / `VESPERA_RUNTIME_WORKERS` | logical CPUs | — |
 | `max-blocking-threads` | `vespera.runtime.maxBlockingThreads` / `VESPERA_RUNTIME_MAX_BLOCKING_THREADS` | 512 | work queues |
 
-Set a limit to `0` to disable it. `dispatch-timeout` bounds the whole dispatch for `SYNC`, `ASYNC` and `DIRECT`; for the streaming modes it bounds only the time to the response header, so a long download that keeps making progress is never cut off.
+Set a size limit, `dispatch-timeout`, `async-max-in-flight` or `max-request-producers` to `0` to disable it. `dispatch-timeout` bounds the whole dispatch for `SYNC`, `ASYNC` and `DIRECT`; for the streaming modes it bounds only the time to the response header, so a long download that keeps making progress is never cut off.
 
 Outside Spring, call the Java API before the first dispatch. Each method returns `false` (and logs a warning) when the native side already fixed the value:
 
@@ -168,7 +187,7 @@ use vespera::inprocess::Principal;
 
 #[vespera::route(get)]
 pub async fn me(principal: Principal) -> String { // 401 when anonymous
-    principal.name
+    principal.name.clone()
 }
 ```
 
@@ -231,7 +250,11 @@ A JVM loads a native library through one class loader only and never unloads it,
 | `-Dvespera.native.dir` / `VESPERA_NATIVE_DIR` | `<java.io.tmpdir>/vespera-<user.name>` | Extraction directory (use an exec-permitted, persistent directory when `/tmp` is `noexec`). Must be owned by the current user and not writable by others, otherwise a private temp directory is used |
 | `-Dvespera.native.libc=musl\|glibc` | detected from `/proc/self/maps` | On a musl (Alpine) JVM `native/linux-{arch}-musl/` is tried first; the glibc library is only a fallback with a WARN |
 | `-Dvespera.native.versionCheck=warn\|off` | fail | `init` fails when the native library's `major.minor` differs from the bridge's |
-| `-Dvespera.native.cleanupLegacy=false` | `true` | Keep the `vespera-<random>` copies older bridges left in `java.io.tmpdir` |
+| `-Dvespera.native.cleanupLegacy=false` | `true` | Turn every cleanup off: the `vespera-<random>` copies older bridges left in `java.io.tmpdir`, and unused extraction directories |
+| `-Dvespera.native.unusedDays` | 30 | Days after which the extraction directory of another library build is removed; `0` keeps them |
 | `-Dvespera.direct.maxBufferBytes` | 4 MiB | Cap of the per-thread pooled `DIRECT` buffers |
+| `-Dvespera.direct.maxRetainedBytes` | 2 MiB | What a thread keeps of a grown `DIRECT` buffer once large responses stop |
+| `-Dvespera.direct.idleReleaseMillis` | 60000 | Idle time after which a thread's grown `DIRECT` buffers are released; `0` = never |
+| `-Dvespera.virtualThread.pollFirst=false` | `true` | Always park a virtual thread's `SYNC` dispatch instead of polling it once first |
 
 Build a musl library with a `*-linux-musl` Rust target (a cdylib needs `RUSTFLAGS="-C target-feature=-crt-static"`); the Gradle plugin bundles such targets under `native/linux-{arch}-musl/`. Upgrade the bridge JAR and the native library together — both must come from the same release.

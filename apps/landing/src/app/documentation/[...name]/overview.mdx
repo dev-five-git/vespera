@@ -124,8 +124,8 @@ When embedding Vespera inside a Java/Spring application via JNI, the `SmartDispa
     </TableRow>
     <TableRow>
       <TableCell>Unsafe (POST/PUT/PATCH/DELETE), bodyless or Content-Length ≤ 256 KiB</TableCell>
-      <TableCell>`SYNC` (heap-buffered)</TableCell>
-      <TableCell>~3,200 ns</TableCell>
+      <TableCell>`DIRECT` since 0.10.0 (heap-buffered `SYNC` on a virtual thread)</TableCell>
+      <TableCell>~2,200 ns (`SYNC` ~3,200 ns)</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>Large or unknown-length body</TableCell>

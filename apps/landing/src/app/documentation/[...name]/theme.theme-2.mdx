@@ -107,14 +107,14 @@ The autoconfigured default since vespera-bridge 0.2.0 picks the cheapest safe pa
 
 | Request shape | Mode | ns / round-trip |
 |---------------|------|-----------------|
-| Safe (GET/HEAD/OPTIONS), bodyless or Content-Length ≤ 1 MiB | `DIRECT` | ~2,200 |
-| Unsafe (POST/PUT/PATCH/DELETE), bodyless or Content-Length ≤ 256 KiB | `SYNC` | ~3,200 |
+| Safe (GET/HEAD/OPTIONS), bodyless or Content-Length ≤ 1 MiB | `DIRECT` (`STREAMING` on a virtual thread) | ~2,200 (~7,700) |
+| Unsafe (POST/PUT/PATCH/DELETE), bodyless or Content-Length ≤ 256 KiB | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (~3,200) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | ~24,100 |
 
 Trade-offs:
-- **DIRECT** writes the wire response straight into a pooled per-thread direct `ByteBuffer` (64 KiB → `vespera.direct.maxBufferBytes`, default 4 MiB). A response larger than the pooled buffer is kept in a native stash and fetched into a grown buffer, or streamed from the stash beyond the pool cap or for `text/event-stream`, so the **Rust handler runs once**. DIRECT is gated on safe methods (GET/HEAD/OPTIONS) because only a response with no stash handle can fall back to a re-run, and that re-run is on by default for safe methods (`direct-retry-on-overflow: true`); set it to `false` to answer `500` instead. On a virtual thread, safe requests are answered by response-only streaming instead, because the pooled buffers bind to the virtual thread.
-- **SYNC** fully buffers the response on the JVM heap. The 256 KiB request-body gate (Content-Length) selects it; larger bodies stream. The Spring proxy also caps the buffered response at `vespera.bridge.max-buffered-response-bytes` (64 MiB default).
-- **BIDIRECTIONAL_STREAMING** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download runs chunk-bounded: the upload side buffers at most `chunkBytes` × `channelCapacity` (256 KiB × 16 = 4 MiB by default), and the download side streams chunk by chunk.
+- **DIRECT** writes the wire response straight into a pooled per-thread direct `ByteBuffer` (16 KiB response / 8 KiB request at first, growing to `vespera.direct.maxBufferBytes`, default 4 MiB). A response larger than the pooled buffer is kept in a native stash and fetched into a grown buffer, or streamed from the stash beyond the pool cap or for `text/event-stream`, so the **Rust handler runs once**, whatever the method. Only a response that cannot use the stash is dispatched again, and only for safe methods (`direct-retry-on-overflow: true`, the default); set it to `false` to answer `500` instead. The pooled buffers bind to the thread, so on a virtual thread safe requests are answered by response-only streaming and unsafe ones take `SYNC`.
+- **SYNC** fully buffers the response on the JVM heap. The Spring proxy caps it at `vespera.bridge.max-buffered-response-bytes` (64 MiB default).
+- **BIDIRECTIONAL_STREAMING** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download runs chunk-bounded: the upload side holds about `chunkBytes` × (`channelCapacity` + 1) (256 KiB × 5 ≈ 1.25 MiB by default), and the download side streams chunk by chunk.
 
 Restore the pre-0.2.0 default (requests that may carry a body stream both ways, ~24 µs; provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with neither `Content-Length` nor `Transfer-Encoding`, on HTTP/1.x or once an HTTP/2+ request stream has ended) take response-only `STREAMING`):
 
@@ -126,16 +126,17 @@ vespera:
 
 ## Direct Buffer Dispatch
 
-`dispatchDirect(ByteBuffer in, int inLen, ByteBuffer out)` eliminates the two JNI `GetByteArrayRegion`/`SetByteArrayRegion` copies that `dispatchBytes` pays. The response is streamed straight into the out buffer — no intermediate `Vec`. Measured at **1.4–3.4× per round-trip** versus `dispatchBytes` depending on payload size.
+`dispatchDirect(ByteBuffer in, int inLen, ByteBuffer out)` eliminates the two JNI `GetByteArrayRegion`/`SetByteArrayRegion` copies that `dispatchBytes` pays. The response is streamed straight into the out buffer — no intermediate `Vec`. Measured on a small `GET /health`: ~2,200 ns per round-trip versus ~3,200 ns for `dispatchBytes`.
 
 Contract:
 - Both buffers MUST be direct (`ByteBuffer.allocateDirect`); heap buffers are rejected with `IllegalArgumentException`
 - The request is read from absolute offsets `in[0..inLen]` — the buffer's position/limit are ignored; `inLen` is authoritative
 - Return `>= 0`: a complete wire response occupies `out[0..n]`
-- Return `< 0`: `-(requiredSize)` — the response did not fit; **retrying re-runs the Rust handler**, so only retry idempotent requests
+- Return `< 0`: `-(requiredSize)` — the response did not fit; **retrying re-runs the Rust handler**, so only retry safe requests
+- An `out` smaller than `VesperaBridge.MIN_DIRECT_OUT_BYTES` (1 KiB) returns `-(1024)` without running the handler
 - `Integer.MIN_VALUE`: response exceeds 2 GiB
 
-`dispatchDirectPooled(byte[] wireRequest, boolean retryOnOverflow)` wraps the raw call with per-thread reusable direct buffers (64 KiB initial, doubling up to `vespera.direct.maxBufferBytes`, default 4 MiB).
+`dispatchDirectPooled(byte[] wireRequest, boolean retryOnOverflow)` wraps the raw call with per-thread reusable direct buffers (16 KiB response / 8 KiB request initial, growing up to `vespera.direct.maxBufferBytes`, default 4 MiB). An overflowing response is kept in the native stash and copied into a grown buffer, so the handler runs once.
 
 ## Programmatic Client (VesperaClient)
 

@@ -650,16 +650,18 @@ Vespera automatically generates `multipart/form-data` content type in OpenAPI, a
 For dynamic multipart handling where the fields aren't known at compile time, use axum's built-in `Multipart` extractor:
 
 ```rust
-use vespera::axum::extract::Multipart;
+use vespera::axum::extract::{Multipart, multipart::MultipartError};
 
-#[vespera::route(post, tags = ["uploads"])]
-pub async fn upload(mut multipart: Multipart) -> Json<UploadResponse> {
-    while let Some(field) = multipart.next_field().await.unwrap() {
+#[vespera::route(post, tags = ["uploads"], error_status = [400, 413])]
+pub async fn upload(mut multipart: Multipart) -> Result<Json<UploadResponse>, (StatusCode, String)> {
+    // A malformed or oversized body is the client's error: answer it, do not panic
+    let reject = |e: MultipartError| (e.status(), e.body_text());
+    while let Some(field) = multipart.next_field().await.map_err(reject)? {
         let name = field.name().unwrap_or("unknown").to_string();
-        let data = field.bytes().await.unwrap();
+        let data = field.bytes().await.map_err(reject)?;
         // Process each field dynamically...
     }
-    Json(UploadResponse { success: true })
+    Ok(Json(UploadResponse { success: true }))
 }
 ```
 
@@ -848,8 +850,8 @@ Export a vespera app for merging into other apps:
 // Basic usage (scans "routes" folder by default)
 vespera::export_app!(MyApp);
 
-// Custom directory
-vespera::export_app!(MyApp, dir = "api");
+// Or a custom directory (one export per name and crate)
+// vespera::export_app!(MyApp, dir = "api");
 ```
 
 Generates a struct with:
@@ -940,7 +942,7 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 
 ### Auto-Generated `From` Impl
 
-When `add` is NOT used, a `From` impl is automatically generated:
+When `add` is NOT used and the new type has no relation fields, a `From` impl is automatically generated (every source field it copies must be readable from the call site):
 
 ```rust
 schema_type!(UserResponse from crate::models::user::Model, omit = ["password_hash"]);
@@ -949,6 +951,8 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 let model: Model = db.find_user(id).await?;
 Json(model.into())  // Automatic conversion!
 ```
+
+A type that keeps relation fields of a SeaORM model gets `async fn from_model(model, db: &DatabaseConnection) -> Result<Self, DbErr>` instead, which loads the related rows: `Schema::from_model(memo, &db).await?`.
 
 ### Partial Updates (PATCH)
 
@@ -959,7 +963,7 @@ Use `partial` to make fields optional for PATCH-style updates:
 schema_type!(UserPatch from User, partial);
 
 // Only specific fields become Option<T>
-schema_type!(UserPatch from User, partial = ["name", "email"]);
+schema_type!(UserContactPatch from User, partial = ["name", "email"]);
 ```
 
 SeaORM relation fields (`HasOne` / `HasMany` / `BelongsTo`) keep their
@@ -983,7 +987,11 @@ schema_type!(UserDTO from User, rename_all = "camelCase");
 Automatically omit fields that have database-level defaults — perfect for create DTOs where the database handles `id`, `created_at`, etc.:
 
 ```rust
-#[derive(DeriveEntityModel)]
+// src/models/post.rs
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "posts")]
 pub struct Model {
     #[sea_orm(primary_key)]             // ← has default (auto-increment)
@@ -994,6 +1002,9 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
 }
 
+impl ActiveModelBehavior for ActiveModel {}
+
+// src/routes/posts.rs
 // Omits `id` (primary_key) and `created_at` (default_value) automatically
 schema_type!(CreatePostRequest from crate::models::post::Model, omit_default);
 // Generated struct only has: title, content
@@ -1030,34 +1041,40 @@ Fields with database defaults automatically get `default` values in the generate
 
 ### SeaORM Integration
 
-`schema_type!` has first-class support for SeaORM models with relations:
+`schema_type!` has first-class support for SeaORM models with relations (the
+SeaORM 2 entity format, `#[sea_orm::model]`):
 
 ```rust
+// src/models/memo.rs
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, DeriveEntityModel)]
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "memos")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub title: String,
     pub user_id: i32,
-    pub user: BelongsTo<super::user::Entity>,     // → Option<Box<UserSchema>>
-    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema>
+    #[sea_orm(belongs_to, from = "user_id", to = "id")]
+    pub user: BelongsTo<super::user::Entity>,      // → Box<UserSchema>
+    #[sea_orm(has_many)]
+    pub comments: HasMany<super::comment::Entity>, // → left out unless `pick`ed
 }
 
 // Generates Schema with proper relation types
 vespera::schema_type!(Schema from Model, name = "MemoSchema");
+
+impl ActiveModelBehavior for ActiveModel {}
 ```
 
 **Relation Type Conversions:**
 
 | SeaORM Type | Generated Schema Type |
 |-------------|----------------------|
-| `HasOne<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` |
-| `BelongsTo<Entity>` | `Option<Box<Schema>>` |
-| `HasMany<Entity>` | `Vec<Schema>` |
-| `DateTimeWithTimeZone` | `chrono::DateTime<FixedOffset>` |
+| `HasOne<Entity>` / `BelongsTo<Entity>` | `Box<Schema>`, or `Option<Box<Schema>>` when there may be no related row: the key column (`from = ".."`) is an `Option`, the key is on the other table (`has_one`), or the field is a `BelongsTo<Option<Entity>>` |
+| `HasMany<Entity>` | Left out unless `pick`ed; then a `Vec` of the entity's columns, without its own relations |
+| `DateTimeWithTimeZone` | `vespera::chrono::DateTime<FixedOffset>` |
 
 **Circular Reference Handling:** When schemas reference each other (e.g., User ↔ Memo), the macro automatically detects and handles circular references by inlining fields to prevent infinite recursion.
 
@@ -1138,7 +1155,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
-- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the effective strategy
+- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the macro's `rename_all` or the source's (with neither the fields keep their raw names, not `camelCase`)
 - Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`, so the schema does not require them)
 - Preserves `#[form_data(...)]` attributes from source struct
 - Skips SeaORM relation fields (nested objects can't be represented in multipart forms)
@@ -1162,6 +1179,7 @@ A rule is copied instead, with the paths it names re-rooted at the source module
 | `partial` | Make fields optional: `partial` or `partial = ["field1"]` |
 | `name` | Custom OpenAPI schema name: `name = "UserSchema"` |
 | `rename_all` | Serde rename strategy: `rename_all = "camelCase"`; defaults to the source's `#[serde(rename_all)]`, else `"camelCase"` (a source without one serializes `snake_case` keys, its DTO `camelCase` ones) |
+| `relation_adapters` | Expose a `HasOne` / `BelongsTo` relation through a DTO of the same file: `relation_adapters = [("user", UserInArticle)]` (see [Same-File Relation Adapters](#same-file-relation-adapters)) |
 | `ignore` | Skip Schema derive (bare keyword, no value) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
 | `omit_default` | Auto-omit fields with DB defaults: `primary_key`, `default_value`, `default_expr` (bare keyword) |
