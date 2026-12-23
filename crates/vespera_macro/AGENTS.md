@@ -88,6 +88,7 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/file_cache/{lookups,shallow,sweep}.rs` | ~750 / ~120 / ~150 | Struct / FK lookups, body-skipping parse, bounded memory under rust-analyzer |
 | `schema_macro/module_scope.rs` | ~780 | Module tree + `ModuleScope` (imports, locals, globs, visibility, `type` aliases), shared across threads |
 | `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
+| `schema_macro/module_scope/struct_index.rs` | ~190 | `module_struct`: the struct definitions of ONE module as text, one walk of the module tree per module while the files it read are unchanged (`TrackedMemo`, thread-local, swept like the scopes). Every struct lookup that goes through the module tree reads it: a source in an inline `mod` or behind `#[path]`, a bare name the call site imports, a re-export, a relation's related model (`file_lookup/lookup.rs`, `same_file_override.rs`). `module_items` itself is never memoized: its `syn` items die with the expansion |
 | `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
 | `collector/module_tree.rs` | ~570 | The `mod` chain of every route file: the folder's own declarers, and, only when a scanned route file is left unloaded by them, a second walk from the crate root (`crate_layout`) for `#[path]` declarations outside the folder (`crate_rooted`: the call path then starts at the crate root). Keyed by the scanned file list. A `cfg_attr(p, path = "..")` declares both files whatever the build decides about `p` (`module_scope::gated_path_arms`): the one this build does not load is the module under the `#[cfg(..)]` that would load it, never a module no `mod` declares |
 | `collector/module_scope.rs` (`undecided_cfgs`) | ~700 | A `#[cfg]` predicate the build is known to satisfy (`cfg_eval`: an enabled feature) gates nothing: applied to module chains and handlers on BOTH collection paths, so the stored fast path and the walked slow path agree |
@@ -251,5 +252,22 @@ cargo insta review
   "struct not found").
   `crates/vespera/tests/garde_rule_fn_oracle*.rs` is the differential oracle of
   the functions, `garde_reroot_oracle*.rs` the walker's.
+- NEVER LOOK A STRUCT UP THROUGH `module_items` PER CALL (cycle 2 round 10):
+  `module_items` parses every file on the module's path in full and its
+  items cannot be kept (bridge handles), so a lookup that called it paid a
+  parse of the source file per `schema_type!` call. That was every lookup
+  outside the plain `src/a/b.rs` fast path, the common
+  `use crate::models::User; schema_type!(Dto from User)` among them: 300
+  DTOs of one 519 KB file were 320 full parses, 51.3 s of `schema_type!` in
+  a 54.8 s `cargo check`. `module_scope::module_struct` keeps one index per
+  module instead (`struct_index.rs`): 22 parses (10 call-site files twice,
+  the source twice), 1.1 s of `schema_type!`, 4.3 s wall. A module is still
+  parsed once for its struct index and once for its scope (two tracked
+  values, built by different callers), and a file once more for its line
+  facets: per content, never per call. What a `schema_type!` call still pays
+  on a warm cache is key construction, not a parse (900 plain DTOs: 0.69 ms
+  per call, of which `call_site_module` 14 calls / 0.16 ms, `crate_layout` 30
+  calls / 0.06 ms, an unmemoized `layout_for` 0.05 ms, `module_path_of`
+  0.03 ms): path hashing of the `CrateLayout` in every memo key. Not changed.
 - Filesystem I/O happens at compile time (can affect IDE)
 - FILE LINE INDEX IS SHARED ACROSS A PARALLEL FAN-OUT (cycle 2 round 2): the `FileLines` facet (the line index that `storage_module_path` and the module walks read) is `Send + Sync` (`Arc`, not `Rc`) and `file_cache::SharedLines` holds one slot per (path, content allocation) for the life of one `run_parallel` call (`openapi_generator/paths.rs`; the table is dropped with the fan-out). Each worker installs it (`file_cache::install_shared`) and `file_cache::line_index` derives a file's index once for all of them (the others wait on that slot). Before, the thread-local facet cache made every worker derive the index of each route file it touched (about 126 derivations of 20 files on the rich 500-route stress app). A file edit is a new content allocation, hence a new slot; nothing outlives the fan-out. Measured on `gen-stress-app.ps1 -Routes 500 -Rich` (cold miss, 3 interleaved rounds): `openapi component schemas` median 1.22 s -> 0.96 s, `vespera!` total 2.75 s -> 2.48 s. Not shared yet: the other facets (`FnIndex`, `GatedItems`, `AmbiguousHandlers`) are still per thread, and `storage_hash` (about 0.65 s cold) is a separate serial stage. A `file_cache::Shared` table keyed by `storage_module_path` results measured no gain earlier because workers still derived the index before the table was consulted: share the input (the index), not the output.

@@ -32,6 +32,7 @@ mod import_namespace;
 mod inline_chain;
 mod module_items;
 mod reroot;
+mod struct_index;
 mod tokens;
 pub use aliases::{AliasTarget, SegmentArgs};
 pub use declared::declared_module_of;
@@ -43,6 +44,9 @@ pub use file_lines::{
 use file_lines::{InlineMod, file_lines};
 pub use inline_chain::inline_chain_in;
 use module_items::{extern_crate_import, item_attrs, item_ident};
+#[cfg(test)]
+pub use struct_index::{index_builds, struct_in_items};
+pub use struct_index::{module_struct, retained as retained_struct_indexes};
 mod visibility;
 pub(in crate::schema_macro) use visibility::{
     Namespace, first_unreadable_segment, path_readable_from, readable_from,
@@ -262,19 +266,6 @@ fn descend_all(mut cursor: Cursor, segments: &[String]) -> Option<Cursor> {
         cursor = descend(cursor, segment)?;
     }
     Some(cursor)
-}
-
-/// Token-string definition of the top-level struct `name` in `items` (one
-/// the compiler drops by `#[cfg]` is skipped).
-pub fn struct_in_items(items: &[syn::Item], name: &str) -> Option<String> {
-    items.iter().find_map(|item| match item {
-        syn::Item::Struct(item)
-            if ident_name(&item.ident) == name && !super::cfg_eval::compiled_out(&item.attrs) =>
-        {
-            Some(quote!(#item).to_string())
-        }
-        _ => None,
-    })
 }
 
 /// The struct `name` defined anywhere in `items` (inline modules included)

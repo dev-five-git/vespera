@@ -367,9 +367,7 @@ fn explicit_adapter_model_type(
 /// The module and the struct of the related model `model_ty` names, read from
 /// the crate's module tree; `None` when the tree does not hold it.
 fn related_model_struct(model_ty: &syn::Type) -> Option<(Vec<String>, syn::ItemStruct)> {
-    use crate::schema_macro::module_scope::{
-        Resolved, module_items, resolve_name, struct_in_items,
-    };
+    use crate::schema_macro::module_scope::{Resolved, module_struct, resolve_name};
     let syn::Type::Path(path) = model_ty else {
         return None;
     };
@@ -384,8 +382,7 @@ fn related_model_struct(model_ty: &syn::Type) -> Option<(Vec<String>, syn::ItemS
         return None;
     };
     let name = module.pop()?;
-    let model: syn::ItemStruct =
-        syn::parse_str(&struct_in_items(&module_items(&module)?, &name)?).ok()?;
+    let model: syn::ItemStruct = syn::parse_str(&module_struct(&module, &name)?).ok()?;
     Some((module, model))
 }
 
