@@ -598,18 +598,29 @@ type Marks = Vec<Option<FieldMarks>>;
 /// `|value: <value>, context| ("name")(value, context)`. A derive can write
 /// a function for that closure wherever it stands, under an `inner(..)` too,
 /// where it writes none for a path ([`signature`]).
-fn calling(list: TokenStream, fns: &[RuleFn]) -> TokenStream {
+///
+/// The closure names the value's type as the source writes it. A DTO of a
+/// generic source is declared for the call's arguments (`Page<User>`), so a
+/// type that names one of the source's parameters (`own`: `&T`, `&'a str`,
+/// `[u8; N]`) or `Self` means another type there, or none: such a rule
+/// stays a path. One that names none of them is the same type in the DTO
+/// (cycle 2 round 11: round 10 left every rule of a generic source a path,
+/// and a DTO of its `partial` DTO was refused where the closure used to be
+/// copied twice).
+fn calling(list: TokenStream, fns: &[RuleFn], own: &HashSet<String>) -> TokenStream {
     let mut out = TokenStream::new();
     for tree in list {
         match tree {
             TokenTree::Group(group) => {
-                let mut inside = Group::new(group.delimiter(), calling(group.stream(), fns));
+                let inside = calling(group.stream(), fns, own);
+                let mut inside = Group::new(group.delimiter(), inside);
                 inside.set_span(group.span());
                 out.extend([TokenTree::Group(inside)]);
             }
             TokenTree::Literal(literal) => {
                 let name = marker(&literal).map(|name| name.to_string());
                 let rule = fns.iter().find(|rule| name.as_ref() == Some(&rule.name));
+                let rule = rule.filter(|rule| !names_any(rule.value.clone(), own));
                 out.extend(match rule {
                     Some(RuleFn { value, .. }) => quote! {
                         |__vespera_value: #value, __vespera_context| {
@@ -623,6 +634,16 @@ fn calling(list: TokenStream, fns: &[RuleFn]) -> TokenStream {
         }
     }
     out
+}
+
+/// Whether `tokens` hold one of the identifiers `names` at any depth (a
+/// lifetime is its identifier after a `'`).
+fn names_any(tokens: TokenStream, names: &HashSet<String>) -> bool {
+    tokens.into_iter().any(|tree| match tree {
+        TokenTree::Ident(ident) => names.contains(&ident.unraw().to_string()),
+        TokenTree::Group(group) => names_any(group.stream(), names),
+        _ => false,
+    })
 }
 
 /// [`Marks`] for the struct `item` of the module at `module_path`: the
@@ -639,22 +660,22 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
         return Vec::new();
     };
     let take = |name: &str| derived || recorded.iter().any(|recorded| recorded == name);
-    // The closure names the field's type as the source writes it, which a
-    // generic source's DTO does not (`T` is the call's argument there): its
-    // rules stay paths.
-    let closures = item.generics.params.is_empty();
+    // What a type written in the source means only there ([`calling`]).
+    let params = item.generics.params.iter().map(|param| match param {
+        syn::GenericParam::Type(param) => &param.ident,
+        syn::GenericParam::Lifetime(param) => &param.lifetime.ident,
+        syn::GenericParam::Const(param) => &param.ident,
+    });
+    let mut own: HashSet<String> = params.map(|ident| ident.unraw().to_string()).collect();
+    own.insert("Self".to_string());
     let field = |field: &syn::Field| {
         let (fns, lists) = walk_field(field, &bound, &take, true)?;
         let named: Vec<String> = lists.iter().map(ToString::to_string).collect();
         let calling = lists
             .into_iter()
-            .map(|list| calling(list, &fns).to_string());
+            .map(|list| calling(list, &fns, &own).to_string());
         Some(FieldMarks {
-            calling: if closures {
-                calling.collect()
-            } else {
-                named.clone()
-            },
+            calling: calling.collect(),
             named,
             nested: fns.iter().any(|rule| rule.nested),
         })

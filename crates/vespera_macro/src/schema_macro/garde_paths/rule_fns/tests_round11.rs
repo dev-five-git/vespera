@@ -48,3 +48,44 @@ fn a_struct_under_an_attribute_macro_on_its_module(
         Take::Named
     }));
 }
+
+/// A forwarding DTO of a generic source writes the closure for every rule
+/// whose value type means the same in the DTO: one that names no parameter
+/// of the source (nor `Self`). Round 10 wrote none for a generic source, and
+/// a DTO of `schema_type!(First from hidden::Page<u8>, partial)` was refused
+/// ("garde path `hidden::Page` names an item private to its module") where
+/// the closure used to be copied twice.
+#[rstest]
+#[case::no_parameter("<T>", "custom(check)", "usize", Some("& usize"))]
+#[case::annotated_element(
+    "<T>",
+    "inner(custom(|v: &u8, _: &()| check(v)))",
+    "Vec<u8>",
+    Some("& u8")
+)]
+#[case::a_type_parameter("<T>", "custom(check)", "Vec<T>", None)]
+#[case::a_raw_type_parameter("<r#type>", "custom(check)", "Vec<r#type>", None)]
+#[case::an_annotated_parameter("<T>", "inner(custom(|v: &T, _: &()| check(v)))", "Vec<T>", None)]
+#[case::a_lifetime("<'a>", "custom(check)", "&'a str", None)]
+#[case::a_constant("<const N: usize>", "custom(check)", "[u8; N]", None)]
+#[case::the_type_itself("", "custom(check)", "Option<Box<Self>>", None)]
+#[case::not_generic("", "custom(check)", "Vec<T>", Some("& Vec < T >"))]
+fn the_closures_of_a_generic_source(
+    #[case] generics: &str,
+    #[case] rule: &str,
+    #[case] ty: &str,
+    #[case] closure: Option<&str>,
+) {
+    use super::tests_round10::marked_as;
+    let text = format!(
+        "#[derive(vespera::Schema)] struct S{generics} {{ #[garde({rule})] pub n: {ty} }}"
+    );
+    let written = marked_as(&text, Take::Forwarded { wrapped: true });
+    let expected =
+        closure.map(|value| format!("| __vespera_value : {value} , __vespera_context |"));
+    match &expected {
+        Some(expected) => assert!(written.contains(expected), "{written}"),
+        None => assert!(!written.contains("__vespera_value"), "{written}"),
+    }
+    assert!(written.contains("\"__vespera_garde_n_0\""), "{written}");
+}

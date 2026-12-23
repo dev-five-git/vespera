@@ -348,7 +348,7 @@ fn the_derive_sees_what_the_text_shows(#[case] attrs: &str, #[case] expected: bo
 }
 
 /// The garde attributes of `text`'s first field once `take` named its rules.
-fn marked_as(text: &str, take: Take) -> String {
+pub(super) fn marked_as(text: &str, take: Take) -> String {
     let mut item = item(text);
     assert!(mark_rule_fns(&mut item, text, &[], &[], &|_| take));
     let field = item.fields.iter().next().unwrap();
