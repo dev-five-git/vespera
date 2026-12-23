@@ -211,7 +211,7 @@ fn compiler_target_dir(args: &[String]) -> Option<PathBuf> {
 /// `<target>` (`<target>/<triple>` under `--target`, not the host's part of the
 /// build) of the first `-L dependency=<dir>` one of cargo's directories stands in.
 fn dependency_target_dir(args: &[String]) -> Option<&Path> {
-    let value = |flag: &str| {
+    let value = |flag: &'static str| {
         args.windows(2)
             .filter(move |pair| pair[0] == flag)
             .map(|pair| pair[1].as_str())
