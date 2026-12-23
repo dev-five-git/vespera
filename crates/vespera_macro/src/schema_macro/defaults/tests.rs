@@ -633,6 +633,7 @@ fn test_generate_schema_type_code_preserves_struct_doc() {
         field_defaults: std::collections::BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        rule_fns: Vec::new(),
     };
     let storage = to_storage(vec![struct_def]);
     let result = generate_schema_type_code(&input, &storage);

@@ -1,0 +1,30 @@
+---
+source: crates/vespera_macro/src/schema_macro/generate_type/tests_rule_fns.rs
+expression: "generated(derived(\"Src\", SOURCE), dsl)"
+---
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    ::garde::Validate,
+    Clone,
+    vespera::Schema
+)]
+#[garde(context(Limits as limits))]
+#[schema(__no_rule_fns)]
+#[serde(rename_all = "camelCase")]
+pub struct Dto {
+    #[garde(custom(<Src>::__vespera_garde_n_0))]
+    pub n: usize,
+    #[garde(
+        length(max = 9),
+        custom(<Src>::__vespera_garde_name_0),
+        inner(custom(<Src>::__vespera_garde_name_1))
+    )]
+    pub name: String,
+    #[garde(custom(|v:&usize, _:&Limits|below(*v, *n)))]
+    pub below_n: usize,
+    #[garde(custom(|v:&usize, _:&Limits|secret(*v)))]
+    hidden: usize,
+    #[garde(skip)]
+    pub free: usize,
+}

@@ -26,6 +26,7 @@ use super::module_scope::{Namespace, path_readable_from};
 mod format;
 mod locals;
 mod resolve;
+mod rule_fns;
 mod scope;
 mod walker;
 
@@ -33,6 +34,7 @@ use resolve::{Check, Resolver};
 use walker::{Walker, import_around};
 
 pub use locals::{GardeSource, RuleScope};
+pub use rule_fns::{RuleFn, has_custom_rule, mark_rule_fns, name_rule_fns, no_rule_fns, rule_fns};
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
 /// so the list is not parsed as `syn::Meta`).

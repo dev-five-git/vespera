@@ -16,7 +16,9 @@ use super::file_lookup::call_site_module;
 use super::from_model::{
     FieldMapping, generate_from_model_with_relations, source_column_read, source_field_named,
 };
-use super::garde_paths::{GardeSource, reroot_garde_attr};
+use super::garde_paths::{
+    GardeSource, has_custom_rule, mark_rule_fns, name_rule_fns, no_rule_fns, reroot_garde_attr,
+};
 use super::garde_peers::{PeerContext, PeerRef, check_garde_peers};
 use super::inline_types::{
     InlineTypeClaims, generate_inline_relation_type, generate_inline_relation_type_no_relations,
@@ -85,6 +87,23 @@ pub fn generate_schema_type_code(
             ),
         ));
     }
+    // The module the DTO is emitted in (`None` unknown): a `From` reading a
+    // field it cannot see is not emitted.
+    let call_site = call_site_module();
+    // A `custom(..)` rule the source's `#[derive(Schema)]` wrote a hidden
+    // function for is named, not copied (marked before any pass reads it).
+    let custom_rules = has_custom_rule(&parsed_struct.fields);
+    let names_rule_fn = |field: &syn::Field| {
+        field_sets::names_rule_fn(field, &source_module_path, call_site.as_deref())
+    };
+    let recorded = &struct_def.rule_fns;
+    let rule_fns = custom_rules
+        && mark_rule_fns(
+            &mut parsed_struct,
+            recorded,
+            &source_module_path,
+            &names_rule_fn,
+        );
     super::instantiate::name_self_in_types(&mut parsed_struct);
     // A generic source takes the call's type arguments (`Page<User>`).
     let generic_fields: Vec<syn::Type> = parsed_struct
@@ -214,9 +233,6 @@ pub fn generate_schema_type_code(
     let twin_names = field_sets::twin_names(&parsed_struct.fields);
     let wrapped_fields =
         field_sets::wrapped_fields(&parsed_struct.fields, partial_all, &partial_set);
-    // The module the DTO is emitted in (`None` unknown): a `From` reading a
-    // field it cannot see is not emitted.
-    let call_site = call_site_module();
     let mut all_readable = true;
     // A source container default fills a missing `Vec` part itself (the
     // Multipart derive reads the container's value, not `[]`).
@@ -463,6 +479,9 @@ pub fn generate_schema_type_code(
                     peer,
                     matches,
                 }));
+            }
+            if rule_fns {
+                name_rule_fns(&mut carried.other, &input.source_type);
             }
             any_deprecated |= carried.deprecated;
             let cfg_serde = carried.cfg_serde_attrs();
@@ -719,20 +738,15 @@ pub fn generate_schema_type_code(
         quote! {}
     };
 
-    // Conditionally include Schema derive based on ignore_schema flag
-    // Also generate #[schema(name = "...")] attribute if custom name is provided AND Schema is derived
-    let schema_derive: proc_macro2::TokenStream;
-    let schema_name_attr: proc_macro2::TokenStream;
-    if input.ignore_schema {
-        schema_derive = quote! {};
-        schema_name_attr = quote! {};
-    } else if let Some(ref name) = input.schema_name {
-        schema_derive = quote! { vespera::Schema };
-        schema_name_attr = quote! { #[schema(name = #name)] };
-    } else {
-        schema_derive = quote! { vespera::Schema };
-        schema_name_attr = quote! {};
-    }
+    // `Schema` is derived unless `ignore` is set, with `#[schema(name = "...")]`
+    // for a custom name. The `custom(..)` rules the DTO carries are the
+    // source's, so its own derive writes no hidden function for them.
+    let schema_derive = (!input.ignore_schema).then(|| quote! { vespera::Schema });
+    let schema_name = input.schema_name.as_ref();
+    let schema_name = schema_name.filter(|_| !input.ignore_schema);
+    let schema_name_attr = schema_name.map(|name| quote! { #[schema(name = #name)] });
+    let no_rule_fns = (custom_rules && any_garde && !input.ignore_schema).then(no_rule_fns);
+    let schema_name_attr = quote! { #schema_name_attr #no_rule_fns };
 
     // The `from_model` load reads the source column behind each relation it
     // emits (R21-SM2-L1, round 21), even when `omit` removed that field from
@@ -960,3 +974,5 @@ mod tests_alias_rooted;
 mod tests_round53;
 #[cfg(test)]
 mod tests_round68;
+#[cfg(test)]
+mod tests_rule_fns;

@@ -558,6 +558,11 @@ pub fn process_derive_schema(
         metadata.include_in_openapi = false;
     }
     metadata.field_defaults = field_defaults;
+    // The field-level `custom(..)` garde rules as hidden functions of the
+    // type, which a `schema_type!` DTO names instead of copying the rule
+    // (nothing for a struct without such a rule).
+    let (rule_fns, rule_fn_names) = rule_fns::emit(input);
+    metadata.rule_fns = rule_fn_names;
 
     // When the `validation` feature is enabled on `vespera_macro`,
     // additionally emit `impl ::vespera::__validation::garde::Validate
@@ -575,6 +580,7 @@ pub fn process_derive_schema(
     let expanded = quote::quote! {
         #garde
         #supplements
+        #rule_fns
     };
     (Some(metadata), expanded)
 }
@@ -840,6 +846,7 @@ fn qualified_name(module: &str, name: &str) -> String {
 mod default_fns;
 mod item_count;
 mod macro_items;
+mod rule_fns;
 pub mod serde_repr;
 mod stale;
 pub mod variants;
