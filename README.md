@@ -1609,7 +1609,7 @@ int main(void) {
 
 The C ABI has no streaming entry point: `vespera_dispatch`, `vespera_dispatch_into` and `vespera_dispatch_async` all wait for the whole response body. An endless `text/event-stream` therefore never returns until the buffered-response cap or the dispatch timeout (`vespera_configure_dispatch_timeout_ms`, off by default) ends it; `vespera_dispatch_async` holds one shared in-flight permit meanwhile, and `vespera_dispatch_into` answers `500` for a `text/event-stream` response without draining it. Stream SSE from a JVM host through a streaming dispatch mode instead.
 
-Request and response use the [binary wire format](./AGENTS.md#binary-wire-format); every HTTP-expressible
+Request and response use the [binary wire format](./crates/vespera_inprocess/AGENTS.md#binary-wire-format); every HTTP-expressible
 failure (malformed wire `400`, unknown app `404`, too large `413`, handler panic `500`, shut down `503`)
 is a normal wire response returning `VESPERA_OK`. Negative codes mean API misuse
 (`VESPERA_ERR_INVALID_ARGUMENT`) or init failures. All functions are thread-safe; panics never unwind
