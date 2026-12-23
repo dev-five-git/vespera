@@ -23,7 +23,7 @@ use std::rc::Rc;
 use quote::quote;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
-use super::super::file_cache::{Tracked, TrackedMemo};
+use super::super::file_cache::{Tracked, TrackedMemo, tracked};
 use super::{ident_name, module_items};
 
 /// The definitions of a module's structs by name (raw prefix stripped).
@@ -76,10 +76,19 @@ pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
     let index = cached.unwrap_or_else(|| {
         #[cfg(test)]
         BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let entry =
-            Tracked::compute(|| module_items(module_path).map(|items| Rc::new(index_of(&items))));
-        let index = entry.peek().clone();
-        INDEXES.with(|memo| memo.borrow_mut().insert(key, entry));
+        // The lookup that asks for a struct of the module asks for the
+        // module's scope next: both come from this one parse of its files
+        // (cycle 2 round 11; round 10 parsed them once for each).
+        let ((index, scope), deps) = tracked(|| {
+            let items = module_items(module_path);
+            let index = items.as_deref().map(|items| Rc::new(index_of(items)));
+            let scope = items.and_then(|items| super::scope_from(module_path, &items));
+            (index, scope)
+        });
+        if let Some(scope) = scope {
+            super::keep_scope(module_path, scope, deps.clone());
+        }
+        INDEXES.with(|memo| memo.borrow_mut().insert(key, Tracked::of(index.clone(), deps)));
         index
     });
     index?.get(name).cloned()
@@ -276,6 +285,37 @@ mod tests {
         let before = index_builds();
         assert_eq!(field_of_a().as_deref(), Some("first"));
         assert_eq!(index_builds(), before, "kept per crate layout");
+    }
+
+    /// The parse that gives a module's struct index gives its scope too: the
+    /// lookup that found a struct there resolves the names of its fields in
+    /// that scope next (round 10 parsed the module's files once for each).
+    /// A scope the thread already has is kept.
+    #[test]
+    fn the_walk_of_an_index_gives_the_scope() {
+        use crate::schema_macro::file_cache::ast_parse_count;
+        use crate::schema_macro::module_scope::module_scope;
+        let root = "pub mod models { use std::fmt::Debug; pub struct A { pub a: u8 } fn f() {} } \
+                    pub mod scoped { pub struct B; }";
+        let (_dir, _guard) = crate_of(&[("lib.rs", root)]);
+        let before = ast_parse_count();
+        assert!(module_struct(&path("models"), "A").is_some());
+        assert_eq!(ast_parse_count() - before, 1);
+        let scope = module_scope(&path("crate::models")).unwrap();
+        assert!(scope.locals.contains("A") && scope.locals.contains("f"));
+        assert_eq!(scope.imports["Debug"], [path("std::fmt::Debug")]);
+        assert_eq!(ast_parse_count() - before, 1, "one parse for both");
+        // The next expansion confirms both against the same file.
+        bump_epoch();
+        assert!(module_struct(&path("models"), "A").is_some());
+        assert!(module_scope(&path("crate::models")).is_some());
+        assert_eq!(ast_parse_count() - before, 1);
+
+        // Asked the other way round, the scope is the one the thread has.
+        let scoped = module_scope(&path("crate::scoped")).unwrap();
+        assert!(module_struct(&path("crate::scoped"), "B").is_some());
+        let kept = module_scope(&path("crate::scoped")).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&scoped, &kept));
     }
 
     /// Of two structs of one name (`#[cfg]` twins) the index keeps the first

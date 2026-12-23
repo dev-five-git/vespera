@@ -486,6 +486,13 @@ impl<T: Clone> Tracked<T> {
     /// Run `compute` tracked.
     pub fn compute(compute: impl FnOnce() -> T) -> Self {
         let (value, deps) = tracked(compute);
+        Self::of(value, deps)
+    }
+
+    /// `value`, computed just now from the inputs `deps`: one [`tracked`]
+    /// computation may give more than one value to keep (a module's struct
+    /// index and its scope come from one parse of its files).
+    pub fn of(value: T, deps: Deps) -> Self {
         Self {
             value,
             deps,
