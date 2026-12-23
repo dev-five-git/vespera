@@ -74,4 +74,8 @@ fn ui_diagnostics() {
     // reported once, in the source file, on the rule itself.
     #[cfg(feature = "validation")]
     t.compile_fail("tests/ui/schema_type_garde_rule_fn_error.rs");
+    // A refused derive still writes the functions its DTOs name: its error
+    // comes alone, without an E0599 per rule and DTO.
+    #[cfg(feature = "validation")]
+    t.compile_fail("tests/ui/schema_type_garde_rule_fn_refused_derive.rs");
 }

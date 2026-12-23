@@ -437,6 +437,25 @@ pub fn extract_schema_name_attr(attrs: &[syn::Attribute]) -> Option<String> {
 pub fn process_derive_schema(
     input: &syn::DeriveInput,
 ) -> (Option<StructMetadata>, proc_macro2::TokenStream) {
+    let (mut metadata, mut expanded) = derive_schema_items(input);
+    // The field-level `custom(..)` garde rules as hidden functions of the
+    // type, which a `schema_type!` DTO names instead of copying the rule
+    // (nothing for a struct without such a rule). Written when the derive is
+    // refused too: a DTO that reads the struct from its file names them, and
+    // would add an E0599 per rule to the error reported here.
+    let (rule_fns, rule_fn_names) = rule_fns::emit(input);
+    expanded.extend(rule_fns);
+    if let Some(metadata) = &mut metadata {
+        metadata.rule_fns = rule_fn_names;
+    }
+    (metadata, expanded)
+}
+
+/// [`process_derive_schema`] without the hidden rule functions: the metadata
+/// (`None` with the `compile_error!` of a refused input) and the items.
+fn derive_schema_items(
+    input: &syn::DeriveInput,
+) -> (Option<StructMetadata>, proc_macro2::TokenStream) {
     let name = &input.ident;
 
     // Parse every field's `#[schema(...)]` constraints ONCE here and thread the
@@ -558,11 +577,6 @@ pub fn process_derive_schema(
         metadata.include_in_openapi = false;
     }
     metadata.field_defaults = field_defaults;
-    // The field-level `custom(..)` garde rules as hidden functions of the
-    // type, which a `schema_type!` DTO names instead of copying the rule
-    // (nothing for a struct without such a rule).
-    let (rule_fns, rule_fn_names) = rule_fns::emit(input);
-    metadata.rule_fns = rule_fn_names;
 
     // When the `validation` feature is enabled on `vespera_macro`,
     // additionally emit `impl ::vespera::__validation::garde::Validate
@@ -580,7 +594,6 @@ pub fn process_derive_schema(
     let expanded = quote::quote! {
         #garde
         #supplements
-        #rule_fns
     };
     (Some(metadata), expanded)
 }

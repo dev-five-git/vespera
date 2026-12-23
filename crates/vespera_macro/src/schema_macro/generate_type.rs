@@ -100,6 +100,7 @@ pub fn generate_schema_type_code(
     let rule_fns = custom_rules
         && mark_rule_fns(
             &mut parsed_struct,
+            &struct_def.definition,
             recorded,
             &source_module_path,
             &names_rule_fn,

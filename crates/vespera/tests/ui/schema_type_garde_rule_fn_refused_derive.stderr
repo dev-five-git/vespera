@@ -1,0 +1,5 @@
+error: expected integer literal
+  --> tests/ui/schema_type_garde_rule_fn_refused_derive.rs:13:31
+   |
+13 |         #[schema(min_length = "three")]
+   |                               ^^^^^^^

@@ -81,7 +81,7 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
     let written: Vec<String> = fns.iter().map(|rule| rule.name.clone()).collect();
 
     let mut marked = source.clone();
-    assert!(mark_rule_fns(&mut marked, &[], &[], &|_| true));
+    assert!(mark_rule_fns(&mut marked, SHAPES, &[], &[], &|_| true));
     let attrs = marked.fields.iter().flat_map(|field| &field.attrs);
     let text = attrs
         .map(|attr| quote!(#attr).to_string())
@@ -97,14 +97,16 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
     // A derive that already ran recorded its functions: only those are named.
     let recorded = [written[0].clone(), "__vespera_garde_gone_0".to_string()];
     let mut partly = source.clone();
-    assert!(mark_rule_fns(&mut partly, &recorded, &[], &|_| true));
+    assert!(mark_rule_fns(&mut partly, SHAPES, &recorded, &[], &|_| {
+        true
+    }));
     let attrs = partly.fields.iter().flat_map(|field| &field.attrs);
     let text: String = attrs.map(|attr| quote!(#attr).to_string()).collect();
     assert_eq!(text.matches(PREFIX).count(), 1, "{text}");
 
     // A field the caller refuses keeps its rules.
     let mut none = source.clone();
-    assert!(!mark_rule_fns(&mut none, &[], &[], &|_| false));
+    assert!(!mark_rule_fns(&mut none, SHAPES, &[], &[], &|_| false));
     assert_eq!(quote!(#none).to_string(), quote!(#source).to_string());
 
     let source_type: syn::Type = syn::parse_quote!(crate::models::Shapes<'static, User, 3>);
@@ -311,7 +313,7 @@ fn names_follow_the_field() {
         "__vespera_garde_fn_7"
     );
     // A tuple struct has no field name (and `schema_type!` no use for one).
-    assert!(names("struct S(#[garde(custom(a))] u8);").is_empty());
+    assert_eq!(names("struct S(#[garde(custom(a))] u8);"), [""; 0]);
 }
 
 /// The cheap gate: a `custom` in a `#[garde(..)]`, or in one a `cfg_attr`
@@ -381,7 +383,10 @@ fn a_struct_of_a_file_is_asked_for_its_derive(
     let module = ["crate", "models"].map(String::from);
     let text = format!("{derive} struct S {{ #[garde(custom(check))] n: usize }}");
     let mut item = item(&text);
-    assert_eq!(mark_rule_fns(&mut item, &[], &module, &|_| true), expected);
+    assert_eq!(
+        mark_rule_fns(&mut item, &text, &[], &module, &|_| true),
+        expected
+    );
 }
 
 /// No rule, no context the text shows, or no function for any rule: nothing
@@ -398,15 +403,16 @@ fn a_struct_of_a_file_is_asked_for_its_derive(
 )]
 fn nothing_to_mark(#[case] text: &str) {
     let mut marked = item(text);
-    assert!(!mark_rule_fns(&mut marked, &[], &[], &|_| true));
+    assert!(!mark_rule_fns(&mut marked, text, &[], &[], &|_| true));
     assert_eq!(quote!(#marked).to_string(), {
         let item = item(text);
         quote!(#item).to_string()
     });
 }
 
-/// Markers become paths wherever the rule sits; a string that is no marker,
-/// or one that is no `custom(..)` argument, stays.
+/// Markers become paths wherever the rule sits, and whatever is written around
+/// them in the rule's arguments; a literal that is no marker, or one that is
+/// no `custom(..)` argument, stays.
 #[test]
 fn markers_are_named_as_functions_of_the_source() {
     let item = item(
@@ -414,6 +420,7 @@ fn markers_are_named_as_functions_of_the_source() {
             #[garde(custom("__vespera_garde_n_0"), inner(custom("__vespera_garde_n_1"), length(max = 3)))]
             #[cfg_attr(test, garde(custom("__vespera_garde_n_2")))]
             #[garde(custom("other"), custom["__vespera_garde_n_3"], pattern("__vespera_garde_n_4"), custom(a, "b"))]
+            #[garde(custom({ use limits::MAX; ("__vespera_garde_n_6") }), custom(b"__vespera_garde_n_7", 8))]
             #[doc = "__vespera_garde_n_5"]
             #[garde]
             n: usize,
@@ -428,6 +435,7 @@ fn markers_are_named_as_functions_of_the_source() {
             "# [garde (custom (< Page < User > > :: __vespera_garde_n_0) , inner (custom (< Page < User > > :: __vespera_garde_n_1) , length (max = 3)))]",
             "# [cfg_attr (test , garde (custom (< Page < User > > :: __vespera_garde_n_2)))]",
             "# [garde (custom (\"other\") , custom [\"__vespera_garde_n_3\"] , pattern (\"__vespera_garde_n_4\") , custom (a , \"b\"))]",
+            "# [garde (custom ({ use limits :: MAX ; (< Page < User > > :: __vespera_garde_n_6) }) , custom (b\"__vespera_garde_n_7\" , 8))]",
             "# [doc = \"__vespera_garde_n_5\"]",
             "# [garde]",
         ]

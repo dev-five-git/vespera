@@ -14,7 +14,9 @@
 //! Both macros read the same struct and must agree on which rule has a
 //! function and on its name, so both go through [`walk_field`].
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use proc_macro2::{Delimiter, Group, Literal, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
@@ -22,6 +24,8 @@ use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
+use super::super::crate_layout::{CrateLayout, crate_layout};
+use super::super::file_cache::{Tracked, TrackedMemo};
 use super::super::module_scope::{Resolved, resolve_name};
 use super::{Rule, Rules, meta_rules, parse_context};
 
@@ -460,13 +464,30 @@ pub fn rule_fns(attrs: &[syn::Attribute], fields: &syn::Fields) -> Vec<RuleFn> {
     fields.flat_map(|(taken, _)| taken).collect()
 }
 
-/// The functions `source` has for the rules of the struct `item`, a struct of
-/// the module at `module_path`: the ones its derive recorded (`recorded`, the
-/// stored entry of a derive that already ran), else the ones the derive will
-/// write, when the text shows an unconditional `#[derive(Schema)]`.
-enum Known<'a> {
-    Recorded(&'a [String]),
-    Derived,
+/// What [`mark_rule_fns`] writes into the fields of a struct: per field,
+/// the rule list of each of its `#[garde(..)]` attributes as text (`None`
+/// for a field without a function).
+type Marks = Vec<Option<Vec<String>>>;
+
+/// [`Marks`] for the struct `item` of the module at `module_path`: the
+/// rules its derive recorded a function for (`recorded`, the stored entry of
+/// a derive that already ran), else the ones the derive will write, when the
+/// text shows an unconditional `#[derive(Schema)]`. Empty when no rule has a
+/// function.
+fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) -> Marks {
+    let derived = recorded.is_empty();
+    if derived && (!derives_schema(&item.attrs, module_path) || opted_out(&item.attrs)) {
+        return Vec::new();
+    }
+    let Some(bound) = Bound::of(&item.attrs, &item.fields) else {
+        return Vec::new();
+    };
+    let take = |name: &str| derived || recorded.iter().any(|recorded| recorded == name);
+    let field = |field: &syn::Field| {
+        let (_, lists) = walk_field(field, &bound, &take)?;
+        Some(lists.iter().map(ToString::to_string).collect())
+    };
+    item.fields.iter().map(field).collect()
 }
 
 /// Replaces, in the field attributes of `item`, the expression of every
@@ -475,39 +496,46 @@ enum Known<'a> {
 /// path); [`name_rule_fns`] turns the markers into paths once the attributes
 /// are carried. Returns whether any rule was marked.
 ///
-/// `recorded` are the functions the derive of the stored entry wrote (empty
-/// for a struct read from its file, which is then asked for an unconditional
+/// `definition` is the text `item` was parsed from, `recorded` the
+/// functions the derive of the stored entry wrote (empty for a struct read
+/// from its file, which is then asked for an unconditional
 /// `#[derive(Schema)]`: its derive will write them). A field `keep` refuses
 /// (a relation, whose DTO type is another one) keeps its rules.
+///
+/// Memoized per crate layout, module, recorded functions and definition while
+/// every file the answer read is unchanged (`file_cache::Tracked`), and kept
+/// as text like the walker's rule lists: every DTO of one source asks.
 pub fn mark_rule_fns(
     item: &mut syn::ItemStruct,
+    definition: &str,
     recorded: &[String],
     module_path: &[String],
     keep: &dyn Fn(&syn::Field) -> bool,
 ) -> bool {
+    type Key = (Option<CrateLayout>, Vec<String>, String, String);
+    thread_local! {
+        // Swept like every path-keyed cache (`file_cache::sweep`).
+        static MARKS: RefCell<TrackedMemo<Key, Rc<Marks>>> = RefCell::new(TrackedMemo::new());
+    }
     if !has_custom_rule(&item.fields) {
         return false;
     }
-    let known = if !recorded.is_empty() {
-        Known::Recorded(recorded)
-    } else if derives_schema(&item.attrs, module_path) && !opted_out(&item.attrs) {
-        Known::Derived
-    } else {
-        return false;
-    };
-    let Some(bound) = Bound::of(&item.attrs, &item.fields) else {
-        return false;
-    };
-    let take = |name: &str| match known {
-        Known::Recorded(names) => names.iter().any(|recorded| recorded == name),
-        Known::Derived => true,
-    };
+    let key: Key = (
+        crate_layout(),
+        module_path.to_vec(),
+        recorded.join(" "),
+        definition.to_string(),
+    );
+    let known = MARKS.with(|memo| memo.borrow_mut().get(&key));
+    let marks = known.unwrap_or_else(|| {
+        let entry = Tracked::compute(|| Rc::new(marks(item, recorded, module_path)));
+        let marks = Rc::clone(entry.peek());
+        MARKS.with(|memo| memo.borrow_mut().insert(key, entry));
+        marks
+    });
     let mut marked = false;
-    for field in &mut item.fields {
-        if !keep(field) {
-            continue;
-        }
-        let Some((_, lists)) = walk_field(field, &bound, &take) else {
+    for (field, lists) in item.fields.iter_mut().zip(marks.iter()) {
+        let Some(lists) = lists.as_ref().filter(|_| keep(field)) else {
             continue;
         };
         marked = true;
@@ -515,10 +543,13 @@ pub fn mark_rule_fns(
             .attrs
             .iter_mut()
             .filter(|attr| attr.path().is_ident("garde"));
+        // A walked `#[garde(..)]` is a list, and its text was tokens.
         for (attr, tokens) in garde.zip(lists) {
-            if let syn::Meta::List(list) = &mut attr.meta {
-                list.tokens = tokens;
-            }
+            attr.meta = syn::Meta::List(syn::MetaList {
+                path: attr.path().clone(),
+                delimiter: syn::MacroDelimiter::Paren(syn::token::Paren::default()),
+                tokens: tokens.parse().unwrap_or_default(),
+            });
         }
     }
     marked
@@ -558,38 +589,46 @@ fn derives_schema(attrs: &[syn::Attribute], module_path: &[String]) -> bool {
 /// The markers of [`mark_rule_fns`] in the carried `#[garde(..)]` attributes
 /// `attrs` (wherever `partial` moved them) named as functions of `source`,
 /// the type as the `schema_type!` call writes it: `custom(<Source>::name)`.
+/// A marker is replaced wherever it sits in the arguments of a `custom(..)`,
+/// so whatever a later pass writes around a rule's expression keeps it.
 pub fn name_rule_fns(attrs: &mut [syn::Attribute], source: &syn::Type) {
-    fn named(tokens: TokenStream, source: &syn::Type) -> TokenStream {
+    /// `tokens` with its markers named; `rule`: inside a `custom(..)`.
+    fn named(tokens: TokenStream, source: &syn::Type, rule: bool) -> TokenStream {
         let mut out: Vec<TokenTree> = Vec::new();
         for tree in tokens {
-            let TokenTree::Group(group) = tree else {
-                out.push(tree);
-                continue;
-            };
-            let custom = matches!(out.last(), Some(TokenTree::Ident(rule)) if rule == "custom");
-            let marker = syn::parse2::<syn::LitStr>(group.stream())
-                .ok()
-                .filter(|_| custom && group.delimiter() == Delimiter::Parenthesis)
-                .map(|marker| marker.value())
-                .filter(|marker| marker.starts_with(PREFIX));
-            let stream = marker.map_or_else(
-                || named(group.stream(), source),
-                |marker| {
-                    let name = syn::Ident::new(&marker, group.span());
-                    quote!(<#source>::#name)
+            match tree {
+                TokenTree::Group(group) => {
+                    let custom = group.delimiter() == Delimiter::Parenthesis
+                        && matches!(out.last(), Some(TokenTree::Ident(name)) if name == "custom");
+                    let stream = named(group.stream(), source, rule || custom);
+                    let mut renamed = Group::new(group.delimiter(), stream);
+                    renamed.set_span(group.span());
+                    out.push(TokenTree::Group(renamed));
+                }
+                TokenTree::Literal(literal) if rule => match marker(&literal) {
+                    Some(name) => out.extend(quote!(<#source>::#name)),
+                    None => out.push(TokenTree::Literal(literal)),
                 },
-            );
-            let mut renamed = Group::new(group.delimiter(), stream);
-            renamed.set_span(group.span());
-            out.push(TokenTree::Group(renamed));
+                tree => out.push(tree),
+            }
         }
         out.into_iter().collect()
     }
     for attr in attrs {
         if let syn::Meta::List(list) = &mut attr.meta {
-            list.tokens = named(std::mem::take(&mut list.tokens), source);
+            list.tokens = named(std::mem::take(&mut list.tokens), source, false);
         }
     }
+}
+
+/// The function a marker literal names (`None` for any other literal).
+fn marker(literal: &Literal) -> Option<syn::Ident> {
+    let text = literal.to_string();
+    let quoted = text.strip_prefix('"')?.starts_with(PREFIX);
+    let name = syn::parse_str::<syn::LitStr>(&text)
+        .ok()
+        .filter(|_| quoted)?;
+    Some(syn::Ident::new(&name.value(), literal.span()))
 }
 
 #[cfg(test)]

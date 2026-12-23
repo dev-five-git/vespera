@@ -130,4 +130,23 @@ mod tests {
         assert_eq!(metadata.unwrap().rule_fns, ["__vespera_garde_n_0"]);
         assert!(expanded.to_string().ends_with(&emit(&input).0.to_string()));
     }
+
+    /// A derive that is refused still writes the functions: a `schema_type!`
+    /// DTO reads the struct from its file and names them, and would add an
+    /// E0599 per rule to the one error.
+    #[test]
+    fn a_refused_derive_still_writes_the_functions() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            pub struct RuleFnsRefused {
+                #[schema(min_length = "three")]
+                #[garde(custom(check))]
+                pub n: String,
+            }
+        };
+        let (metadata, expanded) = crate::schema_impl::process_derive_schema(&input);
+        assert!(metadata.is_none());
+        let expanded = expanded.to_string();
+        assert!(expanded.contains("compile_error"), "{expanded}");
+        assert!(expanded.ends_with(&emit(&input).0.to_string()));
+    }
 }
