@@ -17,7 +17,7 @@
 # Other CI gates (.github/workflows/CI.yml). The main-only changepacks release
 # job, the only job that receives publish secrets, waits for exactly its `needs:`
 # list: lint, msrv, deny, sbom, test, test-os, test-alpine, cache-differential,
-# jni-e2e, miri, loom, features.
+# jni-e2e, jni-e2e-musl, miri, loom, features.
 # The gates below that are not in that list are not release gates (see each
 # entry: semver is PR-only; minimal-versions, fuzz-build and native-image are
 # not gates; rust-branch-coverage is observational):
@@ -40,6 +40,11 @@
 #   test-alpine vespera_macro unit tests + axum-example in `rust:alpine` (a musl
 #            build host: `std::env::args_os()` is empty inside a proc macro there,
 #            see `env_access::process_args`) and its openapi.json unchanged
+#   jni-e2e-musl the rust-jni-demo cdylib (default features, dynamic musl, no
+#            LTO) on a musl JVM in the same image: ctypes_demo.py and
+#            `:demo-app:test`. A musl loader refuses what a glibc one accepts:
+#            every cdylib with mimalloc in it failed to load there until
+#            vespera_jni asked for `local_dynamic_tls` on musl targets
 #   cache-differential scripts/expand-diff.sh over the two
 #            example crates: cold, warm, mtime-reset and touched-file expansions
 #            must give the same tokens and the same openapi.json (hit == miss),
