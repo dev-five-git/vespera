@@ -395,6 +395,7 @@ mod t07 {
 
 // t08: `multipart` DTOs carry the rules too (they compile: a multipart DTO
 // is read from a form, not from JSON).
+#[cfg(feature = "multipart")]
 mod t08 {
     pub fn any<V>(_: &V, _: &()) -> garde::Result {
         Ok(())
