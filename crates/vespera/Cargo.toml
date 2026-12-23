@@ -166,7 +166,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # `test-util`: paused-clock tests of the cron scheduler's sleep slicing.
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "test-util"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
-uuid = "1.29.3"
+uuid = "1.30.0"
 tower = { version = "0.5.3", features = ["util"] }
 # `tracing` builds only: the unit-test subscriber (`src/tracing_probe.rs`) that
 # records the diagnostics a real subscriber receives. Same spec and features as
