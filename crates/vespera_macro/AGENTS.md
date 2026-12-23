@@ -204,7 +204,7 @@ cargo insta review
   holds every shape against the parse, and
   `the_scan_never_answers_what_the_parse_refuses` (round 10) every rule of the
   oracle files and a list of shapes written to break it, each with every
-  identifier of the rule bound in turn (318 rules, 7095 pairs, 428 answered
+  identifier of the rule bound in turn (325 rules, 7153 pairs, 432 answered
   by the scan: add the shape there when the scan learns a new one). Two
   shapes the scan answered and the parse refused were found that way: a
   `return` in a closure parameter (a type's constant, a macro) and a string
