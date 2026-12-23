@@ -352,7 +352,7 @@ fn reroots_custom_and_context(#[case] attr: &str, #[case] expected: &str) {
         .attrs
         .remove(0);
     let module = ["crate", "models", "user"].map(String::from);
-    let rerooted = reroot_garde_attr(&attr, &module);
+    let rerooted = reroot_garde_attr(&attr, (&module, &[]));
     assert_eq!(quote!(#rerooted).to_string(), expected);
 }
 
@@ -395,7 +395,7 @@ fn refuses_private_garde_paths(
     let module = ["crate", "models", "user"].map(String::from);
     let call_site: Option<Vec<String>> =
         call_site.map(|site| site.split("::").map(String::from).collect());
-    let error = unreadable_garde_path(&attrs, &module, call_site.as_deref(), true);
+    let error = unreadable_garde_path(&attrs, (&module, &[]), call_site.as_deref(), true);
     assert_eq!(
         error.map(|error| error.to_string()),
         refused.map(|name| format!(
@@ -421,6 +421,6 @@ fn cfg_attr_garde_path_follows_the_conditional_flag(
     .attrs;
     let module = ["crate", "models", "user"].map(String::from);
     let call_site = ["crate", "routes"].map(String::from);
-    let error = unreadable_garde_path(&attrs, &module, Some(&call_site), conditional);
+    let error = unreadable_garde_path(&attrs, (&module, &[]), Some(&call_site), conditional);
     assert_eq!(error.is_some(), refused);
 }

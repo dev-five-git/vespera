@@ -57,7 +57,7 @@ fn rerooted(attr: &str) -> String {
         .attrs
         .remove(0);
     let module = ["crate", "models"].map(String::from);
-    let rerooted = reroot_garde_attr(&attr, &module);
+    let rerooted = reroot_garde_attr(&attr, (&module, &[]));
     quote!(#rerooted).to_string()
 }
 
@@ -234,12 +234,12 @@ fn a_walk_is_repeated_when_a_file_it_followed_a_name_through_changes(
         .parse()
         .unwrap();
     let module = ["crate", "models"].map(String::from);
-    let first = walked(&tokens, &module);
+    let first = walked(&tokens, &module, &[]);
     assert_eq!(first.rules.as_deref(), Some(before));
-    assert!(Rc::ptr_eq(&first, &walked(&tokens, &module)));
+    assert!(Rc::ptr_eq(&first, &walked(&tokens, &module, &[])));
     std::fs::write(dir.path().join("src").join(edited), edit).unwrap();
     super::super::file_cache::bump_epoch();
-    assert_eq!(walked(&tokens, &module).rules.as_deref(), Some(after));
+    assert_eq!(walked(&tokens, &module, &[]).rules.as_deref(), Some(after));
 }
 
 /// What is imported around a rule must be readable where the rule is emitted
@@ -257,14 +257,14 @@ fn an_import_around_the_rule_is_checked_for_readability() {
     let call_site = ["crate", "kinds"].map(String::from);
     // Asked once per DTO of a module: the answer is kept per call site.
     for _ in 0..2 {
-        let error = unreadable_garde_path(&attrs, &module, Some(&call_site), true);
+        let error = unreadable_garde_path(&attrs, (&module, &[]), Some(&call_site), true);
         assert_eq!(
             error.map(|error| error.to_string()).as_deref(),
             Some(
                 "garde path `MAX` names an item private to its module: make it `pub(crate)`, or declare the DTO in that module"
             )
         );
-        assert!(unreadable_garde_path(&attrs, &module, Some(&module), true).is_none());
+        assert!(unreadable_garde_path(&attrs, (&module, &[]), Some(&module), true).is_none());
     }
 }
 
@@ -279,7 +279,8 @@ fn readability_is_asked_again_when_a_module_that_decides_it_changes() {
         .attrs;
     let module = ["crate", "models"].map(String::from);
     let call_site = ["crate", "hops"].map(String::from);
-    let unreadable = || unreadable_garde_path(&attrs, &module, Some(&call_site), true).is_some();
+    let unreadable =
+        || unreadable_garde_path(&attrs, (&module, &[]), Some(&call_site), true).is_some();
     assert!(!unreadable());
     let kinds = dir.path().join("src").join("kinds.rs");
     std::fs::write(kinds, "mod inner { pub const MAX: usize = 9; }").unwrap();

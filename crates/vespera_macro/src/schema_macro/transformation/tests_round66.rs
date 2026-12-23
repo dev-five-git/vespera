@@ -97,7 +97,7 @@ fn std_root_garde_path_is_not_glob_supplied() {
     let module = ["crate", "models", "user"].map(String::from);
     let attr = crate::schema_macro::garde_paths::reroot_garde_attr(
         &field.fields.iter().next().unwrap().attrs[0],
-        &module,
+        (&module, &[]),
     );
     let text = attr.to_token_stream().to_string();
     assert!(text.contains("std :: u32 :: MAX"), "{text}");

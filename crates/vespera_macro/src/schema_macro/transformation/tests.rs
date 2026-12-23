@@ -765,7 +765,7 @@ fn self_of_a_generic_source_keeps_its_arguments() {
     let module = ["crate", "models", "user"].map(String::from);
     let field = item.fields.iter().next().unwrap();
     let serde = reroot_serde_paths(&field.attrs[..1], &module);
-    let garde = super::super::garde_paths::reroot_garde_attr(&field.attrs[1], &module);
+    let garde = super::super::garde_paths::reroot_garde_attr(&field.attrs[1], (&module, &[]));
     let container = &item.attrs[0];
     assert_eq!(
         quote!(#(#serde)* #garde #container).to_string(),
