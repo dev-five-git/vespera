@@ -43,6 +43,7 @@ fn ui_diagnostics() {
     t.compile_fail("tests/ui/schema_type_bare_missing.rs");
     t.compile_fail("tests/ui/schema_type_params_invalid.rs");
     t.compile_fail("tests/ui/schema_type_unknown_field.rs");
+    t.compile_fail("tests/ui/schema_type_imported_source_field.rs");
     t.compile_fail("tests/ui/schema_type_conflicting_refs.rs");
     t.compile_fail("tests/ui/schema_type_raw_garde_peer.rs");
     t.compile_fail("tests/ui/schema_type_dropped_field.rs");

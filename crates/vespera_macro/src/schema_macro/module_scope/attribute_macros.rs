@@ -90,11 +90,31 @@ mod tests {
     /// holds it. rustc's own attributes of a module are no macro.
     #[rstest]
     #[case::none("pub mod outer { pub mod models {} }", "crate::outer::models", false)]
-    #[case::on_the_module("pub mod outer { #[rewrite] pub mod models {} }", "crate::outer::models", true)]
-    #[case::two_levels_up("#[tools::rewrite] pub mod outer { pub mod models {} }", "crate::outer::models", true)]
-    #[case::inner_attribute("pub mod outer { #![rewrite] pub mod models {} }", "crate::outer::models", true)]
-    #[case::conditional("#[cfg_attr(feature = \"x\", rewrite)] pub mod outer { pub mod models {} }", "crate::outer::models", true)]
-    #[case::beside("#[rewrite] pub mod other {} pub mod outer { pub mod models {} }", "crate::outer::models", false)]
+    #[case::on_the_module(
+        "pub mod outer { #[rewrite] pub mod models {} }",
+        "crate::outer::models",
+        true
+    )]
+    #[case::two_levels_up(
+        "#[tools::rewrite] pub mod outer { pub mod models {} }",
+        "crate::outer::models",
+        true
+    )]
+    #[case::inner_attribute(
+        "pub mod outer { #![rewrite] pub mod models {} }",
+        "crate::outer::models",
+        true
+    )]
+    #[case::conditional(
+        "#[cfg_attr(feature = \"x\", rewrite)] pub mod outer { pub mod models {} }",
+        "crate::outer::models",
+        true
+    )]
+    #[case::beside(
+        "#[rewrite] pub mod other {} pub mod outer { pub mod models {} }",
+        "crate::outer::models",
+        false
+    )]
     #[case::in_a_module_file("pub mod filed;", "crate::filed::inline", true)]
     #[case::the_file_itself("pub mod filed;", "crate::filed", false)]
     #[case::built_in(

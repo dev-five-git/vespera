@@ -1,0 +1,17 @@
+error: field `missing` does not exist in type `Seeded`. Available fields: ["id", "name"]
+  --> tests/ui/schema_type_imported_source_field.rs:21:56
+   |
+21 | schema_type!(Picked from Seeded, ignore, pick = ["id", "missing"]);
+   |                                                        ^^^^^^^^^
+
+error: field `absent` does not exist in type `Seeded`. Available fields: ["id", "name"]
+  --> tests/ui/schema_type_imported_source_field.rs:23:51
+   |
+23 | schema_type!(Omitted from Seeded, ignore, omit = ["absent"]);
+   |                                                   ^^^^^^^^
+
+error: field `missing` does not exist in type `Seeded`. Available fields: ["id", "name"]
+  --> tests/ui/schema_type_imported_source_field.rs:25:56
+   |
+25 | schema_type!(Named from model::Seeded, ignore, pick = ["missing"]);
+   |                                                        ^^^^^^^^^

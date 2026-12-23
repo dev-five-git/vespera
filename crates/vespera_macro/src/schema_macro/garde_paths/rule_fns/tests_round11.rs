@@ -44,9 +44,13 @@ fn a_struct_under_an_attribute_macro_on_its_module(
     assert_eq!(marked, expected, "{root}");
     let recorded = ["__vespera_garde_n_0".to_string()];
     let mut stored = item(text);
-    assert!(mark_rule_fns(&mut stored, text, &recorded, &module, &|_| {
-        Take::Named
-    }));
+    assert!(mark_rule_fns(
+        &mut stored,
+        text,
+        &recorded,
+        &module,
+        &|_| { Take::Named }
+    ));
 }
 
 /// A forwarding DTO of a generic source writes the closure for every rule
@@ -77,9 +81,8 @@ fn the_closures_of_a_generic_source(
     #[case] closure: Option<&str>,
 ) {
     use super::tests_round10::marked_as;
-    let text = format!(
-        "#[derive(vespera::Schema)] struct S{generics} {{ #[garde({rule})] pub n: {ty} }}"
-    );
+    let text =
+        format!("#[derive(vespera::Schema)] struct S{generics} {{ #[garde({rule})] pub n: {ty} }}");
     let written = marked_as(&text, Take::Forwarded { wrapped: true });
     let expected =
         closure.map(|value| format!("| __vespera_value : {value} , __vespera_context |"));
@@ -104,7 +107,12 @@ fn closures_are_written_for_a_forwarding_dto_only() {
         let mut source = item(text);
         assert!(mark_rule_fns(&mut source, text, &[], &[], &|_| take));
         let field = source.fields.iter().next().unwrap();
-        field.attrs[0].meta.require_list().unwrap().tokens.to_string()
+        field.attrs[0]
+            .meta
+            .require_list()
+            .unwrap()
+            .tokens
+            .to_string()
     };
     let before = written();
     let named = mark(Take::Named);
@@ -150,7 +158,16 @@ const VALUES: &[&str] = &[
     "(v, NAME)",
     "NAME",
 ];
-const CONTEXTS: &[&str] = &["_", "_", "c", "_: &()", "c: &Ctx", "NAME", "(): &()", "_: &Self::Context"];
+const CONTEXTS: &[&str] = &[
+    "_",
+    "_",
+    "c",
+    "_: &()",
+    "c: &Ctx",
+    "NAME",
+    "(): &()",
+    "_: &Self::Context",
+];
 
 /// The leaves of a generated body: every place the name `NAME` (bound by
 /// garde, or free) can stand in, and what only garde's function gives.
@@ -216,7 +233,7 @@ const LEAVES: &[&str] = &[
 /// them somewhere else (an operand, an argument, a block, a closure, a
 /// macro's tokens).
 fn generated(sequence: &mut Sequence, depth: usize) -> String {
-    if depth == 0 || sequence.next() % 3 == 0 {
+    if depth == 0 || sequence.next().is_multiple_of(3) {
         return sequence.pick(LEAVES).to_string();
     }
     let a = generated(sequence, depth - 1);

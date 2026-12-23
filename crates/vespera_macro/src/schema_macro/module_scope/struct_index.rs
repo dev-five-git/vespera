@@ -85,10 +85,11 @@ pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
             let scope = items.and_then(|items| super::scope_from(module_path, &items));
             (index, scope)
         });
-        if let Some(scope) = scope {
-            super::keep_scope(module_path, scope, deps.clone());
+        if let Some((key, scope)) = scope {
+            super::keep_scope(key, scope, deps.clone());
         }
-        INDEXES.with(|memo| memo.borrow_mut().insert(key, Tracked::of(index.clone(), deps)));
+        let entry = Tracked::of(index.clone(), deps);
+        INDEXES.with(|memo| memo.borrow_mut().insert(key, entry));
         index
     });
     index?.get(name).cloned()
@@ -316,6 +317,41 @@ mod tests {
         assert!(module_struct(&path("crate::scoped"), "B").is_some());
         let kept = module_scope(&path("crate::scoped")).unwrap();
         assert!(std::sync::Arc::ptr_eq(&scoped, &kept));
+    }
+
+    /// A definition kept as text reads back as the struct the file holds:
+    /// what a schema's description is made of (doc lines with quotes,
+    /// backslashes, braces and non-ASCII text, a block comment of several
+    /// lines) and what an attribute says (a raw string, a negative default,
+    /// literal suffixes, a lifetime) are the same values.
+    #[test]
+    fn a_definition_reads_back_as_written() {
+        let source = r#"
+            /// A "quoted" line, a \ and a {brace}.
+            ///   indented, then 한글 and é.
+            /** a block
+                of two lines */
+            #[serde(rename = r"raw \name")]
+            pub struct A<'a> {
+                /// Field doc with `code` and a trailing \
+                #[sea_orm(default_value = -1)]
+                #[schema(example = 1.5f32, minimum = 0x10u8, pattern = r"^\d+$")]
+                pub a: &'a str,
+            }"#;
+        let (_dir, _guard) = crate_of(&[("lib.rs", &format!("pub mod models {{ {source} }}"))]);
+        let kept = module_struct(&path("crate::models"), "A").unwrap();
+        let kept: syn::ItemStruct = syn::parse_str(&kept).unwrap();
+        let written: syn::ItemStruct = syn::parse_str(source).unwrap();
+        assert_eq!(kept, written);
+        let docs = crate::parser::schema::extract_doc_comment(&kept.attrs).unwrap();
+        assert!(
+            docs.contains(r#"A "quoted" line, a \ and a {brace}."#),
+            "{docs}"
+        );
+        assert!(
+            docs.contains("한글 and é") && docs.contains("of two lines"),
+            "{docs}"
+        );
     }
 
     /// Of two structs of one name (`#[cfg]` twins) the index keeps the first
