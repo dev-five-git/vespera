@@ -1,40 +1,30 @@
+// Writes `public/search.json`, the index the header search fetches, from the
+// documentation pages. `dev` and `build` run it before Next, so the file is
+// generated output: it is not tracked, and a copy in git would only go stale.
 import { glob, readFile, writeFile } from 'node:fs/promises'
 
-const files = await glob('src/**/*.mdx')
-
-const q = []
-for await (const file of files) {
-  q.push(
-    readFile(file, {
-      encoding: 'utf-8',
-    }).then((content) => {
-      const titleIndex = content.toString().indexOf('#')
-      if (content.trim().length === 0 || titleIndex === -1) {
-        return null
-      }
-      const titleMatch = /^#+\s+(.*)/m.exec(content.toString())
-      if (!titleMatch) {
-        return null
-      }
-
-      const url =
-        '/' +
-        file
-          .replace(/\\/g, '/')
-          .replace(/^src\/app\//, '')
-          .replace(/\/\[\.\.\.[^\]]+\]\//, '/')
-          .replace(/\.mdx$/, '')
-          .replace(/\./g, '/')
-
-      return {
-        text: content.toString().substring(titleIndex),
-        title: titleMatch[1],
-        url,
-      }
-    }),
-  )
+const entries = []
+for await (const file of glob('src/**/*.mdx')) {
+  const content = await readFile(file, 'utf-8')
+  const heading = /^#+\s+(.*)/m.exec(content)
+  if (!heading) {
+    throw new Error(`${file}: no heading, so the search cannot list the page`)
+  }
+  entries.push({
+    text: content.slice(heading.index),
+    title: heading[1],
+    url:
+      '/' +
+      file
+        .replace(/\\/g, '/')
+        .replace(/^src\/app\//, '')
+        .replace(/\/\[\.\.\.[^\]]+\]\//, '/')
+        .replace(/\.mdx$/, '')
+        .replace(/\./g, '/'),
+  })
+}
+if (entries.length === 0) {
+  throw new Error('src/**/*.mdx: no documentation page to index')
 }
 
-const res = await Promise.all(q)
-
-await writeFile('public/search.json', JSON.stringify(res))
+await writeFile('public/search.json', JSON.stringify(entries))
