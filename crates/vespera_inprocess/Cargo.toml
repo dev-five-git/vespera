@@ -11,6 +11,7 @@ documentation = "https://docs.rs/vespera_inprocess"
 readme.workspace = true
 keywords = ["axum", "in-process", "ffi", "dispatch", "vespera"]
 categories = ["web-programming::http-server", "network-programming"]
+exclude = ["AGENTS.md", "CLAUDE.md"]
 
 [package.metadata.docs.rs]
 # Document the feature-gated `ffi` (C ABI) and `runtime` modules and badge

@@ -359,3 +359,47 @@ cargo insta review
   the enclosing tracked computation: do not cache its answer by epoch alone.
 - Filesystem I/O happens at compile time (can affect IDE)
 - FILE LINE INDEX IS SHARED ACROSS A PARALLEL FAN-OUT (cycle 2 round 2): the `FileLines` facet (the line index that `storage_module_path` and the module walks read) is `Send + Sync` (`Arc`, not `Rc`) and `file_cache::SharedLines` holds one slot per (path, content allocation) for the life of one `run_parallel` call (`openapi_generator/paths.rs`; the table is dropped with the fan-out). Each worker installs it (`file_cache::install_shared`) and `file_cache::line_index` derives a file's index once for all of them (the others wait on that slot). Before, the thread-local facet cache made every worker derive the index of each route file it touched (about 126 derivations of 20 files on the rich 500-route stress app). A file edit is a new content allocation, hence a new slot; nothing outlives the fan-out. Measured on `gen-stress-app.ps1 -Routes 500 -Rich` (cold miss, 3 interleaved rounds): `openapi component schemas` median 1.22 s -> 0.96 s, `vespera!` total 2.75 s -> 2.48 s. Not shared yet: the other facets (`FnIndex`, `GatedItems`, `AmbiguousHandlers`) are still per thread, and `storage_hash` (about 0.65 s cold) is a separate serial stage. A `file_cache::Shared` table keyed by `storage_module_path` results measured no gain earlier because workers still derived the index before the table was consulted: share the input (the index), not the output.
+
+## SCHEMA_TYPE! MACRO
+
+Generate request/response types from existing structs with powerful transformations.
+
+### Key Features
+- **Same-file Model reference**: `schema_type!(Schema from Model, name = "UserSchema")`
+- **Cross-file reference**: `schema_type!(Response from crate::models::user::Model, omit = ["password"])`
+- **SeaORM integration**: Automatic conversion of `HasOne`, `BelongsTo`, `HasMany` relations
+- **Chrono conversion**: `DateTimeWithTimeZone` → `vespera::chrono::DateTime<FixedOffset>`
+- **Circular reference handling**: Automatic detection and inline field generation
+
+### Parameters
+| Parameter | Description |
+|-----------|-------------|
+| `pick` | Include only specified fields |
+| `omit` | Exclude specified fields |
+| `rename` | Rename fields: `[("old", "new")]`; the JSON key stays the old one (the renamed field keeps the source's serde key: explicit `#[serde(rename)]`, else the DTO's `rename_all`) |
+| `add` | Add new fields (disables auto `From`) |
+| `clone` | Control Clone derive (default: true) |
+| `partial` | Make fields optional for PATCH |
+| `name` | Custom OpenAPI schema name |
+| `rename_all` | Serde rename strategy (default: the source's, else `camelCase`) |
+| `ignore` | Skip Schema derive |
+| `multipart` | Derive `Multipart` instead of serde (no `From`, no relations; bare `Vec` fields get `#[form_data(default)]`) |
+| `omit_default` | Drop fields with `sea_orm(default_value)` / `sea_orm(default_expr)` / an auto-increment primary key |
+| `relation_adapters` | Replace a HasOne / BelongsTo relation by a wrapper type: `[("field", Wrapper)]` |
+
+`From` (and a source container `#[serde(default)]`, kept as a DTO-building fn) is emitted only when no `add` / relation field is present and every source field is readable from the call site; a SeaORM source with relation fields gets an async `from_model(model, &DatabaseConnection)` instead (`generate_type.rs`, `from_model/`); `#[cfg]` twin fields keep their own `#[cfg]` on assignments and helpers.
+
+## KEY FILES (from the root AGENTS.md)
+
+> Line counts are approximate and drift between refreshes.
+
+| File | Lines | Role |
+|------|-------|------|
+| `crates/vespera_macro/src/lib.rs` | ~510 | Proc-macro entry points: `vespera!`, `export_app!`, `#[route]`, `#[derive(Schema)]` (each timed for `VESPERA_PROFILE`, see `schema_macro/file_cache/profile.rs`) |
+| `crates/vespera_macro/src/schema_macro/` | split modules | `schema_type!` macro, SeaORM relation handling |
+| `crates/vespera_macro/src/parser/schema/` | split modules | Rust struct/enum/type → JSON Schema conversion |
+| `crates/vespera_macro/src/parser/parameters.rs` | ~270 | Extract path/query/header params from handlers |
+| `crates/vespera_macro/src/openapi_generator.rs` | ~940 | OpenAPI doc assembly |
+| `crates/vespera_macro/src/vespera_impl/docs_gzip.rs` | ~190 | Compile-time gzip bundle of the served documents (`spec_url` spec, Swagger UI / ReDoc pages rendered with `vespera_core::docs`): `vespera_gzip-<tag>-<key>.bin` sidecar (3 length-prefixed slots), content-addressed by a key over the spec hash, served slots, gzip level and page templates; cache fields `docs_gzip_key` / `docs_gzip_fingerprint`; none for a merging `vespera!` |
+| `crates/vespera_macro/src/collector.rs` | ~900 | Filesystem route scanning (per-file facts: `collector/file_facts.rs`) |
+| `crates/vespera_macro/src/schema_macro/file_cache/` | split modules | Compile-time caches: content / fingerprint cache (`file_cache.rs`), `derived` per-content values, `tracked` dependency records, `shared` cross-thread values, `facets` (one fallback parse per file), worker snapshots (`share`), `sweep`, `profile` (`VESPERA_PROFILE` counters + per-macro totals); see `crates/vespera_macro/AGENTS.md` |
