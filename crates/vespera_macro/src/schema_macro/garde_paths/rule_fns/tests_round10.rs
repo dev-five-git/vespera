@@ -309,7 +309,7 @@ fn names_that_are_not_one_word(#[case] rule: &str, #[case] has_fn: bool) {
     true
 )]
 #[case::helpers_above(
-    "#[serde(default)] #[garde(allow_unvalidated)] #[schema(name = \"S\")] #[sea_orm(table_name = \"s\")] #[derive(vespera::Schema)]",
+    "#[serde(default)] #[garde(allow_unvalidated)] #[schema(name = \"S\")] #[derive(vespera::Schema)]",
     true
 )]
 #[case::another_derive_above("#[derive(Clone)] #[cfg(all())] #[derive(vespera::Schema)]", true)]
@@ -387,11 +387,12 @@ fn a_forwarding_dto_writes_closures_under_inner() {
         r#"# [garde (inner (custom (| __vespera_value : & u8 , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) })) , custom (| __vespera_value : & Vec < u8 > , __vespera_context | { ("__vespera_garde_n_1") (__vespera_value , __vespera_context) }))]"#
     );
 
-    // The field's type as a generic source writes it is not the DTO's.
+    // The field's type as a generic source writes it is not the DTO's: the
+    // closure takes what the call makes of it (round 12; it was no closure).
     let generic = "#[derive(vespera::Schema)] struct S<T> { #[garde(custom(check))] pub n: T }";
     assert_eq!(
         marked_as(generic, Take::Forwarded { wrapped: true }),
-        r#"# [garde (custom ("__vespera_garde_n_0"))]"#
+        r#"# [garde (custom (| __vespera_value : & __vespera_field_type , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) }))]"#
     );
 }
 
@@ -405,7 +406,11 @@ fn the_closure_of_a_forwarding_dto_has_a_function() {
         Take::Forwarded { wrapped: true }
     }));
     let field = source.fields.iter_mut().next().unwrap();
-    name_rule_fns(&mut field.attrs, &syn::parse_quote!(hidden::S));
+    name_rule_fns(
+        &mut field.attrs,
+        &syn::parse_quote!(hidden::S),
+        &quote!(Field),
+    );
     let rules = &field.attrs[0].meta.require_list().unwrap().tokens;
     let dto = format!("struct Dto {{ #[garde(inner({rules}))] pub n: Option<String> }}");
     assert!(

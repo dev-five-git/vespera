@@ -53,12 +53,17 @@ fn a_struct_under_an_attribute_macro_on_its_module(
     ));
 }
 
+/// The value of a closure that takes the DTO's own field.
+pub(super) const FIELD: &str = "& __vespera_field_type";
+
 /// A forwarding DTO of a generic source writes the closure for every rule
 /// whose value type means the same in the DTO: one that names no parameter
 /// of the source (nor `Self`). Round 10 wrote none for a generic source, and
 /// a DTO of `schema_type!(First from hidden::Page<u8>, partial)` was refused
 /// ("garde path `hidden::Page` names an item private to its module") where
-/// the closure used to be copied twice.
+/// the closure used to be copied twice. A field type that names one is the
+/// DTO's own field's (round 12, `tests_round12.rs`); an annotation under
+/// `inner(..)` that names one stays a path.
 #[rstest]
 #[case::no_parameter("<T>", "custom(check)", "usize", Some("& usize"))]
 #[case::annotated_element(
@@ -67,12 +72,12 @@ fn a_struct_under_an_attribute_macro_on_its_module(
     "Vec<u8>",
     Some("& u8")
 )]
-#[case::a_type_parameter("<T>", "custom(check)", "Vec<T>", None)]
-#[case::a_raw_type_parameter("<r#type>", "custom(check)", "Vec<r#type>", None)]
+#[case::a_type_parameter("<T>", "custom(check)", "Vec<T>", Some(FIELD))]
+#[case::a_raw_type_parameter("<r#type>", "custom(check)", "Vec<r#type>", Some(FIELD))]
 #[case::an_annotated_parameter("<T>", "inner(custom(|v: &T, _: &()| check(v)))", "Vec<T>", None)]
-#[case::a_lifetime("<'a>", "custom(check)", "&'a str", None)]
-#[case::a_constant("<const N: usize>", "custom(check)", "[u8; N]", None)]
-#[case::the_type_itself("", "custom(check)", "Option<Box<Self>>", None)]
+#[case::a_lifetime("<'a>", "custom(check)", "&'a str", Some(FIELD))]
+#[case::a_constant("<const N: usize>", "custom(check)", "[u8; N]", Some(FIELD))]
+#[case::the_type_itself("", "custom(check)", "Option<Box<Self>>", Some(FIELD))]
 #[case::not_generic("", "custom(check)", "Vec<T>", Some("& Vec < T >"))]
 fn the_closures_of_a_generic_source(
     #[case] generics: &str,
