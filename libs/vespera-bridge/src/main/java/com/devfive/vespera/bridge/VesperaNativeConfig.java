@@ -134,13 +134,8 @@ final class VesperaNativeConfig {
                 if (!ok) {
                     warnNotApplied(label + "=" + value);
                 } else if (!isUnset(value)) {
-                    long effective = clamped(value);
-                    applied = effective;
-                    if (effective != value) {
-                        BridgeLog.LOG.log(Level.WARNING, "vespera: " + label + "=" + value + " is outside the"
-                                + " supported range " + min + ".." + max + "; " + effective
-                                + " is used instead (system property " + property + ")");
-                    }
+                    applied = clamped(value);
+                    warnIfClamped(label, property, value, applied, min, max);
                 }
                 return ok;
             } catch (UnsatisfiedLinkError olderNativeLibrary) {
@@ -207,10 +202,10 @@ final class VesperaNativeConfig {
     // `<= 0` leaves these untouched on the Rust side; `0` is the unset value.
     static final Knob RUNTIME_WORKER_THREADS = new Knob(
             "runtime.workerThreads", "vespera.runtime.workerThreads", 0,
-            v -> VesperaBridge.configureRuntime0(toInt(v)));
+            v -> VesperaBridge.configureRuntime0(toInt(v))).range(1, 1024);
     static final Knob RUNTIME_MAX_BLOCKING_THREADS = new Knob(
             "runtime.maxBlockingThreads", "vespera.runtime.maxBlockingThreads", 0,
-            v -> VesperaBridge.configureMaxBlockingThreads0(toInt(v)));
+            v -> VesperaBridge.configureMaxBlockingThreads0(toInt(v))).range(1, 8192);
     // `0` is meaningful (unlimited / disabled) for these; negative = untouched.
     static final Knob MAX_REQUEST_BYTES = new Knob(
             "limits.maxRequestBytes", "vespera.limits.maxRequestBytes", -1,
@@ -223,16 +218,16 @@ final class VesperaNativeConfig {
             VesperaBridge::configureMaxBufferedResponseBytes0);
     static final Knob DISPATCH_TIMEOUT_MILLIS = new Knob(
             "dispatch.timeoutMillis", "vespera.dispatch.timeoutMillis", -1,
-            VesperaBridge::configureDispatchTimeout0);
+            VesperaBridge::configureDispatchTimeout0).range(0, 30L * 24 * 60 * 60 * 1000);
     static final Knob ASYNC_MAX_IN_FLIGHT = new Knob(
             "async.maxInFlight", "vespera.async.maxInFlight", -1,
-            v -> VesperaBridge.configureAsyncMaxInFlight0(toInt(v)));
+            v -> VesperaBridge.configureAsyncMaxInFlight0(toInt(v))).range(0, 1L << 24);
 
     // Concurrent bidirectional upload producers (blocking-pool threads);
     // `0` = unlimited, negative = untouched (env / default 256 applies).
     static final Knob MAX_REQUEST_PRODUCERS = new Knob(
             "streaming.maxRequestProducers", "vespera.streaming.maxRequestProducers", -1,
-            VesperaNativeConfig::configureMaxRequestProducers0);
+            VesperaNativeConfig::configureMaxRequestProducers0).range(0, 1L << 20);
 
     static native boolean configureMaxRequestProducers0(long maxProducers);
 
@@ -252,8 +247,8 @@ final class VesperaNativeConfig {
     // Whether a non-empty request body without a Content-Type is given
     // `application/json` (Rust default: yes).  1 = yes, 0 = no, -1 = untouched
     // (env VESPERA_DEFAULT_JSON_CONTENT_TYPE / default applies); the system
-    // property is a boolean (`true` / `false`).  The hook takes a boolean, so
-    // the unset value never crosses JNI (it would fix the setting).
+    // property is a boolean, in the words the variable takes.  The hook takes a
+    // boolean, so the unset value never crosses JNI (it would fix the setting).
     static final Knob DEFAULT_JSON_CONTENT_TYPE = new Knob(
             "request.defaultJsonContentType", "vespera.request.defaultJsonContentType", -1,
             VesperaNativeConfig::applyDefaultJsonContentType,
@@ -358,18 +353,26 @@ final class VesperaNativeConfig {
         if (!knob.isUnset(resolved)) {
             return knob.clamped(resolved);
         }
+        long fromEnv = responseCapVariable(env);
+        return fromEnv >= 0 ? fromEnv : DEFAULT_MAX_BUFFERED_RESPONSE_BYTES;
+    }
+
+    /**
+     * {@code VESPERA_MAX_BUFFERED_RESPONSE_BYTES} as the native side reads it
+     * (a Rust {@code usize}, trimmed), or {@code -1} when it is unset or
+     * anything else: the native side then warns and uses its default.
+     */
+    static long responseCapVariable(java.util.function.UnaryOperator<String> env) {
         try {
             String raw = env.apply("VESPERA_MAX_BUFFERED_RESPONSE_BYTES");
             if (raw != null) {
-                long value = Long.parseLong(raw.trim());
-                if (value >= 0) {
-                    return value;
-                }
+                long unsigned = Long.parseUnsignedLong(raw.trim());
+                return unsigned < 0 ? Long.MAX_VALUE : unsigned;
             }
         } catch (NumberFormatException | SecurityException ignoredLikeTheNativeSide) {
-            // Falls through to the default, as the native side does.
+            // As if it was not there.
         }
-        return DEFAULT_MAX_BUFFERED_RESPONSE_BYTES;
+        return -1;
     }
 
     private static final Knob[] ALL = {
@@ -430,8 +433,18 @@ final class VesperaNativeConfig {
             boolean applied = configurator.configure(chunkBytes, channelCapacity);
             if (!applied) {
                 warnNotApplied(requested);
+                return false;
             }
-            return applied;
+            // Values <= 0 leave the setting untouched.
+            if (chunkBytes > 0) {
+                warnIfClamped("streaming.chunkBytes", "vespera.streaming.chunkBytes", chunkBytes,
+                        Math.max(4 << 10, Math.min(8 << 20, chunkBytes)), 4 << 10, 8 << 20);
+            }
+            if (channelCapacity > 0) {
+                warnIfClamped("streaming.channelCapacity", "vespera.streaming.channelCapacity", channelCapacity,
+                        Math.min(1024, channelCapacity), 1, 1024);
+            }
+            return true;
         } catch (UnsatisfiedLinkError olderNativeLibrary) {
             // Pre-0.2 native libraries don't export configureStreaming0;
             // streaming config then falls back to env vars / defaults.
@@ -512,8 +525,9 @@ final class VesperaNativeConfig {
     }
 
     /**
-     * The boolean system property {@code name} as {@code 1} ({@code true}) /
-     * {@code 0} ({@code false}), case-insensitive, else {@code fallback}.  A
+     * The boolean system property {@code name} as {@code 1} ({@code true},
+     * {@code yes}, {@code on}, {@code 1}) / {@code 0} ({@code false}, {@code no},
+     * {@code off}, {@code 0}), case-insensitive, else {@code fallback}.  A
      * malformed value ({@code yes please}) logs a WARNING naming the property,
      * then falls back.
      */
@@ -527,20 +541,30 @@ final class VesperaNativeConfig {
         if (raw == null) {
             return fallback;
         }
-        String value = raw.trim();
-        if (value.equalsIgnoreCase("true")) {
-            return 1;
+        switch (raw.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "true", "yes", "on", "1":
+                return 1;
+            case "false", "no", "off", "0":
+                return 0;
+            default:
+                BridgeLog.LOG.log(Level.WARNING, "vespera: ignoring system property " + name + "='" + raw
+                        + "': not true or false; falling back to the default");
+                return fallback;
         }
-        if (value.equalsIgnoreCase("false")) {
-            return 0;
-        }
-        BridgeLog.LOG.log(Level.WARNING, "vespera: ignoring system property " + name + "='" + raw
-                + "': not true or false; falling back to the default");
-        return fallback;
     }
 
     static int toInt(long value) {
         return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, value));
+    }
+
+    /** The native side clamps without a word: name the value in effect. */
+    private static void warnIfClamped(
+            String label, String property, long value, long effective, long min, long max) {
+        if (effective != value) {
+            BridgeLog.LOG.log(Level.WARNING, "vespera: " + label + "=" + value + " is outside the"
+                    + " supported range " + min + ".." + max + "; " + effective
+                    + " is used instead (system property " + property + ")");
+        }
     }
 
     private static void warnNotApplied(String requested) {

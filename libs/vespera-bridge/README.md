@@ -155,7 +155,7 @@ Trade-offs the new default makes on your behalf:
 
 - **DIRECT** writes the wire response straight into a pooled direct `ByteBuffer` (per-thread: 16 KiB response / 8 KiB request buffers growing to `vespera.direct.maxBufferBytes`, default 4 MiB, and decaying back when requests stop needing them). A response larger than the pooled buffer is kept natively and copied into a bigger buffer (or, beyond the cap and for `text/event-stream`, streamed) — the Rust handler runs once. Requests that `Accept` an event stream / NDJSON are streamed from the start.
 - **SYNC** fully buffers the response on the JVM heap. The 256 KiB request-size gate keeps the response size reasonable for JSON-RPC-shaped traffic; large or unknown-length bodies still stream.
-- **`BIDIRECTIONAL_STREAMING`** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download still runs chunk-bounded: about `chunkBytes x (slots + 1)` resident per stream (slots = `channelCapacity`, capped at 64 MiB / `chunkBytes` — see [Streaming tuning](#streaming-tuning)), ~4 MiB with the defaults (256 KiB x 17).
+- **`BIDIRECTIONAL_STREAMING`** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download still runs chunk-bounded: about `chunkBytes x (slots + 1)` resident per stream (slots = `channelCapacity`, capped at 64 MiB / `chunkBytes` — see [Streaming tuning](#streaming-tuning)), ~1.25 MiB with the defaults (256 KiB x 5).
 
 The Spring endpoints **always** mirror vespera's `openapi.json` — `smart` picks the JNI path per request without any URL prefix or path-based heuristic that could diverge from the Rust router's view of the world.
 
@@ -1273,7 +1273,7 @@ runs. Configuration precedence (first hit wins, then cached):
 1. **Programmatic setter** — `VesperaBridge.configureStreaming(chunkBytes, channelCapacity)` (Java API, call before or after init; returns `void` for 0.5.x binary compatibility — a value the native side already fixed is logged as a warning)
 2. **System properties** — `vespera.streaming.chunkBytes`, `vespera.streaming.channelCapacity`
 3. **Environment variables** — `VESPERA_STREAMING_CHUNK_BYTES`, `VESPERA_STREAMING_CHANNEL_CAPACITY`
-4. **Built-in defaults** — 256 KiB chunk size, 16 channel slots
+4. **Built-in defaults** — 256 KiB chunk size, 4 channel slots
 
 | Setting | System property | Env var (fallback) | Default | Range |
 |---|---|---|---|---|
@@ -1285,6 +1285,9 @@ runs. Configuration precedence (first hit wins, then cached):
 | DIRECT overflow stash: responses kept | `vespera.direct.stash.maxEntries` | `VESPERA_DIRECT_STASH_MAX_ENTRIES` | 4096 | 1 – 2^20 (a value outside the range is clamped with a WARNING) |
 | DIRECT overflow stash: bytes kept | `vespera.direct.stash.maxBytes` | `VESPERA_DIRECT_STASH_MAX_BYTES` | 4 x the native buffered-response cap (1 GiB when unlimited) | >= 1 (clamped with a WARNING) |
 | DIRECT overflow stash: TTL of an unredeemed response | `vespera.direct.stash.ttlMillis` | `VESPERA_DIRECT_STASH_TTL_MS` | 30 000 | 100 – 600 000 (clamped with a WARNING) |
+
+A setter call or system property outside a knob's range is clamped with a WARNING naming the value in
+effect; an environment variable outside it is clamped silently.
 
 The slots actually used are further capped so that `chunkBytes x slots` stays at or below
 **64 MiB** of buffered request body per stream (at least 1 slot): with the default 256 KiB

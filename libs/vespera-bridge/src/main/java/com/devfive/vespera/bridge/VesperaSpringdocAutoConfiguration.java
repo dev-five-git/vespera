@@ -71,7 +71,7 @@ public class VesperaSpringdocAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnProperty(prefix = "vespera.bridge.springdoc", name = "enabled", matchIfMissing = true)
+    @ConditionalOnBoundProperty(name = "springdoc.enabled", matchIfMissing = true)
     static class Integration {
 
         /** Warns once at startup about spec-paths keys that unbracketed binding would share. */
@@ -92,8 +92,8 @@ public class VesperaSpringdocAutoConfiguration {
         }
 
         @Bean
-        @ConditionalOnProperty(prefix = "vespera.bridge.springdoc", name = "mode", havingValue = "group",
-                matchIfMissing = true)
+        @ConditionalOnBoundProperty(name = "springdoc.mode", type = VesperaSpringdocProperties.Mode.class,
+                havingValue = "group", matchIfMissing = true)
         @ConditionalOnMissingBean
         VesperaOpenApiDocsController vesperaOpenApiDocsController(
                 VesperaOpenApiSource source, VesperaBridgeProperties props) {
@@ -102,8 +102,8 @@ public class VesperaSpringdocAutoConfiguration {
 
         /** Maps the docs controller at the normalised {@code <docs-path>/{app}}. */
         @Bean
-        @ConditionalOnProperty(prefix = "vespera.bridge.springdoc", name = "mode", havingValue = "group",
-                matchIfMissing = true)
+        @ConditionalOnBoundProperty(name = "springdoc.mode", type = VesperaSpringdocProperties.Mode.class,
+                havingValue = "group", matchIfMissing = true)
         VesperaOpenApiDocsMapping vesperaOpenApiDocsMapping(
                 ListableBeanFactory beans, ObjectProvider<VesperaOpenApiDocsController> controller,
                 VesperaBridgeProperties props) {
@@ -112,8 +112,8 @@ public class VesperaSpringdocAutoConfiguration {
 
         /** Lists the {@code group}-mode documents in Swagger UI (when springdoc's UI is present). */
         @Bean
-        @ConditionalOnProperty(prefix = "vespera.bridge.springdoc", name = "mode", havingValue = "group",
-                matchIfMissing = true)
+        @ConditionalOnBoundProperty(name = "springdoc.mode", type = VesperaSpringdocProperties.Mode.class,
+                havingValue = "group", matchIfMissing = true)
         @ConditionalOnClass(name = "org.springdoc.core.properties.SwaggerUiConfigProperties")
         SmartInitializingSingleton vesperaSwaggerUiUrls(
                 VesperaBridgeProperties props,
@@ -133,7 +133,8 @@ public class VesperaSpringdocAutoConfiguration {
         }
 
         @Bean
-        @ConditionalOnProperty(prefix = "vespera.bridge.springdoc", name = "mode", havingValue = "merge")
+        @ConditionalOnBoundProperty(name = "springdoc.mode", type = VesperaSpringdocProperties.Mode.class,
+                havingValue = "merge")
         @ConditionalOnMissingBean(name = "vesperaOpenApiCustomizer")
         OpenApiCustomizer vesperaOpenApiCustomizer(VesperaOpenApiSource source, VesperaBridgeProperties props) {
             return new VesperaOpenApiMerger(source, documentedApps(props), props.proxyPathPatterns(),
