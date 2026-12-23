@@ -8,7 +8,9 @@
 //! The walk over an expression lives in `walker.rs`, the meaning of a name in
 //! the source module in `resolve.rs`, the names the expression declares in
 //! `scope.rs`, the names garde binds around it in `locals.rs`, the names a
-//! format string captures in `format.rs`.
+//! format string captures in `format.rs`. A field-level `custom(..)` rule of
+//! a source that derives `Schema` is not walked at all: it runs in the source
+//! module through a hidden function (`rule_fns.rs`).
 
 use std::cell::RefCell;
 use std::rc::Rc;

@@ -54,6 +54,7 @@ holds only the trybuild compile-failure suite.
 | Change route scanning | `collector.rs` | `collect_metadata_from_files()` (`collect_metadata()` is `#[cfg(test)]`-only) |
 | Modify OpenAPI output | `openapi_generator.rs` | `try_generate_openapi_doc_with_metadata()` (`generate_openapi_doc_with_metadata()` is its `#[cfg(test)]`-only unwrapping twin) |
 | Change #[route] attrs | `args.rs` | `RouteArgs` struct |
+| Change how `schema_type!` carries `#[garde(..)]` rules | `schema_macro/garde_paths/rule_fns.rs`, `schema_impl/rule_fns.rs` | `walk_field` (which rule has a hidden function, its name and signature), `rule_fns` (derive), `mark_rule_fns` / `name_rule_fns` (`schema_type!`); the copy-and-re-root fallback is `schema_macro/garde_paths.rs` + `garde_paths/{walker,resolve,scope,locals,format}.rs` |
 
 ## KEY FUNCTIONS
 
@@ -148,5 +149,31 @@ cargo insta review
   Tests that want the metadata fast path date their files back
   (`trust::test_support::backdate`).
 - Schema storage is process-global via LazyLock<Mutex<>>
+- A field-level `#[garde(custom(..))]` rule of a source that derives `Schema`
+  is run where it was written: the derive emits a hidden
+  `__vespera_garde_<field>_<n>` associated function (`n` counts every `custom`
+  of the field's `#[garde(..)]` attributes) that calls the rule with garde's
+  own argument types (`&Field`, `&&&Context`; under `inner(..)` the type the
+  closure gives its first parameter), and `schema_type!` emits
+  `custom(<Source>::__vespera_garde_<field>_<n>)`. The derive and
+  `schema_type!` decide through ONE walk (`garde_paths/rule_fns.rs`,
+  `walk_field`): never give either its own copy of the rules for "has a
+  function" or of the name. The function carries no `#[allow]` (E0453 under a
+  `forbid`): its name starts with `_` (no `dead_code`) and its visibility is
+  its field's (`pub(crate)` for `pub`), so it names no type more private than
+  itself that the field does not. A stored entry records the functions its
+  derive wrote (`StructMetadata::rule_fns`); a struct read from its file is
+  asked for an unconditional derive of `vespera::Schema`.
+- A rule without a function is copied and re-rooted by the walker
+  (`garde_paths.rs`), an approximation of name resolution with known limits
+  (items a macro generates, traits the source module imports, names the DTO's
+  module defines again, private items): a source without the derive (or with
+  one under `cfg_attr`), a rule that reads what garde binds around it (a
+  sibling field, the `context(.. as name)` binding, `self`), a rule under
+  `inner(..)` that is no closure typing its first parameter, a field with a
+  `garde` under `cfg_attr`, a field the DTO's module cannot read, a relation
+  field, container rules, and the expression arguments of the other rules.
+  `crates/vespera/tests/garde_rule_fn_oracle*.rs` is the differential oracle of
+  the functions, `garde_reroot_oracle*.rs` the walker's.
 - Filesystem I/O happens at compile time (can affect IDE)
 - FILE LINE INDEX IS SHARED ACROSS A PARALLEL FAN-OUT (cycle 2 round 2): the `FileLines` facet (the line index that `storage_module_path` and the module walks read) is `Send + Sync` (`Arc`, not `Rc`) and `file_cache::SharedLines` holds one slot per (path, content allocation) for the life of one `run_parallel` call (`openapi_generator/paths.rs`; the table is dropped with the fan-out). Each worker installs it (`file_cache::install_shared`) and `file_cache::line_index` derives a file's index once for all of them (the others wait on that slot). Before, the thread-local facet cache made every worker derive the index of each route file it touched (about 126 derivations of 20 files on the rich 500-route stress app). A file edit is a new content allocation, hence a new slot; nothing outlives the fan-out. Measured on `gen-stress-app.ps1 -Routes 500 -Rich` (cold miss, 3 interleaved rounds): `openapi component schemas` median 1.22 s -> 0.96 s, `vespera!` total 2.75 s -> 2.48 s. Not shared yet: the other facets (`FnIndex`, `GatedItems`, `AmbiguousHandlers`) are still per thread, and `storage_hash` (about 0.65 s cold) is a separate serial stage. A `file_cache::Shared` table keyed by `storage_module_path` results measured no gain earlier because workers still derived the index before the table was consulted: share the input (the index), not the output.

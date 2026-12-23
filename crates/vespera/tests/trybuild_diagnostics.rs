@@ -70,4 +70,8 @@ fn ui_diagnostics() {
     // that emitted it, on a first walk and on a reused one alike.
     #[cfg(feature = "validation")]
     t.compile_fail("tests/ui/schema_type_garde_rule_error.rs");
+    // With a source that derives `Schema` the rule is not copied: the error is
+    // reported once, in the source file, on the rule itself.
+    #[cfg(feature = "validation")]
+    t.compile_fail("tests/ui/schema_type_garde_rule_fn_error.rs");
 }
