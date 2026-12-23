@@ -89,3 +89,177 @@ fn the_closures_of_a_generic_source(
     }
     assert!(written.contains("\"__vespera_garde_n_0\""), "{written}");
 }
+
+/// xorshift64*: one fixed sequence on every platform (no `rand`, no clock).
+struct Sequence(u64);
+
+impl Sequence {
+    fn next(&mut self) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let value = self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33;
+        usize::try_from(value).unwrap()
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.next() % of.len()]
+    }
+}
+
+/// What a generated closure starts with, its first and its second parameter.
+const OPENINGS: &[&str] = &["", "", "", "move "];
+const VALUES: &[&str] = &[
+    "v",
+    "&v",
+    "mut v",
+    "v: &usize",
+    "v: &Vec<Vec<u8>>",
+    "v: &[u8; { N }]",
+    "v: &dyn Fn(u8) -> u8",
+    "v: <Vec<u8> as IntoIterator>::Item",
+    "v: &Wide<{ return; 1 }>",
+    "v: ty!(return)",
+    "(v, NAME)",
+    "NAME",
+];
+const CONTEXTS: &[&str] = &["_", "_", "c", "_: &()", "c: &Ctx", "NAME", "(): &()", "_: &Self::Context"];
+
+/// The leaves of a generated body: every place the name `NAME` (bound by
+/// garde, or free) can stand in, and what only garde's function gives.
+const LEAVES: &[&str] = &[
+    "check(*v, 1)",
+    "check(*v, 1)",
+    "1",
+    "NAME",
+    "*NAME",
+    "&NAME",
+    "x.NAME",
+    "x.NAME()",
+    "NAME.x",
+    "r#NAME",
+    "path::NAME",
+    "NAME::path",
+    "S { NAME }",
+    "S { NAME: 1 }",
+    "S { x: NAME }",
+    "\"NAME\"",
+    "\"a NAME b\"",
+    "\"aNAMEb\"",
+    "b\"NAME\"",
+    "'x'",
+    "\"\\u{6e}\"",
+    "format!(\"{NAME}\")",
+    "format!(\"{:NAME$}\", 1)",
+    "format!(\"{}\", 1)",
+    "m!(NAME)",
+    "m![x; NAME]",
+    "stringify!(NAME)",
+    "concat!(\"NA\", \"ME\")",
+    "'NAME: loop { break 'NAME }",
+    "|NAME| NAME",
+    "|NAME: u8| 1",
+    "{ let NAME = 1; NAME }",
+    "{ let x = NAME; x }",
+    "{ let NAME = 1; } NAME",
+    "match v { NAME => 1, _ => 2 }",
+    "match v { x if NAME => 1, _ => 2 }",
+    "if let Some(NAME) = v { NAME } else { 0 }",
+    "{ let Some(NAME) = v else { return Ok(()) }; NAME }",
+    "for NAME in 0..3 { NAME; }",
+    "{ fn NAME() {} NAME() }",
+    "{ macro_rules! local { () => { NAME } } local!() }",
+    "return Ok(())",
+    "{ return Ok(()); }",
+    "|w| return w",
+    "async { NAME }",
+    "Self::Context",
+    "<Self>::Context::default()",
+    "<Self as garde::Validate>::Context::default()",
+    "Self::check(v)",
+    "Vec::<u8>::new()",
+    "v as usize",
+    "a < b",
+    "a > b",
+    "become f(\"NAME\")",
+    "become f(m!(\"NAME\"))",
+];
+
+/// A generated expression: a leaf, or two smaller ones in a form that puts
+/// them somewhere else (an operand, an argument, a block, a closure, a
+/// macro's tokens).
+fn generated(sequence: &mut Sequence, depth: usize) -> String {
+    if depth == 0 || sequence.next() % 3 == 0 {
+        return sequence.pick(LEAVES).to_string();
+    }
+    let a = generated(sequence, depth - 1);
+    let b = generated(sequence, depth - 1);
+    match sequence.next() % 14 {
+        0 => format!("{a} + {b}"),
+        1 => format!("{a} || {b}"),
+        2 => format!("({a})"),
+        3 => format!("{{ {a} }}"),
+        4 => format!("f({a}, {b})"),
+        5 => format!("({a}).m({b})"),
+        6 => format!("if {a} {{ {b} }} else {{ {a} }}"),
+        7 => format!("|w| {a}"),
+        8 => format!("m!({a}, {b})"),
+        9 => format!("[{a}, {b}]"),
+        10 => format!("{{ let x = {a}; {b} }}"),
+        11 => format!("{{ {a}; {b} }}"),
+        12 => format!("-> garde::Result {{ {a} }}"),
+        _ => format!("{a}, {b}"),
+    }
+}
+
+/// `the_scan_never_answers_what_the_parse_refuses` over rules no one wrote
+/// by hand: 600 closures generated from a fixed sequence (parameters and
+/// bodies put together from the places a name, a `return` and `Self::Context`
+/// can stand in), each with the name standing for a field, for the context
+/// and for nothing garde binds. Where the scan answers, the parse answers
+/// the same.
+#[test]
+fn the_scan_never_answers_what_the_parse_refuses_for_generated_rules() {
+    let mut sequence = Sequence(0x9E37_79B9_7F4A_7C15);
+    let mut rules = std::collections::BTreeSet::new();
+    for _ in 0..600 {
+        let opening = sequence.pick(OPENINGS);
+        let (value, context) = (sequence.pick(VALUES), sequence.pick(CONTEXTS));
+        let body = generated(&mut sequence, 2);
+        let name = sequence.pick(&["other", "other", "ctx", "n", "free"]);
+        let rule = format!("{opening}|{value}, {context}| {body}");
+        rules.insert(rule.replace("NAME", name));
+    }
+    let bounds = [
+        "struct S { n: usize, other: usize }",
+        "#[garde(context(Ctx as ctx))] struct S { n: usize }",
+    ];
+    let bounds = bounds.map(|text| {
+        let item: syn::ItemStruct = syn::parse_str(text).unwrap();
+        Bound::of(&item.attrs, &item.fields).unwrap()
+    });
+    let ty: syn::Type = syn::parse_quote!(usize);
+    let (mut parsable, mut scanned, mut refused) = (0, 0, 0);
+    for rule in &rules {
+        let args: TokenStream = rule.parse().unwrap();
+        if syn::parse2::<syn::Expr>(args.clone()).is_err() {
+            continue;
+        }
+        parsable += 1;
+        for bound in &bounds {
+            let value = parsed(&args, 0, &ty, bound).map(|value| value.to_string());
+            refused += usize::from(value.is_none());
+            if plain_closure(&args, bound) {
+                scanned += 1;
+                assert_eq!(value.as_deref(), Some("& usize"), "{rule}");
+            }
+        }
+    }
+    // Not vacuous: 599 distinct rules, 519 parse; of their 1038 (rule,
+    // bound) pairs the scan answers 401 and the parse refuses 488.
+    assert!(
+        parsable >= 450 && scanned >= 300 && refused >= 300,
+        "{} rules, {parsable} parse, {scanned} scanned, {refused} refused",
+        rules.len()
+    );
+}
