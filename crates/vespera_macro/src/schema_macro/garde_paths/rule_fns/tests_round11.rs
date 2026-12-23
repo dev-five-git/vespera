@@ -53,24 +53,25 @@ fn a_struct_under_an_attribute_macro_on_its_module(
     ));
 }
 
-/// The value of a closure that takes the DTO's own field.
-pub(super) const FIELD: &str = "& __vespera_field_type";
+/// The marker of a rule whose closure takes the DTO's own field.
+pub(super) const FIELD: &str = "\"__vespera_garde_n_0 &\"";
 
 /// A forwarding DTO of a generic source writes the closure for every rule
-/// whose value type means the same in the DTO: one that names no parameter
-/// of the source (nor `Self`). Round 10 wrote none for a generic source, and
-/// a DTO of `schema_type!(First from hidden::Page<u8>, partial)` was refused
-/// ("garde path `hidden::Page` names an item private to its module") where
-/// the closure used to be copied twice. A field type that names one is the
-/// DTO's own field's (round 12, `tests_round12.rs`); an annotation under
-/// `inner(..)` that names one stays a path.
+/// whose value type means the same in the DTO. Round 10 wrote none for a
+/// generic source, and a DTO of `schema_type!(First from hidden::Page<u8>,
+/// partial)` was refused ("garde path `hidden::Page` names an item private
+/// to its module") where the closure used to be copied twice. Outside
+/// `inner(..)` the value is the DTO's own field, whatever its type names
+/// (round 12 for one that names a parameter, round 13 for every one); under
+/// `inner(..)` it is the annotation, and one that names a parameter of the
+/// source (or `Self`) stays a path.
 #[rstest]
-#[case::no_parameter("<T>", "custom(check)", "usize", Some("& usize"))]
+#[case::no_parameter("<T>", "custom(check)", "usize", Some(FIELD))]
 #[case::annotated_element(
     "<T>",
     "inner(custom(|v: &u8, _: &()| check(v)))",
     "Vec<u8>",
-    Some("& u8")
+    Some("| __vespera_value : & u8 , __vespera_context | { (\"__vespera_garde_n_0\")")
 )]
 #[case::a_type_parameter("<T>", "custom(check)", "Vec<T>", Some(FIELD))]
 #[case::a_raw_type_parameter("<r#type>", "custom(check)", "Vec<r#type>", Some(FIELD))]
@@ -78,7 +79,7 @@ pub(super) const FIELD: &str = "& __vespera_field_type";
 #[case::a_lifetime("<'a>", "custom(check)", "&'a str", Some(FIELD))]
 #[case::a_constant("<const N: usize>", "custom(check)", "[u8; N]", Some(FIELD))]
 #[case::the_type_itself("", "custom(check)", "Option<Box<Self>>", Some(FIELD))]
-#[case::not_generic("", "custom(check)", "Vec<T>", Some("& Vec < T >"))]
+#[case::not_generic("", "custom(check)", "Vec<T>", Some(FIELD))]
 fn the_closures_of_a_generic_source(
     #[case] generics: &str,
     #[case] rule: &str,
@@ -89,13 +90,13 @@ fn the_closures_of_a_generic_source(
     let text =
         format!("#[derive(vespera::Schema)] struct S{generics} {{ #[garde({rule})] pub n: {ty} }}");
     let written = marked_as(&text, Take::Forwarded { wrapped: true });
-    let expected =
-        closure.map(|value| format!("| __vespera_value : {value} , __vespera_context |"));
-    match &expected {
+    match closure {
         Some(expected) => assert!(written.contains(expected), "{written}"),
-        None => assert!(!written.contains("__vespera_value"), "{written}"),
+        None => assert!(
+            written.contains("custom (\"__vespera_garde_n_0\")"),
+            "{written}"
+        ),
     }
-    assert!(written.contains("\"__vespera_garde_n_0\""), "{written}");
 }
 
 /// The closures of a forwarding DTO are written when one asks, once per
@@ -124,7 +125,7 @@ fn closures_are_written_for_a_forwarding_dto_only() {
     assert_eq!(named, mark(Take::Forwarded { wrapped: false }));
     assert_eq!(written(), before, "{named}");
     let closure = mark(Take::Forwarded { wrapped: true });
-    assert!(closure.contains("__vespera_value : & usize"), "{closure}");
+    assert_eq!(closure, "custom (\"__vespera_garde_n_0 &\")");
     assert_eq!(written() - before, 2, "one text per field");
     assert_eq!(closure, mark(Take::Forwarded { wrapped: true }));
     assert_eq!(written() - before, 2, "kept with the marks");

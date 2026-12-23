@@ -360,8 +360,10 @@ pub(super) fn marked_as(text: &str, take: Take) -> String {
 /// names) writes a rule as a closure wherever its derive writes no function
 /// for a path: under an `inner(..)`, where the rule stands in the source or
 /// where `partial` moves it. The closure says the element's type, which is
-/// the field's type at the top level and the source closure's annotation
-/// below.
+/// the source closure's annotation under an `inner(..)` and the DTO's own
+/// field's outside one: that marker asks for the closure (`" &"`), which the
+/// call writes once it knows the field (cycle 2 round 13; the source's text
+/// for the type sent the walker to the module's glob imports).
 #[test]
 fn a_forwarding_dto_writes_closures_under_inner() {
     let text = r#"#[derive(vespera::Schema)] struct S {
@@ -369,7 +371,7 @@ fn a_forwarding_dto_writes_closures_under_inner() {
         pub n: String,
     }"#;
     let name = r#"# [garde (custom ("__vespera_garde_n_0") , length (max = 3) , pattern ("__vespera_garde_n_9"))]"#;
-    let closure = r#"# [garde (custom (| __vespera_value : & String , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) }) , length (max = 3) , pattern ("__vespera_garde_n_9"))]"#;
+    let closure = r#"# [garde (custom ("__vespera_garde_n_0 &") , length (max = 3) , pattern ("__vespera_garde_n_9"))]"#;
     assert_eq!(marked_as(text, Take::Named), name);
     assert_eq!(marked_as(text, Take::Forwarded { wrapped: false }), name);
     assert_eq!(marked_as(text, Take::Forwarded { wrapped: true }), closure);
@@ -384,15 +386,15 @@ fn a_forwarding_dto_writes_closures_under_inner() {
     );
     assert_eq!(
         marked_as(nested, Take::Forwarded { wrapped: false }),
-        r#"# [garde (inner (custom (| __vespera_value : & u8 , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) })) , custom (| __vespera_value : & Vec < u8 > , __vespera_context | { ("__vespera_garde_n_1") (__vespera_value , __vespera_context) }))]"#
+        r#"# [garde (inner (custom (| __vespera_value : & u8 , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) })) , custom ("__vespera_garde_n_1 &"))]"#
     );
 
-    // The field's type as a generic source writes it is not the DTO's: the
-    // closure takes what the call makes of it (round 12; it was no closure).
+    // A generic source's field is the DTO's own field like any other
+    // (round 12; round 11 wrote no closure for it).
     let generic = "#[derive(vespera::Schema)] struct S<T> { #[garde(custom(check))] pub n: T }";
     assert_eq!(
         marked_as(generic, Take::Forwarded { wrapped: true }),
-        r#"# [garde (custom (| __vespera_value : & __vespera_field_type , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) }))]"#
+        r#"# [garde (custom ("__vespera_garde_n_0 &"))]"#
     );
 }
 
@@ -406,11 +408,8 @@ fn the_closure_of_a_forwarding_dto_has_a_function() {
         Take::Forwarded { wrapped: true }
     }));
     let field = source.fields.iter_mut().next().unwrap();
-    name_rule_fns(
-        &mut field.attrs,
-        &syn::parse_quote!(hidden::S),
-        &quote!(Field),
-    );
+    let (hidden, n): (syn::Type, syn::Ident) = (syn::parse_quote!(hidden::S), syn::parse_quote!(n));
+    name_rule_fns(&mut field.attrs, &hidden, &n, &quote!(String));
     let rules = &field.attrs[0].meta.require_list().unwrap().tokens;
     let dto = format!("struct Dto {{ #[garde(inner({rules}))] pub n: Option<String> }}");
     assert!(

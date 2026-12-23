@@ -155,6 +155,13 @@ mod tests {
     )]
     #[case::in_a_module_file("pub mod filed;", "crate::filed::inline", true)]
     #[case::the_file_itself("pub mod filed;", "crate::filed", false)]
+    // A module file the root's text does not declare (a macro declares it)
+    // is read as the file it is, like the lookup that found the struct in it.
+    #[case::in_a_module_file_no_text_declares(
+        "declare! { mod filed; }",
+        "crate::filed::inline",
+        true
+    )]
     #[case::built_in(
         "#[cfg(all())] #[path = \"o\"] #[macro_use] #[allow(dead_code)] #[doc = \"d\"] #[rustfmt::skip] \
          #[cfg_attr(all(), path = \"o\", deprecated)] #[no_implicit_prelude] #[coverage(off)] \
@@ -183,5 +190,59 @@ mod tests {
         bump_epoch();
         let module: Vec<String> = module.split("::").map(String::from).collect();
         assert_eq!(under_attribute_macro(&module), expected);
+    }
+
+    /// Wherever the declaration of a module stands (a module file, a
+    /// `mod.rs`, an inline block, a `#[path]`, and for a child that is a
+    /// file, a directory or inline itself), an attribute macro written on it
+    /// counts, on a `mod x;` as on a block, and one written there later is
+    /// seen by the next expansion: the answer is read off the files' `mod`
+    /// index, an input of whatever asks (cycle 2 round 13: round 12 held
+    /// only an inline block of the crate root against an edit).
+    #[rstest]
+    #[case::in_a_file("a.rs", "pub mod b;", Some("a/b.rs"))]
+    #[case::in_a_directory("a/mod.rs", "pub mod b;", Some("a/b.rs"))]
+    #[case::of_a_directory("a/mod.rs", "pub mod b;", Some("a/b/mod.rs"))]
+    #[case::inline("a.rs", "pub mod b { pub mod deeper {} }", None)]
+    #[case::placed("a.rs", "#[path = \"placed.rs\"] pub mod b;", Some("placed.rs"))]
+    #[case::conditionally("a/mod.rs", "#[cfg(all())] pub mod b;", Some("a/b.rs"))]
+    fn an_attribute_macro_on_a_declaration_is_seen_wherever_it_stands(
+        #[case] parent: &str,
+        #[case] declaration: &str,
+        #[case] child: Option<&str>,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let file = dir.path().join("src").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("lib.rs", "pub mod a;");
+        write(parent, declaration);
+        if let Some(child) = child {
+            write(child, "pub mod deeper {}");
+        }
+        let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        bump_epoch();
+        let modules = ["crate::a::b", "crate::a::b::deeper"];
+        let under = |module: &str| {
+            let module: Vec<String> = module.split("::").map(String::from).collect();
+            under_attribute_macro(&module)
+        };
+        assert_eq!(modules.map(under), [false, false]);
+        write(parent, &format!("#[rewrite] {declaration}"));
+        bump_epoch();
+        assert_eq!(modules.map(under), [true, true]);
+        // The module beside it is not under it.
+        assert!(!under("crate::a"));
+        write(
+            parent,
+            &format!("#[cfg_attr(feature = \"x\", tools::rewrite)] {declaration}"),
+        );
+        bump_epoch();
+        assert_eq!(modules.map(under), [true, true]);
+        write(parent, &format!("#[allow(dead_code)] {declaration}"));
+        bump_epoch();
+        assert_eq!(modules.map(under), [false, false]);
     }
 }
