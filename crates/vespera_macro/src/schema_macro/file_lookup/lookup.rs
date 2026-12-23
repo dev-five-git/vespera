@@ -354,10 +354,10 @@ pub(super) fn find_struct_in_module(
     module_segments: &[&str],
     struct_name: &str,
 ) -> Option<String> {
-    let roots = super::super::crate_layout::crate_layout().map(|layout| layout.roots);
-    let roots = roots.unwrap_or_default();
+    let layout = super::super::crate_layout::crate_layout();
+    let roots: &[PathBuf] = layout.as_ref().map_or(&[], |layout| &layout.roots);
     if !module_segments.is_empty()
-        && crate::schema_macro::module_scope::fast_path_is_plain(src_dir, &roots, module_segments)
+        && crate::schema_macro::module_scope::fast_path_is_plain(src_dir, roots, module_segments)
     {
         for file_path in candidate_file_paths(src_dir, module_segments) {
             // No `exists()` preflight: `get_struct_definition` reads through the
@@ -580,11 +580,7 @@ pub fn collect_rs_files_recursive(dir: &Path, files: &mut Vec<std::path::PathBuf
 /// - a file outside `src_dir` -> `["crate"]`
 #[cfg(test)]
 pub fn file_path_to_module_path(file_path: &Path, src_dir: &Path) -> Vec<String> {
-    CrateLayout {
-        module_dir: src_dir.to_path_buf(),
-        roots: Vec::new(),
-    }
-    .module_path_of(file_path)
+    CrateLayout::new(src_dir.to_path_buf(), Vec::new()).module_path_of(file_path)
 }
 
 /// Find struct definition from a schema path string (e.g., "`crate::models::user::Schema`").

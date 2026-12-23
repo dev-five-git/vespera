@@ -7,11 +7,10 @@
 use syn::punctuated::Punctuated;
 
 /// The attributes that leave the tokens below them as the file shows them:
-/// rustc's own (of a struct and of a `mod`; a built-in name is never a macro
-/// someone imported), and the helper attributes of the derives a source
-/// carries (rustc accepts one above its derive, with a warning). Any other
+/// rustc's own, of a struct and of a `mod` (a built-in name is never a macro
+/// someone imported: rustc refuses the use as ambiguous, E0659). Any other
 /// attribute may be an attribute macro.
-const INERT: [&str; 22] = [
+const BUILT_IN: [&str; 18] = [
     "doc",
     "cfg",
     "derive",
@@ -30,18 +29,27 @@ const INERT: [&str; 22] = [
     "no_implicit_prelude",
     "coverage",
     "debugger_visualizer",
-    "serde",
-    "garde",
-    "schema",
-    "sea_orm",
 ];
+
+/// The helper attributes of the derives a struct with a function carries:
+/// `Schema` declares `schema` and `serde`, and the derive its `#[garde(..)]`
+/// rules are for declares `garde`. rustc accepts one above its derive (the
+/// lint `legacy_derive_helpers`) and refuses an attribute macro used under a
+/// name a derive of the struct declares (E0659), so such a name is inert on
+/// the struct. `sea_orm` is none of them: a struct that does not derive
+/// SeaORM's model has no helper of that name, and `use tools::rewrite as
+/// sea_orm;` above its derive runs the macro (built, cycle 2 round 12; round
+/// 10 trusted the name). A `mod` has no derive at all: any of these names on
+/// a module is an attribute macro, or does not compile.
+const HELPERS: [&str; 3] = ["serde", "garde", "schema"];
 
 /// The tools whose attributes rustc keeps as they are (`#[rustfmt::skip]`).
 const TOOLS: [&str; 4] = ["rustfmt", "clippy", "diagnostic", "rust_analyzer"];
 
-/// Whether `meta` is an attribute no macro expands ([`INERT`], [`TOOLS`]),
-/// or a `cfg_attr` that adds only such attributes.
-pub(in crate::schema_macro) fn inert(meta: &syn::Meta) -> bool {
+/// Whether `meta` is an attribute no macro expands ([`BUILT_IN`], [`TOOLS`],
+/// and [`HELPERS`] when `helpers`), or a `cfg_attr` that adds only such
+/// attributes.
+fn inert_with(meta: &syn::Meta, helpers: bool) -> bool {
     let path = meta.path();
     if path.is_ident("cfg_attr") {
         let metas = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
@@ -49,7 +57,10 @@ pub(in crate::schema_macro) fn inert(meta: &syn::Meta) -> bool {
             .require_list()
             .and_then(|list| list.parse_args_with(metas));
         // The first is the predicate.
-        return added.is_ok_and(|added| added.iter().skip(1).all(inert));
+        let all = |added: Punctuated<syn::Meta, syn::Token![,]>| {
+            added.iter().skip(1).all(|meta| inert_with(meta, helpers))
+        };
+        return added.is_ok_and(all);
     }
     let first = path.segments.first().map(|segment| &segment.ident);
     let named = |names: &[&str]| {
@@ -58,9 +69,22 @@ pub(in crate::schema_macro) fn inert(meta: &syn::Meta) -> bool {
             .any(|name| first.is_some_and(|first| first == name))
     };
     match path.get_ident() {
-        Some(_) => named(&INERT),
+        Some(_) => named(&BUILT_IN) || (helpers && named(&HELPERS)),
         None => path.leading_colon.is_none() && named(&TOOLS),
     }
+}
+
+/// Whether the attribute `meta` of a struct is one no macro expands: rustc's
+/// own, a tool's, a helper of the struct's derives, or a `cfg_attr` of those.
+pub(in crate::schema_macro) fn inert(meta: &syn::Meta) -> bool {
+    inert_with(meta, true)
+}
+
+/// [`inert`] for an attribute of a `mod` item, where no name is a derive's
+/// helper (cycle 2 round 12: round 11 read `#[schema] mod models { .. }` as
+/// the helper it is on a struct, and trusted the text of the structs in it).
+pub(super) fn inert_on_module(meta: &syn::Meta) -> bool {
+    inert_with(meta, false)
 }
 
 /// Whether a `mod` item on the way from the crate root to the module at
@@ -68,13 +92,27 @@ pub(in crate::schema_macro) fn inert(meta: &syn::Meta) -> bool {
 /// macro: the macro receives the whole module, so it may rewrite every item
 /// in it before any derive of the module runs (cycle 2 round 11:
 /// `#[rewrite] mod models { #[derive(Schema)] struct Src { .. } }` with the
-/// DTO expanded first named a function the derive never wrote, E0599). Read
-/// off the scopes of the modules around it, which a lookup of the struct has
-/// built already; a module that is not found declares nothing.
+/// DTO expanded first named a function the derive never wrote, E0599). A
+/// module that is not found declares nothing.
+///
+/// Read off the `mod` index of the files around it (`declared::ModEntry`,
+/// the index the lookup of the module has read to place it). Cycle 2 round
+/// 12: round 11 read the scopes of the modules around it, and the scope of
+/// the crate root is asked for by nothing else: one full parse of the root
+/// file per process, 22 -> 23 parses for 300 DTOs of sources declared first.
 pub(in crate::schema_macro) fn under_attribute_macro(module_path: &[String]) -> bool {
-    (1..module_path.len()).any(|at| {
-        super::module_scope(&module_path[..at])
-            .is_some_and(|scope| scope.macro_mods.contains(&module_path[at]))
+    let rooted = module_path.first().is_some_and(|root| root == "crate");
+    let layout = super::super::crate_layout::crate_layout().filter(|_| rooted);
+    let (Some(layout), Some(segments)) = (layout, super::crate_relative(module_path)) else {
+        return false;
+    };
+    (0..segments.len()).any(|at| {
+        // Every twin of the name the build keeps: the text does not say which one it is.
+        let rewrites = |module: &super::declared::ModEntry| {
+            module.name == segments[at] && !module.compiled_out && module.macro_attr
+        };
+        super::declared::module_mods(&layout, &segments[..at])
+            .is_some_and(|mods| mods.iter().any(rewrites))
     })
 }
 

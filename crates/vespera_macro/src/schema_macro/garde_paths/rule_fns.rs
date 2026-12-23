@@ -43,6 +43,12 @@ const DEFAULT_CONTEXT: &str = "__garde_user_ctx";
 /// derive writes no function for them again.
 const NO_RULE_FNS: &str = "__no_rule_fns";
 
+/// What a closure of [`calling`] says its value is where the type is the
+/// DTO's own field's, which the source's text cannot say (a field type that
+/// names a parameter of a generic source, or `Self`): [`name_rule_fns`]
+/// writes the type the call gave the field in its place.
+const FIELD_TYPE: &str = "__vespera_field_type";
+
 /// `#[schema(__no_rule_fns)]` ([`NO_RULE_FNS`]).
 pub fn no_rule_fns() -> TokenStream {
     let key = syn::Ident::new(NO_RULE_FNS, proc_macro2::Span::call_site());
@@ -683,10 +689,14 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
     // it. A DTO of a generic source is declared for the call's arguments
     // (`Page<User>`), so a type that names one of the source's parameters
     // (`&T`, `&'a str`, `[u8; N]`) or `Self` means another type there, or
-    // none: such a rule stays a path. One that names none of them is the
-    // same type in the DTO (cycle 2 round 11: round 10 left every rule of a
-    // generic source a path, and a DTO of its `partial` DTO was refused
-    // where the closure used to be copied twice).
+    // none. One that names none of them is the same type in the DTO (cycle
+    // 2 round 11: round 10 left every rule of a generic source a path, and
+    // a DTO of its `partial` DTO was refused where the closure used to be
+    // copied twice). One that names one is, outside `inner(..)`, the type
+    // of the DTO's own field, which only the call knows ([`FIELD_TYPE`],
+    // round 12: `custom(check)` on a `Vec<T>` was still refused there);
+    // under `inner(..)` it is an annotation naming `T`, which no DTO could
+    // ever copy (E0425): that rule stays a path.
     let params = item.generics.params.iter().map(|param| match param {
         syn::GenericParam::Type(param) => &param.ident,
         syn::GenericParam::Lifetime(param) => &param.lifetime.ident,
@@ -696,10 +706,14 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
     own.insert("Self".to_string());
     let field = |field: &syn::Field| {
         let (fns, lists) = walk_field(field, &bound, &take, true)?;
-        let closures = fns
-            .iter()
-            .filter(|rule| !names_any(rule.value.clone(), &own))
-            .map(|rule| (rule.name.clone(), rule.value.to_string()));
+        let closures = fns.iter().filter_map(|rule| {
+            let value = match (names_any(rule.value.clone(), &own), rule.nested) {
+                (false, _) => rule.value.to_string(),
+                (true, false) => format!("& {FIELD_TYPE}"),
+                (true, true) => return None,
+            };
+            Some((rule.name.clone(), value))
+        });
         Some(FieldMarks {
             named: lists.iter().map(ToString::to_string).collect(),
             closures: closures.collect(),
@@ -786,16 +800,19 @@ pub fn mark_rule_fns(
 /// the type as the `schema_type!` call writes it: `custom(<Source>::name)`.
 /// A marker is replaced wherever it sits in the arguments of a `custom(..)`,
 /// so whatever a later pass writes around a rule's expression keeps it.
-pub fn name_rule_fns(attrs: &mut [syn::Attribute], source: &syn::Type) {
+/// `field` is the type the DTO gives the field, before `partial` wraps it:
+/// what a closure that could not say its value's type takes ([`FIELD_TYPE`]).
+pub fn name_rule_fns(attrs: &mut [syn::Attribute], source: &syn::Type, field: &dyn ToTokens) {
     /// `tokens` with its markers named; `rule`: inside a `custom(..)`.
-    fn named(tokens: TokenStream, source: &syn::Type, rule: bool) -> TokenStream {
+    fn named(tokens: TokenStream, types: (&syn::Type, &dyn ToTokens), rule: bool) -> TokenStream {
+        let (source, field) = types;
         let mut out: Vec<TokenTree> = Vec::new();
         for tree in tokens {
             match tree {
                 TokenTree::Group(group) => {
                     let custom = group.delimiter() == Delimiter::Parenthesis
                         && matches!(out.last(), Some(TokenTree::Ident(name)) if name == "custom");
-                    let stream = named(group.stream(), source, rule || custom);
+                    let stream = named(group.stream(), types, rule || custom);
                     let mut renamed = Group::new(group.delimiter(), stream);
                     renamed.set_span(group.span());
                     out.push(TokenTree::Group(renamed));
@@ -804,6 +821,9 @@ pub fn name_rule_fns(attrs: &mut [syn::Attribute], source: &syn::Type) {
                     Some(name) => out.extend(quote!(<#source>::#name)),
                     None => out.push(TokenTree::Literal(literal)),
                 },
+                TokenTree::Ident(ident) if rule && ident == FIELD_TYPE => {
+                    out.extend(field.to_token_stream());
+                }
                 tree => out.push(tree),
             }
         }
@@ -811,7 +831,7 @@ pub fn name_rule_fns(attrs: &mut [syn::Attribute], source: &syn::Type) {
     }
     for attr in attrs {
         if let syn::Meta::List(list) = &mut attr.meta {
-            list.tokens = named(std::mem::take(&mut list.tokens), source, false);
+            list.tokens = named(std::mem::take(&mut list.tokens), (source, field), false);
         }
     }
 }
@@ -832,5 +852,7 @@ mod tests;
 mod tests_round10;
 #[cfg(test)]
 mod tests_round11;
+#[cfg(test)]
+mod tests_round12;
 #[cfg(test)]
 mod tests_scan;

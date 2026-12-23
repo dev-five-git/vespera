@@ -1,0 +1,131 @@
+//! [`CrateLayout`] as a shared handle.
+//!
+//! The layout is part of the key of every path-keyed memo of the crate
+//! (module scopes, struct indexes, rule marks, declared modules, call-site
+//! modules), and one `schema_type!` call builds a few dozen of those keys.
+//! As a plain struct each key cloned and hashed its paths (a directory and
+//! the root candidates). Cycle 2 round 12: 900 plain DTOs imported by name,
+//! `schema_type!` 795 -> 674 ms with the handle.
+
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The module directory of the crate root and its root file candidates.
+///
+/// A clone is a count bump, a hash one precomputed word, and two handles of
+/// one layout (every one `crate_layout` hands out in an expansion is a clone
+/// of one) compare by address. Handles made apart compare by their paths.
+#[derive(Debug, Clone)]
+pub struct CrateLayout(Arc<Parts>);
+
+/// What a [`CrateLayout`] holds.
+#[derive(Debug)]
+pub struct Parts {
+    /// Directory the crate root's child modules live in (`src`, `tests`,
+    /// `examples/tool`, ...).
+    pub module_dir: PathBuf,
+    /// Crate root file candidates, most likely first.
+    pub roots: Vec<PathBuf>,
+    /// The hash of the two.
+    hash: u64,
+}
+
+impl CrateLayout {
+    /// The layout of a crate whose root's child modules live in
+    /// `module_dir`, with the root file candidates `roots`.
+    pub fn new(module_dir: PathBuf, roots: Vec<PathBuf>) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (&module_dir, &roots).hash(&mut hasher);
+        let hash = hasher.finish();
+        Self(Arc::new(Parts {
+            module_dir,
+            roots,
+            hash,
+        }))
+    }
+}
+
+impl std::ops::Deref for CrateLayout {
+    type Target = Parts;
+
+    fn deref(&self) -> &Parts {
+        &self.0
+    }
+}
+
+impl PartialEq for CrateLayout {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.hash == other.hash
+                && self.module_dir == other.module_dir
+                && self.roots == other.roots)
+    }
+}
+
+impl Eq for CrateLayout {}
+
+impl Hash for CrateLayout {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use super::*;
+
+    /// A handle is its paths: two made apart from the same paths are one
+    /// key, a clone is the same allocation, and either path tells two
+    /// layouts apart (the order of the roots too: the first is tried first).
+    #[test]
+    fn a_handle_is_its_paths() {
+        let roots = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let make = |dir: &str, names: &[&str]| CrateLayout::new(PathBuf::from(dir), roots(names));
+        let layout = make("src", &["src/lib.rs", "src/main.rs"]);
+        let same = make("src", &["src/lib.rs", "src/main.rs"]);
+        let clone = layout.clone();
+        assert!(Arc::ptr_eq(&layout.0, &clone.0) && !Arc::ptr_eq(&layout.0, &same.0));
+        assert_eq!(layout, clone);
+        assert_eq!(layout, same);
+        assert_eq!(layout.module_dir, Path::new("src"));
+        assert_eq!(layout.roots, roots(&["src/lib.rs", "src/main.rs"]));
+
+        let others = [
+            make("tests", &["src/lib.rs", "src/main.rs"]),
+            make("src", &["src/main.rs", "src/lib.rs"]),
+            make("src", &["src/lib.rs"]),
+            make("src", &[]),
+        ];
+        let mut keyed: HashMap<CrateLayout, usize> = HashMap::new();
+        keyed.insert(layout, 0);
+        assert_eq!(keyed.get(&same), Some(&0), "one key");
+        for (index, other) in others.iter().enumerate() {
+            assert_ne!(*other, same, "{other:?}");
+            assert_eq!(keyed.insert(other.clone(), index + 1), None);
+        }
+        assert_eq!(keyed.len(), 5);
+    }
+
+    /// Two layouts whose paths hash alike are still two layouts: the paths
+    /// decide, the hash only says "no" early.
+    #[test]
+    fn equal_hashes_do_not_make_equal_layouts() {
+        let layout = CrateLayout::new(PathBuf::from("src"), Vec::new());
+        let collided = CrateLayout(Arc::new(Parts {
+            module_dir: PathBuf::from("tests"),
+            roots: Vec::new(),
+            hash: layout.hash,
+        }));
+        assert_ne!(layout, collided);
+        let roots = CrateLayout(Arc::new(Parts {
+            module_dir: PathBuf::from("src"),
+            roots: vec![PathBuf::from("src/lib.rs")],
+            hash: layout.hash,
+        }));
+        assert_ne!(layout, roots);
+    }
+}

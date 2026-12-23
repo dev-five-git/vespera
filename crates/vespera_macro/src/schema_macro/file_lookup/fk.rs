@@ -39,7 +39,7 @@ pub fn find_fk_column_from_target_entity(
     }
 
     let layout = crate::schema_macro::crate_layout::crate_layout()?;
-    let src_dir = layout.module_dir;
+    let src_dir = &layout.module_dir;
 
     // e.g., "crate :: models :: notification :: Schema" -> models::notification
     let module_segments: Vec<&str> = target_schema_path
@@ -50,7 +50,7 @@ pub fn find_fk_column_from_target_entity(
         })
         .collect();
 
-    let model_def = find_struct_in_module(&src_dir, &module_segments, "Model")?;
+    let model_def = find_struct_in_module(src_dir, &module_segments, "Model")?;
     let model = crate::schema_macro::file_cache::parse_struct_cached(&model_def).ok()?;
 
     // Search through fields for the one with matching relation_enum

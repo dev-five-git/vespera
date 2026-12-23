@@ -38,7 +38,7 @@ type Seen = (
 const SEE: fn(&usize) -> syn::Result<Option<Seen>> = |_| {
     Ok(Some((
         call_site_file(),
-        crate_layout().map(|layout| layout.module_dir),
+        crate_layout().map(|layout| layout.module_dir.clone()),
         get_struct_from_schema_path("crate::models::X").map(|found| found.definition.clone()),
     )))
 };

@@ -80,6 +80,7 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/file_cache/fingerprint.rs` | ~190 | `FileFingerprint` (mtime, length, change stamp, is-file; a directory has one fingerprint; `racy(floor)`), its `Parts` for records, `is_file` / `content_hash` (tracked probes) |
 | `schema_macro/file_cache/derived.rs` | ~590 | `derived` (plain data per content version), `derived_cutoff` (early cut-off), `canonicalize_cached` (the answer is a tracked input), fallback forcing (`Forced` also pins the thread's call-site file) |
 | `schema_macro/crate_layout/call_site.rs` | ~100 | `call_site_file` and its pin: captured before proc-macro2's fallback is forced and installed on parallel workers, so `crate::` paths resolve in the invoking target's layout everywhere |
+| `schema_macro/crate_layout/handle.rs` | ~130 | `CrateLayout` itself: an `Arc` handle around its paths with their hash computed once (`CrateLayout::new`, fields through `Deref`). It is in the key of every path-keyed memo, so a clone is a count bump, a hash one word, and the handles `crate_layout` hands out compare by address; handles made apart compare by their paths |
 | `schema_macro/file_cache/tracked.rs` | ~540 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, canonical answers, `PlainDep` (the `Send` form of file / listing / canonical inputs) |
 | `schema_macro/file_cache/shared.rs` | ~150 | `Shared`: tracked values shared across threads (module scopes, declared modules), revalidated by fingerprint on the reading thread |
 | `schema_macro/file_cache/facets.rs` | ~120 | ONE fallback parse per file content builds every facet together: `FileLines` (module_scope), `FnIndex` (cron_impl), `GatedItems` (collector::test_scope) and `AmbiguousHandlers` (route_impl). A parse per facet cost a 500-route crate twenty more parses: never split them again |
@@ -88,8 +89,8 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/file_cache/{lookups,shallow,sweep}.rs` | ~750 / ~120 / ~150 | Struct / FK lookups, body-skipping parse, bounded memory under rust-analyzer |
 | `schema_macro/module_scope.rs` | ~780 | Module tree + `ModuleScope` (imports, locals, globs, visibility, `type` aliases), shared across threads |
 | `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
-| `schema_macro/module_scope/attribute_macros.rs` | ~140 | `inert`: the attributes that cannot be an attribute macro (rustc's own of a struct and of a `mod`, tool attributes, the derive helpers `serde` / `garde` / `schema` / `sea_orm`, a `cfg_attr` of those); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute (`ModuleScope::macro_mods`, read off the scopes around it) |
-| `schema_macro/module_scope/struct_index.rs` | ~390 | `module_struct`: the struct definitions of ONE module as text (of `#[cfg]` twins the first the build keeps), one walk of the module tree per (crate layout, module) while the files it read or looked for are unchanged (`TrackedMemo`, thread-local, swept like the scopes; each worker thread builds its own, nothing is shared). Every struct lookup that goes through the module tree reads it: a source in an inline `mod` or behind `#[path]`, a bare name the call site imports, a re-export, a relation's related model (`file_lookup/lookup.rs`, `same_file_override.rs`). The walk also builds the module's scope from the same items when the thread keeps none (`scope_from` / `keep_scope`: the lookup asks for it next), both entries with the walk's inputs. `module_items` itself is never memoized: its `syn` items die with the expansion |
+| `schema_macro/module_scope/attribute_macros.rs` | ~190 | `inert`: the attributes of a struct that cannot be an attribute macro (rustc's own, tool attributes, the helpers `serde` / `garde` / `schema` of the derives a struct with a function carries, a `cfg_attr` of those); `inert_on_module`: the same for a `mod` item, where no name is a helper (a `mod` has no derive); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute, read off the `mod` index of the files on the way (`declared::ModEntry::macro_attr`, `declared::module_mods`: no file is parsed for it and no scope built) |
+| `schema_macro/module_scope/struct_index.rs` | ~390 | `module_struct`: the struct definitions of ONE module as text (of `#[cfg]` twins the first the build keeps), one walk of the module tree per (crate layout, module) while the files it read or looked for are unchanged (`TrackedMemo`, thread-local, swept like the scopes; each worker thread builds its own, nothing is shared). Every struct lookup that goes through the module tree reads it: a source in an inline `mod` or behind `#[path]`, a bare name the call site imports, a re-export, a relation's related model (`file_lookup/lookup.rs`, `same_file_override.rs`). The walk also builds the module's scope from the same items when the thread keeps none (`scope_from` / `keep_scope`: the lookup asks for it next), both entries with the walk's inputs: `ModuleScope::build` reads nothing but the items (a glob's target is opened when a name is resolved), so that scope equals the one `module_scope` builds, names and inputs (`module_scope/tests_round12.rs` holds them against each other for every place a module can live in; "keeps none" asks the memo, so a stale scope is built again). `module_items` itself is never memoized: its `syn` items die with the expansion |
 | `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
 | `collector/module_tree.rs` | ~570 | The `mod` chain of every route file: the folder's own declarers, and, only when a scanned route file is left unloaded by them, a second walk from the crate root (`crate_layout`) for `#[path]` declarations outside the folder (`crate_rooted`: the call path then starts at the crate root). Keyed by the scanned file list. A `cfg_attr(p, path = "..")` declares both files whatever the build decides about `p` (`module_scope::gated_path_arms`): the one this build does not load is the module under the `#[cfg(..)]` that would load it, never a module no `mod` declares |
 | `collector/module_scope.rs` (`undecided_cfgs`) | ~700 | A `#[cfg]` predicate the build is known to satisfy (`cfg_eval`: an enabled feature) gates nothing: applied to module chains and handlers on BOTH collection paths, so the stored fast path and the walked slow path agree |
@@ -174,7 +175,17 @@ cargo insta review
   may be an attribute macro (`rule_fns/derived.rs`; the list is
   `module_scope/attribute_macros.rs`, `inert`: rustc's own
   attributes, tool attributes, the helper attributes `serde` / `garde` /
-  `schema` / `sea_orm`, a `cfg_attr` of those). Such a macro is expanded
+  `schema`, a `cfg_attr` of those). A helper name is inert only where a
+  derive of the item declares it: rustc refuses an attribute macro used
+  under such a name (E0659), and runs one used under a name no derive of the
+  item declares. `Schema` declares `schema` and `serde`, the derive the
+  `#[garde(..)]` rules are for declares `garde`; `sea_orm` is declared only
+  by SeaORM's own derives, so it is NOT inert (round 12, built:
+  `use tools::rewrite as sea_orm;` above `#[derive(Schema, Validate)]` ran
+  the macro, E0599 in the DTO expanded first), and on a `mod`, which has no
+  derive, none of the four is (`inert_on_module`; round 12:
+  `use tools::rewrite as schema; #[schema] mod models { .. }` was the same
+  E0599). Such a macro is expanded
   before the derive and may rewrite the rules, so the text does not show what
   the derive will write (cycle 2 round 10: `#[rewrite] #[derive(Schema)]`
   with the DTO expanded first named a function the derive never wrote, E0599,
@@ -185,11 +196,20 @@ cargo insta review
   macro is above the second one only). The same holds for a macro on a `mod`
   AROUND the struct, at any depth, which receives the whole module (round
   11: `#[rewrite] mod models { .. }` was the same E0599): no `mod` on the way
-  from the crate root may carry an attribute that is not `inert`
-  (`under_attribute_macro`). A struct in a function body is never read from
-  its file (only its stored entry is found), so a macro on the function
-  needs no check. A NEW ATTRIBUTE THAT IS NO
-  MACRO GOES INTO `INERT`, NEVER THE OTHER WAY ROUND.
+  from the crate root may carry an attribute that is not `inert_on_module`
+  (`under_attribute_macro`, by name: a `mod x;` declaration under a macro
+  counts like an inline one, which stable rustc accepts too). It is read off
+  the `mod` index of the files on the way (`declared::module_mods`), NEVER
+  off their scopes: nothing else asks for the scope of the crate root, so
+  round 11's version cost one full parse of the root file per process
+  (round 12: 23 -> 22 parses for 300 DTOs of sources declared first). A
+  struct in a function body or in a `const _: () = { .. }` block is never
+  read from its file (only its stored entry is found; built: "struct not
+  found" for the DTO expanded first, as before the functions), so a macro on
+  the function or the constant needs no check, and an inner attribute macro
+  (`#![rewrite]` in a module or at the crate root) is unstable (E0658). A
+  NEW ATTRIBUTE THAT IS NO MACRO GOES INTO `BUILT_IN`, NEVER THE OTHER WAY
+  ROUND.
 - EACH HIDDEN FUNCTION IS PASTED THROUGH A `macro_rules!` MACRO (cycle 2
   round 10, `schema_impl/rule_fns.rs`, `emit`): `const _: () = {
   macro_rules! __vespera_rule_fn { ($($tokens:tt)*) => { $($tokens)* }; }
@@ -268,14 +288,27 @@ cargo insta review
   (<Source>::function)(value, context)))` (cycle 2 round 10: round 9 left
   the path there, the first DTO's derive wrote nothing for it, and the second
   DTO was refused again). The closure says the value's type as the source
-  writes it, so a rule whose value type names a parameter of a generic
-  source (`&T`, `&'a str`, `[u8; N]`) or `Self` stays a path: the DTO is
-  declared for the call's arguments, where that type means something else.
-  Every other rule of a generic source gets its closure (round 11: round 10
-  wrote none for a generic source, and a DTO of
-  `schema_type!(First from hidden::Page<u8>, partial)` was refused where the
-  closure used to be copied twice). The closure texts are made when a
-  forwarding DTO asks (`FieldMarks::calling`), not for every marked source.
+  writes it when that type names no parameter of a generic source (`&T`,
+  `&'a str`, `[u8; N]`, read off the tokens at any depth) nor `Self`: the
+  DTO is declared for the call's arguments, where such a type means
+  something else (round 11: round 10 wrote no closure for a generic source,
+  and a DTO of `schema_type!(First from hidden::Page<u8>, partial)` was
+  refused where the closure used to be copied twice). A rule outside
+  `inner(..)` whose FIELD type names one takes the DTO's own field instead:
+  the closure says `&__vespera_field_type`, and `name_rule_fns` writes the
+  type the call gave the field (before `partial` wraps it) in its place,
+  after the walker rooted the rule's own names at the source (round 12:
+  round 11 left that rule a path, so `#[garde(custom(check))] items: Vec<T>`
+  under `partial` was still refused in a DTO of the DTO, where the rule used
+  to be copied twice). Only an annotation under `inner(..)` that names a
+  parameter stays a path (`|v: &T, _|` never compiled in a DTO, E0425). The
+  closure texts are made when a forwarding DTO asks (`FieldMarks::calling`),
+  not for every marked source.
+  A FIELD `partial` WRAPS WHOSE RULES STAY OUTSIDE `inner(..)` (`dive` /
+  `skip`, `garde_meta_pins_rules`) NAMES NO FUNCTION (`RuleFnNaming::of`,
+  `Take::No`; round 12): garde hands such a rule the `Option`, the function
+  takes the source's field, so `#[garde(dive, custom(|_, _| Ok(())))]` under
+  `partial` was E0308 since the functions exist. The rule is copied.
   Not covered: a first DTO
   with `ignore` (no derive, no function; no DTO can be made of one anyway:
   "struct not found").
@@ -299,9 +332,15 @@ cargo insta review
   content, never per call. What a `schema_type!` call still pays
   on a warm cache is key construction, not a parse (900 plain DTOs: 0.69 ms
   per call, of which `call_site_module` 14 calls / 0.16 ms, `crate_layout` 30
-  calls / 0.06 ms, `module_path_of` 0.03 ms): path hashing of the
-  `CrateLayout` in every memo key. The struct lookup's own `layout_for`
-  (0.05 ms per call) is gone (round 11: it reads `crate_layout`). A slot in
+  calls / 0.06 ms, `module_path_of` 0.03 ms). The struct lookup's own
+  `layout_for` (0.05 ms per call) is gone (round 11: it reads
+  `crate_layout`, the same computation for the same call site and the one
+  every later step of the lookup reads anyway), and the paths of the
+  `CrateLayout` are no longer cloned and hashed into every memo key (round
+  12, `crate_layout/handle.rs`: 900 plain DTOs imported by name,
+  `schema_type!` 795 -> 674 ms, 0.88 -> 0.75 ms per call on the same
+  machine). KEEP `CrateLayout` A HANDLE: a key that holds its paths again
+  pays for them on every lookup. A slot in
   front of `call_site_module` must replay the inputs its memo replays into
   the enclosing tracked computation: do not cache its answer by epoch alone.
 - Filesystem I/O happens at compile time (can affect IDE)

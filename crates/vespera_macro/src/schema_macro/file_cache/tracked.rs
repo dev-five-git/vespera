@@ -214,6 +214,21 @@ impl Deps {
     }
 }
 
+#[cfg(test)]
+impl Deps {
+    /// The inputs as text, one per entry (its kind and identity as
+    /// [`Dep::key`] has them, its path, and whether a file was found): what
+    /// two computations of one thread read can be compared.
+    pub fn describe(&self) -> Vec<String> {
+        let line = |dep: &Dep| {
+            let (kind, path, id, _) = dep.key();
+            let found = !matches!(dep, Dep::File(_, None, _));
+            format!("{kind} {id} {} {found}", path.display())
+        };
+        self.0.iter().map(line).collect()
+    }
+}
+
 /// One input of a tracked computation as plain data (see [`Deps::plain`]).
 #[derive(Clone, PartialEq, Eq)]
 pub enum PlainDep {
@@ -457,6 +472,12 @@ impl<K: std::hash::Hash + Eq, T: Clone> TrackedMemo<K, T> {
     /// How many entries are held.
     pub fn count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The inputs the entry of `key` was computed from ([`Deps::describe`]).
+    #[cfg(test)]
+    pub fn inputs_of(&self, key: &K) -> Option<Vec<String>> {
+        self.entries.get(key).map(|entry| entry.deps.describe())
     }
 
     /// The values held, as computed (unvalidated): what the memo keeps alive.

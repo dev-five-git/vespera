@@ -154,16 +154,42 @@ impl<'a> RuleFnNaming<'a> {
         if !names_rule_fn(field, self.source_module, self.call_site) {
             return Take::No;
         }
+        let (all, set) = &self.partial;
+        // Without `partial` no field is wrapped (and no name is read).
+        let wrapped = (*all || !set.is_empty()) && {
+            let name = field.ident.as_ref().map(ToString::to_string);
+            let name = strip_raw_prefix_owned(name.unwrap_or_default());
+            // A field this names is no relation, and a removed one has no rule read.
+            should_wrap_in_option(&name, *all, set, is_option_type(&field.ty), false)
+        };
+        // A wrapped field whose rules stay where they are (`dive` / `skip`,
+        // `garde_meta_pins_rules`) hands them the `Option`, which no function
+        // written for the source's field takes: the rule is copied, and
+        // checked against the DTO's field as it was before the functions
+        // (cycle 2 round 12: `#[garde(dive, custom(|_, _| Ok(())))]` under
+        // `partial` was E0308).
+        if wrapped && pins_rules(field) {
+            return Take::No;
+        }
         if !self.forwards {
             return Take::Named;
         }
-        let name = field.ident.as_ref().map(ToString::to_string);
-        let name = strip_raw_prefix_owned(name.unwrap_or_default());
-        let (all, set) = &self.partial;
-        // A field this names is no relation, and a removed one has no rule read.
-        let wrapped = should_wrap_in_option(&name, *all, set, is_option_type(&field.ty), false);
         Take::Forwarded { wrapped }
     }
+}
+
+/// Whether a `#[garde(..)]` of `field` names `skip` or `dive` among its
+/// rules: read off the tokens (no rule is parsed), so it says yes wherever
+/// `garde_meta_pins_rules` does.
+fn pins_rules(field: &syn::Field) -> bool {
+    let garde = field
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("garde"));
+    let lists = garde.filter_map(|attr| attr.meta.require_list().ok());
+    lists.flat_map(|list| list.tokens.clone()).any(|tree| {
+        matches!(tree, proc_macro2::TokenTree::Ident(name) if name == "skip" || name == "dive")
+    })
 }
 
 #[cfg(test)]
@@ -240,6 +266,38 @@ mod tests {
         ", partial",
         "pub n: Option<u8>",
         Take::Forwarded { wrapped: false }
+    )]
+    // `dive` / `skip` keep the rules of a wrapped field where they are: garde
+    // hands them the `Option`, which the source's function does not take.
+    #[case::pinned_by_dive(
+        "crate::open",
+        ", partial",
+        "#[garde(dive, custom(check))] pub n: u8",
+        Take::No
+    )]
+    #[case::pinned_by_skip_forwarding(
+        "crate::open::hidden",
+        ", partial",
+        "#[garde(custom(check))] #[garde(skip)] pub n: u8",
+        Take::No
+    )]
+    #[case::pinned_not_wrapped(
+        "crate::open",
+        "",
+        "#[garde(dive, custom(check))] pub n: u8",
+        Take::Named
+    )]
+    #[case::pinned_already_optional(
+        "crate::open::hidden",
+        ", partial",
+        "#[garde(dive, custom(check))] pub n: Option<u8>",
+        Take::Forwarded { wrapped: false }
+    )]
+    #[case::a_rule_that_names_dive(
+        "crate::open",
+        ", partial",
+        "#[garde(custom(dive), length(min = skip))] #[serde(skip)] #[garde] pub n: u8",
+        Take::Named
     )]
     // Stored nowhere: no DTO reads it.
     #[case::no_derive("crate::open::hidden", ", partial, ignore", "pub n: u8", Take::Named)]

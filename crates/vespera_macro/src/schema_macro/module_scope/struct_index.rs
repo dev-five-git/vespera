@@ -45,6 +45,13 @@ pub fn index_builds() -> usize {
     BUILDS.with(std::cell::Cell::get)
 }
 
+/// The inputs the index of `module_path` (as asked) was computed from.
+#[cfg(test)]
+pub fn index_inputs(module_path: &[String]) -> Option<Vec<String>> {
+    let key = (crate_layout(), module_path.to_vec());
+    INDEXES.with(|memo| memo.borrow().inputs_of(&key))
+}
+
 /// Token-string definition of the top-level struct `name` in `items` (one
 /// the compiler drops by `#[cfg]` is skipped; of twins the first wins).
 #[cfg(test)]

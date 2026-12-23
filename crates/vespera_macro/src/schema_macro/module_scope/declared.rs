@@ -66,13 +66,15 @@ thread_local! {
 /// One `mod` item of a module, as [`super::descend`] reads it: its name
 /// (unraw), whether the compiler drops it by `#[cfg]`, its `#[path]` (a
 /// literal, or a statically true `cfg_attr` arm), whether a `cfg_attr` path
-/// is undecided, and an inline block's own `mod`s.
+/// is undecided, an inline block's own `mod`s, and whether one of its
+/// attributes may be an attribute macro (`attribute_macros.rs`).
 pub(super) struct ModEntry {
     pub(super) name: String,
-    compiled_out: bool,
+    pub(super) compiled_out: bool,
     pub(super) path: Option<String>,
     pub(super) undecided: bool,
     pub(super) inline: Option<Arc<[Self]>>,
+    pub(super) macro_attr: bool,
 }
 
 /// The `mod` items of `items`, kept in a file's cached index
@@ -89,10 +91,44 @@ pub(super) fn mod_entries(items: &[syn::Item]) -> Arc<[ModEntry]> {
                 path: super::path_attr(&module.attrs),
                 undecided: super::path_undecided(&module.attrs),
                 inline: module.content.as_ref().map(|(_, items)| mod_entries(items)),
+                macro_attr: !module
+                    .attrs
+                    .iter()
+                    .all(|attr| super::inert_on_module(&attr.meta)),
             }),
             _ => None,
         })
         .collect()
+}
+
+/// The `mod` items of the module at `segments` below the crate root, found
+/// as [`super::module_items`] finds a module's items (its own file first,
+/// then the tree from the root) but read off the files' indexes: no file is
+/// parsed for it that a lookup of the module has not indexed already.
+pub(super) fn module_mods(layout: &CrateLayout, segments: &[String]) -> Option<Arc<[ModEntry]>> {
+    let descend_all = |cursor: ModCursor, segments: &[String]| {
+        let mut segments = segments.iter();
+        segments.try_fold(cursor, |cursor, segment| descend_index(cursor, segment))
+    };
+    let src = &layout.module_dir;
+    for split in (1..=segments.len()).rev() {
+        if !super::fast_path_is_plain(src, &layout.roots, &segments[..split]) {
+            continue;
+        }
+        let joined = segments[..split].join("/");
+        let file = open_index(&src.join(format!("{joined}.rs")), false)
+            .or_else(|| open_index(&src.join(&joined).join("mod.rs"), true));
+        if let Some(cursor) = file {
+            if let Some(found) = descend_all(cursor, &segments[split..]) {
+                return Some(found.mods);
+            }
+            break;
+        }
+    }
+    let mut roots = layout.roots.iter();
+    roots
+        .find_map(|root| descend_all(open_index(root, true)?, segments))
+        .map(|cursor| cursor.mods)
 }
 
 /// [`super::Cursor`] over a file's [`ModEntry`] index.
