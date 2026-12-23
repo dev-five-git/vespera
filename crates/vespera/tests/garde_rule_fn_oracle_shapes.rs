@@ -511,3 +511,38 @@ mod s15 {
         super::agree::<models::S15, routes::Dto>();
     }
 }
+
+// s16: a DTO of a DTO whose source the second module cannot name (a struct
+// of a module private to the first DTO's). The first DTO names the source's
+// function; the second cannot copy that path (`hidden` is private to
+// `first`), so the first DTO keeps functions of its own, which call the
+// source's, and the second names those. Before the functions existed the
+// second DTO copied the copied closure.
+mod s16 {
+    pub mod first {
+        mod hidden {
+            const MAX: usize = 5;
+            #[derive(
+                serde::Serialize, serde::Deserialize, Clone, vespera::Schema, garde::Validate,
+            )]
+            pub struct S16 {
+                #[garde(custom(|v: &usize, _: &()| if *v < MAX { Ok(()) } else { Err(crate::error()) }))]
+                pub n: usize,
+            }
+        }
+        vespera::schema_type!(S16First from hidden::S16);
+        #[test]
+        fn agrees() {
+            crate::agree::<hidden::S16, S16First>();
+        }
+    }
+    pub mod second {
+        vespera::schema_type!(S16Second from crate::s16::first::S16First);
+        vespera::schema_type!(S16Third from S16Second, ignore);
+    }
+    #[test]
+    fn agrees() {
+        super::agree::<first::S16First, second::S16Second>();
+        super::agree::<first::S16First, second::S16Third>();
+    }
+}

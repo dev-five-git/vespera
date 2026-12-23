@@ -118,3 +118,32 @@ fn a_relation_field_keeps_its_rule() {
     );
     assert!(dto.contains("custom(loaded)"), "{dto}");
 }
+
+/// A DTO of a DTO must name the first DTO's source to call its functions.
+/// Where the crate root cannot name that source (a private module on its
+/// path), the first DTO is not told `__no_rule_fns`: its derive writes
+/// functions that call the source's, and the second DTO names those.
+#[test]
+fn a_source_the_crate_root_cannot_name_leaves_the_dto_its_functions() {
+    let source =
+        "#[derive(vespera::Schema)] pub struct Hid { #[garde(custom(check))] pub n: usize }";
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod first; pub mod open;").unwrap();
+    std::fs::write(src.join("first.rs"), format!("mod hidden {{ {source} }}")).unwrap();
+    std::fs::write(src.join("open.rs"), source).unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let _call_site = set_test_call_site_module("crate::first");
+    for (dsl, opted_out) in [
+        ("Kept from crate::first::hidden::Hid", false),
+        ("Told from crate::open::Hid", true),
+    ] {
+        let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
+        let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+        let dto = tokens.to_string();
+        assert!(dto.contains(":: __vespera_garde_n_0"), "{dto}");
+        assert_eq!(dto.contains("__no_rule_fns"), opted_out, "{dto}");
+    }
+}

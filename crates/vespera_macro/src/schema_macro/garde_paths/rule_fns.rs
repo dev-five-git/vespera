@@ -108,8 +108,28 @@ impl Bound {
     }
 
     fn binds(&self, ident: &syn::Ident) -> bool {
-        let name = ident.unraw().to_string();
-        name.starts_with("__garde") || self.names.contains(&name)
+        self.binds_name(&ident.unraw().to_string())
+    }
+
+    fn binds_name(&self, name: &str) -> bool {
+        name.starts_with("__garde") || self.names.contains(name)
+    }
+
+    /// The names garde binds that `text` holds as whole words: what a macro
+    /// can turn the contents of a string into (`"{name}"`, `"{:width$}"`).
+    /// A name inside a longer word (`id` in `"invalid"`) is none.
+    fn words<'t>(&self, text: &'t str) -> impl Iterator<Item = &'t str> {
+        let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        words.filter(|word| self.binds_name(word))
+    }
+}
+
+/// What a macro reads of `literal`: the value of a string (`"\u{6e}"` is
+/// `n`), the text of any other literal.
+fn literal_text(literal: Literal) -> String {
+    match syn::Lit::new(literal) {
+        syn::Lit::Str(text) => text.value(),
+        other => other.to_token_stream().to_string(),
     }
 }
 
@@ -132,13 +152,70 @@ fn conditional_garde(attr: &syn::Attribute) -> bool {
     attr.path().is_ident("cfg_attr") && mentions(attr, "garde")
 }
 
+/// Whether `attr` is a `#[garde(..)]` whose list names a `custom` rule: at
+/// its top level or in the list of an `inner(..)` / `if(..)`, the places a
+/// rule stands in. A rule's own arguments are not looked into (each group
+/// read is a round trip to the compiler, and a closure is made of them).
+fn custom_garde(attr: &syn::Attribute) -> bool {
+    fn any(tokens: TokenStream) -> bool {
+        let mut list = false;
+        tokens.into_iter().any(|tree| match tree {
+            TokenTree::Ident(ident) => {
+                list = ident == "inner" || ident == "if";
+                ident == "custom"
+            }
+            // The parser reads through a group without delimiters.
+            TokenTree::Group(group) => {
+                let transparent = group.delimiter() == Delimiter::None;
+                (std::mem::take(&mut list) || transparent) && any(group.stream())
+            }
+            _ => false,
+        })
+    }
+    attr.path().is_ident("garde")
+        && matches!(&attr.meta, syn::Meta::List(list) if any(list.tokens.clone()))
+}
+
 /// Whether a field of `fields` may carry a `custom(..)` garde rule (in a
 /// `#[garde(..)]`, or in one a `cfg_attr` adds): the cheap question every
 /// derive and every `schema_type!` asks before anything is parsed.
 pub fn has_custom_rule(fields: &syn::Fields) -> bool {
-    let garde = |attr: &syn::Attribute| attr.path().is_ident("garde") || conditional_garde(attr);
+    let conditional = |attr: &syn::Attribute| conditional_garde(attr) && mentions(attr, "custom");
     let mut attrs = fields.iter().flat_map(|field| &field.attrs);
-    attrs.any(|attr| garde(attr) && mentions(attr, "custom"))
+    attrs.any(|attr| custom_garde(attr) || conditional(attr))
+}
+
+/// The rules of the list `tokens`, `None` when it is not a rule list. A list
+/// of `name` and `name(..)` rules (nearly every one) is read off its token
+/// trees, which touches nothing below it; any other is parsed, a
+/// `name = expr` rule among them.
+fn list_rules(tokens: TokenStream) -> Option<Vec<Rule>> {
+    fn plain(tokens: TokenStream) -> Option<Vec<Rule>> {
+        let mut rules = Vec::new();
+        let mut trees = tokens.into_iter().peekable();
+        while let Some(tree) = trees.next() {
+            let TokenTree::Ident(name) = tree else {
+                return None;
+            };
+            let args = trees.next_if(
+                |next| matches!(next, TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis),
+            );
+            rules.push(match args {
+                Some(TokenTree::Group(args)) => Rule::List(name, args.stream()),
+                _ => Rule::Bare(name),
+            });
+            match trees.next() {
+                None => break,
+                Some(TokenTree::Punct(comma)) if comma.as_char() == ',' => {}
+                Some(_) => return None,
+            }
+        }
+        Some(rules)
+    }
+    plain(tokens.clone()).or_else(|| {
+        let rules = syn::parse::Parser::parse2(Rules::parse_terminated, tokens).ok()?;
+        Some(rules.into_iter().collect())
+    })
 }
 
 /// The walk over the rules of one field.
@@ -148,6 +225,9 @@ struct FieldWalk<'a> {
     bound: &'a Bound,
     /// Whether the function `name` stands for its rule.
     take: &'a dyn Fn(&str) -> bool,
+    /// Whether the marked rule lists are wanted (`schema_type!`); the derive
+    /// reads only the functions.
+    marks: bool,
     /// The `custom(..)` rules seen so far.
     ordinal: usize,
     taken: Vec<RuleFn>,
@@ -157,10 +237,22 @@ struct FieldWalk<'a> {
 
 impl FieldWalk<'_> {
     /// `rules` with the expression of every taken `custom(..)` replaced by
-    /// its function's name as a string literal; `depth` counts the
-    /// `inner(..)` lists around them.
-    fn rules(&mut self, rules: Rules, depth: usize) -> TokenStream {
-        let rules = rules.into_iter().map(|rule| match rule {
+    /// its function's name as a string literal (nothing unless `marks`);
+    /// `depth` counts the `inner(..)` lists around them.
+    fn rules(&mut self, rules: Vec<Rule>, depth: usize) -> TokenStream {
+        let mut marked: Vec<Rule> = Vec::new();
+        for rule in rules {
+            let rule = self.rule(rule, depth);
+            if self.marks {
+                marked.push(rule);
+            }
+        }
+        quote!(#(#marked),*)
+    }
+
+    /// [`Self::rules`] for one rule.
+    fn rule(&mut self, rule: Rule, depth: usize) -> Rule {
+        match rule {
             Rule::List(name, args) if name == "custom" => {
                 let fn_name = rule_fn_name(self.ident, self.ordinal);
                 self.ordinal += 1;
@@ -186,8 +278,7 @@ impl FieldWalk<'_> {
             // `inner(..)` hands its rules the elements, `if(cond = .., ..)`
             // the same value.
             Rule::List(name, args) if name == "inner" || name == "if" => {
-                let parser = Rules::parse_terminated;
-                let Ok(nested) = syn::parse::Parser::parse2(parser, args.clone()) else {
+                let Some(nested) = list_rules(args.clone()) else {
                     self.failed = true;
                     return Rule::List(name, args);
                 };
@@ -195,37 +286,39 @@ impl FieldWalk<'_> {
                 Rule::List(name, nested)
             }
             rule => rule,
-        });
-        let rules: Vec<Rule> = rules.collect();
-        quote!(#(#rules),*)
+        }
     }
 }
 
-/// The hidden functions of one field, and the rule list of each of its
-/// `#[garde(..)]` attributes with the rules they stand for marked. `None`
-/// when the field has no function: no `#[garde(..)]`, one under a `cfg_attr`
-/// (the numbering then depends on the build), or a list that does not parse.
+/// The hidden functions of one field, and (when `marks`, else empty) the
+/// rule list of each of its `#[garde(..)]` attributes with the rules they
+/// stand for marked. `None` when the field has no function: no `custom` in
+/// a `#[garde(..)]` (asked of the tokens, before any list is parsed), a
+/// `garde` under a `cfg_attr` (the numbering then depends on the build), or
+/// a list that does not parse.
 fn walk_field(
     field: &syn::Field,
     bound: &Bound,
     take: &dyn Fn(&str) -> bool,
+    marks: bool,
 ) -> Option<(Vec<RuleFn>, Vec<TokenStream>)> {
     let ident = field.ident.as_ref()?;
-    if field.attrs.iter().any(conditional_garde) {
+    if !field.attrs.iter().any(custom_garde) || field.attrs.iter().any(conditional_garde) {
         return None;
     }
     let garde = field
         .attrs
         .iter()
         .filter(|attr| attr.path().is_ident("garde"));
-    let lists: Vec<Rules> = garde
-        .map(|attr| meta_rules(&attr.meta))
+    let lists: Vec<Vec<Rule>> = garde
+        .map(|attr| list_rules(attr.meta.require_list().ok()?.tokens.clone()))
         .collect::<Option<_>>()?;
     let mut walk = FieldWalk {
         field,
         ident,
         bound,
         take,
+        marks,
         ordinal: 0,
         taken: Vec::new(),
         failed: false,
@@ -251,6 +344,19 @@ fn signature(
     field: &syn::Field,
     bound: &Bound,
 ) -> Option<(TokenStream, TokenStream)> {
+    let (ty, context) = (&field.ty, &bound.context);
+    let value = if depth == 0 && plain_closure(args, bound) {
+        quote!(&#ty)
+    } else {
+        parsed(args, depth, ty, bound)?
+    };
+    Some((value, quote!(& & & #context)))
+}
+
+/// [`signature`]'s answer for the value, by parsing the rule: `&ty` at the
+/// top level, the closure's annotation under `inner(..)`, `None` when no
+/// function can stand for the rule.
+fn parsed(args: &TokenStream, depth: usize, ty: &syn::Type, bound: &Bound) -> Option<TokenStream> {
     let expr: syn::Expr = syn::parse2(args.clone()).ok()?;
     let mut rule = &expr;
     while let syn::Expr::Paren(syn::ExprParen { expr, .. })
@@ -269,15 +375,118 @@ fn signature(
         bound,
         shadows: Vec::new(),
         binding: false,
+        closures: 0,
         found: false,
     };
     captures.visit_expr(rule);
     if captures.found {
         return None;
     }
-    let (ty, context) = (&field.ty, &bound.context);
-    let value = if depth == 0 { quote!(&#ty) } else { element? };
-    Some((value, quote!(& & & #context)))
+    if depth == 0 {
+        Some(quote!(&#ty))
+    } else {
+        element
+    }
+}
+
+/// Whether `args` is, token for token, a closure of two parameters in which
+/// no identifier is a name garde binds (nor `Context`, see
+/// [`Captures::visit_path`]) and no macro could read one out of a literal:
+/// what [`signature`] answers at the top level without parsing the rule (the
+/// parse of a closure's body is most of what the derive spends on a rule,
+/// and nearly every rule is such a closure). `false` sends the rule to the
+/// parse, which decides as before. A `return` in the closure returns from
+/// the closure.
+///
+/// The body is trusted to be an expression: garde's derive parses every
+/// rule and refuses one that is not.
+fn plain_closure(args: &TokenStream, bound: &Bound) -> bool {
+    let mut scan = Quiet {
+        bound,
+        bang: false,
+        literal: false,
+    };
+    let mut tokens = args.clone().into_iter();
+    let mut first = tokens.next();
+    if matches!(&first, Some(TokenTree::Ident(word)) if word == "move") {
+        first = tokens.next();
+    }
+    if !matches!(&first, Some(TokenTree::Punct(open)) if open.as_char() == '|') {
+        return false;
+    }
+    // The parameters, up to the closing `|`: commas outside `<..>` (a `->`
+    // closes nothing) separate them.
+    let (mut params, mut pending, mut angles, mut dash) = (0usize, false, 0usize, false);
+    let mut closed = false;
+    for tree in tokens.by_ref() {
+        if let TokenTree::Punct(punct) = &tree {
+            match punct.as_char() {
+                '|' if angles == 0 => {
+                    closed = true;
+                    break;
+                }
+                ',' if angles == 0 => {
+                    params += usize::from(pending);
+                    (pending, dash) = (false, false);
+                    continue;
+                }
+                '<' => angles += 1,
+                '>' if !dash && angles == 0 => return false,
+                '>' if !dash => angles -= 1,
+                _ => {}
+            }
+        }
+        dash = matches!(&tree, TokenTree::Punct(punct) if punct.as_char() == '-');
+        pending = true;
+        if !scan.quiet(&tree) {
+            return false;
+        }
+    }
+    if !closed || params + usize::from(pending) != 2 {
+        return false;
+    }
+    // The body: a `,` or `;` outside every group ends an expression (or
+    // sits in a turbofish): for the parse to say.
+    let mut body = false;
+    for tree in tokens {
+        body = true;
+        let ends = matches!(&tree, TokenTree::Punct(punct) if matches!(punct.as_char(), ',' | ';'));
+        if ends || !scan.quiet(&tree) {
+            return false;
+        }
+    }
+    body && !(scan.bang && scan.literal)
+}
+
+/// The scan of [`plain_closure`] over the tokens of a rule.
+struct Quiet<'a> {
+    bound: &'a Bound,
+    /// A `!` was seen: the rule may invoke a macro.
+    bang: bool,
+    /// A literal holds a name garde binds, or an escape that may spell one.
+    literal: bool,
+}
+
+impl Quiet<'_> {
+    /// Whether `tree` holds no identifier that sends the rule to the parse.
+    fn quiet(&mut self, tree: &TokenTree) -> bool {
+        match tree {
+            TokenTree::Ident(ident) => {
+                let name = ident.unraw().to_string();
+                name != "Context" && !self.bound.binds_name(&name)
+            }
+            TokenTree::Group(group) => group.stream().into_iter().all(|tree| self.quiet(&tree)),
+            TokenTree::Literal(literal) => {
+                let text = literal.to_string();
+                self.literal |= text.contains('\\') || self.bound.words(&text).next().is_some();
+                true
+            }
+            TokenTree::Punct(punct) => {
+                self.bang |= punct.as_char() == '!';
+                true
+            }
+        }
+    }
 }
 
 /// The type a closure parameter is annotated with, when a function parameter
@@ -307,13 +516,17 @@ fn annotation(param: &syn::Pat) -> Option<TokenStream> {
 /// refuted (a `match` arm, `if let`, `let .. else`) is not read as a
 /// binding, since there the name may be a constant of the module instead:
 /// erring towards "it reads one" only costs the function. A macro's tokens
-/// are read whole, the names in its string literals (`{name}`) included.
+/// are read whole, the names in its string literals (`{name}`, as whole
+/// words) included. It also finds what only the function garde pastes the
+/// rule into gives it: a `return` outside a closure, `Self::Context`.
 struct Captures<'a> {
     bound: &'a Bound,
     /// The names the rule has bound where the walk stands.
     shadows: Vec<String>,
     /// Whether the pattern being walked always binds its names.
     binding: bool,
+    /// The closures around the walk: a `return` inside one returns from it.
+    closures: usize,
     found: bool,
 }
 
@@ -329,13 +542,16 @@ impl Captures<'_> {
     fn tokens(&mut self, tokens: TokenStream) {
         for tree in tokens {
             match tree {
-                TokenTree::Ident(ident) => self.name(&ident),
+                // Unparsed: any `Context` may be `Self::Context`, any
+                // `return` outside a closure may leave the function.
+                TokenTree::Ident(ident) => {
+                    self.found |= ident == "Context" || (self.closures == 0 && ident == "return");
+                    self.name(&ident);
+                }
                 TokenTree::Group(group) => self.tokens(group.stream()),
                 TokenTree::Literal(literal) => {
-                    let text = literal.to_string();
-                    let mut names = self.bound.names.iter();
-                    let read =
-                        names.any(|name| text.contains(name.as_str()) && !self.shadowed(name));
+                    let text = literal_text(literal);
+                    let read = self.bound.words(&text).any(|name| !self.shadowed(name));
                     self.found |= read;
                 }
                 TokenTree::Punct(_) => {}
@@ -396,8 +612,26 @@ impl Visit<'_> for Captures<'_> {
         for input in &closure.inputs {
             self.pattern(input, true);
         }
+        self.closures += 1;
         self.visit_expr(&closure.body);
+        self.closures -= 1;
         self.shadows.truncate(outer);
+    }
+
+    // Outside a closure a `return` leaves the function around the rule:
+    // garde's `validate_into`, which returns `()`, not a `garde::Result`.
+    fn visit_expr_return(&mut self, returned: &syn::ExprReturn) {
+        self.found |= self.closures == 0;
+        syn::visit::visit_expr_return(self, returned);
+    }
+
+    // `Self::Context` is the associated type of garde's impl: the inherent
+    // impl a hidden function sits in has none (E0223).
+    fn visit_path(&mut self, path: &syn::Path) {
+        let mut segments = path.segments.iter().map(|segment| &segment.ident);
+        let own = segments.next().is_some_and(|first| first == "Self");
+        self.found |= own && segments.next().is_some_and(|second| second == "Context");
+        syn::visit::visit_path(self, path);
     }
 
     fn visit_expr_for_loop(&mut self, looped: &syn::ExprForLoop) {
@@ -460,7 +694,7 @@ pub fn rule_fns(attrs: &[syn::Attribute], fields: &syn::Fields) -> Vec<RuleFn> {
     };
     let fields = fields
         .iter()
-        .filter_map(|field| walk_field(field, &bound, &|_| true));
+        .filter_map(|field| walk_field(field, &bound, &|_| true, false));
     fields.flat_map(|(taken, _)| taken).collect()
 }
 
@@ -484,7 +718,7 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
     };
     let take = |name: &str| derived || recorded.iter().any(|recorded| recorded == name);
     let field = |field: &syn::Field| {
-        let (_, lists) = walk_field(field, &bound, &take)?;
+        let (_, lists) = walk_field(field, &bound, &take, true)?;
         Some(lists.iter().map(ToString::to_string).collect())
     };
     item.fields.iter().map(field).collect()
@@ -633,3 +867,5 @@ fn marker(literal: &Literal) -> Option<syn::Ident> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_scan;

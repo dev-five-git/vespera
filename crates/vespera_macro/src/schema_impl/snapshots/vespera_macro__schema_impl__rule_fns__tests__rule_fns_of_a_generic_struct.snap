@@ -7,6 +7,7 @@ where
     T: Bounded,
 {
     #[doc(hidden)]
+    #[allow(clippy::needless_borrow)]
     pub(crate) fn __vespera_garde_items_0(
         __vespera_value: &Vec<T>,
         __vespera_context: &&&Limits,
@@ -21,6 +22,7 @@ where
         ::core::result::Result::Ok(())
     }
     #[doc(hidden)]
+    #[allow(clippy::needless_borrow)]
     pub(crate) fn __vespera_garde_items_1(
         __vespera_value: &Vec<T>,
         __vespera_context: &&&Limits,
@@ -34,6 +36,7 @@ where
         ::core::result::Result::Ok(())
     }
     #[doc(hidden)]
+    #[allow(clippy::needless_borrow)]
     pub(super) fn __vespera_garde_type_0(
         __vespera_value: &char,
         __vespera_context: &&&Limits,

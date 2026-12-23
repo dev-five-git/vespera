@@ -92,6 +92,38 @@ pub mod models {
         }
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature garde calls a rule with"
+    )]
+    fn short(value: &str, (): &()) -> garde::Result {
+        if value.len() < MAX {
+            Ok(())
+        } else {
+            Err(garde::Error::new("label"))
+        }
+    }
+
+    /// Rules that are clean in the function garde pastes them into, and must
+    /// be in the hidden function too (or have none): a borrow clippy calls
+    /// needless, which garde allows there (`clippy::needless_borrow`, a
+    /// warning of `cargo clippy` on the hidden function without the same
+    /// `allow`); a `return` that leaves `validate_into` (E0069 in a function
+    /// returning `garde::Result`); the impl's `Self::Context` (E0223 in an
+    /// inherent impl).
+    #[derive(serde::Deserialize, vespera::Schema, garde::Validate)]
+    pub struct Pasted {
+        /// A borrow of a borrow.
+        #[garde(custom(|value: &String, unit: &()| short(&value, unit)))]
+        pub label: String,
+        /// Leaves the validation of the struct.
+        #[garde(custom({ if MAX == 0 { return; } under_max }))]
+        pub early: usize,
+        /// The context of garde's impl.
+        #[garde(custom(|value: &usize, context: &&&Self::Context| under_max(value, context)))]
+        pub own: usize,
+    }
+
     /// A struct no `schema_type!` reads: its functions are never called.
     #[derive(serde::Deserialize, vespera::Schema, garde::Validate)]
     pub struct Unread<T: Clone> {
@@ -107,6 +139,23 @@ pub mod models {
 pub mod routes {
     vespera::schema_type!(Dto from crate::models::Src, pick = ["n", "m", "k"], ignore);
     vespera::schema_type!(Patch from crate::models::Src, pick = ["n", "m", "k"], partial, ignore);
+    vespera::schema_type!(Label from crate::models::Pasted, pick = ["label"], ignore);
+}
+
+#[test]
+fn rules_written_for_the_function_garde_writes() {
+    use garde::Validate;
+    let mut seen = [false; 2];
+    for (label, early, own) in [("ab", 1, 1), ("abcdef", 1, 1), ("ab", 9, 1), ("ab", 1, 9)] {
+        let body = format!(r#"{{"label":"{label}","early":{early},"own":{own}}}"#);
+        let source: models::Pasted = serde_json::from_str(&body).unwrap();
+        let dto: routes::Label = serde_json::from_str(&body).unwrap();
+        let passes = label.len() < 5 && early < 5 && own < 5;
+        seen[usize::from(passes)] = true;
+        assert_eq!(source.validate().is_ok(), passes, "{body}");
+        assert_eq!(dto.validate().is_ok(), label.len() < 5, "{body}");
+    }
+    assert_eq!(seen, [true; 2]);
 }
 
 #[test]
