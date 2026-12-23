@@ -391,26 +391,35 @@ final class NativeCacheSweep {
 
     /**
      * Whether {@code dir} is a real directory {@code me} owns that holds only
-     * regular files {@code me} owns, none of them (nor the directory) modified
-     * within {@code unusedMillis}.
+     * regular files {@code me} owns ({@link CurrentUser#owns}), none of them (nor
+     * the directory) modified within {@code unusedMillis}. The age is looked at
+     * first: it spares a directory still in use the lookup of every owner.
      */
     private static boolean unused(Path dir, long nowMillis, UserPrincipal me, long unusedMillis)
             throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (attrs.isSymbolicLink() || attrs.isOther() || !attrs.isDirectory()
-                || !me.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))) {
+                || nowMillis - attrs.lastModifiedTime().toMillis() < unusedMillis) {
             return false;
         }
-        long lastUsed = attrs.lastModifiedTime().toMillis();
-        for (Path file : entriesOf(dir)) {
+        List<Path> files = entriesOf(dir);
+        for (Path file : files) {
             BasicFileAttributes fileAttrs =
                     Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (!fileAttrs.isRegularFile() || !me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+            if (!fileAttrs.isRegularFile()
+                    || nowMillis - fileAttrs.lastModifiedTime().toMillis() < unusedMillis) {
                 return false;
             }
-            lastUsed = Math.max(lastUsed, fileAttrs.lastModifiedTime().toMillis());
         }
-        return nowMillis - lastUsed >= unusedMillis;
+        if (!CurrentUser.owns(me, Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))) {
+            return false;
+        }
+        for (Path file : files) {
+            if (!CurrentUser.owns(me, Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static List<Path> entriesOf(Path dir) throws IOException {

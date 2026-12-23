@@ -10,20 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.AclEntry;
-import java.nio.file.attribute.AclEntryPermission;
-import java.nio.file.attribute.AclEntryType;
-import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.util.Base64;
-import java.util.EnumSet;
-import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -199,39 +191,27 @@ class CurrentUserTest {
             Files.delete(probe);
         }
         UserPrincipal process = CurrentUser.SYSTEM.processOwner();
-        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("linux")) {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.startsWith("linux")) {
             assertEquals(fileOwner, process);
+        } else if (os.startsWith("windows")) {
+            // The files of an elevated process belong to BUILTIN\\Administrators, not to its user.
+            assertTrue(CurrentUser.owns(process, fileOwner), process.getName() + " / " + fileOwner.getName());
         } else {
             assertNull(process);
         }
-        // The probe answers only when java.io.tmpdir passes the trust check. A temp directory
-        // another principal can write to (on Windows, an explicit stale SID in its ACL, as
-        // some machines carry) is refused, and the user-name lookup answers instead.
-        // The trust check is made against the identity the production probe derives the same way
-        // (the process owner, else the user-name lookup): the two can differ off Linux.
+        // The probe answers only on POSIX, and only when java.io.tmpdir passes the trust check
+        // against the identity the production probe derives the same way.
         Path tmp = Path.of(System.getProperty("java.io.tmpdir"));
-        UserPrincipal self = CurrentUser.SYSTEM.processOwner();
-        if (self == null) {
-            self = CurrentUser.SYSTEM.userNameLookup();
-        }
+        UserPrincipal self = process != null ? process : CurrentUser.SYSTEM.userNameLookup();
         UserPrincipal probeOwner = CurrentUser.SYSTEM.tmpdirProbeOwner();
-        boolean tmpdirTrusted = CurrentUser.trustedTmpdir(tmp, self);
-        if (tmpdirTrusted) {
-            // The probe is owned like any file this process creates under the temp directory. That
-            // can differ from the process identity (on Windows an elevated token's default owner
-            // is BUILTIN\Administrators), so compare it with fileOwner, not self.
+        if (posix() && CurrentUser.trustedTmpdir(tmp, self)) {
             assertEquals(fileOwner, probeOwner);
         } else {
             assertNull(probeOwner);
         }
         CurrentUser.resetCache();
-        // The identity the production chain derives on this path: the process owner when known
-        // (Linux), else the probe owner when java.io.tmpdir is trusted, else the user-name lookup.
-        // Only the trusted probe is the file owner; an untrusted temp dir answers the user-name
-        // lookup, which can differ from fileOwner (an elevated Windows token).
-        UserPrincipal expected = process != null ? process
-                : tmpdirTrusted ? fileOwner : CurrentUser.SYSTEM.userNameLookup();
-        assertEquals(expected, VesperaNativeLoader.currentUser());
+        assertTrue(CurrentUser.owns(VesperaNativeLoader.currentUser(), fileOwner));
     }
 
     @Test
@@ -249,58 +229,6 @@ class CurrentUserTest {
             assertFalse(CurrentUser.trustedTmpdir(owned, null));
         } finally {
             Files.deleteIfExists(owned);
-        }
-    }
-
-    /**
-     * The Everyone group, located by its well-known SID (S-1-1-0) and not by a name:
-     * the account name is localized (e.g. a Korean Windows shows it in Korean), so
-     * PowerShell translates the SID to the local name, base64-encoded so the output
-     * is plain ASCII whatever the console codepage, and the name is then looked up.
-     * {@code lookupPrincipalByName} does not take SID strings, hence the translation.
-     */
-    private static UserPrincipal everyonePrincipal() throws IOException, InterruptedException {
-        Process translate = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
-                "-Command",
-                "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("
-                        + "(New-Object Security.Principal.SecurityIdentifier 'S-1-1-0')"
-                        + ".Translate([Security.Principal.NTAccount]).Value))")
-                .start();
-        String encoded = new String(translate.getInputStream().readAllBytes(),
-                StandardCharsets.US_ASCII).trim();
-        assertEquals(0, translate.waitFor(), "PowerShell could not translate S-1-1-0");
-        String name = new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8);
-        return FileSystems.getDefault().getUserPrincipalLookupService().lookupPrincipalByName(name);
-    }
-
-    @Test
-    void aNonPosixTmpdirIsTrustedOnlyWhileItsAclKeepsOtherUsersOut() throws Exception {
-        assumeTrue(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows"),
-                "Windows ACL required");
-        Path tmp = Files.createTempDirectory(dir, "acl-");
-        try {
-            UserPrincipal me = Files.getOwner(tmp);
-            AclFileAttributeView view = Files.getFileAttributeView(tmp, AclFileAttributeView.class);
-            AclEntry mine = AclEntry.newBuilder()
-                    .setType(AclEntryType.ALLOW)
-                    .setPrincipal(me)
-                    .setPermissions(EnumSet.allOf(AclEntryPermission.class))
-                    .build();
-            view.setAcl(List.of(mine));
-            assertTrue(CurrentUser.trustedTmpdir(tmp, me), "owned, and only the owner can write");
-            // Everyone may add files here: another user could plant or swap the probe.
-            UserPrincipal everyone = everyonePrincipal();
-            assertNotNull(everyone, "the Everyone group must resolve on a Windows test host");
-            AclEntry open = AclEntry.newBuilder()
-                    .setType(AclEntryType.ALLOW)
-                    .setPrincipal(everyone)
-                    .setPermissions(EnumSet.of(AclEntryPermission.WRITE_DATA))
-                    .build();
-            view.setAcl(List.of(mine, open));
-            assertFalse(CurrentUser.trustedTmpdir(tmp, me), "a write grant to Everyone is refused");
-            assertFalse(CurrentUser.trustedTmpdir(tmp, MALLORY), "a directory another user owns is refused");
-        } finally {
-            Files.deleteIfExists(tmp);
         }
     }
 

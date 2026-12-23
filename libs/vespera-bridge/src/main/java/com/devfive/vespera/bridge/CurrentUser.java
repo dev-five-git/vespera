@@ -25,10 +25,11 @@ import java.util.Locale;
  * <ol>
  *   <li>Linux: the owner of {@code /proc/self} on a {@code proc} file system
  *       — the kernel's answer (the process's effective uid), no file
- *       created;</li>
- *   <li>the owner of a probe file created in {@code java.io.tmpdir} (sticky
- *       {@code /tmp}, a per-user temp directory on macOS, or on Windows one
- *       whose ACL keeps other users out: see {@link #trustedTmpdir});</li>
+ *       created; Windows: the account of the process's access token
+ *       ({@link WindowsAccount});</li>
+ *   <li>POSIX: the owner of a probe file created in {@code java.io.tmpdir}
+ *       (sticky {@code /tmp}, a per-user temp directory on macOS: see
+ *       {@link #trustedTmpdir});</li>
  *   <li>{@code user.name} looked up by the file system's principal lookup
  *       service;</li>
  * </ol>
@@ -53,11 +54,39 @@ final class CurrentUser {
         UserPrincipal userNameLookup() throws IOException;
     }
 
+    /**
+     * The account a Windows process runs as, by the {@code DOMAIN\name} its
+     * access token's SID resolves to: the very text {@link Files#getOwner}
+     * gives a file of that account (the raw SID on both sides when the domain
+     * controller cannot be reached). Compared by that name, so no name is ever
+     * looked up. {@code user.name} is no substitute: it is the
+     * {@code USERNAME} variable or whatever a launcher set, it holds the
+     * computer's name for a service running as {@code SYSTEM}, and an account
+     * named like its computer resolves to the computer.
+     */
+    record WindowsAccount(String getName) implements UserPrincipal {}
+
+    /**
+     * Whether a file owned by {@code owner} is as good as {@code me}'s own. On
+     * Windows that includes what the system's administrators own
+     * ({@link NativeExtractionDir#osTrusted}): the files an elevated process
+     * creates belong to the {@code Administrators} group instead of the user,
+     * and nobody but an administrator can hand a file to one of them.
+     */
+    static boolean owns(UserPrincipal me, UserPrincipal owner) {
+        return me instanceof WindowsAccount
+                ? me.getName().equals(owner.getName()) || NativeExtractionDir.osTrusted(owner)
+                : me.equals(owner);
+    }
+
     static final Sources SYSTEM = new Sources() {
         @Override
         public UserPrincipal processOwner() throws IOException {
-            String os = System.getProperty("os.name", "");
-            if (!os.toLowerCase(Locale.ROOT).startsWith("linux")) {
+            String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            if (os.startsWith("windows")) {
+                return ProcessHandle.current().info().user().map(WindowsAccount::new).orElse(null);
+            }
+            if (!os.startsWith("linux")) {
                 return null;
             }
             Path proc = Paths.get("/proc");
@@ -72,6 +101,9 @@ final class CurrentUser {
         @Override
         public UserPrincipal tmpdirProbeOwner() throws IOException {
             Path tmp = Paths.get(System.getProperty("java.io.tmpdir", "/tmp"));
+            if (!NativeExtractionDir.posixSupported(tmp)) {
+                return null; // Windows: a file of an elevated process does not name its user
+            }
             UserPrincipal self = processOwner();
             if (self == null) {
                 self = userNameLookup();
@@ -91,8 +123,10 @@ final class CurrentUser {
                 return null;
             }
             try {
-                return FileSystems.getDefault().getUserPrincipalLookupService()
+                UserPrincipal found = FileSystems.getDefault().getUserPrincipalLookupService()
                         .lookupPrincipalByName(name);
+                return NativeExtractionDir.posixSupported(Paths.get("")) ? found
+                        : new WindowsAccount(found.getName());
             } catch (UserPrincipalNotFoundException unknown) {
                 return null;
             }
@@ -160,21 +194,15 @@ final class CurrentUser {
     }
 
     /**
-     * Whether {@code java.io.tmpdir} may host the probe. On POSIX it must be a
+     * Whether {@code java.io.tmpdir} may host the probe (POSIX only). It must be a
      * directory that is either root-owned and sticky ({@code /tmp}: no other
      * user can replace or delete a file it does not own), or owned by
      * {@code self} (the process's identity, {@code null} when unknown: then
      * untrusted) and not group/other-writable unless sticky. A directory
      * another user owns is never trusted, even when it is 0755: its owner can
-     * rename the probe before it is read. Non-POSIX file systems trust it only
-     * when {@code self} owns it and its ACL passes the extraction-directory
-     * rule ({@link NativeExtractionDir#aclTrustedFor}): an overridden
-     * {@code java.io.tmpdir} that another user can write to is refused.
+     * rename the probe before it is read.
      */
     static boolean trustedTmpdir(Path dir, UserPrincipal self) throws IOException {
-        if (!NativeExtractionDir.posixSupported(dir)) {
-            return aclTrustedTmpdir(dir, self);
-        }
         PosixFileAttributes attrs = Files.readAttributes(dir, PosixFileAttributes.class);
         if (!attrs.isDirectory()) {
             return false;
@@ -186,19 +214,6 @@ final class CurrentUser {
         boolean shared = attrs.permissions().contains(PosixFilePermission.GROUP_WRITE)
                 || attrs.permissions().contains(PosixFilePermission.OTHERS_WRITE);
         return self != null && self.equals(attrs.owner()) && (!shared || sticky);
-    }
-
-    /**
-     * Non-POSIX {@link #trustedTmpdir}: a real directory owned by {@code self}
-     * whose ACL grants no write-like right to anyone else (SYSTEM and
-     * Administrators aside). Unknown {@code self} is untrusted.
-     */
-    private static boolean aclTrustedTmpdir(Path dir, UserPrincipal self) throws IOException {
-        if (self == null || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
-            return false;
-        }
-        return self.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
-                && NativeExtractionDir.aclTrustedFor(dir, self, self);
     }
 
     /** The sticky bit, read through the {@code unix} view (absent on some file systems: not sticky). */

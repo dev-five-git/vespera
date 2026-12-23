@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -46,7 +47,8 @@ class NativeDigestSidecarTest {
     private static NativeDigestSidecar.BundledDigest readSidecar(String sidecar) {
         Map<String, byte[]> resources = Map.of(RESOURCE + ".sha256", sidecar.getBytes(StandardCharsets.UTF_8));
         return NativeDigestSidecar.read(path -> resources.containsKey(path)
-                ? new ByteArrayInputStream(resources.get(path)) : null, RESOURCE, new NativeDigestSidecar.Entry(42, 7));
+                ? new ByteArrayInputStream(resources.get(path)) : null, RESOURCE,
+                () -> new NativeDigestSidecar.Entry(42, 7));
     }
 
     @Test
@@ -84,7 +86,8 @@ class NativeDigestSidecarTest {
 
     @Test
     void absentSidecarIsNull() {
-        assertNull(NativeDigestSidecar.read(path -> null, RESOURCE, new NativeDigestSidecar.Entry(1, 1)));
+        assertNull(NativeDigestSidecar.read(path -> null, RESOURCE,
+                () -> fail("no sidecar: the library entry is not looked up")));
     }
 
     @Test
@@ -186,12 +189,12 @@ class NativeDigestSidecarTest {
             Files.write(classes.resolve("demo.dll"), LIB);
             try (URLClassLoader loader = new URLClassLoader(new URL[] {
                 jar.toUri().toURL(), dir.resolve("classes").toUri().toURL()}, null)) {
-                assertEquals(LIB.length, NativeDigestSidecar.entryOf(loader, RESOURCE).size());
-                assertTrue(NativeDigestSidecar.entryOf(loader, RESOURCE).known());
-                assertFalse(NativeDigestSidecar.entryOf(loader, "native/y/demo.dll").known());
-                assertFalse(NativeDigestSidecar.entryOf(loader, "native/z/missing.dll").known());
+                assertEquals(LIB.length, NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)).size());
+                assertTrue(NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)).known());
+                assertFalse(NativeDigestSidecar.entryOf(loader.getResource("native/y/demo.dll")).known());
                 NativeDigestSidecar.BundledDigest fromJar = NativeDigestSidecar.read(
-                        loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.entryOf(loader, RESOURCE));
+                        loader::getResourceAsStream, RESOURCE,
+                        () -> NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
                 assertNotNull(fromJar);
                 assertArrayEquals(sha256(LIB), fromJar.sha256());
             }
@@ -232,7 +235,8 @@ class NativeDigestSidecarTest {
                     VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, opener);
                     long t1 = System.nanoTime();
                     NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                            loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.entryOf(loader, RESOURCE));
+                            loader::getResourceAsStream, RESOURCE,
+                        () -> NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
                     VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, opener, sidecar);
                     long t2 = System.nanoTime();
                     without = Math.min(without, t1 - t0);

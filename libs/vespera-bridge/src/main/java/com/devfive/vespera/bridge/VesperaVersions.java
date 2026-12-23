@@ -35,8 +35,6 @@ import java.util.function.Supplier;
  */
 final class VesperaVersions {
 
-    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
-
     /** System property selecting {@code strict} (default), {@code warn} or {@code off}. */
     static final String CHECK_PROPERTY = "vespera.native.versionCheck";
 
@@ -73,7 +71,7 @@ final class VesperaVersions {
                     + "matching vespera crate (or use the matching vespera-bridge version). Set -D"
                     + CHECK_PROPERTY + "=warn to start anyway.");
         }
-        LOG.log(Level.WARNING, "vespera: " + problem);
+        BridgeLog.LOG.log(Level.WARNING, "vespera: " + problem);
     }
 
     /** Description of a version problem, or {@code null} when the versions are compatible. */

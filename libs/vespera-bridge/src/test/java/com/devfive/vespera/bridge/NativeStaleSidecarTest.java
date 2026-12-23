@@ -51,7 +51,8 @@ class NativeStaleSidecarTest {
     /** What {@code loadBundled} does between finding the resource and {@code System.load}. */
     private static Path extract(ClassLoader loader, Path base, AtomicInteger opens) throws IOException {
         NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                loader::getResourceAsStream, RESOURCE, NativeDigestSidecar.entryOf(loader, RESOURCE));
+                loader::getResourceAsStream, RESOURCE,
+                () -> NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
         return VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, () -> {
             opens.incrementAndGet();
             return loader.getResourceAsStream(RESOURCE);
@@ -263,7 +264,7 @@ class NativeStaleSidecarTest {
                         + String.format("%08x", crc32(NEW)) + "\n");
         java.util.function.Function<String, NativeDigestSidecar.BundledDigest> read = name ->
                 NativeDigestSidecar.read(path -> new ByteArrayInputStream(
-                        sidecars.get(name).getBytes(StandardCharsets.UTF_8)), RESOURCE, entry);
+                        sidecars.get(name).getBytes(StandardCharsets.UTF_8)), RESOURCE, () -> entry);
 
         NativeDigestSidecar.BundledDigest accurate = read.apply("accurate");
         assertNotNull(accurate);
@@ -278,7 +279,7 @@ class NativeStaleSidecarTest {
         // No entry metadata (a directory, an unusual URL): never trusted, nothing to warn about.
         assertEquals(List.of(), warningsDuring(() -> assertNull(NativeDigestSidecar.read(
                 path -> new ByteArrayInputStream(sidecars.get("accurate").getBytes(StandardCharsets.UTF_8)),
-                RESOURCE, NativeDigestSidecar.Entry.UNKNOWN))));
+                RESOURCE, () -> NativeDigestSidecar.Entry.UNKNOWN))));
     }
 
     @ParameterizedTest
@@ -379,8 +380,7 @@ class NativeStaleSidecarTest {
             // End to end through a real class loader: afterwards nothing holds the file (Windows
             // refuses to delete a JAR with an open handle).
             try (URLClassLoader loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null)) {
-                assertEquals(entry, NativeDigestSidecar.entryOf(loader, RESOURCE));
-                assertEquals(NativeDigestSidecar.Entry.UNKNOWN, NativeDigestSidecar.entryOf(loader, "native/x/none"));
+                assertEquals(entry, NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
             }
             Files.delete(jar);
         } finally {
@@ -392,8 +392,9 @@ class NativeStaleSidecarTest {
     void aPlainFileHasNoEntryMetadata() throws Exception {
         Path dir = Files.createTempDirectory("vespera-entry-dir-");
         try (URLClassLoader loader = classpath(dir, false, NEW, pluginSidecar(NEW, "demo.dll"))) {
-            assertEquals(NativeDigestSidecar.Entry.UNKNOWN, NativeDigestSidecar.entryOf(loader, RESOURCE));
-            assertEquals(NativeDigestSidecar.Entry.UNKNOWN, NativeDigestSidecar.entryOf(loader, "native/x"));
+            assertEquals(NativeDigestSidecar.Entry.UNKNOWN, NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
+            assertEquals(NativeDigestSidecar.Entry.UNKNOWN,
+                    NativeDigestSidecar.entryOf(loader.getResource("native/x")));
         } finally {
             deleteTree(dir);
         }

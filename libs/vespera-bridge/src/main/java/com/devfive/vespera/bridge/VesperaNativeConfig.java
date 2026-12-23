@@ -32,8 +32,6 @@ import java.lang.System.Logger.Level;
  */
 final class VesperaNativeConfig {
 
-    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
-
     private VesperaNativeConfig() {}
 
     @FunctionalInterface
@@ -139,7 +137,7 @@ final class VesperaNativeConfig {
                     long effective = clamped(value);
                     applied = effective;
                     if (effective != value) {
-                        LOG.log(Level.WARNING, "vespera: " + label + "=" + value + " is outside the"
+                        BridgeLog.LOG.log(Level.WARNING, "vespera: " + label + "=" + value + " is outside the"
                                 + " supported range " + min + ".." + max + "; " + effective
                                 + " is used instead (system property " + property + ")");
                     }
@@ -479,7 +477,7 @@ final class VesperaNativeConfig {
         try {
             return parseIntegerProperty(raw.trim());
         } catch (NumberFormatException malformed) {
-            LOG.log(Level.WARNING, "vespera: ignoring system property " + name + "='" + raw
+            BridgeLog.LOG.log(Level.WARNING, "vespera: ignoring system property " + name + "='" + raw
                     + "': not an integer; falling back to the default");
             return fallback;
         }
@@ -536,7 +534,7 @@ final class VesperaNativeConfig {
         if (value.equalsIgnoreCase("false")) {
             return 0;
         }
-        LOG.log(Level.WARNING, "vespera: ignoring system property " + name + "='" + raw
+        BridgeLog.LOG.log(Level.WARNING, "vespera: ignoring system property " + name + "='" + raw
                 + "': not true or false; falling back to the default");
         return fallback;
     }
@@ -546,13 +544,13 @@ final class VesperaNativeConfig {
     }
 
     private static void warnNotApplied(String requested) {
-        LOG.log(Level.WARNING, "vespera: " + requested + " was not applied: the setting "
+        BridgeLog.LOG.log(Level.WARNING, "vespera: " + requested + " was not applied: the setting "
                 + "is already fixed for this process (configure it before "
                 + "VesperaBridge.init / the first dispatch)");
     }
 
     private static void warnUnsupported(String requested) {
-        LOG.log(Level.WARNING, "vespera: " + requested + " ignored: the loaded native "
+        BridgeLog.LOG.log(Level.WARNING, "vespera: " + requested + " ignored: the loaded native "
                 + "library does not support this setting (upgrade the Rust side)");
     }
 }

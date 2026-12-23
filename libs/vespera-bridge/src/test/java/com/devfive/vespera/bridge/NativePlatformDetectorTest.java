@@ -249,13 +249,13 @@ class NativePlatformDetectorTest {
     @Test
     void muslFallsBackToTheGlibcResourceWhenNoMuslOneIsBundled() {
         List<String> looked = new ArrayList<>();
-        VesperaNativeLoader.BundledResource found = VesperaNativeLoader.resolveBundledResource(
+        VesperaNativeLoader.BundledResource<InputStream> found = VesperaNativeLoader.resolveBundledResource(
                 List.of("linux-aarch64-musl", "linux-aarch64"), "libdemo.so", p -> {
                     looked.add(p);
                     return p.equals("native/linux-aarch64/libdemo.so") ? stream() : null;
                 });
         assertEquals("native/linux-aarch64/libdemo.so", found.path());
-        assertNotNull(found.stream());
+        assertNotNull(found.found());
         assertEquals(List.of("native/linux-aarch64-musl/libdemo.so", "native/linux-aarch64/libdemo.so"), looked);
     }
 

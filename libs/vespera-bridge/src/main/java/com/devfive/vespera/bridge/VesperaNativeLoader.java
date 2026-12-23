@@ -1,24 +1,31 @@
 package com.devfive.vespera.bridge;
 
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.Charset;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.zip.CRC32;
 
@@ -73,10 +80,10 @@ import java.util.zip.CRC32;
  */
 final class VesperaNativeLoader {
 
-    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
-
     private static final Set<PosixFilePermission> OWNER_READ_EXEC_FILE =
             PosixFilePermissions.fromString("r-x------");
+    private static final Set<PosixFilePermission> OWNER_READ_WRITE_FILE =
+            PosixFilePermissions.fromString("rw-------");
 
     private VesperaNativeLoader() {}
 
@@ -124,8 +131,32 @@ final class VesperaNativeLoader {
      * library path.
      */
     static final class BundledNativeAbsent extends RuntimeException {
+        private String message;
+        /** Completes {@link #message} when somebody reads it; {@code null} once it did. */
+        private transient Supplier<String> explanation;
+
         BundledNativeAbsent(String message) {
-            super(message);
+            this(message, null);
+        }
+
+        /**
+         * With an {@code explanation} worked out only when the message is read:
+         * listing what the classpath does bundle takes some sixty resource
+         * lookups, which a library found on the system path has no use for.
+         */
+        BundledNativeAbsent(String message, Supplier<String> explanation) {
+            this.message = message;
+            this.explanation = explanation;
+        }
+
+        @Override
+        public String getMessage() {
+            Supplier<String> pending = explanation;
+            if (pending != null) {
+                message += pending.get();
+                explanation = null;
+            }
+            return message;
         }
     }
 
@@ -140,64 +171,56 @@ final class VesperaNativeLoader {
         InputStream open() throws IOException;
     }
 
-    /** The bundled resource chosen by {@link #resolveBundledResource}, already opened. */
-    record BundledResource(String path, InputStream stream) {}
+    /** The bundled resource chosen by {@link #resolveBundledResource}, as {@code find} returned it. */
+    record BundledResource<T>(String path, T found) {}
 
     static void loadBundled(String libraryName) {
         String os = detectOs();
         String filename = mapLibraryName(os, libraryName);
         ClassLoader loader = VesperaBridge.class.getClassLoader();
         List<String> platforms = NativePlatformDetector.hostCandidatePlatforms(NativePlatformDetector.HOST);
-        BundledResource found;
+        BundledResource<Supplier<NativeDigestSidecar.Entry>> bundled;
         try {
-            found = resolveBundledResource(platforms, filename, loader::getResourceAsStream);
+            bundled = resolveBundledResource(
+                    platforms, filename, path -> NativeDigestSidecar.locate(loader, path));
         } catch (BundledNativeAbsent absent) {
-            throw new BundledNativeAbsent(absent.getMessage() + BundledNativeIndex.describe(
+            throw new BundledNativeAbsent(absent.getMessage(), () -> BundledNativeIndex.describe(
                     platforms.get(0), filename, BundledNativeIndex.scan(loader, filename)));
         }
-        String resourcePath = found.path();
-        InputStream[] first = {found.stream()};
+        String resourcePath = bundled.path();
+        // Located, not opened: a warm start with a digest sidecar never reads the library itself.
         ResourceOpener opener = () -> {
-            InputStream in = first[0];
-            first[0] = null;
-            if (in == null) {
-                in = loader.getResourceAsStream(resourcePath);
-            }
+            InputStream in = loader.getResourceAsStream(resourcePath);
             if (in == null) {
                 throw new IOException("bundled resource disappeared: " + resourcePath);
             }
             return in;
         };
-        Extracted extracted;
+        Path baseDir = resolveExtractionBaseDir(System::getProperty, System::getenv);
+        // A bundled digest sidecar spares a warm start the inflate + hash of the resource.
+        NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
+                loader::getResourceAsStream, resourcePath, bundled.found());
+        Extracted loaded;
         try {
-            // Inside the try: an invalid directory must still close the
-            // bundled resource stream opened above.
-            Path baseDir = resolveExtractionBaseDir(System::getProperty, System::getenv);
-            // A bundled digest sidecar spares a warm start the inflate + hash of the resource.
-            NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                    loader::getResourceAsStream, resourcePath,
-                    NativeDigestSidecar.entryOf(loader, resourcePath));
-            try {
-                // Claimed before the load: no sweep of unused cache directories removes it.
-                extracted = NativeCacheSweep.extractAndClaim(
-                        () -> extractCopy(resourcePath, filename, baseDir, opener, sidecar),
-                        System.currentTimeMillis());
-            } catch (IOException e) {
-                UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Extract failed: " + e.getMessage()
-                        + " (extraction dir " + baseDir + "; override with -D" + NATIVE_DIR_PROPERTY
-                        + " or " + NATIVE_DIR_ENV + ")");
-                ule.initCause(e);
-                throw ule;
-            }
-        } finally {
-            closeQuietly(first[0]);
+            // Claimed before the load: no sweep of unused cache directories removes it.
+            loaded = NativeCacheSweep.extractAndClaim(
+                    () -> extractCopy(resourcePath, filename, baseDir, opener, sidecar),
+                    System.currentTimeMillis());
+        } catch (IOException e) {
+            UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Extract failed: " + e.getMessage()
+                    + " (extraction dir " + baseDir + "; override with -D" + NATIVE_DIR_PROPERTY
+                    + " or " + NATIVE_DIR_ENV + ")");
+            ule.initCause(e);
+            throw ule;
         }
-        Extracted loaded = extracted;
         try {
-            loadExtracted(loaded, System::load, Files::deleteIfExists);
+            // Not System::load: a reference to a caller-sensitive method makes the JVM generate an
+            // invoker class (and a dozen lambda forms) for this one call.
+            loadExtracted(loaded, path -> System.load(path), Files::deleteIfExists);
         } catch (UnsatisfiedLinkError notLoaded) {
             NativeCacheSweep.release(loaded.library().getParent()); // not in use by this JVM after all
-            throw notLoaded;
+            throw withDirectoryGuidance(notLoaded, loaded.library().toAbsolutePath().toString(),
+                    System.getProperty("sun.jnu.encoding"));
         }
         // Off the start-up path: the library is loaded, cleanup is best effort.
         NativeExtractionSweep.startBackground(() -> NativeExtractionSweep.cleanupAfterLoad(
@@ -263,20 +286,20 @@ final class VesperaNativeLoader {
      * bundles only the plain {@code linux-<arch>} (glibc) library, that one is
      * returned with a WARN: it will most likely fail to load.
      *
-     * @param open opens a classpath resource, {@code null} when absent
+     * @param find finds a classpath resource, {@code null} when absent
      * @throws BundledNativeAbsent when none is bundled (names every path tried)
      */
-    static BundledResource resolveBundledResource(
-            List<String> platforms, String filename, Function<String, InputStream> open) {
+    static <T> BundledResource<T> resolveBundledResource(
+            List<String> platforms, String filename, Function<String, T> find) {
         for (int i = 0; i < platforms.size(); i++) {
             String path = "native/" + platforms.get(i) + "/" + filename;
-            InputStream stream = open.apply(path);
-            if (stream == null) {
+            T found = find.apply(path);
+            if (found == null) {
                 continue;
             }
             String preferred = platforms.get(0);
             if (i > 0 && preferred.endsWith(NativePlatformDetector.MUSL_SUFFIX)) {
-                LOG.log(System.Logger.Level.WARNING,
+                BridgeLog.LOG.log(System.Logger.Level.WARNING,
                         "No musl native library bundled (native/" + preferred + "/" + filename
                                 + "); loading the glibc build " + path + " on a musl libc JVM,"
                                 + " which will most likely fail with UnsatisfiedLinkError. Bundle a"
@@ -284,7 +307,7 @@ final class VesperaNativeLoader {
                                 + " vespera.targets) or override the detection with -D"
                                 + NativePlatformDetector.LIBC_PROPERTY + "=glibc.");
             }
-            return new BundledResource(path, stream);
+            return new BundledResource<>(path, found);
         }
         StringBuilder tried = new StringBuilder();
         for (String platform : platforms) {
@@ -336,13 +359,44 @@ final class VesperaNativeLoader {
         return guided;
     }
 
-    private static void closeQuietly(InputStream in) {
-        if (in != null) {
-            try {
-                in.close();
-            } catch (IOException ignored) {
-                // nothing to report
-            }
+    /**
+     * Say so when the extraction directory, not the library, is why the copy at
+     * {@code path} does not load, and what to do about it; any other error is
+     * returned unchanged. Two cases: the file system is mounted {@code noexec}
+     * (the dynamic linker may not map the file), and a path the ANSI code page
+     * ({@code encoding}) cannot express: the JVM hands Windows the path in it,
+     * with a {@code ?} for each character it lacks, and then blames the
+     * "dependent libraries" of a file that does not exist.
+     */
+    static UnsatisfiedLinkError withDirectoryGuidance(UnsatisfiedLinkError failure, String path, String encoding) {
+        String message = failure.getMessage();
+        if (message == null) {
+            return failure;
+        }
+        String reason;
+        String remedy;
+        if (message.contains("failed to map segment from shared object")
+                || message.contains("Operation not permitted")) {
+            reason = "the file system it was extracted to does not let files be executed (a noexec mount?)";
+            remedy = "on a file system that does";
+        } else if (!message.contains(path) && !encodable(path, encoding)) {
+            reason = "this JVM passes library paths to the operating system in the encoding " + encoding
+                    + ", which cannot express '" + path + "', so another file was looked for";
+            remedy = "whose path is plain ASCII";
+        } else {
+            return failure;
+        }
+        UnsatisfiedLinkError guided = new UnsatisfiedLinkError(message + " — " + reason + ". Point -D"
+                + NATIVE_DIR_PROPERTY + " or " + NATIVE_DIR_ENV + " at a directory " + remedy + ".");
+        guided.initCause(failure);
+        return guided;
+    }
+
+    private static boolean encodable(String path, String encoding) {
+        try {
+            return encoding == null || Charset.forName(encoding).newEncoder().canEncode(path);
+        } catch (IllegalArgumentException | UnsupportedOperationException unknown) {
+            return true;
         }
     }
 
@@ -412,7 +466,7 @@ final class VesperaNativeLoader {
             resourceSize = sidecar.size();
         } else {
             try (InputStream in = opener.open()) {
-                resourceSize = digestStream(in, digest, null);
+                resourceSize = digestStream(in, null, digest, null);
                 resourceDigest = digest.digest();
             }
         }
@@ -446,14 +500,12 @@ final class VesperaNativeLoader {
             target.toFile().deleteOnExit();
         }
         NativeExtractionSweep.sweepOrphanCopies(dir, filename, System.currentTimeMillis());
-        Path temp = Files.createTempFile(dir, filename + ".", ".tmp");
+        Path temp = newCopy(dir, filename);
         boolean published = false;
         try {
             long copiedBytes;
-            try (InputStream in = opener.open();
-                 DigestInputStream din = new DigestInputStream(in, digest)) {
-                digest.reset();
-                copiedBytes = Files.copy(din, temp, StandardCopyOption.REPLACE_EXISTING);
+            try (OutputStream out = new FileOutputStream(temp.toString()); InputStream in = opener.open()) {
+                copiedBytes = digestStream(in, out, digest, null);
             }
             if (resourceSize >= 0) {
                 // Unknown (-1) only for a sidecar digest without a jar entry size.
@@ -506,28 +558,72 @@ final class VesperaNativeLoader {
         }
     }
 
+    /**
+     * Create the file in {@code dir} the library is written to before it gets
+     * its name (one {@link NativeExtractionSweep#sweepOrphanCopies} knows).
+     * Not with {@code Files.createTempFile}: in a directory nobody else can
+     * write to there is nobody to guess the name, and the first secure random
+     * number of a JVM costs Windows some 70 ms (it is seeded from the network
+     * interfaces and a listing of the temp directory).
+     */
+    private static Path newCopy(Path dir, String filename) throws IOException {
+        FileAttribute<?>[] attrs = NativeExtractionDir.posixSupported(dir)
+                ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE_FILE)}
+                : new FileAttribute<?>[0];
+        for (long number = System.nanoTime(); ; number++) {
+            Path path = dir.resolve(filename + "." + Long.toUnsignedString(number) + ".tmp");
+            try {
+                return Files.createFile(path, attrs);
+            } catch (FileAlreadyExistsException taken) {
+                // By another JVM or class loader extracting at the same moment.
+            }
+        }
+    }
+
     /** The cache directory name of a library whose SHA-256 is {@code hex}. */
     private static String cacheDirName(String hex) {
         return "vespera-native-" + hex.substring(0, DIGEST_PREFIX_HEX);
     }
 
+    /** How long a rename Windows refuses is tried again. */
+    private static final long PUBLISH_WAIT_MILLIS = 5_000;
+
     /**
      * Atomically rename {@code temp} onto {@code target}. Returns {@code true}
      * when {@code temp} was consumed by the rename, {@code false} when a
      * concurrent JVM already published a verified copy (caller deletes temp).
+     * Windows refuses the rename while a virus scanner or an indexer has the
+     * new file open without sharing deletion: it is tried again for up to
+     * {@value #PUBLISH_WAIT_MILLIS} ms.
      */
     private static boolean publish(Path temp, Path target, byte[] expected, MessageDigest digest)
             throws IOException {
-        try {
-            moveAtomically(temp, target);
-            return true;
-        } catch (IOException moveFailure) {
-            // Lost the race (target appeared) or Windows refuses to replace a
-            // DLL another JVM has loaded: reuse that file if it is intact.
-            if (isVerifiedCopy(target, expected, digest, null)) {
-                return false;
+        long start = System.nanoTime();
+        for (long pause = 10; ; pause = Math.min(2 * pause, 250)) {
+            try {
+                moveAtomically(temp, target);
+                return true;
+            } catch (IOException moveFailure) {
+                // Lost the race (target appeared) or Windows refuses to replace a
+                // DLL another JVM has loaded: reuse that file if it is intact.
+                if (isVerifiedCopy(target, expected, digest, null)) {
+                    return false;
+                }
+                if (NativeExtractionDir.posixSupported(temp)
+                        || System.nanoTime() - start > PUBLISH_WAIT_MILLIS * 1_000_000L || !paused(pause)) {
+                    throw moveFailure;
+                }
             }
-            throw moveFailure;
+        }
+    }
+
+    private static boolean paused(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -547,31 +643,19 @@ final class VesperaNativeLoader {
      * CRC-32 of a file that was hashed.
      */
     static boolean verifiedCachedCopy(Path file, long size, byte[] expected, MessageDigest digest, CRC32 crc) {
-        return hasExpectedSize(file, size) && isVerifiedCopy(file, expected, digest, crc);
-    }
-
-    /** Whether {@code file} is {@code size} bytes long ({@code size < 0}: unknown, always true). */
-    private static boolean hasExpectedSize(Path file, long size) {
-        if (size < 0) {
-            return true;
-        }
         try {
-            return Files.size(file) == size;
-        } catch (IOException unreadable) {
+            BasicFileAttributes attrs =
+                    Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return attrs.isRegularFile() && (size < 0 || attrs.size() == size)
+                    && MessageDigest.isEqual(expected, digestOfFile(file, digest, crc));
+        } catch (IOException absentOrUnreadable) {
             return false;
         }
     }
 
-    /** Whether {@code file} exists and its SHA-256 equals {@code expected}; its CRC-32 goes to {@code crc} if given. */
+    /** {@link #verifiedCachedCopy} of a file whose size is not known beforehand. */
     static boolean isVerifiedCopy(Path file, byte[] expected, MessageDigest digest, CRC32 crc) {
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-            return false;
-        }
-        try {
-            return MessageDigest.isEqual(expected, digestOfFile(file, digest, crc));
-        } catch (IOException unreadable) {
-            return false;
-        }
+        return verifiedCachedCopy(file, -1, expected, digest, crc);
     }
 
     static MessageDigest messageDigest(String algorithm) {
@@ -611,8 +695,16 @@ final class VesperaNativeLoader {
         }
     }
 
-    /** Hash {@code in} into {@code digest} (and its CRC-32 into {@code crc} when given); returns the byte count. */
-    private static long digestStream(InputStream in, MessageDigest digest, CRC32 crc) throws IOException {
+    /**
+     * Hash {@code in} into {@code digest} (and its CRC-32 into {@code crc} when
+     * given), copying it to {@code out} when given; returns the byte count. The
+     * files on both ends are {@code java.io} streams on purpose: those of
+     * {@link Files} leave the calling thread a direct buffer of the chunk's
+     * size for as long as it lives, and a {@code FileChannel} fails in a thread
+     * that is interrupted.
+     */
+    private static long digestStream(InputStream in, OutputStream out, MessageDigest digest, CRC32 crc)
+            throws IOException {
         digest.reset();
         if (crc != null) {
             crc.reset();
@@ -620,10 +712,13 @@ final class VesperaNativeLoader {
         byte[] buf = new byte[64 * 1024];
         long total = 0;
         int n;
-        while ((n = in.read(buf)) != -1) {
+        while ((n = in.readNBytes(buf, 0, buf.length)) > 0) {
             digest.update(buf, 0, n);
             if (crc != null) {
                 crc.update(buf, 0, n);
+            }
+            if (out != null) {
+                out.write(buf, 0, n);
             }
             total += n;
         }
@@ -635,8 +730,8 @@ final class VesperaNativeLoader {
     }
 
     private static byte[] digestOfFile(Path file, MessageDigest digest, CRC32 crc) throws IOException {
-        try (InputStream fin = Files.newInputStream(file)) {
-            digestStream(fin, digest, crc);
+        try (InputStream fin = new FileInputStream(file.toString())) {
+            digestStream(fin, null, digest, crc);
         }
         return digest.digest();
     }

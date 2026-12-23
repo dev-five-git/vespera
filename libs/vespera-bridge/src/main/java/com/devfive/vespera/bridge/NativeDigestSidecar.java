@@ -7,6 +7,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -44,8 +45,6 @@ import java.util.jar.JarFile;
  * resource-hashing path.
  */
 final class NativeDigestSidecar {
-
-    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
 
     /** Suffix of the sidecar resource: {@code <lib>.sha256}. */
     static final String SIDECAR_SUFFIX = ".sha256";
@@ -89,10 +88,15 @@ final class NativeDigestSidecar {
      * recorded size / CRC-32 contradict the entry (stale, logged).
      *
      * @param open opens a classpath resource, {@code null} when absent
+     * @param jarEntry asked for the library entry only when there is a sidecar
      */
-    static BundledDigest read(Function<String, InputStream> open, String resourcePath, Entry entry) {
+    static BundledDigest read(Function<String, InputStream> open, String resourcePath, Supplier<Entry> jarEntry) {
         Parsed parsed = parse(open, resourcePath);
-        if (parsed == null || !entry.known()) {
+        if (parsed == null) {
+            return null;
+        }
+        Entry entry = jarEntry.get();
+        if (!entry.known()) {
             return null;
         }
         if ((parsed.size() >= 0 && parsed.size() != entry.size())
@@ -106,7 +110,7 @@ final class NativeDigestSidecar {
 
     /** One WARNING for a sidecar that does not describe the bundled library. */
     static void warnStale(String resourcePath, String why) {
-        LOG.log(System.Logger.Level.WARNING, "vespera: ignoring the stale digest sidecar " + resourcePath
+        BridgeLog.LOG.log(System.Logger.Level.WARNING, "vespera: ignoring the stale digest sidecar " + resourcePath
                 + SIDECAR_SUFFIX + " (" + why + "): the library was changed after the sidecar was written"
                 + " (code signing, strip, a repackaged JAR). Hashing the bundled library instead;"
                 + " regenerate the sidecar after the last step that rewrites the library to keep"
@@ -187,17 +191,30 @@ final class NativeDigestSidecar {
     }
 
     /**
+     * Look for the resource {@code path}: {@code null} when {@code loader} has
+     * none, else its {@link #entryOf entry}, read only when asked for. A loader
+     * that serves the resource without naming a URL for it has it, too.
+     */
+    static Supplier<Entry> locate(ClassLoader loader, String path) {
+        URL url = loader.getResource(path);
+        if (url != null) {
+            return () -> entryOf(url);
+        }
+        try (InputStream in = loader.getResourceAsStream(path)) {
+            return in == null ? null : () -> Entry.UNKNOWN;
+        } catch (IOException closing) {
+            return () -> Entry.UNKNOWN;
+        }
+    }
+
+    /**
      * Size and CRC-32 of a classpath resource as its JAR records them, read
      * from the entry metadata without inflating it (also Spring Boot's
      * nested-jar connection, a {@link JarURLConnection});
      * {@link Entry#UNKNOWN} for any other URL, a plain file included.
      */
-    static Entry entryOf(ClassLoader loader, String resourcePath) {
+    static Entry entryOf(URL url) {
         try {
-            URL url = loader.getResource(resourcePath);
-            if (url == null) {
-                return Entry.UNKNOWN;
-            }
             // The JDK's own connection hands out a JarFile of ours when asked not to cache.
             return url.openConnection() instanceof JarURLConnection jar
                     ? entryOf(jar, jar.getClass().getModule() == Object.class.getModule()) : Entry.UNKNOWN;
@@ -207,7 +224,7 @@ final class NativeDigestSidecar {
     }
 
     /**
-     * {@link #entryOf(ClassLoader, String)} for a JAR connection not yet
+     * {@link #entryOf(URL)} for a JAR connection not yet
      * connected.
      *
      * <p>{@code privateJarFile}: the connection is the JDK's. By default it

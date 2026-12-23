@@ -258,7 +258,7 @@ final class NativeExtractionSweep {
     static boolean removeByPath(Path dir, UserPrincipal me, long nowMillis) throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (attrs.isSymbolicLink() || attrs.isOther() || !attrs.isDirectory()
-                || !me.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
+                || !CurrentUser.owns(me, Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
                 || nowMillis - attrs.lastModifiedTime().toMillis() < VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS) {
             return false;
         }
@@ -267,7 +267,8 @@ final class NativeExtractionSweep {
                 Path file = dir.resolve(entry);
                 BasicFileAttributes fileAttrs =
                         Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (fileAttrs.isRegularFile() && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+                if (fileAttrs.isRegularFile()
+                        && CurrentUser.owns(me, Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
                     try {
                         Files.deleteIfExists(file);
                     } catch (IOException | SecurityException loaded) {
@@ -297,7 +298,7 @@ final class NativeExtractionSweep {
     /**
      * Best-effort removal of the in-progress copies a JVM killed mid-extraction left in the
      * content-addressed directory {@code dir}: regular files named {@code filename + ".*.tmp"}
-     * (the {@code createTempFile} pattern of {@link VesperaNativeLoader#extractCopy}) that the
+     * (the names {@link VesperaNativeLoader#extractCopy} writes to) that the
      * current user owns and that are older than {@link VesperaNativeLoader#LEGACY_MIN_AGE_MILLIS},
      * so a concurrent JVM's copy still being written is kept. Honours
      * {@code -Dvespera.native.cleanupLegacy=false}. Never throws: the library load must not fail.
@@ -424,7 +425,7 @@ final class NativeExtractionSweep {
         BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         return attrs.isRegularFile()
                 && nowMillis - attrs.lastModifiedTime().toMillis() >= VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS
-                && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
+                && CurrentUser.owns(me, Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
     }
 
     private static List<Path> namesIn(DirectoryStream<Path> stream) throws IOException {

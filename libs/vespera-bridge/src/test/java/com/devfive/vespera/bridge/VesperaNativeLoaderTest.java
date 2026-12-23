@@ -325,13 +325,13 @@ class VesperaNativeLoaderTest {
             assertThrows(NativeExtractionDir.UnsafeDirectoryException.class, () -> {
                 Files.createDirectory(base, PosixFilePermissions.asFileAttribute(
                         PosixFilePermissions.fromString("rwx------")));
-                NativeExtractionDir.requireSafeAncestors(base);
+                NativeExtractionDir.requireSafeAncestors(base.toRealPath());
             });
             extracted = extractLib(base);
             assertFalse(inside(extracted, base), "a base whose ancestor others can rename into is never used");
 
             Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxr-xr-x"));
-            NativeExtractionDir.requireSafeAncestors(base);
+            NativeExtractionDir.requireSafeAncestors(base.toRealPath());
             assertFalse(NativeExtractionDir.sticky(shared));
         } finally {
             if (extracted != null) {
@@ -636,36 +636,36 @@ class VesperaNativeLoaderTest {
                 allow(new Principal("CREATOR OWNER"), java.util.Set.of(
                         java.nio.file.attribute.AclEntryFlag.INHERIT_ONLY), write),
                 // An app-container / capability SID: no account can log on as it.
-                allow(new Principal("S-1-15-2-1"), none, write)), trusted, List.of()));
+                allow(new Principal("S-1-15-2-1"), none, write)), trusted, List::of));
         // An unresolvable domain-account SID may log on later: its write rights count.
         String unresolved = NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write),
-                allow(new Principal("S-1-5-21-1-2-3-1001"), none, write)), trusted, List.of());
+                allow(new Principal("S-1-5-21-1-2-3-1001"), none, write)), trusted, List::of);
         assertTrue(unresolved != null && unresolved.contains("S-1-5-21-1-2-3-1001"), unresolved);
         assertNull(NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write),
-                allow(new Principal("S-1-5-21-1-2-3-1001"), none, read)), trusted, List.of()),
+                allow(new Principal("S-1-5-21-1-2-3-1001"), none, read)), trusted, List::of),
                 "read-only rights of an unresolved SID are fine");
         // The same stale SID inherited from the parent (%TEMP%) is the normal state of a
         // domain-joined machine: not refused, so the directory is still reused.
         var stale = new Principal("S-1-5-21-1-2-3-1001");
         var parent = List.of(allow(stale, none, write));
         assertNull(NativeExtractionDir.aclProblem(List.of(
-                allow(me, none, write), allow(stale, none, write)), trusted, parent),
+                allow(me, none, write), allow(stale, none, write)), trusted, () -> parent),
                 "an inherited unresolved write grant is not an explicit one");
         // Explicit on the directory (the parent grants only read) is refused.
         assertTrue(NativeExtractionDir.aclProblem(List.of(
                 allow(me, none, write), allow(stale, none, write)), trusted,
-                List.of(allow(stale, none, read))) != null,
+                () -> List.of(allow(stale, none, read))) != null,
                 "an unresolved write the parent grants only read is explicit");
         // A named principal inherited with write is still refused (unchanged rule).
-        assertTrue(NativeExtractionDir.aclProblem(List.of(allow(users, none, write)), trusted, parent) != null);
+        assertTrue(NativeExtractionDir.aclProblem(List.of(allow(users, none, write)), trusted, () -> parent) != null);
         String problem = NativeExtractionDir.aclProblem(List.of(
-                allow(me, none, write), allow(users, none, read, append)), trusted, List.of());
+                allow(me, none, write), allow(users, none, read, append)), trusted, List::of);
         assertTrue(problem != null && problem.contains("BUILTIN\\Users"), problem);
         assertTrue(NativeExtractionDir.aclProblem(List.of(java.nio.file.attribute.AclEntry.newBuilder()
                 .setType(java.nio.file.attribute.AclEntryType.DENY).setPrincipal(users)
-                .setPermissions(write).build()), trusted, List.of()) == null, "DENY entries are ignored");
+                .setPermissions(write).build()), trusted, List::of) == null, "DENY entries are ignored");
     }
 
     @Test
@@ -926,6 +926,7 @@ class VesperaNativeLoaderTest {
         protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
             if (name.equals("com.devfive.vespera.bridge.VesperaBridge")
                     || name.startsWith("com.devfive.vespera.bridge.VesperaNativeLoader")
+                    || name.startsWith("com.devfive.vespera.bridge.BridgeLog")
                     || name.startsWith("com.devfive.vespera.bridge.CurrentUser")
                     || name.startsWith("com.devfive.vespera.bridge.NativePlatformDetector")
                     || name.startsWith("com.devfive.vespera.bridge.NativeExtractionSweep")
