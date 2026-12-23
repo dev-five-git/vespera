@@ -280,10 +280,10 @@ fn a_root_given_relative_to_the_working_directory_is_walked() {
     }
     assert!(src.is_relative());
     file_cache::bump_epoch();
-    let layout = crate::schema_macro::crate_layout::CrateLayout {
-        module_dir: src.join("core"),
-        roots: vec![src.join("core").join("root.rs")],
-    };
+    let layout = crate::schema_macro::crate_layout::CrateLayout::new(
+        src.join("core"),
+        vec![src.join("core").join("root.rs")],
+    );
     let folder = fold_dots(&std::env::current_dir().unwrap().join(&src).join("routes"));
     let chains = chains_from_root(&folder, &layout);
     assert_eq!(chains[&segs(&["admin"])][0][0].name, "panel");

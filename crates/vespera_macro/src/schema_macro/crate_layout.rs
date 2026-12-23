@@ -23,15 +23,9 @@ mod lib_mod;
 pub(super) use crate::cargo_bins::path_key;
 use crate::cargo_bins::{is_built_bin_entry, same_path};
 
-/// The module directory of the crate root and its root file candidates.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CrateLayout {
-    /// Directory the crate root's child modules live in (`src`, `tests`,
-    /// `examples/tool`, ...).
-    pub module_dir: PathBuf,
-    /// Crate root file candidates, most likely first.
-    pub roots: Vec<PathBuf>,
-}
+/// [`CrateLayout`]: a shared, pre-hashed handle.
+mod handle;
+pub use handle::CrateLayout;
 
 impl CrateLayout {
     /// Whether `file` belongs to the crate (a root or below the module
@@ -233,10 +227,7 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
     } else {
         vec![lib, main]
     };
-    CrateLayout {
-        module_dir: src,
-        roots,
-    }
+    CrateLayout::new(src, roots)
 }
 
 /// The layout rooted at the crate root rustc compiles (its positional `.rs`
@@ -249,10 +240,7 @@ fn compiler_root_layout(call_site: &Path) -> Option<CrateLayout> {
         .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && file_cache::is_file(arg))?;
     let module_dir = root.parent()?.to_path_buf();
     relative_to(call_site, &module_dir)?;
-    Some(CrateLayout {
-        module_dir,
-        roots: vec![root],
-    })
+    Some(CrateLayout::new(module_dir, vec![root]))
 }
 
 /// Whether `roots` is the library's or main binary's root (`src/lib.rs`,
@@ -325,10 +313,7 @@ fn root_file_named(dir: &Path, names: impl Iterator<Item = String>) -> Option<Pa
 /// root's directory.
 fn rooted_at(dir: &Path, root: PathBuf) -> CrateLayout {
     let module_dir = root.parent().unwrap_or(dir).to_path_buf();
-    CrateLayout {
-        module_dir,
-        roots: vec![root],
-    }
+    CrateLayout::new(module_dir, vec![root])
 }
 
 /// `file` below `dir` as a `/`-separated relative path (both sides made
