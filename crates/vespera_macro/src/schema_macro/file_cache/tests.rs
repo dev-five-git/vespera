@@ -127,6 +127,7 @@ fn epoch_profile_prints_at_every_bump() {
     let report = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert!(report.contains("\n  retained: "), "{report}");
     assert!(report.contains("\n  retained derived: "), "{report}");
+    assert!(report.contains("\n  retained struct indexes: "), "{report}");
     assert!(
         report.contains("\n[vespera-profile] Process-wide counters"),
         "{report}"

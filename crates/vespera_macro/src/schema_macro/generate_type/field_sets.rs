@@ -3,10 +3,14 @@
 
 use std::collections::HashSet;
 
+use proc_macro2::TokenStream;
+
 use crate::parser::strip_raw_prefix_owned;
 use crate::schema_macro::cfg_eval::compiled_out;
+use crate::schema_macro::garde_paths::Take;
+use crate::schema_macro::input::SchemaTypeInput;
 use crate::schema_macro::module_scope::{Namespace, path_readable_from, readable_from};
-use crate::schema_macro::transformation::should_wrap_in_option;
+use crate::schema_macro::transformation::{build_partial_config, should_wrap_in_option};
 use crate::schema_macro::type_utils::{is_option_type, is_seaorm_relation_type};
 
 /// A SeaORM relation the build keeps: a `#[cfg]`-removed one is never read,
@@ -86,6 +90,78 @@ pub(super) fn named_anywhere(source_module: &[String], vis: &syn::Visibility) ->
         && (source_module.len() <= 2 || path_readable_from(source_module, Namespace::Type, root))
 }
 
+/// How one `schema_type!` call names the hidden functions of its source's
+/// fields ([`Take`]).
+pub(super) struct RuleFnNaming<'a> {
+    source_module: &'a [String],
+    call_site: Option<&'a [String]>,
+    /// Whether the DTO keeps functions of its own, which a DTO of this DTO
+    /// names: some module of the crate cannot name the source
+    /// ([`named_anywhere`]), and a DTO can be made of this one (it derives
+    /// `Schema`, or is registered under its `name`). Its derive writes them,
+    /// or `schema_type!` itself where nothing is derived ([`Self::own_fns`]).
+    pub forwards: bool,
+    /// The fields `partial` wraps (`build_partial_config`).
+    partial: (bool, HashSet<String>),
+}
+
+impl<'a> RuleFnNaming<'a> {
+    pub fn new(
+        input: &SchemaTypeInput,
+        source_module: &'a [String],
+        call_site: Option<&'a [String]>,
+        source_vis: &syn::Visibility,
+    ) -> Self {
+        // An `ignore`d DTO without a `name` is stored nowhere: no DTO reads it.
+        let read = !input.ignore_schema || input.schema_name.is_some();
+        Self {
+            source_module,
+            call_site,
+            forwards: read && !named_anywhere(source_module, source_vis),
+            partial: build_partial_config(&input.partial),
+        }
+    }
+
+    /// The functions of a DTO that keeps some and derives nothing (`ignore`
+    /// with a `name`, whose stored `definition` a DTO of this DTO reads):
+    /// the ones its derive would have written, and their names for the
+    /// stored entry. Cycle 2 round 10: such a DTO had none, and a DTO of it
+    /// was refused where the closure used to be copied twice.
+    pub fn own_fns(
+        &self,
+        input: &SchemaTypeInput,
+        definition: TokenStream,
+    ) -> (TokenStream, Vec<String>) {
+        if !(self.forwards && input.ignore_schema) {
+            return (TokenStream::new(), Vec::new());
+        }
+        let dto = syn::parse2(definition);
+        dto.map(|dto| crate::schema_impl::emit_rule_fns(&dto))
+            .unwrap_or_default()
+    }
+
+    /// How the functions of `field` are named. A DTO that forwards writes a
+    /// function per rule itself, which its derive can do for a path only
+    /// outside `inner(..)`: the rules of a field `partial` wraps move under
+    /// one, so they are written as closures instead (`Take::Forwarded`;
+    /// cycle 2 round 10: a DTO of a `partial` DTO of a source in a private
+    /// module was refused, where the closure used to be copied twice).
+    pub fn of(&self, field: &syn::Field) -> Take {
+        if !names_rule_fn(field, self.source_module, self.call_site) {
+            return Take::No;
+        }
+        if !self.forwards {
+            return Take::Named;
+        }
+        let name = field.ident.as_ref().map(ToString::to_string);
+        let name = strip_raw_prefix_owned(name.unwrap_or_default());
+        let (all, set) = &self.partial;
+        // A field this names is no relation, and a removed one has no rule read.
+        let wrapped = should_wrap_in_option(&name, *all, set, is_option_type(&field.ty), false);
+        Take::Forwarded { wrapped }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -127,6 +203,72 @@ mod tests {
             .collect();
         let vis: syn::Visibility = syn::parse_str(vis).unwrap();
         assert_eq!(named_anywhere(&module, &vis), expected);
+    }
+
+    /// A DTO whose source every module can name names the source's
+    /// functions; one whose source some module cannot name keeps functions of
+    /// its own (unless it derives nothing), and writes the rules `partial`
+    /// moves under `inner(..)` as closures.
+    #[rstest]
+    #[case::nameable("crate::open", "", "pub n: u8", Take::Named)]
+    #[case::nameable_partial("crate::open", ", partial", "pub n: u8", Take::Named)]
+    #[case::private_module("crate::open::hidden", "", "pub n: u8", Take::Forwarded { wrapped: false })]
+    #[case::private_module_partial(
+        "crate::open::hidden",
+        ", partial",
+        "pub n: u8",
+        Take::Forwarded { wrapped: true }
+    )]
+    #[case::raw_name_listed(
+        "crate::open::hidden",
+        ", partial = [\"type\"]",
+        "pub r#type: u8",
+        Take::Forwarded { wrapped: true }
+    )]
+    #[case::not_listed(
+        "crate::open::hidden",
+        ", partial = [\"m\"]",
+        "pub n: u8",
+        Take::Forwarded { wrapped: false }
+    )]
+    #[case::already_optional(
+        "crate::open::hidden",
+        ", partial",
+        "pub n: Option<u8>",
+        Take::Forwarded { wrapped: false }
+    )]
+    // Stored nowhere: no DTO reads it.
+    #[case::no_derive("crate::open::hidden", ", partial, ignore", "pub n: u8", Take::Named)]
+    #[case::no_derive_under_a_name(
+        "crate::open::hidden",
+        ", partial, ignore, name = \"Stored\"",
+        "pub n: u8",
+        Take::Forwarded { wrapped: true }
+    )]
+    #[case::unreadable_field("crate::open::hidden", ", partial", "n: u8", Take::No)]
+    #[case::relation("crate::open::hidden", "", "pub n: HasOne<Entity>", Take::No)]
+    fn how_a_call_names_the_functions_of_a_field(
+        #[case] module: &str,
+        #[case] options: &str,
+        #[case] field: &str,
+        #[case] expected: Take,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "pub mod open; pub mod routes;").unwrap();
+        std::fs::write(src.join("routes.rs"), "").unwrap();
+        std::fs::write(src.join("open.rs"), "mod hidden {}").unwrap();
+        let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        crate::schema_macro::file_cache::bump_epoch();
+        let path = |text: &str| -> Vec<String> { text.split("::").map(String::from).collect() };
+        let input: SchemaTypeInput =
+            syn::parse_str(&format!("Dto from {module}::S{options}")).unwrap();
+        let (source, call_site) = (path(module), path("crate::routes"));
+        let public: syn::Visibility = syn::parse_quote!(pub);
+        let naming = RuleFnNaming::new(&input, &source, Some(&call_site), &public);
+        let field = syn::parse::Parser::parse_str(syn::Field::parse_named, field).unwrap();
+        assert_eq!(naming.of(&field), expected);
     }
 
     #[rstest]

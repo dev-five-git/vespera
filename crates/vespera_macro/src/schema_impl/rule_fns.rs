@@ -12,6 +12,16 @@ use crate::schema_macro::{RuleFn, rule_fns};
 /// The `impl` holding the hidden functions of `input`, and their names (what
 /// the stored metadata records). Empty for anything but a struct with named
 /// fields carrying such a rule, so every other derive expands as before.
+///
+/// Each function is the argument of a `macro_rules!` macro that pastes its
+/// tokens as they are, declared beside the `impl` in an unnamed constant (so
+/// it names nothing in the module). The derive does not parse the rule it
+/// pastes (`garde_paths::rule_fns::plain_closure`), and a derive whose output
+/// does not parse loses ALL of it: `custom(|v, _| let)` cost the struct its
+/// `Schema` impl too ("proc-macro derive produced unparsable tokens", cycle
+/// 2 round 9). A macro's argument is token trees, which a rule always is; a
+/// rule that is no expression now fails where that one function is pasted,
+/// with rustc's error for it, and nothing else is lost.
 pub fn emit(input: &syn::DeriveInput) -> (TokenStream, Vec<String>) {
     let fns = match &input.data {
         syn::Data::Struct(data) if matches!(data.fields, syn::Fields::Named(_)) => {
@@ -27,9 +37,14 @@ pub fn emit(input: &syn::DeriveInput) -> (TokenStream, Vec<String>) {
     let frame = Frame::new();
     let items = fns.iter().map(|rule| frame.item(rule));
     let tokens = quote! {
-        impl #impl_generics #ident #ty_generics #where_clause {
-            #(#items)*
-        }
+        const _: () = {
+            macro_rules! __vespera_rule_fn {
+                ($($tokens:tt)*) => { $($tokens)* };
+            }
+            impl #impl_generics #ident #ty_generics #where_clause {
+                #(#items)*
+            }
+        };
     };
     (tokens, fns.into_iter().map(|rule| rule.name).collect())
 }
@@ -49,6 +64,8 @@ pub fn emit(input: &syn::DeriveInput) -> (TokenStream, Vec<String>) {
 /// expansion: each identifier and each group a macro makes is a round trip
 /// to the compiler, and a struct has a function per rule.
 struct Frame {
+    /// `__vespera_rule_fn!`, the macro each function is pasted through.
+    paste: TokenStream,
     /// `#[doc(hidden)] #[allow(clippy::needless_borrow)]`
     attrs: TokenStream,
     /// `__vespera_value:`
@@ -68,6 +85,7 @@ struct Frame {
 impl Frame {
     fn new() -> Self {
         Self {
+            paste: quote!(__vespera_rule_fn!),
             attrs: quote!(#[doc(hidden)] #[allow(clippy::needless_borrow)]),
             value: quote!(__vespera_value:),
             context: quote!(__vespera_context:),
@@ -85,6 +103,7 @@ impl Frame {
 
     fn item(&self, rule: &RuleFn) -> TokenStream {
         let Self {
+            paste,
             attrs,
             value: value_param,
             context: context_param,
@@ -99,12 +118,15 @@ impl Frame {
             value,
             context,
             rule,
+            ..
         } = rule;
         let name = syn::Ident::new(name, Span::call_site());
         quote! {
-            #attrs
-            #vis fn #name(#value_param #value, #context_param #context,) #returns {
-                #guard (#rule) #call #tail
+            #paste {
+                #attrs
+                #vis fn #name(#value_param #value, #context_param #context,) #returns {
+                    #guard (#rule) #call #tail
+                }
             }
         }
     }

@@ -93,9 +93,12 @@ pub fn generate_schema_type_code(
     // A `custom(..)` rule the source's `#[derive(Schema)]` wrote a hidden
     // function for is named, not copied (marked before any pass reads it).
     let custom_rules = has_custom_rule(&parsed_struct.fields);
-    let names_rule_fn = |field: &syn::Field| {
-        field_sets::names_rule_fn(field, &source_module_path, call_site.as_deref())
-    };
+    let naming = field_sets::RuleFnNaming::new(
+        input,
+        &source_module_path,
+        call_site.as_deref(),
+        &parsed_struct.vis,
+    );
     let recorded = &struct_def.rule_fns;
     let rule_fns = custom_rules
         && mark_rule_fns(
@@ -103,7 +106,7 @@ pub fn generate_schema_type_code(
             &struct_def.definition,
             recorded,
             &source_module_path,
-            &names_rule_fn,
+            &|field| naming.of(field),
         );
     super::instantiate::name_self_in_types(&mut parsed_struct);
     // A generic source takes the call's type arguments (`Page<User>`).
@@ -749,9 +752,7 @@ pub fn generate_schema_type_code(
     let schema_name = schema_name.filter(|_| !input.ignore_schema);
     let schema_name_attr = schema_name.map(|name| quote! { #[schema(name = #name)] });
     let derives = custom_rules && any_garde && !input.ignore_schema;
-    let forwards =
-        derives && rule_fns && !field_sets::named_anywhere(&source_module_path, &parsed_struct.vis);
-    let no_rule_fns = (derives && !forwards).then(no_rule_fns);
+    let no_rule_fns = (derives && !(rule_fns && naming.forwards)).then(no_rule_fns);
     let schema_name_attr = quote! { #schema_name_attr #no_rule_fns };
 
     // The `from_model` load reads the source column behind each relation it
@@ -931,6 +932,7 @@ pub fn generate_schema_type_code(
     // This ensures the schema appears in OpenAPI even when `ignore` is set.
     // The definition is the emitted struct without its derives: the docs
     // (schema description) and the same container attributes.
+    let mut own_fns = TokenStream::new();
     let metadata = input.schema_name.as_ref().map(|custom_name| {
         let metadata_fields = metadata_field_tokens.iter().flatten();
         let struct_def = quote! {
@@ -940,10 +942,16 @@ pub fn generate_schema_type_code(
                 #(#metadata_fields),*
             }
         };
-        crate::schema_impl::named_type_metadata(custom_name, new_type_name, struct_def.to_string())
+        let definition = struct_def.to_string();
+        let mut metadata =
+            crate::schema_impl::named_type_metadata(custom_name, new_type_name, definition);
+        if rule_fns {
+            (own_fns, metadata.rule_fns) = naming.own_fns(input, struct_def);
+        }
+        metadata
     });
 
-    Ok((generated_tokens, metadata))
+    Ok((quote!(#generated_tokens #own_fns), metadata))
 }
 
 pub(super) mod assignments;

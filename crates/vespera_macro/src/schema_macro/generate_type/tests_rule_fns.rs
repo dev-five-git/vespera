@@ -147,3 +147,96 @@ fn a_source_the_crate_root_cannot_name_leaves_the_dto_its_functions() {
         assert_eq!(dto.contains("__no_rule_fns"), opted_out, "{dto}");
     }
 }
+
+/// Cycle 2 round 10: `partial` moves the rules of a field under `inner(..)`,
+/// where the DTO's derive writes a function for a closure that says the
+/// element's type and for nothing else. A DTO that keeps functions of its
+/// own (its source is one the crate root cannot name) therefore writes such
+/// a closure around the source's function; one that keeps none names the
+/// function as before. The rule of a field `partial` leaves alone (an
+/// `Option` already) stays a path.
+#[test]
+fn a_partial_dto_that_keeps_its_functions_writes_closures() {
+    let source = "#[derive(vespera::Schema)] pub struct Hid { \
+                  #[garde(custom(check))] pub n: usize, \
+                  #[garde(custom(present))] pub m: Option<usize> }";
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod first; pub mod open;").unwrap();
+    std::fs::write(src.join("first.rs"), format!("mod hidden {{ {source} }}")).unwrap();
+    std::fs::write(src.join("open.rs"), source).unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let _call_site = set_test_call_site_module("crate::first");
+    let closure = "inner (custom (| __vespera_value : & usize , __vespera_context | \
+                   { (< crate :: first :: hidden :: Hid > :: __vespera_garde_n_0) \
+                   (__vespera_value , __vespera_context) }))";
+    for (dsl, forwards) in [
+        ("Kept from crate::first::hidden::Hid, partial", true),
+        ("Told from crate::open::Hid, partial", false),
+        (
+            "Bare from crate::first::hidden::Hid, partial, ignore",
+            false,
+        ),
+    ] {
+        let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
+        let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+        let dto = tokens.to_string();
+        assert_eq!(dto.contains(closure), forwards, "{dto}");
+        assert_eq!(dto.contains("inner (custom (<"), !forwards, "{dto}");
+        assert!(
+            dto.contains("custom (<") && dto.contains(":: __vespera_garde_m_0)"),
+            "{dto}"
+        );
+        // The derive writes the functions, not `schema_type!`.
+        assert!(!dto.contains("__vespera_rule_fn"), "{dto}");
+    }
+}
+
+/// Cycle 2 round 10: an `ignore`d DTO registered under a `name` derives
+/// nothing, yet a DTO can be made of it. Where it must keep functions of its
+/// own (a source the crate root cannot name), `schema_type!` writes them
+/// itself and the stored entry records them; where it need not, or under a
+/// `name` alone, nothing changes.
+#[test]
+fn a_named_dto_without_a_derive_gets_its_functions_from_schema_type() {
+    let source = "#[derive(vespera::Schema)] pub struct Hid { \
+                  #[garde(custom(check))] pub n: usize, \
+                  #[garde(inner(custom(|v: &u8, _: &()| check(v))))] pub k: Vec<u8> }";
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod first; pub mod open;").unwrap();
+    std::fs::write(src.join("first.rs"), format!("mod hidden {{ {source} }}")).unwrap();
+    std::fs::write(src.join("open.rs"), source).unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let _call_site = set_test_call_site_module("crate::first");
+    let functions = ["__vespera_garde_n_0", "__vespera_garde_k_0"].map(String::from);
+    for (dsl, written) in [
+        (
+            "Kept from crate::first::hidden::Hid, ignore, name = \"KeptDto\"",
+            &functions[..],
+        ),
+        (
+            "Told from crate::open::Hid, ignore, name = \"ToldDto\"",
+            &[],
+        ),
+        (
+            "Derived from crate::first::hidden::Hid, name = \"DerivedDto\"",
+            &[],
+        ),
+    ] {
+        let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
+        let (tokens, metadata) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+        let dto = tokens.to_string();
+        assert_eq!(metadata.unwrap().rule_fns, written, "{dsl}");
+        assert_eq!(
+            dto.contains("__vespera_rule_fn !"),
+            !written.is_empty(),
+            "{dto}"
+        );
+        assert_eq!(dto.contains("impl Kept {"), !written.is_empty(), "{dto}");
+    }
+}

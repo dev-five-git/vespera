@@ -365,8 +365,7 @@ pub(super) fn find_struct_in_module(
         }
     }
     let module_path: Vec<String> = module_segments.iter().map(ToString::to_string).collect();
-    let items = crate::schema_macro::module_scope::module_items(&module_path)?;
-    crate::schema_macro::module_scope::struct_in_items(&items, struct_name)
+    crate::schema_macro::module_scope::module_struct(&module_path, struct_name)
 }
 
 /// Resolves a bare struct in the supplied file — at its top level or, when
@@ -420,10 +419,8 @@ fn find_bare_struct_in_inline_module(
     struct_name: &str,
     module: &[String],
 ) -> Result<(StructMetadata, Vec<String>), LookupError> {
-    use crate::schema_macro::module_scope::{module_items, struct_in_items};
-    let own = module_items(module)
-        .and_then(|items| struct_in_items(&items, struct_name))
-        .map(|definition| {
+    let own =
+        crate::schema_macro::module_scope::module_struct(module, struct_name).map(|definition| {
             (
                 StructMetadata::new_model(struct_name.to_string(), definition),
                 module.to_vec(),
@@ -452,9 +449,7 @@ fn imported_struct(
     struct_name: &str,
     module: &[String],
 ) -> Result<Option<(StructMetadata, Vec<String>)>, LookupError> {
-    use crate::schema_macro::module_scope::{
-        Resolved, module_items, resolve_name, struct_in_items,
-    };
+    use crate::schema_macro::module_scope::{Resolved, module_struct, resolve_name};
     let Resolved::Path(mut path) = resolve_name(&[struct_name.to_string()], module) else {
         return Ok(None);
     };
@@ -469,12 +464,11 @@ fn imported_struct(
     // and the rest its module, which must be non-empty.
     let defined = path.pop().filter(|_| !path.is_empty());
     let found = defined.and_then(|defined| {
-        module_items(&path)
-            .and_then(|items| struct_in_items(&items, &defined))
+        module_struct(&path, &defined)
             .map(|definition| (path.clone(), definition))
             .or_else(|| {
                 reexported_item(&path, &defined).and_then(|(defined_in, name)| {
-                    let definition = struct_in_items(&module_items(&defined_in)?, &name)?;
+                    let definition = module_struct(&defined_in, &name)?;
                     Some((defined_in, definition))
                 })
             })
@@ -872,3 +866,5 @@ fn call_site_definition_in(
 mod tests;
 #[cfg(test)]
 mod tests_module_tree;
+#[cfg(test)]
+mod tests_struct_index;

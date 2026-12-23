@@ -772,11 +772,15 @@ fn profile_summary_report() -> Option<String> {
         ]
     });
     let (derived_entries, derived_deps) = derived::retained();
+    let (index_modules, index_bytes) = super::module_scope::retained_struct_indexes();
     let lines = lines
         .into_iter()
-        .chain(std::iter::once(format!(
-            "  retained derived: {derived_entries} entries, {derived_deps} deps"
-        )))
+        .chain([
+            format!("  retained derived: {derived_entries} entries, {derived_deps} deps"),
+            format!(
+                "  retained struct indexes: {index_modules} modules, {index_bytes} definition bytes"
+            ),
+        ])
         .chain(profile::report_lines());
     Some(lines.fold(String::new(), |mut report, line| {
         report.push_str(&line);

@@ -36,7 +36,9 @@ use resolve::{Check, Resolver};
 use walker::{Walker, import_around};
 
 pub use locals::{GardeSource, RuleScope};
-pub use rule_fns::{RuleFn, has_custom_rule, mark_rule_fns, name_rule_fns, no_rule_fns, rule_fns};
+pub use rule_fns::{
+    RuleFn, Take, has_custom_rule, mark_rule_fns, name_rule_fns, no_rule_fns, rule_fns,
+};
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
 /// so the list is not parsed as `syn::Meta`).

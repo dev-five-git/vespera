@@ -454,6 +454,16 @@ impl<K: std::hash::Hash + Eq, T: Clone> TrackedMemo<K, T> {
         self.entries.get_mut(key).and_then(Tracked::get)
     }
 
+    /// How many entries are held.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The values held, as computed (unvalidated): what the memo keeps alive.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.values().map(Tracked::peek)
+    }
+
     /// Store `entry` for `key`, sweeping stale entries first when due.
     pub fn insert(&mut self, key: K, entry: Tracked<T>) {
         if let Some(oldest) = super::sweep::due(&mut self.swept) {
