@@ -11,9 +11,11 @@ use super::module_scope::{
     ModuleScope, Namespace, Resolved, module_scope, path_tokens, resolve_name, resolve_value_name,
     segment_ident,
 };
+use alias_names::{ALIAS_CRATES, CHRONO_ONLY_NAMES, SEA_ORM_PATH_ALIASES, SEA_ORM_PRELUDE_NAMES};
 use refusal::{refuse_unreadable, unreadable};
 use value_fallback::PathOrigin;
 
+mod alias_names;
 mod nested;
 mod refusal;
 mod std_names;
@@ -785,61 +787,6 @@ impl TypeResolver<'_> {
         })
     }
 }
-
-/// Aliases converted whatever path spells them (`sea_orm::prelude::DateTimeUtc`).
-const SEA_ORM_PATH_ALIASES: &[&str] = &[
-    "DateTimeWithTimeZone",
-    "DateTimeUtc",
-    "DateTimeLocal",
-    "FieldData",
-    "NamedTempFile",
-];
-
-/// The crates whose paths may spell one of [`SEA_ORM_PATH_ALIASES`].
-const ALIAS_CRATES: &[&str] = &["sea_orm", "vespera", "axum_typed_multipart", "tempfile"];
-
-/// chrono names the bare alias maps to `vespera::chrono` whatever the globs
-/// import: no other crate's common type carries them (R24-SM4-L1).
-const CHRONO_ONLY_NAMES: &[&str] = &["NaiveDate", "NaiveDateTime", "NaiveTime", "FixedOffset"];
-
-/// The names sea-orm's `prelude` exports that a bare SeaORM-glob name can
-/// resolve to (the aliases above, `Uuid`, `Decimal`, ..). The feature-gated
-/// ones (`Date` / `Time` / `DateTime` behind `with-chrono`, `TimeDateTime`
-/// behind `with-time`, `IpNetwork` behind `with-ipnetwork`, ...) are exported
-/// only with their feature, which the macro cannot see, so they are taken as
-/// exported (R43-SM4-M1: `IpNetwork` and `TimeDateTime` were routed to an
-/// external glob, which does not export them).
-const SEA_ORM_PRELUDE_NAMES: &[&str] = &[
-    "Value",
-    "Json",
-    "Date",
-    "Time",
-    "DateTime",
-    "DateTimeWithTimeZone",
-    "DateTimeUtc",
-    "DateTimeLocal",
-    "ChronoDate",
-    "ChronoTime",
-    "ChronoDateTime",
-    "ChronoDateTimeWithTimeZone",
-    "ChronoDateTimeUtc",
-    "ChronoUtc",
-    "ChronoDateTimeLocal",
-    "ChronoUnixTimestamp",
-    "ChronoUnixTimestampMillis",
-    "TimeDate",
-    "TimeTime",
-    "TimeDateTime",
-    "TimeDateTimeWithTimeZone",
-    "TimeUnixTimestamp",
-    "TimeUnixTimestampMillis",
-    "Uuid",
-    "TextUuid",
-    "Decimal",
-    "BigDecimal",
-    "IpNetwork",
-    "PgVector",
-];
 
 /// Re-roots every path of an array length expression ([`TypeResolver::len_path`]),
 /// and every type a path inside it names (`size_of::<Hash>()`, R53-SM4-L2).
