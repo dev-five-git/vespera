@@ -23,7 +23,7 @@ use std::rc::Rc;
 use quote::quote;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
-use super::super::file_cache::{Tracked, TrackedMemo};
+use super::super::file_cache::{Tracked, TrackedMemo, tracked};
 use super::{ident_name, module_items};
 
 /// The definitions of a module's structs by name (raw prefix stripped).
@@ -76,9 +76,19 @@ pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
     let index = cached.unwrap_or_else(|| {
         #[cfg(test)]
         BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let entry =
-            Tracked::compute(|| module_items(module_path).map(|items| Rc::new(index_of(&items))));
-        let index = entry.peek().clone();
+        // The lookup that asks for a struct of the module asks for the
+        // module's scope next: both come from this one parse of its files
+        // (cycle 2 round 11; round 10 parsed them once for each).
+        let ((index, scope), deps) = tracked(|| {
+            let items = module_items(module_path);
+            let index = items.as_deref().map(|items| Rc::new(index_of(items)));
+            let scope = items.and_then(|items| super::scope_from(module_path, &items));
+            (index, scope)
+        });
+        if let Some((key, scope)) = scope {
+            super::keep_scope(key, scope, deps.clone());
+        }
+        let entry = Tracked::of(index.clone(), deps);
         INDEXES.with(|memo| memo.borrow_mut().insert(key, entry));
         index
     });
@@ -180,5 +190,187 @@ mod tests {
 
         let items = module_items(&module).unwrap();
         assert_eq!(struct_in_items(&items, "A"), Some(a));
+    }
+
+    /// A crate of the files `files` (path below `src`, text).
+    fn crate_of(files: &[(&str, &str)]) -> (tempfile::TempDir, impl Drop + use<>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (name, text) in files {
+            let file = dir.path().join("src").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            crate::trust::test_support::backdate(&file);
+        }
+        let guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        bump_epoch();
+        (dir, guard)
+    }
+
+    /// The field of `crate::models::A` as the index has it.
+    fn field_of_a() -> Option<String> {
+        let a = module_struct(&path("crate::models"), "A")?;
+        let a: syn::ItemStruct = syn::parse_str(&a).unwrap();
+        let field = a.fields.iter().next().unwrap();
+        Some(field.ident.as_ref().unwrap().to_string())
+    }
+
+    /// The index depends on every file its walk read or looked for, not only
+    /// on the one that holds the struct: a stale definition would be a DTO of
+    /// a struct the crate no longer has. `mod models;` is `models.rs`, else
+    /// `models/mod.rs`: the first was looked for and found missing.
+    #[test]
+    fn a_file_the_walk_only_looked_for_is_an_input() {
+        let files = [
+            ("lib.rs", "pub mod models;"),
+            ("models/mod.rs", "pub struct A { pub directory: u8 }"),
+        ];
+        let (dir, _guard) = crate_of(&files);
+        assert_eq!(field_of_a().as_deref(), Some("directory"));
+        let file = dir.path().join("src/models.rs");
+        std::fs::write(file, "pub struct A { pub file: u8 }").unwrap();
+        bump_epoch();
+        assert_eq!(field_of_a().as_deref(), Some("file"));
+    }
+
+    /// The target of a `#[path]` is read like any module file.
+    #[test]
+    fn the_target_of_a_path_attribute_is_an_input() {
+        let files = [
+            ("lib.rs", "#[path = \"placed.rs\"] pub mod models;"),
+            ("placed.rs", "pub struct A { pub before: u8 }"),
+        ];
+        let (dir, _guard) = crate_of(&files);
+        assert_eq!(field_of_a().as_deref(), Some("before"));
+        let file = dir.path().join("src/placed.rs");
+        std::fs::write(file, "pub struct A { pub after: u8 }").unwrap();
+        bump_epoch();
+        assert_eq!(field_of_a().as_deref(), Some("after"));
+    }
+
+    /// The file that declares the module says where it lives: a `#[path]`
+    /// (or an inline body) its `mod` declaration gains moves the module while
+    /// the file that held it is unchanged.
+    #[rstest::rstest]
+    #[case::path("#[path = \"placed.rs\"] pub mod models;", Some("placed"))]
+    #[case::inline("pub mod models { pub struct A { pub inline: u8 } }", Some("inline"))]
+    #[case::inline_without_it("pub mod models { pub struct B; }", None)]
+    fn the_declaring_file_is_an_input(#[case] declared: &str, #[case] expected: Option<&str>) {
+        let files = [
+            ("lib.rs", "pub mod models;"),
+            ("models.rs", "pub struct A { pub plain: u8 }"),
+            ("placed.rs", "pub struct A { pub placed: u8 }"),
+        ];
+        let (dir, _guard) = crate_of(&files);
+        assert_eq!(field_of_a().as_deref(), Some("plain"));
+        std::fs::write(dir.path().join("src/lib.rs"), declared).unwrap();
+        bump_epoch();
+        assert_eq!(field_of_a().as_deref(), expected);
+    }
+
+    /// One thread may expand for several crates (a long-lived host): the
+    /// index of `crate::models` is the one of the crate being expanded. The
+    /// module is inline in the root, so it is read through the module tree,
+    /// whose root is the layout's.
+    #[test]
+    fn an_index_belongs_to_its_crate() {
+        let root = |field: &str| format!("pub mod models {{ pub struct A {{ pub {field}: u8 }} }}");
+        let (first, guard) = crate_of(&[("lib.rs", &root("first"))]);
+        assert_eq!(field_of_a().as_deref(), Some("first"));
+        drop(guard);
+        let (_second, guard) = crate_of(&[("lib.rs", &root("second"))]);
+        assert_eq!(field_of_a().as_deref(), Some("second"));
+        drop(guard);
+        // Back in the first crate, whose files did not change: its own index.
+        let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", first.path());
+        bump_epoch();
+        let before = index_builds();
+        assert_eq!(field_of_a().as_deref(), Some("first"));
+        assert_eq!(index_builds(), before, "kept per crate layout");
+    }
+
+    /// The parse that gives a module's struct index gives its scope too: the
+    /// lookup that found a struct there resolves the names of its fields in
+    /// that scope next (round 10 parsed the module's files once for each).
+    /// A scope the thread already has is kept.
+    #[test]
+    fn the_walk_of_an_index_gives_the_scope() {
+        use crate::schema_macro::file_cache::ast_parse_count;
+        use crate::schema_macro::module_scope::module_scope;
+        let root = "pub mod models { use std::fmt::Debug; pub struct A { pub a: u8 } fn f() {} } \
+                    pub mod scoped { pub struct B; }";
+        let (_dir, _guard) = crate_of(&[("lib.rs", root)]);
+        let before = ast_parse_count();
+        assert!(module_struct(&path("models"), "A").is_some());
+        assert_eq!(ast_parse_count() - before, 1);
+        let scope = module_scope(&path("crate::models")).unwrap();
+        assert!(scope.locals.contains("A") && scope.locals.contains("f"));
+        assert_eq!(scope.imports["Debug"], [path("std::fmt::Debug")]);
+        assert_eq!(ast_parse_count() - before, 1, "one parse for both");
+        // The next expansion confirms both against the same file.
+        bump_epoch();
+        assert!(module_struct(&path("models"), "A").is_some());
+        assert!(module_scope(&path("crate::models")).is_some());
+        assert_eq!(ast_parse_count() - before, 1);
+
+        // Asked the other way round, the scope is the one the thread has.
+        let scoped = module_scope(&path("crate::scoped")).unwrap();
+        assert!(module_struct(&path("crate::scoped"), "B").is_some());
+        let kept = module_scope(&path("crate::scoped")).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&scoped, &kept));
+    }
+
+    /// A definition kept as text reads back as the struct the file holds:
+    /// what a schema's description is made of (doc lines with quotes,
+    /// backslashes, braces and non-ASCII text, a block comment of several
+    /// lines) and what an attribute says (a raw string, a negative default,
+    /// literal suffixes, a lifetime) are the same values.
+    #[test]
+    fn a_definition_reads_back_as_written() {
+        let source = r#"
+            /// A "quoted" line, a \ and a {brace}.
+            ///   indented, then 한글 and é.
+            /** a block
+                of two lines */
+            #[serde(rename = r"raw \name")]
+            pub struct A<'a> {
+                /// Field doc with `code` and a trailing \
+                #[sea_orm(default_value = -1)]
+                #[schema(example = 1.5f32, minimum = 0x10u8, pattern = r"^\d+$")]
+                pub a: &'a str,
+            }"#;
+        let (_dir, _guard) = crate_of(&[("lib.rs", &format!("pub mod models {{ {source} }}"))]);
+        let kept = module_struct(&path("crate::models"), "A").unwrap();
+        let kept: syn::ItemStruct = syn::parse_str(&kept).unwrap();
+        let written: syn::ItemStruct = syn::parse_str(source).unwrap();
+        assert_eq!(kept, written);
+        let docs = crate::parser::schema::extract_doc_comment(&kept.attrs).unwrap();
+        assert!(
+            docs.contains(r#"A "quoted" line, a \ and a {brace}."#),
+            "{docs}"
+        );
+        assert!(
+            docs.contains("한글 and é") && docs.contains("of two lines"),
+            "{docs}"
+        );
+    }
+
+    /// Of two structs of one name (`#[cfg]` twins) the index keeps the first
+    /// the build does not drop, the one a walk of the items finds; a struct
+    /// of an inline child module, an enum and a type alias are no struct of
+    /// the module.
+    #[test]
+    fn the_first_struct_the_build_keeps_is_the_modules() {
+        let models = "#[cfg(any())] pub struct A { pub dropped: u8 } \
+                      #[cfg(feature = \"x\")] pub struct A { pub first: u8 } \
+                      #[cfg(not(feature = \"x\"))] pub struct A { pub second: u8 } \
+                      pub mod inner { pub struct Nested; } \
+                      pub enum E { V } pub type T = u8; pub union U { a: u8 }";
+        let (_dir, _guard) = crate_of(&[("lib.rs", &format!("pub mod models {{ {models} }}"))]);
+        assert_eq!(field_of_a().as_deref(), Some("first"));
+        let module = path("crate::models");
+        for other in ["Nested", "E", "T", "U", "inner"] {
+            assert_eq!(module_struct(&module, other), None, "{other}");
+        }
+        assert!(module_struct(&path("crate::models::inner"), "Nested").is_some());
     }
 }

@@ -135,7 +135,7 @@ pub use lookups::{
     get_struct_from_schema_path,
 };
 pub use shared::Shared;
-pub use tracked::{PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
+pub use tracked::{Deps, PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
 
 /// Cached directory walk for a single `src_dir`.
 ///
@@ -472,6 +472,12 @@ fn get_manifest_dir_inner(cache: &mut FileCache) -> Option<String> {
     cache.manifest_dir.clone_from(&dir);
     cache.manifest_dir_epoch = epoch;
     dir
+}
+
+/// How many files this thread has parsed (full and shallow parses).
+#[cfg(test)]
+pub fn ast_parse_count() -> usize {
+    FILE_CACHE.with(|cache| cache.borrow().ast_parses)
 }
 
 /// Get a parsed `syn::File` for the given path.

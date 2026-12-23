@@ -26,6 +26,7 @@ use quote::quote;
 use super::file_cache;
 
 mod aliases;
+mod attribute_macros;
 mod declared;
 mod file_lines;
 mod import_namespace;
@@ -35,6 +36,7 @@ mod reroot;
 mod struct_index;
 mod tokens;
 pub use aliases::{AliasTarget, SegmentArgs};
+pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
 pub use declared::declared_module_of;
 #[cfg(test)]
 pub use file_lines::item_module_chain;
@@ -377,6 +379,10 @@ pub struct ModuleScope {
     enum_variants: HashMap<String, Vec<String>>,
     /// What each value-namespace name the module defines is.
     value_kinds: HashMap<String, ValueKind>,
+    /// The child modules declared under an attribute that may be an attribute
+    /// macro, which receives the module and may rewrite its items
+    /// (`attribute_macros.rs`).
+    macro_mods: HashSet<String>,
 }
 
 impl ModuleScope {
@@ -395,6 +401,11 @@ impl ModuleScope {
             let name = ident_name(ident);
             if let Some(kind) = ValueKind::of(item) {
                 scope.value_kinds.insert(name.clone(), kind);
+            }
+            if let syn::Item::Mod(module) = item
+                && !module.attrs.iter().all(|attr| inert(&attr.meta))
+            {
+                scope.macro_mods.insert(name.clone());
             }
             if let syn::Item::Enum(item_enum) = item {
                 let variants = item_enum
@@ -636,10 +647,10 @@ fn normalize_use_path(path: &[String], module: &[String], locals: &HashSet<Strin
     }
 }
 
-type ScopeCache = file_cache::TrackedMemo<
-    (Option<super::crate_layout::CrateLayout>, Vec<String>),
-    Option<Arc<ModuleScope>>,
->;
+/// A scope of this thread: crate layout, module path (`crate::..`).
+type ScopeKey = (Option<super::crate_layout::CrateLayout>, Vec<String>);
+
+type ScopeCache = file_cache::TrackedMemo<ScopeKey, Option<Arc<ModuleScope>>>;
 
 thread_local! {
     static SCOPES: RefCell<ScopeCache> = RefCell::new(file_cache::TrackedMemo::new());
@@ -684,6 +695,31 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
         scopes.borrow_mut().insert(key, entry);
     });
     scope
+}
+
+/// The scope of the module at `module_path` (as [`module_items`] reads it)
+/// built from `items`, its items, when this thread keeps none for it:
+/// [`struct_index`] parses a module for its struct definitions, and the
+/// lookup that asked wants the module's scope next. `None` when the thread
+/// has the scope, or the path is one [`module_scope`] does not answer. The
+/// scope comes with the key [`keep_scope`] stores it under (`crate::a::b`
+/// for `a::b` too, as [`module_items`] reads both).
+fn scope_from(module_path: &[String], items: &[syn::Item]) -> Option<(ScopeKey, Arc<ModuleScope>)> {
+    let path = std::iter::once("crate".to_string())
+        .chain(crate_relative(module_path)?.iter().cloned())
+        .collect();
+    let key: ScopeKey = (super::crate_layout::crate_layout(), path);
+    let kept = SCOPES.with(|scopes| scopes.borrow_mut().get(&key).is_some());
+    (!kept).then(|| {
+        let scope = Arc::new(ModuleScope::build(items, &key.1));
+        (key, scope)
+    })
+}
+
+/// Keeps a scope of [`scope_from`], computed from the inputs `deps`.
+fn keep_scope(key: ScopeKey, scope: Arc<ModuleScope>, deps: file_cache::Deps) {
+    let entry = file_cache::Tracked::of(Some(scope), deps);
+    SCOPES.with(|scopes| scopes.borrow_mut().insert(key, entry));
 }
 
 /// The target of the `type name = ..;` alias of the module at `module` (as

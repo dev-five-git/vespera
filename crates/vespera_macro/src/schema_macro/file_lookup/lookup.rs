@@ -6,7 +6,7 @@ use syn::Type;
 
 use super::fk::names_other_crate;
 use crate::metadata::StructMetadata;
-use crate::schema_macro::crate_layout::{CrateLayout, layout_for};
+use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, layout_for};
 
 /// Why a source struct lookup failed.
 #[derive(Debug, Clone)]
@@ -179,7 +179,13 @@ pub(super) fn find_struct_with_call_site(
     // Get CARGO_MANIFEST_DIR to locate src folder (cached to avoid repeated syscalls)
     let manifest_dir = crate::schema_macro::file_cache::get_manifest_dir()
         .ok_or(LookupError::MissingManifestDir)?;
-    let layout = layout_for(Path::new(&manifest_dir), call_site);
+    // The layout of the call site the compiler reports is kept per
+    // expansion (`crate_layout`, the same computation); only a call site
+    // handed in (unit tests) is computed here. Cycle 2 round 11: every
+    // `schema_type!` call computed it again (300 calls, 310 computations).
+    let memoized = crate_layout()
+        .filter(|_| crate::schema_macro::crate_layout::call_site_file().as_deref() == call_site);
+    let layout = memoized.unwrap_or_else(|| layout_for(Path::new(&manifest_dir), call_site));
     let src_dir = &layout.module_dir;
 
     // Extract path segments from the type

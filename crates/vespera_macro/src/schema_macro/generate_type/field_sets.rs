@@ -111,13 +111,17 @@ impl<'a> RuleFnNaming<'a> {
         source_module: &'a [String],
         call_site: Option<&'a [String]>,
         source_vis: &syn::Visibility,
+        custom_rules: bool,
     ) -> Self {
         // An `ignore`d DTO without a `name` is stored nowhere: no DTO reads it.
         let read = !input.ignore_schema || input.schema_name.is_some();
         Self {
             source_module,
             call_site,
-            forwards: read && !named_anywhere(source_module, source_vis),
+            // Asked only of a source with a rule: the answer opens the scopes
+            // of the modules around it (cycle 2 round 11: round 10 asked on
+            // every `schema_type!` call).
+            forwards: custom_rules && read && !named_anywhere(source_module, source_vis),
             partial: build_partial_config(&input.partial),
         }
     }
@@ -266,9 +270,13 @@ mod tests {
             syn::parse_str(&format!("Dto from {module}::S{options}")).unwrap();
         let (source, call_site) = (path(module), path("crate::routes"));
         let public: syn::Visibility = syn::parse_quote!(pub);
-        let naming = RuleFnNaming::new(&input, &source, Some(&call_site), &public);
+        let naming = RuleFnNaming::new(&input, &source, Some(&call_site), &public, true);
         let field = syn::parse::Parser::parse_str(syn::Field::parse_named, field).unwrap();
         assert_eq!(naming.of(&field), expected);
+        // A source without a rule has no function to forward: nothing is
+        // asked about its module.
+        let plain = RuleFnNaming::new(&input, &source, Some(&call_site), &public, false);
+        assert!(!plain.forwards);
     }
 
     #[rstest]
