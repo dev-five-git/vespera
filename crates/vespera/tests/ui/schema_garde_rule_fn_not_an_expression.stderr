@@ -1,0 +1,21 @@
+error: expected expression, found `let` statement
+  --> tests/ui/schema_garde_rule_fn_not_an_expression.rs:10:44
+   |
+10 |         #[garde(custom(|v: &usize, _: &()| let))]
+   |                        ------------------- ^^^
+   |                        |
+   |                        while parsing the body of this closure
+   |
+   = note: only supported directly in conditions of `if` and `while` expressions
+
+error: proc-macro derive produced unparsable tokens
+ --> tests/ui/schema_garde_rule_fn_not_an_expression.rs:8:34
+  |
+8 |     #[derive(serde::Deserialize, vespera::Schema, garde::Validate)]
+  |                                  ^^^^^^^^^^^^^^^
+
+error: unexpected end of input, expected one of: identifier, `::`, `<`, `_`, literal, `const`, `ref`, `mut`, `&`, parentheses, square brackets, `..`, `const`
+  --> tests/ui/schema_garde_rule_fn_not_an_expression.rs:10:47
+   |
+10 |         #[garde(custom(|v: &usize, _: &()| let))]
+   |                                               ^

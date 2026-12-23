@@ -78,4 +78,8 @@ fn ui_diagnostics() {
     // comes alone, without an E0599 per rule and DTO.
     #[cfg(feature = "validation")]
     t.compile_fail("tests/ui/schema_type_garde_rule_fn_refused_derive.rs");
+    // A closure rule is not parsed before its function is written: one whose
+    // body is not an expression is reported by rustc, beside garde's error.
+    #[cfg(feature = "validation")]
+    t.compile_fail("tests/ui/schema_garde_rule_fn_not_an_expression.rs");
 }

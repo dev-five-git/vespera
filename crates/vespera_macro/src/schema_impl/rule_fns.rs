@@ -24,7 +24,8 @@ pub fn emit(input: &syn::DeriveInput) -> (TokenStream, Vec<String>) {
     }
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let items = fns.iter().map(item);
+    let frame = Frame::new();
+    let items = fns.iter().map(|rule| frame.item(rule));
     let tokens = quote! {
         impl #impl_generics #ident #ty_generics #where_clause {
             #(#items)*
@@ -36,30 +37,75 @@ pub fn emit(input: &syn::DeriveInput) -> (TokenStream, Vec<String>) {
 /// One hidden function: the rule called the way garde's derive calls it
 /// (`(rule)(value, context)`, any `Ok` type, a `garde::Error`), with the
 /// two parameters named so that no item of the module is shadowed. It
-/// carries no `allow`: its name starts with an underscore (no `dead_code`),
-/// its visibility and types are the field's, and what the rule's own tokens
-/// raise they raise in garde's impl too, where rustc reports it once.
-fn item(rule: &RuleFn) -> TokenStream {
-    let RuleFn {
-        name,
-        vis,
-        value,
-        context,
-        rule,
-    } = rule;
-    let name = syn::Ident::new(name, Span::call_site());
-    quote! {
-        #[doc(hidden)]
-        #vis fn #name(
-            __vespera_value: #value,
-            __vespera_context: #context,
-        ) -> ::garde::Result {
-            if let ::core::result::Result::Err(__vespera_error) =
-                (#rule)(__vespera_value, __vespera_context)
-            {
-                return ::core::result::Result::Err(__vespera_error);
+/// carries no `allow` of its own: its name starts with an underscore (no
+/// `dead_code`), its visibility and types are the field's, and what the
+/// rule's own tokens raise they raise in garde's impl too. The one `allow`
+/// is the one garde puts on the function it pastes the rule into
+/// (`clippy::needless_borrow`): without it a rule that is clean there
+/// (`|v: &String, c| check(&v, c)`) is a new clippy warning here, and a
+/// crate that forbids the lint is refused by garde's own `allow` already.
+///
+/// The tokens that are the same in every function are made once per
+/// expansion: each identifier and each group a macro makes is a round trip
+/// to the compiler, and a struct has a function per rule.
+struct Frame {
+    /// `#[doc(hidden)] #[allow(clippy::needless_borrow)]`
+    attrs: TokenStream,
+    /// `__vespera_value:`
+    value: TokenStream,
+    /// `__vespera_context:`
+    context: TokenStream,
+    /// `-> ::garde::Result`
+    returns: TokenStream,
+    /// `if let Err(__vespera_error) =`
+    guard: TokenStream,
+    /// `(__vespera_value, __vespera_context)`
+    call: TokenStream,
+    /// `{ return Err(__vespera_error); } Ok(())`
+    tail: TokenStream,
+}
+
+impl Frame {
+    fn new() -> Self {
+        Self {
+            attrs: quote!(#[doc(hidden)] #[allow(clippy::needless_borrow)]),
+            value: quote!(__vespera_value:),
+            context: quote!(__vespera_context:),
+            returns: quote!(-> ::garde::Result),
+            guard: quote!(if let ::core::result::Result::Err(__vespera_error) =),
+            call: quote!((__vespera_value, __vespera_context)),
+            tail: quote! {
+                {
+                    return ::core::result::Result::Err(__vespera_error);
+                }
+                ::core::result::Result::Ok(())
+            },
+        }
+    }
+
+    fn item(&self, rule: &RuleFn) -> TokenStream {
+        let Self {
+            attrs,
+            value: value_param,
+            context: context_param,
+            returns,
+            guard,
+            call,
+            tail,
+        } = self;
+        let RuleFn {
+            name,
+            vis,
+            value,
+            context,
+            rule,
+        } = rule;
+        let name = syn::Ident::new(name, Span::call_site());
+        quote! {
+            #attrs
+            #vis fn #name(#value_param #value, #context_param #context,) #returns {
+                #guard (#rule) #call #tail
             }
-            ::core::result::Result::Ok(())
         }
     }
 }

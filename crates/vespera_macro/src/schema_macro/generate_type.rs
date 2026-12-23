@@ -741,12 +741,17 @@ pub fn generate_schema_type_code(
 
     // `Schema` is derived unless `ignore` is set, with `#[schema(name = "...")]`
     // for a custom name. The `custom(..)` rules the DTO carries are the
-    // source's, so its own derive writes no hidden function for them.
+    // source's, so its own derive writes no hidden function for them: unless
+    // they name functions of a source some module of the crate cannot name.
+    // A DTO of this DTO then goes through this DTO's functions.
     let schema_derive = (!input.ignore_schema).then(|| quote! { vespera::Schema });
     let schema_name = input.schema_name.as_ref();
     let schema_name = schema_name.filter(|_| !input.ignore_schema);
     let schema_name_attr = schema_name.map(|name| quote! { #[schema(name = #name)] });
-    let no_rule_fns = (custom_rules && any_garde && !input.ignore_schema).then(no_rule_fns);
+    let derives = custom_rules && any_garde && !input.ignore_schema;
+    let forwards =
+        derives && rule_fns && !field_sets::named_anywhere(&source_module_path, &parsed_struct.vis);
+    let no_rule_fns = (derives && !forwards).then(no_rule_fns);
     let schema_name_attr = quote! { #schema_name_attr #no_rule_fns };
 
     // The `from_model` load reads the source column behind each relation it

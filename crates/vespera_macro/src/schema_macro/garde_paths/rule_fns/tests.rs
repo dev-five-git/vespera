@@ -7,7 +7,7 @@ use rstest::rstest;
 use super::*;
 
 /// The struct `text` declares.
-fn item(text: &str) -> syn::ItemStruct {
+pub(super) fn item(text: &str) -> syn::ItemStruct {
     syn::parse_str(text).unwrap()
 }
 
@@ -30,7 +30,7 @@ fn written(text: &str) -> Vec<String> {
 }
 
 /// The names of the functions the derive writes for `text`.
-fn names(text: &str) -> Vec<String> {
+pub(super) fn names(text: &str) -> Vec<String> {
     let item = item(text);
     let rules = rule_fns(&item.attrs, &item.fields);
     rules.into_iter().map(|rule| rule.name).collect()
@@ -38,7 +38,7 @@ fn names(text: &str) -> Vec<String> {
 
 /// A struct with the one field `n: usize` carrying `attrs`, beside the
 /// checked field `other` and the skipped field `skipped`.
-fn with_field(attrs: &str) -> String {
+pub(super) fn with_field(attrs: &str) -> String {
     format!(
         "struct S {{ {attrs} pub n: usize, #[garde(range(max = 5))] pub other: usize, #[garde(skip)] pub skipped: usize }}"
     )
@@ -333,7 +333,9 @@ fn custom_rule_gate(#[case] attrs: &str, #[case] expected: bool) {
 }
 
 /// A crate whose `crate::models` is `models`.
-fn crate_with(models: &str) -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
+pub(super) fn crate_with(
+    models: &str,
+) -> (tempfile::TempDir, crate::env_access::test_env::EnvGuard) {
     let dir = tempfile::TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();

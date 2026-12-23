@@ -158,21 +158,57 @@ cargo insta review
   `custom(<Source>::__vespera_garde_<field>_<n>)`. The derive and
   `schema_type!` decide through ONE walk (`garde_paths/rule_fns.rs`,
   `walk_field`): never give either its own copy of the rules for "has a
-  function" or of the name. The function carries no `#[allow]` (E0453 under a
-  `forbid`): its name starts with `_` (no `dead_code`) and its visibility is
-  its field's (`pub(crate)` for `pub`), so it names no type more private than
-  itself that the field does not. A stored entry records the functions its
-  derive wrote (`StructMetadata::rule_fns`); a struct read from its file is
-  asked for an unconditional derive of `vespera::Schema`.
+  function" or of the name. The function carries no `#[allow]` of its own
+  (E0453 under a `forbid`): its name starts with `_` (no `dead_code`) and its
+  visibility is its field's (`pub(crate)` for `pub`), so it names no type more
+  private than itself that the field does not. The one `allow` it has is the
+  one garde puts on the function it pastes the rule into
+  (`clippy::needless_borrow`; cycle 2 round 9: without it
+  `|v: &String, c| check(&v, c)` was a new clippy warning on every such
+  struct, and a crate that forbids the lint is refused by garde's `allow`
+  already). A stored entry records the functions its derive wrote
+  (`StructMetadata::rule_fns`); a struct read from its file is asked for an
+  unconditional derive of `vespera::Schema`.
+- THE DERIVE PAYS FOR EVERY `custom(..)` RULE, DTO OR NOT (cycle 2 round 9):
+  keep the walk on token trees. Each group a macro reads and each identifier
+  or group it makes is a round trip to the compiler, and a closure is made of
+  groups. `has_custom_rule` / `custom_garde` look only where a rule stands
+  (the list, `inner(..)`, `if(..)`); `list_rules` reads a list of `name` /
+  `name(..)` rules off its trees (any other list is parsed, the result is the
+  parser's); `plain_closure` answers a two-parameter closure that names nothing
+  garde binds without parsing it (the parse of the body was 64 µs of the
+  108 µs a rule cost); the derive builds no marked list; the tokens every
+  function shares are made once per expansion (`schema_impl/rule_fns.rs`,
+  `Frame`). The scan may only skip work: `the_scan_answers_what_the_parse_answers`
+  holds every shape against the parse. It trusts the body to be an expression,
+  so a rule that is not one is reported by rustc ("expected expression", then
+  "proc-macro derive produced unparsable tokens") beside garde's own error.
+  500 structs x 5 closure rules, no DTO, `#[derive(Schema)]` total: 392 ms
+  before the functions existed, 658 ms with them, 480 ms now; a struct
+  without a `custom` rule costs nothing measurable (2000 derives: 1098 vs
+  1100 ms).
 - A rule without a function is copied and re-rooted by the walker
   (`garde_paths.rs`), an approximation of name resolution with known limits
   (items a macro generates, traits the source module imports, names the DTO's
   module defines again, private items): a source without the derive (or with
   one under `cfg_attr`), a rule that reads what garde binds around it (a
-  sibling field, the `context(.. as name)` binding, `self`), a rule under
+  sibling field, the `context(.. as name)` binding, `self`; in a macro's
+  string a name counts as a whole word of the string's value) or what only
+  garde's function gives it (`Self::Context`, E0223 in an inherent impl; a
+  `return` outside a closure, which leaves `validate_into`), a rule under
   `inner(..)` that is no closure typing its first parameter, a field with a
   `garde` under `cfg_attr`, a field the DTO's module cannot read, a relation
   field, container rules, and the expression arguments of the other rules.
+  A DTO of a DTO copies the first DTO's `custom(<Source>::__vespera_garde_..)`
+  through the walker, which must name `Source` from the second module. A
+  `Source` the crate root cannot name (a private module on its path, a struct
+  that is not `pub(crate)`: `field_sets::named_anywhere`) cannot be named from
+  every module, so the first DTO is then NOT given `#[schema(__no_rule_fns)]`:
+  its derive writes functions that call the source's, and the second DTO
+  names those (cycle 2 round 9; the walker refused the second DTO, which
+  compiled when the closure was copied twice). Not covered: a first DTO with
+  `ignore` (no derive, no function) or `partial` (the rule sits under
+  `inner(..)` as a path).
   `crates/vespera/tests/garde_rule_fn_oracle*.rs` is the differential oracle of
   the functions, `garde_reroot_oracle*.rs` the walker's.
 - Filesystem I/O happens at compile time (can affect IDE)
