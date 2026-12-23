@@ -37,10 +37,7 @@ use super::transformation::{
     renamed_field_serde_rename, reroot_serde_paths, should_skip_field, should_wrap_in_option,
 };
 use super::type_utils::{extract_module_path, extract_type_name, is_option_type, is_seaorm_model};
-use super::validation::{
-    SpannedSource, extract_source_field_names, resolve_filter_names, validate_add_field_idents,
-    validate_included, validate_partial_fields, validate_relation_adapters, validate_rename_fields,
-};
+use super::validation::{SpannedSource, extract_source_field_names};
 use crate::metadata::StructMetadata;
 use crate::parser::schema::SerdeSide;
 use crate::parser::strip_raw_prefix_owned;
@@ -106,80 +103,20 @@ pub fn generate_schema_type_code(
     // Include relation fields since they can be converted to Schema types
     let source_field_names = extract_source_field_names(&parsed_struct);
 
-    // Validate all field references exist in source struct; a diagnostic
-    // points at the offending name's literal.
+    // A diagnostic points at the offending name's literal.
     let at = SpannedSource {
         source_type: &input.source_type,
         spans: &input.spans,
     };
-    // `pick` / `omit` names resolve as in `schema!` (Rust identifier first).
-    let pick_set = resolve_filter_names(
-        "pick",
-        input.pick.as_ref(),
-        &parsed_struct,
-        &source_type_name,
-        &at,
-    )?;
-    let omit_set = resolve_filter_names(
-        "omit",
-        input.omit.as_ref(),
-        &parsed_struct,
-        &source_type_name,
-        &at,
-    )?;
-    validate_rename_fields(
-        input.rename.as_ref(),
-        &source_field_names,
-        &at,
-        &source_type_name,
-    )?;
-    validate_relation_adapters(
-        &input.relation_adapters,
-        &source_field_names,
-        &at,
-        &source_type_name,
-    )?;
-    // `add` field names also become struct identifiers via `syn::Ident::new`
-    // downstream, so reject a non-identifier / keyword name here as a spanned
-    // error instead of panicking the proc-macro during expansion.
-    validate_add_field_idents(input.add.as_ref(), &at)?;
     let partial_fields_to_validate = match &input.partial {
         Some(PartialMode::Fields(fields)) => Some(fields),
         _ => None,
     };
-    validate_partial_fields(
-        partial_fields_to_validate,
+    let (pick_set, omit_set) = params::validate(
+        input,
+        &parsed_struct,
         &source_field_names,
-        &at,
         &source_type_name,
-    )?;
-
-    // Build filter sets and rename map
-    validate_included(
-        "rename",
-        input.rename.iter().flatten().map(|(from, _)| from.as_str()),
-        &omit_set,
-        &pick_set,
-        &at,
-    )?;
-    validate_included(
-        "partial",
-        partial_fields_to_validate
-            .into_iter()
-            .flatten()
-            .map(String::as_str),
-        &omit_set,
-        &pick_set,
-        &at,
-    )?;
-    validate_included(
-        "relation_adapters",
-        input
-            .relation_adapters
-            .iter()
-            .map(|(field, _)| field.as_str()),
-        &omit_set,
-        &pick_set,
         &at,
     )?;
     let (partial_all, partial_set) = build_partial_config(&input.partial);
@@ -995,6 +932,7 @@ mod checks;
 mod field_sets;
 mod helper_key;
 mod multipart_carry;
+mod params;
 mod resolve;
 
 #[cfg(test)]
