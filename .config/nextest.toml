@@ -6,3 +6,10 @@
 [profile.default-miri]
 slow-timeout = { period = "120s", terminate-after = 5 }
 fail-fast = false
+
+# Longest first. These take 40 s to 5 minutes each under Miri; left in name
+# order they start last and run alone while the other cores idle (simulated
+# from the measured times: 570 s -> 444 s for the slower CI partition).
+[[profile.default-miri.overrides]]
+filter = 'test(/^(wire::tests::request_header_cap_is_shared_by_both_parsers|wire::tests_principal::entry_cap_is_enforced|streaming::tests::batch_is_capped_at_the_chunk_size)/)'
+priority = 100
