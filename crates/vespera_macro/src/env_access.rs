@@ -86,7 +86,7 @@ pub const COMPILER_ARGS_KEY: &str = "\u{0}vespera:compiler-args";
 /// `clippy-driver`), so this is the compiler's own invocation — the only
 /// place a macro can observe what cargo is building: `--test` for a test
 /// harness build (`cfg(test)` is otherwise invisible to proc macros) and
-/// `--out-dir <target>/<profile>/deps` for the real target directory.  In a
+/// `--out-dir <target>/<profile>/..` for the real target directory.  In a
 /// proc-macro server (rust-analyzer) it is the server's command line.  Read
 /// through [`process_args`], since `std` sees no arguments on a musl host.
 /// Honours the per-thread test override [`COMPILER_ARGS_KEY`].
