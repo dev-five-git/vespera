@@ -193,7 +193,7 @@ fn the_memo_follows_the_source_file() {
     let text = "#[derive(Schema)] struct Memo { #[garde(custom(check))] n: usize }";
     let marked = |expected: bool| {
         let mut item = item(text);
-        let marked = mark_rule_fns(&mut item, text, &[], &module, &|_| true);
+        let marked = mark_rule_fns(&mut item, text, &[], &module, &|_| Take::Named);
         assert_eq!(marked, expected);
     };
     marked(true);

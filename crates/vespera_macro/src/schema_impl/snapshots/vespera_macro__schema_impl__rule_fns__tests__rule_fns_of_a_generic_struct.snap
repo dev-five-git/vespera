@@ -2,50 +2,42 @@
 source: crates/vespera_macro/src/schema_impl/rule_fns.rs
 expression: "prettyplease::unparse(&file)"
 ---
-impl<'a, T: Clone, const N: usize> Page<'a, T, N>
-where
-    T: Bounded,
-{
-    #[doc(hidden)]
-    #[allow(clippy::needless_borrow)]
-    pub(crate) fn __vespera_garde_items_0(
-        __vespera_value: &Vec<T>,
-        __vespera_context: &&&Limits,
-    ) -> ::garde::Result {
-        if let ::core::result::Result::Err(__vespera_error) = (|v: &Vec<T>, c: &Limits| Self::check(
-            v,
-            c.max,
-            N,
-        ))(__vespera_value, __vespera_context) {
-            return ::core::result::Result::Err(__vespera_error);
-        }
-        ::core::result::Result::Ok(())
+const _: () = {
+    macro_rules! __vespera_rule_fn {
+        ($($tokens:tt)*) => {
+            $($tokens)*
+        };
     }
-    #[doc(hidden)]
-    #[allow(clippy::needless_borrow)]
-    pub(crate) fn __vespera_garde_items_1(
-        __vespera_value: &Vec<T>,
-        __vespera_context: &&&Limits,
-    ) -> ::garde::Result {
-        if let ::core::result::Result::Err(__vespera_error) = (checks::non_empty)(
-            __vespera_value,
-            __vespera_context,
-        ) {
-            return ::core::result::Result::Err(__vespera_error);
+    impl<'a, T: Clone, const N: usize> Page<'a, T, N>
+    where
+        T: Bounded,
+    {
+        __vespera_rule_fn! {
+            #[doc(hidden)] #[allow(clippy::needless_borrow)] pub (crate) fn
+            __vespera_garde_items_0(__vespera_value : & Vec < T >, __vespera_context : &
+            & & Limits,) -> ::garde::Result { if let
+            ::core::result::Result::Err(__vespera_error) = (| v : & Vec < T >, c : &
+            Limits | Self::check(v, c.max, N)) (__vespera_value, __vespera_context) {
+            return ::core::result::Result::Err(__vespera_error); }
+            ::core::result::Result::Ok(()) }
         }
-        ::core::result::Result::Ok(())
-    }
-    #[doc(hidden)]
-    #[allow(clippy::needless_borrow)]
-    pub(super) fn __vespera_garde_type_0(
-        __vespera_value: &char,
-        __vespera_context: &&&Limits,
-    ) -> ::garde::Result {
-        if let ::core::result::Result::Err(__vespera_error) = (|v: &char, _: &Limits| letter(
-            *v,
-        ))(__vespera_value, __vespera_context) {
-            return ::core::result::Result::Err(__vespera_error);
+        __vespera_rule_fn! {
+            #[doc(hidden)] #[allow(clippy::needless_borrow)] pub (crate) fn
+            __vespera_garde_items_1(__vespera_value : & Vec < T >, __vespera_context : &
+            & & Limits,) -> ::garde::Result { if let
+            ::core::result::Result::Err(__vespera_error) = (checks::non_empty)
+            (__vespera_value, __vespera_context) { return
+            ::core::result::Result::Err(__vespera_error); }
+            ::core::result::Result::Ok(()) }
         }
-        ::core::result::Result::Ok(())
+        __vespera_rule_fn! {
+            #[doc(hidden)] #[allow(clippy::needless_borrow)] pub (super) fn
+            __vespera_garde_type_0(__vespera_value : & char, __vespera_context : & & &
+            Limits,) -> ::garde::Result { if let
+            ::core::result::Result::Err(__vespera_error) = (| v : & char, _ : & Limits |
+            letter(* v)) (__vespera_value, __vespera_context) { return
+            ::core::result::Result::Err(__vespera_error); }
+            ::core::result::Result::Ok(()) }
+        }
     }
-}
+};

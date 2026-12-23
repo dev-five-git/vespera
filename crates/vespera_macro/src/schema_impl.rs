@@ -860,6 +860,7 @@ mod default_fns;
 mod item_count;
 mod macro_items;
 mod rule_fns;
+pub use rule_fns::emit as emit_rule_fns;
 pub mod serde_repr;
 mod stale;
 pub mod variants;

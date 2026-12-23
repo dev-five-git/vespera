@@ -81,7 +81,9 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
     let written: Vec<String> = fns.iter().map(|rule| rule.name.clone()).collect();
 
     let mut marked = source.clone();
-    assert!(mark_rule_fns(&mut marked, SHAPES, &[], &[], &|_| true));
+    assert!(mark_rule_fns(&mut marked, SHAPES, &[], &[], &|_| {
+        Take::Named
+    }));
     let attrs = marked.fields.iter().flat_map(|field| &field.attrs);
     let text = attrs
         .map(|attr| quote!(#attr).to_string())
@@ -98,7 +100,7 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
     let recorded = [written[0].clone(), "__vespera_garde_gone_0".to_string()];
     let mut partly = source.clone();
     assert!(mark_rule_fns(&mut partly, SHAPES, &recorded, &[], &|_| {
-        true
+        Take::Named
     }));
     let attrs = partly.fields.iter().flat_map(|field| &field.attrs);
     let text: String = attrs.map(|attr| quote!(#attr).to_string()).collect();
@@ -106,7 +108,7 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
 
     // A field the caller refuses keeps its rules.
     let mut none = source.clone();
-    assert!(!mark_rule_fns(&mut none, SHAPES, &[], &[], &|_| false));
+    assert!(!mark_rule_fns(&mut none, SHAPES, &[], &[], &|_| Take::No));
     assert_eq!(quote!(#none).to_string(), quote!(#source).to_string());
 
     let source_type: syn::Type = syn::parse_quote!(crate::models::Shapes<'static, User, 3>);
@@ -122,6 +124,7 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
                 value,
                 context,
                 rule,
+                ..
             } = rule;
             format!("{vis} fn {name}({value}, {context}) = {rule}")
         })
@@ -386,7 +389,7 @@ fn a_struct_of_a_file_is_asked_for_its_derive(
     let text = format!("{derive} struct S {{ #[garde(custom(check))] n: usize }}");
     let mut item = item(&text);
     assert_eq!(
-        mark_rule_fns(&mut item, &text, &[], &module, &|_| true),
+        mark_rule_fns(&mut item, &text, &[], &module, &|_| Take::Named),
         expected
     );
 }
@@ -405,7 +408,9 @@ fn a_struct_of_a_file_is_asked_for_its_derive(
 )]
 fn nothing_to_mark(#[case] text: &str) {
     let mut marked = item(text);
-    assert!(!mark_rule_fns(&mut marked, text, &[], &[], &|_| true));
+    assert!(!mark_rule_fns(&mut marked, text, &[], &[], &|_| {
+        Take::Named
+    }));
     assert_eq!(quote!(#marked).to_string(), {
         let item = item(text);
         quote!(#item).to_string()

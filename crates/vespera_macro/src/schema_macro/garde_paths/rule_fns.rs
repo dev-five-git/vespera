@@ -21,13 +21,16 @@ use std::rc::Rc;
 use proc_macro2::{Delimiter, Group, Literal, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
-use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
 use super::super::file_cache::{Tracked, TrackedMemo};
-use super::super::module_scope::{Resolved, resolve_name};
 use super::{Rule, Rules, meta_rules, parse_context};
+
+mod captures;
+mod derived;
+
+use derived::derives_schema;
 
 /// What every hidden function's name starts with.
 const PREFIX: &str = "__vespera_garde_";
@@ -71,6 +74,25 @@ pub struct RuleFn {
     pub context: TokenStream,
     /// The rule's expression as written.
     pub rule: TokenStream,
+    /// Whether the rule stands under an `inner(..)`.
+    pub nested: bool,
+}
+
+/// How `schema_type!` names the hidden functions of one field's rules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Take {
+    /// Not at all: the rules are copied.
+    No,
+    /// `custom(<Source>::function)`.
+    Named,
+    /// As [`Self::Named`], for a DTO whose own derive writes functions that
+    /// a DTO of this DTO names (`field_sets::RuleFnNaming`). Its derive
+    /// writes one for a path only outside `inner(..)`, where garde's
+    /// argument is the field. A rule that stands under one in the source, or
+    /// that `partial` moves under one (`wrapped`), is written as a closure
+    /// that says the element's type and calls the function ([`calling`]):
+    /// `custom(|value: &Element, context| (<Source>::function)(value, context))`.
+    Forwarded { wrapped: bool },
 }
 
 /// What garde binds around the rules of a struct, and its context type.
@@ -80,6 +102,10 @@ struct Bound {
     /// it into: the fields (garde destructures `self` into them), the context
     /// and `self`. A hidden function has none of them.
     names: HashSet<String>,
+    /// The names among them that [`Self::words`] does not cut out of a text
+    /// as one word: an identifier may hold a character that is no letter,
+    /// digit or `_` (`l·l`: U+00B7 continues an identifier).
+    split: Vec<String>,
 }
 
 impl Bound {
@@ -104,7 +130,13 @@ impl Bound {
         }
         let fields = fields.iter().filter_map(|field| field.ident.as_ref());
         names.extend(fields.map(|ident| ident.unraw().to_string()));
-        Some(Self { context, names })
+        let split = names.iter().filter(|name| !name.chars().all(word_char));
+        let split = split.cloned().collect();
+        Some(Self {
+            context,
+            names,
+            split,
+        })
     }
 
     fn binds(&self, ident: &syn::Ident) -> bool {
@@ -117,11 +149,22 @@ impl Bound {
 
     /// The names garde binds that `text` holds as whole words: what a macro
     /// can turn the contents of a string into (`"{name}"`, `"{:width$}"`).
-    /// A name inside a longer word (`id` in `"invalid"`) is none.
-    fn words<'t>(&self, text: &'t str) -> impl Iterator<Item = &'t str> {
-        let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
-        words.filter(|word| self.binds_name(word))
+    /// A name inside a longer word (`id` in `"invalid"`) is none. A name
+    /// that is not one word of letters, digits and `_` (cycle 2 round 10:
+    /// `"{l·l}"` read the context `l·l`, E0425 in the function) counts
+    /// wherever the text holds it.
+    fn words<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a str> {
+        let words = text.split(|c: char| !word_char(c));
+        let split = self.split.iter().map(String::as_str);
+        words
+            .filter(|word| self.binds_name(word))
+            .chain(split.filter(move |name| text.contains(name)))
     }
+}
+
+/// Whether `c` is part of a word of [`Bound::words`].
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// What a macro reads of `literal`: the value of a string (`"\u{6e}"` is
@@ -272,6 +315,7 @@ impl FieldWalk<'_> {
                     value,
                     context,
                     rule: args,
+                    nested: depth > 0,
                 });
                 Rule::List(name, marker)
             }
@@ -371,15 +415,7 @@ fn parsed(args: &TokenStream, depth: usize, ty: &syn::Type, bound: &Bound) -> Op
         // signature does not declare.
         element = annotation(value).filter(|_| closure.lifetimes.is_none());
     }
-    let mut captures = Captures {
-        bound,
-        shadows: Vec::new(),
-        binding: false,
-        closures: 0,
-        found: false,
-    };
-    captures.visit_expr(rule);
-    if captures.found {
+    if captures::reads_garde(rule, bound) {
         return None;
     }
     if depth == 0 {
@@ -403,6 +439,7 @@ fn parsed(args: &TokenStream, depth: usize, ty: &syn::Type, bound: &Bound) -> Op
 fn plain_closure(args: &TokenStream, bound: &Bound) -> bool {
     let mut scan = Quiet {
         bound,
+        params: true,
         bang: false,
         literal: false,
     };
@@ -447,6 +484,7 @@ fn plain_closure(args: &TokenStream, bound: &Bound) -> bool {
     }
     // The body: a `,` or `;` outside every group ends an expression (or
     // sits in a turbofish): for the parse to say.
+    scan.params = false;
     let mut body = false;
     for tree in tokens {
         body = true;
@@ -461,6 +499,10 @@ fn plain_closure(args: &TokenStream, bound: &Bound) -> bool {
 /// The scan of [`plain_closure`] over the tokens of a rule.
 struct Quiet<'a> {
     bound: &'a Bound,
+    /// The scan stands in the parameters: a `return` there (in a type's
+    /// constant, in a macro) is outside the closure's body, so it leaves
+    /// the function around the rule. For the parse to say.
+    params: bool,
     /// A `!` was seen: the rule may invoke a macro.
     bang: bool,
     /// A literal holds a name garde binds, or an escape that may spell one.
@@ -473,7 +515,8 @@ impl Quiet<'_> {
         match tree {
             TokenTree::Ident(ident) => {
                 let name = ident.unraw().to_string();
-                name != "Context" && !self.bound.binds_name(&name)
+                let leaves = self.params && name == "return";
+                name != "Context" && !leaves && !self.bound.binds_name(&name)
             }
             TokenTree::Group(group) => group.stream().into_iter().all(|tree| self.quiet(&tree)),
             TokenTree::Literal(literal) => {
@@ -509,169 +552,6 @@ fn annotation(param: &syn::Pat) -> Option<TokenStream> {
     (!inferred.0).then(|| typed.ty.to_token_stream())
 }
 
-/// Whether an expression reads a name garde binds around it (a field, the
-/// context, `self`), which a hidden function does not have. A name the rule
-/// binds itself shadows garde's: a closure parameter in its body, a `let` to
-/// the end of its block, a `for` pattern in its body. A pattern that may be
-/// refuted (a `match` arm, `if let`, `let .. else`) is not read as a
-/// binding, since there the name may be a constant of the module instead:
-/// erring towards "it reads one" only costs the function. A macro's tokens
-/// are read whole, the names in its string literals (`{name}`, as whole
-/// words) included. It also finds what only the function garde pastes the
-/// rule into gives it: a `return` outside a closure, `Self::Context`.
-struct Captures<'a> {
-    bound: &'a Bound,
-    /// The names the rule has bound where the walk stands.
-    shadows: Vec<String>,
-    /// Whether the pattern being walked always binds its names.
-    binding: bool,
-    /// The closures around the walk: a `return` inside one returns from it.
-    closures: usize,
-    found: bool,
-}
-
-impl Captures<'_> {
-    fn shadowed(&self, name: &str) -> bool {
-        self.shadows.iter().any(|shadow| shadow == name)
-    }
-
-    fn name(&mut self, ident: &syn::Ident) {
-        self.found |= self.bound.binds(ident) && !self.shadowed(&ident.unraw().to_string());
-    }
-
-    fn tokens(&mut self, tokens: TokenStream) {
-        for tree in tokens {
-            match tree {
-                // Unparsed: any `Context` may be `Self::Context`, any
-                // `return` outside a closure may leave the function.
-                TokenTree::Ident(ident) => {
-                    self.found |= ident == "Context" || (self.closures == 0 && ident == "return");
-                    self.name(&ident);
-                }
-                TokenTree::Group(group) => self.tokens(group.stream()),
-                TokenTree::Literal(literal) => {
-                    let text = literal_text(literal);
-                    let read = self.bound.words(&text).any(|name| !self.shadowed(name));
-                    self.found |= read;
-                }
-                TokenTree::Punct(_) => {}
-            }
-        }
-    }
-
-    /// Walks `pat`, whose names are bindings for sure when `binding`.
-    fn pattern(&mut self, pat: &syn::Pat, binding: bool) {
-        let outer = std::mem::replace(&mut self.binding, binding);
-        self.visit_pat(pat);
-        self.binding = outer;
-    }
-}
-
-impl Visit<'_> for Captures<'_> {
-    fn visit_expr_path(&mut self, path: &syn::ExprPath) {
-        if path.qself.is_none()
-            && let Some(ident) = path.path.get_ident()
-        {
-            self.name(ident);
-        }
-        syn::visit::visit_expr_path(self, path);
-    }
-
-    fn visit_pat_ident(&mut self, pat: &syn::PatIdent) {
-        if self.bound.binds(&pat.ident) {
-            if self.binding {
-                self.shadows.push(pat.ident.unraw().to_string());
-            } else {
-                self.found = true;
-            }
-        }
-        syn::visit::visit_pat_ident(self, pat);
-    }
-
-    fn visit_block(&mut self, block: &syn::Block) {
-        let outer = self.shadows.len();
-        syn::visit::visit_block(self, block);
-        self.shadows.truncate(outer);
-    }
-
-    // The initializer is read before the pattern binds.
-    fn visit_local(&mut self, local: &syn::Local) {
-        let mut refutable = false;
-        if let Some(init) = &local.init {
-            self.visit_expr(&init.expr);
-            if let Some((_, diverge)) = &init.diverge {
-                refutable = true;
-                self.visit_expr(diverge);
-            }
-        }
-        self.pattern(&local.pat, !refutable);
-    }
-
-    fn visit_expr_closure(&mut self, closure: &syn::ExprClosure) {
-        let outer = self.shadows.len();
-        for input in &closure.inputs {
-            self.pattern(input, true);
-        }
-        self.closures += 1;
-        self.visit_expr(&closure.body);
-        self.closures -= 1;
-        self.shadows.truncate(outer);
-    }
-
-    // Outside a closure a `return` leaves the function around the rule:
-    // garde's `validate_into`, which returns `()`, not a `garde::Result`.
-    fn visit_expr_return(&mut self, returned: &syn::ExprReturn) {
-        self.found |= self.closures == 0;
-        syn::visit::visit_expr_return(self, returned);
-    }
-
-    // `Self::Context` is the associated type of garde's impl: the inherent
-    // impl a hidden function sits in has none (E0223).
-    fn visit_path(&mut self, path: &syn::Path) {
-        let mut segments = path.segments.iter().map(|segment| &segment.ident);
-        let own = segments.next().is_some_and(|first| first == "Self");
-        self.found |= own && segments.next().is_some_and(|second| second == "Context");
-        syn::visit::visit_path(self, path);
-    }
-
-    fn visit_expr_for_loop(&mut self, looped: &syn::ExprForLoop) {
-        self.visit_expr(&looped.expr);
-        let outer = self.shadows.len();
-        self.pattern(&looped.pat, true);
-        self.visit_block(&looped.body);
-        self.shadows.truncate(outer);
-    }
-
-    fn visit_expr_let(&mut self, condition: &syn::ExprLet) {
-        self.visit_expr(&condition.expr);
-        self.pattern(&condition.pat, false);
-    }
-
-    fn visit_macro(&mut self, mac: &syn::Macro) {
-        self.tokens(mac.tokens.clone());
-    }
-
-    // An expression inside a pattern (a guard, a `const { .. }`) has its own
-    // patterns: a `match` arm (walked by default: its pattern, guard included,
-    // then its body) may be refuted.
-    fn visit_expr(&mut self, expr: &syn::Expr) {
-        if let syn::Expr::Verbatim(tokens) = expr {
-            self.tokens(tokens.clone());
-        }
-        let outer = std::mem::replace(&mut self.binding, false);
-        syn::visit::visit_expr(self, expr);
-        self.binding = outer;
-    }
-
-    // An item declared inside the rule sees no local of the function around
-    // it; a `macro_rules!` body is expanded where it is invoked.
-    fn visit_item(&mut self, item: &syn::Item) {
-        if let syn::Item::Macro(item) = item {
-            self.tokens(item.mac.tokens.clone());
-        }
-    }
-}
-
 /// Whether the container says the derive writes no function
 /// (`#[schema(__no_rule_fns)]`, [`NO_RULE_FNS`]).
 fn opted_out(attrs: &[syn::Attribute]) -> bool {
@@ -698,10 +578,52 @@ pub fn rule_fns(attrs: &[syn::Attribute], fields: &syn::Fields) -> Vec<RuleFn> {
     fields.flat_map(|(taken, _)| taken).collect()
 }
 
-/// What [`mark_rule_fns`] writes into the fields of a struct: per field,
-/// the rule list of each of its `#[garde(..)]` attributes as text (`None`
-/// for a field without a function).
-type Marks = Vec<Option<Vec<String>>>;
+/// What [`mark_rule_fns`] writes into one field: the rule list of each of
+/// its `#[garde(..)]` attributes as text.
+struct FieldMarks {
+    /// With the function's name for each rule that has one.
+    named: Vec<String>,
+    /// With the closure of [`calling`] instead ([`Take::Forwarded`]).
+    calling: Vec<String>,
+    /// Whether a marked rule stands under an `inner(..)`.
+    nested: bool,
+}
+
+/// [`FieldMarks`] per field of a struct (`None` for a field without a
+/// function).
+type Marks = Vec<Option<FieldMarks>>;
+
+/// `list` with each marker of a function of `fns` inside a closure that says
+/// its first parameter's type and calls the function:
+/// `|value: <value>, context| ("name")(value, context)`. A derive can write
+/// a function for that closure wherever it stands, under an `inner(..)` too,
+/// where it writes none for a path ([`signature`]).
+fn calling(list: TokenStream, fns: &[RuleFn]) -> TokenStream {
+    let mut out = TokenStream::new();
+    for tree in list {
+        match tree {
+            TokenTree::Group(group) => {
+                let mut inside = Group::new(group.delimiter(), calling(group.stream(), fns));
+                inside.set_span(group.span());
+                out.extend([TokenTree::Group(inside)]);
+            }
+            TokenTree::Literal(literal) => {
+                let name = marker(&literal).map(|name| name.to_string());
+                let rule = fns.iter().find(|rule| name.as_ref() == Some(&rule.name));
+                out.extend(match rule {
+                    Some(RuleFn { value, .. }) => quote! {
+                        |__vespera_value: #value, __vespera_context| {
+                            (#literal)(__vespera_value, __vespera_context)
+                        }
+                    },
+                    None => literal.into_token_stream(),
+                });
+            }
+            tree => out.extend([tree]),
+        }
+    }
+    out
+}
 
 /// [`Marks`] for the struct `item` of the module at `module_path`: the
 /// rules its derive recorded a function for (`recorded`, the stored entry of
@@ -717,9 +639,25 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
         return Vec::new();
     };
     let take = |name: &str| derived || recorded.iter().any(|recorded| recorded == name);
+    // The closure names the field's type as the source writes it, which a
+    // generic source's DTO does not (`T` is the call's argument there): its
+    // rules stay paths.
+    let closures = item.generics.params.is_empty();
     let field = |field: &syn::Field| {
-        let (_, lists) = walk_field(field, &bound, &take, true)?;
-        Some(lists.iter().map(ToString::to_string).collect())
+        let (fns, lists) = walk_field(field, &bound, &take, true)?;
+        let named: Vec<String> = lists.iter().map(ToString::to_string).collect();
+        let calling = lists
+            .into_iter()
+            .map(|list| calling(list, &fns).to_string());
+        Some(FieldMarks {
+            calling: if closures {
+                calling.collect()
+            } else {
+                named.clone()
+            },
+            named,
+            nested: fns.iter().any(|rule| rule.nested),
+        })
     };
     item.fields.iter().map(field).collect()
 }
@@ -733,8 +671,9 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
 /// `definition` is the text `item` was parsed from, `recorded` the
 /// functions the derive of the stored entry wrote (empty for a struct read
 /// from its file, which is then asked for an unconditional
-/// `#[derive(Schema)]`: its derive will write them). A field `keep` refuses
-/// (a relation, whose DTO type is another one) keeps its rules.
+/// `#[derive(Schema)]`: its derive will write them). `take` says how each
+/// field's functions are named: a field it refuses (a relation, whose DTO
+/// type is another one) keeps its rules.
 ///
 /// Memoized per crate layout, module, recorded functions and definition while
 /// every file the answer read is unchanged (`file_cache::Tracked`), and kept
@@ -744,7 +683,7 @@ pub fn mark_rule_fns(
     definition: &str,
     recorded: &[String],
     module_path: &[String],
-    keep: &dyn Fn(&syn::Field) -> bool,
+    take: &dyn Fn(&syn::Field) -> Take,
 ) -> bool {
     type Key = (Option<CrateLayout>, Vec<String>, String, String);
     thread_local! {
@@ -768,9 +707,14 @@ pub fn mark_rule_fns(
         marks
     });
     let mut marked = false;
-    for (field, lists) in item.fields.iter_mut().zip(marks.iter()) {
-        let Some(lists) = lists.as_ref().filter(|_| keep(field)) else {
+    for (field, marks) in item.fields.iter_mut().zip(marks.iter()) {
+        let take = take(field);
+        let Some(marks) = marks.as_ref().filter(|_| take != Take::No) else {
             continue;
+        };
+        let lists = match take {
+            Take::Forwarded { wrapped } if wrapped || marks.nested => &marks.calling,
+            _ => &marks.named,
         };
         marked = true;
         let garde = field
@@ -787,37 +731,6 @@ pub fn mark_rule_fns(
         }
     }
     marked
-}
-
-/// Whether `attrs` hold an unconditional `#[derive(..)]` of vespera's
-/// `Schema`: `vespera::Schema`, `::vespera::Schema`, or a name the module at
-/// `module_path` imports from there (`use vespera::Schema as S;`). A name
-/// that reaches it another way (a glob, a re-export) is not followed, and a
-/// `cfg_attr(.., derive(Schema))` is not read: the rule is then copied.
-fn derives_schema(attrs: &[syn::Attribute], module_path: &[String]) -> bool {
-    let is_schema = |path: &syn::Path| {
-        let mut segments: Vec<String> = path
-            .segments
-            .iter()
-            .map(|segment| segment.ident.unraw().to_string())
-            .collect();
-        if path.leading_colon.is_none() {
-            match resolve_name(&segments, module_path) {
-                Resolved::Path(resolved) => segments = resolved,
-                // `vespera::Schema` where the module names no `vespera`.
-                Resolved::Unknown if segments.len() > 1 => {}
-                Resolved::Unknown => return false,
-            }
-        }
-        let rooted = segments.first().is_some_and(String::is_empty);
-        segments[usize::from(rooted)..] == ["vespera", "Schema"]
-    };
-    let derives = attrs.iter().filter(|attr| attr.path().is_ident("derive"));
-    derives.into_iter().any(|attr| {
-        let paths = Punctuated::<syn::Path, syn::Token![,]>::parse_terminated;
-        attr.parse_args_with(paths)
-            .is_ok_and(|paths| paths.iter().any(is_schema))
-    })
 }
 
 /// The markers of [`mark_rule_fns`] in the carried `#[garde(..)]` attributes
@@ -867,5 +780,7 @@ fn marker(literal: &Literal) -> Option<syn::Ident> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_round10;
 #[cfg(test)]
 mod tests_scan;
