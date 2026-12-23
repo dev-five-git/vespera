@@ -26,10 +26,12 @@ version, and security fixes land in the **latest released version** only.
 ## Verifying releases
 
 Every release is built and published by the `changepacks` job of
-[`.github/workflows/CI.yml`](.github/workflows/CI.yml) on `main`, only after the
-jobs in its `needs:` list pass: `lint`, `msrv`, `deny`, `sbom`, `test`, `test-os`,
-`jni-e2e`, `miri`, `loom` and `features`. The other gates (`semver`, `bench`,
-`jni-bench-gate`, `rust-branch-coverage`, `minimal-versions`, `fuzz-build`,
+[`.github/workflows/CI.yml`](.github/workflows/CI.yml) on `main`, only after every
+job in its `needs:` list passed: lints, the MSRV, the dependency policy, the
+SBOMs, the test suites on Linux (100 % line coverage), Windows, macOS and Alpine,
+the compile-time cache comparison, the JNI end-to-end tests on every supported
+platform, Miri, loom and the per-package feature builds. The other gates (`semver`,
+`bench`, `jni-bench-gate`, `rust-branch-coverage`, `minimal-versions`, `fuzz-build`,
 `native-image`) do not gate a release. For releases published after 0.5.0, the
 `attest` job of the same workflow run then records
 [GitHub artifact attestations](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)
