@@ -1,0 +1,26 @@
+---
+source: crates/vespera_macro/src/schema_macro/generate_type/tests_rule_fns.rs
+expression: "generated(derived(\"Src\", SOURCE), dsl)"
+---
+#[derive(serde::Serialize, serde::Deserialize, ::garde::Validate, Clone)]
+#[garde(context(Limits as limits))]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    #[garde(inner(custom(<crate::models::Src>::__vespera_garde_n_0)))]
+    pub n: Option<usize>,
+    #[garde(
+        inner(
+            length(max = 9),
+            custom(<crate::models::Src>::__vespera_garde_name_0),
+            inner(custom(<crate::models::Src>::__vespera_garde_name_1))
+        )
+    )]
+    #[serde(rename = "name")]
+    pub label: Option<String>,
+    #[garde(inner(custom(|v:&usize, _:&Limits|below(*v, *n))))]
+    pub below_n: Option<usize>,
+    #[garde(inner(custom(|v:&usize, _:&Limits|secret(*v))))]
+    hidden: Option<usize>,
+    #[garde(skip)]
+    pub free: Option<usize>,
+}

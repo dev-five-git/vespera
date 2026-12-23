@@ -1,0 +1,67 @@
+---
+source: crates/vespera_macro/src/schema_macro/garde_paths/rule_fns/tests.rs
+expression: "format!(\"{}\\n\\n{}\", signatures.join(\"\\n\"), prettyplease::unparse(&file))"
+---
+pub (crate) fn __vespera_garde_annotated_0(& usize, & & & Limits) = | v : & usize , c : & Limits | check (* v , c . max)
+pub (crate) fn __vespera_garde_several_0(& usize, & & & Limits) = | v , _ | check (* v , MAX)
+pub (crate) fn __vespera_garde_several_1(& usize, & & & Limits) = check_path
+pub (crate) fn __vespera_garde_several_2(& usize, & & & Limits) = checks :: at_most (N)
+pub (crate) fn __vespera_garde_reads_the_context_1(& usize, & & & Limits) = | _ , _ | Ok (())
+ fn __vespera_garde_items_0(& T, & & & Limits) = | v : & T , _ : & Limits | one (v)
+ fn __vespera_garde_items_2(& Vec < T >, & & & Limits) = | v : & Vec < T >, _ | all (v)
+pub (crate) fn __vespera_garde_type_0(& & 'a str, & & & Limits) = | v : && str , _ : & Limits | named (v)
+pub (crate) fn __vespera_garde_type_1(& char, & & & Limits) = | v : & char , _ : & Limits | letter (v)
+
+#[derive(Clone, ::vespera::Schema, garde::Validate)]
+#[garde(context(Limits as limits))]
+pub struct Shapes<'a, T: Clone, const N: usize> {
+    #[garde(
+        custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_annotated_0)
+    )]
+    pub annotated: usize,
+    #[garde(
+        custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_several_0),
+        length(max = MAX),
+        custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_several_1)
+    )]
+    #[garde(
+        custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_several_2)
+    )]
+    pub(crate) several: usize,
+    #[garde(
+        custom(|v:&usize, _:&Limits|check(*v, limits.max)),
+        custom(
+            <crate::models::Shapes<'static,
+            User,
+            3>>::__vespera_garde_reads_the_context_1
+        )
+    )]
+    pub reads_the_context: usize,
+    #[garde(custom(|v:&usize, _:&Limits|check(*v, *annotated)))]
+    pub(super) reads_a_field: usize,
+    #[garde(
+        inner(
+            custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_items_0),
+            custom(|v, _|one(v))
+        ),
+        custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_items_2)
+    )]
+    items: Vec<T>,
+    #[garde(
+        if(
+            cond = N>1,
+            custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_type_0)
+        ),
+        inner(
+            inner(
+                custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_type_1)
+            )
+        )
+    )]
+    pub r#type: &'a str,
+    #[cfg_attr(feature = "strict", garde(custom(strict)))]
+    #[garde(custom(|v:&usize, _:&Limits|check(*v, 1)))]
+    pub conditional: usize,
+    #[garde(skip)]
+    pub skipped: usize,
+}

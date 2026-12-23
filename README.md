@@ -1144,6 +1144,12 @@ When `multipart` is enabled:
 - Skips SeaORM relation fields (nested objects can't be represented in multipart forms)
 - Does not generate `From` impl
 
+### Validation Rules of the Source
+
+`schema_type!` carries the source's `#[garde(...)]` rules onto the fields it keeps (under `partial` they move into `inner(..)`), and the generated type then derives `garde::Validate`. When the source derives `Schema`, a field's `custom(..)` rule runs in the source's module: the derive writes a hidden associated function for it (`__vespera_garde_<field>_<n>`, `#[doc(hidden)]`, as visible as the field) and the generated type calls that function, so the rule may name private items, macros, traits and imports of its own module.
+
+A rule is copied instead, with the paths it names re-rooted at the source module, when the source does not derive `Schema` (or derives it under a `cfg_attr`), when the rule reads a sibling field or the name of `context(Ctx as name)`, when it sits under `inner(..)` and is not a closure that types its first parameter, when the field is private to a module the generated type is not declared in, and for the container's own rules and the expression arguments of `length` / `range` / `pattern` / `contains` / `prefix` / `suffix`. A copied rule must name items the generated type's module can read (a private one is a compile error that names it), and what the source text does not show is not resolved for it: an item a macro generates, a trait only the source module imports, a name the generated type's module defines again.
+
 ### Parameters
 
 | Parameter | Description |

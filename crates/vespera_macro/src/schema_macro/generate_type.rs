@@ -16,7 +16,9 @@ use super::file_lookup::call_site_module;
 use super::from_model::{
     FieldMapping, generate_from_model_with_relations, source_column_read, source_field_named,
 };
-use super::garde_paths::{GardeSource, reroot_garde_attr};
+use super::garde_paths::{
+    GardeSource, has_custom_rule, mark_rule_fns, name_rule_fns, no_rule_fns, reroot_garde_attr,
+};
 use super::garde_peers::{PeerContext, PeerRef, check_garde_peers};
 use super::inline_types::{
     InlineTypeClaims, generate_inline_relation_type, generate_inline_relation_type_no_relations,
@@ -37,10 +39,7 @@ use super::transformation::{
     renamed_field_serde_rename, reroot_serde_paths, should_skip_field, should_wrap_in_option,
 };
 use super::type_utils::{extract_module_path, extract_type_name, is_option_type, is_seaorm_model};
-use super::validation::{
-    SpannedSource, extract_source_field_names, resolve_filter_names, validate_add_field_idents,
-    validate_included, validate_partial_fields, validate_relation_adapters, validate_rename_fields,
-};
+use super::validation::{SpannedSource, extract_source_field_names};
 use crate::metadata::StructMetadata;
 use crate::parser::schema::SerdeSide;
 use crate::parser::strip_raw_prefix_owned;
@@ -88,6 +87,24 @@ pub fn generate_schema_type_code(
             ),
         ));
     }
+    // The module the DTO is emitted in (`None` unknown): a `From` reading a
+    // field it cannot see is not emitted.
+    let call_site = call_site_module();
+    // A `custom(..)` rule the source's `#[derive(Schema)]` wrote a hidden
+    // function for is named, not copied (marked before any pass reads it).
+    let custom_rules = has_custom_rule(&parsed_struct.fields);
+    let names_rule_fn = |field: &syn::Field| {
+        field_sets::names_rule_fn(field, &source_module_path, call_site.as_deref())
+    };
+    let recorded = &struct_def.rule_fns;
+    let rule_fns = custom_rules
+        && mark_rule_fns(
+            &mut parsed_struct,
+            &struct_def.definition,
+            recorded,
+            &source_module_path,
+            &names_rule_fn,
+        );
     super::instantiate::name_self_in_types(&mut parsed_struct);
     // A generic source takes the call's type arguments (`Page<User>`).
     let generic_fields: Vec<syn::Type> = parsed_struct
@@ -106,80 +123,20 @@ pub fn generate_schema_type_code(
     // Include relation fields since they can be converted to Schema types
     let source_field_names = extract_source_field_names(&parsed_struct);
 
-    // Validate all field references exist in source struct; a diagnostic
-    // points at the offending name's literal.
+    // A diagnostic points at the offending name's literal.
     let at = SpannedSource {
         source_type: &input.source_type,
         spans: &input.spans,
     };
-    // `pick` / `omit` names resolve as in `schema!` (Rust identifier first).
-    let pick_set = resolve_filter_names(
-        "pick",
-        input.pick.as_ref(),
-        &parsed_struct,
-        &source_type_name,
-        &at,
-    )?;
-    let omit_set = resolve_filter_names(
-        "omit",
-        input.omit.as_ref(),
-        &parsed_struct,
-        &source_type_name,
-        &at,
-    )?;
-    validate_rename_fields(
-        input.rename.as_ref(),
-        &source_field_names,
-        &at,
-        &source_type_name,
-    )?;
-    validate_relation_adapters(
-        &input.relation_adapters,
-        &source_field_names,
-        &at,
-        &source_type_name,
-    )?;
-    // `add` field names also become struct identifiers via `syn::Ident::new`
-    // downstream, so reject a non-identifier / keyword name here as a spanned
-    // error instead of panicking the proc-macro during expansion.
-    validate_add_field_idents(input.add.as_ref(), &at)?;
     let partial_fields_to_validate = match &input.partial {
         Some(PartialMode::Fields(fields)) => Some(fields),
         _ => None,
     };
-    validate_partial_fields(
-        partial_fields_to_validate,
+    let (pick_set, omit_set) = params::validate(
+        input,
+        &parsed_struct,
         &source_field_names,
-        &at,
         &source_type_name,
-    )?;
-
-    // Build filter sets and rename map
-    validate_included(
-        "rename",
-        input.rename.iter().flatten().map(|(from, _)| from.as_str()),
-        &omit_set,
-        &pick_set,
-        &at,
-    )?;
-    validate_included(
-        "partial",
-        partial_fields_to_validate
-            .into_iter()
-            .flatten()
-            .map(String::as_str),
-        &omit_set,
-        &pick_set,
-        &at,
-    )?;
-    validate_included(
-        "relation_adapters",
-        input
-            .relation_adapters
-            .iter()
-            .map(|(field, _)| field.as_str()),
-        &omit_set,
-        &pick_set,
         &at,
     )?;
     let (partial_all, partial_set) = build_partial_config(&input.partial);
@@ -277,9 +234,6 @@ pub fn generate_schema_type_code(
     let twin_names = field_sets::twin_names(&parsed_struct.fields);
     let wrapped_fields =
         field_sets::wrapped_fields(&parsed_struct.fields, partial_all, &partial_set);
-    // The module the DTO is emitted in (`None` unknown): a `From` reading a
-    // field it cannot see is not emitted.
-    let call_site = call_site_module();
     let mut all_readable = true;
     // A source container default fills a missing `Vec` part itself (the
     // Multipart derive reads the container's value, not `[]`).
@@ -526,6 +480,9 @@ pub fn generate_schema_type_code(
                     peer,
                     matches,
                 }));
+            }
+            if rule_fns {
+                name_rule_fns(&mut carried.other, &input.source_type);
             }
             any_deprecated |= carried.deprecated;
             let cfg_serde = carried.cfg_serde_attrs();
@@ -782,20 +739,15 @@ pub fn generate_schema_type_code(
         quote! {}
     };
 
-    // Conditionally include Schema derive based on ignore_schema flag
-    // Also generate #[schema(name = "...")] attribute if custom name is provided AND Schema is derived
-    let schema_derive: proc_macro2::TokenStream;
-    let schema_name_attr: proc_macro2::TokenStream;
-    if input.ignore_schema {
-        schema_derive = quote! {};
-        schema_name_attr = quote! {};
-    } else if let Some(ref name) = input.schema_name {
-        schema_derive = quote! { vespera::Schema };
-        schema_name_attr = quote! { #[schema(name = #name)] };
-    } else {
-        schema_derive = quote! { vespera::Schema };
-        schema_name_attr = quote! {};
-    }
+    // `Schema` is derived unless `ignore` is set, with `#[schema(name = "...")]`
+    // for a custom name. The `custom(..)` rules the DTO carries are the
+    // source's, so its own derive writes no hidden function for them.
+    let schema_derive = (!input.ignore_schema).then(|| quote! { vespera::Schema });
+    let schema_name = input.schema_name.as_ref();
+    let schema_name = schema_name.filter(|_| !input.ignore_schema);
+    let schema_name_attr = schema_name.map(|name| quote! { #[schema(name = #name)] });
+    let no_rule_fns = (custom_rules && any_garde && !input.ignore_schema).then(no_rule_fns);
+    let schema_name_attr = quote! { #schema_name_attr #no_rule_fns };
 
     // The `from_model` load reads the source column behind each relation it
     // emits (R21-SM2-L1, round 21), even when `omit` removed that field from
@@ -995,6 +947,7 @@ mod checks;
 mod field_sets;
 mod helper_key;
 mod multipart_carry;
+mod params;
 mod resolve;
 
 #[cfg(test)]
@@ -1022,3 +975,5 @@ mod tests_alias_rooted;
 mod tests_round53;
 #[cfg(test)]
 mod tests_round68;
+#[cfg(test)]
+mod tests_rule_fns;

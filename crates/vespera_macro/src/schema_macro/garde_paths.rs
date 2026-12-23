@@ -8,7 +8,9 @@
 //! The walk over an expression lives in `walker.rs`, the meaning of a name in
 //! the source module in `resolve.rs`, the names the expression declares in
 //! `scope.rs`, the names garde binds around it in `locals.rs`, the names a
-//! format string captures in `format.rs`.
+//! format string captures in `format.rs`. A field-level `custom(..)` rule of
+//! a source that derives `Schema` is not walked at all: it runs in the source
+//! module through a hidden function (`rule_fns.rs`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,6 +28,7 @@ use super::module_scope::{Namespace, path_readable_from};
 mod format;
 mod locals;
 mod resolve;
+mod rule_fns;
 mod scope;
 mod walker;
 
@@ -33,6 +36,7 @@ use resolve::{Check, Resolver};
 use walker::{Walker, import_around};
 
 pub use locals::{GardeSource, RuleScope};
+pub use rule_fns::{RuleFn, has_custom_rule, mark_rule_fns, name_rule_fns, no_rule_fns, rule_fns};
 
 /// One garde rule: `name`, `name(..)` or `name = expr` (`if` is a keyword,
 /// so the list is not parsed as `syn::Meta`).

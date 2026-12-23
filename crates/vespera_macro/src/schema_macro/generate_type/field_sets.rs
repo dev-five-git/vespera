@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use crate::parser::strip_raw_prefix_owned;
 use crate::schema_macro::cfg_eval::compiled_out;
+use crate::schema_macro::module_scope::readable_from;
 use crate::schema_macro::transformation::should_wrap_in_option;
 use crate::schema_macro::type_utils::{is_option_type, is_seaorm_relation_type};
 
@@ -49,9 +50,54 @@ pub(super) fn wrapped_fields(
         .collect()
 }
 
+/// Whether the DTO declared in `call_site` may name the hidden functions of
+/// `field`'s `custom(..)` garde rules (`garde_paths::rule_fns`): they are as
+/// visible as the field, so the field must be known to be readable there (a
+/// `pub` one is; any other needs both modules located), and a relation's rule
+/// was written for the relation type, which the DTO replaces.
+pub(super) fn names_rule_fn(
+    field: &syn::Field,
+    source_module: &[String],
+    call_site: Option<&[String]>,
+) -> bool {
+    let located = call_site.is_some() && source_module.first().is_some_and(|root| root == "crate");
+    let readable = matches!(field.vis, syn::Visibility::Public(_))
+        || (located && readable_from(&field.vis, source_module, call_site));
+    readable && !is_live_relation(field)
+}
+
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case::public("pub n: u8", "crate::models", Some("crate::routes"), true)]
+    #[case::public_unlocated("pub n: u8", "", None, true)]
+    #[case::crate_visible("pub(crate) n: u8", "crate::models", Some("crate::routes"), true)]
+    #[case::private_elsewhere("n: u8", "crate::models", Some("crate::routes"), false)]
+    #[case::private_same_module("n: u8", "crate::models", Some("crate::models"), true)]
+    #[case::private_unknown_call_site("n: u8", "crate::models", None, false)]
+    #[case::private_unknown_source("pub(crate) n: u8", "", Some("crate::routes"), false)]
+    #[case::relation("pub n: HasOne<Entity>", "crate::models", Some("crate::routes"), false)]
+    fn rule_fns_are_named_where_the_field_is_readable(
+        #[case] field: &str,
+        #[case] source: &str,
+        #[case] call_site: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let path = |text: &str| -> Vec<String> {
+            let segments = text.split("::").filter(|segment| !segment.is_empty());
+            segments.map(String::from).collect()
+        };
+        let field = syn::parse::Parser::parse_str(syn::Field::parse_named, field).unwrap();
+        let call_site = call_site.map(path);
+        assert_eq!(
+            names_rule_fn(&field, &path(source), call_site.as_deref()),
+            expected
+        );
+    }
 
     /// R65-SM2-L1: a `#[cfg]`-removed `owner: String` that `partial` would wrap
     /// does not wrap the live `owner: Option<String>` beside it, whose garde

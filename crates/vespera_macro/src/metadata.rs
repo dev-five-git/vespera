@@ -105,6 +105,12 @@ pub struct StructMetadata {
     /// handler signatures and fields resolve through it to `$ref: X`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_ident: Option<String>,
+    /// The hidden `__vespera_garde_*` functions `#[derive(Schema)]` wrote for
+    /// the struct's field-level `custom(..)` garde rules
+    /// (`schema_macro::garde_paths::rule_fns`): `schema_type!` names them
+    /// instead of copying the rules. Empty for an entry no derive wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_fns: Vec<String>,
 }
 
 const fn default_include_in_openapi() -> bool {
@@ -121,6 +127,7 @@ impl Default for StructMetadata {
             field_defaults: BTreeMap::new(),
             source_identity: None,
             rust_ident: None,
+            rule_fns: Vec::new(),
         }
     }
 }
@@ -136,6 +143,7 @@ impl StructMetadata {
             field_defaults: BTreeMap::new(),
             source_identity: None,
             rust_ident: None,
+            rule_fns: Vec::new(),
         }
     }
 
@@ -149,6 +157,7 @@ impl StructMetadata {
             field_defaults: BTreeMap::new(),
             source_identity: None,
             rust_ident: None,
+            rule_fns: Vec::new(),
         }
     }
 

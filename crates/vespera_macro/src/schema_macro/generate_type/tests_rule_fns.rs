@@ -1,0 +1,120 @@
+//! `schema_type!` names the hidden functions a source's `#[derive(Schema)]`
+//! wrote for its `custom(..)` garde rules instead of copying the rules.
+
+use std::collections::HashMap;
+
+use rstest::rstest;
+
+use super::*;
+use crate::schema_macro::{SchemaTypeInput, rule_fns, set_test_call_site_module};
+
+/// A source with a rule of each kind: a closure naming a private constant,
+/// a path, a rule under `inner(..)`, one that reads a sibling field (no
+/// function: it is copied), a private field and a plain garde rule.
+const SOURCE: &str = r#"
+#[garde(context(Limits as limits))]
+pub struct Src {
+    #[garde(custom(|v: &usize, _: &Limits| if *v < MAX { Ok(()) } else { Err(garde::Error::new("n")) }))]
+    pub n: usize,
+    #[garde(length(max = 9), custom(short), inner(custom(|v: &char, _: &Limits| letter(*v))))]
+    pub name: String,
+    #[garde(custom(|v: &usize, _: &Limits| below(*v, *n)))]
+    pub below_n: usize,
+    #[garde(custom(|v: &usize, _: &Limits| secret(*v)))]
+    hidden: usize,
+    #[garde(skip)]
+    pub free: usize,
+}
+"#;
+
+/// The stored entry a `#[derive(Schema)]` on `definition` leaves.
+fn derived(name: &str, definition: &str) -> StructMetadata {
+    let item: syn::ItemStruct = syn::parse_str(definition).unwrap();
+    let rule_fns = rule_fns(&item.attrs, &item.fields);
+    StructMetadata {
+        rule_fns: rule_fns.into_iter().map(|rule| rule.name).collect(),
+        ..StructMetadata::new(name.to_string(), definition.to_string())
+    }
+}
+
+/// The struct `dsl` generates from `source`, declared in `crate::routes`.
+fn generated(source: StructMetadata, dsl: &str) -> String {
+    let _call_site = set_test_call_site_module("crate::routes");
+    let storage = HashMap::from([(source.name.clone(), source)]);
+    let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
+    let (tokens, _) = generate_schema_type_code(&input, &storage).unwrap();
+    let file: syn::File = syn::parse2(tokens).unwrap();
+    let dto = file.items.iter().find_map(|item| match item {
+        syn::Item::Struct(item) => Some(item.clone()),
+        _ => None,
+    });
+    let file: syn::File = syn::parse_quote!(#dto);
+    prettyplease::unparse(&file)
+}
+
+/// The rules a function stands for are named `<Source>::..` with the source
+/// type as the call writes it (wherever `partial` moves them, whatever
+/// `rename` calls the field); the others are copied as before: the one that
+/// reads a sibling field, and the one of a field the DTO's module cannot
+/// read (its function is as private). The DTO's own derive is told to write
+/// no function (`__no_rule_fns`).
+#[rstest]
+#[case::plain("rule_fns_plain", "Dto from Src")]
+#[case::partial_renamed_ignored(
+    "rule_fns_partial_renamed_ignored",
+    r#"Patch from crate::models::Src, partial, rename = [("name", "label")], ignore"#
+)]
+fn names_the_functions_of_a_deriving_source(#[case] snapshot: &str, #[case] dsl: &str) {
+    insta::assert_snapshot!(snapshot, generated(derived("Src", SOURCE), dsl));
+}
+
+/// A source no derive wrote functions for (an entry without them: a plain
+/// struct, a `schema_type!` DTO) keeps every rule as the walker copies it.
+#[test]
+fn copies_the_rules_of_a_source_without_functions() {
+    let plain = StructMetadata::new("Src".to_string(), SOURCE.to_string());
+    let copied = generated(plain, "Dto from Src");
+    assert!(!copied.contains("__vespera_garde_"), "{copied}");
+    assert!(copied.contains("__no_rule_fns"), "{copied}");
+}
+
+/// A generic source is named with the call's arguments.
+#[test]
+fn a_generic_source_is_named_with_its_arguments() {
+    let source = r"
+        pub struct Page<T> {
+            #[garde(custom(|v: &Vec<T>, _: &()| full(v)))]
+            pub items: Vec<T>,
+        }
+    ";
+    let dto = generated(derived("Page", source), "Users from Page<User>, ignore");
+    assert!(
+        dto.contains("#[garde(custom(<Page<User>>::__vespera_garde_items_0))]"),
+        "{dto}"
+    );
+    assert!(!dto.contains("__no_rule_fns"), "{dto}");
+}
+
+/// A relation's rule was written for the relation type, not the DTO's: it
+/// stays copied.
+#[test]
+fn a_relation_field_keeps_its_rule() {
+    let source = r#"
+        #[sea_orm(table_name = "memo")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            #[garde(custom(positive))]
+            pub id: i32,
+            pub user_id: i32,
+            #[sea_orm(belongs_to, from = "user_id", to = "id")]
+            #[garde(custom(loaded))]
+            pub user: BelongsTo<super::user::Entity>,
+        }
+    "#;
+    let dto = generated(derived("Model", source), "Memo from Model, ignore");
+    assert!(
+        dto.contains("custom(<Model>::__vespera_garde_id_0)"),
+        "{dto}"
+    );
+    assert!(dto.contains("custom(loaded)"), "{dto}");
+}

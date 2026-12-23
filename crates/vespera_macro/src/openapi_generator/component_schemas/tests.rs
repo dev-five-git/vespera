@@ -79,6 +79,7 @@ fn schema_lookups_include_hidden_structs_for_references() {
         field_defaults: BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        rule_fns: Vec::new(),
     });
 
     let (known_schema_names, struct_definitions) = build_schema_lookups(&metadata, &[]);
@@ -252,6 +253,7 @@ fn unparseable_component_definition_surfaces_error() {
         field_defaults: BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        rule_fns: Vec::new(),
     });
 
     let err = try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, None, &[])
@@ -432,6 +434,7 @@ pub fn get_config() -> Config { Config { count: 0, name: String::new() } }
         ]),
         source_identity: None,
         rust_ident: None,
+        rule_fns: Vec::new(),
     });
     metadata.routes.push(route_meta(
         "/config",
