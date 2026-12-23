@@ -98,6 +98,7 @@ pub fn generate_schema_type_code(
         &source_module_path,
         call_site.as_deref(),
         &parsed_struct.vis,
+        custom_rules,
     );
     let recorded = &struct_def.rule_fns;
     let rule_fns = custom_rules

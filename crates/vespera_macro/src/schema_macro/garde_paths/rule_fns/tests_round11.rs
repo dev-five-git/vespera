@@ -90,6 +90,33 @@ fn the_closures_of_a_generic_source(
     assert!(written.contains("\"__vespera_garde_n_0\""), "{written}");
 }
 
+/// The closures of a forwarding DTO are written when one asks, once per
+/// field of a source: every source with a rule is marked, by every DTO of
+/// it, and nearly none forwards (round 10 built and printed a closure per
+/// rule of every source: 300 sources of 12 rules, 1297 ms of `schema_type!`
+/// against 1220 ms).
+#[test]
+fn closures_are_written_for_a_forwarding_dto_only() {
+    let text = "#[derive(vespera::Schema)] struct ClosuresOnDemand { \
+                #[garde(custom(check))] pub n: usize, #[garde(custom(check))] pub m: usize }";
+    let written = || CLOSURE_TEXTS.with(std::cell::Cell::get);
+    let mark = |take: Take| {
+        let mut source = item(text);
+        assert!(mark_rule_fns(&mut source, text, &[], &[], &|_| take));
+        let field = source.fields.iter().next().unwrap();
+        field.attrs[0].meta.require_list().unwrap().tokens.to_string()
+    };
+    let before = written();
+    let named = mark(Take::Named);
+    assert_eq!(named, mark(Take::Forwarded { wrapped: false }));
+    assert_eq!(written(), before, "{named}");
+    let closure = mark(Take::Forwarded { wrapped: true });
+    assert!(closure.contains("__vespera_value : & usize"), "{closure}");
+    assert_eq!(written() - before, 2, "one text per field");
+    assert_eq!(closure, mark(Take::Forwarded { wrapped: true }));
+    assert_eq!(written() - before, 2, "kept with the marks");
+}
+
 /// xorshift64*: one fixed sequence on every platform (no `rand`, no clock).
 struct Sequence(u64);
 

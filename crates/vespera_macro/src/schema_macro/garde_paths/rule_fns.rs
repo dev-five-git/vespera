@@ -14,7 +14,7 @@
 //! Both macros read the same struct and must agree on which rule has a
 //! function and on its name, so both go through [`walk_field`].
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -583,46 +583,65 @@ pub fn rule_fns(attrs: &[syn::Attribute], fields: &syn::Fields) -> Vec<RuleFn> {
 struct FieldMarks {
     /// With the function's name for each rule that has one.
     named: Vec<String>,
-    /// With the closure of [`calling`] instead ([`Take::Forwarded`]).
-    calling: Vec<String>,
+    /// The functions a closure can stand for ([`calling`]), each with the
+    /// type of its value as text.
+    closures: Vec<(String, String)>,
+    /// With the closure of [`calling`] instead ([`Take::Forwarded`]). Made
+    /// when a forwarding DTO first asks: every source with a rule is marked,
+    /// few DTOs forward (cycle 2 round 11: round 10 wrote both texts for
+    /// every source, a closure built and printed per rule).
+    calling: OnceCell<Vec<String>>,
     /// Whether a marked rule stands under an `inner(..)`.
     nested: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many fields this thread wrote the closures of.
+    static CLOSURE_TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl FieldMarks {
+    fn calling(&self) -> &[String] {
+        self.calling.get_or_init(|| {
+            #[cfg(test)]
+            CLOSURE_TEXTS.with(|texts| texts.set(texts.get() + 1));
+            let lists = self.named.iter().map(|list| {
+                let list: TokenStream = list.parse().unwrap_or_default();
+                calling(list, &self.closures).to_string()
+            });
+            lists.collect()
+        })
+    }
 }
 
 /// [`FieldMarks`] per field of a struct (`None` for a field without a
 /// function).
 type Marks = Vec<Option<FieldMarks>>;
 
-/// `list` with each marker of a function of `fns` inside a closure that says
-/// its first parameter's type and calls the function:
-/// `|value: <value>, context| ("name")(value, context)`. A derive can write
-/// a function for that closure wherever it stands, under an `inner(..)` too,
-/// where it writes none for a path ([`signature`]).
-///
-/// The closure names the value's type as the source writes it. A DTO of a
-/// generic source is declared for the call's arguments (`Page<User>`), so a
-/// type that names one of the source's parameters (`own`: `&T`, `&'a str`,
-/// `[u8; N]`) or `Self` means another type there, or none: such a rule
-/// stays a path. One that names none of them is the same type in the DTO
-/// (cycle 2 round 11: round 10 left every rule of a generic source a path,
-/// and a DTO of its `partial` DTO was refused where the closure used to be
-/// copied twice).
-fn calling(list: TokenStream, fns: &[RuleFn], own: &HashSet<String>) -> TokenStream {
+/// `list` with each marker of a function of `closures` (its name, the type
+/// of its value) inside a closure that says its first parameter's type and
+/// calls the function: `|value: <value>, context| ("name")(value, context)`.
+/// A derive can write a function for that closure wherever it stands, under
+/// an `inner(..)` too, where it writes none for a path ([`signature`]).
+fn calling(list: TokenStream, closures: &[(String, String)]) -> TokenStream {
     let mut out = TokenStream::new();
     for tree in list {
         match tree {
             TokenTree::Group(group) => {
-                let inside = calling(group.stream(), fns, own);
+                let inside = calling(group.stream(), closures);
                 let mut inside = Group::new(group.delimiter(), inside);
                 inside.set_span(group.span());
                 out.extend([TokenTree::Group(inside)]);
             }
             TokenTree::Literal(literal) => {
                 let name = marker(&literal).map(|name| name.to_string());
-                let rule = fns.iter().find(|rule| name.as_ref() == Some(&rule.name));
-                let rule = rule.filter(|rule| !names_any(rule.value.clone(), own));
-                out.extend(match rule {
-                    Some(RuleFn { value, .. }) => quote! {
+                let value = closures
+                    .iter()
+                    .find(|(rule, _)| name.as_ref() == Some(rule));
+                let value = value.and_then(|(_, value)| value.parse::<TokenStream>().ok());
+                out.extend(match value {
+                    Some(value) => quote! {
                         |__vespera_value: #value, __vespera_context| {
                             (#literal)(__vespera_value, __vespera_context)
                         }
@@ -660,7 +679,14 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
         return Vec::new();
     };
     let take = |name: &str| derived || recorded.iter().any(|recorded| recorded == name);
-    // What a type written in the source means only there ([`calling`]).
+    // A closure of [`calling`] names the value's type as the source writes
+    // it. A DTO of a generic source is declared for the call's arguments
+    // (`Page<User>`), so a type that names one of the source's parameters
+    // (`&T`, `&'a str`, `[u8; N]`) or `Self` means another type there, or
+    // none: such a rule stays a path. One that names none of them is the
+    // same type in the DTO (cycle 2 round 11: round 10 left every rule of a
+    // generic source a path, and a DTO of its `partial` DTO was refused
+    // where the closure used to be copied twice).
     let params = item.generics.params.iter().map(|param| match param {
         syn::GenericParam::Type(param) => &param.ident,
         syn::GenericParam::Lifetime(param) => &param.lifetime.ident,
@@ -670,13 +696,14 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
     own.insert("Self".to_string());
     let field = |field: &syn::Field| {
         let (fns, lists) = walk_field(field, &bound, &take, true)?;
-        let named: Vec<String> = lists.iter().map(ToString::to_string).collect();
-        let calling = lists
-            .into_iter()
-            .map(|list| calling(list, &fns, &own).to_string());
+        let closures = fns
+            .iter()
+            .filter(|rule| !names_any(rule.value.clone(), &own))
+            .map(|rule| (rule.name.clone(), rule.value.to_string()));
         Some(FieldMarks {
-            calling: calling.collect(),
-            named,
+            named: lists.iter().map(ToString::to_string).collect(),
+            closures: closures.collect(),
+            calling: OnceCell::new(),
             nested: fns.iter().any(|rule| rule.nested),
         })
     };
@@ -734,8 +761,8 @@ pub fn mark_rule_fns(
             continue;
         };
         let lists = match take {
-            Take::Forwarded { wrapped } if wrapped || marks.nested => &marks.calling,
-            _ => &marks.named,
+            Take::Forwarded { wrapped } if wrapped || marks.nested => marks.calling(),
+            _ => &marks.named[..],
         };
         marked = true;
         let garde = field
