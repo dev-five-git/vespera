@@ -7,13 +7,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -25,8 +30,8 @@ class NativePlatformDetectorTest {
             List<String> maps, Map<String, List<String>> dirs) {
         return new NativePlatformDetector.LibcProbe() {
             @Override
-            public Stream<String> selfMaps() {
-                return maps == null ? null : maps.stream();
+            public BufferedReader selfMaps() {
+                return maps == null ? null : new BufferedReader(new StringReader(String.join("\n", maps)));
             }
 
             @Override
@@ -61,16 +66,24 @@ class NativePlatformDetectorTest {
     }
 
     @Test
-    void mapsScanStopsAtTheFirstRecognisedLibcAndClosesTheStream() {
+    void mapsScanStopsAtTheFirstRecognisedLibcAndClosesTheFile() {
         boolean[] closed = {false};
         var lazy = new NativePlatformDetector.LibcProbe() {
             @Override
-            public Stream<String> selfMaps() {
-                // Lines past the libc are never read (the generator would fail), and the
-                // stream (the open /proc file on a real host) is closed.
-                return Stream.concat(GLIBC_MAPS.stream(), Stream.<String>generate(() -> {
-                    throw new AssertionError("read past the recognised libc");
-                })).onClose(() -> closed[0] = true);
+            public BufferedReader selfMaps() {
+                return new BufferedReader(new StringReader("")) {
+                    private final Iterator<String> lines = GLIBC_MAPS.subList(0, 2).iterator();
+
+                    @Override
+                    public String readLine() {
+                        return lines.next(); // throws past the libc
+                    }
+
+                    @Override
+                    public void close() {
+                        closed[0] = true;
+                    }
+                };
             }
 
             @Override
@@ -86,10 +99,13 @@ class NativePlatformDetectorTest {
     void mapsReadFailureFallsBackToTheLoaderFiles() {
         var failing = new NativePlatformDetector.LibcProbe() {
             @Override
-            public Stream<String> selfMaps() {
-                return Stream.generate(() -> {
-                    throw new java.io.UncheckedIOException(new java.io.IOException("read failed"));
-                });
+            public BufferedReader selfMaps() {
+                return new BufferedReader(new StringReader("")) {
+                    @Override
+                    public String readLine() throws IOException {
+                        throw new IOException("read failed");
+                    }
+                };
             }
 
             @Override
@@ -139,7 +155,7 @@ class NativePlatformDetectorTest {
     void explicitOverrideWinsWithoutProbing(String override, boolean expected) {
         var exploding = new NativePlatformDetector.LibcProbe() {
             @Override
-            public Stream<String> selfMaps() {
+            public BufferedReader selfMaps() {
                 throw new AssertionError("must not probe");
             }
 
@@ -229,14 +245,13 @@ class NativePlatformDetectorTest {
     }
 
     @Test
-    void hostProbeNeverThrows() {
+    void hostProbeNeverThrows() throws IOException {
         // Whatever the host: unreadable paths degrade to null / empty.
-        try (Stream<String> maps = NativePlatformDetector.HOST.selfMaps()) {
-            if (maps != null) {
-                maps.forEach(line -> { });
-            }
+        var host = new NativePlatformDetector.HostProbe();
+        try (BufferedReader maps = host.selfMaps()) {
+            assertEquals(Files.isReadable(Path.of("/proc/self/maps")), maps != null && maps.readLine() != null);
         }
-        assertTrue(NativePlatformDetector.HOST.listDir("/definitely/not/a/dir/" + System.nanoTime()).isEmpty());
+        assertTrue(host.listDir("/definitely/not/a/dir/" + System.nanoTime()).isEmpty());
     }
 
     @Test

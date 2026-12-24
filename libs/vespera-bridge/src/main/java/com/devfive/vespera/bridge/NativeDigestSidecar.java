@@ -6,8 +6,7 @@ import java.net.JarURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
-import java.util.function.Function;
-import java.util.function.Supplier;
+import java.util.StringTokenizer;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -28,10 +27,11 @@ import java.util.jar.JarFile;
  * <p><strong>A stale sidecar is never trusted.</strong> Code signing,
  * {@code strip} or a shading step may rewrite the library after the sidecar
  * was written. The JAR itself records the size and CRC-32 of the entry it
- * really holds, readable without inflating it ({@link #entryOf}), so:
+ * really holds, readable without inflating it, so the sidecar is read from the
+ * JAR the library was found in ({@link #read(URL, String)}) and:
  * <ul>
  *   <li>without that entry metadata (a directory on the classpath, an unusual
- *       URL) the sidecar is not used: the resource is hashed, which there is
+ *       URL) no sidecar is used: the resource is hashed, which there is
  *       one sequential read of a plain file;</li>
  *   <li>a sidecar whose recorded size / CRC-32 differ from the entry's is
  *       stale: a WARNING is logged and the resource is hashed;</li>
@@ -56,18 +56,6 @@ final class NativeDigestSidecar {
     }
 
     /**
-     * What the JAR records about the bundled library entry itself: its
-     * uncompressed size and CRC-32 ({@code -1} each when unknown).
-     */
-    record Entry(long size, long crc) {
-        static final Entry UNKNOWN = new Entry(-1, -1);
-
-        boolean known() {
-            return size >= 0 && crc >= 0;
-        }
-    }
-
-    /**
      * A bundled library's digest from its sidecar, with the size and CRC-32
      * the JAR records for the library entry (never the sidecar's own claims;
      * {@code -1} when unknown, which only tests construct).
@@ -82,30 +70,73 @@ final class NativeDigestSidecar {
     record Parsed(byte[] sha256, long size, long crc) {}
 
     /**
-     * The digest sidecar of {@code resourcePath} when it can be trusted for the
-     * library entry {@code entry}, else {@code null} (hash the resource): no
-     * sidecar, a malformed one, unknown entry metadata, or a sidecar whose
-     * recorded size / CRC-32 contradict the entry (stale, logged).
-     *
-     * @param open opens a classpath resource, {@code null} when absent
-     * @param jarEntry asked for the library entry only when there is a sidecar
+     * The digest sidecar next to {@code library}, the bundled resource
+     * {@code resourcePath}, when it can be trusted, else {@code null} (hash the
+     * resource): no sidecar in the JAR that holds the library, a malformed one,
+     * a library outside a JAR, or a sidecar that contradicts the JAR (stale,
+     * logged). One connection to that JAR answers it all, also Spring Boot's to
+     * a nested one: asking the class loader for the sidecar would search the
+     * classpath again, and could find that of another JAR's library.
      */
-    static BundledDigest read(Function<String, InputStream> open, String resourcePath, Supplier<Entry> jarEntry) {
-        Parsed parsed = parse(open, resourcePath);
-        if (parsed == null) {
+    static BundledDigest read(URL library, String resourcePath) {
+        try {
+            // The JDK's own connection hands out a JarFile of ours when asked not to cache.
+            return library != null && library.openConnection() instanceof JarURLConnection jar
+                    ? read(jar, jar.getClass().getModule() == Object.class.getModule(), resourcePath) : null;
+        } catch (IOException | RuntimeException unknown) {
             return null;
         }
-        Entry entry = jarEntry.get();
-        if (!entry.known()) {
+    }
+
+    /**
+     * {@link #read(URL, String)} for a connection to the library entry that is
+     * not yet connected.
+     *
+     * <p>{@code privateJarFile}: the connection is the JDK's. By default it
+     * would take its {@link JarFile} from a JVM-wide cache that the class
+     * loader's own handle is not part of, leaving a second handle on the
+     * application JAR open for the life of the JVM (on Windows that also keeps
+     * the file from being replaced). So it is switched to
+     * {@code useCaches(false)}, which makes the {@link JarFile} this call's
+     * own, and that is closed again. Any other connection (Spring Boot's
+     * nested-jar loader) is left as it is: its {@link JarFile} may be the very
+     * instance the application's class loader reads from, which must never be
+     * closed here.
+     */
+    static BundledDigest read(JarURLConnection connection, boolean privateJarFile, String resourcePath)
+            throws IOException {
+        if (privateJarFile) {
+            connection.setUseCaches(false);
+        }
+        JarFile file = connection.getJarFile();
+        try {
+            JarEntry library = connection.getJarEntry();
+            JarEntry sidecar = library == null
+                    ? null : file.getJarEntry(connection.getEntryName().concat(SIDECAR_SUFFIX));
+            return sidecar == null ? null
+                    : trusted(parse(file.getInputStream(sidecar)), resourcePath, library.getSize(), library.getCrc());
+        } finally {
+            if (privateJarFile && !connection.getUseCaches()) {
+                file.close();
+            }
+        }
+    }
+
+    /**
+     * {@code sidecar} when it can be trusted for a library entry of {@code size}
+     * bytes and CRC-32 {@code crc} ({@code -1}: the JAR does not say), else
+     * {@code null}.
+     */
+    static BundledDigest trusted(Parsed sidecar, String resourcePath, long size, long crc) {
+        if (sidecar == null || size < 0 || crc < 0) {
             return null;
         }
-        if ((parsed.size() >= 0 && parsed.size() != entry.size())
-                || (parsed.crc() >= 0 && parsed.crc() != entry.crc())) {
-            warnStale(resourcePath, "it records size=" + parsed.size() + " crc32=" + crcHex(parsed.crc())
-                    + " but the bundled library has size=" + entry.size() + " crc32=" + crcHex(entry.crc()));
+        if ((sidecar.size() >= 0 && sidecar.size() != size) || (sidecar.crc() >= 0 && sidecar.crc() != crc)) {
+            warnStale(resourcePath, "it records size=" + sidecar.size() + " crc32=" + crcHex(sidecar.crc())
+                    + " but the bundled library has size=" + size + " crc32=" + crcHex(crc));
             return null;
         }
-        return new BundledDigest(parsed.sha256(), entry.size(), entry.crc());
+        return new BundledDigest(sidecar.sha256(), size, crc);
     }
 
     /** One WARNING for a sidecar that does not describe the bundled library. */
@@ -122,17 +153,13 @@ final class NativeDigestSidecar {
     }
 
     /**
-     * The sidecar of {@code resourcePath} as written, or {@code null} when
-     * there is none or it does not start with a SHA-256 in hex: 64 hex digits,
+     * The sidecar {@code in} as written, or {@code null} when
+     * it does not start with a SHA-256 in hex: 64 hex digits,
      * then the end, whitespace or (in {@code sha256sum} format) the file name,
      * which is ignored. A malformed {@value #META_PREFIX} line is ignored (the
      * sidecar then counts as one without cross-check data).
      */
-    static Parsed parse(Function<String, InputStream> open, String resourcePath) {
-        InputStream in = open.apply(resourcePath + SIDECAR_SUFFIX);
-        if (in == null) {
-            return null;
-        }
+    static Parsed parse(InputStream in) {
         try (in) {
             byte[] head = in.readNBytes(2048);
             int start = 0;
@@ -160,14 +187,17 @@ final class NativeDigestSidecar {
     /** {@code {size, crc32}} of the first {@value #META_PREFIX} line of {@code rest}; {@code -1}s without a valid one. */
     private static long[] parseMeta(String rest) {
         long[] none = {-1, -1};
-        for (String line : rest.split("[\r\n]+")) {
+        for (StringTokenizer lines = new StringTokenizer(rest, "\r\n"); lines.hasMoreTokens(); ) {
+            String line = lines.nextToken();
             if (!line.startsWith(META_PREFIX)) {
                 continue;
             }
             long size = -1;
             long crc = -1;
             try {
-                for (String token : line.substring(META_PREFIX.length()).trim().split("[ \t]+")) {
+                StringTokenizer tokens = new StringTokenizer(line.substring(META_PREFIX.length()).trim(), " \t");
+                while (tokens.hasMoreTokens()) {
+                    String token = tokens.nextToken();
                     if (token.startsWith("size=")) {
                         size = Long.parseLong(token.substring(5));
                     } else if (token.startsWith("crc32=")) {
@@ -190,67 +220,23 @@ final class NativeDigestSidecar {
         return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
     }
 
+    /** A resource that is there, and the URL it was found at ({@code null}: its loader names none). */
+    record Located(URL url) {}
+
     /**
      * Look for the resource {@code path}: {@code null} when {@code loader} has
-     * none, else its {@link #entryOf entry}, read only when asked for. A loader
-     * that serves the resource without naming a URL for it has it, too.
+     * none. A loader that serves the resource without naming a URL for it has
+     * it, too.
      */
-    static Supplier<Entry> locate(ClassLoader loader, String path) {
+    static Located locate(ClassLoader loader, String path) {
         URL url = loader.getResource(path);
         if (url != null) {
-            return () -> entryOf(url);
+            return new Located(url);
         }
         try (InputStream in = loader.getResourceAsStream(path)) {
-            return in == null ? null : () -> Entry.UNKNOWN;
+            return in == null ? null : new Located(null);
         } catch (IOException closing) {
-            return () -> Entry.UNKNOWN;
-        }
-    }
-
-    /**
-     * Size and CRC-32 of a classpath resource as its JAR records them, read
-     * from the entry metadata without inflating it (also Spring Boot's
-     * nested-jar connection, a {@link JarURLConnection});
-     * {@link Entry#UNKNOWN} for any other URL, a plain file included.
-     */
-    static Entry entryOf(URL url) {
-        try {
-            // The JDK's own connection hands out a JarFile of ours when asked not to cache.
-            return url.openConnection() instanceof JarURLConnection jar
-                    ? entryOf(jar, jar.getClass().getModule() == Object.class.getModule()) : Entry.UNKNOWN;
-        } catch (IOException | RuntimeException unknown) {
-            return Entry.UNKNOWN;
-        }
-    }
-
-    /**
-     * {@link #entryOf(URL)} for a JAR connection not yet
-     * connected.
-     *
-     * <p>{@code privateJarFile}: the connection is the JDK's. By default it
-     * would take its {@link JarFile} from a JVM-wide cache that the class
-     * loader's own handle is not part of, leaving a second handle on the
-     * application JAR open for the life of the JVM (on Windows that also keeps
-     * the file from being replaced). So it is switched to
-     * {@code useCaches(false)}, which makes the {@link JarFile} this call's
-     * own, and that is closed again. Any other connection (Spring Boot's
-     * nested-jar loader) is left as it is: its {@link JarFile} may be the very
-     * instance the application's class loader reads from, which must never be
-     * closed here.
-     */
-    static Entry entryOf(JarURLConnection connection, boolean privateJarFile) throws IOException {
-        if (privateJarFile) {
-            connection.setUseCaches(false);
-        }
-        JarFile file = connection.getJarFile();
-        try {
-            JarEntry entry = connection.getJarEntry();
-            return entry == null || entry.isDirectory()
-                    ? Entry.UNKNOWN : new Entry(entry.getSize(), entry.getCrc());
-        } finally {
-            if (privateJarFile && !connection.getUseCaches()) {
-                file.close();
-            }
+            return new Located(null);
         }
     }
 }

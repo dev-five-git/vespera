@@ -44,12 +44,6 @@ final class VesperaNativeConfig {
         boolean configure(long value);
     }
 
-    /** Reads a knob's system property as a {@code long} ({@code fallback} when unset / malformed). */
-    @FunctionalInterface
-    interface PropertyReader {
-        long read(String name, long fallback);
-    }
-
     /**
      * One single-valued knob: its system property, the value meaning
      * "not configured" ({@code unset} — the Rust side leaves the setting
@@ -59,8 +53,8 @@ final class VesperaNativeConfig {
         final String label;
         final String property;
         final long unset;
+        /** {@code null} for the knobs of this class: {@link #handOver} knows their hooks. */
         private final LongConfigurator hook;
-        private final PropertyReader reader;
         private volatile Long pending;
         /** Last value the native side confirmed applying, or {@link Long#MIN_VALUE}. */
         private volatile long applied = Long.MIN_VALUE;
@@ -84,22 +78,26 @@ final class VesperaNativeConfig {
             return Math.max(min, Math.min(max, value));
         }
 
-        Knob(String label, String property, long unset, LongConfigurator hook) {
-            this(label, property, unset, hook, VesperaNativeConfig::longProperty);
+        Knob(String label, String property, long unset) {
+            this(label, property, unset, null);
         }
 
-        Knob(String label, String property, long unset, LongConfigurator hook, PropertyReader reader) {
+        /** A knob with a native side of its own (tests). */
+        Knob(String label, String property, long unset, LongConfigurator hook) {
             this.label = label;
             this.property = property;
             this.unset = unset;
             this.hook = hook;
-            this.reader = reader;
         }
 
         /** Pending programmatic value, else the system property, else {@code unset}. */
         long resolve() {
             Long value = pending;
-            return value != null ? value : reader.read(property, unset);
+            if (value != null) {
+                return value;
+            }
+            return this == DEFAULT_JSON_CONTENT_TYPE
+                    ? booleanProperty(property, unset) : longProperty(property, unset);
         }
 
         /**
@@ -130,7 +128,7 @@ final class VesperaNativeConfig {
 
         boolean apply(long value, LongConfigurator configurator) {
             try {
-                boolean ok = configurator.configure(value);
+                boolean ok = configurator == null ? handOver(label, value) : configurator.configure(value);
                 if (!ok) {
                     warnNotApplied(label + "=" + value);
                 } else if (!isUnset(value)) {
@@ -146,8 +144,12 @@ final class VesperaNativeConfig {
             }
         }
 
+        /** Hand over what is configured; the native side has nothing to do for an unset value. */
         void applyResolved() {
-            apply(resolve(), hook);
+            long value = resolve();
+            if (!isUnset(value)) {
+                apply(value, hook);
+            }
         }
 
         /**
@@ -201,33 +203,25 @@ final class VesperaNativeConfig {
 
     // `<= 0` leaves these untouched on the Rust side; `0` is the unset value.
     static final Knob RUNTIME_WORKER_THREADS = new Knob(
-            "runtime.workerThreads", "vespera.runtime.workerThreads", 0,
-            v -> VesperaBridge.configureRuntime0(toInt(v))).range(1, 1024);
+            "runtime.workerThreads", "vespera.runtime.workerThreads", 0).range(1, 1024);
     static final Knob RUNTIME_MAX_BLOCKING_THREADS = new Knob(
-            "runtime.maxBlockingThreads", "vespera.runtime.maxBlockingThreads", 0,
-            v -> VesperaBridge.configureMaxBlockingThreads0(toInt(v))).range(1, 8192);
+            "runtime.maxBlockingThreads", "vespera.runtime.maxBlockingThreads", 0).range(1, 8192);
     // `0` is meaningful (unlimited / disabled) for these; negative = untouched.
     static final Knob MAX_REQUEST_BYTES = new Knob(
-            "limits.maxRequestBytes", "vespera.limits.maxRequestBytes", -1,
-            VesperaBridge::configureMaxRequestBytes0);
+            "limits.maxRequestBytes", "vespera.limits.maxRequestBytes", -1);
     static final Knob MAX_STREAMING_REQUEST_BYTES = new Knob(
-            "limits.maxStreamingRequestBytes", "vespera.limits.maxStreamingRequestBytes", -1,
-            VesperaBridge::configureMaxStreamingRequestBytes0);
+            "limits.maxStreamingRequestBytes", "vespera.limits.maxStreamingRequestBytes", -1);
     static final Knob MAX_BUFFERED_RESPONSE_BYTES = new Knob(
-            "limits.maxBufferedResponseBytes", "vespera.limits.maxBufferedResponseBytes", -1,
-            VesperaBridge::configureMaxBufferedResponseBytes0);
+            "limits.maxBufferedResponseBytes", "vespera.limits.maxBufferedResponseBytes", -1);
     static final Knob DISPATCH_TIMEOUT_MILLIS = new Knob(
-            "dispatch.timeoutMillis", "vespera.dispatch.timeoutMillis", -1,
-            VesperaBridge::configureDispatchTimeout0).range(0, 30L * 24 * 60 * 60 * 1000);
+            "dispatch.timeoutMillis", "vespera.dispatch.timeoutMillis", -1).range(0, 30L * 24 * 60 * 60 * 1000);
     static final Knob ASYNC_MAX_IN_FLIGHT = new Knob(
-            "async.maxInFlight", "vespera.async.maxInFlight", -1,
-            v -> VesperaBridge.configureAsyncMaxInFlight0(toInt(v))).range(0, 1L << 24);
+            "async.maxInFlight", "vespera.async.maxInFlight", -1).range(0, 1L << 24);
 
     // Concurrent bidirectional upload producers (blocking-pool threads);
     // `0` = unlimited, negative = untouched (env / default 256 applies).
     static final Knob MAX_REQUEST_PRODUCERS = new Knob(
-            "streaming.maxRequestProducers", "vespera.streaming.maxRequestProducers", -1,
-            VesperaNativeConfig::configureMaxRequestProducers0).range(0, 1L << 20);
+            "streaming.maxRequestProducers", "vespera.streaming.maxRequestProducers", -1).range(0, 1L << 20);
 
     static native boolean configureMaxRequestProducers0(long maxProducers);
 
@@ -239,8 +233,7 @@ final class VesperaNativeConfig {
     // a body read cannot fire while the host source blocks (see the Rust docs
     // of `streaming_inline_pulls`); the cap is opt-in for that reason.
     static final Knob STREAMING_INLINE_PULLS = new Knob(
-            "streaming.inlinePulls", "vespera.streaming.inlinePulls", -1,
-            v -> configureStreamingInlinePulls0(toInt(v))).range(0, 4096);
+            "streaming.inlinePulls", "vespera.streaming.inlinePulls", -1).range(0, 4096);
 
     static native boolean configureStreamingInlinePulls0(int pulls);
 
@@ -250,13 +243,7 @@ final class VesperaNativeConfig {
     // property is a boolean, in the words the variable takes.  The hook takes a
     // boolean, so the unset value never crosses JNI (it would fix the setting).
     static final Knob DEFAULT_JSON_CONTENT_TYPE = new Knob(
-            "request.defaultJsonContentType", "vespera.request.defaultJsonContentType", -1,
-            VesperaNativeConfig::applyDefaultJsonContentType,
-            VesperaNativeConfig::booleanProperty);
-
-    static boolean applyDefaultJsonContentType(long value) {
-        return value < 0 || configureDefaultJsonContentType0(value != 0);
-    }
+            "request.defaultJsonContentType", "vespera.request.defaultJsonContentType", -1);
 
     static native boolean configureDefaultJsonContentType0(boolean enabled);
 
@@ -266,14 +253,11 @@ final class VesperaNativeConfig {
     // (crates/vespera_inprocess/src/config/direct_stash.rs); the same ranges
     // are declared here so a clamped value is logged instead of applied silently.
     static final Knob DIRECT_STASH_MAX_ENTRIES = new Knob(
-            "direct.stash.maxEntries", "vespera.direct.stash.maxEntries", -1,
-            VesperaNativeConfig::configureDirectStashMaxEntries0).range(1, 1L << 20);
+            "direct.stash.maxEntries", "vespera.direct.stash.maxEntries", -1).range(1, 1L << 20);
     static final Knob DIRECT_STASH_MAX_BYTES = new Knob(
-            "direct.stash.maxBytes", "vespera.direct.stash.maxBytes", -1,
-            VesperaNativeConfig::configureDirectStashMaxBytes0).range(1, Long.MAX_VALUE);
+            "direct.stash.maxBytes", "vespera.direct.stash.maxBytes", -1).range(1, Long.MAX_VALUE);
     static final Knob DIRECT_STASH_TTL_MILLIS = new Knob(
-            "direct.stash.ttlMillis", "vespera.direct.stash.ttlMillis", -1,
-            VesperaNativeConfig::configureDirectStashTtlMillis0).range(100, 10L * 60 * 1000);
+            "direct.stash.ttlMillis", "vespera.direct.stash.ttlMillis", -1).range(100, 10L * 60 * 1000);
 
     static native boolean configureDirectStashMaxEntries0(long maxEntries);
 
@@ -391,25 +375,50 @@ final class VesperaNativeConfig {
         DIRECT_STASH_TTL_MILLIS,
     };
 
+    /**
+     * Call the native hook of the knob {@code label}. One switch, and not a
+     * method reference with each knob: a JVM generates and links a class for
+     * every one of those it meets, and all thirteen are met on every start.
+     */
+    static boolean handOver(String label, long value) {
+        return switch (label) {
+            case "runtime.workerThreads" -> VesperaBridge.configureRuntime0(toInt(value));
+            case "runtime.maxBlockingThreads" -> VesperaBridge.configureMaxBlockingThreads0(toInt(value));
+            case "limits.maxRequestBytes" -> VesperaBridge.configureMaxRequestBytes0(value);
+            case "limits.maxStreamingRequestBytes" -> VesperaBridge.configureMaxStreamingRequestBytes0(value);
+            case "limits.maxBufferedResponseBytes" -> VesperaBridge.configureMaxBufferedResponseBytes0(value);
+            case "dispatch.timeoutMillis" -> VesperaBridge.configureDispatchTimeout0(value);
+            case "async.maxInFlight" -> VesperaBridge.configureAsyncMaxInFlight0(toInt(value));
+            case "streaming.maxRequestProducers" -> configureMaxRequestProducers0(value);
+            case "streaming.inlinePulls" -> configureStreamingInlinePulls0(toInt(value));
+            case "request.defaultJsonContentType" -> configureDefaultJsonContentType0(value != 0);
+            case "direct.stash.maxEntries" -> configureDirectStashMaxEntries0(value);
+            case "direct.stash.maxBytes" -> configureDirectStashMaxBytes0(value);
+            case "direct.stash.ttlMillis" -> configureDirectStashTtlMillis0(value);
+            default -> throw new IllegalArgumentException(label);
+        };
+    }
+
     private static volatile Integer pendingChunkBytes = null;
     private static volatile Integer pendingChannelCapacity = null;
 
     /** Apply every knob right after the native library loaded. */
     static void applyAfterLoad() {
-        configureStreamingIfSupported(
-                pendingOrProperty(pendingChunkBytes, "vespera.streaming.chunkBytes"),
-                pendingOrProperty(pendingChannelCapacity, "vespera.streaming.channelCapacity"),
-                VesperaBridge::configureStreaming0);
+        int chunkBytes = pendingOrProperty(pendingChunkBytes, "vespera.streaming.chunkBytes");
+        int channelCapacity = pendingOrProperty(pendingChannelCapacity, "vespera.streaming.channelCapacity");
+        if (chunkBytes > 0 || channelCapacity > 0) {
+            configureStreamingIfSupported(chunkBytes, channelCapacity, null);
+        }
         for (Knob knob : ALL) {
             knob.applyResolved();
         }
         // Every runtime knob is applied: start the runtime if cron jobs wait.
-        startRuntimeIfNeeded(VesperaNativeConfig::startRuntime0);
+        startRuntimeIfNeeded();
     }
 
-    static boolean startRuntimeIfNeeded(java.util.function.BooleanSupplier start) {
+    static boolean startRuntimeIfNeeded() {
         try {
-            return start.getAsBoolean();
+            return startRuntime0();
         } catch (UnsatisfiedLinkError olderNativeLibrary) {
             return false;
         }
@@ -421,18 +430,18 @@ final class VesperaNativeConfig {
             pendingChannelCapacity = channelCapacity;
             return true;
         }
-        return configureStreamingIfSupported(
-                chunkBytes, channelCapacity, VesperaBridge::configureStreaming0);
+        return configureStreamingIfSupported(chunkBytes, channelCapacity, null);
     }
 
+    /** @param configurator the native side of a test, {@code null} for the real one */
     static boolean configureStreamingIfSupported(
             int chunkBytes, int channelCapacity, StreamingConfigurator configurator) {
-        String requested = "streaming.chunkBytes=" + chunkBytes
-                + ", streaming.channelCapacity=" + channelCapacity;
         try {
-            boolean applied = configurator.configure(chunkBytes, channelCapacity);
+            boolean applied = configurator == null
+                    ? VesperaBridge.configureStreaming0(chunkBytes, channelCapacity)
+                    : configurator.configure(chunkBytes, channelCapacity);
             if (!applied) {
-                warnNotApplied(requested);
+                warnNotApplied(streamingRequest(chunkBytes, channelCapacity));
                 return false;
             }
             // Values <= 0 leave the setting untouched.
@@ -449,10 +458,14 @@ final class VesperaNativeConfig {
             // Pre-0.2 native libraries don't export configureStreaming0;
             // streaming config then falls back to env vars / defaults.
             if (chunkBytes > 0 || channelCapacity > 0) {
-                warnUnsupported(requested);
+                warnUnsupported(streamingRequest(chunkBytes, channelCapacity));
             }
             return false;
         }
+    }
+
+    private static String streamingRequest(int chunkBytes, int channelCapacity) {
+        return "streaming.chunkBytes=" + chunkBytes + ", streaming.channelCapacity=" + channelCapacity;
     }
 
     /** The pending {@code {chunkBytes, channelCapacity}} (tests), {@code null} when none. */

@@ -23,8 +23,6 @@ import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Predicate;
-import java.util.function.Supplier;
 
 /**
  * The directory a bundled native library is extracted into, and the checks
@@ -35,9 +33,6 @@ import java.util.function.Supplier;
  * for this JVM only.
  */
 final class NativeExtractionDir {
-
-    static final Set<PosixFilePermission> OWNER_ONLY_DIR =
-            PosixFilePermissions.fromString("rwx------");
 
     private static final String NATIVE_DIR_PROPERTY = VesperaNativeLoader.NATIVE_DIR_PROPERTY;
 
@@ -88,8 +83,7 @@ final class NativeExtractionDir {
             privateDirectory(dir);
             return new ExtractionDir(dir, true);
         } catch (IOException | SecurityException notPrivate) {
-            Path fresh = freshTempDir(baseDir.resolve(hashDirName), notPrivate,
-                    PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR));
+            Path fresh = freshTempDir(baseDir.resolve(hashDirName), notPrivate, withMode(OWNER_ONLY));
             fresh.toFile().deleteOnExit();
             BridgeLog.LOG.log(System.Logger.Level.WARNING, "vespera: native extraction directory "
                     + baseDir.resolve(hashDirName) + " is not private to this user ("
@@ -115,10 +109,10 @@ final class NativeExtractionDir {
     static ExtractionDir prepareAclDir(Path baseDir, String hashDirName) throws IOException {
         Path dir = baseDir.resolve(hashDirName);
         try {
-            List<AclEntry> baseAcl = ownedAclDirectory(baseDir, () -> parentAcl(baseDir));
+            List<AclEntry> baseAcl = ownedAclDirectory(baseDir, null);
             // As on POSIX: extract and load through the path that was checked.
             dir = baseDir.toRealPath().resolve(hashDirName);
-            ownedAclDirectory(dir, () -> baseAcl);
+            ownedAclDirectory(dir, baseAcl);
             return new ExtractionDir(dir, true);
         } catch (IOException | SecurityException | UnsupportedOperationException notPrivate) {
             Path fresh = freshTempDir(dir, notPrivate, privateAcl());
@@ -138,7 +132,7 @@ final class NativeExtractionDir {
             AclEntryPermission.WRITE_ACL, AclEntryPermission.WRITE_OWNER);
 
     /** The ACL of {@code dir}, verified by {@link #requireOwnedAclDirectory}; created first when it does not exist. */
-    private static List<AclEntry> ownedAclDirectory(Path dir, Supplier<List<AclEntry>> parentAcl) throws IOException {
+    private static List<AclEntry> ownedAclDirectory(Path dir, List<AclEntry> parentAcl) throws IOException {
         try {
             return requireOwnedAclDirectory(dir, parentAcl);
         } catch (NoSuchFileException firstStart) {
@@ -199,8 +193,10 @@ final class NativeExtractionDir {
      * Require {@code dir} to be a real directory whose owner and every
      * principal with write-like rights are this account or the system's
      * administrators. Returns its ACL.
+     *
+     * @param parentAcl the ACL of its parent, {@code null} when not read yet
      */
-    static List<AclEntry> requireOwnedAclDirectory(Path dir, Supplier<List<AclEntry>> parentAcl) throws IOException {
+    static List<AclEntry> requireOwnedAclDirectory(Path dir, List<AclEntry> parentAcl) throws IOException {
         BasicFileAttributes attrs =
                 Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (attrs.isSymbolicLink() || attrs.isOther() || !attrs.isDirectory()) {
@@ -218,7 +214,7 @@ final class NativeExtractionDir {
             throw new UnsafeDirectoryException(dir + " has no ACL to verify");
         }
         List<AclEntry> acl = view.getAcl();
-        String problem = aclProblem(acl, principal -> CurrentUser.owns(me, principal), parentAcl);
+        String problem = aclProblem(acl, me, dir, parentAcl);
         if (problem != null) {
             throw new UnsafeDirectoryException(dir + ": " + problem);
         }
@@ -244,7 +240,8 @@ final class NativeExtractionDir {
     }
 
     /**
-     * Why {@code acl} lets an untrusted principal write into the directory,
+     * Why {@code acl} lets somebody other than {@code me} and the system's
+     * administrators ({@link CurrentUser#owns}) write into {@code dir},
      * or {@code null}.  Inherit-only entries (which only apply to new
      * children, e.g. {@code CREATOR OWNER}), {@code DENY} entries,
      * {@code OWNER RIGHTS} (the owner, who is checked separately) and
@@ -256,19 +253,27 @@ final class NativeExtractionDir {
      * like a named one when its write-like rights are explicit on this
      * directory. When the same grant is inherited from {@code parentAcl} (a
      * stale SID on {@code %TEMP%} that every new child directory picks up;
-     * read only for such an entry) it is
+     * {@code null}: read from the parent of {@code dir} for such an entry) it is
      * not: that is the normal state of many domain-joined machines, and
      * refusing it would fall back to a fresh copy on every start.
      */
-    static String aclProblem(List<AclEntry> acl, Predicate<UserPrincipal> trusted,
-            Supplier<List<AclEntry>> parentAcl) {
+    static String aclProblem(List<AclEntry> acl, UserPrincipal me, Path dir, List<AclEntry> parentAcl) {
         for (AclEntry entry : acl) {
             AclEntryPermission granted = writeLike(entry);
             UserPrincipal who = entry.principal();
-            if (granted != null && !isCapabilitySid(who) && !OWNER_RIGHTS.equals(who.getName()) && !trusted.test(who)
-                    && !(isUnresolvedSid(who) && inheritedFrom(entry, parentAcl.get()))) {
-                return who.getName() + " is granted " + granted;
+            if (granted == null || isCapabilitySid(who) || OWNER_RIGHTS.equals(who.getName())
+                    || CurrentUser.owns(me, who)) {
+                continue;
             }
+            if (isUnresolvedSid(who)) {
+                if (parentAcl == null) {
+                    parentAcl = parentAcl(dir);
+                }
+                if (inheritedFrom(entry, parentAcl)) {
+                    continue;
+                }
+            }
+            return who.getName() + " is granted " + granted;
         }
         return null;
     }
@@ -377,12 +382,18 @@ final class NativeExtractionDir {
         try {
             requirePrivateDirectory(dir);
         } catch (NoSuchFileException firstStart) {
-            createDirectory(dir, OWNER_ONLY, OWNER_ONLY);
+            createDirectory(dir, withMode(OWNER_ONLY), withMode(OWNER_ONLY));
             requirePrivateDirectory(dir);
         }
     }
 
-    private static final FileAttribute<?>[] OWNER_ONLY = {PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR)};
+    private static final String OWNER_ONLY = "rwx------";
+
+    /** POSIX: what a new file or directory is created with to have {@code mode} from the start. */
+    static FileAttribute<?>[] withMode(String mode) {
+        return new FileAttribute<?>[] {
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(mode))};
+    }
 
     /** Create {@code dir}, and its missing parents, unless another JVM is faster: the caller verifies either way. */
     private static void createDirectory(Path dir, FileAttribute<?>[] attrs, FileAttribute<?>... parentAttrs)

@@ -16,17 +16,14 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 import java.util.zip.CRC32;
 
 /**
@@ -79,11 +76,6 @@ import java.util.zip.CRC32;
  * the winner's file.
  */
 final class VesperaNativeLoader {
-
-    private static final Set<PosixFilePermission> OWNER_READ_EXEC_FILE =
-            PosixFilePermissions.fromString("r-x------");
-    private static final Set<PosixFilePermission> OWNER_READ_WRITE_FILE =
-            PosixFilePermissions.fromString("rw-------");
 
     private VesperaNativeLoader() {}
 
@@ -175,56 +167,94 @@ final class VesperaNativeLoader {
     record BundledResource<T>(String path, T found) {}
 
     static void loadBundled(String libraryName) {
-        String os = detectOs();
-        String filename = mapLibraryName(os, libraryName);
-        ClassLoader loader = VesperaBridge.class.getClassLoader();
-        List<String> platforms = NativePlatformDetector.hostCandidatePlatforms(NativePlatformDetector.HOST);
-        BundledResource<Supplier<NativeDigestSidecar.Entry>> bundled;
+        String filename = mapLibraryName(detectOs(), libraryName);
+        List<String> platforms = NativePlatformDetector.hostCandidatePlatforms(null);
+        Start start = new Start(VesperaBridge.class.getClassLoader(), filename);
+        BundledResource<NativeDigestSidecar.Located> bundled;
         try {
-            bundled = resolveBundledResource(
-                    platforms, filename, path -> NativeDigestSidecar.locate(loader, path));
+            bundled = resolveBundledResource(platforms, filename, start);
         } catch (BundledNativeAbsent absent) {
             throw new BundledNativeAbsent(absent.getMessage(), () -> BundledNativeIndex.describe(
-                    platforms.get(0), filename, BundledNativeIndex.scan(loader, filename)));
+                    platforms.get(0), filename, BundledNativeIndex.scan(start.loader, filename)));
         }
-        String resourcePath = bundled.path();
-        // Located, not opened: a warm start with a digest sidecar never reads the library itself.
-        ResourceOpener opener = () -> {
+        start.resourcePath = bundled.path();
+        String nativeDir = System.getProperty(NATIVE_DIR_PROPERTY);
+        start.baseDir = resolveExtractionBaseDir(nativeDir,
+                nativeDir == null || nativeDir.isBlank() ? System.getenv(NATIVE_DIR_ENV) : null,
+                System.getProperty("java.io.tmpdir"), System.getProperty("user.name"));
+        // A bundled digest sidecar spares a warm start the inflate + hash of the resource.
+        start.sidecar = NativeDigestSidecar.read(bundled.found().url(), start.resourcePath);
+        Extracted loaded;
+        try {
+            // Claimed before the load: no sweep of unused cache directories removes it.
+            loaded = NativeCacheSweep.extractAndClaim(start, System.currentTimeMillis());
+        } catch (IOException e) {
+            UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Extract failed: " + e.getMessage()
+                    + " (extraction dir " + start.baseDir + "; override with -D" + NATIVE_DIR_PROPERTY
+                    + " or " + NATIVE_DIR_ENV + ")");
+            ule.initCause(e);
+            throw ule;
+        }
+        String library = loaded.library().toAbsolutePath().toString();
+        try {
+            System.load(library);
+        } catch (UnsatisfiedLinkError notLoaded) {
+            deleteUnloadable(loaded, notLoaded, Files::deleteIfExists);
+            NativeCacheSweep.release(loaded.library().getParent()); // not in use by this JVM after all
+            throw withDirectoryGuidance(notLoaded, library, System.getProperty("sun.jnu.encoding"));
+        }
+        // Off the start-up path: the library is loaded, cleanup is best effort.
+        start.loaded = loaded;
+        NativeExtractionSweep.startBackground(start);
+    }
+
+    /**
+     * What the steps of {@link #loadBundled} ask back for. One class with a
+     * name instead of a lambda for each question: a JVM generates and links a
+     * class for every lambda (and every {@code +} of strings) it comes across,
+     * and one that has met none before, a plain {@code java} without Spring,
+     * takes longer over that than over hashing the library.
+     */
+    private static final class Start implements Function<String, NativeDigestSidecar.Located>,
+            ResourceOpener, NativeCacheSweep.Extractor, Runnable {
+        final ClassLoader loader;
+        final String filename;
+        String resourcePath;
+        Path baseDir;
+        NativeDigestSidecar.BundledDigest sidecar;
+        Extracted loaded;
+
+        Start(ClassLoader loader, String filename) {
+            this.loader = loader;
+            this.filename = filename;
+        }
+
+        /** The library at {@code path}: located, not opened, a warm start with a sidecar never reads it. */
+        @Override
+        public NativeDigestSidecar.Located apply(String path) {
+            return NativeDigestSidecar.locate(loader, path);
+        }
+
+        @Override
+        public InputStream open() throws IOException {
             InputStream in = loader.getResourceAsStream(resourcePath);
             if (in == null) {
                 throw new IOException("bundled resource disappeared: " + resourcePath);
             }
             return in;
-        };
-        Path baseDir = resolveExtractionBaseDir(System::getProperty, System::getenv);
-        // A bundled digest sidecar spares a warm start the inflate + hash of the resource.
-        NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                loader::getResourceAsStream, resourcePath, bundled.found());
-        Extracted loaded;
-        try {
-            // Claimed before the load: no sweep of unused cache directories removes it.
-            loaded = NativeCacheSweep.extractAndClaim(
-                    () -> extractCopy(resourcePath, filename, baseDir, opener, sidecar),
-                    System.currentTimeMillis());
-        } catch (IOException e) {
-            UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Extract failed: " + e.getMessage()
-                    + " (extraction dir " + baseDir + "; override with -D" + NATIVE_DIR_PROPERTY
-                    + " or " + NATIVE_DIR_ENV + ")");
-            ule.initCause(e);
-            throw ule;
         }
-        try {
-            // Not System::load: a reference to a caller-sensitive method makes the JVM generate an
-            // invoker class (and a dozen lambda forms) for this one call.
-            loadExtracted(loaded, path -> System.load(path), Files::deleteIfExists);
-        } catch (UnsatisfiedLinkError notLoaded) {
-            NativeCacheSweep.release(loaded.library().getParent()); // not in use by this JVM after all
-            throw withDirectoryGuidance(notLoaded, loaded.library().toAbsolutePath().toString(),
-                    System.getProperty("sun.jnu.encoding"));
+
+        @Override
+        public Extracted extract() throws IOException {
+            return extractCopy(resourcePath, filename, baseDir, this, sidecar);
         }
-        // Off the start-up path: the library is loaded, cleanup is best effort.
-        NativeExtractionSweep.startBackground(() -> NativeExtractionSweep.cleanupAfterLoad(
-                System.getProperty("java.io.tmpdir"), loaded, System.currentTimeMillis()));
+
+        /** The cleanup after the load. */
+        @Override
+        public void run() {
+            NativeExtractionSweep.cleanupAfterLoad(
+                    System.getProperty("java.io.tmpdir"), loaded, System.currentTimeMillis());
+        }
     }
 
     /**
@@ -233,9 +263,9 @@ final class VesperaNativeLoader {
      * turned into the usual {@link UnsatisfiedLinkError} naming the settings
      * to fix instead of a raw {@link InvalidPathException}.
      */
-    static Path resolveExtractionBaseDir(UnaryOperator<String> properties, UnaryOperator<String> env) {
+    static Path resolveExtractionBaseDir(String property, String variable, String tmpdir, String userName) {
         try {
-            return resolveBaseDir(properties, env);
+            return resolveBaseDir(property, variable, tmpdir, userName);
         } catch (InvalidPathException invalid) {
             UnsatisfiedLinkError ule = new UnsatisfiedLinkError("Invalid native extraction directory: "
                     + invalid.getMessage() + " (set -D" + NATIVE_DIR_PROPERTY + " or " + NATIVE_DIR_ENV
@@ -246,9 +276,9 @@ final class VesperaNativeLoader {
     }
 
     /**
-     * {@code System.load} the verified extracted copy. A private copy that
-     * cannot be loaded here is deleted with its temp directory: its bytes match
-     * the bundled resource, so it is dead weight. A copy in the shared
+     * After {@code System.load} refused the verified extracted copy. A private
+     * copy that cannot be loaded here is deleted with its temp directory: its
+     * bytes match the bundled resource, so it is dead weight. A copy in the shared
      * content-addressed directory is never deleted, whatever the failure: a
      * concurrent JVM may have verified the same file and be loading it now, and
      * would then fail with "cannot open shared object" instead of its own load
@@ -256,17 +286,11 @@ final class VesperaNativeLoader {
      * next start. A load refused only because another class loader already holds
      * the library ("already loaded in another classloader") keeps its copy too.
      */
-    static void loadExtracted(Extracted copy, NativeLibraryLoader systemLoad, TempFileDeleter deleter) {
-        Path library = copy.library();
-        try {
-            systemLoad.load(library.toAbsolutePath().toString());
-        } catch (UnsatisfiedLinkError loadFailure) {
-            if (!copy.reusable() && !loadedByAnotherClassLoader(loadFailure)) {
-                // Only this JVM's private temp directory is removed with the copy.
-                deleteAfterFailedLoad(library, deleter);
-                deleteAfterFailedLoad(library.getParent(), deleter);
-            }
-            throw loadFailure;
+    static void deleteUnloadable(Extracted copy, UnsatisfiedLinkError loadFailure, TempFileDeleter deleter) {
+        if (!copy.reusable() && !loadedByAnotherClassLoader(loadFailure)) {
+            // Only this JVM's private temp directory is removed with the copy.
+            deleteAfterFailedLoad(copy.library(), deleter);
+            deleteAfterFailedLoad(copy.library().getParent(), deleter);
         }
     }
 
@@ -292,7 +316,7 @@ final class VesperaNativeLoader {
     static <T> BundledResource<T> resolveBundledResource(
             List<String> platforms, String filename, Function<String, T> find) {
         for (int i = 0; i < platforms.size(); i++) {
-            String path = "native/" + platforms.get(i) + "/" + filename;
+            String path = String.join("/", "native", platforms.get(i), filename);
             T found = find.apply(path);
             if (found == null) {
                 continue;
@@ -405,16 +429,12 @@ final class VesperaNativeLoader {
      * {@code <java.io.tmpdir>/vespera-<user.name component>} (see
      * {@link UserDirectoryName}); blank values are ignored.
      */
-    static Path resolveBaseDir(UnaryOperator<String> properties, UnaryOperator<String> env) {
-        String configured = properties.apply(NATIVE_DIR_PROPERTY);
-        if (configured == null || configured.isBlank()) {
-            configured = env.apply(NATIVE_DIR_ENV);
-        }
+    static Path resolveBaseDir(String property, String variable, String tmpdir, String userName) {
+        String configured = property == null || property.isBlank() ? variable : property;
         if (configured != null && !configured.isBlank()) {
             return Paths.get(configured.trim());
         }
-        return Paths.get(properties.apply("java.io.tmpdir").trim())
-                .resolve("vespera-" + UserDirectoryName.of(properties.apply("user.name")));
+        return Paths.get(tmpdir.trim()).resolve("vespera-".concat(UserDirectoryName.of(userName)));
     }
 
     /** The current OS user from a trusted source only; fails closed (see {@link CurrentUser}). */
@@ -477,9 +497,9 @@ final class VesperaNativeLoader {
 
         // Only a verified-private directory may serve a cached copy: nobody
         // but this user can replace the file between this check and load.
-        CRC32 crc = new CRC32();
+        CRC32 crc = sidecar != null && sidecar.crc() >= 0 ? new CRC32() : null;
         if (prepared.reusable() && verifiedCachedCopy(target, resourceSize, resourceDigest, digest, crc)) {
-            if (sidecar != null && sidecar.crc() >= 0 && sidecar.crc() != crc.getValue()) {
+            if (crc != null && sidecar.crc() != crc.getValue()) {
                 // The sidecar names this (older) copy; the JAR holds other bytes.
                 NativeDigestSidecar.warnStale(resourcePath, "the cached copy it names has crc32="
                         + NativeDigestSidecar.crcHex(crc.getValue()) + " but the bundled library has crc32="
@@ -547,7 +567,7 @@ final class VesperaNativeLoader {
             if (NativeExtractionDir.posixSupported(temp)) {
                 // Owner read/execute only: not even this user's process can
                 // rewrite the published library in place.
-                Files.setPosixFilePermissions(temp, OWNER_READ_EXEC_FILE);
+                Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("r-x------"));
             }
             published = publish(temp, target, resourceDigest, digest);
             return new Extracted(target, reusable);
@@ -568,10 +588,9 @@ final class VesperaNativeLoader {
      */
     private static Path newCopy(Path dir, String filename) throws IOException {
         FileAttribute<?>[] attrs = NativeExtractionDir.posixSupported(dir)
-                ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE_FILE)}
-                : new FileAttribute<?>[0];
+                ? NativeExtractionDir.withMode("rw-------") : new FileAttribute<?>[0];
         for (long number = System.nanoTime(); ; number++) {
-            Path path = dir.resolve(filename + "." + Long.toUnsignedString(number) + ".tmp");
+            Path path = dir.resolve(String.join(".", filename, Long.toUnsignedString(number), "tmp"));
             try {
                 return Files.createFile(path, attrs);
             } catch (FileAlreadyExistsException taken) {
@@ -582,7 +601,7 @@ final class VesperaNativeLoader {
 
     /** The cache directory name of a library whose SHA-256 is {@code hex}. */
     private static String cacheDirName(String hex) {
-        return "vespera-native-" + hex.substring(0, DIGEST_PREFIX_HEX);
+        return NativeCacheSweep.DIR_PREFIX.concat(hex.substring(0, DIGEST_PREFIX_HEX));
     }
 
     /** How long a rename Windows refuses is tried again. */
@@ -746,9 +765,9 @@ final class VesperaNativeLoader {
 
     private static String mapLibraryName(String os, String name) {
         return switch (os) {
-            case "windows" -> name + ".dll";
-            case "macos" -> "lib" + name + ".dylib";
-            default -> "lib" + name + ".so";
+            case "windows" -> name.concat(".dll");
+            case "macos" -> "lib".concat(name).concat(".dylib");
+            default -> "lib".concat(name).concat(".so");
         };
     }
 }

@@ -2,11 +2,8 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -17,8 +14,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,10 +44,8 @@ class NativeDigestSidecarTest {
     }
 
     private static NativeDigestSidecar.BundledDigest readSidecar(String sidecar) {
-        Map<String, byte[]> resources = Map.of(RESOURCE + ".sha256", sidecar.getBytes(StandardCharsets.UTF_8));
-        return NativeDigestSidecar.read(path -> resources.containsKey(path)
-                ? new ByteArrayInputStream(resources.get(path)) : null, RESOURCE,
-                () -> new NativeDigestSidecar.Entry(42, 7));
+        return NativeDigestSidecar.trusted(NativeDigestSidecar.parse(
+                new ByteArrayInputStream(sidecar.getBytes(StandardCharsets.UTF_8))), RESOURCE, 42, 7);
     }
 
     @Test
@@ -84,10 +81,56 @@ class NativeDigestSidecarTest {
         assertNull(readSidecar(sidecar));
     }
 
+    /** Every question to a class loader is a search of the classpath: a start asks one. */
     @Test
-    void absentSidecarIsNull() {
-        assertNull(NativeDigestSidecar.read(path -> null, RESOURCE,
-                () -> fail("no sidecar: the library entry is not looked up")));
+    void theClasspathIsSearchedForTheLibraryOnly() throws Exception {
+        Path dir = Files.createTempDirectory("vespera-native-sidecar-search-");
+        try {
+            Path with = dir.resolve("with.jar");
+            Path without = dir.resolve("without.jar");
+            writeJar(with, Map.of(RESOURCE, LIB, RESOURCE + ".sha256",
+                    LoaderTestSupport.pluginSidecar(LIB, "demo.dll").getBytes(StandardCharsets.UTF_8)));
+            writeJar(without, Map.of(RESOURCE, LIB));
+            for (Path jar : new Path[] {with, without}) {
+                List<String> searched = new ArrayList<>();
+                try (URLClassLoader loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null) {
+                    @Override
+                    public URL findResource(String name) {
+                        searched.add(name);
+                        return super.findResource(name);
+                    }
+                }) {
+                    URL library = NativeDigestSidecar.locate(loader, RESOURCE).url();
+                    NativeDigestSidecar.BundledDigest digest = NativeDigestSidecar.read(library, RESOURCE);
+                    assertEquals(jar == with, digest != null);
+                    assertEquals(List.of(RESOURCE), searched);
+                }
+                Files.delete(jar); // Windows refuses while anything still has it open
+            }
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    /** The sidecar of the same library in another JAR says nothing about this one: it is not a stale one. */
+    @Test
+    void theSidecarOfAnotherJarIsNotThisLibrarys() throws Exception {
+        Path dir = Files.createTempDirectory("vespera-native-sidecar-other-");
+        try {
+            Path rebuilt = dir.resolve("a-rebuilt.jar");
+            Path released = dir.resolve("b-released.jar");
+            byte[] other = "the library as released".getBytes(StandardCharsets.UTF_8);
+            writeJar(rebuilt, Map.of(RESOURCE, LIB));
+            writeJar(released, Map.of(RESOURCE, other, RESOURCE + ".sha256",
+                    LoaderTestSupport.pluginSidecar(other, "demo.dll").getBytes(StandardCharsets.UTF_8)));
+            try (URLClassLoader loader = new URLClassLoader(new URL[] {
+                    rebuilt.toUri().toURL(), released.toUri().toURL()}, null)) {
+                assertEquals(List.of(), LoaderTestSupport.warningsDuring(() -> assertNull(
+                        NativeDigestSidecar.read(NativeDigestSidecar.locate(loader, RESOURCE).url(), RESOURCE))));
+            }
+        } finally {
+            deleteTree(dir);
+        }
     }
 
     @Test
@@ -180,23 +223,22 @@ class NativeDigestSidecarTest {
     }
 
     @Test
-    void entryMetadataComesFromTheJarAndIsUnknownForFileResources() throws Exception {
+    void aSidecarIsReadFromTheJarAndNotUsedForFileResources() throws Exception {
         Path dir = Files.createTempDirectory("vespera-native-sidecar-size-");
         try {
             Path jar = dir.resolve("natives.jar");
             writeJar(jar, Map.of(RESOURCE, LIB, RESOURCE + ".sha256", (hex(LIB) + "  demo.dll\n").getBytes()));
             Path classes = Files.createDirectories(dir.resolve("classes/native/y"));
             Files.write(classes.resolve("demo.dll"), LIB);
+            Files.writeString(classes.resolve("demo.dll.sha256"), hex(LIB) + "  demo.dll\n");
             try (URLClassLoader loader = new URLClassLoader(new URL[] {
                 jar.toUri().toURL(), dir.resolve("classes").toUri().toURL()}, null)) {
-                assertEquals(LIB.length, NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)).size());
-                assertTrue(NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)).known());
-                assertFalse(NativeDigestSidecar.entryOf(loader.getResource("native/y/demo.dll")).known());
-                NativeDigestSidecar.BundledDigest fromJar = NativeDigestSidecar.read(
-                        loader::getResourceAsStream, RESOURCE,
-                        () -> NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
+                NativeDigestSidecar.BundledDigest fromJar =
+                        NativeDigestSidecar.read(loader.getResource(RESOURCE), RESOURCE);
                 assertNotNull(fromJar);
                 assertArrayEquals(sha256(LIB), fromJar.sha256());
+                assertEquals(LIB.length, fromJar.size());
+                assertNull(NativeDigestSidecar.read(loader.getResource("native/y/demo.dll"), "native/y/demo.dll"));
             }
         } finally {
             deleteTree(dir);
@@ -234,9 +276,8 @@ class NativeDigestSidecarTest {
                     long t0 = System.nanoTime();
                     VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, opener);
                     long t1 = System.nanoTime();
-                    NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                            loader::getResourceAsStream, RESOURCE,
-                        () -> NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
+                    NativeDigestSidecar.BundledDigest sidecar =
+                            NativeDigestSidecar.read(loader.getResource(RESOURCE), RESOURCE);
                     VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, opener, sidecar);
                     long t2 = System.nanoTime();
                     without = Math.min(without, t1 - t0);

@@ -81,7 +81,7 @@ final class VesperaVersions {
                     + "vespera <= 0.5); it must come from the same release as vespera-bridge "
                     + (bridge == null ? "" : bridge + " ") + "or dispatch may fail.";
         }
-        if (bridge == null) {
+        if (bridge == null || bridge.equals(nativeLib)) {
             return null;
         }
         String bridgeLine = majorMinor(bridge);

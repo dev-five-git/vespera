@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -112,18 +111,13 @@ class NativeExtractionDirAclTest {
 
     @Test
     void theParentIsConsultedOnlyForAnUnresolvedAccountThatMayWrite() {
-        int[] reads = {0};
-        Supplier<List<AclEntry>> parent = () -> {
-            reads[0]++;
-            return List.of(full(GONE));
-        };
+        // No directory to read the parent of: an attempt fails.
         assertNull(NativeExtractionDir.aclProblem(List.of(full(ME),
                 allow(USERS, Set.of(), AclEntryPermission.READ_DATA),
-                allow(GONE, Set.of(), AclEntryPermission.READ_DATA)), ME::equals, parent));
-        assertEquals(0, reads[0], "nobody unresolved may write: the parent does not matter");
-        assertNull(NativeExtractionDir.aclProblem(List.of(full(ME), full(GONE)), ME::equals, parent),
-                "inherited from the parent");
-        assertEquals(1, reads[0]);
+                allow(GONE, Set.of(), AclEntryPermission.READ_DATA)), ME, null, null));
+        List<AclEntry> gone = List.of(full(ME), full(GONE));
+        assertNull(NativeExtractionDir.aclProblem(gone, ME, null, gone), "inherited from the parent");
+        assertThrows(NullPointerException.class, () -> NativeExtractionDir.aclProblem(gone, ME, null, null));
     }
 
     /**
@@ -134,7 +128,7 @@ class NativeExtractionDirAclTest {
     @Test
     void ownerRightsAreTheCheckedOwnersOwn() {
         assertNull(NativeExtractionDir.aclProblem(
-                List.of(full(ME), full(new Principal("\\OWNER RIGHTS"))), ME::equals, List::of));
+                List.of(full(ME), full(new Principal("\\OWNER RIGHTS"))), ME, null, List.of()));
     }
 
     /** Every sweep decides by {@link CurrentUser#owns}: the account is known by name, not as a file's owner. */
@@ -344,7 +338,7 @@ class NativeExtractionDirAclTest {
             UserPrincipal users = letUsersAddFiles(dir);
             List<AclEntry> parent = aclOf(dir.getParent());
             String refused = assertThrows(NativeExtractionDir.UnsafeDirectoryException.class,
-                    () -> NativeExtractionDir.requireOwnedAclDirectory(dir, () -> parent)).getMessage();
+                    () -> NativeExtractionDir.requireOwnedAclDirectory(dir, parent)).getMessage();
             assertTrue(refused.contains(users.getName() + " is granted "), refused);
         } finally {
             Files.delete(dir);
@@ -375,7 +369,7 @@ class NativeExtractionDirAclTest {
             };
             CurrentUser.resetCache();
             String refused = assertThrows(NativeExtractionDir.UnsafeDirectoryException.class,
-                    () -> NativeExtractionDir.requireOwnedAclDirectory(dir, List::of)).getMessage();
+                    () -> NativeExtractionDir.requireOwnedAclDirectory(dir, null)).getMessage();
             assertEquals(dir + " is owned by " + owner.getName() + ", not HOST\\mallory", refused);
         } finally {
             Files.delete(dir);

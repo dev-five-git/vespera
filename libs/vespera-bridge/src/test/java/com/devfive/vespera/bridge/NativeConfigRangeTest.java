@@ -57,7 +57,7 @@ class NativeConfigRangeTest {
             assertTrue(ttl.set(-1, true), "unset: never applied");
             ttl.applyResolved();
         }));
-        assertEquals(List.of(100L, 600_000L, 30_000L, -1L), handedOver);
+        assertEquals(List.of(100L, 600_000L, 30_000L), handedOver);
 
         // Refused by the native side (already fixed): the "not applied" warning, not a clamp one.
         VesperaNativeConfig.Knob fixed = new VesperaNativeConfig.Knob(

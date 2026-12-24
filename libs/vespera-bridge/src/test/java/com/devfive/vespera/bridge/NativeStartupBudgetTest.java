@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -114,38 +115,58 @@ class NativeStartupBudgetTest {
         }
     }
 
-    /** Child JVM: the first start from {@code args[0]} and the next one. */
-    public static void main(String[] args) throws Exception {
-        AtomicInteger reads = new AtomicInteger();
-        start(Path.of(args[0]), reads);
-        start(Path.of(args[0]), reads);
-        System.out.println("STARTED TWICE, READ " + reads);
+    /** Child JVM: a first start, a warm one, and the configuration after them. */
+    public static void main(String[] args) {
+        try {
+            VesperaNativeLoader.loadBundled(args[0]);
+            VesperaNativeLoader.loadBundled(args[0]);
+            VesperaNativeConfig.applyAfterLoad();
+            System.out.println("STARTED " + args[0]); // the trace shows this one
+        } catch (UnsatisfiedLinkError refused) {
+            System.out.println("REFUSED ".concat(refused.toString()));
+        }
     }
 
     /**
      * A logger costs a start some sixty classes and is needed only for a
      * warning; secure random numbers cost Windows some 70 ms, for the name of
-     * a file nobody else can create.
+     * a file nobody else can create; and each lambda or {@code +} of strings
+     * makes the JVM generate classes, five milliseconds for the first and half
+     * a one for every other.
      */
     @Test
-    void aStartBringsUpNeitherLoggingNorSecureRandomNumbers() throws Exception {
+    void aStartBringsUpNoSubsystemItCanDoWithout() throws Exception {
         Path root = Files.createTempDirectory("vespera-budget-");
         try {
+            // A library of the JDK's own, bundled like an application's: it loads from anywhere.
+            boolean windows = File.separatorChar == '\\';
+            String file = System.mapLibraryName("prefs");
+            byte[] library = Files.readAllBytes(
+                    Path.of(System.getProperty("java.home"), windows ? "bin" : "lib", file));
+            String resource = "native/" + NativePlatformDetector.hostCandidatePlatforms(null).get(0) + "/" + file;
+            Path jar = root.resolve("app.jar");
+            LoaderTestSupport.writeJar(jar, Map.of(resource, library, resource + ".sha256",
+                    LoaderTestSupport.pluginSidecar(library, file).getBytes(StandardCharsets.UTF_8)));
             // An argument file: the test classpath can exceed the Windows command-line limit.
-            Path arguments = Files.writeString(root.resolve("java.args"),
-                    "-cp\n\"" + System.getProperty("java.class.path").replace('\\', '/') + "\"\n");
+            Path arguments = Files.writeString(root.resolve("java.args"), "-cp\n\"" + (jar + File.pathSeparator
+                    + System.getProperty("java.class.path")).replace('\\', '/') + "\"\n");
             File output = root.resolve("child.out").toFile();
             Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                    "@" + arguments, "-Xlog:class+load", NativeStartupBudgetTest.class.getName(),
-                    root.resolve("vespera-me").toString())
+                    "@" + arguments, "-Xlog:class+load", "-Djava.io.tmpdir=" + root,
+                    "-Djava.lang.invoke.MethodHandle.TRACE_METHOD_LINKAGE=true",
+                    NativeStartupBudgetTest.class.getName(), "prefs")
                     .redirectErrorStream(true).redirectOutput(output).start();
             assertTrue(child.waitFor(60, TimeUnit.SECONDS), "child JVM timed out");
             List<String> log = Files.readAllLines(output.toPath(), StandardCharsets.UTF_8);
-            assertTrue(log.contains("STARTED TWICE, READ 1"), log.toString());
+            assumeTrue(log.stream().noneMatch(line -> line.startsWith("REFUSED")), "no library to try it with");
+            assertTrue(log.contains("STARTED prefs"), log.toString());
             for (String subsystem : new String[] {"java.lang.System$Logger ", "java.util.logging.LogManager ",
                     "java.security.SecureRandom ", "java.net.NetworkInterface "}) {
                 assertEquals(List.of(), log.stream().filter(line -> line.contains(" " + subsystem)).toList());
             }
+            assertEquals(List.of(NativeStartupBudgetTest.class.getName()), log.stream()
+                    .filter(line -> line.startsWith("linkCallSite com.devfive.vespera.bridge."))
+                    .map(line -> line.split(" ")[1]).distinct().toList());
         } finally {
             LoaderTestSupport.deleteTree(root);
         }

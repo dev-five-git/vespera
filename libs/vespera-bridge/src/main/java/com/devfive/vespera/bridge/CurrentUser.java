@@ -11,6 +11,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.UserPrincipal;
 import java.nio.file.attribute.UserPrincipalNotFoundException;
 import java.util.Locale;
+import java.util.Optional;
 
 /**
  * "The current OS user" for the ownership checks of
@@ -84,7 +85,8 @@ final class CurrentUser {
         public UserPrincipal processOwner() throws IOException {
             String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
             if (os.startsWith("windows")) {
-                return ProcessHandle.current().info().user().map(WindowsAccount::new).orElse(null);
+                Optional<String> account = ProcessHandle.current().info().user();
+                return account.isPresent() ? new WindowsAccount(account.get()) : null;
             }
             if (!os.startsWith("linux")) {
                 return null;

@@ -50,9 +50,8 @@ class NativeStaleSidecarTest {
 
     /** What {@code loadBundled} does between finding the resource and {@code System.load}. */
     private static Path extract(ClassLoader loader, Path base, AtomicInteger opens) throws IOException {
-        NativeDigestSidecar.BundledDigest sidecar = NativeDigestSidecar.read(
-                loader::getResourceAsStream, RESOURCE,
-                () -> NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
+        NativeDigestSidecar.BundledDigest sidecar =
+                NativeDigestSidecar.read(NativeDigestSidecar.locate(loader, RESOURCE).url(), RESOURCE);
         return VesperaNativeLoader.extractCopy(RESOURCE, "demo.dll", base, () -> {
             opens.incrementAndGet();
             return loader.getResourceAsStream(RESOURCE);
@@ -255,16 +254,17 @@ class NativeStaleSidecarTest {
 
     @Test
     void sidecarIsTrustedOnlyAgainstTheEntryTheJarRecords() throws Exception {
-        NativeDigestSidecar.Entry entry = new NativeDigestSidecar.Entry(NEW.length, crc32(NEW));
         Map<String, String> sidecars = Map.of(
                 "accurate", pluginSidecar(NEW, "demo.dll"),
                 "legacy", legacySidecar(NEW, "demo.dll"),
                 "stale", pluginSidecar(OLD, "demo.dll"),
                 "otherSize", sha256Hex(NEW) + "  demo.dll\n# vespera-native size=1 crc32="
                         + String.format("%08x", crc32(NEW)) + "\n");
+        java.util.function.Function<String, NativeDigestSidecar.Parsed> parse = name ->
+                NativeDigestSidecar.parse(new ByteArrayInputStream(
+                        sidecars.get(name).getBytes(StandardCharsets.UTF_8)));
         java.util.function.Function<String, NativeDigestSidecar.BundledDigest> read = name ->
-                NativeDigestSidecar.read(path -> new ByteArrayInputStream(
-                        sidecars.get(name).getBytes(StandardCharsets.UTF_8)), RESOURCE, () -> entry);
+                NativeDigestSidecar.trusted(parse.apply(name), RESOURCE, NEW.length, crc32(NEW));
 
         NativeDigestSidecar.BundledDigest accurate = read.apply("accurate");
         assertNotNull(accurate);
@@ -277,9 +277,8 @@ class NativeStaleSidecarTest {
         assertEquals(1, warningsDuring(() -> assertNull(read.apply("stale"))).size());
         assertEquals(1, warningsDuring(() -> assertNull(read.apply("otherSize"))).size());
         // No entry metadata (a directory, an unusual URL): never trusted, nothing to warn about.
-        assertEquals(List.of(), warningsDuring(() -> assertNull(NativeDigestSidecar.read(
-                path -> new ByteArrayInputStream(sidecars.get("accurate").getBytes(StandardCharsets.UTF_8)),
-                RESOURCE, () -> NativeDigestSidecar.Entry.UNKNOWN))));
+        assertEquals(List.of(), warningsDuring(() -> assertNull(
+                NativeDigestSidecar.trusted(parse.apply("accurate"), RESOURCE, -1, -1))));
     }
 
     @ParameterizedTest
@@ -291,7 +290,7 @@ class NativeStaleSidecarTest {
     void malformedCrossCheckLineLeavesADigestOnlySidecar(String line) throws Exception {
         String text = sha256Hex(NEW) + "  demo.dll\n" + line + "\n";
         NativeDigestSidecar.Parsed parsed = NativeDigestSidecar.parse(
-                path -> new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)), RESOURCE);
+                new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
         assertNotNull(parsed);
         assertArrayEquals(sha256(NEW), parsed.sha256());
         assertEquals(-1, parsed.size());
@@ -300,24 +299,20 @@ class NativeStaleSidecarTest {
 
     @Test
     void crossCheckLineIsParsed() throws Exception {
-        NativeDigestSidecar.Parsed parsed = NativeDigestSidecar.parse(path -> {
-            try {
-                return new ByteArrayInputStream(pluginSidecar(NEW, "demo.dll").getBytes(StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                throw new IllegalStateException(e);
-            }
-        }, RESOURCE);
+        NativeDigestSidecar.Parsed parsed = NativeDigestSidecar.parse(
+                new ByteArrayInputStream(pluginSidecar(NEW, "demo.dll").getBytes(StandardCharsets.UTF_8)));
         assertEquals(NEW.length, parsed.size());
         assertEquals(crc32(NEW), parsed.crc());
     }
 
-    /** L4(a): reading the entry metadata must not leave a handle on the application JAR behind. */
+    /** L4(a): reading the sidecar and the entry metadata must not leave a handle on the application JAR behind. */
     @Test
-    void entryMetadataIsReadWithoutKeepingTheJarOpen() throws Exception {
+    void theSidecarIsReadWithoutKeepingTheJarOpen() throws Exception {
         Path dir = Files.createTempDirectory("vespera-entry-");
         try {
             Path jar = dir.resolve("app.jar");
-            writeJar(jar, Map.of(RESOURCE, NEW));
+            writeJar(jar, Map.of(RESOURCE, NEW, RESOURCE + ".sha256",
+                    legacySidecar(NEW, "demo.dll").getBytes(StandardCharsets.UTF_8)));
             URL entryUrl = java.net.URI.create("jar:" + jar.toUri() + "!/" + RESOURCE).toURL();
             AtomicBoolean closed = new AtomicBoolean();
             AtomicBoolean cachingRequested = new AtomicBoolean(true);
@@ -344,8 +339,7 @@ class NativeStaleSidecarTest {
                 public void connect() {
                 }
             };
-            NativeDigestSidecar.Entry entry = NativeDigestSidecar.entryOf(connection, true);
-            assertEquals(new NativeDigestSidecar.Entry(NEW.length, crc32(NEW)), entry);
+            assertReadsNew(NativeDigestSidecar.read(connection, true, RESOURCE));
             assertFalse(cachingRequested.get(), "the shared JarFile cache is bypassed");
             assertTrue(closed.get(), "our own JarFile is closed again");
 
@@ -370,7 +364,7 @@ class NativeStaleSidecarTest {
                     public void connect() {
                     }
                 };
-                assertEquals(entry, NativeDigestSidecar.entryOf(cached, false));
+                assertReadsNew(NativeDigestSidecar.read(cached, false, RESOURCE));
                 assertFalse(sharedClosed.get());
                 assertTrue(cached.getUseCaches(), "left as the framework configured it");
             } finally {
@@ -380,7 +374,7 @@ class NativeStaleSidecarTest {
             // End to end through a real class loader: afterwards nothing holds the file (Windows
             // refuses to delete a JAR with an open handle).
             try (URLClassLoader loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null)) {
-                assertEquals(entry, NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
+                assertReadsNew(NativeDigestSidecar.read(loader.getResource(RESOURCE), RESOURCE));
             }
             Files.delete(jar);
         } finally {
@@ -388,13 +382,21 @@ class NativeStaleSidecarTest {
         }
     }
 
+    /** The digest the sidecar names, with the size and the CRC-32 the JAR records. */
+    private static void assertReadsNew(NativeDigestSidecar.BundledDigest digest) throws Exception {
+        assertNotNull(digest);
+        assertArrayEquals(sha256(NEW), digest.sha256());
+        assertEquals(NEW.length, digest.size());
+        assertEquals(crc32(NEW), digest.crc());
+    }
+
     @Test
     void aPlainFileHasNoEntryMetadata() throws Exception {
         Path dir = Files.createTempDirectory("vespera-entry-dir-");
         try (URLClassLoader loader = classpath(dir, false, NEW, pluginSidecar(NEW, "demo.dll"))) {
-            assertEquals(NativeDigestSidecar.Entry.UNKNOWN, NativeDigestSidecar.entryOf(loader.getResource(RESOURCE)));
-            assertEquals(NativeDigestSidecar.Entry.UNKNOWN,
-                    NativeDigestSidecar.entryOf(loader.getResource("native/x")));
+            assertNull(NativeDigestSidecar.read(loader.getResource(RESOURCE), RESOURCE));
+            assertNull(NativeDigestSidecar.read(loader.getResource("native/x"), "native/x"));
+            assertNull(NativeDigestSidecar.read(null, RESOURCE), "a loader that names no URL");
         } finally {
             deleteTree(dir);
         }
