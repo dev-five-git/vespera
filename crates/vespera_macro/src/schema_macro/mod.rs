@@ -29,6 +29,8 @@ mod seaorm;
 #[cfg(test)]
 mod tests_c2r1;
 #[cfg(test)]
+mod tests_reexport;
+#[cfg(test)]
 mod tests_round40;
 #[cfg(test)]
 mod tests_round41;

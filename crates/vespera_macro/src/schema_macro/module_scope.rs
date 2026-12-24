@@ -31,6 +31,7 @@ mod functions;
 mod import_namespace;
 mod inline_chain;
 mod module_items;
+mod reexport;
 mod reroot;
 mod struct_index;
 mod tokens;
@@ -52,6 +53,7 @@ pub use file_lines::{FileLines, inline_chain_at, item_lines_in_chain, item_modul
 pub use functions::Found;
 pub use inline_chain::{InlineChains, inline_chain_in};
 use module_items::ModuleNames;
+pub(in crate::schema_macro) use reexport::readable_through;
 #[cfg(test)]
 pub use struct_index::struct_in_items;
 pub use struct_index::{definition_counts, file_struct, module_struct, unique_nested_struct};

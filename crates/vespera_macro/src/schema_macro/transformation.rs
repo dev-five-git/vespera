@@ -34,11 +34,11 @@ use quote::{ToTokens, quote};
 use syn::punctuated::Punctuated;
 
 use super::cfg_eval::{cfg_attr_metas, statically_false};
-use super::file_lookup::is_extern_crate;
+use super::file_lookup::{call_site_module, is_extern_crate};
 use super::generate_type::helper_key::generated_beside;
 use super::input::PartialMode;
 use super::module_scope::{
-    Namespace, Resolved, module_scope, path_readable_from, path_tokens, resolve_name,
+    Namespace, Resolved, module_scope, path_tokens, readable_through, resolve_name,
     resolve_value_name,
 };
 use super::type_utils::{external_glob, is_prelude_name, is_std_resolved, several_external_globs};
@@ -444,7 +444,13 @@ pub(super) fn reroot_syn_path(
         Namespace::Value => resolve_value_name(&segments, module_path),
     };
     let resolved = match resolved {
-        Resolved::Path(resolved) => resolved,
+        Resolved::Path(mut resolved) => {
+            // What the call site cannot read by any path is refused where the DTO is
+            // checked ([`unreadable_serde_path`]).
+            let private = readable_through(&resolved, ns, call_site_module().as_deref());
+            resolved.drain(private.unwrap_or_default());
+            resolved
+        }
         Resolved::Unknown => generated_beside(&segments, module_path)
             .or_else(|| glob_supplied(&segments, module_path))?,
     };
@@ -957,7 +963,7 @@ fn unreadable_serde_item(
         let Resolved::Path(resolved) = resolved else {
             return None;
         };
-        (!path_readable_from(&resolved, ns, call_site)).then(|| {
+        readable_through(&resolved, ns, call_site).err().map(|_| {
             syn::Error::new_spanned(
                 lit,
                 format!(

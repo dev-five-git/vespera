@@ -12,7 +12,7 @@ use super::module_scope::{
     segment_ident,
 };
 use alias_names::{ALIAS_CRATES, CHRONO_ONLY_NAMES, SEA_ORM_PATH_ALIASES, SEA_ORM_PRELUDE_NAMES};
-use refusal::{refuse_unreadable, unreadable};
+use refusal::{private_segments, readable_path, unreadable};
 use value_fallback::PathOrigin;
 
 mod alias_names;
@@ -422,10 +422,8 @@ impl TypeResolver<'_> {
             // length is a value (R70-SM3-L1): its value namespace decides.
             Resolved::Path(resolved) => {
                 let ident = &path.path.segments.last()?.ident;
-                Some(
-                    refuse_unreadable(ident, &resolved, Namespace::Value, self.call_site)
-                        .unwrap_or_else(|| path_tokens(&resolved)),
-                )
+                let readable = readable_path(ident, resolved, Namespace::Value, self.call_site);
+                Some(readable.map_or_else(|refusal| refusal, |path| path_tokens(&path)))
             }
             Resolved::Unknown => None,
         }
@@ -540,11 +538,11 @@ impl TypeResolver<'_> {
             }
         }
         let names: Vec<String> = segments.iter().map(|(name, _)| name.clone()).collect();
-        if names.first().is_some_and(|first| first == "crate")
-            && let Some(refusal) =
-                refuse_unreadable(&last.ident, &names, Namespace::Type, self.call_site)
-        {
-            return Some(refusal);
+        if names.first().is_some_and(|first| first == "crate") {
+            match private_segments(&last.ident, &names, Namespace::Type, self.call_site) {
+                Ok(private) => drop(segments.drain(private)),
+                Err(refusal) => return Some(refusal),
+            }
         }
         Some(render_segments(&segments))
     }
@@ -572,10 +570,10 @@ impl TypeResolver<'_> {
         // A crate-internal glob naming it (`use crate::types::*;` defining
         // `Value`) wins over the alias, like an explicit import does.
         if let Resolved::Path(path) = resolve_name(std::slice::from_ref(&name), self.module) {
-            if let Some(refusal) = refuse_unreadable(ident, &path, Namespace::Type, self.call_site)
-            {
-                return refusal;
-            }
+            let path = match readable_path(ident, path, Namespace::Type, self.call_site) {
+                Ok(path) => path,
+                Err(refusal) => return refusal,
+            };
             if first_named(&path) == Some("sea_orm")
                 && let Some(converted) = self.alias(&name, &segment.arguments, true)
             {
@@ -710,18 +708,17 @@ impl TypeResolver<'_> {
         import: &[String],
         args: &TokenStream,
     ) -> TokenStream {
-        let resolved = resolve_name(&[name.to_string()], self.module);
-        if let Resolved::Path(path) = &resolved
-            && let Some(refusal) = refuse_unreadable(ident, path, Namespace::Type, self.call_site)
-        {
-            return refusal;
+        let path = match resolve_name(&[name.to_string()], self.module) {
+            Resolved::Path(path) => path,
+            Resolved::Unknown => import.to_vec(),
+        };
+        match readable_path(ident, path, Namespace::Type, self.call_site) {
+            Ok(path) => {
+                let path = path_tokens(&path);
+                quote! { #path #args }
+            }
+            Err(refusal) => refusal,
         }
-        let path = path_tokens(if let Resolved::Path(path) = &resolved {
-            path
-        } else {
-            import
-        });
-        quote! { #path #args }
     }
 
     /// A name the source module defines itself, emitted through the module path
@@ -740,8 +737,15 @@ impl TypeResolver<'_> {
         }
         let mut item = self.module.to_vec();
         item.push(name.to_string());
-        refuse_unreadable(ident, &item, Namespace::Type, self.call_site)
-            .unwrap_or_else(|| self.module_qualified(ident, args))
+        match private_segments(ident, &item, Namespace::Type, self.call_site) {
+            Ok(private) if private.is_empty() => self.module_qualified(ident, args),
+            Ok(private) => {
+                item.drain(private);
+                let path = path_tokens(&item);
+                quote! { #path #args }
+            }
+            Err(refusal) => refusal,
+        }
     }
 
     fn module_qualified(&self, ident: &syn::Ident, args: &TokenStream) -> TokenStream {
