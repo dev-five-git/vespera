@@ -86,32 +86,48 @@ pub(super) fn derived_from<T: 'static>(
     compute: impl FnOnce(&Arc<String>) -> T,
 ) -> Option<Rc<T>> {
     let content = super::get_file_content(path)?;
-    let type_id = TypeId::of::<T>();
-    if let Some((_, value)) = kept(path, type_id, &content) {
-        return value.downcast().ok();
+    let mut compute = Some(compute);
+    let mut value = || {
+        let compute = compute.take().expect("a value is computed once");
+        Rc::new(compute(&content)) as Rc<dyn Any>
+    };
+    value_of(path, &content, TypeId::of::<T>(), &mut value)
+        .downcast()
+        .ok()
+}
+
+/// The `type_id` value of `path`, whose content is `content`: a kept one, or
+/// what `compute` returns. (Compiled once, [`derived_from`] once per type.)
+fn value_of(
+    path: &Path,
+    content: &Arc<String>,
+    type_id: TypeId,
+    compute: &mut dyn FnMut() -> Rc<dyn Any>,
+) -> Rc<dyn Any> {
+    if let Some((_, value)) = kept(path, type_id, content) {
+        return value;
     }
     let absolute = path.is_relative().then(|| super::absolute(path));
     let named = absolute.as_deref();
-    if let Some((entry, value)) = named.and_then(|path| kept(path, type_id, &content)) {
+    if let Some((entry, value)) = named.and_then(|path| kept(path, type_id, content)) {
         keep(path.to_path_buf(), type_id, entry);
-        return value.downcast().ok();
+        return value;
     }
     #[cfg(test)]
     COMPUTES.with(|count| count.set(count.get() + 1));
     profile::bump(profile::Counter::DerivedCompute);
-    let (value, deps) = tracked::tracked(|| compute(&content));
-    let value = Rc::new(value);
+    let (value, deps) = tracked::tracked(compute);
     let entry = Entry {
-        source: content,
+        source: Arc::clone(content),
         deps,
         validated_epoch: super::current_epoch(),
-        value: Rc::clone(&value) as Rc<dyn Any>,
+        value: Rc::clone(&value),
     };
     if let Some(absolute) = absolute {
         keep(absolute, type_id, entry.clone());
     }
     keep(path.to_path_buf(), type_id, entry);
-    Some(value)
+    value
 }
 
 /// The `type_id` value of `path` derived from `content`, with its entry, when
