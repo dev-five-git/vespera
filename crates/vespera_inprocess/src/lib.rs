@@ -158,6 +158,9 @@ pub use app_names::{__app_names_unique, __app_names_valid};
 pub use axum::Router;
 pub use bounded::DISPATCH_TIMEOUT_MSG;
 pub use cancel::{cancel, cancellable, cancellable_in_flight};
+/// For `ffi_apps!` and `vespera_jni`.
+#[doc(hidden)]
+pub use config::warn as __warn;
 pub use config::{
     DEFAULT_DEFAULT_JSON_CONTENT_TYPE, DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
     DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_STREAMING_REQUEST_PRODUCERS,

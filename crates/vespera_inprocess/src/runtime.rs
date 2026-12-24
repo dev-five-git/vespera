@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::config::warn;
+
 // The lease count + shut-down flag protocol, Tokio-free so loom can
 // model-check it.
 mod gate;
@@ -73,11 +75,11 @@ fn parse_worker_threads(raw: Option<&str>) -> Option<usize> {
     let raw = raw?;
     raw.trim().parse::<usize>().map_or_else(
         |_| {
-            eprintln!(
+            warn(format_args!(
                 "vespera: ignoring invalid VESPERA_RUNTIME_WORKERS={raw:?} \
                  (expected a positive integer); using the Tokio default \
                  (logical CPU count)"
-            );
+            ));
             None
         },
         |v| Some(v.clamp(MIN_RUNTIME_WORKERS, MAX_RUNTIME_WORKERS)),
@@ -219,7 +221,7 @@ fn build_failure_message(err: &std::io::Error) -> String {
 
 /// Reports the Tokio build error that [`build_shared_runtime`] would discard.
 fn report_build_failure(err: &std::io::Error) {
-    eprintln!("{}", build_failure_message(err));
+    warn(format_args!("{}", build_failure_message(err)));
 }
 
 /// A dispatch's claim on the shared runtime: derefs to its
@@ -661,7 +663,7 @@ pub fn shutdown_runtime_then(timeout: Duration, cleanup: fn()) -> bool {
         let spawned = std::thread::Builder::new()
             .name("vespera-shutdown".to_owned())
             .spawn(move || finish_shutdown(timeout, cleanup));
-        let spawned = spawned.map_err(|_| eprintln!("{NO_SHUTDOWN_THREAD_MSG}"));
+        let spawned = spawned.map_err(|_| warn(format_args!("{NO_SHUTDOWN_THREAD_MSG}")));
         // Only the stop itself needs a thread that Tokio still works on; the
         // caller is about to end the process and gets the wait it asked for.
         if let (false, Ok(stopping)) = (must_not_block, spawned) {
@@ -839,7 +841,7 @@ fn flush_hooks(handle: &tokio::runtime::Handle) {
     };
     for hook in hooks {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| hook(handle))) {
-            eprintln!("vespera: a shared-runtime hook panicked");
+            warn(format_args!("vespera: a shared-runtime hook panicked"));
             discard_panic_payload(payload);
         }
     }

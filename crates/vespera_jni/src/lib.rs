@@ -148,11 +148,11 @@ macro_rules! jni_apps {
                     if let ::std::result::Result::Err(err) =
                         $crate::vespera_inprocess::try_register_app_named($name, $factory)
                     {
-                        ::std::eprintln!(
+                        $crate::vespera_inprocess::__warn(::std::format_args!(
                             "vespera: jni_apps! failed to register app {:?}: {}",
                             $name,
                             err
-                        );
+                        ));
                         return false;
                     }
                 )+

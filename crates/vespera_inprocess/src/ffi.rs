@@ -491,7 +491,7 @@ macro_rules! ffi_apps {
         #[unsafe(no_mangle)]
         pub extern "C" fn vespera_init() -> ::std::ffi::c_int {
             $crate::ffi::__init(|| {
-                $( if let ::std::result::Result::Err(err) = $crate::try_register_app_named($name, $factory) { ::std::eprintln!("vespera: ffi_apps! failed to register app {:?}: {}", $name, err); return false; } )+
+                $( if let ::std::result::Result::Err(err) = $crate::try_register_app_named($name, $factory) { $crate::__warn(::std::format_args!("vespera: ffi_apps! failed to register app {:?}: {}", $name, err)); return false; } )+
                 true
             })
         }

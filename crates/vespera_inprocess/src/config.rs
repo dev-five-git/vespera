@@ -95,8 +95,9 @@ fn parse_config_value(
 ///
 /// Not `eprintln!`, which panics then (a supervisor that closed the read end
 /// of the host's stderr): inside a knob's `OnceLock` initialiser that would
-/// leave the knob unset and fail every dispatch, not just the first.
-fn warn(line: std::fmt::Arguments<'_>) {
+/// leave the knob unset and fail every dispatch, not just the first.  Every
+/// message of this crate and of `vespera_jni` goes this way.
+pub fn warn(line: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
