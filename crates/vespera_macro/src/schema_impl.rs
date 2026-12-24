@@ -272,7 +272,7 @@ fn build_struct_metadata(
     // (its crate aliases resolved here, R82-P4-L1).
     site.name_the_files_items(declared);
     let definition = quote::ToTokens::to_token_stream(declared).to_string();
-    let definition = crate::source_tokens::without_dollar_crate(definition);
+    let definition = crate::source_tokens::without_dollar_crate(definition, declared);
     // No call-site file (unit tests): no identity.
     identity.into_iter().fold(
         StructMetadata::new(schema_name, definition),

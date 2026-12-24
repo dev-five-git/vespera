@@ -306,7 +306,6 @@ fn typed_response_entry(elem: &syn::Expr) -> syn::Result<(u16, String)> {
         _ => None,
     }
     .ok_or_else(|| syn::Error::new_spanned(elem, EXPECTED))?;
-    let schema_name = crate::source_tokens::without_dollar_crate(schema_name);
     Ok((status, schema_name))
 }
 
@@ -496,7 +495,6 @@ pub fn process_route_attribute(
         source_file.as_deref(),
         inline_module.as_deref(),
     );
-    let fn_sig_str = crate::source_tokens::without_dollar_crate(fn_sig_str);
 
     // A generic handler's response types may not name its type parameters
     // (rejected in `typed_response_assertions`); its other types are asserted.

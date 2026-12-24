@@ -14,6 +14,13 @@
 //! comment, a frontmatter block, a non-ASCII white space character) gives
 //! `None`: the caller falls back to a parse.
 
+use std::path::PathBuf;
+
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::ToTokens;
+
+use crate::schema_macro::crate_layout::crate_layout;
+
 /// One token of a source text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token<'a> {
@@ -109,16 +116,47 @@ pub fn read<'a>(text: &'a str, visit: &mut dyn FnMut(Token<'a>)) -> Option<()> {
     Some(())
 }
 
-/// `text`, the tokens of an item or a type as they print, so that it parses again: the
-/// `$crate` a `macro_rules!` of the crate writes is one token to the compiler, and none
-/// a text can spell. It is `crate` there.
-pub fn without_dollar_crate(text: String) -> String {
+/// What the `$crate` of another crate's macro is written as: a path of a crate nobody
+/// can name, so that no item of this crate is taken for the one it means.
+const OTHER_CRATE: &str = ":: __crate_of_the_macro";
+
+/// `text`, the tokens of `item` as they print, so that it parses again: the `$crate` a
+/// `macro_rules!` writes is one token to the compiler, and none a text can spell. It is
+/// `crate` when the macro is one of this crate, else a path of another ([`OTHER_CRATE`]).
+pub fn without_dollar_crate(text: String, item: &impl ToTokens) -> String {
     if !text.contains("$crate") {
         return text;
     }
+    let macros = dollar_crates(item.to_token_stream()).into_iter();
+    spell_crates(&text, macros.map(|span| is_of_the_crate(span.local_file())))
+}
+
+/// The text of `item` (see [`without_dollar_crate`]).
+pub fn text_of(item: &impl ToTokens) -> String {
+    without_dollar_crate(item.to_token_stream().to_string(), item)
+}
+
+/// Where each `$crate` among `tokens` is written, in their order.
+fn dollar_crates(tokens: TokenStream) -> Vec<Span> {
+    let spans = tokens.into_iter().flat_map(|tree| match tree {
+        TokenTree::Group(group) => dollar_crates(group.stream()),
+        tree => Vec::from_iter((tree.to_string() == "$crate").then(|| tree.span())),
+    });
+    spans.collect()
+}
+
+/// Whether `file`, the one a macro is written in, is a file of the crate being compiled.
+fn is_of_the_crate(file: Option<PathBuf>) -> bool {
+    file.zip(crate_layout())
+        .is_some_and(|(file, layout)| layout.contains(&file))
+}
+
+/// `text` with every `$crate` of its code written out; `own` says of each whether the
+/// macro it comes from is one of this crate.
+fn spell_crates(text: &str, mut own: impl Iterator<Item = bool>) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut at = 0;
-    let _ = read(&text, &mut |token| {
+    let _ = read(text, &mut |token| {
         if let Token::Ident {
             name: word @ "crate",
             ..
@@ -127,8 +165,10 @@ pub fn without_dollar_crate(text: String) -> String {
             // The word is a part of `text`.
             let start = word.as_ptr().addr() - text.as_ptr().addr();
             if let Some(before) = text[at..start].strip_suffix('$') {
+                let own = own.next() != Some(false);
                 plain.push_str(before);
-                at = start;
+                plain.push_str(if own { word } else { OTHER_CRATE });
+                at = start + word.len();
             }
         }
     });
@@ -302,19 +342,57 @@ mod tests {
         Some(out.join(" "))
     }
 
-    /// The `$crate`s of a printed item are `crate`; one in a literal is its text.
+    /// The `$crate` of a printed item is `crate`, or another crate when the macro is one
+    /// of another; one in a literal is its text.
     #[rstest]
-    #[case::none("struct A { a : crate :: B }", "struct A { a : crate :: B }")]
+    #[case::none("struct A { a : crate :: B }", &[], "struct A { a : crate :: B }")]
     #[case::paths(
-        "fn a (q : $crate :: Q < $crate::F >) -> $crate::J",
-        "fn a (q : crate :: Q < crate::F >) -> crate::J"
+        "struct A < T : $crate :: Q > (Vec < $crate::F > , T) ;",
+        &[true, true],
+        "struct A < T : crate :: Q > (Vec < crate::F > , T) ;"
     )]
     #[case::literal(
         "# [doc = \"a \\\" $crate\"] struct A ($crate :: B) ;",
+        &[true],
         "# [doc = \"a \\\" $crate\"] struct A (crate :: B) ;"
     )]
-    fn dollar_crate_is_crate(#[case] printed: &str, #[case] expected: &str) {
-        assert_eq!(without_dollar_crate(printed.to_owned()), expected);
+    #[case::of_another_crate(
+        "struct A { a : $crate :: B , b : Vec < $crate :: C > }",
+        &[false, true],
+        "struct A { a : :: __crate_of_the_macro :: B , b : Vec < crate :: C > }"
+    )]
+    fn dollar_crate_is_the_crate_of_its_macro(
+        #[case] printed: &str,
+        #[case] own: &[bool],
+        #[case] expected: &str,
+    ) {
+        let spelled = spell_crates(printed, own.iter().copied());
+        assert_eq!(spelled, expected);
+        syn::parse_str::<syn::DeriveInput>(&spelled).unwrap();
+    }
+
+    /// No unit test can make a `$crate` token: an item without one, and one that only
+    /// has the word in a string, print as they are.
+    #[rstest]
+    #[case::none("struct A (crate :: B) ;")]
+    #[case::literal("# [doc = \"$crate\"] struct A (crate :: B) ;")]
+    fn an_item_without_dollar_crate_is_its_tokens(#[case] item: &str) {
+        let parsed: syn::ItemStruct = syn::parse_str(item).unwrap();
+        assert_eq!(text_of(&parsed), item);
+    }
+
+    /// A macro is one of the crate when its file is; a file the compiler does not name
+    /// is none.
+    #[test]
+    fn a_macro_is_of_the_crate_that_has_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "mod macros;").unwrap();
+        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+        crate::schema_macro::file_cache::bump_epoch();
+        assert!(is_of_the_crate(Some(dir.path().join("src/macros.rs"))));
+        assert!(!is_of_the_crate(Some(dir.path().join("macs/src/lib.rs"))));
+        assert!(!is_of_the_crate(None));
     }
 
     #[rstest]
