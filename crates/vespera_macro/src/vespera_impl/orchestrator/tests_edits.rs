@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use quote::ToTokens as _;
@@ -39,6 +40,7 @@ mod outside;⟧
 ⟦pub mod jobs;¦#[cfg(not(test))]
 pub mod jobs;¦#[path = "work.rs"]
 pub mod jobs;¦¦mod jobs;⟧
+⟦¦pub use models::Kind as Shown;¦pub use util::Shown;⟧
 "#,
     ),
     (
@@ -67,7 +69,12 @@ pub struct Problem { pub message: ⟦String¦&'static str⟧ }
 pub type Reply<T> = ⟦Result<Json<T>, Problem>¦Json<T>¦Result<Json<Vec<T>>, Problem>⟧;
 pub fn size() -> u32 { ⟦10¦20⟧ }
 pub fn unused(value: u32) -> u32 { ⟦value¦value + 1⟧ }
-",
+⟦¦pub struct User { pub other: bool }
+¦pub use crate::models::User;
+⟧⟦¦pub struct Shown { pub own: bool }
+¦pub type Shown = crate::models::Kind;
+¦pub use crate::models::Kind as Shown;
+⟧",
     ),
     (
         "src/models.rs",
@@ -89,7 +96,7 @@ lines. */
     ⟧pub full_name: ⟦String¦Option<String>¦Vec<String>⟧,
     #[serde(default = "⟦size¦crate::util::size⟧")]
     pub size: u32,⟦¦
-    pub item: v2::Item,¦ pub item: Option<Kind>,⟧
+    pub item: v2::Item,¦ pub item: Option<Kind>,¦ pub item: Option<crate::util::Shown>,⟧
 }
 ⟦¦pub struct Between;
 ⟧#[derive(Schema)]
@@ -131,16 +138,20 @@ pub async fn index() {}⟧
     (
         "src/routes/users.rs",
         r#"⟦¦// A comment.
-⟧use vespera::axum::Json;
+⟧use vespera::axum::⟦Json¦{Json, Json as Body}⟧;
 use crate::models::{⟦User¦User as Account⟧, ⟦v1::Item¦v2::Item⟧};
 ⟦¦use crate::models::Kind as Sort;
+⟧⟦¦use crate::Shown;
+¦use crate::util::Shown;
+¦type Shown = Item;
+⟧⟦¦pub struct Kind { pub local: u8 }
 ⟧
 ⟦¦/// Lists.
 ¦/// Lists
 ///
 /// every one.
-⟧#[vespera::route(⟦get¦post¦get, path = "/all"¦get, tags = ["people"]¦get, deprecated⟧)]
-pub async fn ⟦list¦find⟧(⟦¦Json(_user): Json<crate::models::User>⟧) -> ⟦Json<Vec<Item>>¦Json<Item>¦crate::util::Reply<Item>¦Json<crate::models::Kind>⟧ {⟦¦
+⟧#[vespera::route(⟦get¦post¦get, path = "/all"¦get, tags = ["people"]¦get, deprecated¦get, responses = [(404, crate::util::Shown)]⟧)]
+pub async fn ⟦list¦find⟧(⟦¦Json(_user): Json<crate::models::User>⟧) -> ⟦Json<Vec<Item>>¦Json<Item>¦crate::util::Reply<Item>¦Json<crate::models::Kind>¦Json<Kind>¦Json<Shown>¦Body<crate::Shown>¦Json<super::super::util::User>⟧ {⟦¦
     #![allow(unused)]⟧
     ⟦todo!()¦unimplemented!()¦// One.
 
@@ -400,6 +411,10 @@ fn parses() -> usize {
     ast_parse_count() + facet_parses()
 }
 
+/// The builds there were: each is a process, which starts with empty tables
+/// (`file_cache::Shared`).
+static BUILDS: AtomicUsize = AtomicUsize::new(0);
+
 /// [`build`] with what the attribute macros stored put through `change`.
 fn build_with(
     root: &Path,
@@ -410,6 +425,8 @@ fn build_with(
     let _manifest = test_env::set_var("CARGO_MANIFEST_DIR", root);
     let _target = test_env::set_var("VESPERA_TARGET_DIR", root.join(target));
     let _args = test_env::set_var(COMPILER_ARGS_KEY, mode.compiler_args());
+    let build = BUILDS.fetch_add(1, Ordering::Relaxed).to_string();
+    let _process = test_env::set_var("VESPERA_TEST_PROCESS", build);
     let env = test_env::snapshot();
     let openapi = root.join("openapi.json");
     let expand = || {

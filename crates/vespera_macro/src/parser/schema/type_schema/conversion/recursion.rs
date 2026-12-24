@@ -128,6 +128,12 @@ pub fn resolve_definition<T>(body: impl FnOnce() -> T, stopped: impl FnOnce() ->
     one_level_deeper(body, stopped)
 }
 
+/// Whether the conversion in progress has used up half of one of its bounds.
+pub fn halfway_to_a_bound() -> bool {
+    SCHEMA_RECURSION_DEPTH.get() >= MAX_SCHEMA_RECURSION_DEPTH / 2
+        || DEFINITION_RESOLUTIONS.get() >= MAX_DEFINITION_RESOLUTIONS / 2
+}
+
 /// Starts the resolution count of [`resolve_definition`] over when no
 /// conversion is in progress on this thread (depth 0): the conversion that
 /// begins now gets the whole budget.

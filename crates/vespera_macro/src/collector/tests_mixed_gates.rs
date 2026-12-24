@@ -300,7 +300,9 @@ fn the_document_is_what_a_production_build_serves() {
 }
 
 /// Two handlers of one name and path, told apart by their gates: a stand-in for
-/// tests, one for tests and for a `mock` feature, two a feature chooses between.
+/// tests, one for tests and for a `mock` feature, two a feature chooses between,
+/// a stand-in for tests that are run with the feature that leaves the real one
+/// out.
 /// Every build documents the one production serves, with its own signature,
 /// whether its file is read off the stored entries or not: `vespera!` may stand
 /// above `mod routes;` (nothing stored yet), and a platform gate `beside` the
@@ -312,9 +314,10 @@ fn the_document_is_what_a_production_build_serves() {
     "not(any(test, feature = \"mock\"))"
 )]
 #[case::by_a_feature("feature = \"mock\"", "not(feature = \"mock\")")]
+#[case::for_tests_with_a_feature("test", "not(feature = \"mock\")")]
 fn of_two_twins_the_one_production_serves_is_documented(
     #[case] stand_in: &str,
-    #[case] real: &str,
+    #[case] gate: &str,
     #[values("", "#[cfg(unix)] #[route(get)] pub async fn on_unix() {}\n")] beside: &str,
 ) {
     let twin = |gate: &str, summary: &str, id: &str| {
@@ -323,7 +326,7 @@ fn of_two_twins_the_one_production_serves_is_documented(
              pub async fn send(Path(id): Path<{id}>) {{}}\n"
         )
     };
-    let twins = [twin(stand_in, "mock", "String"), twin(real, "real", "u32")];
+    let twins = [twin(stand_in, "mock", "String"), twin(gate, "real", "u32")];
     let app = Crate::new([
         ("mod.rs".to_owned(), "pub mod mail;\n".to_owned()),
         ("mail.rs".to_owned(), format!("{}{beside}", twins.concat())),
@@ -344,11 +347,7 @@ fn of_two_twins_the_one_production_serves_is_documented(
         }
     });
     // Nothing yet, what `cargo build` stores, what `cargo test` stores.
-    let in_tests = if stand_in.contains("test") {
-        &mock
-    } else {
-        &real
-    };
+    let in_tests = if gate.contains("test") { &mock } else { &real };
     for storage in [vec![], vec![real.clone()], vec![in_tests.clone()]] {
         crate::schema_macro::file_cache::bump_epoch();
         let (metadata, asts) = collect_metadata(&app.routes(), "routes", &storage).unwrap();

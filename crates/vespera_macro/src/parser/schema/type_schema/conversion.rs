@@ -18,8 +18,8 @@ pub use recursion::{LIMITS, merge_stopped, take_stopped};
 #[cfg(test)]
 pub(super) use recursion::{MAX_SCHEMA_RECURSION_DEPTH, SCHEMA_RECURSION_DEPTH};
 pub(in crate::parser::schema) use recursion::{
-    limited_answers, note_limited_answer, one_level_deeper, recursion_limit_schema,
-    resolve_definition,
+    halfway_to_a_bound, limited_answers, note_limited_answer, one_level_deeper,
+    recursion_limit_schema, resolve_definition,
 };
 
 use super::super::ident_text::ident_text;

@@ -28,6 +28,7 @@ mod tests_request_only;
 mod tests_state;
 #[cfg(test)]
 mod tests_test_build_twins;
+mod workers;
 
 use component_schemas::{build_file_cache, build_schema_lookups};
 pub use defaults::extract_default_value_from_function;

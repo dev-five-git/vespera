@@ -151,3 +151,186 @@ fn a_flattened_recursive_enum_has_a_key_per_variant() {
         ] })
     );
 }
+
+/// `Event_u8` of a crate whose `Holder` names it or the `Part` that is the
+/// payload of one of its variants.
+fn event(holder: &str, part: &str) -> Value {
+    let event = "#[serde(tag = \"kind\")] enum Event<T> { Moved(Part<T>), Gone }";
+    schemas([("Holder", holder), ("Event", event), ("Part", part)])["Event_u8"].take()
+}
+
+/// The payload of an internally tagged variant stands beside the tag: an enum
+/// takes one key more, a closed struct and a map list the tag, a unit is the
+/// tag alone. That holds as well where the recursion was entered at the
+/// payload's type, which is then still being built.
+#[rstest]
+#[case::an_enum("enum Part<T> { Empty, Text(T), Many(Vec<Event<T>>) }")]
+#[case::a_closed_struct(
+    "#[serde(deny_unknown_fields)] struct Part<T> { events: Vec<Event<T>>, tag: T }"
+)]
+#[case::a_newtype_of_a_map("struct Part<T>(HashMap<String, Event<T>>);")]
+fn a_tagged_payload_is_opened_wherever_the_recursion_starts(#[case] part: &str) {
+    let expected = event("struct Holder { it: Event<u8> }", part);
+    assert!(expected.is_object());
+    for holder in [
+        "struct Holder { it: Part<u8> }",
+        "struct Holder { it: Vec<Option<Part<u8>>>, event: Event<u8> }",
+        "struct Holder { n: u8, #[serde(flatten)] it: Option<Part<u8>> }",
+    ] {
+        assert_eq!(event(holder, part), expected, "{holder}");
+    }
+}
+
+/// A closed payload is written out with the tag among its keys: a reference to
+/// it would refuse the tag.
+#[test]
+fn a_closed_recursive_payload_lists_the_tag() {
+    let part = "#[serde(deny_unknown_fields)] struct Part<T> { tag: T, last: Option<Event<T>> }";
+    let event = event("struct Holder { it: Part<u8> }", part);
+    let last = json!({ "anyOf": [
+        { "$ref": "#/components/schemas/Event_u8" },
+        { "type": "null" },
+    ] });
+    assert_eq!(
+        event["oneOf"][0],
+        json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": ["Moved"] },
+                "last": last,
+                "tag": { "type": "integer", "format": "uint8", "minimum": 0, "maximum": 255 },
+            },
+            "required": ["kind", "tag", "last"],
+            "additionalProperties": false,
+        })
+    );
+}
+
+/// A payload the tag can stand beside stays a reference, and looking at it
+/// leaves nothing behind: no component nobody names.
+#[test]
+fn an_open_recursive_payload_stays_a_reference() {
+    let built = schemas([
+        ("Holder", "struct Holder { it: Part<u8> }"),
+        ("Part", "struct Part<T> { tag: T, last: Option<Event<T>> }"),
+        (
+            "Event",
+            "#[serde(tag = \"kind\")] enum Event<T> { Moved(Part<T>), Gone }",
+        ),
+    ]);
+    let names: Vec<&String> = built.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["Event", "Holder", "Part", "Part_u8"]);
+    let last = &built["Part_u8"]["properties"]["last"]["anyOf"][0];
+    assert_eq!(
+        last["oneOf"][0]["allOf"][1],
+        json!({ "$ref": "#/components/schemas/Part_u8" }),
+        "{last}"
+    );
+}
+
+/// An event that is the payload of one of its own variants ends.
+#[test]
+fn a_tagged_instance_inside_itself_is_written_once() {
+    let own = "#[serde(tag = \"kind\")] enum Own<T> { Again(Box<Own<T>>), Text { it: T } }";
+    let built = schemas([("Holder", "struct Holder { it: Own<u8> }"), ("Own", own)]);
+    assert_eq!(
+        built["Own_u8"]["oneOf"][0]["allOf"][1],
+        json!({ "$ref": "#/components/schemas/Own_u8" })
+    );
+}
+
+/// The pages (objects with an `item`) in `schema` that lack the `related` of the
+/// links every page flattens. A page is one object, or the `allOf` of its own
+/// keys and what it flattens.
+fn pages_without_links(schema: &Value, of_a_page: bool, found: &mut Vec<Value>) {
+    let item = |object: &Value| object["properties"]["item"].is_object();
+    let page = item(schema) || item(&schema["allOf"][0]);
+    if page && !of_a_page && !schema.to_string().contains("\"related\"") {
+        found.push(schema.clone());
+    }
+    match schema {
+        Value::Object(keywords) => {
+            for (keyword, value) in keywords {
+                pages_without_links(value, page && keyword == "allOf", found);
+            }
+        }
+        Value::Array(schemas) => {
+            for schema in schemas {
+                pages_without_links(schema, of_a_page, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a page flattens is part of each page, also of one inside what another
+/// page flattens: it was left out there, since the type was being written into
+/// the outer page.
+#[rstest]
+#[case::an_optional_struct("Option<Links>", "struct Links { related: Vec<Page<bool>> }")]
+#[case::a_closed_struct(
+    "Links",
+    "#[serde(deny_unknown_fields)] struct Links { related: Vec<Page<bool>> }"
+)]
+#[case::a_struct_with_a_key_of_the_page(
+    "Links",
+    "struct Links { item: u8, related: Vec<Page<bool>> }"
+)]
+#[case::an_enum(
+    "Links",
+    "#[serde(rename_all = \"lowercase\")] enum Links { Related(Vec<Page<bool>>), Next(Box<Page<bool>>) }"
+)]
+fn a_page_inside_the_links_of_a_page_has_links(
+    #[case] member: &str,
+    #[case] links: &str,
+    #[values("", "#[serde(deny_unknown_fields)] ")] container: &str,
+    #[values("Page<u8>", "Option<Vec<Page<u8>>>", "Page<bool>")] held: &str,
+) {
+    let page =
+        format!("{container}struct Page<T> {{ item: T, #[serde(flatten)] links: {member} }}");
+    let holder = format!("struct Holder {{ it: {held} }}");
+    let built = schemas([("Holder", &*holder), ("Page", &*page), ("Links", links)]);
+    assert!(built["Page_bool"].is_object(), "{built}");
+    let mut found = Vec::new();
+    pages_without_links(&built, false, &mut found);
+    assert_eq!(found, Vec::<Value>::new());
+}
+
+/// Pages of many items in the links of each page: every one is written out, or
+/// (when they would nest too deep) without its links, and no bound is met.
+#[test]
+fn pages_of_many_items_meet_no_bound() {
+    use std::fmt::Write as _;
+    let items = 40;
+    let mut types = vec![
+        (
+            "Holder".to_string(),
+            "struct Holder { it: Page<u8> }".to_string(),
+        ),
+        (
+            "Page".to_string(),
+            "struct Page<T> { item: T, #[serde(flatten)] links: Links }".to_string(),
+        ),
+    ];
+    let mut links = "enum Links {".to_string();
+    for item in 0..items {
+        let _ = write!(links, " V{item}(Vec<Page<I{item}>>),");
+        types.push((
+            format!("I{item}"),
+            format!("struct I{item} {{ v{item}: u8 }}"),
+        ));
+    }
+    types.push(("Links".to_string(), links + " }"));
+    let built = schemas(
+        types
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    );
+    for item in 0..items {
+        let page = built[format!("Page_I{item}")].to_string();
+        assert!(page.contains("\"item\""), "{item}: {page}");
+    }
+    let document = built.to_string();
+    assert!(!document.contains("Schema generation stopped"));
+    assert!(document.len() < 2_000_000, "{}", document.len());
+}
