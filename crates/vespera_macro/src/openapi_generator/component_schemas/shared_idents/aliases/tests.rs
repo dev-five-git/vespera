@@ -392,6 +392,14 @@ fn an_ambiguous_name_of_an_alias_is_refused_nowhere() {
     "crate :: a :: Item"
 )]
 #[case::known_name("pub type Uuid = u8;\n", "use crate::ids::Uuid;", "Uuid", "Uuid")]
+// Nothing is written in the place of one the macro cannot decide about: it is followed to
+// the documented type of its path.
+#[case::undecided(
+    "#[cfg(feature = \"wide\")]\npub type Item = crate::b::Item;\n",
+    "use crate::ids::Item;",
+    "Item",
+    "crate :: b :: Item"
+)]
 fn an_alias_that_shares_its_name(
     #[case] ids: &str,
     #[case] scope: &str,
@@ -481,7 +489,9 @@ fn a_state_of_the_user_is_shown() {
         ..StoredRouteInfo::default()
     };
     let structs = [state];
-    let shared = SharedIdents::of_crate(&structs, [file.as_path()], &[route]);
+    // A stored handler without a file tells nothing.
+    let routes = [StoredRouteInfo::default(), route];
+    let shared = SharedIdents::of_crate(&structs, [file.as_path()], &routes);
     // One of each module.
     assert_eq!(shared.alias("UserId"), ["i64", "String"]);
     assert_eq!(shared.alias("Tags"), [] as [&str; 0]);
@@ -502,6 +512,34 @@ fn a_file_no_module_declares_tells_its_own() {
         found(&krate, "type Count = u8;", "fn f (a : Json < Count >)"),
         ["Count"]
     );
+    // Without a crate no file has a module: the name is known, not what it stands for.
+    let _none = test_env::remove_var("CARGO_MANIFEST_DIR");
+    assert_eq!(
+        found(&krate, "type Count = u8;", "fn f (a : Json < Count >)"),
+        ["Count"]
+    );
+}
+
+/// The route-cache key holds what an alias called like a documented type stands for in
+/// the module of each route file.
+#[test]
+fn the_key_holds_an_alias_that_shares_its_name() {
+    let krate = krate_with(&[("ids", "")]);
+    let src = krate.temp.path().join("src");
+    let file = src.join("routes/one.rs");
+    fs::write(&file, "use crate::ids::Item;").unwrap();
+    let structs = krate.structs(Vec::new());
+    let structs: Vec<&StructMetadata> = structs.iter().collect();
+    let key = |ids: &str| {
+        fs::write(src.join("ids.rs"), ids).unwrap();
+        bump_epoch();
+        shared_ident_key(&structs, Some((&[file.as_path()], &[])))
+    };
+    let first = key("pub type Item = u8;\n");
+    let held = |entry: &String| entry.contains("\u{0}Item\u{0}crate::ids::Item = ");
+    assert!(first.iter().any(held), "{first:?}");
+    assert_eq!(first, key("// Moved.\npub type Item = u8;\n"));
+    assert_ne!(first, key("pub type Item = u16;\n"));
 }
 
 /// Following an import of a handler's file to an alias parses the file of the alias

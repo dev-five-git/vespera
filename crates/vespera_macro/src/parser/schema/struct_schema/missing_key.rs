@@ -71,7 +71,7 @@ fn reads(
 }
 
 /// [`reads_missing_as_none`] of a type written in a stored definition.
-pub(in crate::parser::schema) fn absent_is_none(
+pub(in crate::parser) fn absent_is_none(
     ty: &syn::Type,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,

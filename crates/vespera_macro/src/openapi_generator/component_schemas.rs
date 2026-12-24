@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    rc::Rc,
 };
 
 use vespera_core::schema::schema_name_of_ref;
@@ -11,12 +12,17 @@ use vespera_core::schema::schema_name_of_ref;
 use crate::{
     metadata::CollectedMetadata,
     openapi_generator::{
-        defaults::process_default_functions_in, paths::with_own_instances,
+        defaults::{OwnTypes, process_default_functions_in},
+        paths::with_own_instances,
         workers::parallel_filter_map,
     },
     parser::{
         ident_text, parse_enum_to_schema, parse_struct_to_schema,
-        schema::{SerdeSide, attribute_types, generic_instances, registry_keys, request_view},
+        schema::{
+            SerdeSide, attribute_types, generic_instances,
+            item_memo::{parse_own_item, with_item_memo},
+            registry_keys, request_view,
+        },
     },
 };
 
@@ -261,8 +267,12 @@ pub(super) fn build_schema_lookups<'a>(
     metadata: &'a CollectedMetadata,
     scoped: &'a [ScopedRustIdent<'a>],
 ) -> (HashSet<&'a str>, HashMap<&'a str, &'a str>) {
-    let mut known_schema_names = HashSet::with_capacity(metadata.structs.len());
-    let mut struct_definitions = HashMap::with_capacity(metadata.structs.len());
+    // Room for the module-path keys below too: a table that grows hashes every
+    // key it holds again, and there are three more of them per type.
+    let scoped_keys: usize = scoped.iter().map(|entry| entry.keys.len()).sum();
+    let capacity = metadata.structs.len() + scoped_keys;
+    let mut known_schema_names = HashSet::with_capacity(capacity);
+    let mut struct_definitions = HashMap::with_capacity(capacity);
 
     for struct_meta in &metadata.structs {
         struct_definitions.insert(struct_meta.name.as_str(), struct_meta.definition.as_str());
@@ -276,7 +286,7 @@ pub(super) fn build_schema_lookups<'a>(
     // Declarations sharing one exact path (`cfg` twins) keep the first one by
     // schema name, as the ident alias does.
     let mut claims: HashMap<&str, (&ScopedRustIdent<'_>, bool)> =
-        HashMap::with_capacity(scoped.iter().map(|entry| entry.keys.len()).sum());
+        HashMap::with_capacity(scoped_keys);
     for entry in scoped {
         for key in &entry.keys {
             let (first, one_path) = claims.entry(key).or_insert((entry, true));
@@ -481,8 +491,8 @@ impl<'a> FileLookup<'a> {
 }
 
 /// The struct or enum a type was stored as.
-fn parse_definition(meta: &crate::metadata::StructMetadata) -> syn::Result<syn::Item> {
-    syn::parse_str(&meta.definition).map_err(|err| {
+fn parse_definition(meta: &crate::metadata::StructMetadata) -> syn::Result<Rc<syn::Item>> {
+    parse_own_item(&meta.definition).map_err(|err| {
         syn::Error::new(
             proc_macro2::Span::call_site(),
             format!(
@@ -600,8 +610,8 @@ pub(super) fn parse_component_schemas(
     // pre-extracted SCHEMA_STORAGE defaults, `#[schema(default)]`
     // attributes, and type defaults apply even without an AST (the
     // collector fast path skips parsing, leaving `file_cache` empty).
-    let build_one = |struct_meta: &crate::metadata::StructMetadata,
-                     file_ast: Option<&syn::File>|
+    let build_views = |struct_meta: &crate::metadata::StructMetadata,
+                       file_ast: Option<&syn::File>|
      -> syn::Result<Option<Vec<(String, vespera_core::schema::Schema)>>> {
         let parsed = parse_definition(struct_meta)?;
         // A renamed type naming its own Rust ident (`children: Vec<Node>`)
@@ -628,22 +638,13 @@ pub(super) fn parse_component_schemas(
         // struct's own inline module (see `rust_scope::default_scope`).
         let scoped = file_ast
             .and_then(|ast| rust_scope::default_scope(ast, struct_meta.source_identity.as_deref()));
-        // The struct's own module (its field types resolve there): only a field
-        // whose default its type gives asks for it.
-        let source_module = std::cell::OnceCell::new();
-        let source_module = || {
-            source_module
-                .get_or_init(|| {
-                    crate::schema_macro::storage_module_path(struct_meta).unwrap_or_default()
-                })
-                .as_slice()
-        };
+        let own_types = OwnTypes::of(struct_meta);
         // One view of the item: the response view, or (inside
         // `with_request_view`) the request view with deserialize names.
         let build_view = |side: SerdeSide| {
             #[cfg(test)]
             VIEWS_BUILT.with(|built| built.borrow_mut().push((struct_meta.name.clone(), side)));
-            let mut schema = match &parsed {
+            let mut schema = match &*parsed {
                 syn::Item::Struct(struct_item) => {
                     parse_struct_to_schema(struct_item, known_schema_names, struct_definitions)
                 }
@@ -652,15 +653,14 @@ pub(super) fn parse_component_schemas(
                 }
                 _ => return None,
             };
-            if let syn::Item::Struct(struct_item) = &parsed {
+            if let syn::Item::Struct(struct_item) = &*parsed {
                 process_default_functions_in(
                     struct_item,
                     scoped.as_deref(),
                     &mut schema,
                     &struct_meta.field_defaults,
                     side,
-                    &source_module,
-                    &|_| false,
+                    &|ty| own_types.default_of(ty),
                 );
             }
             Some(schema)
@@ -681,6 +681,12 @@ pub(super) fn parse_component_schemas(
             built.push((input_name, input));
         }
         Ok(Some(built))
+    };
+    // What the views open (a flattened member, the payload of a tagged variant)
+    // is parsed once for both.
+    let build_one = |struct_meta: &crate::metadata::StructMetadata,
+                     file_ast: Option<&syn::File>| {
+        with_item_memo(|| build_views(struct_meta, file_ast))
     };
 
     // Partition: structs whose file AST is reachable need the
@@ -856,7 +862,9 @@ mod rust_scope;
 pub(super) mod shared_idents;
 
 use refs::{path_refs, reach};
+pub use request_types::{Words, before_return};
 pub(super) use request_types::{handler_parameters, request_types};
+pub use shared_idents::{declared_ident, next_path};
 
 #[cfg(test)]
 mod tests;
@@ -866,6 +874,9 @@ mod tests_literal_refs;
 
 #[cfg(test)]
 mod tests_identical_inputs;
+
+#[cfg(test)]
+mod tests_views;
 
 #[cfg(test)]
 mod tests_instances;

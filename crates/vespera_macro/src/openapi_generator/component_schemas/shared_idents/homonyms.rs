@@ -85,7 +85,7 @@ pub(super) fn homonyms<'a>(
         if next_path(&meta.definition, 0).is_some()
             && let Some(scope) = source_file(meta).and_then(|file| scopes.get(Path::new(file)))
         {
-            let chain = line_of(meta).and_then(|line| inline_chain_in(scope.file, line));
+            let chain = line_of(meta).and_then(|line| scope.modules_at(line));
             finder.check_written(&meta.definition, scope, &chain.unwrap_or_default());
         }
     }
@@ -130,6 +130,13 @@ impl<'a> Scope<'a> {
     /// What the `use` items and `type` aliases of the file bind.
     pub(super) fn imports(&self) -> &[Import] {
         self.names.imports()
+    }
+
+    /// The inline modules whose braces hold `line` of the file, outermost first;
+    /// `None` when it cannot be parsed.
+    fn modules_at(&self, line: usize) -> Option<Vec<String>> {
+        let walked = self.names.modules_at(line);
+        walked.or_else(|| inline_chain_in(self.file, line))
     }
 
     /// The module the file is; `None` without a crate layout.
@@ -226,7 +233,7 @@ impl Finder<'_, '_> {
             let meta = self.structs[index];
             let itself = source_file(meta).is_some_and(|file| Path::new(file) == scope.file)
                 && line_of(meta)
-                    .and_then(|line| inline_chain_in(scope.file, line))
+                    .and_then(|line| scope.modules_at(line))
                     .is_some_and(|chain| chain.is_empty());
             if !itself {
                 self.check(name, &["self".to_string(), name.clone()], scope, &[]);
@@ -287,7 +294,7 @@ fn leads_elsewhere(path: &[String], documented: &[&str]) -> bool {
 /// The next path of two or more segments `text` writes from byte `at` on (`a ::
 /// b :: C`, with or without the spaces), and where. A path starting with `::` has
 /// an empty first segment.
-pub(super) fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, Range<usize>)> {
+pub fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, Range<usize>)> {
     let bytes = text.as_bytes();
     loop {
         let colon = at + text[at..].find("::")?;

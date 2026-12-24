@@ -5,16 +5,18 @@
 //! (`workers::parallel_filter_map`); a route read off its file's AST is built on
 //! the calling thread.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    rc::Rc,
+};
 
 use vespera_core::route::{HttpMethod, PathItem};
 
 use super::{
-    component_schemas::shared_idents::SharedIdents, route_claims::spelling,
+    component_schemas::shared_idents::SharedIdents, path_keys::PathKeys, route_claims::spelling,
     workers::parallel_filter_map_on,
 };
 use crate::{
-    file_utils::normalize_path_key,
     metadata::CollectedMetadata,
     parser::{
         OperationRouteConfig, build_operation_from_function, check_declared_success_status,
@@ -23,13 +25,13 @@ use crate::{
     route_impl::StoredRouteInfo,
 };
 
-/// Per route file (normalized path): its top-level functions by name, where a
+/// Per route file (its path key): its top-level functions by name, where a
 /// name declared more than once is `None` (ambiguous, see `route_fn_index`).
-type FnIndex<'a> = HashMap<String, HashMap<String, Option<&'a syn::ItemFn>>>;
-type StorageFnSigs<'a> = HashMap<(Option<String>, &'a str), Option<&'a str>>;
+type FnIndex<'a> = HashMap<Rc<str>, HashMap<String, Option<&'a syn::ItemFn>>>;
+type StorageFnSigs<'a> = HashMap<(Option<Rc<str>>, &'a str), Option<&'a str>>;
 
-/// Per route file (normalized path): the handler names of its test-only routes.
-type TestOnlyNames<'a> = HashMap<String, HashSet<&'a str>>;
+/// Per route file (its path key): the handler names of its test-only routes.
+type TestOnlyNames<'a> = HashMap<Rc<str>, HashSet<&'a str>>;
 
 /// An AST-backed route job: route index, metadata, signature, and the AST of
 /// the file that declares it (for same-file alias lookup).
@@ -78,7 +80,7 @@ fn expanded_signature<'a>(
 /// declared twice is.
 fn route_fn_index<'a>(
     file_cache: &'a HashMap<String, syn::File>,
-    cwd: &std::path::Path,
+    keys: &mut PathKeys<'a>,
 ) -> FnIndex<'a> {
     let described = |fn_item: &syn::ItemFn| {
         !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
@@ -88,7 +90,7 @@ fn route_fn_index<'a>(
         .iter()
         .map(|(path, ast)| {
             let index = super::defaults::function_index_where(ast, described);
-            (normalize_path_key(path, cwd), index)
+            (keys.of(path), index)
         })
         .collect()
 }
@@ -113,11 +115,10 @@ pub(super) fn build_path_items(
     let mut paths = BTreeMap::new();
     let mut all_tags = BTreeSet::new();
 
-    // Compute once: `cwd` anchors every path normalization below so the
-    // three path sources — `file_cache` keys (collector), route metadata
-    // spans, and ROUTE_STORAGE `#[route]` spans — compare in one canonical
-    // space (separator/relativity/case can differ, especially on Windows).
-    let cwd = std::env::current_dir().unwrap_or_default();
+    // The three path sources — `file_cache` keys (collector), route metadata
+    // spans, and ROUTE_STORAGE `#[route]` spans — compare by one key each
+    // (separator/relativity/case can differ, especially on Windows).
+    let mut keys = PathKeys::new();
 
     // Build the file-AST function index FIRST so the storage path below can
     // leave a production twin to its file's AST (see `build_storage_fn_sigs`).
@@ -128,21 +129,21 @@ pub(super) fn build_path_items(
     // `file_cache` key, needlessly re-parsing the signature on a worker.
     let mut test_only_names = TestOnlyNames::new();
     for test_only in &metadata.test_only_routes {
-        let file = normalize_path_key(&test_only.file_path, &cwd);
-        let names = test_only_names.entry(file).or_default();
-        names.insert(&test_only.function_name);
+        let names = test_only_names.entry(keys.of(&test_only.file_path));
+        names.or_default().insert(&test_only.function_name);
     }
-    let fn_index = route_fn_index(file_cache, &cwd);
-    let file_by_key: HashMap<String, &syn::File> = file_cache
+    let fn_index = route_fn_index(file_cache, &mut keys);
+    let file_by_key: HashMap<Rc<str>, &syn::File> = file_cache
         .iter()
-        .map(|(path, ast)| (normalize_path_key(path, &cwd), ast))
+        .map(|(path, ast)| (keys.of(path), ast))
         .collect();
 
     // ROUTE_STORAGE-backed function signatures.  These are plain *strings*,
     // so the expensive `syn::parse_str` + operation build runs on worker
     // threads below; `syn` ASTs are not `Send`, which is also why
     // fn_index-backed routes stay on this thread.
-    let storage_fn_sigs = build_storage_fn_sigs(route_storage, &fn_index, &test_only_names, &cwd);
+    let storage_fn_sigs =
+        build_storage_fn_sigs(route_storage, &fn_index, &test_only_names, &mut keys);
 
     // Split routes by signature source. `idx` preserves the original
     // route order so PathItem operations are applied deterministically
@@ -155,37 +156,26 @@ pub(super) fn build_path_items(
     for (idx, route_meta) in metadata.routes.iter().enumerate() {
         // ROUTE_STORAGE first (avoids file_cache dependency for known
         // routes) — same priority order as the previous sequential code.
-        //
-        // `normalize_path_key` canonicalises the path (allocates + folds
-        // `.`/`..` components + display-renders + Windows case-folds), so
-        // compute it ONCE per route and reuse the owned key: the storage
-        // lookup takes it by reference, and on a storage miss the `fn_index`
-        // fallback MOVES the same `String` out of `storage_key.0` instead of
-        // recomputing it.  The prior code ran the full normalization twice
-        // per route.
+        let file_key = keys.of(&route_meta.file_path);
         let storage_key = (
-            Some(normalize_path_key(&route_meta.file_path, &cwd)),
+            Some(Rc::clone(&file_key)),
             route_meta.function_name.as_str(),
         );
         let legacy_storage_key = (None, route_meta.function_name.as_str());
         // The route's own file (stored, then parsed) wins over a stored
         // entry without a file path: that `(None, name)` entry may be a
         // same-named handler of another file (`users::list` vs `posts::list`).
-        let own_ast = storage_key
-            .0
-            .as_ref()
-            .and_then(|norm_key| fn_index.get(norm_key))
+        let own_ast = fn_index
+            .get(&file_key)
             .and_then(|fns| fns.get(&route_meta.function_name).copied().flatten());
         if let Some(fn_sig_str) = storage_fn_sigs.get(&storage_key).copied().flatten() {
             parallel_jobs.push((idx, route_meta, fn_sig_str));
-        } else if let Some(fn_item) = own_ast
-            && let Some(norm_key) = storage_key.0
-        {
+        } else if let Some(fn_item) = own_ast {
             ast_jobs.push((
                 idx,
                 route_meta,
                 &fn_item.sig,
-                file_by_key.get(&norm_key).copied(),
+                file_by_key.get(&file_key).copied(),
             ));
         } else if routes_per_name.get(route_meta.function_name.as_str()) == Some(&1)
             && let Some(fn_sig_str) = storage_fn_sigs.get(&legacy_storage_key).copied().flatten()
@@ -350,7 +340,7 @@ fn assemble_path_items(
             .entry(template.clone())
             .or_insert((current, path));
         let path_item = paths.entry(template.clone()).or_default();
-        let other_spelling = spelling(first.1) != spelling(path);
+        let other_spelling = first.1 != path && spelling(first.1) != spelling(path);
         if other_spelling || path_item.try_set_operation(method, operation).is_some() {
             let (previous, previous_path) = if other_spelling {
                 first
@@ -597,16 +587,12 @@ fn build_storage_fn_sigs<'a>(
     route_storage: &'a [StoredRouteInfo],
     fn_index: &FnIndex<'_>,
     test_only_names: &TestOnlyNames<'_>,
-    cwd: &std::path::Path,
+    keys: &mut PathKeys<'a>,
 ) -> StorageFnSigs<'a> {
     let mut storage = HashMap::with_capacity(route_storage.len());
     for s in route_storage {
-        // Canonicalise the stored path ONCE per route (it allocates + folds
-        // path components + display-renders) and reuse it for both the
-        // twin check (by reference) and the storage key (by
-        // move) — the prior code ran the full normalization twice per route.
-        let norm_fp = s.file_path.as_deref().map(|fp| normalize_path_key(fp, cwd));
-        let twin_in_ast = norm_fp.as_ref().is_some_and(|fp| {
+        let file_key = s.file_path.as_deref().map(|path| keys.of(path));
+        let twin_in_ast = file_key.as_ref().is_some_and(|fp| {
             let names = test_only_names.get(fp);
             names.is_some_and(|names| names.contains(s.fn_name.as_str()))
                 && fn_index
@@ -616,9 +602,8 @@ fn build_storage_fn_sigs<'a>(
         if twin_in_ast {
             continue;
         }
-        let key = (norm_fp, s.fn_name.as_str());
         storage
-            .entry(key)
+            .entry((file_key, s.fn_name.as_str()))
             .and_modify(|slot| *slot = None)
             .or_insert(Some(s.fn_sig_str.as_str()));
     }

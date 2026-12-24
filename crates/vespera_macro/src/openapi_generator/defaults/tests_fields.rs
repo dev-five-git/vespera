@@ -8,7 +8,7 @@ use std::{
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use vespera_core::schema::Schema;
+use vespera_core::schema::{Reference, Schema, SchemaRef};
 
 use super::*;
 use crate::parser::{
@@ -36,8 +36,8 @@ fn an_attribute_that_may_name_a_default(#[case] attribute: syn::Attribute, #[cas
     assert!(looked || !read);
 }
 
-/// The module of a struct is found through its source files: only a field that
-/// takes its type's default asks for it.
+/// The place of a struct is found through its source files: only a field that
+/// takes its type's default asks what that is.
 #[rstest]
 #[case::types_default("struct S { #[serde(default)] a: u8, #[serde(default)] b: u8 }", 2)]
 #[case::absent_key("struct S { #[serde(default)] a: Option<Option<u8>> }", 0)]
@@ -46,13 +46,13 @@ fn an_attribute_that_may_name_a_default(#[case] attribute: syn::Attribute, #[cas
     "struct S { #[serde(default = \"f\")] a: u8, #[schema(default = \"1\")] b: u8, c: u8 }",
     0
 )]
-fn the_source_module_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: usize) {
+fn a_types_default_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: usize) {
     let item: syn::ItemStruct = syn::parse_str(src).unwrap();
     let mut schema = Schema::object();
     let asked = Cell::new(0);
-    let module = || {
+    let type_default = |_: &syn::Type| {
         asked.set(asked.get() + 1);
-        &[][..]
+        None
     };
     let stored = BTreeMap::from([("c".to_string(), json!(1))]);
     process_default_functions_in(
@@ -61,8 +61,7 @@ fn the_source_module_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: 
         &mut schema,
         &stored,
         SerdeSide::Serialize,
-        &module,
-        &|_| false,
+        &type_default,
     );
     assert_eq!(asked.get(), lookups);
 }
@@ -128,6 +127,42 @@ fn a_request_may_leave_a_default_out(#[case] field: &str, #[case] default: Optio
         let (schema, _) = key_of(view, key);
         assert_eq!(schema.get("default"), default.as_ref());
     }
+}
+
+/// A codec or a `value_type` may give a key another type than its field has: no
+/// default is documented then, for what the wire makes of the Rust value is not
+/// known (`"type": "string", "default": []`). One the field names itself is.
+#[rstest]
+#[case::array_as_text("default, with = \"hex\"", "value_type = String", "Vec<u8>", None)]
+#[case::text_as_number("default", "value_type = f64", "Decimal", None)]
+#[case::object_as_text("default", "value_type = String", "HashMap<String, u8>", None)]
+#[case::from_a_function("default = \"f\"", "value_type = String", "Vec<u8>", None)]
+#[case::of_the_type("default", "value_type = Vec<String>", "Vec<u8>", Some(json!([])))]
+#[case::number_as_text("default", "value_type = String", "u8", Some(json!("0")))]
+#[case::none("default", "value_type = Option<String>", "Option<u8>", Some(json!(null)))]
+#[case::named("default", "value_type = String, default = \"00\"", "Vec<u8>", Some(json!("00")))]
+fn a_default_is_of_the_documented_type(
+    #[case] serde: &str,
+    #[case] schema: &str,
+    #[case] ty: &str,
+    #[case] expected: Option<Value>,
+) {
+    let field = format!("#[serde({serde})] #[schema({schema})] a: {ty}");
+    let stored = if serde.contains("= \"f\"") {
+        BTreeMap::from([("a".to_string(), json!([1, 2]))])
+    } else {
+        BTreeMap::new()
+    };
+    for view in views(&field, None, &stored) {
+        assert_eq!(key_of(view, "a").0.get("default"), expected.as_ref());
+    }
+}
+
+/// What a `$ref` stands for is not looked up: its default is documented.
+#[test]
+fn a_reference_takes_the_default_it_is_given() {
+    let reference = SchemaRef::Ref(Reference::schema("Status"));
+    assert!(is_of_documented_type(Some(&reference), &json!("active")));
 }
 
 /// The request and the response view of a struct of these `fields`, with the

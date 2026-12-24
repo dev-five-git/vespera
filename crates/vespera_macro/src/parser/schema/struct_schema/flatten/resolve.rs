@@ -31,8 +31,8 @@ use super::super::super::{
     item_memo::parse_item,
     request_view,
     type_schema::{
-        generic_instances, halfway_to_a_bound, limited_answers, note_limited_answer,
-        recursion_limit_schema, resolve_definition,
+        Bound, generic_instances, halfway_to_a_bound, limited_answers, note_limited_answer,
+        resolve_definition, stopped_schema,
     },
 };
 use super::super::parse_struct_to_schema;
@@ -121,7 +121,7 @@ pub(super) fn resolve_name(
         resolutions.recalls += 1;
         if resolutions.recalls > MAX_RECALLS {
             note_limited_answer();
-            return Some(recursion_limit_schema(name));
+            return Some(stopped_schema(name, Bound::Resolutions(MAX_RECALLS)));
         }
         Some(schema.clone())
     });
@@ -154,7 +154,7 @@ pub(super) fn resolve_name(
             RESOLUTIONS.with_borrow_mut(|resolutions| resolutions.open.pop());
             schema
         },
-        || Some(recursion_limit_schema(name)),
+        |bound| Some(stopped_schema(name, bound)),
     )?;
     #[cfg(test)]
     if KEEP_NOTHING.get() {
@@ -181,7 +181,9 @@ mod tests {
     use quote::ToTokens;
 
     use super::*;
-    use crate::parser::schema::{request_view::with_request_view, take_stopped};
+    use crate::parser::schema::{
+        request_view::with_request_view, take_stopped, type_schema::one_level_deeper,
+    };
 
     type Definitions = HashMap<String, String>;
 
@@ -310,6 +312,37 @@ mod tests {
         let (_, builds, stopped) = request("Top", &definitions(&source));
         assert!(stopped);
         assert!(builds < 3_000, "{builds}");
+    }
+
+    /// What a bound leaves out is documented with that bound, not with the
+    /// recursion depth whichever it was.
+    #[test]
+    fn a_stop_names_its_bound() {
+        let definitions = definitions("struct Low { low: u8 }");
+        let resolved = || resolve_name("Low", &HashSet::from(["Low"]), &definitions).unwrap();
+        let budget = one_level_deeper(
+            || {
+                for _ in 0..1_024 {
+                    resolve_definition(|| (), |_| ());
+                }
+                resolved()
+            },
+            |_| Schema::default(),
+        );
+        RESOLUTIONS.with_borrow_mut(|resolutions| {
+            resolutions.recalls = MAX_RECALLS;
+            resolutions.built[0].insert("Low".to_string(), Schema::object_empty());
+        });
+        let recalls = resolved();
+        forget_resolutions();
+        let whole = resolved();
+        assert_eq!(take_stopped().len(), 1);
+        let descriptions = [budget, recalls, whole].map(|schema| schema.description);
+        let limit = |limit: &str| {
+            let reached = "Schema generation stopped after reaching flatten resolution limit";
+            Some(format!("{reached} ({limit}) for `Low`"))
+        };
+        assert_eq!(descriptions, [limit("1024"), limit("65536"), None]);
     }
 
     /// What a conversion kept ends with it: the next one on the thread reads

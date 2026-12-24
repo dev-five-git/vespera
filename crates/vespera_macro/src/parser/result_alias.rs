@@ -120,15 +120,22 @@ impl Scope<'_> {
     }
 }
 
+/// Whether `items` hold a non-test function `name`. The name is compared first:
+/// the attributes are those of every handler of the file otherwise, read again
+/// for each of them.
+fn declares_fn(items: &[syn::Item], name: &str) -> bool {
+    items.iter().any(|item| {
+        matches!(item, syn::Item::Fn(function)
+            if ident_is(&function.sig.ident, name) && !attrs_test_only(&function.attrs))
+    })
+}
+
 /// The inline module path of the function `name` among `items`, preferring
 /// the shallowest one: a same-named helper in an inline module never shadows
 /// a top-level handler, and test-only (`#[cfg(test)]`) modules and functions
 /// are skipped (a test twin of the handler is not the handler).
 fn fn_module(items: &[syn::Item], name: &str) -> Option<Vec<String>> {
-    if items.iter().any(|item| {
-        matches!(item, syn::Item::Fn(function)
-            if !attrs_test_only(&function.attrs) && ident_is(&function.sig.ident, name))
-    }) {
+    if declares_fn(items, name) {
         return Some(Vec::new());
     }
     items.iter().find_map(|item| match item {

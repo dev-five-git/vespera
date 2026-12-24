@@ -548,7 +548,7 @@ pub(in crate::parser::schema) fn resolve_type(
 /// `Option` (seen through `&` / `Box` / `Arc` / `Rc` / `Cow`, then its inner
 /// type is returned). Shared with `request_view`, so the schema and the "needs
 /// a request view" check see the same member.
-pub(in crate::parser::schema) fn flattened_member<'a>(
+pub(in crate::parser) fn flattened_member<'a>(
     field: &'a syn::Field,
     value_type: Option<&'a SchemaValueType>,
 ) -> (&'a syn::Type, bool) {
@@ -557,7 +557,7 @@ pub(in crate::parser::schema) fn flattened_member<'a>(
 }
 
 /// `ty` without the smart pointers / references serde sees through.
-pub(in crate::parser::schema) fn peel(ty: &syn::Type) -> &syn::Type {
+pub(in crate::parser) fn peel(ty: &syn::Type) -> &syn::Type {
     match ty {
         syn::Type::Reference(syn::TypeReference { elem, .. })
         | syn::Type::Paren(syn::TypeParen { elem, .. })

@@ -30,8 +30,9 @@
 //! stay lenient on purpose; name the type in the `use` to have it checked.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
+    path::Path,
     rc::Rc,
 };
 
@@ -41,10 +42,12 @@ use syn::{Type, ext::IdentExt};
 use super::extractors::request_extractor;
 use crate::collector::test_scope::attrs_test_only;
 use crate::metadata::CollectedMetadata;
+use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::type_utils::option_inner;
 
 mod declaration;
 mod qualified;
+mod settled;
 
 use declaration::{non_schema_type_names, undecided_import_names};
 use qualified::{collect_qualified_route_types, module_aliases};
@@ -78,30 +81,42 @@ const REQUEST_EXTRACTORS: [&str; 7] = [
 /// hit means the source is byte-identical to a build that already passed, so
 /// re-validation is unnecessary. `file_cache` holds the ASTs route collection
 /// already parsed; a route file it lacks (the collector's `#[route]` fast
-/// path stores no AST) is parsed here through the memoized
-/// `schema_macro::file_cache`.
+/// path stores no AST) is parsed here, unless `route_storage` and the stored
+/// types already show that its handlers break no rule ([`settled`]).
 pub fn validate_schema_backed_extractors_with_cache(
     metadata: &CollectedMetadata,
     file_cache: &HashMap<String, syn::File>,
+    route_storage: &[StoredRouteInfo],
 ) -> syn::Result<()> {
-    // Only names, `use` trees and signatures are read: handler bodies and
-    // type fields are left out (`collector::route_file`), and the collector's
-    // ASTs are looked up in place instead of deep-cloned into one map.
-    let mut missing: HashMap<String, syn::File> = HashMap::new();
-    for route in metadata.routes.iter().chain(&metadata.documented_twins) {
-        if !file_cache.contains_key(&route.file_path)
-            && !missing.contains_key(&route.file_path)
-            && let Some(ast) = crate::collector::route_file(std::path::Path::new(&route.file_path))
-        {
-            missing.insert(route.file_path.clone(), ast);
-        }
-    }
-    check_extractors(metadata, &Both(file_cache, &missing, RefCell::default()))
+    let modules = route_module_files(metadata);
+    let routes = metadata.routes.iter().chain(&metadata.documented_twins);
+    let files = RouteFiles {
+        collected: file_cache,
+        parsed: routes
+            .map(|route| (route.file_path.as_str(), OnceCell::new()))
+            .collect(),
+        settled: settled::settled_files(metadata, route_storage, &modules),
+        non_schema: RefCell::default(),
+    };
+    check_extractors(metadata, &files)
+}
+
+/// The file of each route module, by its module path.
+fn route_module_files(metadata: &CollectedMetadata) -> HashMap<&str, &str> {
+    let routes = metadata.routes.iter().chain(&metadata.documented_twins);
+    routes
+        .map(|route| (route.module_path.as_str(), route.file_path.as_str()))
+        .collect()
 }
 
 /// Route-file ASTs by file path, and the non-`Schema` type names of each.
 trait AstLookup {
     fn ast(&self, path: &str) -> Option<&syn::File>;
+
+    /// Whether no handler of the route file at `path` needs a check.
+    fn settled(&self, _path: &str) -> bool {
+        false
+    }
 
     /// The non-`Schema` struct and enum names of the route file at `path`.
     fn non_schema(&self, path: &str) -> Option<Rc<HashSet<String>>> {
@@ -116,26 +131,40 @@ impl AstLookup for HashMap<String, syn::File> {
     }
 }
 
-/// The collector's ASTs, then the ones parsed here. The non-`Schema` names of a
-/// file are kept once computed: an import from a file is checked against them,
-/// so the file is scanned once per validation, not once per imported name.
-struct Both<'a>(
-    &'a HashMap<String, syn::File>,
-    &'a HashMap<String, syn::File>,
-    RefCell<HashMap<String, Rc<HashSet<String>>>>,
-);
+/// The route files of one validation.
+struct RouteFiles<'a> {
+    /// The collector's ASTs.
+    collected: &'a HashMap<String, syn::File>,
+    /// The other route files, parsed when a check asks for one. Only names, `use`
+    /// trees and signatures are read: handler bodies and type fields are left
+    /// out (`collector::route_file`).
+    parsed: HashMap<&'a str, OnceCell<Option<syn::File>>>,
+    /// Those that need no check.
+    settled: HashSet<&'a str>,
+    /// The non-`Schema` names of a file, once computed: an import from a file is
+    /// checked against them, so the file is scanned once per validation, not
+    /// once per imported name.
+    non_schema: RefCell<HashMap<String, Rc<HashSet<String>>>>,
+}
 
-impl AstLookup for Both<'_> {
+impl AstLookup for RouteFiles<'_> {
     fn ast(&self, path: &str) -> Option<&syn::File> {
-        self.0.get(path).or_else(|| self.1.get(path))
+        self.collected.get(path).or_else(|| {
+            let parse = || crate::collector::route_file(Path::new(path));
+            self.parsed.get(path)?.get_or_init(parse).as_ref()
+        })
+    }
+
+    fn settled(&self, path: &str) -> bool {
+        self.settled.contains(path)
     }
 
     fn non_schema(&self, path: &str) -> Option<Rc<HashSet<String>>> {
-        if let Some(names) = self.2.borrow().get(path) {
+        if let Some(names) = self.non_schema.borrow().get(path) {
             return Some(Rc::clone(names));
         }
         let names = Rc::new(non_schema_type_names(self.ast(path)?));
-        self.2
+        self.non_schema
             .borrow_mut()
             .insert(path.to_owned(), Rc::clone(&names));
         Some(names)
@@ -148,12 +177,7 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
     // and checked: a path that resolves *inside* the route folder names a route
     // type, while `crate::models::…` (outside the folder) is not in this map and
     // stays skipped.
-    let route_module_files: HashMap<&str, &str> = metadata
-        .routes
-        .iter()
-        .chain(&metadata.documented_twins)
-        .map(|r| (r.module_path.as_str(), r.file_path.as_str()))
-        .collect();
+    let route_module_files = route_module_files(metadata);
 
     // Per-file analysis cache: the local type set and the imported non-`Schema`
     // route-type set depend only on the file (every route in a file shares one
@@ -174,6 +198,7 @@ fn check_extractors(metadata: &CollectedMetadata, file_cache: &dyn AstLookup) ->
         .iter()
         .filter(|route| !is_test_only(metadata, route))
         .chain(&metadata.documented_twins)
+        .filter(|route| !file_cache.settled(&route.file_path))
     {
         let Some(ast) = file_cache.ast(&route.file_path) else {
             continue;

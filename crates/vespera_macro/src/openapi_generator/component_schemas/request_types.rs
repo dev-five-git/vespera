@@ -30,7 +30,7 @@ use crate::schema_macro::type_utils::{capitalize_first, snake_to_pascal_case};
 
 /// The identifier-like words of a text: runs of ASCII letters, digits and `_`,
 /// and of any character that is not ASCII.
-pub(super) struct Words<'a>(pub(super) &'a str);
+pub struct Words<'a>(pub &'a str);
 
 pub(super) const fn is_word(byte: u8) -> bool {
     matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | 0x80..)
@@ -75,7 +75,7 @@ fn conventional(module: &str) -> [String; 6] {
 /// `signature` up to its last `->`, unless that arrow stands among the
 /// parameters (`State<fn() -> u8>`): their list is then closed after it. What is
 /// left holds every parameter, and at worst a part of the return type.
-fn before_return(signature: &str) -> &str {
+pub fn before_return(signature: &str) -> &str {
     let Some(arrow) = signature.rfind("->") else {
         return signature;
     };

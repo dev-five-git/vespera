@@ -1490,7 +1490,7 @@ Request / response bodies follow what axum actually sends:
 |--------------|---------|
 | `Path<Struct>` | one path parameter per `{name}`, typed by the field with that serde name |
 | `Path<(A, B, ..)>` longer than the route's own `{params}` | the route's parameters are typed by the LAST elements (leading ones come from a `Router::nest("/{tenant}", ..)` prefix) |
-| `Query<Struct>` | one query parameter per field; `#[serde(skip)]` / `skip_deserializing` fields are omitted, `#[serde(flatten)]` structs are expanded; `Vec<T>` fields use `style: form, explode: true` (repeated keys need `axum_extra::extract::Query`) |
+| `Query<Struct>` | one query parameter per field; `#[serde(skip)]` / `skip_deserializing` fields are omitted, `#[serde(flatten)]` structs are expanded and a flattened enum is one object parameter (its properties are the query keys); `Vec<T>` fields use `style: form, explode: true` (repeated keys need `axum_extra::extract::Query`) |
 | `Option<Json<T>>` | `requestBody.required: false` |
 | `Bytes` / `BytesMut` / `Body` argument | `application/octet-stream` binary request body |
 | `impl IntoResponse`, `Response`, `Redirect` | description-only response (no `content`) |

@@ -262,7 +262,11 @@ pub fn process_vespera_macro(
         // before they silently vanish from the generated spec. Runs only here
         // (cache miss) — the source of a cache hit already passed (it differs
         // at most in what no check reads), so the check would be redundant.
-        crate::parser::validate_schema_backed_extractors_with_cache(&metadata, &file_asts)?;
+        crate::parser::validate_schema_backed_extractors_with_cache(
+            &metadata,
+            &file_asts,
+            route_storage,
+        )?;
         stage("validate_schema_backed_extractors");
         let gated_conflicts = check_merge_route_conflicts(
             &metadata,
@@ -598,7 +602,11 @@ pub fn process_export_app(
 
         // B2: same-file extractor structs without `#[derive(Schema)]` would be
         // silently dropped from the spec — reject them at compile time.
-        crate::parser::validate_schema_backed_extractors_with_cache(&metadata, &file_asts)?;
+        crate::parser::validate_schema_backed_extractors_with_cache(
+            &metadata,
+            &file_asts,
+            route_storage,
+        )?;
 
         // Never document `cfg(test)`-only items (see `collector::test_scope`).
         let documented = crate::collector::test_scope::documented_view(&metadata);

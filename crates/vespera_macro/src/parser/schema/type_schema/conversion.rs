@@ -14,13 +14,13 @@ use vespera_core::schema::{AdditionalProperties, Reference, Schema, SchemaRef, S
 
 /// The recursion limit and the resolution budget of one conversion.
 mod recursion;
+pub(in crate::parser::schema) use recursion::{
+    Bound, halfway_to_a_bound, limited_answers, note_limited_answer, one_level_deeper,
+    resolve_definition, stopped_schema,
+};
 pub use recursion::{LIMITS, merge_stopped, take_stopped};
 #[cfg(test)]
 pub(super) use recursion::{MAX_SCHEMA_RECURSION_DEPTH, SCHEMA_RECURSION_DEPTH};
-pub(in crate::parser::schema) use recursion::{
-    halfway_to_a_bound, limited_answers, note_limited_answer, one_level_deeper,
-    recursion_limit_schema, resolve_definition,
-};
 
 use super::super::ident_text::ident_text;
 use super::super::{
@@ -207,7 +207,7 @@ pub fn parse_type_to_schema_ref(
                 parse_type_impl(ty, known_schemas, struct_definitions)
             })
         },
-        || SchemaRef::Inline(Box::new(recursion_limit_schema(quote::quote!(#ty)))),
+        |bound| SchemaRef::Inline(Box::new(stopped_schema(quote::quote!(#ty), bound))),
     )
 }
 
