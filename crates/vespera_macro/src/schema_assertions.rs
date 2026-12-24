@@ -44,6 +44,7 @@
 //! Both supplements are additive: they do not change the generated
 //! OpenAPI byte for any non-opaque field.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -153,7 +154,7 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
         }
         syn::Data::Union(_) => return None,
     }
-    let attribute_tys: Vec<Type> = attrs.into_iter().flat_map(attribute_types).collect();
+    let attribute_tys: Vec<Type> = attrs.into_iter().flat_map(attribute_types).into_list();
     field_types
         .into_iter()
         .chain(&attribute_tys)
@@ -302,7 +303,7 @@ fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
             .iter()
             .filter(|variant| !extract_skip(&variant.attrs))
             .flat_map(|variant| variant.fields.iter())
-            .collect(),
+            .into_list(),
         _ => Vec::new(),
     }
 }

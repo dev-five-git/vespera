@@ -2,6 +2,7 @@
 //! decisions and the functions that may carry a cron attribute, derived from
 //! one parse and kept while the file is unchanged (`file_cache::derived`).
 
+use crate::gather::Gather as _;
 use std::path::Path;
 
 use quote::ToTokens;
@@ -58,7 +59,7 @@ impl CfgGate {
                 .iter()
                 .chain(&self.predicates)
                 .cloned()
-                .collect(),
+                .into_list(),
         }
     }
 }
@@ -287,7 +288,7 @@ fn cron_attrs(function: &syn::ItemFn) -> Vec<CronAttr> {
             }
             attr
         })
-        .collect()
+        .into_list()
 }
 
 /// The [`CronAttr`]s one attribute of a fn may carry: itself, or the metas of a

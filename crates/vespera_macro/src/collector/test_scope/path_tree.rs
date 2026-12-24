@@ -26,6 +26,7 @@
 //! path-loaded file, however deep. Ungated edges only, for the modules every
 //! build loads ([`Reach::OpenOnly`]).
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -371,7 +372,7 @@ fn walk_crate(src_dir: &Path, root: Option<&Path>) -> CrateWalk {
             children_dir: file.parent().map(Path::to_path_buf).unwrap_or_default(),
             file,
         })
-        .collect();
+        .into_list();
     while let Some(Node { file, children_dir }) = pending.pop() {
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
         if visited.insert(visit_key(&key, &children_dir)) {

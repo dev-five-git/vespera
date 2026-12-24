@@ -16,6 +16,7 @@
 //! nothing, one missed keeps the lookup by name. Missed is what a glob import (`use
 //! shared::*;`) or a macro brings in.
 
+use crate::gather::Gather as _;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -210,7 +211,7 @@ impl<'a> Scope<'a> {
         if path[0] == "crate" || is_foreign_root(&path[0]) {
             return Some(path);
         }
-        let mut module: Vec<String> = self.module()?.iter().chain(chain).cloned().collect();
+        let mut module: Vec<String> = self.module()?.iter().chain(chain).cloned().into_list();
         for segment in path {
             match segment.as_str() {
                 "self" => {}
@@ -258,7 +259,7 @@ impl Finder<'_, '_> {
         let documented: Vec<&str> = std::iter::once("crate")
             .chain(modules.iter().map(String::as_str))
             .chain([declared_ident(meta)])
-            .collect();
+            .into_list();
         if path == documented || self.found.contains_key(name) {
             return;
         }

@@ -2,6 +2,7 @@
 //! other imports, so every stored path starts at the crate root, a path root
 //! or an external crate (the `use` tree is normalized one import at a time).
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 
 use super::{ModuleScope, is_path_root};
@@ -31,7 +32,7 @@ fn rerooted(
         .first()
         .filter(|first| first.as_str() != key && !is_path_root(first))
         .and_then(|first| import_base(imports, first))?;
-    Some(base.iter().chain(&path[1..]).cloned().collect())
+    Some(base.iter().chain(&path[1..]).cloned().into_list())
 }
 
 impl ModuleScope {
@@ -81,7 +82,7 @@ impl ModuleScope {
                     .and_then(|first| import_base(&self.imports, first))
                     .map_or_else(
                         || glob.clone(),
-                        |base| base.iter().chain(&glob[1..]).cloned().collect(),
+                        |base| base.iter().chain(&glob[1..]).cloned().into_list(),
                     )
             })
             .collect();

@@ -23,6 +23,7 @@
 //! A feature counts with the value this build gives it, a platform or a custom
 //! cfg not at all: every build of one cargo invocation agrees on them.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -291,7 +292,7 @@ impl TestScope {
             .iter()
             .cloned()
             .chain(targets.open.iter().map(|(_, root)| root.clone()))
-            .collect();
+            .into_list();
         let gated = self.tree_holds(file, &all, path_tree::Reach::Any);
         gated && !self.open_path_loads(file) && !self.open_chain_loads(src_dir, segments)
     }

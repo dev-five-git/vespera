@@ -2,6 +2,7 @@
 //! the `time` crate's date / time values, `rust_decimal::Decimal`, `Duration`
 //! and chrono's `Duration` / `TimeDelta`. Sidecar of `conversion`.
 
+use crate::gather::Gather as _;
 use crate::parser::schema::ident_text::{ident_is, ident_text};
 use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
 
@@ -104,10 +105,12 @@ pub(super) fn duration_schema(path: &syn::Path) -> SchemaRef {
         }))
     };
     let object = Schema {
-        properties: Some(std::collections::BTreeMap::from([
-            ("secs".to_string(), secs()),
-            ("nanos".to_string(), nanos()),
-        ])),
+        properties: Some(
+            [("secs", secs()), ("nanos", nanos())]
+                .map(|(name, schema)| (name.to_string(), schema))
+                .into_iter()
+                .into_map(),
+        ),
         required: Some(vec!["secs".to_string(), "nanos".to_string()]),
         additional_properties: Some(AdditionalProperties::Bool(false)),
         ..Schema::object()

@@ -1,5 +1,6 @@
 //! Struct lookup/search helpers.
 
+use crate::gather::Gather as _;
 use std::path::{Path, PathBuf};
 
 use syn::Type;
@@ -283,7 +284,7 @@ fn absolute_module_path(
             let full: Vec<String> = path
                 .into_iter()
                 .chain(module_part[1..].iter().cloned())
-                .collect();
+                .into_list();
             if full[0] != "crate" {
                 return Err(LookupError::ExternalCrate {
                     path: full.join("::"),
@@ -307,7 +308,7 @@ fn absolute_module_path(
         ("crate", _) => module_part.to_vec(),
         ("self" | "super", Some(module)) => {
             let (base, rest) = relative_base(module_part, module);
-            base.iter().chain(rest).cloned().collect()
+            base.iter().chain(rest).cloned().into_list()
         }
         _ => std::iter::once("crate".to_string())
             .chain(
@@ -316,7 +317,7 @@ fn absolute_module_path(
                     .filter(|s| *s != "self" && *s != "super")
                     .cloned(),
             )
-            .collect(),
+            .into_list(),
     })
 }
 
@@ -362,7 +363,7 @@ fn find_bare_struct_in_file(
     let module_path = layout.module_path_of(file_path);
     let chain = crate::schema_macro::module_scope::inline_chain_at(file_path, line);
     if !chain.is_empty() {
-        let module: Vec<String> = module_path.into_iter().chain(chain).collect();
+        let module: Vec<String> = module_path.into_iter().chain(chain).into_list();
         return find_bare_struct_in_inline_module(struct_name, &module);
     }
     if let Some(definition) =
@@ -386,7 +387,7 @@ fn find_bare_struct_in_file(
     };
     Ok((
         StructMetadata::new_model(struct_name.to_string(), definition),
-        module_path.into_iter().chain(chain).collect(),
+        module_path.into_iter().chain(chain).into_list(),
     ))
 }
 

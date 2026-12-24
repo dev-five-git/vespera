@@ -1,5 +1,6 @@
 //! Collector for routes and structs
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -359,7 +360,7 @@ pub fn collect_metadata_from_files<'a>(
             .into_iter()
             .chain(declared.iter().map(String::as_str))
             .filter(|segment| !segment.is_empty())
-            .collect::<Vec<_>>()
+            .into_list()
             .join("::");
 
         let base_path = format!("/{}", segments.join("/"));

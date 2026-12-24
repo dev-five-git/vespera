@@ -42,6 +42,7 @@ use proc_macro2::{LineColumn, TokenStream};
 use crate::metadata::StructMetadata;
 use crate::parser::{extract_default, strip_raw_prefix_owned};
 use crate::schema_assertions::ItemSite;
+use crate::tree_walk::nested_meta;
 
 use checked::{Checked, SerdeKeys};
 use default_fns::DefaultFns;
@@ -405,7 +406,7 @@ fn collect_schema_attribute_summary(
             continue;
         }
         let mut attr_name = None;
-        attr.parse_nested_meta(|meta| {
+        nested_meta(attr, &mut |meta| {
             if meta.path.is_ident("name") {
                 // A repeated key inside one attribute is refused, as serde
                 // refuses it; only a key across attributes keeps the first.

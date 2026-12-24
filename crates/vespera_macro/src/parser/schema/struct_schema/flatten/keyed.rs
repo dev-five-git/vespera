@@ -11,7 +11,8 @@
 //! never two. A lenient `anyOf [oneOf [..], {}]` would accept every key
 //! combination through its `{}` branch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::gather::entry;
+use std::collections::BTreeSet;
 
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
@@ -159,7 +160,7 @@ pub(super) fn exactly_one_key(keys: &[(String, SchemaRef)]) -> SchemaRef {
         .map(|(key, payload)| {
             SchemaRef::Inline(Box::new(Schema {
                 schema_type: Some(SchemaType::Object),
-                properties: Some(BTreeMap::from([(key.clone(), payload.clone())])),
+                properties: Some(entry(key.clone(), payload.clone())),
                 required: Some(vec![key.clone()]),
                 ..Schema::default()
             }))

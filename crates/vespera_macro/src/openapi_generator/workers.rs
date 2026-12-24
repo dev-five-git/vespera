@@ -11,6 +11,7 @@
 //! whatever else that thread built: the document does not depend on the number
 //! of cores.
 
+use crate::gather::Gather as _;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -201,7 +202,7 @@ fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R
         // Fewer threads than asked for run the same jobs.
         let threads: Vec<_> = (0..workers).map_while(spawn).collect();
         let outcomes = threads.into_iter().map(ScopedJoinHandle::join);
-        outcomes.flat_map(Result::unwrap_or_default).collect()
+        outcomes.flat_map(Result::unwrap_or_default).into_list()
     });
 
     outcomes.sort_unstable_by_key(|outcome| outcome.index);

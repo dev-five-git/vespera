@@ -446,11 +446,10 @@ mod tests {
 
     #[test]
     fn test_struct_metadata_serde_without_include_in_openapi() {
-        // This triggers the default_include_in_openapi() function
         let json = r#"{"name":"User","definition":"struct User {}"}"#;
         let meta: StructMetadata = serde_json::from_str(json).unwrap();
         assert_eq!(meta.name, "User");
-        assert!(meta.include_in_openapi); // Should default to true via serde default
+        assert!(meta.include_in_openapi); // a field that is left out is `true`
     }
 
     #[test]

@@ -31,6 +31,7 @@
 //!
 //! The folder module itself is asked of the module tree too ([`folder_module`]).
 
+use crate::gather::Gather as _;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -265,7 +266,7 @@ impl ModuleTable {
                 chain
                     .iter()
                     .flat_map(|step| step.cfgs.iter().cloned())
-                    .collect()
+                    .into_list()
             })
             .collect();
         (names, declared_cfg(&per_chain))
@@ -566,7 +567,7 @@ pub(super) fn declared_items(items: &[syn::Item]) -> Vec<DeclaredMod> {
             _ => None,
         })
         .flatten()
-        .collect()
+        .into_list()
 }
 
 /// The declarations one `mod` item makes. A `#[path]` (direct, or a

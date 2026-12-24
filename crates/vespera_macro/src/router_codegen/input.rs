@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use proc_macro2::Span;
 use std::collections::{BTreeMap, HashSet};
 use syn::{
@@ -951,7 +952,7 @@ pub fn process_vespera_input(input: AutoRouterInput) -> ProcessedVesperaInput {
             let schemes = schemes
                 .into_iter()
                 .map(|scheme| (scheme.name, scheme.scheme))
-                .collect::<BTreeMap<_, _>>();
+                .into_map();
             if schemes.is_empty() {
                 None
             } else {

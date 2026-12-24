@@ -4,6 +4,7 @@
 //! the rest of its index (`declared::ModuleIndex`), so a scope costs no parse
 //! of its own.
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -249,7 +250,7 @@ fn from_root(path: &[String], module: &[String], local: bool) -> Vec<String> {
         _ if local => (module, path),
         _ => (&[][..], path),
     };
-    base.iter().chain(rest).cloned().collect()
+    base.iter().chain(rest).cloned().into_list()
 }
 
 /// The ident an item defines in its module's type / value namespace.

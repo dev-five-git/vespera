@@ -3,6 +3,7 @@
 //! call site (or not at all) is refused, because the proxy copies it into the
 //! call-site module.
 
+use crate::gather::Gather as _;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 
@@ -165,7 +166,7 @@ pub(super) fn serde_metas(
                 Vec::new()
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// The serde items a `cfg_attr` under `predicate` adds (see [`serde_metas`]).
@@ -191,7 +192,7 @@ fn cfg_serde_metas(
             }
             _ => Vec::new(),
         })
-        .collect()
+        .into_list()
 }
 
 /// The `key = "value"` string items among `metas`.

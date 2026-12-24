@@ -37,6 +37,7 @@
 //! compile time that the merged type's `__VESPERA_EXPORT_KEY` matches, so a
 //! wrong guess is a compile error instead of a silently mismatched spec.
 
+use crate::gather::Gather as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
@@ -78,7 +79,7 @@ pub(super) fn catch_all_templates(routes: &[RouteMetadata]) -> BTreeMap<String, 
                 .pop()
                 .map(|name| (openapi_path_template(&route.path), name))
         })
-        .collect()
+        .into_map()
 }
 
 /// The [`CATCH_ALL_KEY`] markers of an exported spec's `content`: `None` when
@@ -511,7 +512,7 @@ fn exporters_of(vespera_dir: &Path, app: &str) -> Vec<String> {
         .filter_map(Result::ok)
         .filter(|entry| entry.path().join(format!("{app}.openapi.json")).is_file())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+        .into_list();
     exporters.sort();
     exporters
 }

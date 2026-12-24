@@ -3,6 +3,7 @@
 //! constant of the module or a binding, and the imports of the source module
 //! a rule needs around it where the macro cannot tell.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -119,7 +120,7 @@ impl Globs {
             for (glob, cfgs) in scope.iter().flat_map(|scope| scope.globs_with_cfgs()) {
                 let named = glob.split_first().and_then(|(head, rest)| {
                     let head = explicit(std::slice::from_ref(head), Namespace::Type, module)?;
-                    Some(head.into_iter().chain(rest.iter().cloned()).collect())
+                    Some(head.into_iter().chain(rest.iter().cloned()).into_list())
                 });
                 let glob: Vec<String> = named.unwrap_or_else(|| glob.clone());
                 globs.read(glob, cfgs.to_vec(), module);
@@ -179,7 +180,7 @@ impl Globs {
                 .flat_map(|module| module.globs_readable_from(importer))
                 .map(|(inner, inner_cfgs)| {
                     let more = inner_cfgs.iter().filter(|cfg| !cfgs.contains(cfg));
-                    (inner.clone(), cfgs.iter().chain(more).cloned().collect())
+                    (inner.clone(), cfgs.iter().chain(more).cloned().into_list())
                 });
             // Last in, first out: the module's first glob import is read
             // before the others under as many conditions.

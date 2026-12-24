@@ -18,6 +18,7 @@
 //! security = [("oauth2", ["read:users"])],
 //! ```
 
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashSet};
 
 use syn::{LitStr, parse::ParseStream, spanned::Spanned};
@@ -55,7 +56,7 @@ pub fn validate_top_level_scopes(
         .unwrap_or_default()
         .iter()
         .map(|config| (config.name.clone(), config.scheme.clone()))
-        .collect();
+        .into_map();
     check_requirements(requirements, &schemes, false).map_err(|error| {
         syn::Error::new(
             arr.span(),

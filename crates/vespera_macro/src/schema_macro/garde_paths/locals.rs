@@ -2,6 +2,7 @@
 //! before anything its module names: they are locals of the function the
 //! derive writes, which the rule's expression is pasted into.
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenTree;
 use syn::ext::IdentExt;
 
@@ -47,7 +48,7 @@ impl<'a> GardeSource<'a> {
         let container: Vec<String> = context.into_iter().collect();
         Self {
             module,
-            fields: container.iter().cloned().chain(checked).collect(),
+            fields: container.iter().cloned().chain(checked).into_list(),
             container,
         }
     }

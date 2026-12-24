@@ -21,6 +21,7 @@ vespera_macro/
 │   ├── error.rs                  # MacroResult<T> = Result<T, syn::Error>, err_call_site
 │   ├── file_utils.rs             # Path manipulation utilities
 │   ├── garde_emit.rs + garde_emit/ # Emit garde::Validate impls (feature = "validation")
+│   ├── gather.rs                 # `collect` compiled once: `into_list` behind a `flat_map` / `flatten` / `chain`, `into_map` / `into_set` / `entry` for every `BTreeMap` / `BTreeSet`
 │   ├── http.rs                   # HTTP method constants and validation
 │   ├── macro_storage.rs + macro_storage/ # Per-crate storage for #[route] / #[cron] metadata
 │   ├── metadata.rs               # RouteMetadata, StructMetadata types
@@ -36,7 +37,7 @@ vespera_macro/
 │   ├── schema_macro/             # schema!/schema_type! macros, SeaORM, file_cache
 │   ├── security.rs + security/   # Route security requirements vs declared schemes / OAuth2 scopes
 │   ├── source_tokens.rs          # Source text read as tokens in one pass, without a parse
-│   ├── tree_walk.rs              # The ONE `syn` walk: `Reader` / `Rewriter` behind a `dyn` (never `impl Visit` elsewhere)
+│   ├── tree_walk.rs              # The ONE `syn` walk: `Reader` / `Rewriter` behind a `dyn` (never `impl Visit` elsewhere); `nested_meta` for `attr.parse_nested_meta`
 │   ├── trust.rs                  # When file metadata may stand in for content; the hash of everything persisted
 │   └── vespera_impl.rs + vespera_impl/ # vespera!/export_app! orchestration
 └── tests/                        # trybuild UI diagnostics (tests/ui/*.rs + .stderr)

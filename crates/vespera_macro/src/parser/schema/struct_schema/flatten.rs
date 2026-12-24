@@ -73,6 +73,7 @@
 //! instance (its materialised component) are merged like the struct or
 //! flattened like the enum they name.
 
+use crate::gather::{Gather as _, entry};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
@@ -451,7 +452,7 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
         .iter()
         .flatten()
         .filter_map(null_key_branch)
-        .collect();
+        .into_list();
     let unit_keys = |schema: &Schema| {
         (schema.schema_type == Some(SchemaType::String) && schema.not.is_none())
             .then_some(schema.r#enum.as_ref())
@@ -463,10 +464,10 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
                     .map(|key| {
                         SchemaRef::Inline(Box::new(Schema {
                             description: schema.description.clone(),
-                            properties: Some(BTreeMap::from([(
+                            properties: Some(entry(
                                 key.to_string(),
                                 SchemaRef::Inline(Box::new(Schema::new(SchemaType::Null))),
-                            )])),
+                            )),
                             required: Some(vec![key.to_string()]),
                             // That one key, like the request view's map form
                             // (an embedding context lifts or drops the bound).
@@ -497,7 +498,7 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
             ),
             SchemaRef::Ref(_) => vec![branch.clone()],
         })
-        .collect();
+        .into_list();
     changed.then(|| Schema {
         one_of: Some(one_of),
         ..schema.clone()
@@ -807,7 +808,7 @@ pub(super) fn assemble(
     let pinned: BTreeSet<String> = if flattened.is_empty() {
         BTreeSet::new()
     } else {
-        own.properties.keys().cloned().collect()
+        own.properties.keys().cloned().into_set()
     };
     let mut open = false;
     let mut earlier_maps: Option<SchemaRef> = None;
@@ -844,7 +845,7 @@ pub(super) fn assemble(
                 // this enum reads it (R85-P3-1), so they shadow its variants like
                 // an own field's keys do.
                 let shadowed: BTreeSet<String> = if request {
-                    pinned.union(&taken_before).cloned().collect()
+                    pinned.union(&taken_before).cloned().into_set()
                 } else {
                     pinned.clone()
                 };

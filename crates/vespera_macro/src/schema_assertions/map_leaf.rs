@@ -1,6 +1,7 @@
 //! `serde_json::Map` leaves of the Schema assertions (sidecar of
 //! `schema_assertions`).
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -487,15 +488,11 @@ impl UseCollector {
             .iter()
             .cloned()
             .chain([original])
-            .collect::<Vec<_>>()
+            .into_list()
             .join("::");
         let written = format!(
             "`use {}`",
-            path.iter()
-                .cloned()
-                .chain([leaf])
-                .collect::<Vec<_>>()
-                .join("::")
+            path.iter().cloned().chain([leaf]).into_list().join("::")
         );
         self.gated.push(GatedName {
             scope: self.scope.clone(),

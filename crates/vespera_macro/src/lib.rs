@@ -56,6 +56,7 @@ mod env_access;
 mod error;
 mod file_utils;
 mod garde_emit;
+mod gather;
 mod http;
 mod macro_storage;
 mod metadata;

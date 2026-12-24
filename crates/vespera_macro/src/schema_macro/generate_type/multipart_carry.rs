@@ -4,6 +4,7 @@
 //! the container's `#[serde(default)]` / `default = "fn"` and
 //! `deny_unknown_fields`, and `#[try_from_multipart(..)]` (`strict`).
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::punctuated::Punctuated;
@@ -22,7 +23,7 @@ fn serde_metas(attrs: &[syn::Attribute]) -> Vec<syn::Meta> {
                 .ok()
         })
         .flatten()
-        .collect()
+        .into_list()
 }
 
 /// The field's missing-field keys — `default` (bare, or `= "fn"` re-rooted

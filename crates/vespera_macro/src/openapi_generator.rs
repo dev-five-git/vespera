@@ -1,5 +1,5 @@
 //! `OpenAPI` document generator
-
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vespera_core::{
@@ -393,7 +393,7 @@ fn build_tags(
             description,
             external_docs: None,
         })
-        .collect();
+        .into_list();
     (!tags.is_empty()).then_some(tags)
 }
 

@@ -37,6 +37,7 @@
 //! `value_type = T` swaps the documented schema for `T`'s (see
 //! [`SchemaConstraints::value_type`] and `super::wire_override`).
 
+use crate::tree_walk::nested_meta;
 use std::cmp::Ordering;
 
 use syn::{Attribute, Expr, ExprLit, Lit};
@@ -233,7 +234,7 @@ pub fn try_extract_schema_constraints(attrs: &[Attribute]) -> syn::Result<Schema
         if !attr.path().is_ident("schema") {
             continue;
         }
-        attr.parse_nested_meta(|meta| {
+        nested_meta(attr, &mut |meta| {
             // ── string / array length ────────────────────────────────
             if meta.path.is_ident("min_length") {
                 out.min_length = Some(parse_usize(&meta)?);

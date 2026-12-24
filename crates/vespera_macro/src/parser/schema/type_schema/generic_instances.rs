@@ -38,6 +38,7 @@
 //! ([`take_materialized`] / [`merge_materialized`]), and the document
 //! generator drains them into `components.schemas` at the end.
 
+use crate::gather::Gather as _;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -408,7 +409,7 @@ pub fn undone_unless_some<R>(attempt: impl FnOnce() -> Option<R>) -> Option<R> {
     }
     let cyclic = CYCLIC.with_borrow(Clone::clone);
     let materialized: BTreeSet<String> =
-        MATERIALIZED.with_borrow(|components| components.keys().cloned().collect());
+        MATERIALIZED.with_borrow(|components| components.keys().cloned().into_set());
     let built = attempt();
     if built.is_none() {
         CYCLIC.set(cyclic);
@@ -578,7 +579,7 @@ pub fn argument_identifiers(types: &[&Type], consts: &[(String, syn::Expr)]) -> 
         .iter()
         .flat_map(|ty| identifiers_of(*ty))
         .chain(consts.iter().flat_map(|(_, expr)| identifiers_of(expr)))
-        .collect()
+        .into_set()
 }
 
 /// Every identifier `item` (a type or a const expression) spells.

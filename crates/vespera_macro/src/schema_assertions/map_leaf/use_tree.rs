@@ -3,6 +3,7 @@
 //! which `use` path a serde_json / `--extern` alias names. Pure functions over
 //! the collected path segments; the collector itself lives in `map_leaf`.
 
+use crate::gather::Gather as _;
 use syn::Token;
 use syn::punctuated::Punctuated;
 
@@ -114,7 +115,7 @@ pub(super) fn alias_target(path: &[String], name: &str) -> Option<String> {
             .iter()
             .map(String::as_str)
             .chain(std::iter::once(name))
-            .collect();
+            .into_list();
         Some(segments.join("::"))
     } else {
         None

@@ -4,6 +4,7 @@
 //! follows them), `#[garde(..)]`, `#[deprecated]`, `#[cfg(..)]` and the
 //! carriable part of `#[cfg_attr(..)]`.
 
+use crate::tree_walk::nested_meta;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::punctuated::Punctuated;
@@ -254,7 +255,7 @@ pub(super) struct SchemaItem {
 /// The items of a `#[schema(..)]` attribute (`None` when it does not parse).
 pub(super) fn schema_items(attr: &syn::Attribute) -> Option<Vec<SchemaItem>> {
     let mut items = Vec::new();
-    attr.parse_nested_meta(|meta| {
+    nested_meta(attr, &mut |meta| {
         let path = &meta.path;
         let key = path
             .get_ident()

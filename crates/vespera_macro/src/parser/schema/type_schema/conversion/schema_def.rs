@@ -1,6 +1,7 @@
 //! A known schema's parsed definition, and the generic substitution applied
 //! to it before a concrete instantiation (`Page<User>`) is inlined.
 
+use crate::gather::Gather as _;
 use std::collections::BTreeSet;
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -269,7 +270,7 @@ impl SchemaDef {
                 .variants
                 .iter()
                 .flat_map(|variant| variant.fields.iter().map(|field| &field.ty))
-                .collect(),
+                .into_list(),
         }
     }
 

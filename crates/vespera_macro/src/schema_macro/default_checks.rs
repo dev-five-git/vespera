@@ -8,6 +8,7 @@
 //! `Default` there. Without a check the error lands in serde's derive; the check
 //! is spanned on the field's own type instead (R58-SM3-L1).
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::punctuated::Punctuated;
@@ -46,7 +47,7 @@ fn serde_items(attrs: &[syn::Attribute]) -> Vec<(Option<Predicate>, syn::Meta)> 
             )
         })
         .flatten();
-    plain.chain(gated).collect()
+    plain.chain(gated).into_list()
 }
 
 /// Whether one serde item fills the field with `Default::default()` (the

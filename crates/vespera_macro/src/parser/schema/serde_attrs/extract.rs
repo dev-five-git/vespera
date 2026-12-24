@@ -1,4 +1,5 @@
 use crate::schema_macro::cfg_eval::{Predicate, statically_false};
+use crate::tree_walk::nested_meta;
 use syn::ext::IdentExt;
 
 use super::fallback::{
@@ -114,7 +115,7 @@ pub fn extract_serde_rename_all(attrs: &[syn::Attribute]) -> Option<String> {
 /// other `key = value` entries are skipped instead of aborting the walk.
 fn string_attr_value(attrs: &[syn::Attribute], attr: &str, key: &str) -> Option<String> {
     let mut found = None;
-    walk_attr_keys(attrs, attr, |meta| {
+    walk_attr_keys(attrs, attr, &mut |meta| {
         if !meta.path.is_ident(key) {
             return Ok(false);
         }
@@ -309,7 +310,7 @@ pub fn extract_serde_skip_flags(attrs: &[syn::Attribute]) -> SerdeSkipFlags {
         let mut local = SerdeSkipFlags::default();
         #[cfg(test)]
         LIST_WALKS.set(LIST_WALKS.get() + 1);
-        let parsed = attr.parse_nested_meta(|meta| {
+        let parsed = nested_meta(attr, &mut |meta| {
             if let Some(ident) = meta.path.segments.last().map(|seg| &seg.ident) {
                 if ident == "skip" {
                     local.skip = true;
@@ -356,9 +357,9 @@ pub fn extract_serde_skip_flags(attrs: &[syn::Attribute]) -> SerdeSkipFlags {
 /// Returns `false` when any `#[serde(...)]` list failed to parse.
 pub(super) fn walk_serde_keys(
     attrs: &[syn::Attribute],
-    on_key: impl FnMut(&syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool>,
+    mut on_key: impl FnMut(&syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool>,
 ) -> bool {
-    walk_attr_keys(attrs, "serde", on_key)
+    walk_attr_keys(attrs, "serde", &mut on_key)
 }
 
 #[cfg(test)]
@@ -372,13 +373,13 @@ thread_local! {
 pub(super) fn walk_attr_keys(
     attrs: &[syn::Attribute],
     name: &str,
-    mut on_key: impl FnMut(&syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool>,
+    on_key: &mut dyn FnMut(&syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool>,
 ) -> bool {
     let mut all_parsed = true;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident(name)) {
         #[cfg(test)]
         LIST_WALKS.set(LIST_WALKS.get() + 1);
-        let parsed = attr.parse_nested_meta(|meta| {
+        let parsed = nested_meta(attr, &mut |meta| {
             if !on_key(&meta)? {
                 skip_payload(&meta)?;
             }

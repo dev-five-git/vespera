@@ -40,7 +40,8 @@
 //! schema_type!(BadSchema from Model, pick = ["nonexistent"]);
 //! ```
 
-use std::collections::{BTreeSet, HashSet};
+use crate::gather::Gather as _;
+use std::collections::HashSet;
 
 use super::field_selection::{Refusal, resolve_name};
 use super::input::ParamSpans;
@@ -101,7 +102,7 @@ fn sorted_source_fields(source_field_names: &HashSet<String>) -> Vec<&str> {
     source_field_names
         .iter()
         .map(String::as_str)
-        .collect::<BTreeSet<_>>()
+        .into_set()
         .into_iter()
         .collect()
 }

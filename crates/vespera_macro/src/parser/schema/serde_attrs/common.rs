@@ -219,7 +219,7 @@ pub fn extract_transparent(attrs: &[syn::Attribute]) -> bool {
 #[allow(clippy::option_option)]
 pub fn extract_schema_default(attrs: &[syn::Attribute]) -> Option<Option<String>> {
     let mut found: Option<Option<String>> = None;
-    walk_attr_keys(attrs, "schema", |meta| {
+    walk_attr_keys(attrs, "schema", &mut |meta| {
         if meta.path.is_ident("value_type") {
             meta.value()?.parse::<syn::Type>()?;
             return Ok(true);
@@ -252,7 +252,7 @@ pub fn extract_schema_default(attrs: &[syn::Attribute]) -> Option<Option<String>
 pub fn extract_schema_ref_override(attrs: &[syn::Attribute]) -> Option<(String, bool)> {
     let mut ref_name = None;
     let mut nullable = false;
-    walk_attr_keys(attrs, "schema", |meta| {
+    walk_attr_keys(attrs, "schema", &mut |meta| {
         if meta.path.is_ident("value_type") {
             meta.value()?.parse::<syn::Type>()?;
             return Ok(true);

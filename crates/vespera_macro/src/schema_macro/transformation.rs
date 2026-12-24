@@ -27,6 +27,7 @@
 //! let (partial_all, partial_set) = build_partial_config(&partial_mode);
 //! ```
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 
 use proc_macro2::TokenStream;
@@ -417,7 +418,7 @@ pub(super) fn glob_supplied(segments: &[String], module_path: &[String]) -> Opti
     }
     let scope = module_scope(module_path)?;
     let glob = external_glob(&scope)?;
-    (!several_external_globs(&scope)).then(|| glob.iter().chain(segments).cloned().collect())
+    (!several_external_globs(&scope)).then(|| glob.iter().chain(segments).cloned().into_list())
 }
 
 /// `path` resolved in `module_path` (`None` when it has a leading `::` or
@@ -887,7 +888,7 @@ fn serde_items(attrs: &[syn::Attribute], conditional: bool) -> Vec<syn::Meta> {
         .into_iter()
         .filter(|(predicate, _)| conditional && !statically_false(predicate))
         .flat_map(|(_, meta)| serde_list(&meta));
-    plain.chain(conditional_items).collect()
+    plain.chain(conditional_items).into_list()
 }
 
 /// The first serde function path of a field's `attrs` (`default = "f"`,

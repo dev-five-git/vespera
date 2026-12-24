@@ -1,3 +1,4 @@
+use crate::tree_walk::nested_meta;
 use syn::ext::IdentExt;
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
@@ -108,7 +109,7 @@ pub fn derives_serde_repr(attrs: &[syn::Attribute], side: SerdeSide) -> bool {
         .filter(|attr| attr.path().is_ident("derive"))
         .any(|attr| {
             let mut found = false;
-            let _ = attr.parse_nested_meta(|meta| {
+            let _ = nested_meta(attr, &mut |meta| {
                 found |= meta
                     .path
                     .segments

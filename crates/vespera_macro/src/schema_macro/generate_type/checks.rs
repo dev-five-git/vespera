@@ -2,6 +2,7 @@
 //! `partial` / `pick` / `relation_adapters` entry naming a field the type
 //! does not emit (or cannot apply to) is an error, not a silent no-op.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 
 use syn::punctuated::Punctuated;
@@ -77,7 +78,7 @@ pub(super) fn check_emitted(
                 .ok()
                 .map(|rust| (written.as_str(), rust))
         })
-        .collect();
+        .into_list();
     picked.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     let picked: Vec<(&str, &str)> = picked
         .iter()
@@ -91,7 +92,7 @@ pub(super) fn check_emitted(
                 .iter()
                 .flatten()
                 .map(|(from, _)| (from.as_str(), from.as_str()))
-                .collect::<Vec<_>>(),
+                .into_list(),
         ),
         (
             "partial",
@@ -99,7 +100,7 @@ pub(super) fn check_emitted(
                 .into_iter()
                 .flatten()
                 .map(|field| (field.as_str(), field.as_str()))
-                .collect(),
+                .into_list(),
         ),
         ("pick", picked),
     ] {

@@ -3,6 +3,7 @@
 //! This module handles the substitution of generic type parameters with concrete types
 //! when generating schemas for generic structs like `Wrapper<T>`.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::cell::RefCell;
 
@@ -135,7 +136,7 @@ pub fn parameter_bounds(generics: &syn::Generics) -> Vec<Vec<syn::Path>> {
                     }
                     _ => None,
                 })
-                .collect()
+                .into_list()
         })
         .collect()
 }

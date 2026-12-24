@@ -1,3 +1,4 @@
+use crate::gather::{Gather as _, entry};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -40,7 +41,7 @@ fn known_keys(variants: &[WireVariant<'_>], rename_all: Option<&str>) -> Vec<ser
         .filter(|variant| !variant.is_other())
         .flat_map(|variant| variant.wire_names(rename_all))
         .map(serde_json::Value::String)
-        .collect()
+        .into_list()
 }
 
 /// Every variant of a tagged enum paired with its tag-value schema
@@ -110,7 +111,7 @@ pub(super) fn parse_externally_tagged_enum(
             let branch = |key: String, data: SchemaRef| {
                 SchemaRef::Inline(Box::new(Schema {
                     description: variant_description.clone(),
-                    properties: Some(BTreeMap::from([(key.clone(), data)])),
+                    properties: Some(entry(key.clone(), data)),
                     required: Some(vec![key]),
                     max_properties: Some(1),
                     ..Schema::object()
@@ -137,10 +138,10 @@ pub(super) fn parse_externally_tagged_enum(
                 one_of_schemas.extend(keys.into_iter().map(|key| {
                     SchemaRef::Inline(Box::new(Schema {
                         description: variant_description.clone(),
-                        properties: Some(BTreeMap::from([(
+                        properties: Some(entry(
                             key.clone(),
                             SchemaRef::Inline(Box::new(Schema::new(SchemaType::Null))),
-                        )])),
+                        )),
                         required: Some(vec![key]),
                         max_properties: Some(1),
                         ..Schema::object()
@@ -330,7 +331,7 @@ impl Tag<'_> {
     fn object(&self, description: Option<String>) -> Schema {
         Schema {
             description,
-            properties: Some(BTreeMap::from([(self.key.to_owned(), self.value.clone())])),
+            properties: Some(entry(self.key.to_owned(), self.value.clone())),
             required: Some(vec![self.key.to_owned()]),
             ..Schema::object()
         }

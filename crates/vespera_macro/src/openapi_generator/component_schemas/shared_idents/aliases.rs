@@ -13,6 +13,7 @@
 //! (`collector::alias_names`). The name of a type the parser knows (`Uuid`, `Result`)
 //! stays that type.
 
+use crate::gather::Gather as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -194,7 +195,7 @@ impl Aliases {
                     && modules.insert(module)
                 {
                     let defaults = alias.parameters.into_iter().filter_map(|(_, text)| text);
-                    let written: Vec<String> = defaults.chain([alias.target]).collect();
+                    let written: Vec<String> = defaults.chain([alias.target]).into_list();
                     texts.extend(written.iter().cloned());
                     aliases.declared.push(Declared {
                         file: file.to_path_buf(),
@@ -213,7 +214,7 @@ impl Aliases {
     /// The files of the aliases.
     pub(super) fn files(&self) -> BTreeSet<&Path> {
         let declared = self.declared.iter();
-        declared.map(|alias| alias.file.as_path()).collect()
+        declared.map(|alias| alias.file.as_path()).into_set()
     }
 }
 
@@ -240,7 +241,7 @@ fn named<'a>(
         let imports = scope.imports().iter();
         let known: BTreeSet<&str> = imports
             .filter_map(|import| names.get(import.name.as_str()).copied())
-            .collect();
+            .into_set();
         known.into_iter().collect()
     };
     let files: HashMap<&Path, Vec<&str>> = scopes

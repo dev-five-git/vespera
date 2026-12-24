@@ -1,3 +1,4 @@
+use crate::tree_walk::nested_meta;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use syn::meta::ParseNestedMeta;
@@ -75,7 +76,7 @@ pub(super) fn parse_form_data(attrs: &[syn::Attribute]) -> syn::Result<FormDataA
         .iter()
         .filter(|attr| attr.path().is_ident("form_data"))
     {
-        attr.parse_nested_meta(|meta| {
+        nested_meta(attr, &mut |meta| {
             if meta.path.is_ident("field_name") {
                 let expr = value_expr(&meta)?;
                 // A non-string name (`field_name = upload_name`) would read the
@@ -167,7 +168,7 @@ pub(super) fn extract_strict(attrs: &[syn::Attribute]) -> syn::Result<bool> {
         .iter()
         .filter(|attr| attr.path().is_ident("try_from_multipart"))
     {
-        attr.parse_nested_meta(|meta| {
+        nested_meta(attr, &mut |meta| {
             if meta.path.is_ident("strict") {
                 let value = flag_value(&meta)?;
                 strict = strict.or(Some(value));

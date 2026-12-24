@@ -69,6 +69,7 @@
 //! receive a copy ([`snapshot`] / [`install`]), and request bodies are built
 //! inside [`with_request_view`].
 
+use crate::gather::Gather as _;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -238,7 +239,7 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
     let mut differs: BTreeSet<&str> = types()
         .filter(|(_, facts)| directly_differs(facts, &flat))
         .map(|(name, _)| name)
-        .collect();
+        .into_set();
     let referenced: Vec<(&str, BTreeSet<String>)> = types()
         .map(|(name, facts)| (name, referenced_idents(facts, taken)))
         .collect();
@@ -284,7 +285,7 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
             }
         }
     }
-    let registered = component_of.keys().map(|key| (*key).to_string()).collect();
+    let registered = component_of.keys().map(|key| (*key).to_string()).into_set();
     Arc::new(InputMap {
         names,
         owners,

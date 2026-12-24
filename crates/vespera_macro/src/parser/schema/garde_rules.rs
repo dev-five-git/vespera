@@ -40,6 +40,7 @@
 //! Unparseable `#[garde]` attributes are ignored — garde's own derive reports
 //! them.
 
+use crate::tree_walk::nested_meta;
 use syn::ext::IdentExt;
 use syn::{Attribute, Expr, ExprLit, ExprUnary, Lit, Type, meta::ParseNestedMeta};
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
@@ -120,10 +121,7 @@ pub fn extract_garde_rules(attrs: &[Attribute]) -> GardeRules {
     let mut rules = GardeRules::default();
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("garde")) {
         let before = rules.clone();
-        if attr
-            .parse_nested_meta(|meta| parse_rule(&mut rules, &meta))
-            .is_err()
-        {
+        if nested_meta(attr, &mut |meta| parse_rule(&mut rules, &meta)).is_err() {
             rules = before;
         }
     }

@@ -42,6 +42,7 @@
 //! input `file_cache` cannot express as plain data at all (a group) still
 //! leaves the hash unrecorded.
 
+use crate::gather::Gather as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -137,7 +138,7 @@ impl Record {
                     .iter()
                     .map(|(path, canonical)| PlainDep::Canonical(path.clone(), canonical.clone())),
             )
-            .collect();
+            .into_list();
         if !file_cache::plain_still_valid(&others) {
             return Inputs::Changed;
         }

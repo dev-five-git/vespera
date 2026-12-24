@@ -14,6 +14,7 @@
 //! JSON name shared by fields with different Rust identifiers is ambiguous
 //! (refused).
 
+use crate::gather::Gather as _;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
@@ -83,7 +84,7 @@ pub fn source_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
 /// whose predicate is statically active. An undecided predicate keeps the
 /// field, as a plain `#[cfg]` one does (R44-SM1-L2).
 fn serialized_field(attrs: &[syn::Attribute]) -> bool {
-    let active: Vec<syn::Attribute> = attrs.iter().flat_map(active_serde_attrs).collect();
+    let active: Vec<syn::Attribute> = attrs.iter().flat_map(active_serde_attrs).into_list();
     let flags = extract_serde_skip_flags(&active);
     !(flags.skip || flags.skip_serializing)
 }
@@ -101,7 +102,7 @@ fn statically_active_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
                 vec![attr.clone()]
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// The `serde(..)` attribute `attr` is, or the ones a statically active
@@ -136,7 +137,7 @@ fn active_serde_items(predicate: &Predicate, items: &[syn::Meta]) -> Vec<syn::At
             }
             None => serde_item_attr(item).into_iter().collect(),
         })
-        .collect()
+        .into_list()
 }
 
 /// The predicate and items of a nested `cfg_attr(..)` item, if `item` is one.
@@ -214,7 +215,7 @@ pub fn resolve_name(struct_item: &syn::ItemStruct, name: &str) -> Result<String,
     let owners: BTreeSet<String> = select(&serialized, name)
         .into_iter()
         .map(|field| field.rust.clone())
-        .collect();
+        .into_set();
     match owners.len() {
         1 => Ok(owners.into_iter().next().unwrap_or_default()),
         0 => Err(Refusal::Missing {

@@ -30,6 +30,7 @@
 //! of them) and the use is refused ([`SharedIdents::refusal`]): the document
 //! never shows one of them picked by its name.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -163,7 +164,7 @@ fn declaring_module(meta: &StructMetadata) -> Option<Vec<String>> {
     Some(
         std::iter::once("crate".to_string())
             .chain(modules)
-            .collect(),
+            .into_list(),
     )
 }
 
@@ -250,7 +251,7 @@ impl SharedIdents {
                 && declarations.iter().all(|meta| meta.name != ident)
                 && declarations.iter().any(|meta| has_position(meta))
             {
-                let names: BTreeSet<&str> = declarations.iter().map(|m| m.name.as_str()).collect();
+                let names: BTreeSet<&str> = declarations.iter().map(|m| m.name.as_str()).into_set();
                 let names = names.into_iter().map(str::to_string).collect();
                 shared.ambiguous.insert(ident.to_string(), names);
             }
@@ -281,34 +282,43 @@ impl SharedIdents {
         route_files: impl IntoIterator<Item = &'a Path>,
         routes: &'a [StoredRouteInfo],
     ) -> Self {
-        let structs: Vec<&StructMetadata> = structs.into_iter().collect();
+        let structs = structs.into_iter().into_list();
+        Self::of_files(&structs, route_files.into_iter().into_set(), routes)
+    }
+
+    /// [`Self::of_crate`] of the collected `structs` and `scanned` route files:
+    /// compiled once, not once for each kind of iterator.
+    fn of_files<'a>(
+        structs: &[&'a StructMetadata],
+        scanned: BTreeSet<&'a Path>,
+        routes: &'a [StoredRouteInfo],
+    ) -> Self {
         // One spelling of each route file: a stored route's is the compiler's, as
         // a type's is (`src/routes/a.rs`), a scanned file is absolute.
         let stored = routes.iter().filter_map(|route| route.file_path.as_deref());
-        let stored: BTreeSet<&Path> = stored.map(Path::new).collect();
-        let scanned: BTreeSet<&Path> = route_files.into_iter().collect();
+        let stored: BTreeSet<&Path> = stored.map(Path::new).into_set();
         let cwd = crate::schema_macro::file_cache::current_dir();
         let key = |file: &Path| crate::collector::route_file_key(file, &cwd);
         let keys: HashSet<String> = stored.iter().map(|file| key(file)).collect();
         let unstored = scanned
             .into_iter()
             .filter(|file| !keys.contains(&key(file)));
-        let route_files: BTreeSet<&Path> = stored.iter().copied().chain(unstored).collect();
+        let route_files: BTreeSet<&Path> = stored.iter().copied().chain(unstored).into_set();
         let declaring: BTreeSet<&str> = structs
             .iter()
             .filter_map(|meta| source_file(meta))
-            .collect();
+            .into_set();
         let files = declaring
             .into_iter()
             .map(Path::new)
             .chain(route_files.iter().copied());
-        let files: BTreeSet<&Path> = files.collect();
+        let files: BTreeSet<&Path> = files.into_set();
         let scopes = files.into_iter().filter_map(homonyms::Scope::of);
         let mut scopes: Vec<homonyms::Scope<'_>> = scopes.collect();
 
-        let (shared, names) = Self::among(&structs);
+        let (shared, names) = Self::among(structs);
         let written = homonyms::Written::of(&scopes, &route_files, routes);
-        let aliases = aliases::Aliases::of(&structs, &names, &scopes, &written);
+        let aliases = aliases::Aliases::of(structs, &names, &scopes, &written);
         // The type an alias stands for is written with the names of its own file.
         scopes.extend(aliases.files().into_iter().filter_map(homonyms::Scope::of));
         let mut renamed = Vec::new();
@@ -320,8 +330,8 @@ impl SharedIdents {
                 renamed.push((source.clone(), import.name.clone()));
             }
         }
-        let mut shared = shared.with_renames(&structs, renamed);
-        for (name, documented) in homonyms::homonyms(&structs, names, &scopes, &written, &aliases) {
+        let mut shared = shared.with_renames(structs, renamed);
+        for (name, documented) in homonyms::homonyms(structs, names, &scopes, &written, &aliases) {
             shared.idents.insert(name.to_string());
             shared.paths.extend(registered(documented));
         }
@@ -492,7 +502,7 @@ impl SharedIdents {
         if known && (is_known_crate(root) || !documented(name)) {
             return (ident != name || documented(name)).then_some(path);
         }
-        documented(ident).then(|| std::iter::once(String::new()).chain(path).collect())
+        documented(ident).then(|| std::iter::once(String::new()).chain(path).into_list())
     }
 
     /// Whether every use of every ident means what the lookup by name finds
@@ -682,7 +692,7 @@ pub fn resolutions_in(shared: &SharedIdents, modules: &[(&Path, Vec<String>)]) -
         .idents
         .iter()
         .chain(shared.ambiguous.keys())
-        .collect();
+        .into_set();
     let resolution = |module: &[String], ident: &String| {
         let target = match shared.meaning(std::slice::from_ref(ident), module) {
             Meaning::Declaration(path) => path.join("::"),

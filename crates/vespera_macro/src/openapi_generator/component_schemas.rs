@@ -1,5 +1,6 @@
 //! Component schema lookup, file-cache indexing, and schema parsing.
 
+use crate::gather::Gather as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -111,7 +112,7 @@ pub(super) fn input_names(
                 .filter(|name| name.contains("Input")),
         )
         .map(ToString::to_string)
-        .collect();
+        .into_set();
     request_view::compute_input_names(&sources, &taken)
 }
 
@@ -134,7 +135,7 @@ pub(super) fn without_identical_inputs(
             json::same(component, input)
         })
         .map(|(_, input)| input)
-        .collect();
+        .into_set();
     if identical.is_empty() {
         return None;
     }
@@ -180,7 +181,7 @@ pub(super) fn generated_request_views(
         .keys()
         .filter(|name| name.ends_with(".Input"))
         .cloned();
-    input_names.values().cloned().chain(materialized).collect()
+    input_names.values().cloned().chain(materialized).into_set()
 }
 
 /// Give a request-only type its own name back: when a request body reaches
@@ -213,7 +214,7 @@ pub(super) fn collapse_request_only_inputs(
             schemas.contains_key(component.as_str()) && schemas.contains_key(input.as_str())
         })
         .map(|(component, input)| (input.as_str(), component.as_str()))
-        .collect();
+        .into_map();
     inputs.extend(
         generated
             .iter()
@@ -224,7 +225,7 @@ pub(super) fn collapse_request_only_inputs(
     }
     let refs = path_refs(paths);
     let request = reach(schemas, refs.request);
-    let views: BTreeSet<&str> = inputs.values().copied().collect();
+    let views: BTreeSet<&str> = inputs.values().copied().into_set();
     let mut roots = refs.other;
     roots.extend(
         schemas
@@ -240,7 +241,7 @@ pub(super) fn collapse_request_only_inputs(
         .into_iter()
         .filter(|(_, component)| !response.contains(*component))
         .map(|(input, component)| (input.to_string(), component.to_string()))
-        .collect();
+        .into_map();
     if renames.is_empty() {
         return;
     }
@@ -361,7 +362,7 @@ pub(super) fn build_file_cache(metadata: &CollectedMetadata) -> HashMap<String, 
         .routes
         .iter()
         .map(|r| r.file_path.as_str())
-        .collect();
+        .into_set();
     let mut cache = HashMap::with_capacity(unique_paths.len());
     for path in unique_paths {
         if let Some(ast) = crate::schema_macro::file_cache::get_parsed_file(Path::new(path)) {

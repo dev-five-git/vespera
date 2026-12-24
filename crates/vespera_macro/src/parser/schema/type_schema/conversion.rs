@@ -3,6 +3,7 @@
 //! This module handles the conversion of Rust types (as parsed by syn)
 //! into OpenAPI-compatible JSON Schema references and inline schemas.
 
+use crate::gather::entry;
 use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
@@ -368,14 +369,14 @@ fn parse_type_impl(
                         if let (Some(ok_ty), Some(err_ty)) = (types.next(), types.next()) {
                             let branch = |key: &str, ty: &Type| {
                                 SchemaRef::Inline(Box::new(Schema {
-                                    properties: Some(std::collections::BTreeMap::from([(
+                                    properties: Some(entry(
                                         key.to_string(),
                                         parse_type_to_schema_ref(
                                             ty,
                                             known_schemas,
                                             struct_definitions,
                                         ),
-                                    )])),
+                                    )),
                                     required: Some(vec![key.to_string()]),
                                     // serde rejects an entry after the variant.
                                     max_properties: Some(1),

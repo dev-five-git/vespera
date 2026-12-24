@@ -16,6 +16,7 @@
 //! so a shared absolute target directory cannot route a tempdir crate's
 //! sidecars into the real `<target>/vespera`.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::env::VarError;
 use std::ffi::OsString;
@@ -181,7 +182,7 @@ fn expand_argfiles(args: impl Iterator<Item = String>) -> Vec<String> {
                 |content| content.lines().map(str::to_owned).collect(),
             )
     })
-    .collect()
+    .into_list()
 }
 
 /// Per-thread environment overrides for unit tests.

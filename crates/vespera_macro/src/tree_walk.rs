@@ -8,8 +8,18 @@
 //! and what a reader does at a node is one method behind a `dyn`. NEVER implement `Visit` or
 //! `VisitMut` anywhere else; a kind of node nobody asked for so far is one more variant.
 
+use syn::meta::ParseNestedMeta;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
+
+/// `attr.parse_nested_meta(read)`, compiled once: the parser around `read` is
+/// five functions that would be compiled again for every closure.
+pub fn nested_meta(
+    attr: &syn::Attribute,
+    read: &mut dyn FnMut(ParseNestedMeta<'_>) -> syn::Result<()>,
+) -> syn::Result<()> {
+    attr.parse_nested_meta(read)
+}
 
 /// A place of a tree a [`Reader`] is shown.
 ///

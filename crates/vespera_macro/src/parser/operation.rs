@@ -1,3 +1,4 @@
+use crate::gather::entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use syn::{FnArg, PatType, Type, ext::IdentExt};
@@ -240,15 +241,13 @@ pub fn build_operation_from_function(
                     description: response_description_for_status(status_code),
                     headers: None,
                     content: media.map(|(content_type, schema)| {
-                        BTreeMap::from([(
-                            content_type.clone(),
-                            MediaType {
-                                schema: schema.clone(),
-                                example: None,
-                                examples: None,
-                                encoding: None,
-                            },
-                        )])
+                        let media = MediaType {
+                            schema: schema.clone(),
+                            example: None,
+                            examples: None,
+                            encoding: None,
+                        };
+                        entry(content_type.clone(), media)
                     }),
                     ..Default::default()
                 });

@@ -15,6 +15,7 @@
 //! Both macros read the same struct and must agree on which rule has a
 //! function and on its name, so both go through [`walk_field`].
 
+use crate::gather::Gather as _;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -640,7 +641,7 @@ pub fn rule_fns(attrs: &[syn::Attribute], fields: &syn::Fields) -> Vec<RuleFn> {
     let fields = fields
         .iter()
         .filter_map(|field| walk_field(field, &bound, &|_| true, false));
-    fields.flat_map(|(taken, _)| taken).collect()
+    fields.flat_map(|(taken, _)| taken).into_list()
 }
 
 /// What [`mark_rule_fns`] writes into one field: the rule list of each of
