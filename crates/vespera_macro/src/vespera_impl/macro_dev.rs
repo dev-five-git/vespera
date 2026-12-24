@@ -1,12 +1,11 @@
 //! Which macro a build record was written by, beside its version.
 //!
 //! `CARGO_PKG_VERSION` changes once a release. A macro built from sources that
-//! can change (this repository, a `path` or a git dependency on it) is told by
-//! those sources as well: its own and those of `vespera_core`, whose types it
+//! can change (this repository, a `path` dependency on it) is told by those
+//! sources as well: its own and those of `vespera_core`, whose types it
 //! serializes, found through the macro crate's compile-time
-//! `CARGO_MANIFEST_DIR`. A *packaged* macro (crates.io, vendored: it carries
-//! the `Cargo.toml.orig` that `cargo package` adds) is immutable per version:
-//! one `stat`, and both values are `0`.
+//! `CARGO_MANIFEST_DIR`. One whose sources cargo takes for immutable costs a
+//! `stat` or two ([`immutable`]).
 //!
 //! - [`fingerprint`] is made of the metadata of the sources. Every record's key
 //!   holds it, so every expansion asks for it.
@@ -88,47 +87,76 @@ fn collect(dir: &Path, prefix: &str, links: &mut Vec<PathBuf>, sources: &mut Vec
     }
 }
 
-/// The sources of the macro crate at `macro_dir`; none for a packaged one.
-fn sources_of(macro_dir: &Path) -> Vec<Source> {
-    let mut sources = Vec::new();
-    if !macro_dir.join("Cargo.toml.orig").exists() {
-        let links = &mut Vec::new();
-        collect(&macro_dir.join("src"), "macro/", links, &mut sources);
-        let core = macro_dir.join("..").join("vespera_core").join("src");
-        collect(&core, "core/", links, &mut sources);
+/// What tells the macro at `macro_dir` when cargo never compiles it again,
+/// whatever happens to its files: nothing (`0`) for a packaged one (crates.io,
+/// vendored: it carries the `Cargo.toml.orig` that `cargo package` adds), which
+/// its version tells; the directory for a git dependency, which names the
+/// revision. Cargo marks a checkout of its own with `.cargo-ok`.
+///
+/// Either may be copied, marks and all, to be edited as a `path` dependency.
+/// Below the workspace such a copy shows by `file`, the name the compiler knows
+/// a source of the macro by: cargo makes it relative for those alone.
+fn immutable(macro_dir: &Path, file: &Path) -> Option<u64> {
+    if file.is_relative() {
+        return None;
     }
-    sources
+    if macro_dir.join("Cargo.toml.orig").exists() {
+        return Some(0);
+    }
+    let checkout = macro_dir.join("..").join("..").join(".cargo-ok").exists();
+    checkout.then(|| hash_bytes(HASH_SEED, macro_dir.as_os_str().as_encoded_bytes()))
+}
+
+/// The sources that tell the macro at `macro_dir` and the digest of their
+/// metadata. None when nothing has to be read to tell it: the second value is
+/// then all there is. For `file` see [`immutable`].
+fn identity(macro_dir: &Path, file: &Path) -> (Vec<Source>, u64) {
+    let mut sources = Vec::new();
+    if let Some(value) = immutable(macro_dir, file) {
+        return (sources, value);
+    }
+    let links = &mut Vec::new();
+    collect(&macro_dir.join("src"), "macro/", links, &mut sources);
+    let core = macro_dir.join("..").join("vespera_core").join("src");
+    collect(&core, "core/", links, &mut sources);
+    let fingerprint = digest(&sources, |source| source.fingerprint);
+    (sources, fingerprint)
 }
 
 /// One value for `sources`, each with what `value` says of it: a sum, whatever
-/// their order. `0` for none, and for none only.
+/// their order.
 fn digest(sources: &[Source], value: impl Fn(&Source) -> u64) -> u64 {
     let one = |source: &Source| {
         let name = hash_bytes(HASH_SEED, source.name.as_bytes());
         hash_word(name, value(source))
     };
-    let sum = sources
+    sources
         .iter()
-        .fold(0, |sum: u64, source| sum.wrapping_add(one(source)));
-    sum.max(u64::from(!sources.is_empty()))
+        .fold(0, |sum: u64, source| sum.wrapping_add(one(source)))
 }
 
-/// The digest of the sources' bytes. An unreadable file counts as `0`.
-fn content_of(sources: &[Source]) -> u64 {
-    digest(sources, |source| {
-        crate::trust::file_content_hash(&source.path).unwrap_or_default()
+/// The content hash that goes with an [`identity`]: the digest of the sources'
+/// bytes, an unreadable file as `0`, or the value there is when none is read.
+///
+/// All of them are megabytes, so it is recorded in `record` under the
+/// fingerprint it was taken for ([`recorded`]): of all rustc processes that find
+/// these sources, one reads them.
+fn content_of((sources, fingerprint): &(Vec<Source>, u64), record: Option<&Path>) -> u64 {
+    if sources.is_empty() {
+        return *fingerprint;
+    }
+    recorded(record, *fingerprint, || {
+        digest(sources, |source| {
+            crate::trust::file_content_hash(&source.path).unwrap_or_default()
+        })
     })
 }
 
-/// The sources of the running macro and the digest of their metadata, taken
-/// once per process: an edit does not change the library that is loaded.
+/// The [`identity`] of the running macro, taken once per process: an edit does
+/// not change the library that is loaded.
 fn running() -> &'static (Vec<Source>, u64) {
     static RUNNING: OnceLock<(Vec<Source>, u64)> = OnceLock::new();
-    RUNNING.get_or_init(|| {
-        let sources = sources_of(Path::new(env!("CARGO_MANIFEST_DIR")));
-        let fingerprint = digest(&sources, |source| source.fingerprint);
-        (sources, fingerprint)
-    })
+    RUNNING.get_or_init(|| identity(Path::new(env!("CARGO_MANIFEST_DIR")), Path::new(file!())))
 }
 
 /// The metadata fingerprint of the running macro's sources (see the module
@@ -138,30 +166,22 @@ pub(super) fn fingerprint() -> u64 {
 }
 
 /// The content hash of the running macro's sources (see the module docs), asked
-/// for when a header is written or its fingerprint differs.
-///
-/// It reads every source file (megabytes), so it is recorded beside the build
-/// caches under the fingerprint it was taken for ([`recorded`]): of all rustc
-/// processes that find these sources, one reads them.
+/// for when a header is written or its fingerprint differs. Its record is beside
+/// the build caches.
 pub(super) fn content_hash() -> u64 {
     static MEMO: OnceLock<u64> = OnceLock::new();
     *MEMO.get_or_init(|| {
-        let (sources, fingerprint) = running();
         let record = super::cache::merge_spec_dir().map(|dir| dir.join("macro-dev.hash"));
-        recorded(record.as_deref(), *fingerprint, || content_of(sources))
+        content_of(running(), record.as_deref())
     })
 }
 
 /// The content hash `compute` gives for the sources whose fingerprint is
 /// `fingerprint`: the one `record` (`<fingerprint> <hash>`, hex) holds for that
-/// fingerprint, else computed and recorded there (best-effort). A packaged
-/// macro (`fingerprint` 0) has neither. The record says nothing the
-/// fingerprint does not already vouch for: a header of the same fingerprint is
-/// fresh without its content being asked.
+/// fingerprint, else computed and recorded there (best-effort). The record says
+/// nothing the fingerprint does not already vouch for: a header of the same
+/// fingerprint is fresh without its content being asked.
 fn recorded(record: Option<&Path>, fingerprint: u64, compute: impl FnOnce() -> u64) -> u64 {
-    if fingerprint == 0 {
-        return compute();
-    }
     let parse = |text: &str| {
         let (recorded, hash) = text.trim().split_once(' ')?;
         (u64::from_str_radix(recorded, 16).ok()? == fingerprint)
@@ -191,13 +211,16 @@ mod tests {
     use super::*;
     use crate::trust::test_support::backdate;
 
+    /// The macro crate at `macro_dir` as cargo compiles it for another
+    /// workspace: its files have absolute names.
+    fn dependency(macro_dir: &Path) -> (Vec<Source>, u64) {
+        identity(macro_dir, &macro_dir.join("src").join("lib.rs"))
+    }
+
     /// The fingerprint and the content hash of the macro crate at `macro_dir`.
     fn both(macro_dir: &Path) -> (u64, u64) {
-        let sources = sources_of(macro_dir);
-        (
-            digest(&sources, |source| source.fingerprint),
-            content_of(&sources),
-        )
+        let identity = dependency(macro_dir);
+        (identity.1, content_of(&identity, None))
     }
 
     /// A macro crate with one source file, and `vespera_core` beside it.
@@ -258,6 +281,7 @@ mod tests {
             "tests.rs",
             "a/tests_more.rs",
             "a/input_tests.rs",
+            "a/input_tests_more.rs",
             "a/tests/deep.rs",
             "snapshots/a.rs",
             "AGENTS.md",
@@ -348,11 +372,54 @@ mod tests {
     #[test]
     fn a_packaged_macro_has_no_sources() {
         let (_temp, macro_dir) = crates();
-        assert!(!sources_of(&macro_dir).is_empty());
+        assert!(!dependency(&macro_dir).0.is_empty());
         fs::write(macro_dir.join("Cargo.toml.orig"), "[package]\n").unwrap();
         assert_eq!(both(&macro_dir), (0, 0));
         let nowhere = tempfile::TempDir::new().unwrap();
         assert_eq!(both(&nowhere.path().join("vespera_macro")), (0, 0));
+    }
+
+    /// Cargo checks a git dependency out into a directory named by the revision
+    /// (`<checkouts>/<repository>/<revision>`) and never looks at its files
+    /// again: the directory tells the macro, and none of them is read.
+    #[test]
+    fn a_git_checkout_is_told_by_its_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let [first, second] = ["9f51de4", "cd06529"].map(|revision| {
+            let root = temp.path().join(revision);
+            let macro_dir = root.join("crates/vespera_macro");
+            write(&macro_dir.join("src/lib.rs"), "");
+            write(&root.join("crates/vespera_core/src/lib.rs"), "");
+            // Until it is marked as complete it is a directory like any other.
+            assert_eq!(dependency(&macro_dir).0.len(), 2);
+            write(&root.join(".cargo-ok"), "");
+            assert!(dependency(&macro_dir).0.is_empty());
+            let before = both(&macro_dir);
+            write(&macro_dir.join("src/lib.rs"), "edited");
+            assert_eq!(both(&macro_dir), before);
+            assert_eq!(before.0, before.1);
+            before
+        });
+        assert_ne!(first, second);
+    }
+
+    /// A package or a checkout copied into the workspace to be patched keeps the
+    /// marks of cargo, and its edits count all the same.
+    #[rstest::rstest]
+    #[case::package("vespera_macro/Cargo.toml.orig")]
+    #[case::checkout("../.cargo-ok")]
+    fn a_patched_copy_is_told_by_its_sources(#[case] mark: &str) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let crates = temp.path().join("crates");
+        fs::create_dir_all(crates.join("vespera_macro")).unwrap();
+        write(&crates.join(mark), "");
+        let macro_dir = crates.join("vespera_macro");
+        let copy = || identity(&macro_dir, Path::new("crates/vespera_macro/src/lib.rs")).1;
+        write(&macro_dir.join("src/lib.rs"), "");
+        let before = (copy(), both(&macro_dir));
+        write(&macro_dir.join("src/lib.rs"), "edited");
+        assert_ne!(copy(), before.0);
+        assert_eq!(both(&macro_dir), before.1);
     }
 
     /// Both crates of this repository are found, and the values of the process
@@ -362,6 +429,10 @@ mod tests {
         for crate_prefix in ["macro/lib.rs", "core/lib.rs"] {
             assert!(running().0.iter().any(|source| source.name == crate_prefix));
         }
+        assert!(
+            Path::new(file!()).is_relative(),
+            "a member of the workspace"
+        );
         let expected = both(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert_eq!((fingerprint(), content_hash()), expected);
     }
@@ -386,7 +457,7 @@ mod tests {
             names
         };
         assert_eq!(
-            names(sources_of(&macro_dir)),
+            names(dependency(&macro_dir).0),
             [
                 "core/openapi.rs",
                 "macro/again/folder/linked.rs",
@@ -406,7 +477,7 @@ mod tests {
 
     /// The hash is computed once per metadata fingerprint and read back after
     /// that; another fingerprint (edited sources, a checkout) computes its own,
-    /// a packaged macro and a missing or unreadable record compute without one.
+    /// and a missing or unreadable record is computed again.
     #[test]
     fn the_content_hash_is_recorded_per_fingerprint() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -420,11 +491,6 @@ mod tests {
 
         assert_eq!(ask(8, 42), 42, "another fingerprint is another content");
         assert_eq!(ask(7, 43), 43, "one fingerprint is recorded at a time");
-
-        // A packaged macro has no fingerprint: nothing is read or recorded.
-        let before = fs::read_to_string(&record).unwrap();
-        assert_eq!(ask(0, 0), 0);
-        assert_eq!(fs::read_to_string(&record).unwrap(), before);
 
         for corrupt in [
             "",

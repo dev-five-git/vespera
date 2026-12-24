@@ -120,6 +120,8 @@ Where the macro keeps work between invocations (approximate line counts):
 | `vespera_impl/stamps.rs` | ~270 | Recording / checking the fingerprints of files read with plain `std::fs` (route files, sidecars, `openapi.json`): `recordable_fingerprint` (unknown inside the racy window), `fingerprint_holds`, the fallback counter behind a hit's restamp; `FileStamp` of a route file (fingerprint, content hash, `collector::document_hash`): an edit that changes the content hash and not the last one is a hit (`edited_files`) |
 | `vespera_impl/openapi_io/pretty.rs` | ~70 + tests | `openapi.json` is made from the compact text the router embeds, line breaks and indentation only: the document is serialized ONCE per generation (`spec_serialize` in the profile counts it) |
 | `vespera_impl/tag_gc.rs` | ~240 | Deletes the build files of invocation tags unseen for 30 days |
+| `vespera_impl/json.rs` | ~340 | `to_string`: byte for byte what `serde_json::to_string` writes, in half the time of a macro built without optimisation (one loop per string, one buffer). Whatever an expansion writes as JSON goes through it |
+| `vespera_impl/macro_dev.rs` | ~210 + tests | Which build of the macro wrote a record, beside its version: its sources and those of `vespera_core` without the test files (a `path` dependency), the directory (a git checkout of cargo), nothing (a packaged one) |
 
 `VESPERA_PROFILE=1` prints `vespera!`'s stages and the process-wide counters
 at the end of each `vespera!`; `VESPERA_PROFILE=epoch` prints the counters at
