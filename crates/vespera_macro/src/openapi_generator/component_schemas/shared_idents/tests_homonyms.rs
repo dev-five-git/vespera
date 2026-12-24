@@ -95,6 +95,30 @@ fn a_type_nothing_documents_is_any_value(#[case] scope: &str, #[case] ty: &str) 
     assert_eq!(response["items"], json!({}), "{operation}");
 }
 
+/// So is one a handler nothing is stored of names: it is read off its file. The
+/// documented type is found there as before.
+#[rstest]
+#[case::by_path("", "other::Item", json!({}))]
+#[case::without_a_schema_by_path("", "crate::b::Item", json!({}))]
+#[case::imported("use other::Item;", "Item", json!({}))]
+#[case::the_documented_one("", "crate::a::Item", json!({ "$ref": "#/components/schemas/Item" }))]
+fn a_handler_documented_off_its_file_names_it(
+    #[case] scope: &str,
+    #[case] ty: &str,
+    #[case] expected: Value,
+) {
+    let krate = krate();
+    let _linked = test_env::set_var(COMPILER_ARGS_KEY, LINKED);
+    let signature = format!("async fn four(Json(b): Json<{ty}>) -> Json<Vec<{ty}>>");
+    let route = Route::new(scope, &signature);
+    let structs = documented(&krate, Vec::new());
+    let document = route.documented(&krate, structs, false).unwrap();
+    let operation = &document["paths"]["/four"]["post"];
+    assert_eq!(content(&operation["requestBody"]), &expected, "{operation}");
+    let response = content(&operation["responses"]["200"]);
+    assert_eq!(response["items"], expected, "{operation}");
+}
+
 /// So is one the route file itself declares, a struct or an alias of such a type, and
 /// one an extractor or a bare return type names gives what an unknown type gives there.
 /// An alias of a type the document knows is that type.

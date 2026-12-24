@@ -19,15 +19,13 @@ use std::rc::Rc;
 
 use syn::visit_mut::VisitMut as _;
 
-use super::homonyms::{Scope, next_path};
+use super::homonyms::{Scope, Written, next_path};
 use super::{Qualify, in_scope, source_file};
 use crate::collector::{AliasNames, alias_names};
 use crate::metadata::StructMetadata;
 use crate::openapi_generator::component_schemas::request_types::{Words, is_word};
 use crate::parser::is_known_type_name;
-use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::crate_layout::crate_layout;
-use crate::schema_macro::file_cache::get_file_content;
 use crate::schema_macro::module_scope::{
     Alias, MAX_ALIAS_DEPTH, TypeAlias, alias, file_module, type_arguments,
 };
@@ -125,15 +123,13 @@ impl<'a> Uses<'a> {
 }
 
 impl Aliases {
-    /// The aliases the signatures and `responses` of `routes`, the definitions of
-    /// `structs` and the handlers of `route_files` no `#[route]` stored name. `scopes` are
-    /// the files of all of them, `documented` the names of the types.
+    /// The aliases the definitions of `structs` and what the handlers `written` name.
+    /// `scopes` are the files of all of them, `documented` the names of the types.
     pub(super) fn of(
         structs: &[&StructMetadata],
         documented: &HashMap<&str, usize>,
         scopes: &[Scope<'_>],
-        route_files: &BTreeSet<&Path>,
-        routes: &[StoredRouteInfo],
+        written: &Written<'_>,
     ) -> Self {
         let known = names_of_the_crate(scopes);
         // What the files declare themselves is asked for too: a macro may write the `mod`
@@ -177,7 +173,7 @@ impl Aliases {
                 break;
             }
         }
-        let written = named(structs, documented, scopes, (route_files, routes), &names);
+        let written = named(structs, documented, scopes, written, &names);
 
         let mut aliases = Self::default();
         let mut pending: Vec<&str> = written.into_iter().collect();
@@ -227,7 +223,7 @@ fn named<'a>(
     structs: &[&StructMetadata],
     documented: &HashMap<&str, usize>,
     scopes: &'a [Scope<'_>],
-    (route_files, routes): (&BTreeSet<&Path>, &[StoredRouteInfo]),
+    written: &Written<'_>,
     names: &'a HashSet<&'a str>,
 ) -> BTreeSet<&'a str> {
     let mut hidden = vec!["State", "Extension"];
@@ -252,15 +248,9 @@ fn named<'a>(
         .iter()
         .map(|scope| (scope.file, known_to(scope)))
         .collect();
-    let mut stored = HashSet::new();
-    for route in routes {
-        let Some(file) = route.file_path.as_deref().map(Path::new) else {
-            continue;
-        };
-        if !route.own_test_only {
-            stored.insert((file, route.fn_name.trim_start_matches("r#")));
-        }
-        if let Some(here) = files.get(file) {
+    for route in written.routes {
+        let file = route.file_path.as_deref().map(Path::new);
+        if let Some(here) = file.and_then(|file| files.get(file)) {
             uses.read(&route.fn_sig_str, here);
             for (_, ty) in route.typed_responses.iter().flatten() {
                 uses.read(ty, here);
@@ -276,17 +266,10 @@ fn named<'a>(
         }
     }
     uses.hidden = hidden;
-    // A handler no `#[route]` stored is documented off its file.
-    for scope in scopes {
-        let is_stored = |handler: &str| stored.contains(&(scope.file, handler));
-        if route_files.contains(scope.file)
-            && !scope.names.handlers().all(is_stored)
-            && let Some(content) = get_file_content(scope.file)
-        {
-            let shown = names.iter().filter(|name| uses.shows(&content, name));
-            let shown: Vec<&str> = shown.copied().collect();
-            uses.found.extend(shown);
-        }
+    for (_, content) in &written.off_file {
+        let shown = names.iter().filter(|name| uses.shows(content, name));
+        let shown: Vec<&str> = shown.copied().collect();
+        uses.found.extend(shown);
     }
     uses.found
 }

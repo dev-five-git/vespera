@@ -3,6 +3,7 @@
 //! it names, any other use is refused, and none is ever documented as the
 //! wrong one.
 
+use std::collections::HashMap;
 use std::fs;
 
 use rstest::rstest;
@@ -55,6 +56,17 @@ impl<'a> Route<'a> {
         krate: &Crate,
         structs: Vec<StructMetadata>,
     ) -> Result<Value, String> {
+        self.documented(krate, structs, true)
+    }
+
+    /// [`Self::document`], where the `#[route]` of the handler is expanded after
+    /// `vespera!`: nothing is `stored` of it, and it is documented off its file.
+    pub(super) fn documented(
+        &self,
+        krate: &Crate,
+        structs: Vec<StructMetadata>,
+        stored: bool,
+    ) -> Result<Value, String> {
         let routes = krate.temp.path().join("src/routes");
         fs::write(
             routes.join("mod.rs"),
@@ -62,7 +74,12 @@ impl<'a> Route<'a> {
         )
         .unwrap();
         let file = routes.join("four.rs");
-        fs::write(&file, self.scope).unwrap();
+        let written = format!(
+            "{}\n#[vespera::route(post)] pub {} {{}}",
+            self.scope, self.signature
+        );
+        let text = if stored { self.scope } else { &written };
+        fs::write(&file, text).unwrap();
         bump_epoch();
         let mut metadata = CollectedMetadata::new();
         metadata.structs = structs;
@@ -74,16 +91,21 @@ impl<'a> Route<'a> {
         let responses = self.responses.iter();
         let responses: Vec<_> = responses.map(|(at, ty)| (*at, (*ty).to_string())).collect();
         route.typed_responses = (!responses.is_empty()).then_some(responses);
-        let storage = [StoredRouteInfo {
+        let storage = StoredRouteInfo {
             fn_name: "four".to_string(),
             method: Some("post".to_string()),
             file_path: Some(file.display().to_string()),
             fn_sig_str: self.signature.to_string(),
             typed_responses: route.typed_responses.clone(),
             ..Default::default()
-        }];
+        };
         metadata.routes.push(route);
-        try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, None, &storage)
+        let storage = if stored { vec![storage] } else { Vec::new() };
+        let asts = (!stored).then(|| {
+            let file = (file.display().to_string(), syn::parse_file(text).unwrap());
+            HashMap::from([file])
+        });
+        try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, asts, &storage)
             .map(|doc| serde_json::to_value(&doc).unwrap())
             .map_err(|error| error.to_string())
     }

@@ -13,6 +13,7 @@ use super::*;
 use crate::env_access::{COMPILER_ARGS_KEY, test_env};
 use crate::openapi_generator::component_schemas::request_types::request_types;
 use crate::openapi_generator::shared_ident_key;
+use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::file_cache::{bump_epoch, facet_parses};
 
 /// The aliases the cases use. `a::Page<T>`, `a::Item` and `b::Page<T>` (`RowPage`) are

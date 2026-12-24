@@ -302,7 +302,8 @@ impl SharedIdents {
         let mut scopes: Vec<homonyms::Scope<'_>> = scopes.collect();
 
         let (shared, names) = Self::among(&structs);
-        let aliases = aliases::Aliases::of(&structs, &names, &scopes, &route_files, routes);
+        let written = homonyms::Written::of(&scopes, &route_files, routes);
+        let aliases = aliases::Aliases::of(&structs, &names, &scopes, &written);
         // The type an alias stands for is written with the names of its own file.
         scopes.extend(aliases.files().into_iter().filter_map(homonyms::Scope::of));
         let mut renamed = Vec::new();
@@ -315,8 +316,7 @@ impl SharedIdents {
             }
         }
         let mut shared = shared.with_renames(&structs, renamed);
-        let written = (&route_files, routes);
-        for (name, documented) in homonyms::homonyms(&structs, names, &scopes, written, &aliases) {
+        for (name, documented) in homonyms::homonyms(&structs, names, &scopes, &written, &aliases) {
             shared.idents.insert(name.to_string());
             shared.paths.extend(registered(documented));
         }

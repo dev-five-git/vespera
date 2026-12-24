@@ -9,16 +9,18 @@
 //! Such a name is looked for where a use takes its types from: the imports and
 //! `type` aliases of the route files and of the files of the documented types, the
 //! types the route files declare, the paths the stored signatures, `responses`
-//! types and definitions write, and every name of the `type` aliases they use
-//! (`aliases`). Each path is followed through the imports of the modules it names. A name found here is only resolved with more care
-//! (`SharedIdents::meaning`): one found for nothing changes nothing, one missed
-//! keeps the lookup by name. Missed is what a glob import (`use shared::*;`) or a
-//! macro brings in.
+//! types and definitions write, those in the text of a file with a handler nothing is
+//! stored of, and every name of the `type` aliases they use (`aliases`). Each path is
+//! followed through the imports of the modules it names. A name found here is only
+//! resolved with more care (`SharedIdents::meaning`): one found for nothing changes
+//! nothing, one missed keeps the lookup by name. Missed is what a glob import (`use
+//! shared::*;`) or a macro brings in.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::aliases::Aliases;
 use super::{declared_ident, is_foreign_root, source_file};
@@ -27,17 +29,58 @@ use crate::metadata::StructMetadata;
 use crate::openapi_generator::component_schemas::request_types::{Words, is_word};
 use crate::openapi_generator::component_schemas::rust_scope::CratePaths;
 use crate::route_impl::StoredRouteInfo;
+use crate::schema_macro::file_cache::get_file_content;
 use crate::schema_macro::module_scope::{file_module, inline_chain_in, module_scope};
+
+/// Where the handlers of a crate are written.
+pub(super) struct Written<'a> {
+    /// The files of all of them.
+    route_files: &'a BTreeSet<&'a Path>,
+    pub(super) routes: &'a [StoredRouteInfo],
+    /// The files with a handler none of `routes` stands for, and their texts: it is
+    /// documented off its file.
+    pub(super) off_file: Vec<(&'a Path, Arc<String>)>,
+}
+
+impl<'a> Written<'a> {
+    /// `scopes`: the `route_files` among others.
+    pub(super) fn of(
+        scopes: &[Scope<'a>],
+        route_files: &'a BTreeSet<&'a Path>,
+        routes: &'a [StoredRouteInfo],
+    ) -> Self {
+        let stored = routes.iter().filter(|route| !route.own_test_only);
+        let stored: HashSet<(&str, &str)> = stored
+            .filter_map(|route| {
+                let name = route.fn_name.trim_start_matches("r#");
+                Some((route.file_path.as_deref()?, name))
+            })
+            .collect();
+        let unstored = scopes.iter().filter(|scope| {
+            // A stored file is called as the entries call it.
+            let file = scope.file.to_str().unwrap_or_default();
+            route_files.contains(scope.file)
+                && (scope.names.handlers()).any(|handler| !stored.contains(&(file, handler)))
+        });
+        Self {
+            route_files,
+            routes,
+            off_file: unstored
+                .filter_map(|scope| Some((scope.file, get_file_content(scope.file)?)))
+                .collect(),
+        }
+    }
+}
 
 /// The names of `structs` undocumented types go by too, sorted, each with the
 /// documented type of that name. `idents` holds each Rust ident with the index of
-/// a type declared with it; `scopes` are the `route_files`, the files of the
-/// documented types and those of the `aliases`.
+/// a type declared with it; `scopes` are the files the handlers are `written` in,
+/// those of the documented types and those of the `aliases`.
 pub(super) fn homonyms<'a>(
     structs: &[&'a StructMetadata],
     idents: HashMap<&'a str, usize>,
     scopes: &[Scope<'_>],
-    (route_files, routes): (&BTreeSet<&Path>, &[StoredRouteInfo]),
+    written: &Written<'_>,
     aliases: &Aliases,
 ) -> Vec<(&'a str, &'a StructMetadata)> {
     let mut names = idents;
@@ -64,13 +107,16 @@ pub(super) fn homonyms<'a>(
             }
         }
         // A handler names the types its own file declares.
-        if route_files.contains(scope.file) {
+        if written.route_files.contains(scope.file) {
             finder.check_declared(scope);
         }
     }
     let scopes: HashMap<&Path, &Scope<'_>> =
         scopes.iter().map(|scope| (scope.file, scope)).collect();
-    for route in routes {
+    for (file, content) in &written.off_file {
+        finder.check_written(content, scopes[file], &[]);
+    }
+    for route in written.routes {
         let file = route.file_path.as_deref().map(Path::new);
         let Some(scope) = file.and_then(|file| scopes.get(file)) else {
             continue;
