@@ -51,7 +51,11 @@ final class VesperaSwaggerUiUrls {
         String base = props.validatedDocsPath();
         for (String app : apps) {
             String name = groupName(app);
-            if (urls.stream().noneMatch(url -> name.equals(url.getName()))) {
+            boolean listed = false;
+            for (SwaggerUrl url : urls) {
+                listed |= name.equals(url.getName());
+            }
+            if (!listed) {
                 urls.add(new SwaggerUrl(name, base + "/" + app, props.displayNameFor(app)));
             }
         }
