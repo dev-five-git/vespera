@@ -32,7 +32,7 @@ use vespera_core::route::HttpMethod;
 ///
 /// Returns `true` if the input string (in any case) matches one of the
 /// supported HTTP methods in [`HttpMethod::ALL`], the single source of truth
-/// shared with `vespera_core`'s `Display` / `TryFrom<&str>` impls.
+/// shared with `vespera_core`'s `Display` / `FromStr` impls.
 ///
 /// # Example
 ///

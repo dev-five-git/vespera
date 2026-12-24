@@ -109,7 +109,7 @@ pub async fn current_user(headers: HeaderMap) -> Result<Json<CurrentUser>, AuthE
 /// Marked `deprecated` — Swagger UI renders it struck through.
 // It also carries Rust's `#[deprecated]`: `vespera!` mounting it must not
 // warn (the example builds under `-D warnings`).
-#[deprecated = "legacy listing, kept for old clients"]
+#[deprecated(since = "0.1.0", note = "legacy listing, kept for old clients")]
 #[vespera::route(
     get,
     path = "/reports",
