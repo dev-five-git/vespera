@@ -63,12 +63,12 @@ fn nested_cfg_attr_conversion_key_is_honoured() {
 /// The nested `derive(vespera::Schema)` counts; a nested false one does not.
 #[test]
 fn nested_cfg_attr_derive_is_read_under_the_combined_predicate() {
-    assert!(derives_schema(
-        "#[cfg_attr(all(), cfg_attr(all(), derive(vespera::Schema)))] struct S { id: i32 }"
-    ));
-    assert!(!derives_schema(
-        "#[cfg_attr(all(), cfg_attr(any(), derive(vespera::Schema)))] struct S { id: i32 }"
-    ));
+    let derived =
+        dto("#[cfg_attr(all(), cfg_attr(all(), derive(vespera::Schema)))] struct S { id: i32 }");
+    assert!(derives_schema(&derived.attrs));
+    let gated_off =
+        dto("#[cfg_attr(all(), cfg_attr(any(), derive(vespera::Schema)))] struct S { id: i32 }");
+    assert!(!derives_schema(&gated_off.attrs));
 }
 
 /// The nested `schema(name = ..)` names the component when both predicates
