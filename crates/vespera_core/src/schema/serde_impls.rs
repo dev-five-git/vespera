@@ -133,11 +133,13 @@ impl Serialize for ExamplesWithLegacy<'_> {
     }
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-pub(super) enum SchemaTypeWire {
-    Single(SchemaType),
-    Multiple(Vec<SchemaType>),
+/// The `type` keyword as written, one name or an array of names, folded into
+/// what a [`Schema`] holds.
+#[derive(Clone, Copy)]
+pub(super) struct SchemaTypeWire {
+    pub(super) schema_type: SchemaType,
+    /// The array named `"null"` next to another type (`type: [T, "null"]`).
+    pub(super) nullable: bool,
 }
 
 /// The schema type named by `value`, or `None` for an unknown name.
@@ -186,80 +188,54 @@ impl<'de> serde::de::Visitor<'de> for WireVisitor {
 
     fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
         parse_type_name(value)
-            .map(SchemaTypeWire::Single)
+            .map(|schema_type| SchemaTypeWire {
+                schema_type,
+                nullable: false,
+            })
             .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Str(value), &self))
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut types = Vec::new();
-        while let Some(name) = seq.next_element::<SchemaTypeName>()? {
-            types.push(name.0);
+        let mut named = None;
+        let mut null = false;
+        let mut conflict = false;
+        while let Some(SchemaTypeName(next)) = seq.next_element()? {
+            if next == SchemaType::Null {
+                null = true;
+            } else {
+                conflict |= named.is_some_and(|current| current != next);
+                named = Some(next);
+            }
         }
-        // 2020-12 (OpenAPI 3.1) gives the `type` array `minItems: 1`; an empty
-        // one would otherwise collapse to an unconstrained schema.
-        if types.is_empty() {
-            return Err(serde::de::Error::invalid_length(
-                0,
-                &"at least one type name",
+        // Refused after the whole array was read, so a bad name later in it is
+        // still the error reported.
+        if conflict {
+            return Err(DeError::custom(
+                "OpenAPI schema `type` arrays with multiple non-null types are not representable; use anyOf/oneOf instead",
             ));
         }
-        Ok(SchemaTypeWire::Multiple(types))
+        match (named, null) {
+            (Some(schema_type), nullable) => Ok(SchemaTypeWire {
+                schema_type,
+                nullable,
+            }),
+            // `["null"]` (or `["null","null"]`) is the singular `type: "null"`:
+            // as "no type, nullable" it would re-serialize to `{}`, silently
+            // dropping the null constraint.
+            (None, true) => Ok(SchemaTypeWire {
+                schema_type: SchemaType::Null,
+                nullable: false,
+            }),
+            // 2020-12 (OpenAPI 3.1) gives the `type` array `minItems: 1`; an
+            // empty one would otherwise collapse to an unconstrained schema.
+            (None, false) => Err(DeError::invalid_length(0, &"at least one type name")),
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for SchemaTypeWire {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(WireVisitor)
-    }
-}
-
-impl SchemaTypeWire {
-    /// Returns the singular schema type plus whether the wire `type` DECLARED
-    /// null (`type: [T, "null"]`).  The flag is a plain `bool` rather than an
-    /// `Option<bool>` precisely because "the type array said not-null" is not a
-    /// state this can produce - only "said null" or "said nothing" - so callers
-    /// cannot be written against a third case that never occurs.
-    pub(super) fn into_schema_type_and_nullable<E>(self) -> Result<(Option<SchemaType>, bool), E>
-    where
-        E: DeError,
-    {
-        match self {
-            Self::Single(schema_type) => Ok((Some(schema_type), false)),
-            Self::Multiple(schema_types) => Self::collapse_type_array(schema_types),
-        }
-    }
-
-    /// The `type: [...]` arm of [`Self::into_schema_type_and_nullable`].
-    fn collapse_type_array<E>(
-        schema_types: Vec<SchemaType>,
-    ) -> Result<(Option<SchemaType>, bool), E>
-    where
-        E: DeError,
-    {
-        let nullable = schema_types.contains(&SchemaType::Null);
-        let mut schema_type = None;
-        for next_type in schema_types
-            .into_iter()
-            .filter(|schema_type| *schema_type != SchemaType::Null)
-        {
-            if let Some(current_type) = schema_type
-                && current_type != next_type
-            {
-                return Err(E::custom(
-                    "OpenAPI schema `type` arrays with multiple non-null types are not representable; use anyOf/oneOf instead",
-                ));
-            }
-            schema_type = Some(next_type);
-        }
-        // `["null"]` (or `["null","null"]`): a null-only `type` array.
-        // Without this it would yield `(None, Some(true))` and
-        // re-serialize to `{}` — silently dropping the null constraint.
-        // Collapse to the equivalent singular `type:"null"` so the
-        // schema round-trips losslessly.
-        if schema_type.is_none() && nullable {
-            return Ok((Some(SchemaType::Null), false));
-        }
-        Ok((schema_type, nullable))
     }
 }
 
@@ -288,12 +264,9 @@ impl<'de> Deserialize<'de> for Schema {
 
 /// Borrowing serializer for a nullable scalar `type` array (`[T, "null"]`).
 ///
-/// Avoids the temporary two-element `Vec` the
-/// `SchemaTypeWire::Multiple(vec![t, Null])` path allocated on **every**
-/// nullable non-`$ref` schema during OpenAPI generation. Emits the identical
-/// JSON array (`SchemaTypeWire` is `#[serde(untagged)]`, so `Multiple(vec)`
-/// renders as a bare array), so the wire bytes are unchanged — mirrors the
-/// existing zero-allocation [`NullableRefAnyOf`] serializer.
+/// Writes the two-element array without a temporary `Vec`, for every nullable
+/// non-`$ref` schema of a generated document — mirrors the zero-allocation
+/// [`NullableRefAnyOf`] serializer.
 struct NullableScalarType(SchemaType);
 
 impl Serialize for NullableScalarType {
@@ -778,10 +751,8 @@ impl Schema {
         if let Some(schema_type) = self.schema_type {
             // Nullable scalar → `[T, "null"]` via the borrowing
             // `NullableScalarType` (no temporary `Vec`); plain scalar → `T`
-            // directly (`SchemaTypeWire::Single` is untagged, so a bare
-            // `SchemaType` is byte-identical). Both avoid the previous
-            // per-schema `SchemaTypeWire` value. A nullable `null` (e.g.
-            // `Option<()>`) stays the single `"null"` (never `["null","null"]`).
+            // directly. A nullable `null` (e.g. `Option<()>`) stays the single
+            // `"null"` (never `["null","null"]`).
             if nullable && schema_type != SchemaType::Null {
                 out.serialize_field("type", &NullableScalarType(schema_type))?;
             } else {
