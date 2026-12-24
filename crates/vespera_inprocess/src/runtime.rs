@@ -294,6 +294,33 @@ impl RuntimeLease {
         future.poll(cx)
     }
 
+    /// [`Self::poll_host`] for a host thread that must never be held up, an
+    /// event loop (`AsyncDispatch.dispatchOnEventLoop0`).  `Pending` without a
+    /// poll on a thread that is inside a dispatch already (its handler called
+    /// the host, and that dispatches again) or inside another runtime: no
+    /// handler runs within the poll of another one there, nor under a context
+    /// that is not the shared one.  The caller hands a pending future to a
+    /// worker, polled or not.
+    ///
+    /// Unlike [`Self::enter_host`] this looks at the current context of an
+    /// entered thread as well: two writes to the runtime's reference count,
+    /// which an event loop makes far less often than a thread that does
+    /// nothing but dispatch.
+    pub fn poll_idle_host<F: Future>(
+        &self,
+        future: Pin<&mut F>,
+        cx: &mut Context<'_>,
+    ) -> Poll<F::Output> {
+        let idle = self.enter_host().is_none()
+            && tokio::runtime::Handle::try_current()
+                .is_ok_and(|current| current.id() == self.handle.id());
+        if !idle {
+            return Poll::Pending;
+        }
+        let _driving = Driving::start();
+        future.poll(cx)
+    }
+
     /// Drive `future` to completion on the calling (host) thread, inside the
     /// shared runtime's context — the hot path of every synchronous host
     /// dispatch ([`block_on_shared_runtime`]).  Shadows

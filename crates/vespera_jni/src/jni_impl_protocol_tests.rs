@@ -364,24 +364,64 @@ fn upload<T: JavaObject + 'static>(
     (outcome, source_id)
 }
 
-/// `AsyncDispatch.dispatch0` / `dispatchPollFirst0` (`None` = a `null`
-/// request), waiting for the worker.
-fn future(request: Option<&[u8]>, poll_first: bool) -> Outcome {
+/// The natives that may complete a `CompletableFuture` later.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// `AsyncDispatch.dispatch0`
+    Spawn,
+    /// `AsyncDispatch.dispatchPollFirst0`
+    PollFirst,
+    /// `AsyncDispatch.dispatchOnEventLoop0`
+    EventLoop,
+}
+
+const ENTRIES: [Entry; 3] = [Entry::Spawn, Entry::PollFirst, Entry::EventLoop];
+
+impl Entry {
+    /// The wire returned at once, or the token that cancels the dispatch (`0`:
+    /// it has none).
+    fn call(
+        self,
+        env: *mut JNIEnv,
+        future: jobject,
+        request: jbyteArray,
+    ) -> (Option<Vec<u8>>, jlong) {
+        let class = ptr::null_mut();
+        let answer = match self {
+            Self::Spawn => {
+                let native = symbol!(super::async_dispatch::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0
+                    as (jobject, jbyteArray) -> jlong);
+                return (None, native(env, class, future, request));
+            }
+            Self::PollFirst => {
+                let native = symbol!(super::park::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPollFirst0
+                    as (jobject, jbyteArray) -> jbyteArray);
+                native(env, class, future, request)
+            }
+            Self::EventLoop => {
+                let native = symbol!(super::park::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchOnEventLoop0
+                    as (jobject, jbyteArray) -> jbyteArray);
+                native(env, class, future, request)
+            }
+        };
+        let answer = jvm::contents(answer);
+        match answer.as_deref().map(<[u8; 8]>::try_from) {
+            Some(Ok(token)) => (None, jlong::from_be_bytes(token)),
+            _ => (answer, 0),
+        }
+    }
+}
+
+/// A dispatch through `entry` (`None` = a `null` request), waiting for the
+/// worker.
+fn future(request: Option<&[u8]>, entry: Entry) -> Outcome {
     let future = Arc::new(Sink::default());
     let mut future_id = 0;
     let (wire, thrown) = jvm::native_call(|env| {
         let array = request.map_or(ptr::null_mut(), |bytes| jvm::local_bytes(env, bytes));
         let (completable, id) = jvm::local(env, &future);
         future_id = id;
-        if poll_first {
-            let native = symbol!(super::park::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPollFirst0
-                as (jobject, jbyteArray) -> jbyteArray);
-            return jvm::contents(native(env, ptr::null_mut(), completable, array));
-        }
-        let native = symbol!(super::async_dispatch::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0
-            as (jobject, jbyteArray) -> jlong);
-        native(env, ptr::null_mut(), completable, array);
-        None
+        entry.call(env, completable, array).0
     });
     wait_until("the task ends", || {
         let runtime = super::runtime().expect("the shared runtime");
@@ -511,25 +551,33 @@ impl Requests {
                 body: Some(body),
             }
         }
-        let mut rejected = case("async rejected", b"", || future(None, false));
+        let mut rejected = case("async rejected", b"", || future(None, Entry::Spawn));
         (rejected.status, rejected.body) = (400, None);
         let stream = |request, header| streaming(request, header, Sink::default());
         vec![
             case("sync", b"ok", || sync(&self.ok)),
             case("direct", b"ok", || direct(&self.ok, 4096)),
-            case("async", b"ok", || future(Some(&self.ok), false)),
+            case("async", b"ok", || future(Some(&self.ok), Entry::Spawn)),
             rejected,
             // The body goes into the array from where the handler left it.
             case("sync 100 KiB", &self.big_body, || sync(&self.big)),
             case("async 100 KiB", &self.big_body, || {
-                future(Some(&self.big), false)
+                future(Some(&self.big), Entry::Spawn)
             }),
             case("poll-first 100 KiB", &self.big_body, || {
-                future(Some(&self.big), true)
+                future(Some(&self.big), Entry::PollFirst)
             }),
-            case("poll-first ready", b"ok", || future(Some(&self.ok), true)),
+            case("poll-first ready", b"ok", || {
+                future(Some(&self.ok), Entry::PollFirst)
+            }),
             case("poll-first pending", b"later", || {
-                future(Some(&self.later), true)
+                future(Some(&self.later), Entry::PollFirst)
+            }),
+            case("event loop ready", b"ok", || {
+                future(Some(&self.ok), Entry::EventLoop)
+            }),
+            case("event loop pending", b"later", || {
+                future(Some(&self.later), Entry::EventLoop)
             }),
             case("streaming", b"ok", move || stream(&self.ok, false)),
             case("streaming header", b"ok", move || stream(&self.ok, true)),
@@ -553,6 +601,13 @@ impl Requests {
 }
 
 impl Case<'_> {
+    /// Whether [`future`] dispatches it, which waits until no task is alive.
+    fn waits_for_every_task(&self) -> bool {
+        ["async", "poll-first", "event loop"]
+            .iter()
+            .any(|entry| self.name.starts_with(entry))
+    }
+
     /// What is wrong with the answer of a dispatch nothing failed in.
     fn unhealthy(&self, outcome: &Outcome) -> Option<String> {
         let answered = outcome.status() == Some(self.status) && outcome.thrown.is_none();
@@ -657,6 +712,8 @@ async 100 KiB: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 Exception
 poll-first 100 KiB: GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
 poll-first ready: GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*1
 poll-first pending: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*1
+event loop ready: GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*1
+event loop pending: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*2 NewGlobalRef*1 SetByteArrayRegion*2
 streaming: CallVoidMethodA*1 ExceptionCheck*1 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
 streaming header: CallVoidMethodA*2 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
 streaming 100 KiB: CallVoidMethodA*2 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 NewLocalRef*1 SetByteArrayRegion*2
@@ -720,7 +777,8 @@ fn a_pooled_direct_dispatch_makes_no_jni_call() {
 /// first of all, before anything was resolved and cached), with that call
 /// failing alone, and with one allocation more, and note what broke.
 fn survive_every_fault(case: &Case<'_>, problems: &mut Vec<String>) {
-    let by_worker = matches!(case.name, "async" | "async 100 KiB" | "poll-first pending");
+    let by_worker =
+        matches!(case.name, "async" | "async 100 KiB") || case.name.ends_with("pending");
     for more in [if by_worker { 6 } else { u32::MAX }, 0, 1] {
         for n in 0.. {
             jvm::fail_nth(n, more);
@@ -833,8 +891,9 @@ fn every_mode_answers_a_handler_panic() {
         for (mode, outcome) in [
             ("sync", sync(&request)),
             ("direct", direct(&request, 1 << 16)),
-            ("async", future(Some(&request), false)),
-            ("poll-first", future(Some(&request), true)),
+            ("async", future(Some(&request), Entry::Spawn)),
+            ("poll-first", future(Some(&request), Entry::PollFirst)),
+            ("event loop", future(Some(&request), Entry::EventLoop)),
             ("streaming", stream(false)),
             ("streaming header", stream(true)),
             ("bidirectional", both_ways(false)),
