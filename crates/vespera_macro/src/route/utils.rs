@@ -162,7 +162,7 @@ pub fn response_type_path(path: &syn::Path) -> Option<String> {
     let segments: Vec<String> = path
         .segments
         .iter()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| crate::source_tokens::text_of(&segment.ident))
         .collect();
     (!segments.is_empty()).then(|| segments.join("::"))
 }

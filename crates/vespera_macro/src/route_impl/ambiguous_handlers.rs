@@ -104,7 +104,7 @@ pub(super) fn stored_signature_for_handler(
             && crate::parser::return_type_may_name_alias(sig, file, super::src_dir().as_deref())
     });
     let Some(file) = aliased else {
-        return quote::quote!(#sig).to_string();
+        return crate::source_tokens::text_of(sig);
     };
     if !is_ambiguous(file, &ident_text(&sig.ident)) {
         return super::signatures::stored_signature_string(sig, source_file);
@@ -116,7 +116,7 @@ pub(super) fn stored_signature_for_handler(
             .collect()
     });
     let stored = super::stored_signature_at(sig, source_file, None, module.as_deref());
-    quote::quote!(#stored).to_string()
+    crate::source_tokens::text_of(&stored)
 }
 
 #[cfg(test)]

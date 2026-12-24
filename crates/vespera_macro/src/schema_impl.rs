@@ -271,7 +271,7 @@ fn build_struct_metadata(
     // in another file: its type paths must name what the declaring file meant
     // (its crate aliases resolved here, R82-P4-L1).
     let definition = site.name_the_files_items(declared);
-    let definition = crate::source_tokens::without_dollar_crate(definition);
+    let definition = crate::source_tokens::without_dollar_crate(definition, declared);
     // No call-site file (unit tests): no identity.
     identity.into_iter().fold(
         StructMetadata::new(schema_name, definition),

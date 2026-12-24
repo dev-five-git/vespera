@@ -62,7 +62,7 @@ pub fn stored_signature_string(sig: &syn::Signature, source_file: Option<&Path>)
         return stored.clone();
     }
     let stored = super::stored_signature(sig, source_file);
-    quote::quote!(#stored).to_string()
+    crate::source_tokens::text_of(&stored)
 }
 
 /// Whether `tokens` hold a `None`-delimited group (a `macro_rules!` fragment):
