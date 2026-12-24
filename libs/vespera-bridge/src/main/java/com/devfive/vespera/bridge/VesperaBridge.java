@@ -742,7 +742,7 @@ public class VesperaBridge {
      *   <li>The wire request is read from absolute offsets
      *       {@code in[0..inLen]}.</li>
      *   <li>Return {@code >= 0}: a complete wire response occupies
-     *       {@code out[0..n]}.  A {@code text/event-stream} gets a {@code 500}
+     *       {@code out[0..n]}.  An open {@code text/event-stream} gets a {@code 500}
      *       naming the streaming mode, body unread (use STREAMING for SSE);
      *       {@code dispatchBytes} / {@code VesperaClient.send} wait for the
      *       whole body (bounded by the buffered cap and dispatch timeout).</li>
@@ -800,7 +800,7 @@ public class VesperaBridge {
      *       out buffer (up to the cap).  <strong>The handler runs
      *       once</strong>, for every method, whatever
      *       {@code retryOnOverflow} says.</li>
-     *   <li>Response beyond the cap, or a {@code text/event-stream}: discarded,
+     *   <li>Response beyond the cap, or an open {@code text/event-stream}: discarded,
      *       {@link BufferTooSmallException} thrown (size may be a lower bound);
      *       the Spring proxy streams it from the stash instead.</li>
      *   <li>{@code retryOnOverflow} only matters without a stash handle:
