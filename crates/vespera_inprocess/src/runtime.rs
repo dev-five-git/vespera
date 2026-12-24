@@ -17,7 +17,7 @@
 use std::{
     future::Future,
     ops::Deref,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering, fence},
@@ -171,6 +171,12 @@ fn thread_stripe() -> usize {
         cell.set(stripe);
         stripe
     })
+}
+
+/// Make `stripe` the calling thread's (see [`try_acquire_async_permit`]).
+/// Leases and permits it holds are released where they were counted.
+fn move_to_stripe(stripe: usize) {
+    STRIPE.set(stripe);
 }
 
 const NO_SHUTDOWN_THREAD_MSG: &str =
@@ -377,7 +383,7 @@ impl RuntimeLease {
                 // thread-local destructor.
                 std::mem::forget(self.handle.enter());
             }
-            _ => return self.handle.block_on(future),
+            _ => return self.block_on_nested(pin!(future)),
         }
         HOST_THREAD.set(HostThread::Driving);
         let _driving = Driving;
@@ -388,6 +394,14 @@ impl RuntimeLease {
         // from a thread-local destructor after this one was torn down
         // panics; a host guard answers its panic wire.
         HOST_PARKER.with(|host| host.drive(self.handle, future.as_mut()))
+    }
+
+    /// [`Self::block_on`] inside a Tokio context: Tokio's own.  Compiled once
+    /// per output type, not once more per future (every dispatch mode of a
+    /// host has its own), for a path no plain host thread takes.
+    #[cold]
+    fn block_on_nested<T>(&self, future: Pin<&mut dyn Future<Output = T>>) -> T {
+        self.handle.block_on(future)
     }
 }
 
@@ -658,8 +672,10 @@ fn deadline_after(now: Instant, timeout: Duration) -> Instant {
 
 /// Wait until no `RuntimeLease` is alive or `deadline` passes.
 fn drain_in_flight(deadline: Instant) -> bool {
+    let mut live = 0;
     loop {
-        if GATE.in_flight() == 0 {
+        live = GATE.first_live(live);
+        if live == gate::STRIPES {
             return true;
         }
         let now = Instant::now();
