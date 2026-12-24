@@ -6,6 +6,7 @@
 //! runs `n` cases of every test instead (use a release build for millions).
 
 use std::borrow::Cow;
+use std::fmt::Display;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 
@@ -106,11 +107,13 @@ fn text(rng: &mut Rng) -> String {
 struct Json<'r> {
     rng: &'r mut Rng,
     out: Vec<u8>,
+    /// No blanks: hosts write compact documents.
+    compact: bool,
 }
 
 impl Json<'_> {
     fn blank(&mut self) {
-        if self.rng.one_in(8) {
+        if !self.compact && self.rng.one_in(8) {
             let blank = self.rng.pick(&[" ", "\t", "\n", "\r", "  \r\n\t"]);
             self.out.extend_from_slice(blank.as_bytes());
         }
@@ -236,8 +239,10 @@ fn damage(rng: &mut Rng, document: &mut Vec<u8>) {
     }
 }
 
-/// A request header document: the known fields in any order (now and then
-/// missing, repeated or of a wrong type), unknown ones between them.
+/// A request header document: the known fields (now and then missing, repeated
+/// or of a wrong type), unknown ones between them.  Every other one is written
+/// like a host does, the version first and without a blank; the others have
+/// their fields in any order.
 fn request_header(rng: &mut Rng) -> Vec<u8> {
     const FIELDS: &[&str] = &[
         "v",
@@ -250,11 +255,12 @@ fn request_header(rng: &mut Rng) -> Vec<u8> {
         "scheme",
         "principal",
     ];
+    let usual = rng.one_in(2);
     let mut fields: Vec<&str> = FIELDS
         .iter()
         .filter(|&&field| match field {
             "method" | "path" => !rng.one_in(40),
-            _ => rng.one_in(2),
+            _ => (usual && field == "v") || rng.one_in(2),
         })
         .copied()
         .collect();
@@ -266,14 +272,17 @@ fn request_header(rng: &mut Rng) -> Vec<u8> {
         };
         fields.insert(rng.below(fields.len() + 1), extra);
     }
-    for i in 1..fields.len() {
-        let j = rng.below(i + 1);
-        fields.swap(i, j);
+    if !usual {
+        for i in 1..fields.len() {
+            let j = rng.below(i + 1);
+            fields.swap(i, j);
+        }
     }
 
     let mut json = Json {
         rng,
         out: Vec::new(),
+        compact: usual,
     };
     let n = fields.len();
     json.list("{", "}", n, |json, i| {
@@ -283,6 +292,7 @@ fn request_header(rng: &mut Rng) -> Vec<u8> {
             return json.value(2);
         }
         match fields[i] {
+            "v" if usual => json.token("1"),
             "v" => {
                 let v = json
                     .rng
@@ -340,27 +350,35 @@ fn principal(json: &mut Json<'_>) {
     });
 }
 
-/// The hand parser reads what the serde twin reads.  It may only refuse more,
-/// and only a document that is not JSON (`IgnoredAny` skips an unknown value
-/// without checking its UTF-8 and its `\u` surrogate pairs).
+/// The hand parser reads what the serde twin reads, or both refuse the document
+/// (`false`).  It may only refuse more, and only a document that is not JSON
+/// (`IgnoredAny` skips an unknown value without checking its UTF-8 and its `\u`
+/// surrogate pairs).
+fn parses_like_the_serde_twin(case: impl Display, document: &[u8]) -> bool {
+    let hand = bench_parse_hand_repr(document);
+    let serde = bench_parse_serde_repr(document);
+    if hand != serde {
+        let stricter =
+            hand.is_none() && serde_json::from_slice::<serde_json::Value>(document).is_err();
+        assert!(
+            stricter,
+            "case {case}: {}\n hand: {hand:?}\nserde: {serde:?}",
+            document.escape_ascii()
+        );
+    }
+    hand.is_some()
+}
+
 #[test]
 fn request_headers_parse_like_the_serde_twin() {
     let (mut accepted, mut refused) = (0, 0);
     for_each_case(4_000, |case, rng| {
         let mut document = request_header(rng);
         damage(rng, &mut document);
-        let hand = bench_parse_hand_repr(&document);
-        let serde = bench_parse_serde_repr(&document);
-        accepted += u64::from(hand.is_some());
-        refused += u64::from(hand.is_none());
-        if hand != serde {
-            let stricter =
-                hand.is_none() && serde_json::from_slice::<serde_json::Value>(&document).is_err();
-            assert!(
-                stricter,
-                "case {case}: {}\n hand: {hand:?}\nserde: {serde:?}",
-                document.escape_ascii()
-            );
+        if parses_like_the_serde_twin(case, &document) {
+            accepted += 1;
+        } else {
+            refused += 1;
         }
     });
     if !cfg!(miri) {
@@ -368,6 +386,31 @@ fn request_headers_parse_like_the_serde_twin() {
             accepted > 1_000 && refused > 1_000,
             "{accepted} / {refused}"
         );
+    }
+}
+
+/// What hosts write is compared in one go: the start of the document, every
+/// key, the separators of the headers.  One byte more, less or other, wherever
+/// it is, and the parser must read it as byte by byte.
+#[test]
+fn a_usual_request_header_with_one_byte_changed_parses_like_the_serde_twin() {
+    const USUAL: &[u8] = br#"{"v":1,"method":"POST","path":"/a?b=c","headers":{"host":"h","accept":"*/*","sec-ch-ua":"\"a\"","x":""},"app":"a","remote_addr":"[::1]:80","scheme":"https","principal":{"name":"n","authorities":["A","B"],"attributes":{"k":"v"}},"query":"q","other":[1]}"#;
+    assert!(parses_like_the_serde_twin("usual", USUAL));
+    // Interpreted, a few of the places have to do.
+    for at in (0..USUAL.len()).step_by(if cfg!(miri) { 47 } else { 1 }) {
+        let (before, after) = USUAL.split_at(at);
+        let changed = [before, &after[1..]].concat();
+        parses_like_the_serde_twin(format_args!("{at} missing"), &changed);
+        for byte in *b" \"\\,:{}[]n1v\0\xFF" {
+            let changed = [before, &[byte], after].concat();
+            parses_like_the_serde_twin(format_args!("{at} inserted"), &changed);
+            let changed = [before, &[byte], &after[1..]].concat();
+            parses_like_the_serde_twin(format_args!("{at} replaced"), &changed);
+        }
+        assert!(!parses_like_the_serde_twin(
+            format_args!("{at} cut"),
+            before
+        ));
     }
 }
 
@@ -473,6 +516,7 @@ fn latin1_bytes(value: &serde_json::Value) -> Vec<u8> {
 /// A `422` body: mostly a validation envelope with something odd about it.
 fn validation_body(rng: &mut Rng) -> Vec<u8> {
     let mut json = Json {
+        compact: rng.one_in(4),
         rng,
         out: Vec::new(),
     };

@@ -35,6 +35,14 @@ use super::{
 )]
 #[case(br#"{"v":1,"v":1,"method":"GET","path":"/p"}"#, "duplicate field `v`")]
 #[case(
+    br#"{"v":1,"method":"GET","path":"/p","remote_addr":null,"remote_addr":"b"}"#,
+    "duplicate field `remote_addr`"
+)]
+#[case(
+    br#"{"v":1,"method":"GET","path":"/p","scheme":"http","scheme":null}"#,
+    "duplicate field `scheme`"
+)]
+#[case(
     br#"{"v":-1,"method":"GET","path":"/p"}"#,
     "invalid negative value for `v`"
 )]

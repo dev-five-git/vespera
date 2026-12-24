@@ -10,9 +10,11 @@
 const ONES: u64 = u64::MAX / 255;
 /// The high bit of every byte.
 const HIGHS: u64 = ONES << 7;
-/// A space, `"` and `\` in every byte.
-const SPACES: u64 = ONES * 0x20;
-const QUOTES: u64 = ONES * 0x22;
+/// XOR with this swaps `"` (`0x22`) and the space (`0x20`) in every byte: the
+/// quote and the control characters are then all below `0x21`, one comparison.
+const QUOTE_FOR_SPACE: u64 = ONES * 0x02;
+const LOWEST_PLAIN: u64 = ONES * 0x21;
+/// A `\` in every byte.
 const BACKSLASHES: u64 = ONES * 0x5C;
 
 /// A run this long goes on in blocks of the same size.  Most header values are
@@ -22,12 +24,10 @@ const BLOCK: usize = 64;
 /// Flag (with its high bit) every byte of `word` that is `"`, `\` or a control
 /// character.  Only the lowest flag below `0x80` is exact (Mycroft's test: a
 /// borrow reaches only bytes above a flagged one), and a byte `>= 0x80` may be
-/// flagged as well; [`run_end`] masks or adds those.
+/// flagged as well; [`after_run`] masks or adds those.
 #[inline]
 const fn stops(word: u64) -> u64 {
-    word.wrapping_sub(SPACES)
-        | (word ^ QUOTES).wrapping_sub(ONES)
-        | (word ^ BACKSLASHES).wrapping_sub(ONES)
+    (word ^ QUOTE_FOR_SPACE).wrapping_sub(LOWEST_PLAIN) | (word ^ BACKSLASHES).wrapping_sub(ONES)
 }
 
 /// Whether `byte` ends a plain run: `"`, `\`, a control character and, for a
@@ -37,15 +37,23 @@ pub const fn is_stop<const LATIN1: bool>(byte: u8) -> bool {
     matches!(byte, b'"' | b'\\' | 0..=0x1F) || (LATIN1 && byte >= 0x80)
 }
 
-/// Index of the first byte at or after `at` that ends a plain run (see
-/// [`is_stop`]), or `bytes.len()` when the run reaches the end.
+/// Index of the first byte at or after `at` that ends a plain run, or
+/// `bytes.len()` when the run reaches the end (see [`after_run`]).
+#[inline]
+pub fn run_end<const LATIN1: bool>(bytes: &[u8], at: usize) -> usize {
+    bytes.len() - after_run::<LATIN1>(bytes.get(at..).unwrap_or_default()).len()
+}
+
+/// What follows the plain run `rest` starts with: it starts with the byte that
+/// ends the run (see [`is_stop`]), or is empty when nothing does.
 ///
 /// `LATIN1 = false` scans UTF-8 text, where a byte `>= 0x80` is plain;
 /// `LATIN1 = true` scans a header value, where it needs its own encoding.
 #[inline]
-pub fn run_end<const LATIN1: bool>(bytes: &[u8], mut at: usize) -> usize {
-    let long = at + BLOCK;
-    while let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+pub fn after_run<const LATIN1: bool>(mut rest: &[u8]) -> &[u8] {
+    // What is left once a block has been read in words.
+    let long = rest.len().wrapping_sub(BLOCK);
+    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
         let word = u64::from_le_bytes(*chunk);
         let flags = if LATIN1 {
             (stops(word) | word) & HIGHS
@@ -53,19 +61,21 @@ pub fn run_end<const LATIN1: bool>(bytes: &[u8], mut at: usize) -> usize {
             stops(word) & !word & HIGHS
         };
         if flags != 0 {
-            return at + flags.trailing_zeros() as usize / 8;
+            return rest
+                .get(flags.trailing_zeros() as usize / 8..)
+                .unwrap_or_default();
         }
-        at += 8;
-        if at == long {
-            at = skip_blocks::<LATIN1>(bytes, at);
+        rest = tail;
+        if rest.len() == long {
+            rest = skip_blocks::<LATIN1>(rest);
         }
     }
-    while let Some(&byte) = bytes.get(at)
+    while let Some((&byte, tail)) = rest.split_first()
         && !is_stop::<LATIN1>(byte)
     {
-        at += 1;
+        rest = tail;
     }
-    at
+    rest
 }
 
 /// Whether any byte of `block` [`is_stop`].
@@ -83,15 +93,15 @@ pub fn has_stop<const LATIN1: bool, const N: usize>(block: &[u8; N]) -> bool {
     stops != 0
 }
 
-/// Step over the whole blocks of plain bytes from `at` on.
+/// What follows the whole blocks of plain bytes `rest` starts with.
 #[inline(never)]
-fn skip_blocks<const LATIN1: bool>(bytes: &[u8], mut at: usize) -> usize {
-    while let Some(block) = bytes.get(at..).and_then(<[u8]>::first_chunk::<BLOCK>)
+fn skip_blocks<const LATIN1: bool>(mut rest: &[u8]) -> &[u8] {
+    while let Some((block, tail)) = rest.split_first_chunk::<BLOCK>()
         && !has_stop::<LATIN1, BLOCK>(block)
     {
-        at += BLOCK;
+        rest = tail;
     }
-    at
+    rest
 }
 
 #[cfg(test)]

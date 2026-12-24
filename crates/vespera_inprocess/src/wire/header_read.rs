@@ -31,7 +31,7 @@
 use std::borrow::Cow;
 
 use super::header_pairs::Span;
-use super::scan::run_end;
+use super::scan::{after_run, run_end};
 use super::{HeaderPairs, WireRequestHeader};
 
 /// Parser for the optional `principal` object (split out to keep this file
@@ -126,9 +126,7 @@ pub(super) fn parse_into<'a>(
 
 /// [`parse_into`] for text already known to be UTF-8.
 fn parse_text<'a>(text: &'a str, out: &mut WireRequestHeader<'a>) -> Result<(), Rejected> {
-    let mut parser = Parser::new(text);
-    parser.parse_header(out)?;
-    parser.finish(TRAILING_MSG)
+    Parser::new(text).parse_header(out)
 }
 
 /// The reason a header that stops being UTF-8 at `valid_up_to` is rejected:
@@ -149,30 +147,97 @@ fn invalid_utf8_reason(input: &[u8], valid_up_to: usize) -> Rejected {
     }
 }
 
-/// The known fields already read, one bit each: serde rejects a repeated known
-/// field, even one whose value was `null`.
-#[derive(Default)]
-struct Seen(u16);
+/// How hosts start the header, up to the next key.
+const USUAL_START: &str = "{\"v\":1,\"";
+const _: () = assert!(super::WIRE_VERSION == 1, "keep USUAL_START in sync");
 
-impl Seen {
-    const V: u16 = 1;
-    const METHOD: u16 = 1 << 1;
-    const PATH: u16 = 1 << 2;
-    const QUERY: u16 = 1 << 3;
-    const HEADERS: u16 = 1 << 4;
-    const APP: u16 = 1 << 5;
-    const REMOTE_ADDR: u16 = 1 << 6;
-    const SCHEME: u16 = 1 << 7;
-    const PRINCIPAL: u16 = 1 << 8;
+/// The name of a known field, prepared for one comparison with what comes next:
+/// the first eight bytes of `name":` (or as many as there are) as the low bytes
+/// of a word.
+pub(super) struct Key {
+    name: &'static str,
+    word: u64,
+    mask: u64,
+    /// What follows those bytes.
+    rest: &'static [u8],
+}
 
-    /// Record `field`, or reject its second occurrence.
-    #[inline]
-    const fn first(&mut self, field: u16, duplicate: Rejected) -> Result<(), Rejected> {
-        if self.0 & field != 0 {
-            return Err(duplicate);
+impl Key {
+    /// `text` is `name":`.
+    const fn new(name: &'static str, text: &'static str) -> Self {
+        let text = text.as_bytes();
+        let (mut word, mut mask, mut at) = (0, 0, 0);
+        while at < 8 && at < text.len() {
+            word |= (text[at] as u64) << (8 * at);
+            mask |= 0xFF << (8 * at);
+            at += 1;
         }
-        self.0 |= field;
-        Ok(())
+        Self {
+            name,
+            word,
+            mask,
+            rest: text.split_at(at).1,
+        }
+    }
+}
+
+/// The known fields of an object, those first that hosts send most: the loop
+/// over a constant table compiles to one comparison per field.
+macro_rules! keys {
+    ($($name:literal => $field:expr),+ $(,)?) => {
+        [$((Key::new($name, concat!($name, "\":")), $field)),+]
+    };
+}
+use keys;
+
+/// A known field of the wire header.
+#[derive(Clone, Copy)]
+enum Field {
+    V,
+    Method,
+    Path,
+    Query,
+    Headers,
+    App,
+    RemoteAddr,
+    Scheme,
+    Principal,
+}
+
+const FIELDS: [(Key, Field); 9] = keys! {
+    "method" => Field::Method,
+    "path" => Field::Path,
+    "headers" => Field::Headers,
+    "remote_addr" => Field::RemoteAddr,
+    "scheme" => Field::Scheme,
+    "principal" => Field::Principal,
+    "query" => Field::Query,
+    "app" => Field::App,
+    "v" => Field::V,
+};
+
+impl Field {
+    /// The bit that marks the field as read.
+    #[inline]
+    const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    /// Why a second value of the field is rejected (as serde does, even when
+    /// the first one was `null`).
+    #[cold]
+    const fn duplicate(self) -> Rejected {
+        match self {
+            Self::V => "duplicate field `v`",
+            Self::Method => "duplicate field `method`",
+            Self::Path => "duplicate field `path`",
+            Self::Query => "duplicate field `query`",
+            Self::Headers => "duplicate field `headers`",
+            Self::App => "duplicate field `app`",
+            Self::RemoteAddr => "duplicate field `remote_addr`",
+            Self::Scheme => "duplicate field `scheme`",
+            Self::Principal => "duplicate field `principal`",
+        }
     }
 }
 
@@ -190,79 +255,132 @@ impl<'a> Parser<'a> {
         Self { text, pos: 0 }
     }
 
-    fn parse_header(&mut self, out: &mut WireRequestHeader<'a>) -> Result<(), Rejected> {
-        self.expect(b'{', "expected '{'")?;
-        let mut seen = Seen::default();
-        // Empty object: method/path missing -> reported below.
-        if !self.eat(b'}') {
+    /// Parse the whole header.
+    ///
+    /// Like every function that reads a container, it works on a copy of the
+    /// parser and lends it only to functions that are inlined, the others get a
+    /// copy of their own ([`Self::apart`]): the position stays in a register.
+    fn parse_header(mut self, out: &mut WireRequestHeader<'a>) -> Result<(), Rejected> {
+        let mut seen = 0;
+        let mut empty = false;
+        if self.text.starts_with(USUAL_START) {
+            out.v = super::WIRE_VERSION;
+            seen = Field::V.bit();
+            self.pos = USUAL_START.len() - 1;
+        } else {
+            self.expect(b'{', "expected '{'")?;
+            // Empty object: method/path missing -> reported below.
+            empty = self.eat(b'}');
+        }
+        if !empty {
             loop {
-                let key = self.read_string()?;
-                self.expect(b':', "expected ':'")?;
-                // Match known fields by content; every field is written in
-                // place, so the header (its inline header slots included) is
-                // never moved out of the caller's slot.
-                match key.as_ref() {
-                    "v" => {
-                        seen.first(Seen::V, "duplicate field `v`")?;
-                        out.v = self.read_version()?;
+                if let Some(field) = self.read_key(&FIELDS)? {
+                    if seen & field.bit() != 0 {
+                        return Err(field.duplicate());
                     }
-                    "method" => {
-                        seen.first(Seen::METHOD, "duplicate field `method`")?;
-                        out.method = self.read_string()?;
+                    seen |= field.bit();
+                    // Every field is written in place, so the header (its
+                    // inline header slots included) is never moved out of the
+                    // caller's slot.
+                    match field {
+                        Field::V => out.v = self.read_version()?,
+                        Field::Headers => self.pos = self.read_headers(&mut out.headers)?,
+                        Field::Principal => (out.principal, self.pos) = self.read_principal()?,
+                        Field::App | Field::RemoteAddr | Field::Scheme
+                            if self.peek() == Some(b'n') =>
+                        {
+                            // What it is already.
+                            self.apart(|parser| parser.expect_literal("null"))?;
+                        }
+                        _ => {
+                            let text = self.read_text()?;
+                            match field {
+                                Field::Method => out.method = text,
+                                Field::Path => out.path = text,
+                                Field::Query => out.query = text,
+                                Field::App => out.app = Some(text),
+                                Field::RemoteAddr => out.remote_addr = Some(text),
+                                _ => out.scheme = Some(text),
+                            }
+                        }
                     }
-                    "path" => {
-                        seen.first(Seen::PATH, "duplicate field `path`")?;
-                        out.path = self.read_string()?;
-                    }
-                    "query" => {
-                        seen.first(Seen::QUERY, "duplicate field `query`")?;
-                        out.query = self.read_string()?;
-                    }
-                    "headers" => {
-                        seen.first(Seen::HEADERS, "duplicate field `headers`")?;
-                        self.pos = self.read_headers(&mut out.headers)?;
-                    }
-                    "app" => {
-                        seen.first(Seen::APP, "duplicate field `app`")?;
-                        out.app = self.read_opt_string()?;
-                    }
-                    "remote_addr" => {
-                        seen.first(Seen::REMOTE_ADDR, "duplicate field `remote_addr`")?;
-                        out.remote_addr = self.read_opt_string()?;
-                    }
-                    "scheme" => {
-                        seen.first(Seen::SCHEME, "duplicate field `scheme`")?;
-                        out.scheme = self.read_opt_string()?;
-                    }
-                    "principal" => {
-                        seen.first(Seen::PRINCIPAL, "duplicate field `principal`")?;
-                        out.principal = self.read_principal()?;
-                    }
+                } else {
                     // Unknown (forward-compat) key: iteratively
                     // validate-and-skip its value (no native recursion).
-                    _ => self.skip_value()?,
+                    self.apart(Self::skip_value)?;
                 }
                 if self.closes(b'}', "expected ',' or '}' in wire header object")? {
                     break;
                 }
             }
         }
-        if seen.0 & Seen::METHOD == 0 {
+        if seen & Field::Method.bit() == 0 {
             return Err("missing field `method`");
         }
-        if seen.0 & Seen::PATH == 0 {
+        if seen & Field::Path.bit() == 0 {
             return Err("missing field `path`");
         }
-        Ok(())
+        self.finish(TRAILING_MSG)
+    }
+
+    /// Run `read` on a copy of the parser and go on where it stopped.
+    #[inline]
+    fn apart<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Rejected>,
+    ) -> Result<T, Rejected> {
+        let mut copy = *self;
+        let value = read(&mut copy)?;
+        self.pos = copy.pos;
+        Ok(value)
+    }
+
+    /// Read a key and its `:`, and look it up in `keys`.
+    #[expect(clippy::inline_always, reason = "see Parser::open_string")]
+    #[inline(always)]
+    fn read_key<F: Copy, const N: usize>(
+        &mut self,
+        keys: &[(Key, F); N],
+    ) -> Result<Option<F>, Rejected> {
+        if let Some((field, len)) = self.plain_key(keys) {
+            self.pos += len;
+            return Ok(Some(field));
+        }
+        self.apart(|parser| {
+            let name = parser.read_string()?;
+            parser.expect(b':', "expected ':'")?;
+            let known = keys.iter().find(|(key, _)| key.name == name);
+            Ok(known.map(|(_, field)| *field))
+        })
+    }
+
+    /// The field whose name comes next, as hosts write it (no space around it,
+    /// no escape in it), and how long it is with its quotes and `:`.
+    #[expect(clippy::inline_always, reason = "see Parser::open_string")]
+    #[inline(always)]
+    fn plain_key<F: Copy, const N: usize>(self, keys: &[(Key, F); N]) -> Option<(F, usize)> {
+        let next = self.text.as_bytes().get(self.pos..)?;
+        let (start, rest) = next.split_first_chunk::<9>()?;
+        let [b'"', word @ ..] = start else {
+            return None;
+        };
+        let word = u64::from_le_bytes(*word);
+        for (key, field) in keys {
+            if word & key.mask == key.word && rest.starts_with(key.rest) {
+                return Some((*field, key.name.len() + 3));
+            }
+        }
+        None
     }
 
     /// Parse a JSON object of `string -> string` into the flat list of
-    /// `(name, value)` pairs.  Repeated names are preserved (matching the
-    /// previous `de_cow_pairs` `Vec` behaviour — no dedup).
+    /// `(name, value)` pairs, and return the position behind it.  Repeated names
+    /// are preserved (matching the previous `de_cow_pairs` `Vec` behaviour — no
+    /// dedup).
     ///
-    /// Works on a copy of the parser and returns the position behind the
-    /// object: as no call in the loop is given a reference to that copy, its
-    /// position stays in a register (1 % of a dispatch with 16 headers).
+    /// The loop goes from string to string in what is left of the text, and
+    /// needs the position only where the header is not written as hosts do:
+    /// 3 % of a dispatch with 16 headers.
     fn read_headers(mut self, out: &mut HeaderPairs<'a>) -> Result<usize, Rejected> {
         self.expect(b'{', "expected '{'")?;
         if self.eat(b'}') {
@@ -270,39 +388,69 @@ impl<'a> Parser<'a> {
             return Ok(self.pos);
         }
         out.set_source(self.text);
+        self.expect(b'"', "expected string")?;
+        let mut rest = self.rest();
         loop {
-            let name = self.read_header_string(out)?;
-            self.expect(b':', "expected ':'")?;
-            let value = self.read_header_string(out)?;
+            // Behind the opening quote of a name.
+            let (name, after, usual) = self.read_header_string::<b':'>(rest, out)?;
+            let value = if usual {
+                after
+            } else {
+                self.pos = self.pos_of(after);
+                self.expect(b':', "expected ':'")?;
+                self.expect(b'"', "expected string")?;
+                self.rest()
+            };
+            let (value, after, usual) = self.read_header_string::<b','>(value, out)?;
             if out.len() == MAX_REQUEST_HEADERS {
                 return Err(TOO_MANY_HEADERS_MSG);
             }
             out.push(name, value);
-            if self.closes(b'}', "expected ',' or '}' in headers object")? {
-                return Ok(self.pos);
-            }
+            rest = if usual {
+                after
+            } else {
+                self.pos = self.pos_of(after);
+                if self.closes(b'}', "expected ',' or '}' in headers object")? {
+                    return Ok(self.pos);
+                }
+                self.expect(b'"', "expected string")?;
+                self.rest()
+            };
         }
     }
 
-    /// Read one string of the `headers` object as a span: its range of the
-    /// input, or of the list's buffer when it had to be decoded.
+    /// Read a string of the `headers` object as a span: its range of the input,
+    /// or of the list's buffer when it had to be decoded.  `rest` starts behind
+    /// its opening quote.
+    ///
+    /// Hosts write nothing but `SEPARATOR` between it and the next string: then
+    /// what is returned with the span is what follows the opening quote of that
+    /// string, and `true`; otherwise what follows the closing quote of this one.
     #[expect(clippy::inline_always, reason = "see Parser::open_string")]
     #[inline(always)]
-    fn read_header_string(&mut self, out: &mut HeaderPairs<'a>) -> Result<Span, Rejected> {
-        let start = self.open_string()?;
-        if self.cur() == Some(b'"') {
-            let span = Span::plain(start, self.pos);
-            self.pos += 1;
-            return Ok(span);
+    fn read_header_string<const SEPARATOR: u8>(
+        mut self,
+        rest: &'a [u8],
+        out: &mut HeaderPairs<'a>,
+    ) -> Result<(Span, &'a [u8], bool), Rejected> {
+        let start = self.pos_of(rest);
+        let end = after_run::<false>(rest);
+        self.pos = self.pos_of(end);
+        let span = Span::plain(start, self.pos);
+        if let Some(after) = end.strip_prefix(&[b'"', SEPARATOR, b'"']) {
+            return Ok((span, after, true));
+        }
+        self.at_quote_or_escape()?;
+        if let [b'"', after @ ..] = end {
+            return Ok((span, after, false));
         }
         let (span, end) = self.read_escaped_header_string(start, out)?;
         self.pos = end;
-        Ok(span)
+        Ok((span, self.rest(), false))
     }
 
     /// The string of the `headers` object that starts at `start` and whose
-    /// first escape the parser stands on, and the position behind it (see
-    /// [`Self::read_headers`]).
+    /// first escape the parser stands on, and the position behind it.
     #[cold]
     #[inline(never)]
     fn read_escaped_header_string(
@@ -316,30 +464,28 @@ impl<'a> Parser<'a> {
         Ok((span, self.pos))
     }
 
-    /// Parse `app` / `remote_addr` / `scheme`: a JSON string (borrow/owned) or `null` (`None`),
-    /// matching serde's `deserialize_option` -> string-or-null contract.
-    fn read_opt_string(&mut self) -> Result<Option<Cow<'a, str>>, Rejected> {
-        if self.peek() == Some(b'n') {
-            self.expect_literal("null")?;
-            Ok(None)
-        } else {
-            Ok(Some(self.read_string()?))
-        }
-    }
-
     /// Read a JSON string, returning a borrowed slice when the value has no
     /// escapes and an owned decode otherwise.  Errors on unterminated strings
     /// and unescaped control characters (both of which `serde_json` rejects).
     pub(super) fn read_string(&mut self) -> Result<Cow<'a, str>, Rejected> {
+        self.read_text()
+    }
+
+    /// [`Self::read_string`] for the functions that read a container.
+    #[expect(clippy::inline_always, reason = "see Parser::open_string")]
+    #[inline(always)]
+    fn read_text(&mut self) -> Result<Cow<'a, str>, Rejected> {
         let start = self.open_string()?;
         if self.cur() == Some(b'"') {
             let plain = self.slice(start);
             self.pos += 1;
             return Ok(Cow::Borrowed(plain));
         }
-        let mut owned = String::with_capacity(self.raw_len(start));
-        self.decode_string(start, &mut owned)?;
-        Ok(Cow::Owned(owned))
+        self.apart(|parser| {
+            let mut owned = String::with_capacity(parser.raw_len(start));
+            parser.decode_string(start, &mut owned)?;
+            Ok(Cow::Owned(owned))
+        })
     }
 
     /// Step over the opening quote of a string and its first plain run; the
@@ -347,7 +493,7 @@ impl<'a> Parser<'a> {
     /// where the string's text starts.
     #[expect(
         clippy::inline_always,
-        reason = "called for every string: with this and the two functions around it inlined a \
+        reason = "called for every string: with this and the functions around it inlined a \
                   header parses in 11-25 % less time (left alone, the compiler makes them calls)"
     )]
     #[inline(always)]
@@ -363,6 +509,12 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn skip_run(&mut self) -> Result<(), Rejected> {
         self.pos = run_end::<false>(self.text.as_bytes(), self.pos);
+        self.at_quote_or_escape()
+    }
+
+    /// Reject a plain run that ends in anything else.
+    #[inline]
+    fn at_quote_or_escape(&self) -> Result<(), Rejected> {
         match self.cur() {
             Some(b'"' | b'\\') => Ok(()),
             Some(_) => Err("control character in string"),
@@ -434,8 +586,7 @@ impl<'a> Parser<'a> {
         let code_point = match hi {
             0xD800..=0xDBFF => {
                 // High surrogate: must be followed by `\uYYYY` low surrogate.
-                let rest = self.text.as_bytes().get(self.pos..).unwrap_or_default();
-                if !rest.starts_with(b"\\u") {
+                if !self.rest().starts_with(b"\\u") {
                     return Err("unpaired surrogate in unicode escape");
                 }
                 self.pos += 2;
@@ -640,6 +791,19 @@ impl<'a> Parser<'a> {
         self.text.as_bytes().get(self.pos).copied()
     }
 
+    /// What is still to be read.  `get` instead of a slice index: past the end
+    /// it is empty, so no edit can turn a position into a panic.
+    #[inline]
+    fn rest(self) -> &'a [u8] {
+        self.text.as_bytes().get(self.pos..).unwrap_or_default()
+    }
+
+    /// The position at which only `rest`, an end of the text, is left.
+    #[inline]
+    const fn pos_of(self, rest: &[u8]) -> usize {
+        self.text.len() - rest.len()
+    }
+
     /// Skip JSON whitespace (space, tab, newline, carriage return) and return
     /// the next byte without consuming it.
     #[inline]
@@ -692,10 +856,7 @@ impl<'a> Parser<'a> {
 
     /// Consume an exact ASCII literal (e.g. `null`), or error.
     fn expect_literal(&mut self, literal: &str) -> Result<(), Rejected> {
-        // `get` instead of a slice index: past the end it folds into the error
-        // arm, so no edit can turn a position into a panic.
-        let rest = self.text.as_bytes().get(self.pos..).unwrap_or_default();
-        if rest.starts_with(literal.as_bytes()) {
+        if self.rest().starts_with(literal.as_bytes()) {
             self.pos += literal.len();
             Ok(())
         } else {
@@ -792,7 +953,24 @@ impl ContainerStack {
 
 #[cfg(test)]
 mod tests {
-    use super::ContainerStack;
+    use super::{ContainerStack, Key};
+
+    #[test]
+    fn a_key_is_compared_as_a_word_and_what_does_not_fit_into_it() {
+        for (name, text) in [
+            ("v", "v\":"),
+            ("method", "method\":"),
+            ("headers", "headers\":"),
+        ] {
+            let key = Key::new(name, text);
+            let in_word = text.len().min(8);
+            let mut word = [0; 8];
+            word[..in_word].copy_from_slice(&text.as_bytes()[..in_word]);
+            assert_eq!(key.word, u64::from_le_bytes(word), "{name}");
+            assert_eq!(key.mask, u64::MAX >> (64 - 8 * in_word), "{name}");
+            assert_eq!(key.rest, &text.as_bytes()[in_word..], "{name}");
+        }
+    }
 
     #[test]
     fn popping_empty_container_stack_is_a_no_op() {

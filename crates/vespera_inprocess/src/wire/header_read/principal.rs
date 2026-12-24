@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Parser, Rejected};
+use super::{Key, Parser, Rejected, keys};
 use crate::{Principal, PrincipalData};
 
 /// Maximum number of `authorities` and of `attributes` entries accepted in
@@ -39,6 +39,20 @@ const _: () = assert!(
 fn reject_duplicate<T>(slot: Option<&T>, duplicate: Rejected) -> Result<(), Rejected> {
     slot.map_or(Ok(()), |_| Err(duplicate))
 }
+
+/// A known field of the principal object.
+#[derive(Clone, Copy)]
+enum Field {
+    Name,
+    Authorities,
+    Attributes,
+}
+
+const FIELDS: [(Key, Field); 3] = keys! {
+    "name" => Field::Name,
+    "authorities" => Field::Authorities,
+    "attributes" => Field::Attributes,
+};
 
 /// The brackets and reasons of one bounded `principal` container.
 struct Bounded {
@@ -70,11 +84,12 @@ impl Parser<'_> {
     /// straight into the shared [`Principal`] the request extension carries
     /// (a plain string is copied once, an escaped one moved; a repeated
     /// attribute key keeps its last value) — the one `Arc` allocated here is
-    /// what every later extraction clones instead of the fields.
-    pub(super) fn read_principal(&mut self) -> Result<Option<Principal>, Rejected> {
+    /// what every later extraction clones instead of the fields.  Returned with
+    /// the position behind the value (see `Parser::parse_header`).
+    pub(super) fn read_principal(mut self) -> Result<(Option<Principal>, usize), Rejected> {
         if self.peek() == Some(b'n') {
-            self.expect_literal("null")?;
-            return Ok(None);
+            self.apart(|parser| parser.expect_literal("null"))?;
+            return Ok((None, self.pos));
         }
         self.expect(b'{', "expected '{'")?;
         let mut name: Option<String> = None;
@@ -82,45 +97,45 @@ impl Parser<'_> {
         let mut attributes: Option<BTreeMap<String, String>> = None;
         if !self.eat(b'}') {
             loop {
-                let key = self.read_string()?;
-                self.expect(b':', "expected ':'")?;
-                match key.as_ref() {
-                    "name" => {
+                match self.read_key(&FIELDS)? {
+                    Some(Field::Name) => {
                         reject_duplicate(name.as_ref(), "duplicate field `name`")?;
-                        name = Some(self.read_string()?.into_owned());
+                        name = Some(self.read_text()?.into_owned());
                     }
-                    "authorities" => {
+                    Some(Field::Authorities) => {
                         reject_duplicate(authorities.as_ref(), "duplicate field `authorities`")?;
-                        authorities =
-                            Some(self.read_bounded(&AUTHORITIES, |p| {
-                                Ok(p.read_string()?.into_owned())
-                            })?);
+                        authorities = Some(
+                            self.read_bounded(&AUTHORITIES, |p| Ok(p.read_text()?.into_owned()))?,
+                        );
                     }
-                    "attributes" => {
+                    Some(Field::Attributes) => {
                         reject_duplicate(attributes.as_ref(), "duplicate field `attributes`")?;
                         attributes = Some(self.read_bounded(&ATTRIBUTES, |p| {
-                            let key = p.read_string()?.into_owned();
+                            let key = p.read_text()?.into_owned();
                             p.expect(b':', "expected ':'")?;
-                            Ok((key, p.read_string()?.into_owned()))
+                            Ok((key, p.read_text()?.into_owned()))
                         })?);
                     }
-                    _ => self.skip_value()?,
+                    None => self.apart(Self::skip_value)?,
                 }
                 if self.closes(b'}', "expected ',' or '}' in principal object")? {
                     break;
                 }
             }
         }
-        Ok(Some(Principal::new(PrincipalData {
+        let principal = Principal::new(PrincipalData {
             name: name.ok_or("missing field `name` in `principal`")?,
             authorities: authorities.unwrap_or_default(),
             attributes: attributes.unwrap_or_default(),
-        })))
+        });
+        Ok((Some(principal), self.pos))
     }
 
     /// Parse the container `kind` whose elements `item` reads into `C`,
     /// rejecting more than [`MAX_PRINCIPAL_ENTRIES`] elements (counted as
     /// read, so a repeated attribute key still counts).
+    #[expect(clippy::inline_always, reason = "see Parser::open_string")]
+    #[inline(always)]
     fn read_bounded<T, C: Default + Extend<T>>(
         &mut self,
         kind: &Bounded,

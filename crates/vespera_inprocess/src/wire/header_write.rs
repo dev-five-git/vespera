@@ -25,7 +25,7 @@
 
 use crate::envelope::ResponseMetadata;
 
-use super::scan::{is_stop, run_end};
+use super::scan::{after_run, is_stop};
 use super::{STACK_CAP, WIRE_VERSION};
 
 /// Byte sink abstraction so one serializer serves both the growable
@@ -127,15 +127,16 @@ fn write_header_value<S: JsonSink>(sink: &mut S, value: &http::HeaderValue) {
 /// `>= 0x80` is plain; `LATIN1 = true`: it is one Latin-1 `char`, re-encoded
 /// as two UTF-8 bytes.
 pub(super) fn write_text<S: JsonSink, const LATIN1: bool>(sink: &mut S, bytes: &[u8]) {
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first() {
         if is_stop::<LATIN1>(byte) {
             write_special(sink, byte);
-            at += 1;
+            rest = tail;
         } else {
-            let end = run_end::<LATIN1>(bytes, at);
-            sink.put(bytes.get(at..end).unwrap_or_default());
-            at = end;
+            let stop = after_run::<LATIN1>(rest);
+            let run = rest.len() - stop.len();
+            sink.put(rest.get(..run).unwrap_or_default());
+            rest = stop;
         }
     }
 }

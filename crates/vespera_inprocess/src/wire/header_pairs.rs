@@ -51,7 +51,7 @@ pub struct Span {
 impl Span {
     /// The plain string at `start..end` of the header JSON.
     #[inline]
-    pub fn plain(start: usize, end: usize) -> Self {
+    pub const fn plain(start: usize, end: usize) -> Self {
         Self {
             start: offset(start),
             end: offset(end),
@@ -60,9 +60,14 @@ impl Span {
 }
 
 /// A position inside the wire header (bounded by the header cap above).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_WIRE_HEADER_BYTES is far below; a check costs 1 % of a request with 16 headers"
+)]
 #[inline]
-fn offset(at: usize) -> u32 {
-    u32::try_from(at).unwrap_or(u32::MAX)
+const fn offset(at: usize) -> u32 {
+    debug_assert!(at < DECODED as usize);
+    at as u32
 }
 
 /// One request header.
