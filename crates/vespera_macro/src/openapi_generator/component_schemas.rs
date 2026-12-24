@@ -884,7 +884,9 @@ mod rust_scope;
 pub(super) mod shared_idents;
 
 use refs::{path_refs, reach};
+pub use request_types::{Words, before_return};
 pub(super) use request_types::{handler_parameters, request_types};
+pub use shared_idents::{declared_ident, next_path};
 
 #[cfg(test)]
 mod tests;

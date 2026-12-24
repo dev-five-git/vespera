@@ -49,6 +49,8 @@ use crate::schema_macro::module_scope::{
 mod aliases;
 mod homonyms;
 
+pub use homonyms::next_path;
+
 /// The Rust idents the lookup by name may answer with another type than the one
 /// a use means, and the crate paths of the declarations of each
 /// (`crate::b::Page`).
@@ -106,7 +108,7 @@ fn in_scope(segments: &[String], module: &[String]) -> Option<Vec<String>> {
 /// The Rust ident a struct was declared with: its recorded one (a renamed
 /// type), else the one its source identity (`file::Ident@line:column`) names,
 /// else (no identity) its name.
-pub(super) fn declared_ident(meta: &StructMetadata) -> &str {
+pub fn declared_ident(meta: &StructMetadata) -> &str {
     let identified = || {
         let (base, _) = meta.source_identity.as_deref()?.rsplit_once('@')?;
         Some(base.rsplit_once("::")?.1.trim_start_matches("r#"))

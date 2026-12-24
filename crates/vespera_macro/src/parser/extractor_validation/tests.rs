@@ -444,9 +444,9 @@ fn schema_type_of_the_same_name_elsewhere_does_not_hide_an_import() {
     assert!(err.to_string().contains("Bar"), "{err}");
 }
 
-/// `Both::non_schema` scans a route file once: the second ask answers the same
-/// names (the same `Rc`), a plain map answers through the trait's default, and a
-/// file with no AST answers nothing.
+/// `RouteFiles::non_schema` scans a route file once: the second ask answers the
+/// same names (the same `Rc`), a plain map answers through the trait's default,
+/// and a file with no AST answers nothing.
 #[test]
 fn non_schema_names_are_computed_once_per_file() {
     let file: syn::File = syn::parse_quote! {
@@ -455,8 +455,12 @@ fn non_schema_names_are_computed_once_per_file() {
         pub struct Documented { pub b: u8 }
     };
     let asts = HashMap::from([("routes/a.rs".to_string(), file)]);
-    let none = HashMap::new();
-    let lookup = Both(&asts, &none, RefCell::default());
+    let lookup = RouteFiles {
+        collected: &asts,
+        parsed: HashMap::new(),
+        settled: HashSet::new(),
+        non_schema: RefCell::default(),
+    };
     let first = lookup
         .non_schema("routes/a.rs")
         .expect("the file has an AST");

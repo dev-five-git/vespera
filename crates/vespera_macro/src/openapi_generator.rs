@@ -16,6 +16,7 @@ use crate::{
 mod component_schemas;
 mod defaults;
 mod limits;
+mod path_keys;
 mod paths;
 mod route_claims;
 #[cfg(test)]
@@ -30,12 +31,14 @@ mod tests_state;
 mod tests_test_build_twins;
 mod workers;
 
+pub use component_schemas::{Words, before_return, declared_ident, next_path};
 use component_schemas::{build_file_cache, build_schema_lookups};
 pub use defaults::extract_default_value_from_function;
 pub use defaults::{
     install_stored_defaults, instance_defaults, process_default_functions_for,
     snapshot_stored_defaults,
 };
+pub use path_keys::PathKeys;
 use paths::build_path_items;
 pub use paths::{check_duplicate_routes, find_duplicate_operation_id};
 pub use route_claims::{RouteClaims, RouteConflict, path_shape};

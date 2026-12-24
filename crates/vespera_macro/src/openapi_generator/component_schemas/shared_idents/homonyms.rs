@@ -287,7 +287,7 @@ fn leads_elsewhere(path: &[String], documented: &[&str]) -> bool {
 /// The next path of two or more segments `text` writes from byte `at` on (`a ::
 /// b :: C`, with or without the spaces), and where. A path starting with `::` has
 /// an empty first segment.
-pub(super) fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, Range<usize>)> {
+pub fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, Range<usize>)> {
     let bytes = text.as_bytes();
     loop {
         let colon = at + text[at..].find("::")?;
