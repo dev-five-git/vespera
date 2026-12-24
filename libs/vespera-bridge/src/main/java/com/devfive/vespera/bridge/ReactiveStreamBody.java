@@ -53,9 +53,9 @@ import java.util.function.Supplier;
  * such buffers (~2.1 MiB).
  *
  * <p><strong>Threads.</strong> Everything but {@link #subscribe},
- * {@link #request}, {@link #cancel}, {@link #written} and {@link #ended} runs
- * on the streaming thread; {@link #get} may run on the event loop
- * ({@link ReactiveProxyCall#writeFromStreamingThread}). A cancelled stream (the
+ * {@link #request}, {@link #cancel}, {@link #written}, {@link #ended} and
+ * {@link #get}, which runs where the response is written (the event loop),
+ * runs on the streaming thread. A cancelled stream (the
  * client went away, the write failed) makes the next native write or flush
  * throw, which ends the Rust body.
  */
@@ -371,8 +371,8 @@ final class ReactiveStreamBody extends OutputStream
         }
         if (!open) {
             if (announcesLength && header != null) {
-                // Reactor may build the write later, on the event loop: from here on the
-                // buffer belongs to whoever takes it, not to this thread.
+                // The write is built later, on the event loop: from here on the buffer
+                // belongs to whoever takes it, not to this thread.
                 whole = held;
                 held = null;
                 call.writeFromStreamingThread(this);

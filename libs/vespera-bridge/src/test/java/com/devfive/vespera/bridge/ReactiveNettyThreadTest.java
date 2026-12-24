@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.devfive.vespera.bridge.ReactiveNettyFixture.Connection;
 import com.devfive.vespera.bridge.ReactiveNettyFixture.Response;
+import io.netty.util.concurrent.SingleThreadEventExecutor;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -20,13 +21,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import reactor.core.publisher.Hooks;
 import reactor.core.publisher.Mono;
@@ -92,8 +97,8 @@ class ReactiveNettyThreadTest {
     private Mono<Principal> principal;
     /** The last request the server got. */
     private volatile ServerHttpRequest received;
-    /** Whether a filter keeps the chain running when the server cancels the exchange. */
-    private boolean kept;
+    /** What a filter makes of the rest of the chain. */
+    private BiFunction<ServerWebExchange, Mono<Void>, Mono<Void>> filtered = (exchange, chained) -> chained;
 
     /** Outside the proxy: sees the signal the server gets, on the thread it gets it on. */
     private final WebFilter watching = (exchange, chain) -> {
@@ -104,7 +109,7 @@ class ReactiveNettyThreadTest {
         Mono<Void> chained = chain.filter(principal == null ? exchange : exchange.mutate().principal(principal).build())
                 .doFinally(signal -> ends.add(signal + " " + (ReactorNettyRequest.isCurrentThread(loop)
                         ? "on the event loop" : "on " + Thread.currentThread().getName())));
-        return kept ? chained.cache() : chained;
+        return filtered.apply(exchange, chained);
     };
 
     private ReactiveNettyFixture server(VesperaStreamingExecutor streaming) {
@@ -220,7 +225,7 @@ class ReactiveNettyThreadTest {
     @ParameterizedTest
     @ValueSource(strings = {"POST", "text/event-stream", "*/*"})
     void anAnswerForAClientThatLeft(String how) throws Exception {
-        kept = true;
+        filtered = (exchange, chained) -> chained.cache();
         CountDownLatch asked = new CountDownLatch(1);
         rust.before = () -> {
             asked.countDown();
@@ -239,6 +244,65 @@ class ReactiveNettyThreadTest {
                 assertTrue(asked.await(10, TimeUnit.SECONDS));
             }
             assertNotNull(ends.poll(10, TimeUnit.SECONDS), "the exchange never ended");
+        }
+    }
+
+    /**
+     * A filter gives up on the proxy while the answer of Rust is on its way to the event loop, and
+     * answers itself a moment later (an error page, a lookup). The response is the filter's.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"POST", "text/event-stream", "*/*"})
+    void anAnswerThatComesTooLateForAFilter(String how) throws Exception {
+        CompletableFuture<String> patience = new CompletableFuture<>();
+        CompletableFuture<Void> page = new CompletableFuture<>();
+        filtered = (exchange, chained) -> chained.timeout(Mono.fromFuture(patience),
+                Mono.fromFuture(page).then(Mono.defer(() -> {
+                    ServerHttpResponse response = exchange.getResponse();
+                    response.setStatusCode(HttpStatus.GATEWAY_TIMEOUT);
+                    return response.writeWith(Mono.just(
+                            response.bufferFactory().wrap("too late".getBytes(StandardCharsets.US_ASCII))));
+                })));
+        CountDownLatch asked = new CountDownLatch(1);
+        CountDownLatch answers = new CountDownLatch(1);
+        rust.before = () -> {
+            asked.countDown();
+            await(answers);
+        };
+        rust.stream = (header, body) -> {
+            header.accept(header(200, "{\"content-type\":\"text/plain\"}"));
+            body.write("late".getBytes(StandardCharsets.US_ASCII));
+        };
+        try (VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
+                ReactiveNettyFixture server = server(streaming); Connection client = server.connect()) {
+            client.send(how.equals("POST") ? POST : get(how));
+            await(asked);
+            SingleThreadEventExecutor loop = (SingleThreadEventExecutor) ReactorNettyRequest.eventLoop(received);
+            CountDownLatch blocked = new CountDownLatch(1);
+            CountDownLatch busy = new CountDownLatch(1);
+            loop.execute(() -> {
+                blocked.countDown();
+                await(busy);
+            });
+            await(blocked);
+            answers.countDown();
+            while (loop.pendingTasks() == 0) {
+                pause();
+            }
+            patience.complete("is over");
+            busy.countDown();
+            loop.submit(() -> { }).get(10, TimeUnit.SECONDS);
+            page.complete(null);
+            Response answered = client.read(false);
+            assertEquals("504 too late", answered.status() + " " + answered.body());
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException interrupted) {
+            throw new AssertionError(interrupted);
         }
     }
 
