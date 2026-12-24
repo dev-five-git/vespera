@@ -237,6 +237,8 @@ impl PendingDirectResponse {
             ResumableDirectWrite::Overflow(pending) if pending.body.is_some() => {
                 ResumableDirectWrite::Overflow(Self {
                     prefers_streaming: self.prefers_streaming,
+                    #[cfg(feature = "tracing")]
+                    span: self.span,
                     ..pending
                 })
             }
