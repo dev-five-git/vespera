@@ -142,6 +142,7 @@ mod tests {
         let relative_stored_path = format!("../../target/{unique}/users.rs");
         let route_storage = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "get_users".to_string(),
             method: None,
             custom_path: None,
@@ -189,6 +190,7 @@ mod tests {
 
         let route_storage = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "list_items".to_string(),
             method: None, // bare `#[route]` / `#[route(path = ...)]`
             custom_path: None,
@@ -241,6 +243,7 @@ mod tests {
         // Create StoredRouteInfo entries that match this file
         let route_storage = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "get_users".to_string(),
             method: Some("get".to_string()),
             custom_path: None,
@@ -301,6 +304,7 @@ mod tests {
 
         let route_storage = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "get_user".to_string(),
             method: Some("get".to_string()),
             custom_path: Some("/{id}".to_string()),
@@ -351,6 +355,7 @@ mod tests {
 
         let route_storage = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "list_users".to_string(),
             method: Some("get".to_string()),
             custom_path: None,
@@ -396,6 +401,7 @@ mod tests {
         // re-parsing `fn_sig_str`.
         let route_storage = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "get_items".to_string(),
             method: Some("get".to_string()),
             custom_path: None,
@@ -430,6 +436,7 @@ mod tests {
         // does NOT re-extract from fn_sig_str (expansion already did).
         let route_storage_none = vec![StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "get_items".to_string(),
             method: Some("get".to_string()),
             custom_path: None,

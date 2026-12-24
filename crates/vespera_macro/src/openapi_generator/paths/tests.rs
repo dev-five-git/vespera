@@ -331,6 +331,7 @@ fn route_storage_and_file_ast_of_one_handler(
 
     let route_storage = vec![StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: "get_users".to_string(),
         method: Some("get".to_string()),
         custom_path: None,
@@ -395,6 +396,7 @@ fn route_storage_fast_path_when_fn_not_in_file_cache() {
     ));
     let route_storage = vec![StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: "get_users".to_string(),
         method: Some("get".to_string()),
         custom_path: None,
@@ -443,6 +445,7 @@ fn route_storage_fast_path_disambiguates_same_fn_name_by_file_path() {
     let route_storage = vec![
         StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "list".to_string(),
             method: Some("get".to_string()),
             custom_path: None,
@@ -464,6 +467,7 @@ fn route_storage_fast_path_disambiguates_same_fn_name_by_file_path() {
         },
         StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "list".to_string(),
             method: Some("get".to_string()),
             custom_path: None,

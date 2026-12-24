@@ -72,6 +72,13 @@ impl CrateLayout {
         })
     }
 
+    /// [`Self::module_path_of`] for a file this crate compiles, wherever it lies.
+    /// `None` for one outside the module directory no declaration is found for.
+    pub fn loaded_module_of(&self, file: &Path) -> Option<Module> {
+        let own = self.own_module_of(file);
+        own.or_else(|| Some(self.module_of(file)).filter(|module| module.len() > 1))
+    }
+
     /// The module `file` is by its path below `module_dir` alone. No file is read
     /// for it, so a `#[path]` is not seen.
     pub fn disk_module_of(&self, file: &Path) -> Module {

@@ -8,6 +8,7 @@
 
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::post;
@@ -26,8 +27,16 @@ fn without_stderr(test: &str, env: &[(&str, &str)], body: fn()) {
             .lock()
             .read_line(&mut String::new())
             .unwrap();
-        // The premise: this process cannot write to stderr.
-        assert!(writeln!(std::io::stderr(), "unwritable").is_err());
+        // The premise: this process cannot write to stderr. A process another test is
+        // starting right now holds the read end too, until it runs its own program.
+        let started = Instant::now();
+        while writeln!(std::io::stderr(), "unwritable").is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "stderr is open"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         return body();
     }
     let mut child = Command::new(std::env::current_exe().unwrap())

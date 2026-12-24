@@ -1,24 +1,165 @@
-//! The call-site file of the current macro invocation, as every thread of it
-//! sees it.
+//! Where the current macro invocation stands, as every thread of it sees it.
 
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
+
+use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 
 use super::file_cache;
+use crate::collector::FileScope;
 
-/// The file of the macro call site (`Span::call_site().local_file()`), read
-/// through one seam so unit tests can name a call site (`src/bin/` entries
-/// need one; a fallback span has no file).
+/// The file the current macro invocation stands in, read through one seam so
+/// unit tests can name it (`src/bin/` entries need one; a fallback span has no
+/// file).
 pub fn call_site_file() -> Option<PathBuf> {
     call_site_path().as_deref().map(Path::to_path_buf)
 }
 
-/// The file `span` stands in, else the one of the macro call site: an attribute
-/// a macro of another file writes has its call site in that file, while the
-/// name the macro was given has its place in the file of the call.
-pub fn file_of(span: proc_macro2::Span) -> Option<PathBuf> {
-    span.local_file().or_else(call_site_file)
+/// Places the current invocation where `name` stands, the name of the item it is
+/// on or of the type it makes or reads: whoever asks for its file, its line or its
+/// module gets those of the name.
+///
+/// `Span::call_site()` tells the same, unless a `macro_rules!` writes the
+/// invocation. It is in the body of that macro then, often in another file, while
+/// every name around it is resolved where the macro is called. What the macro is
+/// given is written there: as a rule the name, else one of the `others`, the
+/// tokens of the rest (a path, a model, a field). A macro that writes the whole
+/// invocation tells nothing of where it is called, but another item of the same call
+/// may have (`struct $model` beside a handler that names it by an alias). Without one
+/// the place is that of the macro.
+pub fn place_at(name: Span, others: impl FnOnce() -> TokenStream) -> Told {
+    let named = CallSite::of(name);
+    if named.as_ref().is_some_and(|site| !site.in_macro_rules()) {
+        keep(named);
+        return Told::Name;
+    }
+    if named.is_none() && crate::macro_storage::in_long_lived_server() {
+        // An editor's host tells the file of no token.
+        return Told::Nothing(None);
+    }
+    let call = call_of(name);
+    let mut given = spans(others()).filter_map(CallSite::of);
+    let (told, mut site) = if let Some(given) = given.find(|site| !site.in_macro_rules()) {
+        if let Some(call) = call {
+            let place = (given.file.to_path_buf(), given.start());
+            calls().insert(call, place);
+        }
+        (Told::Token(given.token), given)
+    } else if let Some((file, start)) = call.and_then(place_of_call) {
+        let sibling = CallSite {
+            file: file.into(),
+            start: OnceCell::from(start),
+            token: name,
+            name: None,
+        };
+        (Told::Sibling, sibling)
+    } else {
+        keep(named.or_else(|| CallSite::of(Span::call_site())));
+        return Told::Nothing(call);
+    };
+    site.name = named.map(Box::new);
+    keep(Some(site));
+    told
+}
+
+/// What told [`place_at`] where an invocation stands.
+#[derive(Clone, Copy, Debug)]
+pub enum Told {
+    /// Its name, which is written there.
+    Name,
+    /// This token: the macro that writes the name is given it.
+    Token(Span),
+    /// Another item of the same macro call.
+    Sibling,
+    /// Nothing so far: the macro writes all of it. The number of the call, for
+    /// [`place_of_call`].
+    Nothing(Option<u32>),
+}
+
+impl Told {
+    /// Whether the place is in the call of a macro that writes the name.
+    pub const fn is_a_call(self) -> bool {
+        matches!(self, Self::Token(_) | Self::Sibling)
+    }
+
+    /// The number of the macro call when nothing told where it is.
+    pub const fn unplaced(self) -> Option<u32> {
+        match self {
+            Self::Nothing(call) => call,
+            _ => None,
+        }
+    }
+}
+
+/// The `macro_rules!` calls something told the place of, by their numbers
+/// ([`call_of`]).
+static CALLS: Mutex<BTreeMap<u32, (PathBuf, LineColumn)>> = Mutex::new(BTreeMap::new());
+
+fn calls() -> std::sync::MutexGuard<'static, BTreeMap<u32, (PathBuf, LineColumn)>> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the macro call of that number is, when one of its items told.
+pub fn place_of_call(call: u32) -> Option<(PathBuf, LineColumn)> {
+    calls().get(&call).cloned()
+}
+
+/// The number the compiler gives the `macro_rules!` call that writes `token`, as the
+/// `Debug` of its span begins (`#57 bytes(310..315)`): every token the macro itself
+/// writes in that call has it. The text is no promise. Where it reads otherwise no call
+/// is known, and each item tells its place alone.
+fn call_of(token: Span) -> Option<u32> {
+    #[cfg(test)]
+    let text = test_call_site::written_as(token);
+    #[cfg(not(test))]
+    let text = format!("{token:?}");
+    call_in(&text)
+}
+
+/// [`call_of`] the span `text` is the `Debug` of.
+fn call_in(text: &str) -> Option<u32> {
+    let (call, place) = text.strip_prefix('#')?.split_once(' ')?;
+    let call = call.parse().ok().filter(|call| *call != 0);
+    call.filter(|_| place.starts_with("bytes("))
+}
+
+/// Where a `macro_rules!` has the name of the item this invocation is on, when it is
+/// not given it (`file@line:column`): the same for every item one macro calls so.
+pub fn name_in_macro() -> Option<String> {
+    let site = expansion_site()?;
+    let name = site.name.as_ref()?;
+    let LineColumn { line, column } = name.start();
+    Some(format!("{}@{line}:{column}", name.file.display()))
+}
+
+/// Where the item called `name` counts as written: where the invocation was placed,
+/// and where the name is outside of the compiler.
+pub fn item_position(name: Span) -> LineColumn {
+    expansion_site().map_or_else(|| name.start(), |site| site.start())
+}
+
+/// Whether a macro of another file than the invocation's writes it.
+pub fn written_elsewhere() -> bool {
+    let call = CallSite::of(Span::call_site());
+    call.zip(expansion_site())
+        .is_some_and(|(call, site)| call.file != site.file)
+}
+
+/// The spans of the tokens of `stream`, with those inside its groups.
+fn spans(stream: TokenStream) -> impl Iterator<Item = Span> {
+    let mut open = vec![stream.into_iter()];
+    std::iter::from_fn(move || {
+        loop {
+            match open.last_mut()?.next() {
+                Some(TokenTree::Group(group)) => open.push(group.stream().into_iter()),
+                Some(token) => return Some(token.span()),
+                None => drop(open.pop()),
+            }
+        }
+    })
 }
 
 /// [`call_site_file`] as the shared path this thread keeps: every ask of one
@@ -40,21 +181,60 @@ pub(super) fn call_site_path() -> Option<Rc<Path>> {
 /// Where the compiler says the current macro invocation is written.
 pub struct CallSite {
     file: Rc<Path>,
-    /// Asked when first needed: a bridge round trip of its own, which only a
-    /// lookup of the module around the call makes.
-    line: OnceCell<usize>,
+    /// Asked when first needed: bridge round trips of its own.
+    start: OnceCell<LineColumn>,
+    /// The token that tells the place. The compiler knows it for as long as this
+    /// invocation lasts, so a site is never asked in a later one.
+    token: Span,
+    /// Where the macro has the name, when another token tells the place.
+    name: Option<Box<Self>>,
 }
 
 impl CallSite {
+    /// The place of `token`; `None` when it is in no file.
+    fn of(token: Span) -> Option<Self> {
+        let file = ask_file(token)?;
+        let file = ASKED.with(|asked| {
+            let asked = asked.borrow();
+            let previous = asked.as_ref().and_then(|(_, site)| site.as_deref());
+            same_or(previous, file)
+        });
+        Some(Self {
+            file,
+            start: OnceCell::new(),
+            token,
+            name: None,
+        })
+    }
+
     /// The file the macro is invoked in.
     pub fn file(&self) -> &Path {
         &self.file
     }
 
+    /// Where in the file.
+    pub fn start(&self) -> LineColumn {
+        *self.start.get_or_init(|| ask_start(self.token))
+    }
+
     /// The line the macro is invoked on (it picks the inline `mod` the call
     /// sits in).
     pub fn line(&self) -> usize {
-        *self.line.get_or_init(ask_line)
+        self.start().line
+    }
+
+    /// Whether the token is written in a `macro_rules!`.
+    fn in_macro_rules(&self) -> bool {
+        /// Whether a file has the word: hardly one does, and the position is not
+        /// asked for then.
+        struct HasMacroRules(bool);
+        let word = |text: &str| HasMacroRules(text.contains("macro_rules"));
+        let has_the_word = file_cache::derived(&self.file, word).is_some_and(|word| word.0);
+        let scope = has_the_word.then(|| FileScope::of(&self.file)).flatten();
+        scope.is_some_and(|scope| {
+            let at = self.start();
+            scope.in_macro_rules((at.line, at.column))
+        })
     }
 }
 
@@ -88,40 +268,39 @@ thread_local! {
 fn asked() -> Option<Rc<CallSite>> {
     let epoch = file_cache::current_epoch();
     let known = ASKED.with(|asked| asked.borrow().clone());
-    let previous = match known {
-        Some((at, site)) if at == epoch => return site,
-        Some((_, site)) => site,
-        None => None,
-    };
-    let site = ask_file().map(|file| {
-        Rc::new(CallSite {
-            file: same_or(previous.as_deref(), file),
-            line: OnceCell::new(),
-        })
-    });
-    ASKED.with(|asked| *asked.borrow_mut() = Some((epoch, site.clone())));
+    match known {
+        Some((at, site)) if at == epoch => site,
+        _ => keep(CallSite::of(Span::call_site())),
+    }
+}
+
+/// Makes `site` the answer for this invocation.
+fn keep(site: Option<CallSite>) -> Option<Rc<CallSite>> {
+    let site = site.map(Rc::new);
+    let answer = (file_cache::current_epoch(), site.clone());
+    ASKED.with(|asked| *asked.borrow_mut() = Some(answer));
     site
 }
 
-/// The compiler's answer for the file: one bridge round trip.
-fn ask_file() -> Option<PathBuf> {
+/// The compiler's answer for the file of `token`: one bridge round trip.
+fn ask_file(token: Span) -> Option<PathBuf> {
     #[cfg(test)]
     {
         LOCAL_FILE_CALLS.with(|calls| calls.set(calls.get() + 1));
-        if let Some((file, _)) = test_call_site::expansion() {
+        if let Some((file, _)) = test_call_site::place_of(token) {
             return Some(file);
         }
     }
-    file_cache::profile::local_file()
+    file_cache::profile::local_file(token)
 }
 
-/// The compiler's answer for the line: another one.
-fn ask_line() -> usize {
+/// The compiler's answer for its line and column: two more.
+fn ask_start(token: Span) -> LineColumn {
     #[cfg(test)]
-    if let Some((_, line)) = test_call_site::expansion() {
-        return line;
+    if let Some((_, start)) = test_call_site::place_of(token) {
+        return start;
     }
-    proc_macro2::Span::call_site().start().line
+    token.start()
 }
 
 /// `file` as a shared path: the `previous` call site's own when it is the same
@@ -211,9 +390,15 @@ pub mod test_call_site {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
+    use proc_macro2::{LineColumn, Span};
+
+    type Place = (PathBuf, LineColumn);
+
     thread_local! {
         static OVERRIDE: RefCell<Option<Rc<Path>>> = const { RefCell::new(None) };
-        static EXPANSION: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
+        static EXPANSION: RefCell<Option<Place>> = const { RefCell::new(None) };
+        static TOKENS: RefCell<Vec<(String, Place)>> = const { RefCell::new(Vec::new()) };
+        static CALL: RefCell<Option<u32>> = const { RefCell::new(None) };
     }
 
     /// Clears the overrides when dropped.
@@ -222,13 +407,48 @@ pub mod test_call_site {
     impl Drop for Guard {
         fn drop(&mut self) {
             OVERRIDE.with(|value| *value.borrow_mut() = None);
+            TOKENS.with(|tokens| tokens.borrow_mut().clear());
+            CALL.with(|call| *call.borrow_mut() = None);
             report(None);
+        }
+    }
+
+    /// The `Debug` of the span of `token`, as the compiler has it.
+    pub(super) fn written_as(token: Span) -> String {
+        let call = CALL.with(|call| *call.borrow());
+        call.map_or_else(
+            || format!("{token:?}"),
+            |call| format!("#{call} bytes(0..4)"),
+        )
+    }
+
+    impl Guard {
+        /// With what the macro writes written by its call of that number.
+        pub fn in_call(self, number: u32) -> Self {
+            CALL.with(|call| *call.borrow_mut() = Some(number));
+            self
+        }
+
+        /// With the token `text` written where `file` has it first after `mark`, as
+        /// the compiler tells of what a `macro_rules!` is given.
+        pub fn with_token(self, text: &str, file: &Path, mark: &str) -> Self {
+            let content = std::fs::read_to_string(file).unwrap();
+            let after = content.find(mark).unwrap() + mark.len();
+            let at = after + content[after..].find(text).unwrap();
+            let start = content[..at].rfind('\n').map_or(0, |end| end + 1);
+            let place = LineColumn {
+                line: content[..at].matches('\n').count() + 1,
+                column: content[start..at].chars().count(),
+            };
+            let token = (text.to_owned(), (file.to_path_buf(), place));
+            TOKENS.with(|tokens| tokens.borrow_mut().push(token));
+            self
         }
     }
 
     /// The compiler reports `site` from now on, to an invocation that asked
     /// already too.
-    fn report(site: Option<(PathBuf, usize)>) {
+    fn report(site: Option<Place>) {
         EXPANSION.with(|value| *value.borrow_mut() = site);
         super::ASKED.with(|asked| *asked.borrow_mut() = None);
     }
@@ -242,7 +462,7 @@ pub mod test_call_site {
     /// Makes the compiler report a macro invoked on `line` of `file` to this
     /// thread, as it does inside an expansion.
     pub fn expand_at(file: PathBuf, line: usize) -> Guard {
-        report(Some((file, line)));
+        report(Some((file, LineColumn { line, column: 0 })));
         Guard
     }
 
@@ -251,11 +471,21 @@ pub mod test_call_site {
         OVERRIDE.with(|value| value.borrow().clone())
     }
 
-    /// The call site [`expand_at`] made up.
-    pub(super) fn expansion() -> Option<(PathBuf, usize)> {
-        EXPANSION.with(|value| value.borrow().clone())
+    /// Where `token` stands: what [`Guard::with_token`] says of its text, else the
+    /// call site [`expand_at`] made up.
+    pub(super) fn place_of(token: Span) -> Option<Place> {
+        let text = token.source_text();
+        let written = TOKENS.with(|tokens| {
+            let tokens = tokens.borrow();
+            let mut tokens = tokens.iter();
+            tokens.find_map(|(known, place)| (Some(known) == text.as_ref()).then(|| place.clone()))
+        });
+        written.or_else(|| EXPANSION.with(|value| value.borrow().clone()))
     }
 }
+
+#[cfg(test)]
+mod tests_placing;
 
 #[cfg(test)]
 mod tests {
@@ -274,10 +504,13 @@ mod tests {
         assert_eq!(local_file_calls() - before, 2);
         assert!(expansion_site().is_none(), "no macro is expanded here");
         assert_eq!(local_file_calls() - before, 2);
-        let file = Path::new("a.rs").into();
-        let line = OnceCell::new();
-        let fallback = proc_macro2::Span::call_site().start().line;
-        assert_eq!(CallSite { file, line }.line(), fallback);
+        let site = CallSite {
+            file: Path::new("a.rs").into(),
+            start: OnceCell::new(),
+            token: Span::call_site(),
+            name: None,
+        };
+        assert_eq!(site.start(), Span::call_site().start());
     }
 
     /// The compiler is asked once per invocation, for the file and for the

@@ -28,6 +28,8 @@
 //! is the walk of the crate the folder is in: a folder outside the crate being
 //! compiled has no root to be loaded from (the route folder of `vespera!` is
 //! always `<manifest dir>/src/<dir>`, see `route_dir`).
+//!
+//! The folder module itself is asked of the module tree too ([`folder_module`]).
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -55,6 +57,8 @@ pub(super) struct ModuleTable {
     /// The chains from the crate root (see the module docs): empty unless a
     /// route file of the scan was left unloaded by the folder's declarers.
     from_root: Chains,
+    /// The module of the folder where its name does not tell it ([`folder_module`]).
+    folder: Option<Vec<String>>,
 }
 
 /// The `mod` chains loading each route file, by the file's segments.
@@ -112,6 +116,7 @@ impl ModuleTable {
         Self {
             by_segments: walk.by_segments,
             from_root: HashMap::new(),
+            folder: None,
         }
     }
 
@@ -120,6 +125,13 @@ impl ModuleTable {
     /// declarers (see the module docs).
     pub(super) fn for_files(folder_path: &Path, files: &[&Path]) -> Self {
         let mut table = Self::new(folder_path);
+        let layout = in_the_crate(folder_path)
+            .then(crate::schema_macro::crate_layout::crate_layout)
+            .flatten();
+        let Some(layout) = layout else {
+            return table;
+        };
+        table.folder = folder_module(&fold_dots(folder_path), &layout);
         let unloaded = files.iter().any(|file| {
             file.extension().is_some_and(|extension| extension == "rs")
                 && file.strip_prefix(folder_path).is_ok_and(|relative| {
@@ -128,10 +140,7 @@ impl ModuleTable {
                     loaded.map_or(0, |(depth, _)| depth) < segments.len()
                 })
         });
-        if unloaded
-            && in_the_crate(folder_path)
-            && let Some(layout) = crate::schema_macro::crate_layout::crate_layout()
-        {
+        if unloaded {
             table.from_root = chains_from_root(&fold_dots(folder_path), &layout);
         }
         table
@@ -143,6 +152,12 @@ impl ModuleTable {
     pub(super) fn crate_rooted(&self, segments: &[String]) -> bool {
         self.loaded_chains(segments)
             .is_some_and(|loaded| loaded.crate_rooted)
+    }
+
+    /// The module of the route folder (`a::b`), where the crate does not declare it by the
+    /// folder's place below `src/`.
+    pub(super) fn folder_module(&self) -> Option<String> {
+        self.folder.as_ref().map(|module| module.join("::"))
     }
 
     /// The names the route file with `segments` (relative to the folder) is
@@ -198,6 +213,9 @@ impl ModuleTable {
         // it keeps the digest it had before that walk existed.
         if !self.from_root.is_empty() {
             hash_chains(&self.from_root, &mut hasher);
+        }
+        if let Some(folder) = &self.folder {
+            folder.hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -305,6 +323,43 @@ fn files_key(files: &[&Path]) -> u64 {
 fn in_the_crate(folder: &Path) -> bool {
     crate::schema_macro::file_cache::get_manifest_dir()
         .is_some_and(|manifest| fold_dots(folder).starts_with(fold_dots(Path::new(&manifest))))
+}
+
+/// The module (its segments below the crate root) of the route `folder` (already folded),
+/// when that is not its place below `src/`: a binary with route files of its own
+/// (`src/bin/server/main.rs` beside `src/bin/server/routes/`, `dir =
+/// "bin/server/routes"`) has them as `crate::routes`, and a `#[path = "routes/mod.rs"] mod
+/// api;` loads the folder under another name.
+///
+/// The usual crate pays for the facts of the files that could declare it so (the crate
+/// root, in most): the module tree is asked only where one of them has a `#[path]`.
+fn folder_module(
+    folder: &Path,
+    layout: &crate::schema_macro::crate_layout::CrateLayout,
+) -> Option<Vec<String>> {
+    use crate::schema_macro::file_cache::{get_manifest_dir, is_file};
+    let src = fold_dots(&Path::new(&get_manifest_dir()?).join("src"));
+    let named = folder.strip_prefix(&src).ok()?;
+    let declarers = |dir: &Path| [dir.join("mod.rs"), sibling_rs_file(dir)];
+    if fold_dots(&layout.module_dir) == src {
+        let around = named
+            .ancestors()
+            .skip(1)
+            .filter(|dir| *dir != Path::new(""));
+        let around = around.flat_map(|dir| declarers(&src.join(dir)));
+        let mut files = layout.roots.iter().cloned().chain(around);
+        if !files.any(|file| {
+            super::file_facts::of(&file)
+                .is_some_and(|facts| facts.declared.iter().any(DeclaredMod::has_path))
+        }) {
+            return None;
+        }
+    }
+    let declarer = declarers(folder).into_iter().find(|file| is_file(file))?;
+    let module = layout.loaded_module_of(&declarer)?;
+    let module = &module[1..];
+    let as_named = named.iter().eq(module.iter().map(std::ffi::OsStr::new));
+    (!module.is_empty() && !as_named).then(|| module.to_vec())
 }
 
 /// The chains from the crate root of `layout` to the route files of `folder`
@@ -493,6 +548,13 @@ pub(super) struct DeclaredMod {
     path: Option<String>,
     pub(super) cfgs: Vec<String>,
     inline: Option<Vec<Self>>,
+}
+
+impl DeclaredMod {
+    /// Whether it, or a `mod` of its inline block, has a `#[path]`.
+    fn has_path(&self) -> bool {
+        self.path.is_some() || self.inline.iter().flatten().any(Self::has_path)
+    }
 }
 
 /// The `mod` items among `items`, each with the `mod`s of its inline block.

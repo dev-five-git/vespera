@@ -479,3 +479,67 @@ fn the_key_tells_a_refused_use_from_a_resolved_one() {
         key("use crate::b::Item;", "use ::elsewhere::Item;")
     );
 }
+
+/// A type a macro writes is in no text of its module: a name the text does not explain
+/// is that type, in the handler and in the types beside it.
+#[rstest]
+#[case::bare("Item", "Written")]
+#[case::by_self("self :: Item", "Written")]
+#[case::another_module("crate :: b :: Item", "ItemB")]
+fn a_type_a_macro_writes_in_the_module_is_meant(#[case] ty: &str, #[case] expected: &str) {
+    let krate = krate();
+    let written = |name: &str, schema: &str, definition: &str| {
+        krate.schema("src/routes/four.rs", name, schema, definition)
+    };
+    let extra = vec![
+        written(
+            "Item",
+            "Written",
+            "# [schema (name = \"Written\")] pub struct Item { pub c : u32 }",
+        ),
+        written(
+            "Page",
+            "Page",
+            "pub struct Page { pub items : Vec < Item > }",
+        ),
+    ];
+    let signature = format!("async fn four (Json (body) : Json < Page >) -> Json < {ty} >");
+    let document = Route::new("items!(c);", &signature)
+        .document(&krate, items(&krate, extra))
+        .unwrap();
+    let operation = &document["paths"]["/four"]["post"];
+    assert_eq!(
+        content(&operation["responses"]["200"]),
+        &reference(expected)
+    );
+    let page = &document["components"]["schemas"]["Page"];
+    assert_eq!(page["properties"]["items"]["items"], reference("Written"));
+}
+
+/// Two types of one name in two functions of a module are two types at one path: a use
+/// nothing tells apart is refused, not taken for the last of them.
+#[test]
+fn two_types_of_one_module_are_not_taken_for_each_other() {
+    let krate = krate();
+    let local = |schema: &str| {
+        let definition = format!("# [schema (name = \"{schema}\")] struct Item {{ c : u32 }}");
+        krate.schema("src/routes/four.rs", "Item", schema, &definition)
+    };
+    let extra = vec![
+        local("InOne"),
+        local("InTwo"),
+        krate.schema(
+            "src/routes/four.rs",
+            "Page",
+            "Page",
+            "struct Page { item : Item }",
+        ),
+    ];
+    let error = Route::new(
+        "fn one() {} fn two() {}",
+        "async fn four () -> Json < Page >",
+    )
+    .document(&krate, items(&krate, extra))
+    .unwrap_err();
+    assert!(error.contains("ambiguous type `Item`"), "{error}");
+}

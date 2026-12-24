@@ -303,3 +303,68 @@ fn positionless_identity_is_stable_for_the_same_item() {
         derive_source_identity(&two, file)
     );
 }
+
+/// Two types one macro calls by a name of its own, with other fields where it is called
+/// again: the last one stays, and it is no error (the name is nowhere the author could
+/// change it). A type of another macro, or of none, conflicts as ever.
+#[test]
+fn the_types_of_one_macro_take_each_others_place() {
+    let key = "__same_macro_twice__";
+    let of = |file: &str, field: &str, in_macro: Option<&str>| {
+        let mut metadata = StructMetadata::new(
+            key.to_string(),
+            format!("struct ListQuery {{ {field} : u32 }}"),
+        )
+        .with_source_identity(format!("src/routes/{file}.rs::ListQuery@1:0"));
+        metadata.name_in_macro = in_macro.map(str::to_string);
+        metadata
+    };
+    super::tests::remove_current_crate_schema(key);
+    let register = |metadata| register_schema(key.to_string(), metadata);
+    let stored = || current_crate_schemas()[key].definition.clone();
+    let macros = Some("src/macros.rs@3:19");
+    assert_eq!(register(of("a", "page", macros)), Ok(()));
+    assert_eq!(register(of("b", "size", macros)), Ok(()));
+    assert!(stored().contains("size"));
+    for other in [None, Some("src/macros.rs@9:19")] {
+        assert_eq!(register(of("c", "no", other)), Err(()));
+        assert!(stored().contains("size"));
+    }
+    let text = same_macro_warning("ListQuery");
+    assert!(
+        text.starts_with("warning: vespera: a macro writes"),
+        "{text}"
+    );
+    super::tests::remove_current_crate_schema(key);
+}
+
+/// What tells two such types from others: where the macro has the name.
+#[test]
+fn a_type_named_by_a_macro_says_where() {
+    use crate::schema_macro::crate_layout::{place_at, test_call_site::expand_at};
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = |name: &str, text: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let macros = "macro_rules! query {\n    ($f:ident) => {\n        #[derive(Schema)] struct ListQuery { $f: u32 }\n    };\n}\n";
+    let macros = file("macros.rs", macros);
+    let call = file("a.rs", "mod inner {\n    query!(page);\n}\n");
+    let _site = expand_at(macros.clone(), 3).with_token("page", &call, "query!");
+    crate::schema_macro::file_cache::bump_epoch();
+    let input: syn::DeriveInput = syn::parse_str("struct ListQuery { page: u32 }").unwrap();
+    place_at(input.ident.span(), || {
+        quote::ToTokens::to_token_stream(&input)
+    });
+    let in_macro = Some(format!("{}@3:0", macros.display()));
+    let identity = Some(format!("{}::ListQuery@2:11", call.display()));
+
+    let (metadata, _) = process_derive_schema(&input);
+    let metadata = metadata.unwrap();
+    assert_eq!(metadata.name_in_macro, in_macro);
+    assert_eq!(metadata.source_identity, identity);
+    let dto = named_type_metadata("Query", &input.ident, "struct ListQuery {}".to_string());
+    assert_eq!(dto.name_in_macro, in_macro);
+    assert_eq!(dto.source_identity, identity);
+}

@@ -7,13 +7,124 @@
 //! `vespera!` needs as well, tells it for all of its handlers, where
 //! `cron_impl::inline_module_of`, whose answers it gives, parses the file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use proc_macro2::LineColumn;
+use proc_macro2::{LineColumn, TokenStream};
 
 use crate::collector::FileScope;
 use crate::cron_impl;
+use crate::schema_macro::crate_layout::{
+    call_site_file, item_position, place_at, place_of_call, written_elsewhere,
+};
 use crate::schema_macro::file_cache;
+
+use super::StoredRouteInfo;
+use super::ambiguous_handlers::stored_signature_for_handler;
+
+/// Where the handler a `#[route]` is on stands.
+pub struct Handler {
+    /// The file (none in unit tests).
+    pub file: Option<PathBuf>,
+    /// What [`inline_module_of`] says of it.
+    pub inline_module: Option<String>,
+    /// What [`is_test_only`] says of it.
+    pub test_only: bool,
+    /// Whether a macro writes it where no path leads `vespera!` to it: in an inline
+    /// module. One that is given the name by a call in the same file is told from no
+    /// other (rustc then reports the path), unless the module is a test's.
+    pub out_of_reach: bool,
+    /// The number of the macro call that writes it, when nothing tells where that is.
+    pub macro_call: Option<u32>,
+}
+
+impl Handler {
+    /// The handler called `name`, `others` being the rest of what is written of it.
+    ///
+    /// It stands where the name is written, which is in the file of the call when a
+    /// macro of another file writes the rest (`crud!(list);`), its attribute and with
+    /// it the call site included.
+    pub fn of(name: &syn::Ident, others: impl FnOnce() -> TokenStream) -> Self {
+        let told = place_at(name.span(), others);
+        let at = item_position(name.span());
+        let name = crate::parser::ident_text(name);
+        Self {
+            macro_call: told.unplaced(),
+            ..Self::at(call_site_file(), &name, at, told.is_a_call())
+        }
+    }
+
+    /// The handler called `name` that stands at `at` of `file`: where its name is, or
+    /// (`in_a_call`) in the call of the macro that writes it.
+    fn at(file: Option<PathBuf>, name: &str, at: LineColumn, in_a_call: bool) -> Self {
+        let inline_module = inline_module_of(file.as_deref(), name, at);
+        let test_only = is_test_only(file.as_deref(), name, at);
+        let call = inline_module.is_none().then(|| {
+            let scope = file.as_deref().and_then(FileScope::of)?;
+            scope.call_module((at.line, at.column))
+        });
+        let in_a_module = call.flatten().is_some_and(|module| !module.is_empty());
+        Self {
+            out_of_reach: in_a_module && (in_a_call || test_only || written_elsewhere()),
+            file,
+            inline_module,
+            test_only,
+            macro_call: None,
+        }
+    }
+}
+
+/// Puts the handlers whose macro call another item of it has told the place of since
+/// they were stored where they stand. Those out of reach there are no routes.
+pub(super) fn place_the_rest(routes: &mut Vec<StoredRouteInfo>) {
+    routes.retain_mut(|route| {
+        let Some((file, at)) = route.macro_call.and_then(place_of_call) else {
+            return true;
+        };
+        let handler = Handler::at(Some(file), &route.fn_name, at, true);
+        let file = handler.file.as_deref();
+        // An alias in its return type is one of the file it stands in.
+        if let Ok(signature) = syn::parse_str(&route.fn_sig_str) {
+            route.fn_sig_str = stored_signature_for_handler(&signature, file, None);
+        }
+        route.file_path = file.map(|file| file.display().to_string());
+        route.inline_module = handler.inline_module;
+        route.own_test_only |= handler.test_only;
+        route.macro_call = None;
+        !handler.out_of_reach
+    });
+    crate::macro_storage::merge_unplaced(routes);
+}
+
+/// Says which handlers are not served because nothing tells where they stand, when
+/// the file of the macro that writes them is none of the `scanned` route files.
+pub fn warn_unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) {
+    if let Some(warning) = unplaced(routes, scanned) {
+        eprintln!("{warning}");
+    }
+}
+
+/// The text of [`warn_unplaced`]; `None` when there is no such handler.
+pub(super) fn unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) -> Option<String> {
+    let cwd = file_cache::current_dir();
+    let key = |file: &Path| crate::collector::route_file_key(file, &cwd);
+    let mut names: Vec<String> = Vec::new();
+    for route in routes.iter().filter(|route| route.macro_call.is_some()) {
+        let file = route.file_path.as_deref().unwrap_or_default();
+        let name = format!("`{}` (macro in {file})", route.fn_name);
+        let written = key(Path::new(file));
+        if !names.contains(&name) && !scanned.iter().any(|(file, _)| key(file) == written) {
+            names.push(name);
+        }
+    }
+    (!names.is_empty()).then(|| {
+        format!(
+            "warning: vespera: not served: {}. The macro that writes such a handler is \
+             given nothing that stands in it, which is all that tells the route file it is \
+             called in: hand it the name of the handler, its path or one of its types.",
+            names.join(", ")
+        )
+    })
+}
 
 /// The path of the inline module that declares the function `name` (unraw)
 /// whose name starts at `at` in `file`: what [`cron_impl::inline_module_of`]

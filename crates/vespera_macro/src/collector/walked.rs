@@ -152,12 +152,11 @@ pub(super) fn push_unstored_routes(
     place: Place<'_>,
     stored: &[&StoredRouteInfo],
 ) {
-    let Some(facts) = file_facts::of(place.file) else {
-        return;
-    };
+    let facts = file_facts::of(place.file);
+    let handlers = facts.iter().flat_map(|facts| &facts.route_fns);
     let stored = unraw(stored.iter().map(|stored| &stored.fn_name));
     let is_stored = |it: &&RouteFn| stored.contains(it.name.trim_start_matches("r#"));
-    for handler in facts.route_fns.iter().filter(|it| !is_stored(it)) {
+    for handler in handlers.filter(|it| !is_stored(it)) {
         match Served::behind(&place.gates_of(handler)) {
             Served::OutsideTests => metadata.documented_twins.push(place.route(handler)),
             Served::Always if place.is_call_site => metadata.routes.push(place.route(handler)),

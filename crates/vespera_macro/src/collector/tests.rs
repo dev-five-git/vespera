@@ -826,6 +826,7 @@ fn stored_inline_module_route_is_a_compile_error() {
     crate::schema_macro::file_cache::bump_epoch();
     let storage = [StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: "list".to_string(),
         method: Some("get".to_string()),
         custom_path: None,

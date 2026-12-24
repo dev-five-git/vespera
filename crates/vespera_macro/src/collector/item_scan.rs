@@ -31,6 +31,7 @@ use lexer::{Kind, Lexer, Token};
 pub use names::Import;
 pub(super) use names::Names;
 pub use outline::{Outlined, OutlinedItem, derive_names, outline, placed};
+use places::SpotKind;
 pub(super) use places::{Place, Places};
 pub use use_trees::{Leaf, leaves};
 
@@ -425,9 +426,18 @@ fn reduce(
             (Item::Use, _) => places.import(text, item.name.end..item.end - 1),
             (Item::Struct | Item::Enum, _) => {
                 places.declares(text.get(item.name.start..item.name.end)?);
-                places.item(attributes, item.name.start..item.name.start, true);
+                let name = item.name.start..item.name.start;
+                places.item(attributes, name, SpotKind::Type);
             }
-            (Item::Macro, _) => places.item(attributes, item.head..item.end, false),
+            (Item::Macro, _) => {
+                let defines = text.get(item.name.start..item.name.end) == Some("macro_rules");
+                let kind = if defines {
+                    SpotKind::MacroRules
+                } else {
+                    SpotKind::MacroCall
+                };
+                places.item(attributes, item.head..item.end, kind);
+            }
             (Item::Alias, _) => places.alias(text.get(item.name.start..item.name.end)?),
             (Item::Union | Item::ExternCrate | Item::Impl | Item::Trait | Item::Other, _) => {}
         }

@@ -241,6 +241,9 @@ let app = vespera!(
 let app = vespera!(dir = "api");
 ```
 
+A binary of the package can have route files of its own: `vespera!(dir = "bin/server/routes")` in
+`src/bin/server/main.rs` serves `src/bin/server/routes/`.
+
 ### With state and middleware
 
 ```rust

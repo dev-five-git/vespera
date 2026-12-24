@@ -139,6 +139,7 @@ fn test_register_route_replaces_same_file_and_function() {
     let fn_name = "__test_replace_route".to_string();
     let base = StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: fn_name.clone(),
         method: Some("get".to_string()),
         custom_path: Some("/before".to_string()),

@@ -579,3 +579,34 @@ fn schema_input_rejects_duplicate_filter(
     };
     assert_eq!(error.to_string(), expected);
 }
+
+/// A `$t:ty` a macro passes on comes in an invisible group.
+#[rstest::rstest]
+#[case::once(1)]
+#[case::through_two_macros(2)]
+fn a_type_fragment_is_the_type(#[case] times: usize) {
+    use proc_macro2::{Delimiter, Group};
+    let mut ty = quote::quote!(crate::models::User);
+    for _ in 0..times {
+        let group = Group::new(Delimiter::None, ty);
+        ty = quote::quote!(#group);
+    }
+    let input: SchemaInput = syn::parse2(quote::quote!(#ty, omit = ["id"])).unwrap();
+    assert!(matches!(input.ty, Type::Path(_)));
+    assert_eq!(
+        input.first_span().source_text(),
+        proc_macro2::Span::call_site().source_text()
+    );
+    let input: SchemaTypeInput = syn::parse2(quote::quote!(Dto from #ty, partial)).unwrap();
+    assert!(matches!(input.source_type, Type::Path(_)));
+}
+
+/// Where the type of a `schema!` stands is told by its first name.
+#[rstest::rstest]
+#[case::a_path("models::User", Some("models"))]
+#[case::no_path("&User", None)]
+fn the_first_name_of_the_type(#[case] ty: &str, #[case] expected: Option<&str>) {
+    let input: SchemaInput = syn::parse_str(ty).unwrap();
+    let text = input.first_span().source_text();
+    assert_eq!(text.as_deref(), expected);
+}

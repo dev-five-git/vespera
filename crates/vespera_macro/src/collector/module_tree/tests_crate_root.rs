@@ -288,3 +288,83 @@ fn a_root_given_relative_to_the_working_directory_is_walked() {
     let chains = chains_from_root(&folder, &layout);
     assert_eq!(chains[&segs(&["admin"])][0][0].name, "panel");
 }
+
+/// The folder is the module the crate has it as: a binary with route files of its own is
+/// rooted below `src/`, and a declaration may give the folder another name. One that is
+/// where its name says needs no module of its own.
+#[rstest]
+#[case::library("lib.rs", "mod routes;", "routes", None)]
+#[case::library_below_a_module("lib.rs", "mod api { mod routes; }", "api/routes", None)]
+#[case::under_another_name(
+    "lib.rs",
+    "#[path = \"routes/mod.rs\"] mod api;",
+    "routes",
+    Some("api")
+)]
+#[case::under_another_name_below_a_module(
+    "api/mod.rs",
+    "pub mod inner { #[path = \"../v1/mod.rs\"] pub mod first; }",
+    "api/v1",
+    Some("api::inner::first")
+)]
+#[case::not_loaded("lib.rs", "", "routes", None)]
+#[case::not_loaded_beside_a_path("lib.rs", "#[path = \"x.rs\"] mod other;", "routes", None)]
+#[case::binary(
+    "bin/server/main.rs",
+    "mod routes;",
+    "bin/server/routes",
+    Some("routes")
+)]
+#[case::binary_of_one_file("bin/server.rs", "mod routes;", "bin/routes", Some("routes"))]
+#[case::binary_under_another_name(
+    "bin/server/main.rs",
+    "mod v1 { #[path = \"../routes/mod.rs\"] pub mod api; }",
+    "bin/server/routes",
+    Some("v1::api")
+)]
+#[case::binary_with_modules_named_like_the_folder(
+    "bin/server/main.rs",
+    "#[path = \"..\"] mod bin { pub mod server { pub mod routes; } }",
+    "bin/server/routes",
+    None
+)]
+fn the_folder_is_the_module_the_crate_has_it_as(
+    #[case] root: &str,
+    #[case] text: &str,
+    #[case] folder: &str,
+    #[case] expected: Option<&str>,
+) {
+    let (declarer, users) = (
+        format!("src/{folder}/mod.rs"),
+        format!("src/{folder}/users.rs"),
+    );
+    let root = format!("src/{root}");
+    let (dir, _manifest) = krate(&[
+        ("src/lib.rs", "mod api;"),
+        (&root, text),
+        (&declarer, "pub mod users;"),
+        (&users, ""),
+    ]);
+    let _bin = root
+        .contains("/bin/")
+        .then(|| crate::env_access::test_env::set_var("CARGO_BIN_NAME", "server"));
+    let at = dir.path().join(&root);
+    let _site = crate::schema_macro::crate_layout::test_call_site::expand_at(at, 1);
+    file_cache::bump_epoch();
+    let (folder, users) = (dir.path().join("src").join(folder), dir.path().join(&users));
+    let table = ModuleTable::for_files(&folder, &[&users]);
+    assert_eq!(table.folder_module().as_deref(), expected);
+    // The rest of the call path is the folder's own, and the key tells the two apart.
+    let segments = segs(&["users"]);
+    assert!(!table.crate_rooted(&segments));
+    assert_eq!(table.declared_segments(&segments), ["users"]);
+    let by_name = ModuleTable::new(&folder).digest();
+    assert_eq!(table.digest() == by_name, expected.is_none());
+}
+
+/// A folder no file declares is where its name says.
+#[test]
+fn a_folder_without_a_declarer_has_no_module_of_its_own() {
+    let (dir, _manifest) = krate(&[("src/lib.rs", ""), ("src/routes/users.rs", "")]);
+    assert_eq!(table(&dir, &["users.rs"]).folder_module(), None);
+}

@@ -30,8 +30,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use proc_macro2::LineColumn;
 
+use crate::collector::FileScope;
 use crate::macro_storage::{CrateStorage, SourceIdentified};
 use crate::metadata::CronOptions;
+use crate::schema_macro::crate_layout::{call_site_file, item_position, place_at, place_of_call};
 use crate::schema_macro::file_cache;
 
 /// Metadata stored by `#[cron]` for later consumption by `vespera!()`.
@@ -54,6 +56,9 @@ pub struct StoredCronInfo {
     /// key, so same-named jobs in different inline modules of one file do
     /// not replace each other.
     pub inline_module: Option<String>,
+    /// The number of the macro call that writes the job, when nothing told where that
+    /// is: `file_path` is the file of the macro then.
+    pub macro_call: Option<u32>,
     /// Optional `tz` / `overlap` arguments
     pub options: CronOptions,
 }
@@ -161,6 +166,9 @@ impl SourceIdentified for StoredCronInfo {
     }
     fn scope(&self) -> Option<&str> {
         self.inline_module.as_deref()
+    }
+    fn macro_call(&self) -> Option<u32> {
+        self.macro_call
     }
 }
 
@@ -493,10 +501,29 @@ pub fn register_cron(info: StoredCronInfo) {
     crate::macro_storage::register(&CRON_STORAGE, info);
 }
 
-/// Snapshot of the current crate's registered cron jobs — a cheap `Arc` clone.
+/// Snapshot of the current crate's registered cron jobs — a cheap `Arc` clone. A job
+/// expanded before the item of its macro call that tells where the call is gets its
+/// place here.
 #[must_use]
 pub fn current_crate_crons() -> Arc<Vec<StoredCronInfo>> {
-    crate::macro_storage::current_crate_items(&CRON_STORAGE)
+    let mut jobs = crate::macro_storage::current_crate_items(&CRON_STORAGE);
+    if jobs.iter().any(|job| job.macro_call.is_some()) {
+        let jobs = Arc::make_mut(&mut jobs);
+        for job in &mut *jobs {
+            if let Some((file, at)) = job.macro_call.and_then(place_of_call) {
+                job.file_path = Some(file.display().to_string());
+                job.inline_module = module_of_call(Some(&file), at);
+                job.macro_call = None;
+            }
+        }
+        crate::macro_storage::merge_unplaced(jobs);
+    }
+    jobs
+}
+
+/// The path of the inline module around the macro call `at` is in.
+fn module_of_call(file: Option<&std::path::Path>, at: LineColumn) -> Option<String> {
+    FileScope::of(file?)?.call_module((at.line, at.column))
 }
 
 /// Validate cron function - must be pub, async, take no parameters and
@@ -610,17 +637,28 @@ pub fn process_cron_attribute(
     // Unraw: the module-tree scan and the stored-job dedup key on
     // `r#match` as `match` (the generated call path re-adds the `r#`).
     let fn_name = syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string();
-    // The file its name is written in: a macro of another one may write the rest.
-    let ident_span = item_fn.sig.ident.span();
-    let file_path =
-        crate::schema_macro::crate_layout::file_of(ident_span).map(|p| p.display().to_string());
-    let at = ident_span.start();
+    // Where its name is written, or what else a macro that writes it is given.
+    let rest = || {
+        let expression = quote::ToTokens::to_token_stream(&args.expression);
+        expression.into_iter().chain(item.clone()).collect()
+    };
+    let name = item_fn.sig.ident.span();
+    let told = place_at(name, rest);
+    let file = call_site_file();
+    let file_path = file.as_ref().map(|path| path.display().to_string());
+    let at = item_position(name);
     check_free_function(file_path.as_deref(), &item_fn, at)?;
+    let inline_module = if told.is_a_call() {
+        module_of_call(file.as_deref(), at)
+    } else {
+        cron_inline_module_of(file_path.as_deref(), &fn_name, at)
+    };
     let stored = StoredCronInfo {
-        inline_module: cron_inline_module_of(file_path.as_deref(), &fn_name, at),
+        inline_module,
         fn_name,
         expression: args.expression.value(),
         file_path,
+        macro_call: told.unplaced(),
         options: args.options(),
     };
     register_cron(stored);

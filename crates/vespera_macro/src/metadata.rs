@@ -105,6 +105,11 @@ pub struct StructMetadata {
     /// handler signatures and fields resolve through it to `$ref: X`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_ident: Option<String>,
+    /// Where a `macro_rules!` has the name of the type, when it writes that itself
+    /// (`crate_layout::name_in_macro`): two types of one name it writes in two modules
+    /// have it in common.
+    #[serde(skip)]
+    pub name_in_macro: Option<String>,
     /// The hidden `__vespera_garde_*` functions `#[derive(Schema)]` wrote for
     /// the struct's field-level `custom(..)` garde rules
     /// (`schema_macro::garde_paths::rule_fns`): `schema_type!` names them
@@ -127,6 +132,7 @@ impl Default for StructMetadata {
             field_defaults: BTreeMap::new(),
             source_identity: None,
             rust_ident: None,
+            name_in_macro: None,
             rule_fns: Vec::new(),
         }
     }
@@ -143,6 +149,7 @@ impl StructMetadata {
             field_defaults: BTreeMap::new(),
             source_identity: None,
             rust_ident: None,
+            name_in_macro: None,
             rule_fns: Vec::new(),
         }
     }
@@ -157,6 +164,7 @@ impl StructMetadata {
             field_defaults: BTreeMap::new(),
             source_identity: None,
             rust_ident: None,
+            name_in_macro: None,
             rule_fns: Vec::new(),
         }
     }

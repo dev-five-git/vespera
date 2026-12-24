@@ -46,6 +46,8 @@ fn route_hash(route: &StoredRouteInfo) -> u64 {
         fn_sig_str,
         inline_module,
         own_test_only,
+        // The compiler counts the calls anew in every build.
+        macro_call: _,
     } = route;
     let mut hasher = StableHasher::new();
     (file_path, fn_name, fn_sig_str, inline_module, own_test_only).hash(&mut hasher);

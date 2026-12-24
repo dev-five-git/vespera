@@ -78,6 +78,11 @@ pub trait SourceIdentified {
     /// different function of the same name (a `macro_rules!` expansion in
     /// another module), which must be kept beside it.
     fn scope(&self) -> Option<&str>;
+    /// The number of the macro call that writes the item, while nothing tells where
+    /// that is (`crate_layout::Told`): the item of another call is another one.
+    fn macro_call(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Whether two entries came from the same function in the same file,
@@ -93,7 +98,8 @@ fn same_fn_and_file<T: SourceIdentified>(left: &T, right: &T) -> bool {
 /// two unknown scopes are two `macro_rules!`-generated functions of one name
 /// in sibling modules (R51-MR2-L1), which both stay.
 fn same_source<T: SourceIdentified>(left: &T, right: &T) -> bool {
-    same_fn_and_file(left, right)
+    left.macro_call() == right.macro_call()
+        && same_fn_and_file(left, right)
         && match (left.scope(), right.scope()) {
             (Some(left), Some(right)) => left == right,
             (None, None) => in_long_lived_server(),
@@ -159,6 +165,26 @@ pub fn register<T: Clone + SourceIdentified>(storage: &CrateStorage<T>, info: T)
             .retain(|existing| !(existing.scope().is_none() && same_fn_and_file(existing, &info)));
     }
     bucket.push(info);
+}
+
+/// Of the entries macro calls wrote that nothing told the place of, the last one of a
+/// function, file and known scope: what [`register`] keeps of any other.
+pub fn merge_unplaced<T: SourceIdentified>(items: &mut Vec<T>) {
+    let mut index = 0;
+    while let Some(item) = items.get(index) {
+        let again = |later: &T| {
+            later.macro_call().is_some()
+                && item
+                    .scope()
+                    .is_some_and(|scope| later.scope() == Some(scope))
+                && same_fn_and_file(item, later)
+        };
+        if item.macro_call().is_some() && items[index + 1..].iter().any(again) {
+            items.remove(index);
+        } else {
+            index += 1;
+        }
+    }
 }
 
 /// Snapshot of the current crate's bucket — a cheap `Arc` clone, so consumers

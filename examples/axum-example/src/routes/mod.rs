@@ -38,6 +38,10 @@ pub mod uuid_items;
 pub mod validated;
 #[cfg(test)]
 pub mod written;
+#[cfg(test)]
+pub mod written_cats;
+#[cfg(test)]
+pub mod written_dogs;
 
 /// Root endpoint.
 #[vespera::route(get)]

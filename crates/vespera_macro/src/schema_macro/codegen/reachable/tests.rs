@@ -723,3 +723,51 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
     }
     [schemas, in_storage, taken, needed]
 }
+
+/// A definition with a name the document would refuse (two renamed types have it, and
+/// nothing of the module says which is meant) is read as the document reads it but for
+/// that name: the names beside it are resolved.
+#[test]
+fn a_refused_name_leaves_the_others_resolved() {
+    let (_crate, storage) = compiled(&[
+        (
+            "lib.rs",
+            "mod a; mod b; use b::User as Member; struct Asked { by: Member, row: Entity }",
+        ),
+        ("a.rs", "#[schema(name = \"A\")] struct Entity { no: u8 }"),
+        (
+            "b.rs",
+            "#[schema(name = \"B\")] struct Entity { no: u8 } struct User { text: String }",
+        ),
+    ]);
+    let schema = schema_macro("Asked", &storage);
+    let properties = &schema["properties"];
+    assert_eq!(properties["by"]["$ref"], "#/components/schemas/User");
+    assert_eq!(properties["row"], serde_json::json!({}));
+}
+
+/// A crate of its own beside the library, a test here, has its names resolved too.
+#[test]
+fn the_names_of_another_target_are_resolved() {
+    let (dir, storage) = stored(&[
+        (
+            "../tests/app.rs".to_string(),
+            "mod models; #[path = \"app/first.rs\"] mod first;".to_string(),
+        ),
+        (
+            "../tests/app/first.rs".to_string(),
+            "use crate::models::User as Boss; struct Asked { by: Boss }".to_string(),
+        ),
+        (
+            "../tests/models.rs".to_string(),
+            "pub struct User { no: u8 }".to_string(),
+        ),
+    ]);
+    let _manifest = test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let _name = test_env::set_var("CARGO_CRATE_NAME", "app");
+    let _site = test_call_site::expand_at(dir.path().join("tests/app/first.rs"), 1);
+    bump_epoch();
+    let schema = schema_macro("Asked", &storage);
+    let by = &schema["properties"]["by"]["$ref"];
+    assert_eq!(by, "#/components/schemas/User");
+}

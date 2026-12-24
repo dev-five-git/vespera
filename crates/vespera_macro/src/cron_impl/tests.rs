@@ -314,6 +314,7 @@ fn test_register_cron_replaces_same_file_and_function() {
         expression: "0 */5 * * * *".to_string(),
         file_path: file_path.clone(),
         inline_module: None,
+        macro_call: None,
         options: CronOptions::default(),
     });
     register_cron(StoredCronInfo {
@@ -321,6 +322,7 @@ fn test_register_cron_replaces_same_file_and_function() {
         expression: "0 */10 * * * *".to_string(),
         file_path,
         inline_module: None,
+        macro_call: None,
         options: CronOptions::default(),
     });
 
@@ -344,6 +346,7 @@ fn test_register_cron_keys_by_inline_module() {
         expression: expression.to_string(),
         file_path: file_path.clone(),
         inline_module: inline.map(str::to_string),
+        macro_call: None,
         options: CronOptions::default(),
     };
     let expressions = || -> Vec<(Option<String>, String)> {
@@ -858,4 +861,69 @@ fn tz_without_cron_tz_feature_is_a_compile_error() {
         .expect_err("tz needs the cron-tz feature")
         .to_string();
     assert!(error.contains("requires the `cron-tz` feature"), "{error}");
+}
+
+/// A job a macro of another file writes stands in the module of the macro call, told by
+/// what the macro is given or, later, by another item of the same call.
+#[test]
+fn a_job_stands_in_the_module_of_the_macro_call() {
+    use crate::schema_macro::crate_layout::test_call_site::expand_at;
+    let dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let file = |name: &str, text: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let macros = "macro_rules! jobs {\n    ($at:literal) => {\n        #[cron(\"0 0 * * * *\")] pub async fn hourly() {}\n        #[cron($at)] pub async fn given() {}\n    };\n}\n";
+    let macros = file("macros.rs", macros);
+    let calls = file(
+        "jobs.rs",
+        "pub mod nightly {\n    jobs!(\"0 0 3 * * *\");\n}\n",
+    );
+    let expand = |attribute: &str, name: &str| {
+        let _site = expand_at(macros.clone(), 3)
+            .with_token("hourly", &macros, "async fn ")
+            .with_token("\"0 0 3 * * *\"", &calls, "jobs!")
+            .in_call(7_300_001);
+        file_cache::bump_epoch();
+        let item = format!("pub async fn {name}() {{}}");
+        process_cron_attribute(attribute.parse().unwrap(), item.parse().unwrap()).unwrap();
+    };
+    let stored = || -> Vec<(String, bool, Option<String>, Option<u32>)> {
+        let jobs = current_crate_crons();
+        let jobs = jobs.iter().map(|job| {
+            let in_macros = job.file_path.as_deref() == macros.to_str();
+            (
+                job.fn_name.clone(),
+                in_macros,
+                job.inline_module.clone(),
+                job.macro_call,
+            )
+        });
+        jobs.collect()
+    };
+    expand("\"0 0 * * * *\"", "hourly");
+    assert_eq!(
+        stored(),
+        [(
+            "hourly".to_string(),
+            true,
+            Some(String::new()),
+            Some(7_300_001)
+        )]
+    );
+    expand("\"0 0 3 * * *\"", "given");
+    let nightly = Some("nightly".to_string());
+    assert_eq!(
+        stored(),
+        [
+            ("hourly".to_string(), false, nightly.clone(), None),
+            ("given".to_string(), false, nightly, None)
+        ]
+    );
+    assert_eq!(
+        module_of_call(None, LineColumn { line: 1, column: 0 }),
+        None
+    );
 }

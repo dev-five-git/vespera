@@ -113,7 +113,7 @@ mod tests {
     #[case::not_test(&["not (test)"], Served::OutsideTests, true)]
     #[case::twice(&["not (test)", "all (not (test) , true)"], Served::OutsideTests, true)]
     #[case::beside_a_platform(&["not (test)", "unix"], Served::Gated, false)]
-    #[case::test(&["test"], Served::Gated, false)]
+    #[case::the_test_cfg(&["test"], Served::Gated, false)]
     fn what_a_build_does_behind_gates(
         #[case] gates: &[&str],
         #[case] served: Served,

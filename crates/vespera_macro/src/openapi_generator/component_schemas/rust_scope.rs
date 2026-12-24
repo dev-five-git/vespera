@@ -8,18 +8,19 @@
 use std::{
     borrow::Cow,
     path::{Component, Path, PathBuf},
+    rc::Rc,
 };
 
 use crate::schema_macro::cfg_eval::compiled_out;
+use crate::schema_macro::crate_layout::{crate_layout, same_path};
 use crate::schema_macro::file_cache::is_file;
 use crate::schema_macro::module_scope::InlineChains;
 
 /// The crate-relative module path and Rust ident of the type a derive source
 /// identity (`file::Ident@line:column`) names.
 ///
-/// The module path is the file's own module chain under its crate root (the
-/// nearest ancestor directory holding `lib.rs` or `main.rs` and named `src`
-/// or holding `Cargo.toml`, see `is_crate_root_dir`), followed by the
+/// The module path is the file's own module chain under its crate root
+/// ([`modules_of`]), followed by the
 /// inline `mod`s around that line. Empty for a crate-root type. `None` for an
 /// unparseable identity, a file outside any crate root, or a file whose inline
 /// `mod` chain cannot be read (unreadable or unparseable): the type is then not
@@ -52,12 +53,34 @@ impl<'a> CratePaths<'a> {
             // in: they fall back to the bare ident (`None`), like any identity
             // this cannot place.
             self.of_file =
-                file_modules(file).and_then(|modules| Some((modules, InlineChains::of(file)?)));
+                modules_of(file).and_then(|modules| Some((modules, InlineChains::of(file)?)));
         }
         let (modules, inline) = self.of_file.as_ref()?;
         let modules = modules.iter().cloned().chain(inline.at(line));
         Some((modules.collect(), ident.trim_start_matches("r#")))
     }
+}
+
+/// The modules `file` stands in below the root of the crate being compiled.
+///
+/// In a package's library or main binary its place on disk tells them, for a few probes
+/// ([`file_modules`]). A test, an example, a `src/bin/` binary and any target with a
+/// `path` of its own have another root, and a `#[path]` may load a file of another
+/// package: there the module tree is asked. (No type of such a target had a module
+/// before: a name it was imported under was documented as any value.)
+fn modules_of(file: &Path) -> Option<Vec<String>> {
+    let on_disk = file_modules(file);
+    let Some(layout) = crate_layout() else {
+        return on_disk?.1;
+    };
+    let own = |root: &Path| *root == *layout.module_dir || same_path(root, &layout.module_dir);
+    if let Some((root, modules)) = &on_disk
+        && own(root)
+    {
+        return modules.clone();
+    }
+    let in_tree = layout.loaded_module_of(file);
+    in_tree.map_or_else(|| on_disk?.1, |module| Some(module[1..].to_vec()))
 }
 
 /// Whether `dir` can be a crate root: the `src` directory of a cargo package
@@ -67,6 +90,9 @@ impl<'a> CratePaths<'a> {
 fn is_crate_root_dir(dir: &Path) -> bool {
     dir.file_name().is_some_and(|name| name == "src") || is_file(&dir.join("Cargo.toml"))
 }
+
+/// A crate root, and the modules of a file below it (`None`: a crate of its own).
+type Rooted = (Rc<Path>, Option<Vec<String>>);
 
 /// The modules a source file declares under its crate root: its path below
 /// the root, with `mod.rs` naming its directory and `lib.rs` / `main.rs` at
@@ -78,10 +104,10 @@ fn is_crate_root_dir(dir: &Path) -> bool {
 /// directory. The probes are not file-cache reads, so the memo lives for the
 /// current epoch only, or for the whole process when the sources are stable
 /// (`file_cache::sources_stable`: a compiler run, never rust-analyzer).
-fn file_modules(file: &Path) -> Option<Vec<String>> {
+fn file_modules(file: &Path) -> Option<Rooted> {
     type Memo = (
         u64,
-        std::collections::HashMap<(PathBuf, Option<PathBuf>), Option<Vec<String>>>,
+        std::collections::HashMap<(PathBuf, Option<PathBuf>), Option<Rooted>>,
     );
     thread_local! {
         static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
@@ -114,7 +140,7 @@ fn file_modules(file: &Path) -> Option<Vec<String>> {
 /// [`file_modules`] with the working directory supplied lazily: it is read
 /// only for a relative file, so an absolute path never depends on the cwd (a
 /// cwd that cannot be read only makes a relative file unresolvable).
-fn file_modules_with(file: &Path, cwd: impl FnOnce() -> Option<PathBuf>) -> Option<Vec<String>> {
+fn file_modules_with(file: &Path, cwd: impl FnOnce() -> Option<PathBuf>) -> Option<Rooted> {
     let cwd = if file.is_relative() {
         cwd()?
     } else {
@@ -127,7 +153,7 @@ fn file_modules_with(file: &Path, cwd: impl FnOnce() -> Option<PathBuf>) -> Opti
 /// Cargo runs rustc in the package root, so a bare `models.rs` names the
 /// package root's own file: anchoring it there finds that root. A `..` path
 /// stays relative, since anchoring would hide the parent components.
-fn file_modules_from(file: &Path, cwd: &Path) -> Option<Vec<String>> {
+fn file_modules_from(file: &Path, cwd: &Path) -> Option<Rooted> {
     let anchored;
     let file = if file.is_relative() && !file.components().any(|c| c == Component::ParentDir) {
         anchored = cwd.join(file);
@@ -140,6 +166,11 @@ fn file_modules_from(file: &Path, cwd: &Path) -> Option<Vec<String>> {
             && (is_file(&dir.join("lib.rs")) || is_file(&dir.join("main.rs")))
             && is_crate_root_dir(dir)
     })?;
+    Some((Rc::from(root), modules_below(root, file)))
+}
+
+/// The modules of `file` below the crate root `root`.
+fn modules_below(root: &Path, file: &Path) -> Option<Vec<String>> {
     let mut modules = Vec::new();
     for component in file.strip_prefix(root).ok()?.components() {
         if let Component::Normal(name) = component {
@@ -264,6 +295,81 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::env_access::test_env::set_var;
+    use crate::schema_macro::crate_layout::test_call_site::expand_at;
+
+    /// The modules of a file by its place on disk.
+    fn on_disk(found: Option<Rooted>) -> Option<Vec<String>> {
+        found?.1
+    }
+
+    /// A type of a crate that is not the package's library is placed in the module tree
+    /// of its own crate, and a file from another package where a `#[path]` loads it.
+    /// Where the tree does not know a file either, its place on disk stands.
+    #[rstest]
+    #[case::a_test("tests/api.rs", "tests/models.rs", &["models"])]
+    #[case::test_in_a_directory("tests/api.rs", "tests/api/user.rs", &["user"])]
+    #[case::root_of_an_example("examples/api.rs", "examples/api.rs", &[])]
+    #[case::binary("src/bin/api/main.rs", "src/bin/api/models.rs", &["models"])]
+    #[case::library("src/lib.rs", "src/models.rs", &["models"])]
+    #[case::library_from_a_package("src/lib.rs", "../other/src/models.rs", &["shared"])]
+    #[case::unknown_from_a_package("src/lib.rs", "../other/src/user.rs", &["user"])]
+    fn a_file_is_placed_in_the_crate_being_compiled(
+        #[case] root: &str,
+        #[case] file: &str,
+        #[case] expected: &[&str],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("package");
+        for (name, text) in [
+            ("package/Cargo.toml", ""),
+            (
+                "package/src/lib.rs",
+                "mod models;\n#[path = \"../../other/src/models.rs\"]\nmod shared;",
+            ),
+            ("package/src/models.rs", ""),
+            ("package/src/bin/api/main.rs", "mod models;"),
+            ("package/src/bin/api/models.rs", ""),
+            (
+                "package/tests/api.rs",
+                "mod models;\n#[path = \"api/user.rs\"]\nmod user;",
+            ),
+            ("package/tests/models.rs", ""),
+            ("package/tests/api/user.rs", ""),
+            ("package/examples/api.rs", ""),
+            ("other/Cargo.toml", ""),
+            ("other/src/lib.rs", "mod models;\nmod user;"),
+            ("other/src/models.rs", ""),
+            ("other/src/user.rs", ""),
+        ] {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let _manifest = set_var("CARGO_MANIFEST_DIR", &package);
+        let _crate = set_var("CARGO_CRATE_NAME", "api");
+        let _bin = root
+            .contains("/bin/")
+            .then(|| set_var("CARGO_BIN_NAME", "api"));
+        let _site = expand_at(package.join(root), 1);
+        crate::schema_macro::file_cache::bump_epoch();
+        let folded = file.strip_prefix("../").map(|file| dir.path().join(file));
+        let file = folded.unwrap_or_else(|| package.join(file));
+        assert_eq!(modules_of(&file).unwrap(), expected);
+    }
+
+    /// Outside of a build nothing but the place on disk tells.
+    #[test]
+    fn without_a_crate_the_place_on_disk_tells() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        let _gone = crate::env_access::test_env::remove_var("CARGO_MANIFEST_DIR");
+        crate::schema_macro::file_cache::bump_epoch();
+        let models = dir.path().join("src/models.rs");
+        assert_eq!(modules_of(&models).unwrap(), ["models"]);
+        assert_eq!(modules_of(&dir.path().join("models.rs")), None);
+    }
 
     const SOURCE: &str = "struct Top;\nmod a {\n    struct Foo;\n    mod r#inner {\n        struct Foo;\n    }\n}\nstruct After;\n";
 
@@ -337,7 +443,7 @@ mod tests {
         fs::write(src.join("lib.rs"), "").unwrap();
         let file = src.join(path);
         fs::write(&file, "").unwrap();
-        assert_eq!(file_modules(&file).unwrap(), expected);
+        assert_eq!(on_disk(file_modules(&file)).unwrap(), expected);
     }
 
     /// A module directory holding a `main.rs` / `lib.rs` module file is not a
@@ -351,7 +457,7 @@ mod tests {
         fs::write(src.join("api").join("main.rs"), "").unwrap();
         let file = src.join("api").join("user.rs");
         fs::write(&file, "").unwrap();
-        assert_eq!(file_modules(&file).unwrap(), ["api", "user"]);
+        assert_eq!(on_disk(file_modules(&file)).unwrap(), ["api", "user"]);
     }
 
     /// `src/bin/tool.rs` and `examples/demo.rs` are crates of their own: no
@@ -372,11 +478,11 @@ mod tests {
             dir.path().join("examples").join("demo.rs"),
         ] {
             fs::write(&file, "").unwrap();
-            assert_eq!(file_modules(&file), None, "{}", file.display());
+            assert_eq!(on_disk(file_modules(&file)), None, "{}", file.display());
         }
         let helper = src.join("tests").join("helper.rs");
         fs::write(&helper, "").unwrap();
-        assert_eq!(file_modules(&helper).unwrap(), ["tests", "helper"]);
+        assert_eq!(on_disk(file_modules(&helper)).unwrap(), ["tests", "helper"]);
     }
 
     /// A crate root declaring `mod bin;` makes `src/bin/` a module of the
@@ -390,7 +496,7 @@ mod tests {
         fs::write(src.join("lib.rs"), "pub mod bin;").unwrap();
         let file = src.join("bin").join("tool.rs");
         fs::write(&file, "").unwrap();
-        assert_eq!(file_modules(&file).unwrap(), ["bin", "tool"]);
+        assert_eq!(on_disk(file_modules(&file)).unwrap(), ["bin", "tool"]);
     }
 
     /// A package with `lib.rs` and `models.rs` at its root (no `src/`): the
@@ -402,15 +508,15 @@ mod tests {
         fs::write(dir.path().join("Cargo.toml"), "").unwrap();
         fs::write(dir.path().join("lib.rs"), "").unwrap();
         assert_eq!(
-            file_modules_from(Path::new("models.rs"), dir.path()).unwrap(),
+            on_disk(file_modules_from(Path::new("models.rs"), dir.path())).unwrap(),
             ["models"]
         );
         assert_eq!(
-            file_modules_from(Path::new("lib.rs"), dir.path()).unwrap(),
+            on_disk(file_modules_from(Path::new("lib.rs"), dir.path())).unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(
-            file_modules_from(Path::new("../models.rs"), dir.path()),
+            on_disk(file_modules_from(Path::new("../models.rs"), dir.path())),
             None
         );
     }
@@ -427,7 +533,9 @@ mod tests {
         fs::write(&file, "").unwrap();
         assert!(file.is_absolute());
         assert_eq!(
-            file_modules_with(&file, || panic!("cwd read for an absolute file")),
+            on_disk(file_modules_with(&file, || panic!(
+                "cwd read for an absolute file"
+            ))),
             Some(vec!["api".to_string(), "user".to_string()])
         );
     }
@@ -440,17 +548,22 @@ mod tests {
         fs::write(dir.path().join("Cargo.toml"), "").unwrap();
         fs::write(dir.path().join("lib.rs"), "").unwrap();
         assert_eq!(
-            file_modules_with(Path::new("models.rs"), || Some(dir.path().to_path_buf())),
+            on_disk(file_modules_with(Path::new("models.rs"), || Some(
+                dir.path().to_path_buf()
+            ))),
             Some(vec!["models".to_string()])
         );
-        assert_eq!(file_modules_with(Path::new("models.rs"), || None), None);
+        assert_eq!(
+            on_disk(file_modules_with(Path::new("models.rs"), || None)),
+            None
+        );
     }
 
     #[test]
     fn file_outside_a_crate_root_has_no_module() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("loose.rs");
-        assert_eq!(file_modules(&file), None);
+        assert_eq!(on_disk(file_modules(&file)), None);
     }
 
     /// The identity's line adds the inline modules around it; the file adds
@@ -509,7 +622,7 @@ fn broken( {
         let file = nested.join("users.rs");
         fs::write(&file, "").unwrap();
         crate::schema_macro::file_cache::bump_epoch();
-        let modules = || file_modules(&file).unwrap();
+        let modules = || on_disk(file_modules(&file)).unwrap();
         assert_eq!(modules(), ["api", "v1", "users"]);
         // `api/` becomes a package of its own: the cached answer stands for
         // the rest of this epoch only.

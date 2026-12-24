@@ -469,6 +469,8 @@ fn type_hash(key: &str, meta: &StructMetadata) -> u64 {
         // The `default` values of the document, which no `definition` shows
         // (`#[serde(default = "fn")]`).
         field_defaults,
+        // Only the derives read it.
+        name_in_macro: _,
         // Only `schema_type!` reads them.
         rule_fns: _,
     } = meta;

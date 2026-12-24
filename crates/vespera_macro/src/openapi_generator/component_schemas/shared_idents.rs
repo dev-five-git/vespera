@@ -80,6 +80,9 @@ pub struct SharedIdents {
 struct Declared {
     schema: String,
     identity: Option<String>,
+    /// Another type is registered under the same path: two functions of the module
+    /// declare one of that name each.
+    twice: bool,
 }
 
 /// What a path written in a module names, as far as the scopes tell.
@@ -172,6 +175,7 @@ fn registered(meta: &StructMetadata) -> Option<(String, Declared)> {
     let declared = Declared {
         schema: meta.name.clone(),
         identity: meta.source_identity.clone(),
+        twice: false,
     };
     Some((
         format!("{}::{}", module.join("::"), declared_ident(meta)),
@@ -223,10 +227,12 @@ impl SharedIdents {
             if declarations.len() < 2 && !taken {
                 continue;
             }
-            let paths: BTreeMap<String, Declared> = declarations
-                .iter()
-                .filter_map(|meta| registered(meta))
-                .collect();
+            let mut paths: BTreeMap<String, Declared> = BTreeMap::new();
+            for (path, mut declared) in declarations.iter().filter_map(|meta| registered(meta)) {
+                let known = paths.get(&path);
+                declared.twice = known.is_some_and(|known| known.schema != declared.schema);
+                paths.insert(path, declared);
+            }
             if taken
                 && declarations.len() == 1
                 && let Some(path) = paths.keys().next()
@@ -391,9 +397,15 @@ impl SharedIdents {
     /// `#[cfg]` nobody can decide here, a constant it takes) is a type nobody
     /// documents, or, when its name is one a documented type has, the path it
     /// stands for (its arguments are not read).
+    ///
+    /// A name no text of the module has is the type a macro writes there, when one (and
+    /// one alone) is documented.
     fn meaning(&self, segments: &[String], module: &[String]) -> Meaning {
         let Some(mut path) = self.in_scope(segments, module) else {
-            return Meaning::Open;
+            let here = [module, segments].concat();
+            let written = self.paths.get(&here.join("::"));
+            let written = written.filter(|declared| !declared.twice);
+            return written.map_or(Meaning::Open, |_| Meaning::Declaration(here));
         };
         let shared = segments.last().is_some_and(|name| self.shares(name));
         let mut seen = HashSet::new();
@@ -576,27 +588,39 @@ impl SharedIdents {
     /// schema. A type whose module is not known (an editor's expansion has no
     /// source positions) resolves nothing.
     pub fn qualify_definition(&self, meta: &StructMetadata) -> syn::Result<Option<String>> {
+        let (definition, refused) = self.resolve_definition(meta);
+        let Some(error) = refused else {
+            return Ok(definition);
+        };
+        let place = format!("{error} (in the definition of `{}`)", meta.name);
+        Err(syn::Error::new(error.span(), place))
+    }
+
+    /// [`Self::qualify_definition`] with a use nothing resolves left as it is
+    /// written, and the refusal of the first of them.
+    pub fn resolve_definition(
+        &self,
+        meta: &StructMetadata,
+    ) -> (Option<String>, Option<syn::Error>) {
         if !self.may_name(&meta.definition) {
-            return Ok(None);
+            return (None, None);
         }
         let Ok(mut item) = syn::parse_str::<syn::Item>(&meta.definition) else {
-            return Ok(None);
+            return (None, None);
         };
         let generics = match &item {
             syn::Item::Struct(item) => item.generics.clone(),
             syn::Item::Enum(item) => item.generics.clone(),
-            _ => return Ok(None),
+            _ => return (None, None),
         };
         let module = declaring_module(meta).unwrap_or_default();
         let mut rewrite = Qualify::new(self, &module, &generics);
         // Its own ident is the type itself, wherever it is declared.
         rewrite.own = Some(declared_ident(meta));
         rewrite.visit_item_mut(&mut item);
-        let changed = rewrite.finish().map_err(|error| {
-            let place = format!("{error} (in the definition of `{}`)", meta.name);
-            syn::Error::new(error.span(), place)
-        })?;
-        Ok(changed.then(|| quote::ToTokens::to_token_stream(&item).to_string()))
+        let changed = rewrite.changed;
+        let definition = changed.then(|| quote::ToTokens::to_token_stream(&item).to_string());
+        (definition, rewrite.finish().err())
     }
 
     /// `metadata` with the definitions of [`Self::qualify_definition`]

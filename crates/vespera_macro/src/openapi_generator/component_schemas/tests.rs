@@ -79,6 +79,7 @@ fn schema_lookups_include_hidden_structs_for_references() {
         field_defaults: BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        name_in_macro: None,
         rule_fns: Vec::new(),
     });
 
@@ -253,6 +254,7 @@ fn unparseable_component_definition_surfaces_error() {
         field_defaults: BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        name_in_macro: None,
         rule_fns: Vec::new(),
     });
 
@@ -434,6 +436,7 @@ pub fn get_config() -> Config { Config { count: 0, name: String::new() } }
         ]),
         source_identity: None,
         rust_ident: None,
+        name_in_macro: None,
         rule_fns: Vec::new(),
     });
     metadata.routes.push(route_meta(

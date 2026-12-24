@@ -25,11 +25,32 @@ pub struct SchemaInput {
     pub spans: ParamSpans,
 }
 
+impl SchemaInput {
+    /// The span of the first name of the type.
+    pub fn first_span(&self) -> proc_macro2::Span {
+        let path = match &self.ty {
+            Type::Path(ty) => ty.path.segments.first(),
+            _ => None,
+        };
+        path.map_or_else(proc_macro2::Span::call_site, |first| first.ident.span())
+    }
+}
+
+/// The type `input` goes on with, without the invisible group a `macro_rules!` hands
+/// a `$t:ty` on in.
+fn parse_type(input: ParseStream) -> syn::Result<Type> {
+    let mut ty = input.parse()?;
+    while let Type::Group(group) = ty {
+        ty = *group.elem;
+    }
+    Ok(ty)
+}
+
 impl Parse for SchemaInput {
     #[allow(clippy::too_many_lines)]
     fn parse(input: ParseStream) -> syn::Result<Self> {
         // Parse the type
-        let ty: Type = input.parse()?;
+        let ty = parse_type(input)?;
 
         let mut omit = None;
         let mut pick = None;
@@ -320,7 +341,7 @@ impl Parse for SchemaTypeInput {
         }
 
         // Parse source type
-        let source_type: Type = input.parse()?;
+        let source_type = parse_type(input)?;
 
         let mut omit = None;
         let mut pick = None;

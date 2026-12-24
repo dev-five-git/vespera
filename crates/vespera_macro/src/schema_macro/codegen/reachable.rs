@@ -82,7 +82,7 @@ fn read_by_the_document(
         return (types, None);
     }
     for entry in &mut types.structs {
-        if let Ok(Some(definition)) = shared.qualify_definition(entry) {
+        if let (Some(definition), _) = shared.resolve_definition(entry) {
             entry.definition = definition;
         }
     }

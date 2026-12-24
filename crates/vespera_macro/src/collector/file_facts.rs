@@ -162,6 +162,19 @@ impl FileScope {
         places.is_none_or(|places| places.repeats_fn(name))
     }
 
+    /// The path of the inline module around the macro call `position` is in, as
+    /// [`Self::fn_module`] gives it; `None` where no call is known.
+    pub fn call_module(&self, position: test_scope::Position) -> Option<String> {
+        let place = self.0.places.as_ref()?.at(position)?;
+        Some(place.modules.join("::"))
+    }
+
+    /// Whether `position` is known to be in a `macro_rules!` of the file.
+    pub fn in_macro_rules(&self, position: test_scope::Position) -> bool {
+        let places = self.0.places.as_ref();
+        places.is_some_and(|places| places.in_macro_rules(position))
+    }
+
     /// The inline modules whose braces hold `line`, outermost first; `None` when
     /// only a parse of the file could tell.
     pub fn modules_at(&self, line: usize) -> Option<Vec<String>> {

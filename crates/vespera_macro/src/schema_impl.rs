@@ -136,11 +136,28 @@ pub fn register_schema(name: String, metadata: StructMetadata) -> Result<(), ()>
                 bucket.insert(name, metadata);
                 return Ok(());
             }
+            // One macro calls both so: the author has no name to change where it is
+            // called. The document shows the last one.
+            if metadata.name_in_macro.is_some() && existing.name_in_macro == metadata.name_in_macro
+            {
+                eprintln!("{}", same_macro_warning(&name));
+                bucket.insert(name, metadata);
+                return Ok(());
+            }
             return Err(());
         }
         bucket.insert(name, metadata);
         Ok(())
     })
+}
+
+/// The warning for two types a macro calls `name` in two modules.
+fn same_macro_warning(name: &str) -> String {
+    format!(
+        "warning: vespera: a macro writes several types with the schema name `{name}` and \
+         other fields; the OpenAPI document describes the last one wherever one of them is \
+         used. Let the macro give each its own name: `#[schema(name = ..)]`."
+    )
 }
 
 /// The position of an item's ident, when its span reports one.
@@ -156,7 +173,7 @@ fn ident_position(ident: &syn::Ident) -> Option<LineColumn> {
     if HIDE_POSITIONS.with(std::cell::Cell::get) {
         return None;
     }
-    let start = ident.span().start();
+    let start = crate::schema_macro::crate_layout::item_position(ident.span());
     (start.line != 0).then_some(start)
 }
 
@@ -272,11 +289,12 @@ fn build_struct_metadata(
     // (its crate aliases resolved here, R82-P4-L1).
     let definition = site.name_the_files_items(declared);
     let definition = crate::source_tokens::without_dollar_crate(definition, declared);
+    let mut metadata = StructMetadata::new(schema_name, definition);
+    metadata.name_in_macro = crate::schema_macro::crate_layout::name_in_macro();
     // No call-site file (unit tests): no identity.
-    identity.into_iter().fold(
-        StructMetadata::new(schema_name, definition),
-        StructMetadata::with_source_identity,
-    )
+    identity
+        .into_iter()
+        .fold(metadata, StructMetadata::with_source_identity)
 }
 
 /// A custom schema name must match the OpenAPI component-key pattern
@@ -314,6 +332,7 @@ pub fn named_type_metadata(name: &str, ident: &syn::Ident, definition: String) -
     metadata.explicit_schema_name = true;
     let rust_ident = syn::ext::IdentExt::unraw(ident).to_string();
     metadata.rust_ident = (rust_ident != name).then_some(rust_ident);
+    metadata.name_in_macro = crate::schema_macro::crate_layout::name_in_macro();
     // No call-site file (unit tests): no identity.
     identity
         .into_iter()

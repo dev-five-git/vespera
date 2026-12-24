@@ -76,11 +76,11 @@ pub fn get(counter: Counter) -> usize {
     COUNTS[counter as usize].load(Ordering::Relaxed)
 }
 
-/// `Span::call_site().local_file()`, counted (each call is a round trip
-/// through the compiler bridge).
-pub fn local_file() -> Option<std::path::PathBuf> {
+/// `token.local_file()`, counted (each call is a round trip through the compiler
+/// bridge).
+pub fn local_file(token: proc_macro2::Span) -> Option<std::path::PathBuf> {
     bump(Counter::LocalFile);
-    proc_macro2::Span::call_site().local_file()
+    token.local_file()
 }
 
 /// One macro entry point whose expansions are timed ([`time`]).

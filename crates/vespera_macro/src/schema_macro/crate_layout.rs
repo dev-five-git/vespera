@@ -18,16 +18,17 @@ mod call_site;
 #[cfg(test)]
 pub use call_site::test_call_site;
 pub use call_site::{
-    CallSite, CallSitePin, call_site_file, expansion_site, file_of, install_call_site,
-    pin_call_site,
+    CallSite, CallSitePin, Told, call_site_file, expansion_site, install_call_site, item_position,
+    name_in_macro, pin_call_site, place_at, place_of_call, written_elsewhere,
 };
 /// The layout of the current macro invocation, kept with its call site.
 mod current;
 pub use current::{crate_layout, install_layout};
 /// The module of each file, kept per layout.
 mod placed;
+use crate::cargo_bins::is_built_bin_entry;
 pub(super) use crate::cargo_bins::path_key;
-use crate::cargo_bins::{is_built_bin_entry, same_path};
+pub use crate::cargo_bins::same_path;
 
 /// [`CrateLayout`]: a shared, pre-hashed handle.
 mod handle;

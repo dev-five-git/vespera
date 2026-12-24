@@ -320,7 +320,7 @@ mod tests {
     /// A gate is read with both values of `test`; a platform stays unknown
     /// unless the rest decides, and so does a text that is no predicate.
     #[rstest]
-    #[case::test("test", [Some(false), Some(true)])]
+    #[case::the_test_cfg("test", [Some(false), Some(true)])]
     #[case::not_test("not(test)", [Some(true), Some(false)])]
     #[case::outside_test_and_a_feature("all(not(test), feature = \"pg\")", [Some(true), Some(false)])]
     #[case::test_or_a_disabled_feature("any(test, feature = \"off\")", [Some(false), Some(true)])]

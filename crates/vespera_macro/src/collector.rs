@@ -312,11 +312,13 @@ pub fn collect_metadata_from_files<'a>(
     let call_site = crate::schema_macro::crate_layout::call_site_file();
     let call_site = call_site.map(|file| route_file_key(&file, &cwd));
 
-    let folder_module = crate::router_codegen::route_dir_module_path(folder_name);
     // The `mod` chain of every route file of the folder, read off the module
     // tree once (`#[path]` modules of any directory included).
     let files: Vec<&Path> = files.into_iter().collect();
     let modules = module_tree::ModuleTable::shared(folder_path, &files);
+    let folder_module = modules
+        .folder_module()
+        .unwrap_or_else(|| crate::router_codegen::route_dir_module_path(folder_name));
     let mut test_scope = test_scope::TestScope::current();
     for file in files {
         if file.extension().is_none_or(|e| e != "rs") {

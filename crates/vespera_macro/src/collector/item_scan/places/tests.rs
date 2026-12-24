@@ -6,6 +6,43 @@ use syn::{ext::IdentExt as _, spanned::Spanned as _};
 use super::*;
 use crate::collector::test_scope::GatedItems;
 
+/// A token of a `macro_rules!` tells nothing of where the macro is called; the
+/// arguments of a call and whatever else stands in the file do.
+#[rstest]
+#[case::the_body("struct Made", 0, true)]
+#[case::another_macro_in_the_body("inner_macro", 0, true)]
+#[case::the_name_of_the_macro("make", 0, true)]
+#[case::the_call("make!(Given", 0, false)]
+#[case::the_argument("Given", 0, false)]
+#[case::a_type("struct Plain", 0, false)]
+#[case::in_a_module("struct Deep", 0, true)]
+#[case::a_call_beside_it("make!(Other", 0, false)]
+fn a_position_in_a_macro_rules_is_known(
+    #[case] text: &str,
+    #[case] nth: usize,
+    #[case] expected: bool,
+) {
+    let source = "\
+macro_rules! make {
+    ($n:ident) => {
+        pub struct Made;
+        macro_rules! inner_macro { () => {} }
+    };
+}
+make!(Given);
+struct Plain;
+mod inner {
+    #[macro_export]
+    macro_rules! deep { () => { struct Deep; } }
+    make!(Other);
+}
+";
+    let places = places(source);
+    assert_eq!(places.in_macro_rules(position(source, text, nth)), expected);
+    let below = self::places("struct Above;\nmacro_rules! m { () => {} }\n");
+    assert!(!below.in_macro_rules((1, 0)));
+}
+
 fn places(source: &str) -> Places {
     super::super::scan(source)
         .expect("the source parses")

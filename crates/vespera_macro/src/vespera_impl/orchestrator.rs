@@ -159,6 +159,7 @@ pub fn process_vespera_macro(
     let cache_path = get_cache_path(&tag);
     let scanned = crate::collector::scan_route_folder(&folder_path)
         .map_err(|e| syn::Error::new(Span::call_site(), format!("vespera! macro: {e}")))?;
+    crate::route_impl::warn_unplaced(route_storage, &scanned);
     let fingerprints = crate::collector::fingerprints_from_scan(&folder_path, &scanned);
     stage("scan + fingerprints");
     let schema_hash = storage_hash(
@@ -540,6 +541,7 @@ pub fn process_export_app(
     let cache_path = get_export_cache_path(&app_name, folder_name, prefix);
     let scanned = crate::collector::scan_route_folder(&folder_path)
         .map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: {e}")))?;
+    crate::route_impl::warn_unplaced(route_storage, &scanned);
     let fingerprints = crate::collector::fingerprints_from_scan(&folder_path, &scanned);
     let schema_hash = storage_hash(
         schema_storage,

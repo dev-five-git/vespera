@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub static RUNS_A: AtomicUsize = AtomicUsize::new(0);
 pub static RUNS_B: AtomicUsize = AtomicUsize::new(0);
 pub static RUNS_C: AtomicUsize = AtomicUsize::new(0);
+pub static RUNS_D: AtomicUsize = AtomicUsize::new(0);
 
 #[path = "cron_macro_rules_placement/job.rs"]
 mod job;
@@ -54,6 +55,13 @@ pub mod c {
     crate::job::job_of_another_file!(sweep, crate::RUNS_C);
 }
 
+// The macro names the job as well: the counter it is given tells where it is called.
+pub mod d {
+    use std::sync::atomic::Ordering;
+
+    crate::job::named_job_of_another_file!(crate::RUNS_D);
+}
+
 fn create_app() -> vespera::axum::Router {
     // `dir` names a folder with no `#[route]` (the crate has no `src/routes`).
     vespera::vespera!(dir = "cron", title = "cron placement", version = "1.0.0")
@@ -63,9 +71,10 @@ fn create_app() -> vespera::axum::Router {
 async fn macro_generated_and_same_named_literal_jobs_both_run() {
     let _app = create_app();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let runs = || [&RUNS_A, &RUNS_B, &RUNS_C].map(|runs| runs.load(Ordering::SeqCst));
+    let counters = [&RUNS_A, &RUNS_B, &RUNS_C, &RUNS_D];
+    let runs = || counters.map(|runs| runs.load(Ordering::SeqCst));
     while runs().contains(&0) {
-        assert!(Instant::now() < deadline, "a, b, c ran {:?} times", runs());
+        assert!(Instant::now() < deadline, "a to d ran {:?} times", runs());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

@@ -21,15 +21,26 @@ struct Module {
     test_only: bool,
 }
 
-/// A type or a macro call of a file or of an inline module.
+/// A type, a macro call or a `macro_rules!` of a file or of an inline module.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Spot {
-    /// Where the name of the type stands, or where the call starts.
+    kind: SpotKind,
+    /// Where the name of the type stands, or where the macro starts.
     start: Position,
-    /// Where the call ends (its start, for a type).
+    /// Where the macro ends (its start, for a type).
     end: Position,
     module: usize,
     test_only: bool,
+}
+
+/// What a [`Spot`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum SpotKind {
+    Type,
+    MacroCall,
+    /// A `macro_rules!`: a token in it says nothing of where the macro is called.
+    MacroRules,
 }
 
 /// A fn of a file or of an inline module.
@@ -84,6 +95,13 @@ impl Places {
             modules,
             test_only: test_only || spot.test_only,
         })
+    }
+
+    /// Whether `position` is in a `macro_rules!`.
+    pub(in crate::collector) fn in_macro_rules(&self, position: Position) -> bool {
+        let after = self.spots.partition_point(|spot| spot.start <= position);
+        let spot = self.spots[..after].last();
+        spot.is_some_and(|spot| spot.kind == SpotKind::MacroRules && position < spot.end)
     }
 
     /// The inline modules whose braces' lines hold `line`, outermost first, as
@@ -259,15 +277,16 @@ impl<'a> Collect<'a> {
         self.module = outer;
     }
 
-    /// Notes the type (`is_type`) or the macro call at `span`.
-    pub(super) fn item(&mut self, attributes: &str, span: Range<usize>, is_type: bool) {
+    /// Notes the type or the macro at `span`.
+    pub(super) fn item(&mut self, attributes: &str, span: Range<usize>, kind: SpotKind) {
         let start = self.lines.position(span.start);
         let end = self.lines.position(span.end);
         self.places.spots.push(Spot {
+            kind,
             start,
             end,
             module: self.module,
-            test_only: test_only([attributes, ""], is_type),
+            test_only: test_only([attributes, ""], kind == SpotKind::Type),
         });
     }
 

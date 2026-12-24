@@ -213,6 +213,7 @@ fn test_process_vespera_macro_with_cron_storage() {
                 .to_string(),
         ),
         inline_module: None,
+        macro_call: None,
         options: crate::metadata::CronOptions::default(),
     });
 
@@ -731,6 +732,7 @@ fn process_export_app_schedules_the_crate_cron_jobs() {
         expression: "0 0 * * * *".to_string(),
         file_path: Some(temp.path().join("src/jobs.rs").display().to_string()),
         inline_module: None,
+        macro_call: None,
         options: crate::metadata::CronOptions::default(),
     });
     let name: syn::Ident = syn::parse_quote!(BillingApp);

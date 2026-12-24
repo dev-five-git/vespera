@@ -3,6 +3,7 @@ name = "axum-example"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "axum-example"
 
 [dependencies]
 vespera = { path = "../../crates/vespera", features = ["cron", "cron-tz"] }
