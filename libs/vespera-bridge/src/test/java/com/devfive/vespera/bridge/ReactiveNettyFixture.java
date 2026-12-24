@@ -5,6 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -63,6 +66,8 @@ final class ReactiveNettyFixture implements AutoCloseable {
 
     private final AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
     private final UnpooledByteBufAllocator buffers = new UnpooledByteBufAllocator(true);
+    /** The connections that are not closed yet. */
+    private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
     private final DisposableServer server;
 
     /** @param beans registers further beans (filters, mappings) before the context starts */
@@ -97,6 +102,7 @@ final class ReactiveNettyFixture implements AutoCloseable {
         ctx.refresh();
         HttpServer http = HttpServer.create().host("127.0.0.1").port(0)
                 .childOption(ChannelOption.ALLOCATOR, buffers)
+                .doOnConnection(connection -> connections.add(connection.channel()))
                 .handle(new ReactorHttpHandlerAdapter(WebHttpHandlerBuilder.applicationContext(ctx).build()));
         server = (readsOn ? http.childObserve(ReactiveNettyFixture::readOn) : http).bindNow();
     }
@@ -127,12 +133,17 @@ final class ReactiveNettyFixture implements AutoCloseable {
     public void close() {
         server.disposeNow();
         ctx.close();
-        // The last connections may still be closing.
+        // The last connections may still be closing, and each reads the end of its input into a
+        // buffer: what counts is what is left once they are gone.
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (bufferedBytes() != 0 && System.nanoTime() < deadline) {
+        boolean closed = connections.isEmpty();
+        long left = bufferedBytes();
+        while (!(closed && left == 0) && System.nanoTime() < deadline) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            closed = connections.isEmpty();
+            left = bufferedBytes();
         }
-        assertEquals(0, bufferedBytes(), "bytes of server buffers never released");
+        assertEquals(0, left, "bytes of server buffers never released");
     }
 
     static final class Connection implements AutoCloseable {
