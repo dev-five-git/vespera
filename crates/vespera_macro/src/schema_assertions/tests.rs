@@ -17,14 +17,19 @@ pub(super) fn site_with(facts: ScopeFacts) -> ItemSite {
 fn leaves_of_type(ty: &Type) -> Vec<String> {
     let (generics, site) = (HashSet::new(), ItemSite::default());
     let mut leaves = Leaves::new(&generics, &site);
-    leaves.document(ty, Span::call_site);
+    leaves.document(ty, true);
     assert!(leaves.refused.is_empty());
-    leaves
-        .asserted
-        .iter()
-        .flat_map(|(leaves, _)| leaves)
-        .map(|ty| quote!(#ty).to_string().replace(' ', ""))
-        .collect()
+    leaves.declared.iter().map(leaf_in).collect()
+}
+
+/// The leaf the `::vespera::__FieldType<leaf>` `checked` asserts.
+fn leaf_in(checked: &syn::Path) -> String {
+    let segment = checked.segments.last().unwrap();
+    let leaf = type_argument(segment, 0).unwrap();
+    let leaf = quote!(#leaf).to_string();
+    let written = format!(":: vespera :: __FieldType < {leaf} >");
+    assert_eq!(quote!(#checked).to_string(), written);
+    leaf.replace(' ', "")
 }
 
 fn leaves_of(src: &str) -> Vec<String> {
@@ -118,7 +123,7 @@ fn builtin_wrapped_leaves_need_no_assertion(#[case] src: &str) {
     assert_eq!(leaves_of(src), Vec::<String>::new());
 }
 
-/// The `const _` assertion of a field of type `src` (`import` says whether the file
+/// The assertion of a field of type `src` (`import` says whether the file
 /// imports a bare `Map` / `JsonValue` from serde_json).
 fn pushed_assertions(src: &str, import: bool) -> String {
     pushed_with_aliases(src, import, &[])
@@ -138,8 +143,12 @@ fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> Str
         .collect();
     let (generics, site) = (HashSet::new(), site_with(facts));
     let mut leaves = Leaves::new(&generics, &site);
-    leaves.document(&parse_ty(src), Span::call_site);
-    leaves.assertion().unwrap_or_default().to_string()
+    leaves.document(&parse_ty(src), true);
+    leaves
+        .items(&parse_quote!(
+            struct S;
+        ))
+        .to_string()
 }
 
 /// MR4-M1: a leaf through a crate alias (`use vespera::serde_json as sj;`,
@@ -169,10 +178,7 @@ fn crate_alias_leaves_are_classified_as_the_crate_they_name() {
 #[test]
 fn bare_map_without_a_serde_json_import_is_asserted() {
     let pushed = pushed_assertions("Map", false);
-    assert!(
-        pushed.contains("__vespera_assert_schema :: < Map >"),
-        "{pushed}"
-    );
+    assert!(pushed.contains("__FieldType < Map >"), "{pushed}");
 }
 
 #[test]
@@ -186,10 +192,7 @@ fn bare_map_with_a_serde_json_import_is_exempt() {
 fn bare_json_value_is_exempt_only_when_the_file_imports_it() {
     assert_eq!(pushed_assertions("JsonValue", true), "");
     let user = pushed_assertions("JsonValue", false);
-    assert!(
-        user.contains("__vespera_assert_schema :: < JsonValue >"),
-        "{user}"
-    );
+    assert!(user.contains("__FieldType < JsonValue >"), "{user}");
 }
 
 /// MR4-M1 (R94): a bare `std` item alias is the item. `Map<String, Wire>` for
@@ -540,7 +543,7 @@ fn assertion_for_unknown_custom_leaf() {
     };
     let out = assertions(&input);
     assert!(
-        out.contains("__vespera_assert_schema") && out.contains("MyUnknown"),
+        out.contains("__FieldType < MyUnknown >"),
         "expected assertion on MyUnknown, got: {out}"
     );
 }
@@ -589,7 +592,7 @@ fn phantom_data_of_a_user_module_path_is_still_asserted() {
     };
     let out = assertions(&input);
     assert!(
-        out.contains("__vespera_assert_schema"),
+        out.contains("__FieldType < api :: PhantomData >"),
         "expected assertion on api::PhantomData, got: {out}"
     );
 }
@@ -692,60 +695,45 @@ fn no_assertion_for_non_struct_kinds() {
     assert_eq!(assertions(&input), "");
 }
 
-/// The types the `const _` item of `emitted` asserts, in emission order: the generic
-/// arguments each of its functions is named with, one per bound the function has. The first
-/// function stands in the item's own block, each other one in a block inside it.
+/// The leaves `emitted` asserts, in emission order: those the body of its constant names and
+/// those of the clauses of its impl.
 pub(super) fn asserted(emitted: impl AsRef<str>) -> Vec<String> {
-    let file: syn::File = syn::parse_str(emitted.as_ref()).expect("the emission parses");
-    let item = match file.items.as_slice() {
-        [] => return Vec::new(),
-        [syn::Item::Const(item)] => item,
-        _ => panic!("one constant is emitted"),
+    let file = syn::parse_file(emitted.as_ref()).unwrap();
+    let checked = |ty: &Type| match ty {
+        Type::Path(checked) => leaf_in(&checked.path),
+        _ => panic!("a path"),
     };
-    let statements = |expr: &syn::Expr| match expr {
-        syn::Expr::Block(block) => block.block.stmts.clone(),
-        _ => panic!("a block"),
-    };
-    let mut own = statements(&item.expr);
-    let blocks = own.split_off(2);
-    let nested = blocks.iter().map(|block| match block {
-        syn::Stmt::Expr(block, None) => statements(block),
-        _ => panic!("a block per further function"),
-    });
     let mut asserted = Vec::new();
-    for check in std::iter::once(own).chain(nested) {
-        let [
-            syn::Stmt::Item(syn::Item::Fn(assert)),
-            syn::Stmt::Local(call),
-        ] = check.as_slice()
-        else {
-            panic!("a function and its use")
-        };
-        let bounds = &assert
-            .sig
-            .generics
-            .where_clause
-            .as_ref()
-            .unwrap()
-            .predicates;
-        for (param, bound) in assert.sig.generics.type_params().zip(bounds) {
-            let param = &param.ident;
-            assert_eq!(
-                quote!(#bound).to_string(),
-                format!("{param} : :: vespera :: Schema")
-            );
+    for item in &file.items {
+        match item {
+            syn::Item::Const(item) => {
+                let syn::Expr::Block(body) = &*item.expr else {
+                    panic!("a block")
+                };
+                for statement in &body.block.stmts {
+                    let syn::Stmt::Local(syn::Local {
+                        pat: syn::Pat::Type(named),
+                        ..
+                    }) = statement
+                    else {
+                        panic!("a type")
+                    };
+                    asserted.push(checked(&named.ty));
+                }
+            }
+            syn::Item::Impl(item) => {
+                for clause in &item.generics.where_clause.as_ref().unwrap().predicates {
+                    let syn::WherePredicate::Type(clause) = clause else {
+                        panic!("a type")
+                    };
+                    // The clauses of the item come first.
+                    if clause.bounds.is_empty() {
+                        asserted.push(checked(&clause.bounded_ty));
+                    }
+                }
+            }
+            _ => panic!("an impl or a constant"),
         }
-        let syn::Expr::Path(named) = &*call.init.as_ref().unwrap().expr else {
-            panic!("a path")
-        };
-        let segment = &named.path.segments[0];
-        assert_eq!(segment.ident, assert.sig.ident);
-        let leaves: Vec<String> = (0..)
-            .map_while(|nth| type_argument(segment, nth))
-            .map(|leaf| quote!(#leaf).to_string().replace(' ', ""))
-            .collect();
-        assert_eq!(leaves.len(), bounds.len());
-        asserted.extend(leaves);
     }
     asserted
 }

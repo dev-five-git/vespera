@@ -82,14 +82,8 @@ fn generic_handler_still_asserts_its_concrete_payloads() {
         ) -> String
     );
     let output = validated_payload_assertions(&sig).to_string();
-    assert!(
-        output.contains("__vespera_assert_validate :: < Other >"),
-        "{output}"
-    );
-    assert!(
-        !output.contains("__vespera_assert_validate :: < T >"),
-        "{output}"
-    );
+    assert!(output.contains("Payload :: < Other >"), "{output}");
+    assert!(!output.contains("Payload :: < T >"), "{output}");
 }
 
 /// A receiver argument names no extractor (route handlers are free

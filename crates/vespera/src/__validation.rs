@@ -42,6 +42,10 @@ pub trait AssertValidate {}
 
 impl<T: garde::Validate + ?Sized> AssertValidate for T {}
 
+/// The payload of a `Validated<E<T>>` argument. To name it is to assert its
+/// [`AssertValidate`] impl.
+pub struct Payload<T: AssertValidate + ?Sized>(pub core::marker::PhantomData<T>);
+
 /// Conversion of a fractional `#[schema(minimum / maximum)]` bound to a field
 /// type the macro cannot see through (`type Count = u32`).
 ///

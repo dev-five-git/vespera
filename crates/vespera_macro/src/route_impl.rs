@@ -450,10 +450,7 @@ fn validated_payload_assertions(sig: &syn::Signature) -> proc_macro2::TokenStrea
         .filter(|payload| !generics.mentions(*payload))
         .map(|payload| {
             quote::quote_spanned! { syn::spanned::Spanned::span(payload) =>
-                const _: () = {
-                    const fn __vespera_assert_validate<T: ::vespera::__validation::AssertValidate + ?Sized>() {}
-                    let _ = __vespera_assert_validate::<#payload>;
-                };
+                const _: () = { let _ = ::vespera::__validation::Payload::<#payload>; };
             }
         });
     quote::quote! { #(#assertions)* }
@@ -494,10 +491,7 @@ fn typed_response_assertions(
                 ));
             }
             Ok(quote::quote_spanned! { syn::spanned::Spanned::span(path) =>
-                const _: () = {
-                    const fn __vespera_assert_schema<T: ::vespera::Schema + ?Sized>() {}
-                    let _ = __vespera_assert_schema::<#path>;
-                };
+                const _: () = { let _ = ::vespera::__ResponseType::<#path>; };
             })
         })
         .collect::<syn::Result<Vec<_>>>()?;

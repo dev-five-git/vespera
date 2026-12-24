@@ -21,25 +21,25 @@
 //!    generic type parameter of the current struct, NOT `PhantomData` (std's;
 //!    see the exemptions of `emit_field_assertions`), and NOT marked
 //!    with `#[schema(any)]` and no `value_type` (a `value_type` on an `any`
-//!    field is still asserted), this module emits one bound in the type's
-//!    single `const _` item:
+//!    field is still asserted), this module emits one clause of the type's
+//!    single hidden impl:
 //!
 //!    ```ignore
-//!    const _: () = {
-//!        const fn __vespera_assert_schema<T0>()
-//!        where
-//!            T0: ::vespera::Schema, // one bound per leaf of the field
-//!        {
-//!        }
-//!        let _ = __vespera_assert_schema::<#leaf_ty>;
-//!        // ... one block with such a function per further field
-//!    };
+//!    impl ::vespera::__Documents for #Ident
+//!    where
+//!        ::vespera::__FieldType<#leaf_ty>:, // one clause per leaf
+//!    {
+//!    }
 //!    ```
 //!
-//!    The function's name and bounds carry the field's span and each leaf its
-//!    own, so the compile error points at the offending field — a forgotten
-//!    `#[derive(Schema)]` on a custom type becomes a loud build break
-//!    instead of a silent `{type:"object"}` in `openapi.json`.
+//!    `__FieldType<T: Schema>` is well formed only for a type with a `Schema`
+//!    impl, and rustc checks a clause that names no parameter where it stands.
+//!    The clause carries the span of its leaf, so the compile error points at
+//!    that type in the offending field — a forgotten `#[derive(Schema)]` on a
+//!    custom type becomes a loud build break instead of a silent
+//!    `{type:"object"}` in `openapi.json`. An impl has no body, and no item
+//!    beside it: of 3000 structs with three such fields `cargo check` takes
+//!    20 MB for the impls, where a function per field took 174.
 //!
 //! Both supplements are additive: they do not change the generated
 //! OpenAPI byte for any non-opaque field.
@@ -49,7 +49,6 @@ use std::collections::HashSet;
 
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
@@ -174,7 +173,7 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
     }
 }
 
-/// Emit one `T: ::vespera::Schema` bound per non-exempt leaf type of every
+/// Assert `T: ::vespera::Schema` for each non-exempt leaf type of every
 /// type the schema documents.  Exemptions:
 ///
 /// - Field is marked `#[schema(any)]` with no `value_type` (entire field is
@@ -237,7 +236,7 @@ fn emit_field_assertions(
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| checked.container_override(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        leaves.document(ty, || ty.span());
+        leaves.document(ty, false);
     }
     let fields_documented = overrides.iter().any(Option::is_none);
     if fields_documented
@@ -249,7 +248,7 @@ fn emit_field_assertions(
         let read = checked.fields.iter().zip(&checked.keys);
         for (field, (constraints, keys)) in named.named.iter().zip(read) {
             if let Some(documented) = documented_type(field, constraints, *keys) {
-                leaves.document(documented, || field_span(field));
+                leaves.document(documented, std::ptr::eq(documented, &raw const field.ty));
             }
         }
     }
@@ -261,32 +260,7 @@ fn emit_field_assertions(
             leaves.refuse_inherited(field);
         }
     }
-    let assertion = leaves.assertion();
-    leaves.refused.extend(assertion);
-    leaves.refused
-}
-
-/// The span an assertion of `field` is reported at: the whole field where the compiler can
-/// join spans (nightly), its first token elsewhere, as `Spanned::span` gives it for the
-/// field's tokens.
-fn field_span(field: &syn::Field) -> Span {
-    let first = field.attrs.first().map_or_else(
-        || match &field.vis {
-            syn::Visibility::Public(token) => token.span,
-            syn::Visibility::Restricted(restricted) => restricted.pub_token.span,
-            // Only a named field is asserted.
-            syn::Visibility::Inherited => field
-                .ident
-                .as_ref()
-                .map_or_else(Span::call_site, syn::Ident::span),
-        },
-        |attr| attr.pound_token.span,
-    );
-    // The type is made tokens of only where its span can be used.
-    first
-        .join(first)
-        .and_then(|_| first.join(field.ty.span()))
-        .unwrap_or(first)
+    leaves.items(input)
 }
 
 /// The fields `emit_field_assertions` does not walk as named struct fields: a
@@ -307,6 +281,30 @@ fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
     }
 }
 
+/// The first and the last token of a path.
+type Place = [Span; 2];
+
+/// A path in a documented type.
+#[derive(Clone, Copy)]
+struct Leaf<'t> {
+    ty: &'t Type,
+    path: &'t syn::Path,
+    /// Its last segment.
+    segment: &'t syn::PathSegment,
+}
+
+impl Leaf<'_> {
+    fn place(self) -> Place {
+        let colons = self.path.leading_colon.map(|colons| colons.spans[0]);
+        let first = colons.unwrap_or_else(|| self.path.segments[0].ident.span());
+        let last = match &self.segment.arguments {
+            PathArguments::AngleBracketed(arguments) => arguments.gt_token.span,
+            _ => self.segment.ident.span(),
+        };
+        [first, last]
+    }
+}
+
 /// The leaf types of one derive that need a `Schema` impl, and the errors of the fields that
 /// name a type the derive cannot follow.
 struct Leaves<'s> {
@@ -323,8 +321,10 @@ struct Leaves<'s> {
     /// shadows.
     targets: Cow<'s, [(String, String)]>,
     inherited: &'s [InheritedName],
-    /// The leaves found in the type being documented.
-    found: Vec<Type>,
+    /// The leaves found in the type being documented, and what an error about each points at.
+    found: Vec<(Type, Place)>,
+    /// The alias that type names, while the leaves of what it stands for are read.
+    alias: Place,
     /// Whether that type, or the alias of it being read, holds its leaves inside another one: a
     /// container, a tuple, a reference.
     within: bool,
@@ -332,9 +332,10 @@ struct Leaves<'s> {
     depth: usize,
     /// How many aliases it may still be looked through.
     expansions: usize,
-    /// The leaves to assert, by the type that names them, with the span their assertion is
-    /// reported at.
-    asserted: Vec<(Vec<Type>, Span)>,
+    /// The leaves to assert of the types the fields are declared with, as [`field_type`]s.
+    declared: Vec<syn::Path>,
+    /// Those of the types an attribute names.
+    named: Vec<syn::Path>,
     /// The compile errors of the refused fields.
     refused: TokenStream,
 }
@@ -353,27 +354,32 @@ impl<'s> Leaves<'s> {
             targets: unshadowed(&facts.targets, shadowed),
             inherited: &facts.inherited,
             found: Vec::new(),
+            alias: [Span::call_site(); 2],
             within: false,
             depth: 0,
             expansions: MAX_ALIAS_EXPANSIONS,
-            asserted: Vec::new(),
+            declared: Vec::new(),
+            named: Vec::new(),
             refused: TokenStream::new(),
         }
     }
 
-    /// Asserts the leaves of a type the schema documents, at `span`. A type that roots an
-    /// inherited name is refused by that error alone: its leaves are not asserted too (they
-    /// would name the glob's item).
-    fn document(&mut self, ty: &Type, span: impl FnOnce() -> Span) {
+    /// Asserts the leaves of a type the schema documents: the one a field is `declared` with,
+    /// or one an attribute names. A type that roots an inherited name is refused by that error
+    /// alone: its leaves are not asserted too (they would name the glob's item).
+    fn document(&mut self, ty: &Type, declared: bool) {
         if self.refuse(ty) {
             return;
         }
         self.expansions = MAX_ALIAS_EXPANSIONS;
         self.read(ty);
-        if !self.found.is_empty() {
-            self.asserted
-                .push((std::mem::take(&mut self.found), span()));
-        }
+        let asserted = if declared {
+            &mut self.declared
+        } else {
+            &mut self.named
+        };
+        let found = self.found.drain(..);
+        asserted.extend(found.map(|(leaf, place)| field_type(leaf, place)));
     }
 
     /// Collects the leaves of `ty`, a type as the file writes it.
@@ -429,8 +435,9 @@ impl<'s> Leaves<'s> {
             // use site: its last ident is the projected name, not the resolved type,
             // so it has no `Schema` impl to assert.
             Type::Path(type_path) if type_path.qself.is_none() => {
-                if let Some(segment) = type_path.path.segments.last() {
-                    self.walk_path(ty, segment);
+                let path = &type_path.path;
+                if let Some(segment) = path.segments.last() {
+                    self.walk_path(Leaf { ty, path, segment });
                 }
             }
             Type::Reference(inner) => self.walk_into(&inner.elem),
@@ -449,8 +456,9 @@ impl<'s> Leaves<'s> {
         self.walk(inner);
     }
 
-    /// [`Self::walk`] for the path `leaf`, whose last segment is `segment`.
-    fn walk_path(&mut self, leaf: &Type, segment: &syn::PathSegment) {
+    /// [`Self::walk`] for a path.
+    fn walk_path(&mut self, leaf: Leaf<'_>) {
+        let segment = leaf.segment;
         // The name is spelled once: comparing a compiler ident with a string spells it
         // again each time.
         let name = segment.ident.to_string();
@@ -460,20 +468,20 @@ impl<'s> Leaves<'s> {
             "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "Option" | "Box" | "Arc" | "Rc"
             | "Cow" | "NonZero" | "HashSet" | "BTreeSet" => type_argument(segment, 0),
             "HashMap" | "BTreeMap" => type_argument(segment, 1),
-            _ => return self.classify(leaf, segment, name),
+            _ => return self.classify(leaf, name),
         };
         if let Some(inner) = inner {
             self.walk_into(inner);
         }
     }
 
-    /// Asserts `leaf` (its last segment `segment`, called `name`) unless it is exempt.
-    fn classify(&mut self, leaf: &Type, segment: &syn::PathSegment, name: &str) {
+    /// Asserts `leaf`, whose last segment is called `name`, unless it is exempt.
+    fn classify(&mut self, leaf: Leaf<'_>, name: &str) {
         // Every classifier below reads the leaf through the call-site crate
         // aliases (`sj::Value` with `use vespera::serde_json as sj;` is
         // serde_json's `Value`); the assertion names the leaf as written, except
         // a std alias, which is already the std path (see `document`).
-        let resolved = &*through_crate_alias(leaf, &self.aliases);
+        let resolved = &*through_crate_alias(leaf.ty, &self.aliases);
         // A builtin-named leaf is the builtin only when it is bare or an
         // external crate's path; a user module's `api::Header` is a type of
         // its own, so it is checked like any other custom leaf.
@@ -489,7 +497,7 @@ impl<'s> Leaves<'s> {
         // `V` (the conversion documents that), so `V`'s leaves are asserted
         // instead of the map itself.
         if is_serde_json_map_leaf(resolved, self.bare) {
-            if let Some(value) = type_argument(segment, 1) {
+            if let Some(value) = type_argument(leaf.segment, 1) {
                 self.walk_into(value);
             }
             return;
@@ -503,29 +511,34 @@ impl<'s> Leaves<'s> {
         if !chrono_time_delta
             && !is_serde_json_value_leaf(resolved)
             && !is_bare_json_value_leaf(resolved, self.bare)
-            && !type_contains_generic(leaf, self.generics)
-            && !self.through_alias(leaf, segment, name)
+            && !type_contains_generic(leaf.ty, self.generics)
+            && !self.through_alias(leaf, name)
         {
-            self.found.push(leaf.clone());
+            // What an alias stands for is written elsewhere: here is its name.
+            let place = if self.depth == 0 {
+                leaf.place()
+            } else {
+                self.alias
+            };
+            self.found.push((leaf.ty.clone(), place));
         }
     }
 
-    /// Collects the leaves of what `leaf` (its last segment `segment`, called `name`)
-    /// stands for when it is a `type` alias of the crate; `false` when it is none. rustc
+    /// Collects the leaves of what `leaf`, whose last segment is called `name`, stands for
+    /// when it is a `type` alias of the crate; `false` when it is none. rustc
     /// reads the alias as its type, which has a `Schema` impl only when it is one of the
     /// crate's own: `OrderId` for an `i64` has none.
-    fn through_alias(&mut self, leaf: &Type, segment: &syn::PathSegment, name: &str) -> bool {
+    fn through_alias(&mut self, leaf: Leaf<'_>, name: &str) -> bool {
         // A name the parser knows is the type it knows in the document too.
         let looked = self.depth < MAX_ALIAS_DEPTH && self.expansions > 0;
-        let path = match leaf {
-            Type::Path(leaf) if looked && !is_known_type_name(name) => &leaf.path,
-            _ => return false,
-        };
-        let Some(Named { alias, site }) = self.site.alias_of(path, name) else {
+        if !looked || is_known_type_name(name) {
+            return false;
+        }
+        let Some(Named { alias, site }) = self.site.alias_of(leaf.path, name) else {
             return false;
         };
         self.expansions -= 1;
-        let arguments = type_arguments(&segment.arguments);
+        let arguments = type_arguments(&leaf.segment.arguments);
         let Some(site) = site else {
             // Its names are the ones the item sees.
             let Some(ty) = alias.given(arguments, |_| {}) else {
@@ -535,6 +548,7 @@ impl<'s> Leaves<'s> {
             let named_by_the_item = self.depth == 0;
             if named_by_the_item {
                 self.within = false;
+                self.alias = leaf.place();
             }
             self.depth += 1;
             self.read(&ty);
@@ -543,7 +557,7 @@ impl<'s> Leaves<'s> {
             // of another type.
             if named_by_the_item && !self.within && self.found.len() > before {
                 self.found.truncate(before);
-                self.found.push(leaf.clone());
+                self.found.push((leaf.ty.clone(), self.alias));
             }
             return true;
         };
@@ -557,7 +571,7 @@ impl<'s> Leaves<'s> {
         self.expansions = there.expansions;
         // The names of another module cannot be written here. A type of the crate alone has
         // the alias for a name; of one inside another type only what the use gives it does.
-        let parameter = |found: &Type| {
+        let parameter = |(found, _): &(Type, Place)| {
             let called = |name: &str| matches!(found, Type::Path(ty) if ty.path.is_ident(name));
             alias.parameters.iter().position(|(name, _)| called(name))
         };
@@ -565,7 +579,7 @@ impl<'s> Leaves<'s> {
             && !there.within
             && parameter(own).is_none()
         {
-            self.found.push(leaf.clone());
+            self.found.push((leaf.ty.clone(), leaf.place()));
         } else {
             let given = there.found.iter().filter_map(parameter);
             let given = given.filter_map(|at| arguments.get(at));
@@ -574,36 +588,53 @@ impl<'s> Leaves<'s> {
         true
     }
 
-    /// The `const _` item that asserts the leaves collected, none for no leaf.
-    ///
-    /// Each field has a function with a bound per leaf. The note "required by a bound in
-    /// `__vespera_assert_schema`" points at the bound and prints the line of the function's
-    /// name with it, so both have the field's span: one function for all the fields costs
-    /// rustc a third less, but its name is on one line, which every note would then show
-    /// beside its field's. Every other token is the derive's own, so no lint is reported
-    /// for one.
-    fn assertion(&self) -> Option<TokenStream> {
-        let mut checks = self.asserted.iter().map(|(leaves, span)| {
-            let types: Vec<syn::Ident> = (0..leaves.len())
-                .map(|index| syn::Ident::new(&format!("T{index}"), Span::call_site()))
-                .collect();
-            let bound = marker_path(*span);
-            let f = syn::Ident::new("__vespera_assert_schema", *span);
-            quote! { const fn #f<#(#types),*>() where #(#types: #bound),* {} let _ = #f::<#(#leaves),*>; }
-        });
-        let first = checks.next()?;
-        // The functions share a name, so each further one has a block of its own.
-        Some(quote! { const _: () = { #first #({ #checks })* }; })
+    /// The errors, and the items that assert the leaves collected: an impl for `input` with a
+    /// clause per leaf of its fields. What an attribute names stands in a body instead: the
+    /// type may leave a lifetime out there (`#[schema(value_type = Borrowed)]`), which a
+    /// clause may not.
+    fn items(self, input: &syn::DeriveInput) -> TokenStream {
+        let Self {
+            declared,
+            named,
+            refused: mut items,
+            ..
+        } = self;
+        if !named.is_empty() {
+            items.extend([quote! { const _: () = { #(let _: #named;)* }; }]);
+        }
+        if !declared.is_empty() {
+            let name = &input.ident;
+            let (impl_generics, ty_generics, clauses) = input.generics.split_for_impl();
+            let own = clauses.into_iter().flat_map(|clauses| &clauses.predicates);
+            items.extend([quote! {
+                #[automatically_derived]
+                impl #impl_generics ::vespera::__Documents for #name #ty_generics
+                where #(#own,)* #(#declared:,)* {}
+            }]);
+        }
+        items
     }
 }
 
-/// `::vespera::Schema` at `span`: a path, whose tokens join those around it one by one
-/// (a stream among them is a copy and a join, both the compiler's work).
-fn marker_path(span: Span) -> syn::Path {
-    let segments = ["vespera", "Schema"].map(|name| syn::Ident::new(name, span));
+/// `::vespera::__FieldType<leaf>`, a type the compiler finds at `place`: an error about it
+/// points at the user's type. The names in it are the derive's, so no lint takes the path for
+/// one the user wrote.
+///
+/// Built as a path, whose tokens join those around it one by one (a stream among them is a copy
+/// and a join, both the compiler's work).
+fn field_type(leaf: Type, [first, last]: Place) -> syn::Path {
+    let derive = Span::call_site();
+    let mut segments = ["vespera", "__FieldType"]
+        .map(|name| syn::PathSegment::from(syn::Ident::new(name, derive)));
+    segments[1].arguments = PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
+        colon2_token: None,
+        lt_token: syn::Token![<](derive),
+        args: std::iter::once(GenericArgument::Type(leaf)).collect(),
+        gt_token: syn::Token![>](last),
+    });
     syn::Path {
-        leading_colon: Some(syn::Token![::](span)),
-        segments: segments.into_iter().map(syn::PathSegment::from).collect(),
+        leading_colon: Some(syn::Token![::](first)),
+        segments: segments.into_iter().collect(),
     }
 }
 

@@ -40,14 +40,8 @@ fn container_value_type_drives_assertions(
     let (metadata, expanded) = process_derive_schema(&input);
     assert!(metadata.is_some(), "derive must succeed: {expanded}");
     let expanded = expanded.to_string();
-    assert_eq!(
-        expanded.contains("__vespera_assert_schema :: < Wire >"),
-        asserts_wire
-    );
-    assert_eq!(
-        expanded.contains("__vespera_assert_schema :: < Opaque >"),
-        asserts_fields
-    );
+    assert_eq!(expanded.contains("__FieldType < Wire >"), asserts_wire);
+    assert_eq!(expanded.contains("__FieldType < Opaque >"), asserts_fields);
 }
 
 /// R29-SM0-L2: rustc accepts a non-ASCII ident, so the default name it gives

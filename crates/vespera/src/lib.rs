@@ -160,7 +160,7 @@ pub use vespera_macro::MultipartFeatureDisabled as Multipart;
 /// compile-time leaf-type assertions emitted by `#[derive(Schema)]`:
 /// for every named field of a struct whose type is not a builtin OpenAPI
 /// primitive, not `serde_json::Value`, and not marked `#[schema(any)]`, the
-/// derive emits a `T: ::vespera::Schema` bound assertion against the
+/// derive has the compiler check `T: ::vespera::Schema` for the
 /// field's leaf type.  An unbound leaf — typically a custom struct
 /// that forgot its own `#[derive(Schema)]` — becomes a compile error
 /// at the field site instead of silently emitting `{type:object}`
@@ -196,6 +196,21 @@ pub use vespera_macro::MultipartFeatureDisabled as Multipart;
     note = "a `serde_json::Map` / `serde_json::Value` / SeaORM `JsonValue` is a JSON object or value only when written by its full path (`serde_json::Map<String, T>`, `serde_json::Value`, `sea_orm::JsonValue`) or imported under its own name; a renamed import (`use serde_json::Map as M;`) or a glob of a module vespera cannot read is asserted, so write the full path instead"
 )]
 pub trait Schema {}
+
+/// Implemented by `#[derive(Schema)]` for a struct with a type of the user's in a field, with
+/// a [`__FieldType`] per such type in the where clause: rustc checks a clause that names no
+/// parameter where the impl stands, and has no body to check with it.
+#[doc(hidden)]
+pub trait __Documents {}
+
+/// A type the schema of another one documents. To name it is to assert its [`Schema`] impl.
+#[doc(hidden)]
+pub struct __FieldType<T: Schema>(core::marker::PhantomData<T>);
+
+/// A type `#[route(responses = [(404, NotFound)])]` documents, asserted like a
+/// [`__FieldType`].
+#[doc(hidden)]
+pub struct __ResponseType<T: Schema + ?Sized>(pub core::marker::PhantomData<T>);
 
 // Re-export serde_json for merge feature (runtime spec merging)
 pub use serde_json;
