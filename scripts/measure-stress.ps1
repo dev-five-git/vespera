@@ -91,7 +91,7 @@ function Get-Pass([string]$text, [string]$pass) {
 function VesperaCacheDirs($crateDir) {
   $v = $env:VESPERA_TARGET_DIR
   if ([string]::IsNullOrEmpty($v)) {
-    return @((Join-Path $targetDir "vespera"), (Join-Path $crateDir "target\vespera"))
+    return @((Join-Path $targetDir "vespera"), (Join-Path $crateDir "target/vespera"))
   }
   if (-not [System.IO.Path]::IsPathRooted($v)) { $v = Join-Path $crateDir $v }
   return @(Join-Path $v "vespera")
@@ -123,9 +123,9 @@ function Median($xs) {
 
 $rows = @()
 foreach ($n in $Sizes) {
-  $dir = & "$PSScriptRoot\gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep -Extended:$Extended -Rich:$Rich
+  $dir = & "$PSScriptRoot/gen-stress-app.ps1" -Routes $n -Control:$Control -Keep $Keep -Extended:$Extended -Rich:$Rich
   $manifest = Join-Path $dir "Cargo.toml"
-  Remove-Item "$dir\openapi.json" -ErrorAction SilentlyContinue
+  Remove-Item "$dir/openapi.json" -ErrorAction SilentlyContinue
   # warm: build deps + one pass so only the stress crate is measured
   [void](Invoke-Measured $manifest @("-Z", "time-passes"))
   $wall = @(); $exp = @(); $peak = @(); $rss = @()
@@ -142,9 +142,9 @@ foreach ($n in $Sizes) {
   $hit = Invoke-Measured $manifest @("-Z", "time-passes")
   $hitExp = (Get-Pass $hit.Err "macro_expand_crate")[0]
   if ($null -eq $hitExp) { throw "no macro_expand_crate pass in cache-hit output:`n$($hit.Err)" }
-  Add-Content "$dir\src\routes\g0.rs" "// touch"
+  Add-Content "$dir/src/routes/g0.rs" "// touch"
   $inc = Invoke-Measured $manifest @("-Z", "time-passes")
-  $oa = if (Test-Path "$dir\openapi.json") { [Math]::Round((Get-Item "$dir\openapi.json").Length / 1KB) } else { 0 }
+  $oa = if (Test-Path "$dir/openapi.json") { [Math]::Round((Get-Item "$dir/openapi.json").Length / 1KB) } else { 0 }
   $stats = ""
   if ($MacroStats) {
     Invoke-CargoClean $manifest

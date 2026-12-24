@@ -39,13 +39,13 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Out) { $Out = Join-Path $repo ("target\stress-app\" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $(if ($Rich) { "x" } else { "" }) + $(if ($Orm) { "o" } else { "" }) + $Routes) }
+if (-not $Out) { $Out = Join-Path $repo ("target/stress-app/" + $(if ($Control) { "c" } elseif ($Extended) { "x" } else { "r" }) + $(if ($Rich) { "x" } else { "" }) + $(if ($Orm) { "o" } else { "" }) + $Routes) }
 # .NET file APIs (WriteAllText) resolve a relative path against the process
 # directory, which `Set-Location` does not change: resolve it once, against
 # the PowerShell location, so every later use names the same directory.
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $repoFwd = $repo -replace '\\', '/'
-New-Item -ItemType Directory -Force -Path "$Out\src\routes", "$Out\src\models", "$Out\src\orm" | Out-Null
+New-Item -ItemType Directory -Force -Path "$Out/src/routes", "$Out/src/models", "$Out/src/orm" | Out-Null
 
 $toml = @"
 [package]
@@ -64,10 +64,10 @@ vespera = { path = "$repoFwd/crates/vespera" }
 serde = { version = "1", features = ["derive"] }
 "@
 if ($Orm) { $toml += "`nsea-orm = { version = `"^2.0.4`", default-features = false, features = [`"macros`", `"with-chrono`"] }`n" }
-[IO.File]::WriteAllText("$Out\Cargo.toml", $toml)
-if (Test-Path "$repo\Cargo.lock") { Copy-Item "$repo\Cargo.lock" "$Out\Cargo.lock" -Force }
+[IO.File]::WriteAllText("$Out/Cargo.toml", $toml)
+if (Test-Path "$repo/Cargo.lock") { Copy-Item "$repo/Cargo.lock" "$Out/Cargo.lock" -Force }
 
-[IO.File]::WriteAllText("$Out\src\lib.rs", @"
+[IO.File]::WriteAllText("$Out/src/lib.rs", @"
 #![allow(clippy::all, clippy::pedantic, unused, deprecated)]
 pub mod models;
 $(if ($Orm) { "pub mod orm;" } else { "" })
@@ -93,7 +93,7 @@ if ($Extended) {
   [void]$hub.AppendLine("#[derive(Default, Clone, Serialize, Deserialize, Schema)]`npub struct AppError { pub message: String }`nimpl IntoResponse for AppError { fn into_response(self) -> Response { (StatusCode::BAD_REQUEST, Json(self)).into_response() } }`n")
   [void]$hub.AppendLine("pub type AppResult<T> = Result<Json<T>, AppError>;`n")
 }
-[IO.File]::WriteAllText("$Out\src\models\mod.rs", $hub.ToString())
+[IO.File]::WriteAllText("$Out/src/models/mod.rs", $hub.ToString())
 
 $per = 50
 $files = [Math]::Ceiling($Routes / $per)
@@ -212,7 +212,7 @@ pub struct Rich$i {
       [void]$sb.AppendLine("#[vespera::route($m, path = `"/r$i`")]`npub async fn h$i(Json(body): Json<Req$i>) -> Json<Resp$i> { Json(Resp$i { req: body, ..Default::default() }) }`n")
     }
   }
-  [IO.File]::WriteAllText("$Out\src\routes\g$f.rs", $sb.ToString())
+  [IO.File]::WriteAllText("$Out/src/routes/g$f.rs", $sb.ToString())
 }
 # A `#[cfg]`-gated route module: its routes reach the router as gated
 # `.route(..)` statements (checked against the ungated claims).
@@ -221,8 +221,8 @@ $gated = New-Object Text.StringBuilder
 for ($g = 0; $g -lt 3; $g++) {
   [void]$gated.AppendLine("#[vespera::route(get, path = `"/g$g`")]`npub async fn extra$g() -> &'static str { `"extra`" }`n")
 }
-[IO.File]::WriteAllText("$Out\src\routes\gated.rs", $gated.ToString())
-[IO.File]::WriteAllText("$Out\src\routes\mod.rs", $modLines.ToString())
+[IO.File]::WriteAllText("$Out/src/routes/gated.rs", $gated.ToString())
+[IO.File]::WriteAllText("$Out/src/routes/mod.rs", $modLines.ToString())
 
 if ($Orm) {
   $models = [Math]::Max(6, [Math]::Floor($Routes / 10))
@@ -252,7 +252,7 @@ impl ActiveModelBehavior for ActiveModel {}
 vespera::schema_type!(Schema from Model, name = "D${k}Schema");
 vespera::schema_type!(D${k}Brief from Model, omit = ["owner"]);
 "@
-    [IO.File]::WriteAllText("$Out\src\orm\d$k.rs", $detail)
+    [IO.File]::WriteAllText("$Out/src/orm/d$k.rs", $detail)
     # Relation-shaped derivations: a relation_adapters card for the parent, and a
     # picked has_many (its inline relation-free type).
     $adapter = if ($k -gt 0) { "#[derive(Clone, Serialize, Deserialize, vespera::Schema)]`n#[serde(rename_all = `"camelCase`")]`npub struct ParentIn$k { pub id: i32, pub title: String }`nvespera::schema_type!(E${k}Card from Model, pick = [`"id`", `"title`", `"parent`"], relation_adapters = [(`"parent`", ParentIn$k)]);`n" } else { "" }
@@ -318,13 +318,13 @@ vespera::schema_type!(E${k}Snake from Model, pick = ["id", "count", "ratio"], re
 vespera::schema_type!(E${k}WithDetail from Model, pick = ["id", "title", "detail"]);
 $adapter$tree
 "@
-    [IO.File]::WriteAllText("$Out\src\orm\e$k.rs", $src)
+    [IO.File]::WriteAllText("$Out/src/orm/e$k.rs", $src)
   }
-  [IO.File]::WriteAllText("$Out\src\orm\mod.rs", $ormMod.ToString())
+  [IO.File]::WriteAllText("$Out/src/orm/mod.rs", $ormMod.ToString())
 }
 
 if ($Control) {
-  foreach ($f in Get-ChildItem "$Out\src" -Recurse -Filter *.rs) {
+  foreach ($f in Get-ChildItem "$Out/src" -Recurse -Filter *.rs) {
     $t = [IO.File]::ReadAllText($f.FullName)
     $keepSet = $Keep -split "," 
     if ($keepSet -notcontains "schema") { $t = $t -replace ', Schema\)\]', ')]' -replace '(?m)^use vespera::Schema;\r?\n', '' -replace '(?m)^vespera::schema_type!.*\r?\n', '' }
