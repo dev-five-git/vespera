@@ -64,7 +64,7 @@ pub(super) fn generate_sea_orm_default_attrs(
         original_ty,
         field_ty,
         is_optional_or_partial,
-        primary_key_count,
+        &|| primary_key_count,
         &[],
         default_functions,
     )
@@ -76,13 +76,13 @@ pub(super) fn generate_sea_orm_default_attrs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn generate_sea_orm_default_attrs_in(
     original_attrs: &[syn::Attribute],
-    sea_orm: &SeaOrmAttrs,
+    sea_orm: &SeaOrmAttrs<'_>,
     struct_name: &syn::Ident,
     field_name: &str,
     original_ty: &syn::Type,
     field_ty: &dyn quote::ToTokens,
     is_optional_or_partial: bool,
-    primary_key_count: usize,
+    primary_key_count: &dyn Fn() -> usize,
     source_module: &[String],
     default_functions: &mut Vec<TokenStream>,
 ) -> (TokenStream, TokenStream) {

@@ -11,7 +11,6 @@ use crate::parser::strip_raw_prefix_owned;
 use super::super::field_selection::resolve_name;
 use super::super::from_model::FieldMapping;
 use super::super::garde_paths::{RuleScope, unreadable_garde_path};
-use super::super::garde_peers::PeerContext;
 use super::super::input::SchemaTypeInput;
 use super::super::transformation::{
     unreadable_container_serde_path, unreadable_serde_path, unreadable_wrapped_serde_path,
@@ -172,41 +171,36 @@ pub(super) fn check_container_default_path(
 
 /// The serde function paths of the emitted fields must name items the call
 /// site can read (a private `default_name` of the source module is `E0603` in
-/// the DTO emitted elsewhere). A field `peer.wrapped` (`partial` makes it an
-/// `Option`) keeps no `default` / `skip_serializing_if` fn path in the DTO.
+/// the DTO emitted elsewhere). A field `partial` wraps in an `Option` keeps no
+/// `default` / `skip_serializing_if` fn path in the DTO.
 pub(super) fn check_serde_paths(
     fields: &syn::Fields,
-    peer: &PeerContext<'_>,
+    emitted: &[FieldMapping],
     source_module: &[String],
     call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    for field in fields {
-        let name = field
-            .ident
-            .as_ref()
-            .map(|ident| strip_raw_prefix_owned(ident.to_string()));
-        let check = if name
-            .as_ref()
-            .is_some_and(|name| peer.wrapped.contains(name))
-        {
+    let refused = emitted_fields(fields, emitted).find_map(|(field, wrapped)| {
+        let check = if wrapped {
             unreadable_wrapped_serde_path
         } else {
             unreadable_serde_path
         };
-        if emitted_field(field, name.as_ref(), peer)
-            && let Some(error) = check(&field.attrs, source_module, call_site)
-        {
-            return Err(error);
-        }
-    }
-    Ok(())
+        check(&field.attrs, source_module, call_site)
+    });
+    refused.map_or(Ok(()), Err)
 }
 
-/// Whether the source `field` (named `name`) is emitted in the DTO. A
-/// `#[cfg]`-removed twin is never read, so its paths are not checked.
-fn emitted_field(field: &syn::Field, name: Option<&String>, peer: &PeerContext<'_>) -> bool {
-    !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-        && name.is_some_and(|name| peer.emitted.contains(name))
+/// The `emitted` fields as the source declares them, and whether `partial` wraps
+/// each. A `#[cfg]`-removed twin is never read, so its paths are not checked.
+fn emitted_fields<'a>(
+    fields: &'a syn::Fields,
+    emitted: &'a [FieldMapping],
+) -> impl Iterator<Item = (&'a syn::Field, bool)> {
+    let fields: Vec<&syn::Field> = fields.iter().collect();
+    emitted
+        .iter()
+        .filter(|mapping| !mapping.removed)
+        .filter_map(move |mapping| Some((*fields.get(mapping.index)?, mapping.wrapped)))
 }
 
 /// The garde rule paths of the emitted fields must name items the call site can
@@ -215,18 +209,12 @@ fn emitted_field(field: &syn::Field, name: Option<&String>, peer: &PeerContext<'
 /// garde binds around the rules (`GardeSource`).
 pub(super) fn check_field_garde_paths(
     fields: &syn::Fields,
-    peer: &PeerContext<'_>,
+    emitted: &[FieldMapping],
     source: RuleScope<'_>,
     call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let refused = fields.iter().find_map(|field| {
-        let name = field
-            .ident
-            .as_ref()
-            .map(|ident| strip_raw_prefix_owned(ident.to_string()));
-        emitted_field(field, name.as_ref(), peer)
-            .then(|| unreadable_garde_path(&field.attrs, source, call_site, true))?
-    });
+    let refused = emitted_fields(fields, emitted)
+        .find_map(|(field, _)| unreadable_garde_path(&field.attrs, source, call_site, true));
     refused.map_or(Ok(()), Err)
 }
 

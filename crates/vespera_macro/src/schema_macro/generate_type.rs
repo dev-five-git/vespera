@@ -10,7 +10,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::defaults::{gate_sea_orm_defaults, generate_sea_orm_default_attrs_in};
-use super::field_attrs::carried_field_attrs;
+use super::field_attrs::{carried_field_attrs, hoist_cfg_attr_cfgs};
 use super::file_lookup::call_site_module;
 use super::from_model::{
     FieldMapping, generate_from_model_with_relations, source_column_read, source_field_named,
@@ -97,9 +97,13 @@ pub fn generate_schema_type_code(
             ),
         ));
     }
+    // A word the source's text does not have names no attribute of a field:
+    // the fields are then not asked for one.
+    let has = |word: &str| struct_def.definition.contains(word);
+    let (has_garde, has_cfg) = (has("garde"), has("cfg"));
     // A `custom(..)` rule the source's `#[derive(Schema)]` wrote a hidden
     // function for is named, not copied (marked before any pass reads it).
-    let custom_rules = has_custom_rule(&parsed_struct.fields);
+    let custom_rules = has_garde && has_custom_rule(&parsed_struct.fields);
     let naming = field_sets::RuleFnNaming::new(
         input,
         &source_module_path,
@@ -118,7 +122,7 @@ pub fn generate_schema_type_code(
         );
     // The two walks over every type and attribute that spell `Self` out: only
     // for a source whose text has one.
-    let names_self = struct_def.definition.contains("Self");
+    let names_self = has("Self");
     if names_self {
         super::instantiate::name_self_in_types(&mut parsed_struct);
     }
@@ -129,7 +133,9 @@ pub fn generate_schema_type_code(
         let self_path = self_path(&parsed_struct.ident, bindings.as_ref(), &source_module_path);
         super::transformation::name_self_in_paths(&mut parsed_struct, &self_path);
     }
-    super::field_attrs::hoist_cfg_attr_cfgs(&mut parsed_struct);
+    if has_cfg {
+        hoist_cfg_attr_cfgs(&mut parsed_struct);
+    }
     let garde = GardeSource::of(&source_module_path, &parsed_struct);
 
     // Extract all field names from source struct for validation
@@ -221,17 +227,8 @@ pub fn generate_schema_type_code(
     let mut metadata_field_tokens: Vec<Option<TokenStream>> = Vec::with_capacity(field_capacity);
     // A source field with `#[garde(..)]` makes the DTO derive
     // `garde::Validate`; every other field then needs `#[garde(skip)]`.
-    // Only a direct `#[garde]` or one inside a `cfg_attr` sets it, so the
-    // full attribute carry (clone, quote, `cfg_attr` parse) runs only for a
-    // field with a `cfg_attr`.
-    let any_garde = parsed_struct.fields.iter().any(|field| {
-        field.attrs.iter().any(|attr| attr.path().is_ident("garde"))
-            || (field
-                .attrs
-                .iter()
-                .any(|attr| attr.path().is_ident("cfg_attr"))
-                && carried_field_attrs(&field.attrs, schema_derived, garde.field(), false).garde)
-    });
+    let fields = &parsed_struct.fields;
+    let any_garde = has_garde && field_sets::any_garde(fields);
     // A carried `#[deprecated]` field: the struct (and so its serde
     // derives) `#[allow(deprecated)]`.
     let mut any_deprecated = false;
@@ -247,9 +244,8 @@ pub fn generate_schema_type_code(
     let mut garde_peer_refs: Vec<PeerRef> = Vec::new();
     // `#[cfg]` twins (their helpers are named by field index) and the fields
     // `partial` wraps in `Option`.
-    let twin_names = field_sets::twin_names(&parsed_struct.fields, source_field_names.len());
-    let wrapped_fields =
-        field_sets::wrapped_fields(&parsed_struct.fields, partial_all, &partial_set);
+    let twin_names = field_sets::twin_names(fields, source_field_names.len());
+    let wrapped_fields = field_sets::wrapped_fields(fields, any_garde, partial_all, &partial_set);
     let mut all_readable = true;
     // A source container default fills a missing `Vec` part itself (the
     // Multipart derive reads the container's value, not `[]`).
@@ -261,8 +257,8 @@ pub fn generate_schema_type_code(
     let mut container_vec_fields: Vec<(usize, TokenStream, Option<TokenStream>)> = Vec::new();
 
     if let syn::Fields::Named(fields_named) = &parsed_struct.fields {
-        let sea_orm = SeaOrmAttrs::of_fields(&parsed_struct.fields);
-        let pk_count = primary_key_count(&parsed_struct.fields, &sea_orm);
+        let sea_orm = SeaOrmAttrs::of_fields(fields);
+        let pk_count = || primary_key_count(&struct_def.definition, fields, &sea_orm);
         let source_types = ModuleTypes::of(&source_module_path, call_site.as_deref());
         for (field_index, (field, sea_orm)) in fields_named.named.iter().zip(&sea_orm).enumerate() {
             let rust_field_name = field.ident.as_ref().map_or_else(
@@ -278,7 +274,7 @@ pub fn generate_schema_type_code(
             // Apply omit_default: skip fields with sea_orm(default_value / default_expr) or sea_orm(primary_key)
             if input.omit_default
                 && (has_sea_orm_database_default(sea_orm)
-                    || has_sea_orm_primary_key(sea_orm, &field.ty, pk_count))
+                    || has_sea_orm_primary_key(sea_orm, &field.ty, &pk_count))
             {
                 dropped.insert(
                     rust_field_name,
@@ -287,9 +283,11 @@ pub fn generate_schema_type_code(
                 continue;
             }
 
-            // A field the build's `#[cfg]` removes is never read: it is no
-            // relation, blocks nothing and is absent from the metadata.
-            let removed = super::cfg_eval::compiled_out(&field.attrs);
+            // The field's conditions. A field the build's `#[cfg]` removes is
+            // never read: it is no relation, blocks nothing and is absent from
+            // the metadata.
+            let cfgs = assignments::conditions(&field.attrs, has_cfg);
+            let removed = super::cfg_eval::statically_inactive(&cfgs);
             // Check if this is a SeaORM relation type
             let relation_kind = seaorm_relation_kind(&field.ty).filter(|_| !removed);
             let is_relation = relation_kind.is_some();
@@ -316,7 +314,7 @@ pub fn generate_schema_type_code(
             }
             // The field's `#[cfg]`, repeated on its helpers and assignments,
             // and the name its helpers are generated under.
-            let field_cfg = assignments::field_cfg(&field.attrs);
+            let field_cfg = quote! { #(#cfgs)* };
             let helper_key = if twin_names.contains(&rust_field_name) {
                 helper_key::twin_helper_key(&parsed_struct.fields, &rust_field_name, field_index)
             } else {
@@ -608,7 +606,7 @@ pub fn generate_schema_type_code(
                     original_ty,
                     &field_ty,
                     should_wrap_option || is_option,
-                    pk_count,
+                    &pk_count,
                     &source_module_path,
                     &mut field_defaults,
                 );
@@ -651,12 +649,13 @@ pub fn generate_schema_type_code(
             }
             live_fields += usize::from(!removed);
             field_mappings.push(FieldMapping {
+                index: field_index,
                 new_ident: dto_field_ident,
                 source_ident: source_field_ident,
                 wrapped: should_wrap_option,
                 relation,
                 cfg: field_cfg,
-                cfg_undecided: super::cfg_eval::undecided_cfg(&field.attrs),
+                cfg_undecided: super::cfg_eval::undecided_cfg(&cfgs),
                 removed,
             });
             let metadata = |field: Option<&TokenStream>| {
@@ -693,14 +692,10 @@ pub fn generate_schema_type_code(
         dropped: &dropped,
         wrapped: &wrapped_fields,
     };
-    let (fields, module, site) = (
-        &parsed_struct.fields,
-        source_module_path.as_slice(),
-        call_site.as_deref(),
-    );
-    checks::check_serde_paths(fields, &peer_context, module, site)?;
+    let (module, site) = (source_module_path.as_slice(), call_site.as_deref());
+    checks::check_serde_paths(fields, &field_mappings, module, site)?;
     if any_garde {
-        checks::check_field_garde_paths(fields, &peer_context, garde.field(), site)?;
+        checks::check_field_garde_paths(fields, &field_mappings, garde.field(), site)?;
     }
     check_garde_peers(&garde_peer_refs, &peer_context, &at)?;
     // Add new fields from `add` parameter

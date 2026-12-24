@@ -100,28 +100,23 @@ fn compute_target_shape(
     // `omit_default` drops a primary key too (`generate_type`'s rule, through
     // `has_sea_orm_primary_key` with the model's key count): the same predicate
     // here, or a private dropped key made the shape `Neither` (R20-SM2-01).
-    let sea_orm = if input.omit_default {
-        SeaOrmAttrs::of_fields(&model.fields)
-    } else {
-        Vec::new()
-    };
-    let pk_count = primary_key_count(&model.fields, &sea_orm);
+    let sea_orm = SeaOrmAttrs::of_fields(&model.fields);
+    let pk_count = || primary_key_count(&source_def, &model.fields, &sea_orm);
     let mut has_relation = false;
     let mut all_readable = true;
     // The relations `generate_type` emits (adapters included: their loads read
     // source columns too, R21-SM2-L1 and R22-SM2-M1).
     let mut relations = Vec::new();
-    for (index, field) in model.fields.iter().enumerate() {
+    for (field, sea_orm) in model.fields.iter().zip(&sea_orm) {
         let name = field
             .ident
             .as_ref()
             .map(|ident| crate::parser::strip_raw_prefix_owned(ident.to_string()))
             .unwrap_or_default();
         if should_skip_field(&name, &omit, &pick)
-            || sea_orm.get(index).is_some_and(|sea_orm| {
-                has_sea_orm_database_default(sea_orm)
-                    || has_sea_orm_primary_key(sea_orm, &field.ty, pk_count)
-            })
+            || (input.omit_default
+                && (has_sea_orm_database_default(sea_orm)
+                    || has_sea_orm_primary_key(sea_orm, &field.ty, &pk_count)))
         {
             continue;
         }

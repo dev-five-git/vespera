@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
 
 /// One `key` / `key = value` entry of a `#[sea_orm(...)]` attribute.
@@ -6,56 +8,25 @@ struct SeaOrmEntry {
     value: Option<syn::Expr>,
 }
 
-/// The entries of a field's `#[sea_orm(...)]` attributes, read once for every
-/// question asked about them.
-pub struct SeaOrmAttrs(Vec<SeaOrmEntry>);
+/// The entries of a field's `#[sea_orm(...)]` attributes: parsed at the first
+/// question about them, once for all of them. Nothing is parsed for a field
+/// nobody asks about (one the DTO leaves out, an `Option`).
+pub struct SeaOrmAttrs<'a> {
+    attrs: &'a [syn::Attribute],
+    entries: OnceCell<Vec<SeaOrmEntry>>,
+}
 
-impl SeaOrmAttrs {
-    /// Every entry of the field's `#[sea_orm(...)]` attributes, parsed as
-    /// proper meta items: values may be any expression (`"x"`, `false`, `-1`,
-    /// `0.5`, a string containing commas). A list entry (`key(..)`) is recorded
-    /// by its key with no value, so it reads as present (`primary_key(..)` is a
-    /// primary key); its arguments are not parsed. A malformed attribute
-    /// contributes the entries parsed before the error. A `cfg_attr(p, sea_orm(..))`
-    /// counts unless `p` is statically false (R68-SM4-L2: rustc applies it in
-    /// every build where `p` holds, as serde's `cfg_attr` paths are read).
-    pub fn read(attrs: &[syn::Attribute]) -> Self {
-        let mut entries = Vec::new();
-        let conditional = cfg_attr_metas(attrs);
-        let metas = attrs.iter().map(|attr| &attr.meta).chain(
-            conditional
-                .iter()
-                .filter(|(predicate, _)| !statically_false(predicate))
-                .map(|(_, meta)| meta),
-        );
-        for list in metas
-            .filter(|meta| meta.path().is_ident("sea_orm"))
-            .filter_map(|meta| meta.require_list().ok())
-        {
-            let _ = list.parse_nested_meta(|meta| {
-                let key = meta
-                    .path
-                    .get_ident()
-                    .map_or_else(String::new, ToString::to_string);
-                let value = if meta.input.peek(syn::Token![=]) {
-                    Some(meta.value()?.parse::<syn::Expr>()?)
-                } else {
-                    if meta.input.peek(syn::token::Paren) {
-                        let content;
-                        syn::parenthesized!(content in meta.input);
-                        content.parse::<proc_macro2::TokenStream>()?;
-                    }
-                    None
-                };
-                entries.push(SeaOrmEntry { key, value });
-                Ok(())
-            });
+impl<'a> SeaOrmAttrs<'a> {
+    /// The `#[sea_orm(...)]` attributes among a field's `attrs`.
+    pub const fn read(attrs: &'a [syn::Attribute]) -> Self {
+        Self {
+            attrs,
+            entries: OnceCell::new(),
         }
-        Self(entries)
     }
 
-    /// The entries of every field, by position.
-    pub fn of_fields(fields: &syn::Fields) -> Vec<Self> {
+    /// The attributes of every field, by position.
+    pub fn of_fields(fields: &'a syn::Fields) -> Vec<Self> {
         fields
             .iter()
             .map(|field| Self::read(&field.attrs))
@@ -63,7 +34,8 @@ impl SeaOrmAttrs {
     }
 
     fn entry(&self, key: &str) -> Option<&SeaOrmEntry> {
-        self.0.iter().find(|entry| entry.key == key)
+        let entries = self.entries.get_or_init(|| read_entries(self.attrs));
+        entries.iter().find(|entry| entry.key == key)
     }
 
     /// The string value of `key`.
@@ -76,6 +48,49 @@ impl SeaOrmAttrs {
         self.entry("primary_key")
             .is_some_and(|pk| pk.value.as_ref().is_none_or(is_true))
     }
+}
+
+/// Every entry of the `#[sea_orm(...)]` attributes among `attrs`, parsed as
+/// proper meta items: values may be any expression (`"x"`, `false`, `-1`,
+/// `0.5`, a string containing commas). A list entry (`key(..)`) is recorded
+/// by its key with no value, so it reads as present (`primary_key(..)` is a
+/// primary key); its arguments are not parsed. A malformed attribute
+/// contributes the entries parsed before the error. A `cfg_attr(p, sea_orm(..))`
+/// counts unless `p` is statically false (R68-SM4-L2: rustc applies it in
+/// every build where `p` holds, as serde's `cfg_attr` paths are read).
+fn read_entries(attrs: &[syn::Attribute]) -> Vec<SeaOrmEntry> {
+    let mut entries = Vec::new();
+    let conditional = cfg_attr_metas(attrs);
+    let metas = attrs.iter().map(|attr| &attr.meta).chain(
+        conditional
+            .iter()
+            .filter(|(predicate, _)| !statically_false(predicate))
+            .map(|(_, meta)| meta),
+    );
+    for list in metas
+        .filter(|meta| meta.path().is_ident("sea_orm"))
+        .filter_map(|meta| meta.require_list().ok())
+    {
+        let _ = list.parse_nested_meta(|meta| {
+            let key = meta
+                .path
+                .get_ident()
+                .map_or_else(String::new, ToString::to_string);
+            let value = if meta.input.peek(syn::Token![=]) {
+                Some(meta.value()?.parse::<syn::Expr>()?)
+            } else {
+                if meta.input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in meta.input);
+                    content.parse::<proc_macro2::TokenStream>()?;
+                }
+                None
+            };
+            entries.push(SeaOrmEntry { key, value });
+            Ok(())
+        });
+    }
+    entries
 }
 
 fn string_value(expr: &syn::Expr) -> Option<String> {
@@ -97,7 +112,7 @@ fn string_value(expr: &syn::Expr) -> Option<String> {
 /// the field of `fields` (the relation's own model) SeaORM's derive turns
 /// into it (`address_2_id` -> `Address2Id`), else its capitals are split.
 pub fn extract_belongs_to_from_field(
-    sea_orm: &SeaOrmAttrs,
+    sea_orm: &SeaOrmAttrs<'_>,
     fields: &syn::Fields,
 ) -> Option<String> {
     let from = sea_orm.string("from")?;
@@ -106,7 +121,7 @@ pub fn extract_belongs_to_from_field(
 
 /// Extract the `to` field name (the referenced column) from a `sea_orm`
 /// relation attribute, normalized like [`extract_belongs_to_from_field`].
-pub fn extract_belongs_to_to_field(sea_orm: &SeaOrmAttrs) -> Option<String> {
+pub fn extract_belongs_to_to_field(sea_orm: &SeaOrmAttrs<'_>) -> Option<String> {
     let to = sea_orm.string("to")?;
     Some(normalize_columns(&to, &syn::Fields::Unit))
 }
@@ -114,7 +129,7 @@ pub fn extract_belongs_to_to_field(sea_orm: &SeaOrmAttrs) -> Option<String> {
 /// The `to` value as written: a `via_rel` relation's `to` names a column of
 /// the model holding the `HasMany`, normalized against its fields by
 /// [`normalize_columns`] once that model is at hand.
-pub fn extract_belongs_to_to_raw(sea_orm: &SeaOrmAttrs) -> Option<String> {
+pub fn extract_belongs_to_to_raw(sea_orm: &SeaOrmAttrs<'_>) -> Option<String> {
     sea_orm.string("to")
 }
 
@@ -174,14 +189,14 @@ fn column_field_name(column: &str, fields: &syn::Fields) -> String {
 }
 
 /// Extract the `relation_enum` value from a `sea_orm` attribute.
-pub fn extract_relation_enum(sea_orm: &SeaOrmAttrs) -> Option<String> {
+pub fn extract_relation_enum(sea_orm: &SeaOrmAttrs<'_>) -> Option<String> {
     sea_orm.string("relation_enum")
 }
 
 /// Extract the `via_rel` value from a `sea_orm` attribute, else SeaORM 2's
 /// `relation_reverse` (a `self_ref` relation's `via_rel`; M3, round 18: it
 /// was ignored, so the relation's own field was searched for the key).
-pub fn extract_via_rel(sea_orm: &SeaOrmAttrs) -> Option<String> {
+pub fn extract_via_rel(sea_orm: &SeaOrmAttrs<'_>) -> Option<String> {
     sea_orm
         .string("via_rel")
         .or_else(|| sea_orm.string("relation_reverse"))
@@ -190,7 +205,7 @@ pub fn extract_via_rel(sea_orm: &SeaOrmAttrs) -> Option<String> {
 /// Extract `default_value` from a `sea_orm` attribute: a string literal's
 /// contents, a number / bool / char literal's value (`1_000` -> `1000`), a
 /// negative number as written.
-pub fn extract_sea_orm_default_value(sea_orm: &SeaOrmAttrs) -> Option<String> {
+pub fn extract_sea_orm_default_value(sea_orm: &SeaOrmAttrs<'_>) -> Option<String> {
     let expr = sea_orm.entry("default_value")?.value.as_ref()?;
     Some(default_literal_text(expr))
 }
@@ -238,7 +253,7 @@ fn literal_value(expr: &syn::Expr) -> Option<String> {
 /// too (R84-SM4-L1). Any other expression (`Expr::current_timestamp()`, a
 /// literal `Expr::cust("'draft'")`, `other::cust(..)`) has no SQL function
 /// text here: `None`.
-pub fn extract_sea_orm_default_expr_sql(sea_orm: &SeaOrmAttrs) -> Option<String> {
+pub fn extract_sea_orm_default_expr_sql(sea_orm: &SeaOrmAttrs<'_>) -> Option<String> {
     let text = sea_orm.string("default_expr")?;
     let syn::Expr::Call(call) = syn::parse_str::<syn::Expr>(&text).ok()? else {
         return None;
@@ -271,7 +286,7 @@ pub fn extract_sea_orm_default_expr_sql(sea_orm: &SeaOrmAttrs) -> Option<String>
 /// `default_value`, or SeaORM 2's `default_expr = ".."`. A SQL-function
 /// `default_expr` also reaches the serde / schema default code as its SQL text
 /// (`extract_sea_orm_default_expr_sql`, round 40; R42-SM4-D1).
-pub fn has_sea_orm_database_default(sea_orm: &SeaOrmAttrs) -> bool {
+pub fn has_sea_orm_database_default(sea_orm: &SeaOrmAttrs<'_>) -> bool {
     ["default_value", "default_expr"].iter().any(|key| {
         sea_orm
             .entry(key)
@@ -368,15 +383,15 @@ fn closes_only_at_end(args: &str) -> bool {
 /// Check if a field is a database-generated primary key, mirroring
 /// SeaORM's `DeriveEntityModel`: `#[sea_orm(primary_key)]` is
 /// auto-increment only when it is the model's single primary key
-/// (`primary_key_count == 1`) and either says `auto_increment = true` or,
-/// with no `auto_increment`, its type is not a `String` / `Uuid` (SeaORM
-/// makes those natural keys `auto_increment = false`).
+/// (`primary_key_count` is 1, asked for a key only) and either says
+/// `auto_increment = true` or, with no `auto_increment`, its type is not a
+/// `String` / `Uuid` (SeaORM makes those natural keys `auto_increment = false`).
 pub fn has_sea_orm_primary_key(
-    sea_orm: &SeaOrmAttrs,
+    sea_orm: &SeaOrmAttrs<'_>,
     ty: &syn::Type,
-    primary_key_count: usize,
+    primary_key_count: &dyn Fn() -> usize,
 ) -> bool {
-    if primary_key_count != 1 || !sea_orm.is_primary_key() {
+    if !sea_orm.is_primary_key() || primary_key_count() != 1 {
         return false;
     }
     sea_orm.entry("auto_increment").map_or_else(
@@ -402,13 +417,21 @@ fn is_natural_key_type(ty: &syn::Type) -> bool {
 /// `#[cfg]` twin pair under one name counts once. A field that a statically
 /// false `#[cfg]` removes is not a key (R21-SM3-03, round 21), and a tuple
 /// field has no name to count. `sea_orm`: [`SeaOrmAttrs::of_fields`].
-pub fn primary_key_count(fields: &syn::Fields, sea_orm: &[SeaOrmAttrs]) -> usize {
+///
+/// `definition` is the model's text: it has no more keys than it has the word
+/// `primary_key`, so the attributes after the last key are not parsed (in most
+/// models, those of every field but the first).
+pub fn primary_key_count(
+    definition: &str,
+    fields: &syn::Fields,
+    sea_orm: &[SeaOrmAttrs<'_>],
+) -> usize {
     let mut names: Vec<String> = fields
         .iter()
         .zip(sea_orm)
-        .filter(|(field, sea_orm)| {
-            sea_orm.is_primary_key() && !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-        })
+        .filter(|(_, sea_orm)| sea_orm.is_primary_key())
+        .take(definition.matches("primary_key").count())
+        .filter(|(field, _)| !crate::schema_macro::cfg_eval::compiled_out(&field.attrs))
         .filter_map(|(field, _)| field.ident.as_ref().map(ToString::to_string))
         .collect();
     names.sort_unstable();
@@ -437,7 +460,7 @@ mod tests {
 
     use super::*;
 
-    fn read(attrs: &[syn::Attribute]) -> SeaOrmAttrs {
+    fn read(attrs: &[syn::Attribute]) -> SeaOrmAttrs<'_> {
         SeaOrmAttrs::read(attrs)
     }
 
@@ -750,67 +773,6 @@ mod tests {
         assert_eq!(is_sql_function_default(value), expected);
     }
 
-    #[test]
-    fn test_has_sea_orm_primary_key_true() {
-        let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[sea_orm(primary_key)])];
-        assert!(has_sea_orm_primary_key(
-            &read(&attrs),
-            &syn::parse_quote!(i32),
-            1
-        ));
-    }
-
-    #[test]
-    fn test_has_sea_orm_primary_key_with_other_attrs() {
-        let attrs: Vec<syn::Attribute> =
-            vec![syn::parse_quote!(#[sea_orm(primary_key, default_value = "gen_random_uuid()")])];
-        assert!(has_sea_orm_primary_key(
-            &read(&attrs),
-            &syn::parse_quote!(i32),
-            1
-        ));
-    }
-
-    #[test]
-    fn test_has_sea_orm_primary_key_false() {
-        let attrs: Vec<syn::Attribute> =
-            vec![syn::parse_quote!(#[sea_orm(default_value = "NOW()")])];
-        assert!(!has_sea_orm_primary_key(
-            &read(&attrs),
-            &syn::parse_quote!(i32),
-            1
-        ));
-    }
-
-    #[test]
-    fn test_has_sea_orm_primary_key_no_sea_orm_attr() {
-        let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[serde(default)])];
-        assert!(!has_sea_orm_primary_key(
-            &read(&attrs),
-            &syn::parse_quote!(i32),
-            1
-        ));
-    }
-
-    #[test]
-    fn test_has_sea_orm_primary_key_empty_attrs() {
-        assert!(!has_sea_orm_primary_key(
-            &read(&[]),
-            &syn::parse_quote!(i32),
-            1
-        ));
-    }
-
-    #[test]
-    fn test_has_sea_orm_primary_key_non_list_meta() {
-        let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[sea_orm = "something"] )];
-        assert!(!has_sea_orm_primary_key(
-            &read(&attrs),
-            &syn::parse_quote!(i32),
-            1
-        ));
-    }
-
     #[rstest]
     #[case::comma_in_string(quote::quote!(#[sea_orm(default_value = "a, b")]), Some("a, b"))]
     #[case::after_bool(
@@ -841,19 +803,28 @@ mod tests {
     #[case::explicit_false(quote::quote!(#[sea_orm(primary_key = false)]), false)]
     #[case::not_auto_increment(quote::quote!(#[sea_orm(primary_key, auto_increment = false)]), false)]
     #[case::substring_only(quote::quote!(#[sea_orm(column_name = "primary_key")]), false)]
+    #[case::beside_a_default(
+        quote::quote!(#[sea_orm(primary_key, default_value = "gen_random_uuid()")]),
+        true
+    )]
+    #[case::default_only(quote::quote!(#[sea_orm(default_value = "NOW()")]), false)]
+    #[case::another_attribute(quote::quote!(#[serde(default)]), false)]
+    #[case::no_attribute(quote::quote!(), false)]
+    #[case::not_a_list(quote::quote!(#[sea_orm = "something"]), false)]
     fn primary_key_is_parsed_as_meta(
         #[case] attr: proc_macro2::TokenStream,
         #[case] expected: bool,
     ) {
-        let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#attr)];
+        let text = attr.to_string();
+        let attrs = syn::parse::Parser::parse2(syn::Attribute::parse_outer, attr).unwrap();
         assert_eq!(
-            has_sea_orm_primary_key(&read(&attrs), &syn::parse_quote!(i32), 1),
+            has_sea_orm_primary_key(&read(&attrs), &syn::parse_quote!(i32), &|| 1),
             expected
         );
         // `auto_increment = false` is still (part of) the primary key.
         assert_eq!(
             is_sea_orm_primary_key(&attrs),
-            expected || attr.to_string().contains("auto_increment")
+            expected || text.contains("auto_increment")
         );
     }
 
@@ -886,7 +857,10 @@ mod tests {
     ) {
         let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#attr)];
         let ty: syn::Type = syn::parse_quote!(#ty);
-        assert_eq!(has_sea_orm_primary_key(&read(&attrs), &ty, count), expected);
+        assert_eq!(
+            has_sea_orm_primary_key(&read(&attrs), &ty, &|| count),
+            expected
+        );
     }
 
     #[test]
@@ -902,9 +876,38 @@ mod tests {
             other: i32,
             plain: i32,
         });
+        let definition = quote::quote!(#fields).to_string();
         let fields = syn::Fields::Named(fields);
         let sea_orm = SeaOrmAttrs::of_fields(&fields);
-        assert_eq!(primary_key_count(&fields, &sea_orm), 2);
+        assert_eq!(primary_key_count(&definition, &fields, &sea_orm), 2);
+    }
+
+    /// Only what a question is asked about is parsed: no field of a model
+    /// before the first one, and of a count no field after the last key.
+    #[test]
+    fn attributes_are_parsed_when_a_question_needs_them() {
+        let source = "pub struct Model { #[sea_orm(primary_key)] pub id: i32, #[sea_orm(default_value = 1)] pub rank: i32, #[sea_orm(unique)] pub slug: String }";
+        let model: syn::ItemStruct = syn::parse_str(source).unwrap();
+        let sea_orm = SeaOrmAttrs::of_fields(&model.fields);
+        let parsed = || {
+            let read = sea_orm.iter().map(|attrs| attrs.entries.get().is_some());
+            read.collect::<Vec<_>>()
+        };
+        assert_eq!(parsed(), [false, false, false]);
+        assert_eq!(primary_key_count(source, &model.fields, &sea_orm), 1);
+        assert_eq!(parsed(), [true, false, false]);
+        assert!(has_sea_orm_database_default(&sea_orm[1]));
+        assert_eq!(parsed(), [true, true, false]);
+        // The count is asked for a key only.
+        let asked = std::cell::Cell::new(0);
+        let count = || {
+            asked.set(asked.get() + 1);
+            1
+        };
+        let ty = syn::parse_quote!(i32);
+        assert!(has_sea_orm_primary_key(&sea_orm[0], &ty, &count));
+        assert!(!has_sea_orm_primary_key(&sea_orm[1], &ty, &count));
+        assert_eq!(asked.get(), 1);
     }
 
     // SeaORM's column forms name the model field (`Column::UserId`,

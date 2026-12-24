@@ -22,21 +22,25 @@ type MappingRow = (&'static str, &'static str, bool, bool);
 fn mappings(rows: &[MappingRow], relations: &[RelationFieldInfo]) -> Vec<FieldMapping> {
     let ident = |name: &str| syn::Ident::new(name, proc_macro2::Span::call_site());
     rows.iter()
-        .map(|(source, target, wrapped, is_relation)| FieldMapping {
-            new_ident: ident(source),
-            source_ident: ident(target),
-            wrapped: *wrapped,
-            // A relation row without a `RelationFieldInfo` points past them.
-            relation: is_relation.then(|| {
-                relations
-                    .iter()
-                    .position(|rel| rel.field_name == target)
-                    .unwrap_or(usize::MAX)
-            }),
-            cfg: TokenStream::new(),
-            cfg_undecided: false,
-            removed: false,
-        })
+        .enumerate()
+        .map(
+            |(index, (source, target, wrapped, is_relation))| FieldMapping {
+                index,
+                new_ident: ident(source),
+                source_ident: ident(target),
+                wrapped: *wrapped,
+                // A relation row without a `RelationFieldInfo` points past them.
+                relation: is_relation.then(|| {
+                    relations
+                        .iter()
+                        .position(|rel| rel.field_name == target)
+                        .unwrap_or(usize::MAX)
+                }),
+                cfg: TokenStream::new(),
+                cfg_undecided: false,
+                removed: false,
+            },
+        )
         .collect()
 }
 
@@ -661,6 +665,7 @@ fn cfg_twin_relations_and_via_rel_to_column() {
         ),
     ];
     let mapping = |name: &str, relation: Option<usize>, cfg: TokenStream| FieldMapping {
+        index: 0,
         new_ident: ident(name),
         source_ident: ident(name),
         wrapped: false,

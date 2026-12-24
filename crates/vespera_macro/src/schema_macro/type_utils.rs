@@ -67,15 +67,12 @@ pub fn first_generic_type_arg(segment: &syn::PathSegment) -> Option<&Type> {
 /// Inspect a `syn` type and return the SeaORM relation kind if its final path
 /// segment is one of the supported relation wrappers.
 pub fn seaorm_relation_kind(ty: &Type) -> Option<SeaOrmRelationKind> {
-    let segment = last_path_segment(ty)?;
-    if segment.ident == "HasOne" {
-        Some(SeaOrmRelationKind::HasOne)
-    } else if segment.ident == "HasMany" {
-        Some(SeaOrmRelationKind::HasMany)
-    } else if segment.ident == "BelongsTo" {
-        Some(SeaOrmRelationKind::BelongsTo)
-    } else {
-        None
+    // One text for the three names (each comparison of an ident makes one).
+    match last_path_segment(ty)?.ident.to_string().as_str() {
+        "HasOne" => Some(SeaOrmRelationKind::HasOne),
+        "HasMany" => Some(SeaOrmRelationKind::HasMany),
+        "BelongsTo" => Some(SeaOrmRelationKind::BelongsTo),
+        _ => None,
     }
 }
 

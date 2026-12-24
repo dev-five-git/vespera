@@ -52,6 +52,13 @@ pub struct CarriedAttrs {
     pub schema_default_cfgs: Vec<Predicate>,
 }
 
+/// The name of an attribute, as text: the attributes of a field are asked for
+/// several names, and each `path().is_ident(..)` makes this text again.
+pub fn name_of(attr: &syn::Attribute) -> String {
+    let ident = attr.path().get_ident();
+    ident.map(ToString::to_string).unwrap_or_default()
+}
+
 /// Collects the carried attributes of one source field (defined in
 /// `module_path`); `renamed`: the `rename` parameter renames the field (its
 /// wire name is then pinned by `schema_type!`). With `module_path` come the
@@ -64,30 +71,36 @@ pub fn carried_field_attrs(
 ) -> CarriedAttrs {
     let mut carried = CarriedAttrs::default();
     for attr in attrs {
-        let path = attr.path();
-        if path.is_ident("schema") {
-            let items = schema_items(attr);
-            carried.schema_default |= items.as_deref().is_some_and(sets_default);
-            carried
-                .schema
-                .push(rerooted_schema(attr, items, module_path));
-        } else if path.is_ident("garde") {
-            carried.garde = true;
-            carried
-                .other
-                .push(reroot_garde_attr(attr, (module_path, garde_locals)));
-        } else if path.is_ident("deprecated") {
-            carried.deprecated = true;
-            carried.other.push(attr.clone());
-        } else if path.is_ident("cfg") {
-            carried.cfgs.push(attr.clone());
-            carried.other.push(attr.clone());
-        } else if path.is_ident("cfg_attr") {
-            // A `cfg_attr` serde `rename` is kept unless the field's name is
-            // already fixed: a second `rename` would be a duplicate.
-            let keep_rename = !renamed && !has_serde_rename(attrs);
-            let context = (schema_derived, keep_rename, module_path, garde_locals);
-            filtered_cfg_attr(attr, context, &mut carried);
+        match name_of(attr).as_str() {
+            "schema" => {
+                let items = schema_items(attr);
+                carried.schema_default |= items.as_deref().is_some_and(sets_default);
+                carried
+                    .schema
+                    .push(rerooted_schema(attr, items, module_path));
+            }
+            "garde" => {
+                carried.garde = true;
+                carried
+                    .other
+                    .push(reroot_garde_attr(attr, (module_path, garde_locals)));
+            }
+            "deprecated" => {
+                carried.deprecated = true;
+                carried.other.push(attr.clone());
+            }
+            "cfg" => {
+                carried.cfgs.push(attr.clone());
+                carried.other.push(attr.clone());
+            }
+            "cfg_attr" => {
+                // A `cfg_attr` serde `rename` is kept unless the field's name is
+                // already fixed: a second `rename` would be a duplicate.
+                let keep_rename = !renamed && !has_serde_rename(attrs);
+                let context = (schema_derived, keep_rename, module_path, garde_locals);
+                filtered_cfg_attr(attr, context, &mut carried);
+            }
+            _ => {}
         }
     }
     carried
@@ -522,9 +535,10 @@ pub fn hoist_cfg_attr_cfgs(item: &mut syn::ItemStruct) {
 pub fn field_cfgs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
     let mut cfgs = Vec::new();
     for attr in attrs {
-        if attr.path().is_ident("cfg") {
+        let name = name_of(attr);
+        if name == "cfg" {
             cfgs.push(attr.clone());
-        } else if attr.path().is_ident("cfg_attr")
+        } else if name == "cfg_attr"
             && let Ok((predicate, metas)) = attr.parse_args_with(parse_cfg_attr)
         {
             split_cfgs(&predicate, metas, &mut cfgs);

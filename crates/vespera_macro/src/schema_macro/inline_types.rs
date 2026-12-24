@@ -15,7 +15,7 @@ use super::{
     circular::analyze_related_fields,
     crate_layout::{CrateLayout, crate_layout},
     default_checks::default_check,
-    field_attrs::{carried_field_attrs, reroot_schema_attr},
+    field_attrs::{carried_field_attrs, hoist_cfg_attr_cfgs, name_of, reroot_schema_attr},
     file_cache::{Tracked, TrackedMemo, get_module_path_from_schema_path, parse_struct_cached},
     file_lookup::{call_site_module, find_model_from_schema_path},
     from_model::single_primary_key,
@@ -358,7 +358,11 @@ fn generate_inline_type_core(
         let self_path = parsed_model.ident.clone().into();
         super::transformation::name_self_in_paths(&mut parsed_model, &self_path);
     }
-    super::field_attrs::hoist_cfg_attr_cfgs(&mut parsed_model);
+    // Without the word no field has a `cfg_attr`.
+    let has_cfg_attr = model_def.contains("cfg_attr");
+    if has_cfg_attr {
+        hoist_cfg_attr_cfgs(&mut parsed_model);
+    }
 
     // The model's rename_all (or camelCase), both sides: a split
     // `rename_all(serialize = .., deserialize = ..)` used to collapse to the
@@ -421,10 +425,7 @@ fn generate_inline_type_core(
             // `serde` / `schema` items of a `cfg_attr` (its `rename` keeps
             // the wire name the target's own Schema has).
             let kept = field.attrs.iter().filter(|attr| {
-                let path = attr.path();
-                ["serde", "schema", "doc", "cfg"]
-                    .iter()
-                    .any(|key| path.is_ident(key))
+                matches!(name_of(attr).as_str(), "serde" | "schema" | "doc" | "cfg")
             });
             let mut kept_attrs = reroot_serde_paths(kept, effective_module_path);
             for attr in &mut kept_attrs {
@@ -435,14 +436,16 @@ fn generate_inline_type_core(
             serde_path_error = serde_path_error.or_else(|| {
                 unreadable_serde_path(&field.attrs, effective_module_path, call_site.as_deref())
             });
-            let scope = (effective_module_path, [].as_slice());
-            let carried = carried_field_attrs(&field.attrs, true, scope, false);
-            let cfg_attrs = carried.cfg_serde_attrs().into_iter();
-            kept_attrs.extend(
-                cfg_attrs
-                    .chain(carried.cfg_schema_attrs())
-                    .map(|tokens| syn::parse_quote!(#tokens)),
-            );
+            if has_cfg_attr {
+                let scope = (effective_module_path, [].as_slice());
+                let carried = carried_field_attrs(&field.attrs, true, scope, false);
+                let cfg_attrs = carried.cfg_serde_attrs().into_iter();
+                kept_attrs.extend(
+                    cfg_attrs
+                        .chain(carried.cfg_schema_attrs())
+                        .map(|tokens| syn::parse_quote!(#tokens)),
+                );
+            }
 
             // Convert SeaORM datetime types to chrono equivalents
             // Use the target model's module path to correctly resolve enum types

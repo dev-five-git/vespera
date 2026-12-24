@@ -14,6 +14,8 @@ pub(super) use loads::{single_primary_key, source_column_read, source_field_name
 /// One emitted DTO field and the source field it is built from (`From`,
 /// the container default, `from_model`).
 pub struct FieldMapping {
+    /// The source field's position.
+    pub index: usize,
     pub new_ident: syn::Ident,
     pub source_ident: syn::Ident,
     /// `partial` wrapped the field into `Option`.

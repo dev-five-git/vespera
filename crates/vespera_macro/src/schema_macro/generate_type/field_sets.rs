@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use proc_macro2::TokenStream;
 
 use crate::parser::strip_raw_prefix_owned;
-use crate::schema_macro::cfg_eval::compiled_out;
+use crate::schema_macro::cfg_eval::{cfg_attr_metas, compiled_out};
 use crate::schema_macro::garde_paths::Take;
 use crate::schema_macro::input::SchemaTypeInput;
 use crate::schema_macro::module_scope::{Namespace, path_readable_from, readable_from};
@@ -35,15 +35,30 @@ pub(super) fn twin_names(fields: &syn::Fields, distinct: usize) -> HashSet<Strin
         .collect()
 }
 
-/// The source fields `partial` wraps in `Option` (a wrapped field's garde
-/// `matches(other)` then compares two `Option`s).
+/// Whether a field carries a `#[garde(..)]`, its own or one of a `cfg_attr`:
+/// the DTO then derives `garde::Validate`, and every other field needs a
+/// `#[garde(skip)]`.
+pub(super) fn any_garde(fields: &syn::Fields) -> bool {
+    let named = |meta: &syn::Meta| meta.path().is_ident("garde");
+    fields.iter().any(|field| {
+        field.attrs.iter().any(|attr| named(&attr.meta))
+            || cfg_attr_metas(&field.attrs)
+                .iter()
+                .any(|(_, meta)| named(meta))
+    })
+}
+
+/// The source fields `partial` wraps in `Option`, which a garde rule asks for
+/// (a wrapped field's `matches(other)` compares two `Option`s): none without
+/// `any_garde`.
 pub(super) fn wrapped_fields(
     fields: &syn::Fields,
+    any_garde: bool,
     partial_all: bool,
     partial_set: &HashSet<String>,
 ) -> HashSet<String> {
     // Without `partial` no field is wrapped (and no type or attribute read).
-    if !partial_all && partial_set.is_empty() {
+    if !any_garde || (!partial_all && partial_set.is_empty()) {
         return HashSet::new();
     }
     fields
@@ -390,7 +405,24 @@ mod tests {
             }
         };
         let partial_set = HashSet::from(["owner".to_string(), "name".to_string()]);
-        let wrapped = wrapped_fields(&source.fields, false, &partial_set);
+        let wrapped = wrapped_fields(&source.fields, true, false, &partial_set);
         assert_eq!(wrapped, HashSet::from(["name".to_string()]));
+        // No garde rule asks.
+        assert!(wrapped_fields(&source.fields, false, false, &partial_set).is_empty());
+    }
+
+    /// A rule counts wherever rustc would read one: a nested `cfg_attr` too,
+    /// whatever its predicate, but not a `garde` that is no attribute.
+    #[rstest]
+    #[case::own("#[garde(skip)]", true)]
+    #[case::under_cfg_attr("#[cfg_attr(feature = \"v\", garde(length(min = 1)))]", true)]
+    #[case::nested("#[cfg_attr(unix, cfg_attr(test, garde(skip)))]", true)]
+    #[case::another_attribute("#[serde(rename = \"garde\")]", false)]
+    #[case::cfg_attr_of_another("#[cfg_attr(unix, serde(default))]", false)]
+    #[case::unparseable_cfg_attr("#[cfg_attr(garde)]", false)]
+    fn any_garde_reads_every_attribute(#[case] attr: &str, #[case] expected: bool) {
+        let source = format!("struct Model {{ pub plain: i32, {attr} pub name: String }}");
+        let source: syn::ItemStruct = syn::parse_str(&source).unwrap();
+        assert_eq!(any_garde(&source.fields), expected);
     }
 }

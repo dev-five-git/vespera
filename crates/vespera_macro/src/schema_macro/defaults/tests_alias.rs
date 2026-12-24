@@ -95,7 +95,7 @@ fn decimal_default_needs_an_external_decimal_type() {
         &user_decimal,
         &user_decimal,
         false,
-        1,
+        &|| 1,
         &module,
         &mut fns,
     );
@@ -109,7 +109,7 @@ fn decimal_default_needs_an_external_decimal_type() {
         &external,
         &external,
         false,
-        1,
+        &|| 1,
         &module,
         &mut fns,
     );
