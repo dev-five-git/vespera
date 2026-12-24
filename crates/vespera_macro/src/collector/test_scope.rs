@@ -15,7 +15,8 @@
 //! an enclosing scope (inline module, fn / impl / trait / const / static
 //! body, item or statement macro, or a `#[test]` / `#[tokio::test]` fn, which
 //! only `rustc --test` compiles), or a `mod` declaration on the module chain
-//! from the crate root (`src/lib.rs` / `src/main.rs`) to its file, or a
+//! from the crate root (`src/lib.rs`, `src/main.rs` or the file under `src/`
+//! that rustc compiles, see [`compiled_root`]) to its file, or a
 //! file's own inner `#![cfg(..)]` (it gates the whole file, and every `mod`
 //! a file declares under an inner `#![cfg(..)]` is gated as well).
 //! Predicates over features etc. are not interpreted: every build of one
@@ -149,6 +150,8 @@ pub struct TestScope {
     /// Canonical `<manifest>/src`, the fallback for a file whose logical
     /// path does not lie under `src_dir` (a different spelling of it).
     canonical_src_dir: Option<PathBuf>,
+    /// The [`compiled_root`] of the crate.
+    root: Option<PathBuf>,
     /// Declaring file → its facts (test-gated `mod` declarations).
     gated_mods: HashMap<PathBuf, std::rc::Rc<super::file_facts::FileFacts>>,
     /// The files the `#[path]` modules of `src/` name, found by one scan of
@@ -177,6 +180,7 @@ impl TestScope {
         Self {
             src_dir: src_dir.and_then(lexical),
             canonical_src_dir: src_dir.and_then(file_cache::canonicalize_cached),
+            root: src_dir.and_then(compiled_root),
             gated_mods: HashMap::new(),
             path_targets: None,
             path_trees: HashMap::new(),
@@ -220,7 +224,7 @@ impl TestScope {
         }
         let mut parent = src_dir.clone();
         for (depth, segment) in segments.iter().enumerate() {
-            let declarers = declarers_at(&src_dir, &parent, depth);
+            let declarers = self.declarers_at(&src_dir, &parent, depth);
             let rest = &segments[depth..];
             let mut gated_here = false;
             for declarer in &declarers {
@@ -327,7 +331,7 @@ impl TestScope {
     fn open_chain_loads(&mut self, src_dir: &Path, segments: &[String]) -> bool {
         let mut parent = src_dir.to_path_buf();
         for (depth, segment) in segments.iter().enumerate() {
-            let declarers = declarers_at(src_dir, &parent, depth);
+            let declarers = self.declarers_at(src_dir, &parent, depth);
             let rest = &segments[depth..];
             for declarer in &declarers {
                 let open = self
@@ -354,7 +358,7 @@ impl TestScope {
             let decls = self
                 .src_dir
                 .as_deref()
-                .map(path_tree::path_declarations)
+                .map(|src_dir| path_tree::path_declarations(src_dir, self.root.as_deref()))
                 .unwrap_or_default();
             let mut targets = PathTargets::default();
             for decl in decls.iter() {
@@ -369,6 +373,20 @@ impl TestScope {
             self.path_targets = Some(targets);
         }
         self.path_targets.get_or_insert_with(PathTargets::default)
+    }
+
+    /// The files that may declare the module at `depth` of a chain: the crate
+    /// root at depth 0, else the `mod.rs` / sibling file of its parent
+    /// directory; the [`compiled_root`] for a module beside it.
+    fn declarers_at(&self, src_dir: &Path, parent: &Path, depth: usize) -> Vec<PathBuf> {
+        let mut declarers = if depth == 0 {
+            vec![src_dir.join("lib.rs"), src_dir.join("main.rs")]
+        } else {
+            vec![parent.join("mod.rs"), sibling_rs_file(parent)]
+        };
+        let root = self.root.iter();
+        declarers.extend(root.filter(|root| root.parent() == Some(parent)).cloned());
+        declarers
     }
 
     /// A declarer's facts (its test-gated `mod`s in `gated`), kept while the
@@ -440,14 +458,18 @@ pub(super) fn gated_mod_paths(
     }
 }
 
-/// The files that may declare the module at `depth` of a chain: the crate
-/// root at depth 0, else the `mod.rs` / sibling file of its parent directory.
-fn declarers_at(src_dir: &Path, parent: &Path, depth: usize) -> Vec<PathBuf> {
-    if depth == 0 {
-        vec![src_dir.join("lib.rs"), src_dir.join("main.rs")]
-    } else {
-        vec![parent.join("mod.rs"), sibling_rs_file(parent)]
-    }
+/// The crate root rustc compiles, when it is another file below `src_dir` than
+/// `lib.rs` / `main.rs` (a custom `[lib] path`, a binary with modules of its
+/// own): it declares the modules beside it.
+pub fn compiled_root(src_dir: &Path) -> Option<PathBuf> {
+    let src_dir = lexical(src_dir)?;
+    let root = crate::env_access::compiler_args()
+        .iter()
+        .map(Path::new)
+        .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && file_cache::is_file(arg))
+        .and_then(lexical)?;
+    let usual = [src_dir.join("lib.rs"), src_dir.join("main.rs")].contains(&root);
+    (root.starts_with(&src_dir) && !usual).then_some(root)
 }
 
 /// Whether the module chain `rest` is exactly the `::`-joined `path`: an
@@ -847,3 +869,6 @@ mod tests_bom;
 
 #[cfg(test)]
 mod tests_path_variants;
+
+#[cfg(test)]
+mod tests_crate_root;

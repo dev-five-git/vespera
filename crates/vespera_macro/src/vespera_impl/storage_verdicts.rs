@@ -290,6 +290,11 @@ fn record_key(
     }
     let manifest = crate::env_access::var("CARGO_MANIFEST_DIR").ok();
     feed_str(&mut hasher, manifest.as_deref().unwrap_or("\u{0}none"));
+    // The crate root being compiled declares modules too.
+    let root = manifest
+        .as_deref()
+        .and_then(|dir| crate::collector::test_scope::compiled_root(&Path::new(dir).join("src")));
+    feed_path(&mut hasher, root.as_deref().unwrap_or(Path::new("")));
     feed_path(&mut hasher, &std::env::current_dir().unwrap_or_default());
     match crate::schema_macro::cfg_eval::feature_set() {
         None => hasher.write_u8(0),
