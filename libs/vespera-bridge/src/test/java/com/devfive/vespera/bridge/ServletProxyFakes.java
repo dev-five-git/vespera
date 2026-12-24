@@ -86,6 +86,11 @@ final class ServletProxyFakes {
             out.put(0, canned, 0, canned.length);
             return canned.length;
         };
+        return direct(fake);
+    }
+
+    /** The DIRECT mode over {@code fake} instead of the native call. */
+    static DirectModeDispatcher direct(VesperaDirectBufferPool.DirectDispatcher fake) {
         return new DirectModeDispatcher(true, new DirectModeDispatcher.PooledDispatch() {
             @Override
             public ByteBuffer dispatch(String app, String method, String path, String query,

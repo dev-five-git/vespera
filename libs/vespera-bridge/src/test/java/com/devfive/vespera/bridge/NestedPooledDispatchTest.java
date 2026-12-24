@@ -83,6 +83,22 @@ class NestedPooledDispatchTest {
         response.position(response.limit());
     }
 
+    /**
+     * A request the proxy itself serves from user code (an include made by a
+     * response wrapper): its answer is written through this thread's scratch.
+     */
+    private static void nestedProxied() {
+        byte[] body = new byte[50_000];
+        java.util.Arrays.fill(body, (byte) 'n');
+        HookedResponse included = new HookedResponse(() -> { });
+        try {
+            proxied(ServletProxyFakes.wire("\"x-nested\":\"1\"", body), included);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        assertArrayEquals(body, included.received.toByteArray(), "the nested request's own answer");
+    }
+
     /** Every public pooled entry point: there is no native library here, so each fails, after it took its buffers. */
     private static void nestedPublicCalls() {
         byte[] body = pattern(2000);
@@ -131,7 +147,8 @@ class NestedPooledDispatchTest {
 
     @Test
     void aDispatchFromTheRequestStreamLeavesTheRequestAlone() {
-        for (Runnable nested : List.<Runnable>of(this::nestedEcho, NestedPooledDispatchTest::nestedPublicCalls)) {
+        for (Runnable nested : List.<Runnable>of(this::nestedEcho, NestedPooledDispatchTest::nestedPublicCalls,
+                NestedPooledDispatchTest::nestedProxied)) {
             for (int length : new int[] {10, 5_000, 100_000}) {
                 byte[] body = pattern(length);
                 ByteBuffer response = VesperaDirectBufferPool.dispatchDirectPooledForBench(
@@ -227,6 +244,7 @@ class NestedPooledDispatchTest {
 
                 @Override
                 public void write(byte[] b, int off, int len) {
+                    hook.run(); // a wrapper that dispatches before it passes the bytes on
                     received.write(b, off, len);
                     if (received.size() > 1 << 20) {
                         throw new AssertionError("the proxy keeps writing: " + received.size() + " bytes");
@@ -244,7 +262,8 @@ class NestedPooledDispatchTest {
 
     @Test
     void aDispatchFromTheResponseLeavesTheResponseAlone() throws Exception {
-        for (Runnable nested : List.<Runnable>of(this::nestedEcho, NestedPooledDispatchTest::nestedPublicCalls)) {
+        for (Runnable nested : List.<Runnable>of(this::nestedEcho, NestedPooledDispatchTest::nestedPublicCalls,
+                NestedPooledDispatchTest::nestedProxied)) {
             for (int length : new int[] {0, 10, 16 * 1024 + 1, 60_000}) {
                 byte[] body = pattern(length);
                 HookedResponse response = new HookedResponse(nested);
@@ -289,22 +308,23 @@ class NestedPooledDispatchTest {
         }
     }
 
-    /** The client went away in the middle of the body: the next proxied request ends that state. */
-    @Test
-    void anAbortedResponseWriteEndsWithTheNextRequest() throws Exception {
-        nestedEcho();
-        ByteBuffer request = requestBuffers.get(0);
-        HookedResponse gone = new HookedResponse(() -> { }) {
+    /** A response whose client went away before the body. */
+    private static HookedResponse gone() {
+        return new HookedResponse(() -> { }) {
             @Override
             public ServletOutputStream getOutputStream() {
                 throw new IllegalStateException("client gone");
             }
         };
+    }
+
+    /** The client went away in the middle of the body: the thread's buffers are free again at once. */
+    @Test
+    void anAbortedResponseWriteFreesTheBuffers() {
+        nestedEcho();
+        ByteBuffer request = requestBuffers.get(0);
         assertThrows(IllegalStateException.class,
-                () -> proxied(ServletProxyFakes.wire("", pattern(100)), gone));
-        requestBuffers.clear();
-        nestedEcho(); // whichever pair it uses, it works
-        proxied(ServletProxyFakes.wire("", pattern(100)), new HookedResponse(() -> { }));
+                () -> proxied(ServletProxyFakes.wire("", pattern(100)), gone()));
         requestBuffers.clear();
         nestedEcho();
         assertSame(request, requestBuffers.get(0));
@@ -317,9 +337,8 @@ class NestedPooledDispatchTest {
         for (int i = 0; i < 20; i++) {
             VesperaDirectBufferPool.dispatchDirectPooledForBench(state, null, "POST", "/outer", "", OUTER_HEADERS,
                     halves(pattern(100), () -> {
-                        // As the proxy dispatches; the response is never read.
-                        VesperaDirectBufferPool.dispatchDirectPooledForBench(
-                                state, null, "PUT", "/nested", "", OUTER_HEADERS, new byte[10], false, echo);
+                        assertThrows(IllegalStateException.class, () -> ServletProxyFakes.direct(echo).dispatch(
+                                gone(), null, "PUT", "/nested", "", OUTER_HEADERS, new byte[10], false, null));
                         nestedPublicCalls();
                     }), false, (in, inLen, out) -> ok(out));
         }

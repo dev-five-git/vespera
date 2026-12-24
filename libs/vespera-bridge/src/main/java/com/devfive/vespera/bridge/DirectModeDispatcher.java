@@ -24,7 +24,7 @@ import java.util.function.Consumer;
  *
  * <p>Every method reaches {@link #dispatch}: the built-in
  * {@link SmartDispatchModeResolver} sends small safe <em>and</em> (since
- * 0.9.2) small unsafe requests here on a platform thread. The handler runs
+ * 0.10.0) small unsafe requests here on a platform thread. The handler runs
  * once; an unsafe request whose response could not be delivered (no stash
  * handle, or an expired entry) is answered {@code 500} and flagged
  * {@code handler_ran} instead of being re-run.  A request served through another path is
@@ -188,7 +188,7 @@ final class DirectModeDispatcher {
                 : currentThreadIsVirtual.booleanValue();
         // The one ThreadLocal lookup of this request: encode buffer, pooled
         // buffers, header scratch and body scratch all come from it.
-        BridgeThreadState state = virtual ? null : BridgeThreadState.current();
+        BridgeThreadState state = virtual ? null : BridgeThreadState.current().forNewDispatch();
         ByteBuffer wireResp;
         try {
             // Encodes straight into the pooled direct buffer — no
@@ -278,26 +278,36 @@ final class DirectModeDispatcher {
                     VesperaProxyController.javaResponseCap(maxBufferedResponseBytes), response);
         }
 
-        // Commit status + headers parsed straight from the direct buffer —
-        // no byte[] copy, no DecodedResponse object graph. addHeader on the
-        // still-uncommitted response is equivalent to setHeader for a
-        // header's first value and appends for multi-valued headers
-        // (e.g. set-cookie).
-        int bodyLen = WireResponseWriter.applyDirectHeaderAndPositionBody(wireResp, response, method, state);
+        if (state != null) {
+            state.delivering = true;
+        }
+        try {
+            // Commit status + headers parsed straight from the direct buffer —
+            // no byte[] copy, no DecodedResponse object graph. addHeader on the
+            // still-uncommitted response is equivalent to setHeader for a
+            // header's first value and appends for multi-valued headers
+            // (e.g. set-cookie).
+            int bodyLen = WireResponseWriter.applyDirectHeaderAndPositionBody(wireResp, response, method, state);
 
-        // Stream the body region of the direct buffer: straight to the
-        // container through Servlet 6.1's write(ByteBuffer) when the stream
-        // overrides it (ServletByteBufferWrite), else through an explicit
-        // per-thread heap scratch (Channels.newChannel(OutputStream) would
-        // allocate its own temporary heap buffer per write).
-        if (bodyLen > 0) {
-            // state is null on a virtual thread, which never gets one: a heap
-            // response is written from its array, anything else through a
-            // scratch of its own.
-            if (response instanceof ProxyServletResponse proxied) {
-                proxied.writeDirectBody(wireResp, state);
-            } else {
-                DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+            // Stream the body region of the direct buffer: straight to the
+            // container through Servlet 6.1's write(ByteBuffer) when the stream
+            // overrides it (ServletByteBufferWrite), else through an explicit
+            // per-thread heap scratch (Channels.newChannel(OutputStream) would
+            // allocate its own temporary heap buffer per write).
+            if (bodyLen > 0) {
+                // state is null on a virtual thread, which never gets one: a heap
+                // response is written from its array, anything else through a
+                // scratch of its own.
+                if (response instanceof ProxyServletResponse proxied) {
+                    proxied.writeDirectBody(wireResp, state);
+                } else {
+                    DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+                }
+            }
+        } finally {
+            // Written or given up: the buffers are free for this thread's next dispatch.
+            if (state != null) {
+                state.delivering = false;
             }
         }
     }

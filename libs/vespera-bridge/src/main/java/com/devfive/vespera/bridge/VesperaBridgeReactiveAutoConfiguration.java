@@ -5,7 +5,6 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -78,11 +77,7 @@ public class VesperaBridgeReactiveAutoConfiguration {
      * ({@code vespera.bridge.reactive-streaming.*}); closed with the context.
      */
     @Bean(destroyMethod = "close")
-    @ConditionalOnProperty(
-            prefix = "vespera.bridge",
-            name = "controller-enabled",
-            havingValue = "true",
-            matchIfMissing = true)
+    @ConditionalOnBoundProperty(name = "controller-enabled", matchIfMissing = true)
     @ConditionalOnMissingBean
     public VesperaStreamingExecutor vesperaReactiveStreamingExecutor(VesperaBridgeProperties props) {
         VesperaBridgeProperties.ReactiveStreaming streaming = props.getReactiveStreaming();
@@ -90,11 +85,7 @@ public class VesperaBridgeReactiveAutoConfiguration {
     }
 
     @Bean
-    @ConditionalOnProperty(
-            prefix = "vespera.bridge",
-            name = "controller-enabled",
-            havingValue = "true",
-            matchIfMissing = true)
+    @ConditionalOnBoundProperty(name = "controller-enabled", matchIfMissing = true)
     @ConditionalOnMissingBean
     public VesperaReactiveProxyHandler vesperaReactiveProxyHandler(
             ReactiveAppNameResolver appResolver,
@@ -129,7 +120,7 @@ public class VesperaBridgeReactiveAutoConfiguration {
     /** {@code vespera.bridge.cors=rust} (default): Rust answers CORS preflights. */
     @Bean
     @ConditionalOnBean(VesperaReactiveProxyHandler.class)
-    @ConditionalOnProperty(prefix = "vespera.bridge", name = "cors", havingValue = "rust",
+    @ConditionalOnBoundProperty(name = "cors", type = CorsHandling.class, havingValue = "rust",
             matchIfMissing = true)
     @ConditionalOnMissingBean
     public VesperaReactivePreflightFilter vesperaReactivePreflightFilter(

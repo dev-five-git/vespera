@@ -594,10 +594,9 @@ final class VesperaDirectBufferPool {
      * {@code state}'s buffers ({@code null} on a virtual thread, which takes
      * the heap fallback) and returns the response wire positioned at
      * {@code [0, length)} — on the pooled path the pooled response buffer
-     * itself, seen through {@link BridgeThreadState#answer} (no object per
-     * request), valid until its last byte was read or the proxy dispatches
-     * again on this thread; on the heap fallback the response array wrapped
-     * as is. Public callers get a read-only view instead.
+     * itself (no object per request), valid until the next dispatch that uses
+     * {@code state}; on the heap fallback the response array wrapped as is.
+     * Public callers get a read-only view instead.
      */
     static ByteBuffer dispatchProxyPooled(
             BridgeThreadState state,
@@ -662,7 +661,7 @@ final class VesperaDirectBufferPool {
             boolean proxied) {
         int bodyLen = source != null ? source.length() : bodyBytes.length;
         if (state != null) {
-            state = state.forProxiedDispatch();
+            state = state.forNewDispatch();
         }
         ExposedByteArrayOutputStream hdr =
                 VesperaWireCodec.fillHeaderJson(state, appName, method, path, query, headers);
@@ -828,8 +827,8 @@ final class VesperaDirectBufferPool {
     /**
      * {@link #dispatchViaPool(ByteBuffer[], int, boolean, DirectDispatcher, DirectStash.Ops, boolean)}
      * at {@code [0, length)}: a new read-only view, or ({@code proxied}) the
-     * proxy's own one ({@link BridgeThreadState#answer}, no object per
-     * request). {@code state} (this thread's) keeps the decay streaks.
+     * pooled buffer itself (no object per request). {@code state} (this
+     * thread's) keeps the decay streaks.
      */
     private static ByteBuffer dispatchViaPoolRaw(
             BridgeThreadState state,
@@ -863,7 +862,7 @@ final class VesperaDirectBufferPool {
             ByteBuffer response = pool[1];
             recordDirectPoolUse(state, pool, reqLen, n);
             recorded = true;
-            return proxied ? state.answer(response, n) : response.asReadOnlyBuffer().clear().limit(n);
+            return (proxied ? response : response.asReadOnlyBuffer()).clear().limit(n);
         } finally {
             if (!recorded) {
                 recordDirectPoolUse(state, pool, reqLen, 0);

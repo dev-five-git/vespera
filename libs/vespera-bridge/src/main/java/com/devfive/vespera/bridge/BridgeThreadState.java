@@ -188,13 +188,11 @@ final class BridgeThreadState {
      */
     boolean dispatching;
     /**
-     * What the proxy reads its responses from: the pooled response buffer's
-     * memory with a position and limit no other dispatch moves, so one made
-     * while the proxy still writes the body can tell that there are bytes
-     * left. One object per pooled buffer, not per request; {@code null} before
-     * the first proxied response and once the pool replaced the buffer.
+     * Owner-only: set by {@link DirectModeDispatcher} while it writes a response
+     * out of this state's response buffer and scratches: {@link #forNewDispatch}
+     * keeps a dispatch made meanwhile off them, too.
      */
-    private ByteBuffer answer;
+    boolean delivering;
     /** The state of the dispatches {@link #forNewDispatch} kept off this one; {@code null} until the first. */
     private BridgeThreadState nested;
     /**
@@ -299,24 +297,6 @@ final class BridgeThreadState {
         }
     }
 
-    /**
-     * The {@code length} bytes the native side wrote into {@code response} (the
-     * pooled response buffer of this dispatch) as the proxy reads them, see
-     * {@link #answer}. Lease holder only.
-     */
-    ByteBuffer answer(ByteBuffer response, int length) {
-        if (response != pool[1]) {
-            // This dispatch ended with a smaller one in its place: only the
-            // proxy has it now.
-            return response.clear().limit(length);
-        }
-        ByteBuffer view = answer;
-        if (view == null) {
-            view = answer = response.duplicate();
-        }
-        return view.clear().limit(length);
-    }
-
     private long swapFloorSpare(ByteBuffer[] p, int index, ByteBuffer spare) {
         ByteBuffer current = p[index];
         if (spare == null || current == spare) {
@@ -357,9 +337,6 @@ final class BridgeThreadState {
      */
     void replace(ByteBuffer[] p, int index, ByteBuffer buf) {
         forgetAddress(p[index]);
-        if (index == 1) {
-            answer = null;
-        }
         p[index] = buf;
     }
 
@@ -383,23 +360,9 @@ final class BridgeThreadState {
      * the response is written out of the response buffer), and a dispatch made
      * there would overwrite the outer request or response. It gets a second
      * state, kept for the next one.
-     *
-     * <p>A response counts as in use until its last byte was read; one whose
-     * write failed, until the next proxied response. Looked at without a
-     * {@link #lease}: once the sweeper replaced the buffer either result is
-     * safe, the proxy holds the one it writes from.
      */
     BridgeThreadState forNewDispatch() {
-        ByteBuffer unread = answer;
-        return dispatching || unread != null && unread.hasRemaining() ? inner().forNewDispatch() : this;
-    }
-
-    /**
-     * {@link #forNewDispatch} for a dispatch of the proxy: it takes an unread
-     * response for one whose write failed, so those never add up.
-     */
-    BridgeThreadState forProxiedDispatch() {
-        return dispatching ? inner().forProxiedDispatch() : this;
+        return dispatching || delivering ? inner().forNewDispatch() : this;
     }
 
     private BridgeThreadState inner() {

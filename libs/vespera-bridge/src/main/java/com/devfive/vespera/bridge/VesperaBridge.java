@@ -172,8 +172,7 @@ public class VesperaBridge {
      */
     public static synchronized void init(String libraryName) {
         Objects.requireNonNull(libraryName, "libraryName");
-        initWith(libraryName, VesperaNativeLoader::loadBundled, System::loadLibrary,
-                () -> VesperaVersions.verify(VesperaBridge::nativeVersion0));
+        initWith(libraryName, InitStep.LOAD_BUNDLED, InitStep.LOAD_SYSTEM, InitStep.VERIFY_VERSION);
     }
 
     /** Seam of {@link #init(String)}: the name is recorded before the version check. */
@@ -198,7 +197,7 @@ public class VesperaBridge {
         loadedLibraryName = libraryName;
         try {
             verify.run();
-            completeLoad(libraryName, VesperaNativeConfig::applyAfterLoad);
+            completeLoad(libraryName, InitStep.APPLY_CONFIG);
         } catch (RuntimeException | Error failure) {
             loadFailure = failure;
             throw failure;

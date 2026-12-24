@@ -120,7 +120,7 @@ public class VesperaBridgeProperties {
      *       they stream the response instead (the pooled buffers bind to
      *       the virtual thread; the parking SYNC alternative needs a custom
      *       resolver); small unsafe requests
-     *       (POST/PUT/PATCH/DELETE) take DIRECT too since 0.9.2
+     *       (POST/PUT/PATCH/DELETE) take DIRECT too since 0.10.0
      *       (heap-buffered SYNC on a virtual thread); everything else
      *       falls back to bidirectional streaming.  Measured 2.2 µs
      *       (DIRECT) / 3.2 µs (SYNC) vs 24.1 µs (bidirectional) on

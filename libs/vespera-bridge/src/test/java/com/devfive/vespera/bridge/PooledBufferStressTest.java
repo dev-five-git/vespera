@@ -280,22 +280,18 @@ class PooledBufferStressTest {
 
         private void proxied(int depth) {
             Exchange exchange = new Exchange(rnd);
-            count(depth == 0 ? "proxied" : "proxied inside a request body");
+            count(depth == 0 ? "proxied" : "proxied inside another");
             Client client = new Client(() -> {
                 jitter(rnd);
                 if (rnd.nextInt(12) == 0) {
-                    api(depth + 1);
+                    nested(depth);
                 }
             }, rnd.nextInt(10) == 0 ? rnd.nextInt(exchange.responseBody.length + 1) : -1);
             try {
                 dispatcher(exchange).dispatch(client, null, "POST", exchange.path, "", exchange.headers(), null,
                         exchange.source(() -> {
-                            if (depth < 2 && rnd.nextInt(12) == 0) {
-                                if (rnd.nextBoolean()) {
-                                    api(depth + 1);
-                                } else {
-                                    proxied(depth + 1);
-                                }
+                            if (rnd.nextInt(12) == 0) {
+                                nested(depth);
                             }
                         }), false, null);
                 require(exchange.path.equals(client.headers.get("x-of")), "the response's header");
@@ -313,16 +309,27 @@ class PooledBufferStressTest {
             }
         }
 
+        /** What user code in the proxy's way does: a dispatch of its own, or a request the proxy serves. */
+        private void nested(int depth) {
+            if (depth < 2 && rnd.nextBoolean()) {
+                proxied(depth + 1);
+            } else {
+                api(depth + 1);
+            }
+        }
+
         /** A dispatch from user code: the response is read to its end, with other dispatches' code in between. */
         private void api(int depth) {
             Exchange exchange = new Exchange(rnd);
             count("dispatch from user code");
+            BridgeThreadState used = BridgeThreadState.current().forNewDispatch();
             try {
                 ByteBuffer response = VesperaDirectBufferPool.dispatchProxyPooled(
-                        BridgeThreadState.current().forNewDispatch(), null, "POST", exchange.path, "",
+                        used, null, "POST", exchange.path, "",
                         exchange.headers(), exchange.requestBody, true, false, wire -> {
                             throw new AssertionError("no heap fallback");
                         }, exchange, exchange, true);
+                used.delivering = true; // as the proxy says that it still reads
                 jitter(rnd);
                 require(Arrays.equals(exchange.responseWire, bytes(response, response.limit())), "its own response");
                 if (depth < 3 && rnd.nextInt(4) == 0) {
@@ -330,9 +337,10 @@ class PooledBufferStressTest {
                     require(Arrays.equals(exchange.responseWire, bytes(response, response.limit())),
                             "its own response after another dispatch");
                 }
-                response.position(response.limit());
             } catch (NativeFailure expected) {
                 // Nothing to read.
+            } finally {
+                used.delivering = false;
             }
         }
 

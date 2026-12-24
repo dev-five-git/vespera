@@ -52,7 +52,7 @@ import java.util.function.BiConsumer;
  * <p>The autoconfigured defaults ({@link HeaderAppNameResolver} on
  * {@code X-Vespera-App} + {@link SmartDispatchModeResolver} since
  * 0.2.0) keep the proxy transparent for every payload size while
- * routing small bounded requests (safe, and since 0.9.2 unsafe) through the
+ * routing small bounded requests (safe, and since 0.10.0 unsafe) through the
  * direct-buffer fast path (DIRECT 2.2 µs / SYNC 3.2 µs vs streaming
  * 24.1 µs on a small {@code GET /health}).  Restore the pre-0.2.0
  * bidirectional default with

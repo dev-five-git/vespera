@@ -40,7 +40,7 @@ import jakarta.servlet.http.HttpServletRequest;
  *   <li>{@link DispatchMode#DIRECT} — unsafe requests
  *       (POST / PUT / PATCH / DELETE) up to the SYNC gate
  *       ({@link #DEFAULT_MAX_SYNC_BYTES}, 256 KiB) on a platform thread
- *       (since 0.9.2; SYNC before).  The proxy's pooled DIRECT path runs
+ *       (since 0.10.0; SYNC before).  The proxy's pooled DIRECT path runs
  *       the handler exactly once for any method: an overflowing response
  *       is fetched or streamed from the native stash, never re-dispatched,
  *       and a stash that cannot take it answers a complete {@code 500}
