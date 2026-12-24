@@ -462,6 +462,30 @@ fn the_key_covers_the_types_sharing_a_rust_name() {
     assert_ne!(key(true, "pub struct Page ;"), apart);
 }
 
+/// Modules that declare one type alike share a schema, of which the storage keeps
+/// one: which modules do is part of the key.
+#[test]
+fn the_key_covers_the_modules_that_declare_a_type_alike() {
+    const PAGE: &str = "pub struct Page { pub no: u32 }";
+    let krate = new_crate();
+    let src = krate.folder.parent().unwrap();
+    let root = src.parent().unwrap();
+    let _crate = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", root);
+    fs::write(src.join("lib.rs"), "mod a;\nmod b;\nmod routes;\n").unwrap();
+    let key_with = |module: &str| {
+        let file = src.join(format!("{module}.rs"));
+        fs::write(&file, PAGE).unwrap();
+        bump_epoch();
+        let page = StructMetadata::new("Page".to_string(), PAGE.to_string())
+            .with_source_identity(format!("{}::Page@1:11", file.display()));
+        crate::schema_impl::register_schema("Page".to_string(), page).unwrap();
+        record_key(&HashMap::new(), &krate.routes, &krate.folder, &[])
+    };
+    let alone = key_with("a");
+    assert_eq!(key_with("a"), alone);
+    assert_ne!(key_with("b"), alone);
+}
+
 /// Which handlers are stored is part of the key: a `--cfg` or an attribute
 /// macro can change it, no file does.
 #[test]
