@@ -28,6 +28,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -125,12 +126,13 @@ class ReactivePollFirstTest {
     private final VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
     private final LoopResources oneLoop = LoopResources.create("one-loop", 1, true);
     private ReactivePrincipalResolver principals;
+    private String requestIdHeader;
     private WebFilter filter = (exchange, chain) -> chain.filter(exchange);
 
     private VesperaReactiveProxyHandler handler(boolean pollFirst) {
         return new VesperaReactiveProxyHandler(new ReactiveHeaderAppNameResolver("X-Vespera-App"), principals,
-                1 << 20, 1 << 20, null, List.of(events::add), CorsHandling.RUST, rust, Schedulers.parallel(),
-                streaming, pollFirst);
+                1 << 20, 1 << 20, requestIdHeader, List.of(events::add), CorsHandling.RUST, rust,
+                Schedulers.parallel(), streaming, pollFirst);
     }
 
     private ReactiveNettyFixture server(boolean pollFirst) {
@@ -190,6 +192,23 @@ class ReactivePollFirstTest {
         assertEquals(List.of("200 ASYNC"),
                 events.stream().map(event -> event.status() + " " + event.mode()).distinct().toList());
         assertEquals(12, events.size());
+    }
+
+    /** Java code that a handler calls logs the id of the request; what follows on the loop does not. */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    void aPolledHandlerRunsUnderTheIdOfItsRequest(int bodyBytes) throws Exception {
+        requestIdHeader = "X-Request-Id";
+        Queue<String> ids = new ConcurrentLinkedQueue<>();
+        rust.computes = path -> ids.add(path + " " + MDC.get("requestId"));
+        String request = bodyBytes == 0 ? get("/a") : post("/a", bodyBytes);
+        try (ReactiveNettyFixture server = server(true); Connection client = server.connect()) {
+            assertEquals(200, client.exchange(request.replace("Host: x", "Host: x\r\nX-Request-Id: one")).status());
+            oneLoop.onServer(true).next().submit(() -> ids.add("later " + MDC.get("requestId")))
+                    .get(20, TimeUnit.SECONDS);
+        }
+        assertEquals("polled /a", rust.last());
+        assertEquals(List.of("/a one", "later null"), List.copyOf(ids));
     }
 
     @Test

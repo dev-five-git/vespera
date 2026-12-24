@@ -498,11 +498,11 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
                 && BridgeThreadState.current().polledNanos < POLL_NANOS;
     }
 
-    /** Dispatch from the event loop, on the time it has for that. */
+    /** Dispatch from the event loop, on the time it has for that, under the MDC: the handler may call Java. */
     private CompletableFuture<byte[]> polled(byte[] wire) {
         long started = System.nanoTime();
         try {
-            return handler.transport.dispatchOnEventLoop(wire);
+            return ProxyExchange.withMdc(px.requestId, () -> handler.transport.dispatchOnEventLoop(wire));
         } finally {
             BridgeThreadState.current().polledNanos += System.nanoTime() - started;
         }
