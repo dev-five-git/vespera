@@ -486,18 +486,17 @@ where
     let hf = Delivery::HeaderFirst;
     // The tail hands the header over by value; this public variant lends it.
     let mut on_header = lend_header(on_header);
-    let answered = 'answer: {
+    let (status, headers, metadata, body) = {
         // Owned wire path (zero-copy URI + header values, Content-Type
         // defaulting for a non-empty body).
-        let (status, headers, metadata, body) =
-            match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
-                Ok(response) => response,
-                // Out of the `match`, whose scrutinee is the handler's future:
-                // a handler that ran out of time, and what it holds, is gone
-                // before its `504` is handed to a client that may be slow.
-                Err(wire) => break 'answer Err(wire),
-            };
-        let outcome = emit_header_then_stream_body(
+        let mut routed = route_owned_request(input);
+        match response_in_time(&mut deadline, &mut routed).await {
+            Ok(response) => response,
+            Err(wire) => return refuse(routed, &mut on_header, &mut on_chunk, wire),
+        }
+    };
+    reported(
+        emit_header_then_stream_body(
             status,
             headers,
             metadata,
@@ -507,10 +506,20 @@ where
             &mut on_chunk,
             hf,
         )
-        .await;
-        Ok(reported(outcome))
-    };
-    answered.unwrap_or_else(|wire| pre_header_error(hf, &mut on_header, &mut on_chunk, wire))
+        .await,
+    )
+}
+
+/// The [`pre_header_error`] of a header-first dispatch, once `handler` is gone: a
+/// handler that ran out of time, and what it holds, is let go before its `504` is
+/// handed to a client that may be slow.
+fn refuse<T, H, F>(handler: T, on_header: &mut H, on_chunk: &mut F, wire: Vec<u8>) -> StreamOutcome
+where
+    H: FnMut(Cow<'_, [u8]>),
+    F: FnMut(&[u8]) -> ControlFlow<()>,
+{
+    drop(handler);
+    pre_header_error(Delivery::HeaderFirst, on_header, on_chunk, wire)
 }
 
 /// **Bidirectional streaming dispatch** — both request and response
