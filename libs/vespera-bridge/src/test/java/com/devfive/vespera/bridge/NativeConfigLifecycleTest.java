@@ -2,8 +2,13 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
@@ -13,13 +18,59 @@ class NativeConfigLifecycleTest {
 
     @Test
     void startRuntimeToleratesAnOlderNativeLibrary() {
-        assertTrue(VesperaNativeConfig.startRuntimeIfNeeded(() -> true));
-        assertFalse(VesperaNativeConfig.startRuntimeIfNeeded(() -> false));
-        assertFalse(VesperaNativeConfig.startRuntimeIfNeeded(() -> {
-            throw new UnsatisfiedLinkError("startRuntime0");
-        }));
-        // No native library in unit tests: the real symbol is missing too.
-        assertFalse(VesperaNativeConfig.startRuntimeIfNeeded(VesperaNativeConfig::startRuntime0));
+        // No native library in unit tests: the symbol is missing, as in an older one.
+        assertFalse(VesperaNativeConfig.startRuntimeIfNeeded());
+    }
+
+    @Test
+    void everyKnobIsHandedToItsOwnNativeHook() {
+        Map<String, String> hooks = new TreeMap<>();
+        for (VesperaNativeConfig.Knob knob : NativeConfigReset.knobs()) {
+            assertEquals("vespera." + knob.label, knob.property);
+            // The link error of a missing symbol names the method that was called.
+            String missing = assertThrows(UnsatisfiedLinkError.class,
+                    () -> VesperaNativeConfig.handOver(knob.label, 1)).getMessage();
+            hooks.put(knob.label, missing.replaceAll(".*[.](\\w+[.]\\w+[(]\\w+[)]).*", "$1"));
+        }
+        assertEquals(new TreeMap<>(Map.ofEntries(
+                Map.entry("runtime.workerThreads", "VesperaBridge.configureRuntime0(int)"),
+                Map.entry("runtime.maxBlockingThreads", "VesperaBridge.configureMaxBlockingThreads0(int)"),
+                Map.entry("limits.maxRequestBytes", "VesperaBridge.configureMaxRequestBytes0(long)"),
+                Map.entry("limits.maxStreamingRequestBytes",
+                        "VesperaBridge.configureMaxStreamingRequestBytes0(long)"),
+                Map.entry("limits.maxBufferedResponseBytes",
+                        "VesperaBridge.configureMaxBufferedResponseBytes0(long)"),
+                Map.entry("dispatch.timeoutMillis", "VesperaBridge.configureDispatchTimeout0(long)"),
+                Map.entry("async.maxInFlight", "VesperaBridge.configureAsyncMaxInFlight0(int)"),
+                Map.entry("streaming.maxRequestProducers", "VesperaNativeConfig.configureMaxRequestProducers0(long)"),
+                Map.entry("streaming.inlinePulls", "VesperaNativeConfig.configureStreamingInlinePulls0(int)"),
+                Map.entry("request.defaultJsonContentType",
+                        "VesperaNativeConfig.configureDefaultJsonContentType0(boolean)"),
+                Map.entry("direct.stash.maxEntries", "VesperaNativeConfig.configureDirectStashMaxEntries0(long)"),
+                Map.entry("direct.stash.maxBytes", "VesperaNativeConfig.configureDirectStashMaxBytes0(long)"),
+                Map.entry("direct.stash.ttlMillis", "VesperaNativeConfig.configureDirectStashTtlMillis0(long)"))),
+                hooks);
+    }
+
+    /** What nobody configured costs a start no call into the library (and never fixes a setting). */
+    @Test
+    void onlyConfiguredValuesAreHandedOver() {
+        List<Long> handedOver = new ArrayList<>();
+        VesperaNativeConfig.Knob knob = new VesperaNativeConfig.Knob("test.knob", "vespera.test.handover", -1,
+                value -> handedOver.add(value));
+        try {
+            knob.applyResolved();
+            System.setProperty(knob.property, "-1");
+            knob.applyResolved();
+            System.setProperty(knob.property, "64MiB");
+            knob.applyResolved();
+            assertEquals(List.of(), handedOver);
+            System.setProperty(knob.property, "0");
+            knob.applyResolved();
+            assertEquals(List.of(0L), handedOver);
+        } finally {
+            System.clearProperty(knob.property);
+        }
     }
 
     @Test
@@ -77,10 +128,8 @@ class NativeConfigLifecycleTest {
             assertEquals(1, knob.resolve());
             assertTrue(knob.explicitlyConfigured());
 
-            // The unset value never crosses JNI (it would fix the setting).
-            assertTrue(VesperaNativeConfig.applyDefaultJsonContentType(-1));
             // Missing native hook: reported as not applied, never thrown.
-            assertFalse(knob.apply(0, VesperaNativeConfig::applyDefaultJsonContentType));
+            assertFalse(knob.apply(0, null));
         } finally {
             knob.clearPendingForTest();
             if (previous == null) {

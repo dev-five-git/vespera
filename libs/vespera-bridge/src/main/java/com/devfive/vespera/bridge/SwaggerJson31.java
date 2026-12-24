@@ -28,7 +28,7 @@ import java.util.List;
  * is the mapper used from then on.
  *
  * <p>Failures: when the handles cannot be resolved (no usable {@code Json31}),
- * every call throws the same {@link IllegalStateException} naming the cause.
+ * every call throws an {@link IllegalStateException} naming the cause.
  * A checked exception of the mapper (Jackson 2's {@code IOException} family)
  * is wrapped in an {@link IllegalArgumentException}; unchecked ones (every
  * Jackson 3 failure) and errors propagate as thrown. The merger logs either
@@ -38,12 +38,17 @@ import java.util.List;
  * when the merge changed nothing); {@link #write} returns a {@code String}
  * (springdoc's own component, to compare a clashing one with).
  *
+ * <p>With {@code openApi30} the mapper is that of {@code io.swagger.v3.core.util.Json}, for
+ * a springdoc document of OpenAPI 3.0: swagger keeps the {@code type} of a 3.0 and of a 3.1
+ * schema in different fields, and writes only that of the document's version.
+ *
  * <p>GraalVM: {@link VesperaSpringdocRuntimeHints} registers the three
  * methods for reflection, for each Jackson line on the classpath.
  */
 final class SwaggerJson31 {
 
     static final String JSON31 = "io.swagger.v3.core.util.Json31";
+    static final String JSON30 = "io.swagger.v3.core.util.Json";
     /** The {@code ObjectMapper} types {@code Json31.mapper()} returns: Jackson 2, Jackson 3. */
     static final List<String> MAPPER_TYPES =
             List.of("com.fasterxml.jackson.databind.ObjectMapper", "tools.jackson.databind.ObjectMapper");
@@ -53,7 +58,11 @@ final class SwaggerJson31 {
 
     /** {@code Json31.mapper().readValue(utf8Json, type)}: UTF-8 bytes, Jackson's fastest input (no String). */
     static <T> T read(byte[] utf8Json, Class<T> type) {
-        Handles handles = Handles.get();
+        return read(false, utf8Json, type);
+    }
+
+    static <T> T read(boolean openApi30, byte[] utf8Json, Class<T> type) {
+        Handles handles = Handles.get(openApi30);
         try {
             Object mapper = (Object) handles.mapper.invokeExact();
             return type.cast((Object) handles.read.invokeExact(mapper, utf8Json, (Class<?>) type));
@@ -66,7 +75,11 @@ final class SwaggerJson31 {
 
     /** {@code Json31.mapper().writeValueAsString(value)}. */
     static String write(Object value) {
-        Handles handles = Handles.get();
+        return write(false, value);
+    }
+
+    static String write(boolean openApi30, Object value) {
+        Handles handles = Handles.get(openApi30);
         try {
             Object mapper = (Object) handles.mapper.invokeExact();
             return (String) handles.write.invokeExact(mapper, value);
@@ -80,18 +93,25 @@ final class SwaggerJson31 {
     /** The resolved handles, or the reason they could not be resolved (reported on every use). */
     private record Handles(MethodHandle mapper, MethodHandle read, MethodHandle write, RuntimeException failure) {
 
-        private static final Handles INSTANCE = resolve();
-
-        static Handles get() {
-            if (INSTANCE.failure != null) {
-                throw INSTANCE.failure;
-            }
-            return INSTANCE;
+        private static final class V31 {
+            static final Handles INSTANCE = resolve(JSON31);
         }
 
-        private static Handles resolve() {
+        private static final class V30 {
+            static final Handles INSTANCE = resolve(JSON30);
+        }
+
+        static Handles get(boolean openApi30) {
+            Handles handles = openApi30 ? V30.INSTANCE : V31.INSTANCE;
+            if (handles.failure != null) {
+                throw handles.failure;
+            }
+            return handles;
+        }
+
+        private static Handles resolve(String json) {
             try {
-                Method mapperMethod = Class.forName(JSON31, false, SwaggerJson31.class.getClassLoader())
+                Method mapperMethod = Class.forName(json, false, SwaggerJson31.class.getClassLoader())
                         .getMethod("mapper");
                 Class<?> mapperType = mapperMethod.getReturnType();
                 MethodHandles.Lookup lookup = MethodHandles.publicLookup();
@@ -105,7 +125,8 @@ final class SwaggerJson31 {
                 return new Handles(mapper, read, write, null);
             } catch (ReflectiveOperationException | LinkageError failure) {
                 return new Handles(null, null, null, new IllegalStateException(
-                        "swagger-core's Json31 mapper is not usable: " + failure, failure));
+                        "swagger-core's " + json.substring(json.lastIndexOf('.') + 1)
+                                + " mapper is not usable: " + failure, failure));
             }
         }
     }

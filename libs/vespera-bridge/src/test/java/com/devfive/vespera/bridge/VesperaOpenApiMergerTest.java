@@ -91,6 +91,49 @@ class VesperaOpenApiMergerTest {
         return json.getBytes(StandardCharsets.UTF_8);
     }
 
+    /**
+     * An operation is wherever a Path Item can be. The ids of the paths that are not merged do
+     * not count, neither as clashing nor as taken, and a link follows its operation.
+     */
+    @Test
+    void anOperationIdInUseIsRenamedWhereverTheOperationIs() {
+        String spec = """
+                {"openapi": "3.1.0", "info": {"title": "Rust", "version": "1"},
+                 "paths": {
+                   "/java/hello": {"get": {"operationId": "twin", "responses": {}}},
+                   "/internal/x": {"get": {"operationId": "vespera_hello", "responses": {}}},
+                   "/a": {"get": {"operationId": "hello", "responses": {"200": {"description": "ok",
+                     "links": {"again": {"operationId": "hello"}, "other": {"operationId": "own"}}}}}},
+                   "/b": {"get": {"operationId": "own", "responses": {},
+                     "callbacks": {"done": {"{$url}": {"post": {"operationId": "ping", "responses": {}}}}}}}},
+                 "webhooks": {"mine": {"post": {"operationId": "pinged", "responses": {}}},
+                              "java": {"post": {"operationId": "dropped", "responses": {}}}},
+                 "components": {"pathItems": {"Item": {"get": {"operationId": "shared", "responses": {}}}}}}
+                """;
+        OpenAPI doc = SwaggerJson31.read(bytes("""
+                {"openapi": "3.1.0",
+                 "paths": {"/java/hello": {"get": {"operationId": "hello", "responses": {},
+                   "callbacks": {"c": {"{$url}": {"post": {"operationId": "pinged", "responses": {}}}}}}}},
+                 "webhooks": {"java": {"post": {"operationId": "ping", "responses": {}}}},
+                 "components": {
+                   "pathItems": {"JavaItem": {"get": {"operationId": "shared", "responses": {}}}},
+                   "callbacks": {"JavaCallback": {"{$url}": {"post": {"operationId": "own", "responses": {}}}}}}}
+                """), OpenAPI.class);
+        merger(app -> bytes(spec), List.of("_default")).customise(doc);
+
+        Operation a = doc.getPaths().get("/a").getGet();
+        assertEquals("vespera_hello", a.getOperationId());
+        assertEquals("vespera_hello", a.getResponses().get("200").getLinks().get("again").getOperationId());
+        assertEquals("vespera_own", a.getResponses().get("200").getLinks().get("other").getOperationId());
+        Operation b = doc.getPaths().get("/b").getGet();
+        assertEquals("vespera_own", b.getOperationId());
+        assertEquals("vespera_ping", b.getCallbacks().get("done").get("{$url}").getPost().getOperationId());
+        assertEquals("vespera_pinged", doc.getWebhooks().get("mine").getPost().getOperationId());
+        assertEquals("vespera_shared", doc.getComponents().getPathItems().get("Item").getGet().getOperationId());
+        assertEquals("hello", doc.getPaths().get("/java/hello").getGet().getOperationId());
+        assertEquals("ping", doc.getWebhooks().get("java").getPost().getOperationId());
+    }
+
     @Test
     void mergesPathsComponentsAndTagsRenamingClashingComponents() {
         OpenAPI doc = springdocDocument();

@@ -54,7 +54,7 @@ final class StaleSidecarNote {
         if (!keyed(sidecar)) {
             return false;
         }
-        Path note = dir.resolve(filename + SUFFIX);
+        Path note = dir.resolve(filename.concat(SUFFIX));
         try {
             if (!Files.isRegularFile(note, LinkOption.NOFOLLOW_LINKS) || Files.size(note) > MAX_BYTES) {
                 return false;

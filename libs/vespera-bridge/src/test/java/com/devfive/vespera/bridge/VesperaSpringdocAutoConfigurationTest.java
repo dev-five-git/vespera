@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -42,6 +44,9 @@ class VesperaSpringdocAutoConfigurationTest {
             + "\"paths\":{\"/stats\":{\"get\":{\"operationId\":\"adminStats\","
             + "\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}";
 
+    static final String OWN_SERVERS_SPEC = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Own\",\"version\":\"1\"},"
+            + "\"servers\":[{\"url\":\"https://api.example.com\"}],\"paths\":{}}";
+
     /** The spec path the fake source was asked for, per app, via the springdoc properties mapping. */
     static final List<String> REQUESTED_SPEC_PATHS = new CopyOnWriteArrayList<>();
 
@@ -53,7 +58,11 @@ class VesperaSpringdocAutoConfigurationTest {
             VesperaSpringdocProperties springdoc = props.getSpringdoc();
             return app -> {
                 REQUESTED_SPEC_PATHS.add(springdoc.specPathFor(app));
-                return ("admin".equals(app) ? ADMIN_SPEC : DEFAULT_SPEC).getBytes(StandardCharsets.UTF_8);
+                return (switch (app) {
+                    case "admin" -> ADMIN_SPEC;
+                    case "own" -> OWN_SERVERS_SPEC;
+                    default -> DEFAULT_SPEC;
+                }).getBytes(StandardCharsets.UTF_8);
             };
         }
 
@@ -110,6 +119,28 @@ class VesperaSpringdocAutoConfigurationTest {
             assertEquals(DEFAULT_SPEC, rust.body());
             assertEquals(ADMIN_SPEC, get(ctx, "/v3/api-docs/vespera/admin").body());
             assertEquals(404, get(ctx, "/v3/api-docs/vespera/other").statusCode());
+        }
+    }
+
+    /**
+     * A document without {@code servers} speaks of the root of its host: below a context path "Try it
+     * out" left the application. One that names its servers is served as it is there, too.
+     */
+    @ParameterizedTest
+    @CsvSource({
+            "/api, , /api",
+            ", /mvc, /mvc",
+            "/api, /mvc, /api/mvc",
+    })
+    void theRustDocumentNamesThePathTheApplicationIsReachedUnder(String context, String servlet, String path)
+            throws Exception {
+        try (ConfigurableApplicationContext ctx = start("--vespera.bridge.springdoc.apps=_default,own",
+                "--server.servlet.context-path=" + (context == null ? "" : context),
+                "--spring.mvc.servlet.path=" + (servlet == null ? "/" : servlet))) {
+            HttpResponse<String> rust = get(ctx, path + "/v3/api-docs/vespera/_default");
+            assertEquals(200, rust.statusCode());
+            assertEquals(DEFAULT_SPEC.replaceFirst("}$", ",\"servers\":[{\"url\":\"" + path + "\"}]}"), rust.body());
+            assertEquals(OWN_SERVERS_SPEC, get(ctx, path + "/v3/api-docs/vespera/own").body());
         }
     }
 
