@@ -486,14 +486,15 @@ where
     let hf = Delivery::HeaderFirst;
     // The tail hands the header over by value; this public variant lends it.
     let mut on_header = lend_header(on_header);
-    let (status, headers, metadata, body) = {
-        // Owned wire path (zero-copy URI + header values, Content-Type
-        // defaulting for a non-empty body).
-        let mut routed = route_owned_request(input);
-        match response_in_time(&mut deadline, &mut routed).await {
-            Ok(response) => response,
-            Err(wire) => return refuse(routed, &mut on_header, &mut on_chunk, wire),
-        }
+    // Owned wire path (zero-copy URI + header values, Content-Type defaulting
+    // for a non-empty body). The future of the handler is gone with this
+    // statement: one that ran out of time, and what it holds, is let go before
+    // its `504` is handed to a client that may be slow.
+    let answered = response_in_time(&mut deadline, &mut route_owned_request(input)).await;
+    let refuse = |wire| pre_header_error(hf, &mut on_header, &mut on_chunk, wire);
+    let (status, headers, metadata, body) = match answered.map_err(refuse) {
+        Ok(response) => response,
+        Err(outcome) => return outcome,
     };
     reported(
         emit_header_then_stream_body(
@@ -508,18 +509,6 @@ where
         )
         .await,
     )
-}
-
-/// The [`pre_header_error`] of a header-first dispatch, once `handler` is gone: a
-/// handler that ran out of time, and what it holds, is let go before its `504` is
-/// handed to a client that may be slow.
-fn refuse<T, H, F>(handler: T, on_header: &mut H, on_chunk: &mut F, wire: Vec<u8>) -> StreamOutcome
-where
-    H: FnMut(Cow<'_, [u8]>),
-    F: FnMut(&[u8]) -> ControlFlow<()>,
-{
-    drop(handler);
-    pre_header_error(Delivery::HeaderFirst, on_header, on_chunk, wire)
 }
 
 /// **Bidirectional streaming dispatch** — both request and response
