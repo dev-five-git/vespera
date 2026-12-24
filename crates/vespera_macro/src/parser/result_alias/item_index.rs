@@ -21,13 +21,17 @@ use std::{
     rc::Rc,
 };
 
-use crate::{collector::test_scope::attrs_test_only, parser::ident_text};
+use crate::{
+    collector::test_scope::attrs_test_only, parser::ident_text,
+    schema_macro::module_scope::generated_name,
+};
 
 /// The names one item list declares (test-only items excluded, as every
 /// question skips them).
 #[derive(Default)]
 pub(super) struct SliceNames {
-    /// Non-test `struct` / `enum` / `union` names.
+    /// Non-test `struct` / `enum` / `union` names, and the DTOs `schema_type!`
+    /// items write.
     pub(super) nominal: HashSet<String>,
     /// Non-test `mod` names (inline and file modules).
     pub(super) mods: HashSet<String>,
@@ -45,6 +49,10 @@ impl SliceNames {
                 syn::Item::Union(item) => (&mut names.nominal, &item.ident, &item.attrs),
                 syn::Item::Mod(item) => (&mut names.mods, &item.ident, &item.attrs),
                 syn::Item::Type(item) => (&mut names.aliases, &item.ident, &item.attrs),
+                syn::Item::Macro(written) if !attrs_test_only(&written.attrs) => {
+                    names.nominal.extend(generated_name(item));
+                    continue;
+                }
                 _ => continue,
             };
             if !attrs_test_only(attrs) {

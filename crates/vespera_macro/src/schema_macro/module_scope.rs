@@ -457,6 +457,11 @@ pub fn alias(module: &[String], name: &str) -> Option<Alias> {
     scope.names().aliases.get(name).cloned()
 }
 
+/// The name of the DTO the `schema_type!` item `item` writes into its module.
+pub fn generated_name(item: &syn::Item) -> Option<String> {
+    module_items::generated_dto(item).map(|(dto, _)| dto)
+}
+
 /// What a name written inside a module refers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
