@@ -2,7 +2,7 @@
 //! name, and where each name stands.
 
 use std::cell::OnceCell;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use proc_macro2::LineColumn;
 
@@ -98,15 +98,7 @@ fn outlined<'a>(text: &'a str, found: &Items, lines: &mut Lines<'a>) -> Option<V
                 text: text.get(item.start..item.end)?,
                 parsed: OnceCell::new(),
             }),
-            (Item::Mod, Some(body)) => {
-                let (opened, closed) = (body.start - 1, body.end);
-                let found = Items::of(text, body)?;
-                inner = found.inner.clone();
-                let from = lines.position(opened).0;
-                let items = outlined(text, &found, lines)?;
-                let lines = from..=lines.position(closed).0;
-                OutlinedItem::Module(name, Some(Within { lines, items }))
-            }
+            (Item::Mod, Some(body)) => inline_module(text, name, body, &mut inner, lines)?,
             (Item::Mod, None) => OutlinedItem::Module(name, None),
             (Item::Use, _) => OutlinedItem::Use(text.get(item.name.end..item.end - 1)?),
             (Item::ExternCrate, _) => {
@@ -134,6 +126,24 @@ fn outlined<'a>(text: &'a str, found: &Items, lines: &mut Lines<'a>) -> Option<V
         });
     }
     Some(items)
+}
+
+/// The module `name` with the items its `body` holds; its own inner attributes stand at
+/// `inner`.
+fn inline_module<'a>(
+    text: &'a str,
+    name: &'a str,
+    body: Range<usize>,
+    inner: &mut Range<usize>,
+    lines: &mut Lines<'a>,
+) -> Option<OutlinedItem<'a>> {
+    let (opened, closed) = (body.start - 1, body.end);
+    let found = Items::of(text, body)?;
+    inner.clone_from(&found.inner);
+    let from = lines.position(opened).0;
+    let items = outlined(text, &found, lines)?;
+    let lines = from..=lines.position(closed).0;
+    Some(OutlinedItem::Module(name, Some(Within { lines, items })))
 }
 
 /// Whether another item is written in `item`: in its body, or in a block of its head. Not

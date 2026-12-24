@@ -28,25 +28,23 @@ pub fn leaves<'a>(
     let tokens = Lexer::new(text, range).trees()?;
     let above = path.len();
     for tree in tokens.split(|token| token.kind == Kind::Punct(b',')) {
-        let Some(last) = tree.last() else {
+        let Some((last, before)) = tree.split_last() else {
             // Nothing follows a last `,`.
             continue;
         };
         if tree[0].kind == Kind::Punct(b':') {
             path.push("");
         }
-        for word in tree.iter().filter(|token| token.kind == Kind::Word) {
+        for word in before.iter().filter(|token| token.kind == Kind::Word) {
             path.push(text.get(word.start..word.end)?);
         }
-        match last.kind {
-            Kind::Group(_) => leaves(text, last.inside(), path, found)?,
-            Kind::Word => match path.as_slice() {
-                // `as` is a keyword: between two words it renames.
-                [above @ .., name, "as", alias] => found(above, Leaf::Rename { name, alias }),
-                [above @ .., name] => found(above, Leaf::Name(name)),
-                [] => {}
-            },
-            _ => found(path, Leaf::Glob),
+        let end = text.get(last.start..last.end)?;
+        match (last.kind, path.as_slice()) {
+            (Kind::Group(_), _) => leaves(text, last.inside(), path, found)?,
+            // `as` is a keyword: between two words it renames.
+            (Kind::Word, [base @ .., name, "as"]) => found(base, Leaf::Rename { name, alias: end }),
+            (Kind::Word, above) => found(above, Leaf::Name(end)),
+            (_, above) => found(above, Leaf::Glob),
         }
         path.truncate(above);
     }
