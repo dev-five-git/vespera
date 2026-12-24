@@ -176,7 +176,7 @@ fn the_key_covers_what_a_renamed_import_means() {
         shared_ident_key(&all, Some((&[four.as_path()], &stored)))
     };
     let json = key("use axum::Json as Body;");
-    assert!(!json.is_empty());
+    assert_ne!(json, Vec::<String>::new());
     assert_ne!(json, key("use axum::Form as Body;"));
     for unread in [
         "use axum::Json;",

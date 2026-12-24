@@ -838,6 +838,6 @@ mod tests {
         let merged = take_materialized();
         assert_eq!(merged.keys().collect::<Vec<_>>(), ["Tree_i32", "Tree_u8"]);
         assert_eq!(merged["Tree_i32"].schema_type, Some(SchemaType::Object));
-        assert!(std::ptr::eq(place, &merged["Tree_i32"]));
+        assert_eq!(place, std::ptr::from_ref(&merged["Tree_i32"]));
     }
 }
