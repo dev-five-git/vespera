@@ -9,9 +9,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::routing::get;
+use futures_util::StreamExt;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Subscriber};
@@ -19,11 +21,11 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use vespera_inprocess::{
-    DirectWriteResult, RequestChunk, ResumableDirectWrite, Router, StreamOutcome,
-    dispatch_bidirectional_streaming, dispatch_from_bytes, dispatch_from_bytes_async,
-    dispatch_into, dispatch_into_async_borrowed_resumable, dispatch_streaming_async,
-    dispatch_streaming_with_header_async, error_wire, register_app, register_app_named,
-    set_max_request_bytes,
+    DirectWriteResult, PendingDirectResponse, RequestChunk, ResumableDirectWrite, Router,
+    StreamOutcome, dispatch_bidirectional_streaming, dispatch_from_bytes,
+    dispatch_from_bytes_async, dispatch_into, dispatch_into_async_borrowed_resumable,
+    dispatch_streaming_async, dispatch_streaming_with_header_async, error_wire, register_app,
+    register_app_named, set_max_request_bytes,
 };
 
 const CAP: usize = 4096;
@@ -150,6 +152,14 @@ async fn broken_later() -> axum::body::Body {
     ]))
 }
 
+/// One body chunk, then a body that panics.
+async fn panics_later() -> axum::body::Body {
+    axum::body::Body::from_stream(futures_util::stream::iter(0..2).map(|frame| {
+        assert_eq!(frame, 0, "body boom");
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"partial"))
+    }))
+}
+
 /// An endless-looking `text/event-stream` body (one event is enough here).
 async fn events() -> axum::response::Response {
     axum::response::Response::builder()
@@ -165,6 +175,7 @@ fn app() -> Router {
         .route("/broken-later", get(broken_later))
         .route("/events", get(events))
         .route("/panic", get(panics))
+        .route("/panics-later", get(panics_later))
         .route("/users/{id}/tokens/{token}", get(|| async { "user" }))
 }
 
@@ -788,6 +799,100 @@ fn a_twice_overflowed_response_streams_inside_its_dispatch_span() {
             Some("vespera.dispatch")
         )]
     );
+}
+
+/// What is left of a response that did not fit its buffer: `GET path` with
+/// room for nothing but the start of its header.
+fn overflow(rt: &tokio::runtime::Runtime, path: &str) -> PendingDirectResponse {
+    let first = rt.block_on(dispatch_into_async_borrowed_resumable(
+        &get_wire(path),
+        &mut [0; 8],
+    ));
+    let ResumableDirectWrite::Overflow(pending) = first else {
+        panic!("the response does not fit an 8-byte buffer");
+    };
+    pending
+}
+
+/// The body error of a response that is written into a larger buffer is the
+/// answer of the dispatch that produced it.
+#[test]
+fn a_body_error_of_a_continued_write_is_recorded_on_its_dispatch_span() {
+    let _guard = setup();
+    let capture = Capture::default();
+    let mut out = [0; 8192];
+    let written = capture.run(|| {
+        let rt = runtime();
+        rt.block_on(overflow(&rt, "/broken-later").write_into(&mut out))
+    });
+    assert!(matches!(written, ResumableDirectWrite::Complete(_)));
+    assert_eq!(status_of(&out), 500);
+    assert_eq!(field(&capture.dispatch_span(), "status"), "500");
+    assert_eq!(
+        capture.events(),
+        [(
+            Level::ERROR,
+            "vespera dispatch: internal error".to_owned(),
+            Some("vespera.dispatch")
+        )]
+    );
+}
+
+/// A body that panics while the rest of its response is written into a larger
+/// buffer or streamed: reported like a panic of the dispatch itself, though
+/// that has returned.
+#[rstest::rstest]
+#[case::written(|rt: &tokio::runtime::Runtime, pending: PendingDirectResponse| {
+    let _ = rt.block_on(pending.write_into(&mut [0; 8192]));
+})]
+#[case::streamed(|rt: &tokio::runtime::Runtime, pending: PendingDirectResponse| {
+    let _ = rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Continue(())));
+})]
+fn a_body_that_panics_after_an_overflow_marks_its_dispatch_span(
+    #[case] go_on: fn(&tokio::runtime::Runtime, PendingDirectResponse),
+) {
+    let _guard = setup();
+    let capture = Capture::default();
+    let caught = capture.run(|| {
+        let rt = runtime();
+        let pending = overflow(&rt, "/panics-later");
+        std::panic::catch_unwind(AssertUnwindSafe(|| go_on(&rt, pending)))
+    });
+    assert!(caught.is_err(), "the panic propagates to the host");
+    let span = capture.dispatch_span();
+    assert_eq!(field(&span, "panicked"), "true");
+    assert_eq!(field(&span, "status"), "500");
+    assert_eq!(
+        capture.events(),
+        [(
+            Level::ERROR,
+            "vespera dispatch panicked".to_owned(),
+            Some("vespera.dispatch")
+        )]
+    );
+}
+
+/// A response that did not fit goes on in the span of its dispatch or in none:
+/// under a filter that leaves the dispatch span out, the host's own span around
+/// it is not written to.
+#[test]
+fn an_overflow_under_a_disabled_span_never_writes_to_the_host_span() {
+    let _guard = setup();
+    let capture = Capture::default();
+    let subscriber =
+        tracing_subscriber::registry().with(capture.clone().with_filter(LevelFilter::WARN));
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        let host = tracing::warn_span!("host", status = tracing::field::Empty);
+        let _entered = host.enter();
+        let rt = runtime();
+        let pending = overflow(&rt, "/events");
+        rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Break(())))
+    });
+    assert_eq!(outcome, StreamOutcome::SinkStopped);
+    let state = capture.0.lock().unwrap();
+    assert_eq!(state.spans.len(), 1, "{:?}", state.spans);
+    assert!(!state.spans[0].fields.contains_key("status"));
 }
 
 /// Smoke test only: with no subscriber a dispatch still succeeds.  Which

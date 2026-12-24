@@ -11,13 +11,14 @@ use std::fmt::Display;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::envelope::ResponseMetadata;
+use crate::internal::response_envelope;
 
 use super::bench_serde::{
     WireHeaders, WireResponseHeader, hoist_validation_errors_value, write_validation_errors,
 };
 use super::{
-    WIRE_VERSION, bench_parse_hand_repr, bench_parse_serde_repr, build_wire_header_bytes, hoist,
-    write_wire_header_into_slice,
+    WIRE_VERSION, bench_parse_hand_repr, bench_parse_serde_repr, build_wire_header_bytes,
+    envelope_text, hoist, write_wire_header_into_slice,
 };
 
 /// Deterministic pseudo-random numbers (splitmix64).
@@ -552,6 +553,41 @@ fn validation_body(rng: &mut Rng) -> Vec<u8> {
         });
     });
     json.out
+}
+
+/// The text of a response is what `serde_json` writes for its envelope: of a
+/// JSON body, of any other text behind it, of one that is not UTF-8.
+#[test]
+fn response_texts_serialize_like_serde() {
+    let (mut texts, mut others) = (0, 0);
+    for_each_case(1_500, |case, rng| {
+        let headers = response_headers(rng);
+        let status = 100 + u16::try_from(rng.below(900)).expect("a status");
+        let mut json = Json {
+            compact: rng.one_in(2),
+            rng,
+            out: Vec::new(),
+        };
+        json.value(3);
+        let mut body = json.out;
+        for _ in 0..rng.below(4) {
+            body.extend_from_slice(text(rng).as_bytes());
+        }
+        damage(rng, &mut body);
+        if std::str::from_utf8(&body).is_ok() {
+            texts += 1;
+        } else {
+            others += 1;
+        }
+
+        let written = envelope_text(status, &headers, &body);
+        let typed = response_envelope((status, headers, body.into())).expect("memory");
+        let expected = serde_json::to_string(&typed).expect("serializes");
+        assert_eq!(written, Some(expected), "case {case}");
+    });
+    if !cfg!(miri) {
+        assert!(texts > 1_000 && others > 100, "{texts} / {others}");
+    }
 }
 
 /// The one-pass hoist writes what a `Value` walk plus `serde_json` writes.

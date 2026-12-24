@@ -33,8 +33,9 @@
 //!   sink that stopped accepting the body (the client disconnected) records
 //!   `status = 499` with a DEBUG event only ([`stream_outcome`]).  Both are
 //!   emitted inside the span, before it closes.
-//! * An ERROR event when a panic unwinds out of the dispatch future, which
-//!   also sets `panicked = true` and `status = 500` on the span.  The event
+//! * An ERROR event when a panic unwinds out of the dispatch future, or out
+//!   of the rest of a response that did not fit its buffer, which also sets
+//!   `panicked = true` and `status = 500` on the span.  The event
 //!   is parented to the span; when the span is disabled (no interested
 //!   subscriber, e.g. a warn-level filter) it is emitted without a parent.
 //!
@@ -136,11 +137,12 @@ pub fn with_dispatch_span<R>(f: impl FnOnce(Option<&Span>) -> R) -> R {
     let span = DISPATCH_SPAN.with(Cell::get);
     // SAFETY: the pointer is non-null only between a `DispatchSpanScope`'s
     // `enter` and its drop, which bracket one `poll` call on this thread's
-    // stack.  The span it points to is owned by the `instrument` (or
-    // `in_span`) future being polled, which is pinned for that whole poll,
-    // so the span neither moves nor drops while the pointer is published;
-    // the scope restores the previous value before the poll returns, even
-    // when it unwinds.  `f` runs synchronously inside that poll.
+    // stack.  The span it points to is owned by the `instrument` future being
+    // polled, which is pinned for that whole poll, or borrowed by the
+    // `Reentered` that holds the scope, so the span neither moves nor drops
+    // while the pointer is published; the scope restores the previous value
+    // before the poll returns, even when it unwinds.  `f` runs synchronously
+    // inside that poll.
     f(unsafe { span.as_ref() })
 }
 
@@ -386,27 +388,47 @@ pub fn stream_outcome(outcome: crate::StreamOutcome) {
     }
 }
 
-/// Run a streaming `tail` inside `span`, the dispatch span of the call that
-/// produced its response, and report its outcome there ([`stream_outcome`]).
-/// A resumable overflow streams its body after that span has closed.  Pinned
-/// by the caller, `tail` is stored once (see `bounded::Deadline::run`).
-pub async fn in_span(
-    span: &Span,
-    mut tail: Pin<&mut impl Future<Output = crate::StreamOutcome>>,
-) -> crate::StreamOutcome {
-    // `Span::none()` (a materialised response) or a span no subscriber
-    // records: nothing to enter or publish.
-    let recording = !span.is_disabled();
-    std::future::poll_fn(|cx| {
-        let _entered = span.enter();
-        let _current = recording.then(|| DispatchSpanScope::enter(span));
-        let Poll::Ready(outcome) = tail.as_mut().poll(cx) else {
-            return Poll::Pending;
-        };
-        stream_outcome(outcome);
-        Poll::Ready(outcome)
+/// The span of the dispatch being polled on this thread, for what goes on after
+/// it ([`reenter`]).  Never a span of the host's: `Span::none()` outside a
+/// dispatch, or when no subscriber records it.
+pub fn dispatch_span() -> Span {
+    with_dispatch_span(|span| span.cloned().unwrap_or_else(Span::none))
+}
+
+/// The dispatch span of a call that has returned, entered again and published
+/// ([`with_dispatch_span`]) until this drops.
+pub struct Reentered<'a> {
+    _current: Option<DispatchSpanScope>,
+    _entered: tracing::span::Entered<'a>,
+}
+
+/// Work on a response that did not fit its buffer goes on after the call that
+/// produced it, but belongs to that call's `span`.
+pub fn reenter(span: &Span) -> Reentered<'_> {
+    Reentered {
+        // `Span::none()`: nothing to publish.
+        _current: (!span.is_disabled()).then(|| DispatchSpanScope::enter(span)),
+        _entered: span.enter(),
+    }
+}
+
+/// Run `rest` inside `span` ([`reenter`]) and `report` its answer there; a
+/// panic is reported as in [`instrument`].  Pinned by the caller, `rest` is
+/// stored once (see `bounded::Deadline::run`).
+pub fn in_span<'a, T>(
+    span: &'a Span,
+    mut rest: Pin<&'a mut impl Future<Output = T>>,
+    report: impl Fn(&T),
+) -> impl Future<Output = T> {
+    std::future::poll_fn(move |cx| {
+        let _span = reenter(span);
+        let recording = (!span.is_disabled()).then_some(span);
+        let polled = PanicGuard(recording).poll(rest.as_mut(), cx);
+        if let Poll::Ready(answer) = &polled {
+            report(answer);
+        }
+        polled
     })
-    .await
 }
 
 #[cfg(test)]
@@ -476,8 +498,12 @@ mod tests {
             tokio::task::yield_now().await;
             crate::StreamOutcome::Complete
         });
-        let outcome = runtime.block_on(in_span(&Span::none(), tail));
+        let reported = Cell::new(None);
+        let outcome = runtime.block_on(in_span(&Span::none(), tail, |outcome| {
+            assert_eq!(reported.replace(Some(*outcome)), None, "reported once");
+        }));
         assert_eq!(outcome, crate::StreamOutcome::Complete);
+        assert_eq!(reported.get(), Some(outcome));
     }
 
     #[test]
