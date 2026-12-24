@@ -34,16 +34,7 @@ fn test_generate_router_code_empty() {
     );
     let code = result.to_string();
 
-    // Should generate empty router
-    // quote! generates "vespera :: axum :: Router :: new ()" format
-    assert!(
-        code.contains("Router") && code.contains("new"),
-        "Code should contain Router::new(), got: {code}"
-    );
-    assert!(
-        !code.contains("route"),
-        "Code should not contain route, got: {code}"
-    );
+    assert_eq!(code, "vespera :: __router :: routes () . into_router ()");
 
     drop(temp_dir);
 }
@@ -195,17 +186,16 @@ fn test_generate_router_code_single_route(
     );
     let code = result.to_string();
 
-    // Check router initialization (quote! generates "vespera :: axum :: Router :: new ()")
     assert!(
-        code.contains("Router") && code.contains("new"),
-        "Code should contain Router::new(), got: {code}"
+        code.starts_with("vespera :: __router :: routes ()"),
+        "{code}"
     );
 
     // Check route method
-    // The routing function itself: a bare `contains(method)` also matched
+    // The mounting call itself: a bare `contains(method)` also matched
     // the handler names (`get_users`).
     assert!(
-        code.contains(&format!("routing :: {expected_method} (")),
+        code.contains(&format!(". {expected_method} (")),
         "Code should contain method: {expected_method}, got: {code}"
     );
 
@@ -279,26 +269,20 @@ pub fn update_user() -> String {
     );
     let code = result.to_string();
 
-    // Check router initialization (quote! generates "vespera :: axum :: Router :: new ()")
-    assert!(code.contains("Router") && code.contains("new"));
+    assert!(
+        code.starts_with("vespera :: __router :: routes ()"),
+        "{code}"
+    );
 
     // Check all routes are present
     assert!(code.contains("get_users"));
     assert!(code.contains("create_user"));
     assert!(code.contains("update_user"));
 
-    // Check methods
-    assert!(code.contains("routing :: get ("));
-    assert!(code.contains("routing :: post ("));
-    assert!(code.contains("routing :: put ("));
-
-    // Count route calls (quote! generates ". route (" with spaces)
-    // Count occurrences of ". route (" pattern
-    let route_count = code.matches(". route (").count();
-    assert_eq!(
-        route_count, 3,
-        "Should have 3 route calls, got: {route_count}, code: {code}"
-    );
+    // One mounting call per route.
+    for mount in [". get (", ". post (", ". put ("] {
+        assert_eq!(code.matches(mount).count(), 1, "{mount}: {code}");
+    }
 
     drop(temp_dir);
 }
@@ -338,23 +322,19 @@ pub fn create_users() -> String {
     );
     let code = result.to_string();
 
-    // Check router initialization (quote! generates "vespera :: axum :: Router :: new ()")
-    assert!(code.contains("Router") && code.contains("new"));
+    assert!(
+        code.starts_with("vespera :: __router :: routes ()"),
+        "{code}"
+    );
 
     // Check both routes are present
     assert!(code.contains("get_users"));
     assert!(code.contains("create_users"));
 
-    // Check methods
-    assert!(code.contains("routing :: get ("));
-    assert!(code.contains("routing :: post ("));
-
-    // Should have 2 routes (quote! generates ". route (" with spaces)
-    let route_count = code.matches(". route (").count();
-    assert_eq!(
-        route_count, 2,
-        "Should have 2 routes, got: {route_count}, code: {code}"
-    );
+    // One mounting call per route.
+    for mount in [". get (", ". post ("] {
+        assert_eq!(code.matches(mount).count(), 1, "{mount}: {code}");
+    }
 
     drop(temp_dir);
 }
@@ -389,8 +369,10 @@ pub fn index() -> String {
     );
     let code = result.to_string();
 
-    // Check router initialization (quote! generates "vespera :: axum :: Router :: new ()")
-    assert!(code.contains("Router") && code.contains("new"));
+    assert!(
+        code.starts_with("vespera :: __router :: routes ()"),
+        "{code}"
+    );
 
     // Check route is present
     assert!(code.contains("index"));
@@ -431,8 +413,10 @@ pub fn get_users() -> String {
     );
     let code = result.to_string();
 
-    // Check router initialization (quote! generates "vespera :: axum :: Router :: new ()")
-    assert!(code.contains("Router") && code.contains("new"));
+    assert!(
+        code.starts_with("vespera :: __router :: routes ()"),
+        "{code}"
+    );
 
     // Check route is present
     assert!(code.contains("get_users"));
@@ -554,14 +538,14 @@ fn test_generate_router_code_unknown_http_method() {
         "Diagnostic should mention invalid method, got: {code}"
     );
 
-    // Router should still be generated but without any invalid route calls.
+    // The router is still generated, without a call for the invalid route.
     assert!(
-        code.contains("Router") && code.contains("new"),
-        "Code should contain Router::new(), got: {code}"
+        code.contains("let __vespera_router = vespera :: __router :: routes () ;"),
+        "{code}"
     );
     assert!(
-        !code.contains(". route ("),
-        "Route with unknown HTTP method should be skipped, got: {code}"
+        code.ends_with("__vespera_router . into_router () }"),
+        "{code}"
     );
 }
 

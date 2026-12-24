@@ -118,6 +118,11 @@ pub mod docs {
 #[doc(hidden)]
 pub mod __docs;
 
+/// Runtime of the generated router: one call per route. Not public API: only
+/// `vespera!` output names it.
+#[doc(hidden)]
+pub mod __router;
+
 // Re-export OpenApi directly for convenience (used by merge feature)
 pub use vespera_core::openapi::OpenApi;
 

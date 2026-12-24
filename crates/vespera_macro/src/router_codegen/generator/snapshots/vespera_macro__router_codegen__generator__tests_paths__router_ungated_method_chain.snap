@@ -3,6 +3,5 @@ source: crates/vespera_macro/src/router_codegen/generator/tests_paths.rs
 expression: pretty(&metadata)
 ---
 fn create_app() {
-    vespera::axum::Router::new()
-        .route("/x", vespera::axum::routing::get(crate::routes::users::list))
+    vespera::__router::routes().get("/x", crate::routes::users::list).into_router()
 }

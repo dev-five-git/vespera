@@ -66,6 +66,14 @@ fn pretty(metadata: &CollectedMetadata) -> String {
 #[case::trailing_space("users ", None)]
 #[case::leading_space(" users", None)]
 #[case::keyword_with_space("type ", None)]
+#[case::crate_root("crate", None)]
+#[case::self_type("r#Self", None)]
+#[case::empty("", None)]
+#[case::underscore("_", None)]
+#[case::leading_underscore("_users", Some("_users"))]
+#[case::non_ascii("größe", Some("größe"))]
+#[case::non_ascii_trailing_space("größe ", None)]
+#[case::non_ascii_punctuation("größe-x", None)]
 fn segment_idents(#[case] name: &str, #[case] expected: Option<&str>) {
     let ident = segment_ident(name).map(|ident| ident.to_string());
     assert_eq!(ident.as_deref(), expected);
@@ -205,8 +213,8 @@ fn unaddressable_handlers_are_compile_errors(
     metadata.routes.push(documented);
     metadata.cfg_routes.extend(gated);
     let body = generate_router_code(&metadata, None, None, None, None, &[], &[]);
-    // The error must survive parsing: spliced into the `.route(..)` chain it
-    // would be a syntax error that hides the message.
+    // The error must survive parsing: spliced into the chain of mounting calls
+    // it would be a syntax error that hides the message.
     syn::parse2::<syn::File>(quote!(fn create_app() { #body })).expect("valid fn");
     let code = body.to_string();
     assert!(code.contains("compile_error"), "{code}");

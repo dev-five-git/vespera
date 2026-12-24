@@ -4,26 +4,26 @@ expression: pretty(&metadata)
 ---
 fn create_app() {
     {
-        let __vespera_router = vespera::axum::Router::new()
-            .route(
+        let __vespera_router = vespera::__router::routes()
+            .get(
                 "/x",
-                vespera::axum::routing::get({
+                {
                     #[allow(deprecated)]
                     let __vespera_handler = crate::routes::legacy::old;
                     __vespera_handler
-                }),
+                },
             )
-            .route("/y", vespera::axum::routing::post(crate::routes::legacy::current));
+            .post("/y", crate::routes::legacy::current);
         #[cfg(all(test))]
         let __vespera_router = __vespera_router
-            .route(
+            .get(
                 "/gated",
-                vespera::axum::routing::get({
+                {
                     #[allow(deprecated)]
                     let __vespera_handler = crate::routes::gated::old;
                     __vespera_handler
-                }),
+                },
             );
-        __vespera_router
+        __vespera_router.into_router()
     }
 }
