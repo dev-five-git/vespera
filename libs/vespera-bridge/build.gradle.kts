@@ -84,6 +84,9 @@ val springBootVersion = "4.2.1"
 val springFrameworkVersion = "7.1.1"
 val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
+// The first release of the 3.5 line and its Framework, for `testBoot3Oldest`.
+val oldestSpringBoot3Version = "3.5.0"
+val oldestSpringFramework3Version = "6.2.7"
 val micrometerVersion = "1.18.1"
 // Optional springdoc-openapi integration (VesperaSpringdocAutoConfiguration):
 // springdoc 3.x targets Boot 4, 2.x Boot 3.5 — the APIs the bridge uses exist in both.
@@ -210,6 +213,30 @@ val testBoot3 = tasks.register<Test>("testBoot3") {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["main"].output + sourceSets["test"].output + testBoot3Runtime
     shouldRunAfter(tasks.named("test"))
+}
+
+// The same once more on the first release of that line. A method that only a later
+// patch of Spring, Reactor or reactor-netty has is there in `testBoot3` and missing
+// for a user who stayed on it (Boot 3.5.0 to 3.5.6 bring reactor-core < 3.7.12). Not
+// a part of `test`: one CI job runs it.
+val testBoot3OldestRuntime: Configuration = configurations.create("testBoot3OldestRuntime") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    extendsFrom(testBoot3Runtime)
+    resolutionStrategy.eachDependency {
+        when (requested.group) {
+            "org.springframework.boot" -> useVersion(oldestSpringBoot3Version)
+            "org.springframework" -> useVersion(oldestSpringFramework3Version)
+        }
+    }
+}
+
+tasks.register<Test>("testBoot3Oldest") {
+    description = "Runs the unit suite against a Spring Boot $oldestSpringBoot3Version runtime."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    useJUnitPlatform()
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["main"].output + sourceSets["test"].output + testBoot3OldestRuntime
 }
 
 // Run it whenever the unit suite runs (CI invokes `./gradlew test`), so a
