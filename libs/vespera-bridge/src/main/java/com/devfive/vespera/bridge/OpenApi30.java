@@ -197,9 +197,9 @@ final class OpenApi30 {
                     elements.add(element);
                 }
             }
-            if (!closed) {
+            if (!closed || elements.isEmpty()) { // an empty tuple has no element to describe
                 Object rest = schema.get("items");
-                elements.add(rest == null ? Boolean.TRUE : rest);
+                elements.add(rest == null || closed ? Boolean.TRUE : rest);
             }
             schema.put("items", elements.size() == 1 ? elements.get(0) : object("anyOf", elements));
         }

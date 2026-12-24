@@ -99,6 +99,8 @@ class VesperaSpringdocOpenApi30Test {
             "{\"type\": \"array\"}                                | {\"type\": \"array\", \"items\": true}",
             "{\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}, {\"type\": \"string\"}], \"items\": false} | {\"type\": \"array\", \"maxItems\": 2, \"items\": {\"type\": \"string\"}}",
             "{\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}]} | {\"type\": \"array\", \"items\": {\"anyOf\": [{\"type\": \"string\"}, true]}}",
+            "{\"type\": \"array\", \"prefixItems\": [], \"minItems\": 0, \"maxItems\": 0} | {\"type\": \"array\", \"minItems\": 0, \"maxItems\": 0, \"items\": true}",
+            "{\"type\": \"array\", \"prefixItems\": [], \"items\": false} | {\"type\": \"array\", \"maxItems\": 0, \"items\": true}",
             "{\"$ref\": \"#/components/schemas/A\", \"description\": \"d\"} | {\"description\": \"d\", \"allOf\": [{\"$ref\": \"#/components/schemas/A\"}]}",
             "{\"description\": \"anything\"}                      | {\"description\": \"anything\", \"allOf\": [true]}",
             "false                                                | {\"not\": true, \"allOf\": [true]}",
@@ -136,6 +138,7 @@ class VesperaSpringdocOpenApi30Test {
         }
         for (String key : new String[] {"allOf", "anyOf", "oneOf"}) {
             if (asArray(s.get(key)) != null) {
+                assertTrue(!asArray(s.get(key)).isEmpty(), () -> "an empty " + key + ": " + s);
                 long matching = asArray(s.get(key)).stream().filter(one -> accepts(one, value, named, v30)).count();
                 if (key.equals("allOf") ? matching < asArray(s.get(key)).size()
                         : key.equals("anyOf") ? matching == 0 : matching != 1) {
@@ -257,8 +260,9 @@ class VesperaSpringdocOpenApi30Test {
                     exactlyOne(schema(random, depth - 1, false), schema(random, depth - 1, false)),
                     exactlyOne(schema(random, depth - 1, false), "{\"type\": \"string\", \"maxLength\": 1}",
                             "{\"type\": \"null\"}"));
-            default -> "{\"type\": \"array\", \"prefixItems\": [" + schema(random, depth - 1, true) + ", "
-                    + schema(random, depth - 1, true) + "]" + oneOf(random, "", ", \"minItems\": 2, \"maxItems\": 2",
+            default -> "{\"type\": \"array\", \"prefixItems\": [" + (random.nextInt(4) == 0 ? ""
+                    : schema(random, depth - 1, true) + ", " + schema(random, depth - 1, true))
+                    + "]" + oneOf(random, "", ", \"minItems\": 2, \"maxItems\": 2", ", \"maxItems\": 0",
                             ", \"items\": false", ", \"items\": {\"type\": \"string\"}") + "}";
         };
     }
