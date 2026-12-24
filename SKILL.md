@@ -855,7 +855,7 @@ pub struct CreateUploadRequest {
 
 // Derive a partial update struct via schema_type!
 // - Derives Multipart (not serde)
-// - All fields become Option<T> (partial)
+// - All fields become Option<T> (partial); a repeated part, Vec<T>, stays as it is
 // - "document" field excluded
 // - #[form_data(limit = "10MiB")] preserved from source
 schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, omit = ["document"]);

@@ -80,6 +80,9 @@ fn multipart_vec_fields_are_not_required() {
     );
     let (code, _) = generate("UpDto from Up, multipart", &storage);
     insta::assert_snapshot!("round13_multipart_vec_defaults", code);
+    // `partial` leaves them as they are: there is no `Option<Vec<T>>` part.
+    let (code, _) = generate("UpPatch from Up, multipart, partial", &storage);
+    insta::assert_snapshot!("multipart_partial_vec", code);
     // A container default fills them itself.
     let storage = stored(
         "Up",

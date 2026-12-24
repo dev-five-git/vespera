@@ -5,10 +5,11 @@ use std::collections::HashSet;
 
 use proc_macro2::TokenStream;
 
+use crate::parser::schema::extract_serde_skip_flags;
 use crate::parser::strip_raw_prefix_owned;
 use crate::schema_macro::cfg_eval::{cfg_attr_metas, compiled_out};
 use crate::schema_macro::garde_paths::Take;
-use crate::schema_macro::input::SchemaTypeInput;
+use crate::schema_macro::input::{PartialMode, SchemaTypeInput};
 use crate::schema_macro::module_scope::{Namespace, path_readable_from, readable_from};
 use crate::schema_macro::transformation::{build_partial_config, should_wrap_in_option};
 use crate::schema_macro::type_utils::{is_option_type, is_seaorm_relation_type};
@@ -17,6 +18,16 @@ use crate::schema_macro::type_utils::{is_option_type, is_seaorm_relation_type};
 /// so it is no relation (no load, no `From` left out, no `partial` wrap).
 pub(super) fn is_live_relation(field: &syn::Field) -> bool {
     is_seaorm_relation_type(&field.ty) && !compiled_out(&field.attrs)
+}
+
+/// Whether `partial` leaves `field` as it is: an `Option` and, in a form, a repeated
+/// part (no part is `[]`, and the `Multipart` derive reads no `Option` of one).
+pub(super) fn is_optional(field: &syn::Field, multipart: bool) -> bool {
+    is_option_type(&field.ty)
+        || (multipart && crate::multipart_impl::is_vec_type(&field.ty) && {
+            let skip = extract_serde_skip_flags(&field.attrs);
+            !(skip.skip || skip.skip_deserializing)
+        })
 }
 
 /// The names more than one source field carries (`#[cfg]` twins): their
@@ -52,11 +63,12 @@ pub(super) fn any_garde(fields: &syn::Fields) -> bool {
 /// (a wrapped field's `matches(other)` compares two `Option`s): none without
 /// `any_garde`.
 pub(super) fn wrapped_fields(
+    input: &SchemaTypeInput,
     fields: &syn::Fields,
     any_garde: bool,
-    partial_all: bool,
     partial_set: &HashSet<String>,
 ) -> HashSet<String> {
+    let partial_all = matches!(input.partial, Some(PartialMode::All));
     // Without `partial` no field is wrapped (and no type or attribute read).
     if !any_garde || (!partial_all && partial_set.is_empty()) {
         return HashSet::new();
@@ -68,9 +80,10 @@ pub(super) fn wrapped_fields(
         // A `#[cfg]`-removed field is never emitted: a same-named live twin is
         // not wrapped by it (R65-SM2-L1).
         .filter(|(field, name)| {
-            let (option, relation) = (is_option_type(&field.ty), is_live_relation(field));
+            let optional = is_optional(field, input.multipart);
+            let relation = is_live_relation(field);
             !compiled_out(&field.attrs)
-                && should_wrap_in_option(name, partial_all, partial_set, option, relation)
+                && should_wrap_in_option(name, partial_all, partial_set, optional, relation)
         })
         .map(|(_, name)| name)
         .collect()
@@ -125,6 +138,7 @@ pub(super) struct RuleFnNaming<'a> {
     pub forwards: bool,
     /// The fields `partial` wraps (`build_partial_config`; read with a rule).
     partial: (bool, HashSet<String>),
+    multipart: bool,
 }
 
 impl<'a> RuleFnNaming<'a> {
@@ -149,6 +163,7 @@ impl<'a> RuleFnNaming<'a> {
             } else {
                 (false, HashSet::new())
             },
+            multipart: input.multipart,
         }
     }
 
@@ -182,7 +197,8 @@ impl<'a> RuleFnNaming<'a> {
             let name = field.ident.as_ref().map(ToString::to_string);
             let name = strip_raw_prefix_owned(name.unwrap_or_default());
             // A field this names is no relation, and a removed one has no rule read.
-            should_wrap_in_option(&name, *all, set, is_option_type(&field.ty), false)
+            let optional = is_optional(field, self.multipart);
+            should_wrap_in_option(&name, *all, set, optional, false)
         };
         // A wrapped field whose rules stay where they are (`dive` / `skip`,
         // `garde_meta_pins_rules`) hands them the `Option`, which no function
@@ -400,11 +416,35 @@ mod tests {
                 pub name: String,
             }
         };
+        let input = syn::parse_str("Dto from Model, partial = [\"owner\", \"name\"]").unwrap();
         let partial_set = HashSet::from(["owner".to_string(), "name".to_string()]);
-        let wrapped = wrapped_fields(&source.fields, true, false, &partial_set);
+        let wrapped = wrapped_fields(&input, &source.fields, true, &partial_set);
         assert_eq!(wrapped, HashSet::from(["name".to_string()]));
         // No garde rule asks.
-        assert!(wrapped_fields(&source.fields, false, false, &partial_set).is_empty());
+        assert!(wrapped_fields(&input, &source.fields, false, &partial_set).is_empty());
+    }
+
+    /// `partial` leaves a repeated part of a form as it is. It wraps the list of a JSON
+    /// body, and one the form never reads.
+    #[rstest]
+    #[case::form("Dto from Model, multipart, partial", &["name", "cache", "sent"])]
+    #[case::json("Dto from Model, partial", &["name", "tags", "cache", "sent"])]
+    fn a_repeated_part_is_not_wrapped(#[case] input: &str, #[case] expected: &[&str]) {
+        let source: syn::ItemStruct = syn::parse_quote! {
+            pub struct Model {
+                pub name: String,
+                pub tags: Vec<String>,
+                pub note: Option<String>,
+                #[serde(skip)]
+                pub cache: Vec<u8>,
+                #[serde(skip_deserializing)]
+                pub sent: Vec<u8>,
+            }
+        };
+        let input = syn::parse_str(input).unwrap();
+        let wrapped = wrapped_fields(&input, &source.fields, true, &HashSet::new());
+        let expected: HashSet<_> = expected.iter().map(ToString::to_string).collect();
+        assert_eq!(wrapped, expected);
     }
 
     /// A rule counts wherever rustc would read one: a nested `cfg_attr` too,

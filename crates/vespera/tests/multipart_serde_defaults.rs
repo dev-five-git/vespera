@@ -105,6 +105,7 @@ impl Default for Source {
 
 schema_type!(SourceDto from Source, multipart);
 schema_type!(SourcePatch from Source, multipart, partial = ["title", "n"]);
+schema_type!(SourceAllPatch from Source, multipart, partial);
 // The serde (non-multipart) DTO of a source with `default = "fn"`.
 schema_type!(SourceView from Source, pick = ["tags", "n"]);
 
@@ -188,6 +189,36 @@ async fn multipart_schema_type_keeps_the_source_defaults_skip_and_strict() {
     let patch: SourcePatch = parse(&[("title", "t")]).await.unwrap();
     assert_eq!(patch.title.as_deref(), Some("t"));
     assert_eq!(patch.n, None);
+}
+
+/// Its repeated part has no default of its own.
+#[derive(Multipart, Schema, Debug)]
+pub struct Repeated {
+    pub title: String,
+    pub tags: Vec<String>,
+}
+
+schema_type!(RepeatedPatch from Repeated, multipart, partial);
+
+/// `partial` leaves a repeated part as it is: no part is `[]` (or its default), and
+/// there is no `Option<Vec<T>>` part. Such a DTO was a compile error that named a
+/// type its author never wrote.
+#[tokio::test]
+async fn partial_leaves_a_repeated_part_as_it_is() {
+    let empty: RepeatedPatch = parse(&[]).await.unwrap();
+    assert_eq!((empty.title, empty.tags), (None, vec![]));
+    let sent = [("tags", "a"), ("title", "t"), ("tags", "b")];
+    let sent: RepeatedPatch = parse(&sent).await.unwrap();
+    assert_eq!(sent.title.as_deref(), Some("t"));
+    assert_eq!(sent.tags, ["a", "b"]);
+
+    let schema = serde_json::to_value(vespera::schema!(RepeatedPatch)).unwrap();
+    assert_eq!(schema.get("required"), None, "{schema}");
+    assert_eq!(schema["properties"]["tags"]["type"], "array", "{schema}");
+
+    let empty: SourceAllPatch = parse(&[]).await.unwrap();
+    assert_eq!((empty.title, empty.n, empty.cache), (None, None, None));
+    assert_eq!(empty.tags, ["fallback"]);
 }
 
 /// `#[serde(alias)]` names are accepted part names (the request schema lists
