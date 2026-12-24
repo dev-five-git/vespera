@@ -84,9 +84,11 @@ val springBootVersion = "4.2.1"
 val springFrameworkVersion = "7.1.1"
 val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
-// The first release of the 3.5 line and its Framework, for `testBoot3Oldest`.
+// The first release of the 3.5 line, its Framework and a springdoc of its time, for
+// `testBoot3Oldest`.
 val oldestSpringBoot3Version = "3.5.0"
 val oldestSpringFramework3Version = "6.2.7"
+val oldestSpringdoc3Version = "2.8.9"
 val micrometerVersion = "1.18.1"
 // Optional springdoc-openapi integration (VesperaSpringdocAutoConfiguration):
 // springdoc 3.x targets Boot 4, 2.x Boot 3.5 — the APIs the bridge uses exist in both.
@@ -227,6 +229,7 @@ val testBoot3OldestRuntime: Configuration = configurations.create("testBoot3Olde
         when (requested.group) {
             "org.springframework.boot" -> useVersion(oldestSpringBoot3Version)
             "org.springframework" -> useVersion(oldestSpringFramework3Version)
+            "org.springdoc" -> useVersion(oldestSpringdoc3Version)
         }
     }
 }

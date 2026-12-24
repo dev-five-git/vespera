@@ -19,7 +19,7 @@ dependencies {
 ### Version compatibility
 
 - **Bridge ↔ Rust crate:** the `vespera-bridge` version must match the **minor** version of the `vespera` crate your cdylib is built with (bridge `X.Y.z` ↔ `vespera = "X.Y"`). The JNI symbol set and the binary wire format are only guaranteed stable within a minor line. Since 0.6 this is **checked at `VesperaBridge.init`**: the native library reports its crate version (`nativeVersion0`) and a different `major.minor` fails the init with an `IllegalStateException` naming both versions (patch levels may differ). `-Dvespera.native.versionCheck=warn` downgrades the failure to a WARNING, `off` skips the check; a native library built before 0.6 (no version symbol) only logs a WARNING.
-- **Spring Boot:** compiled against Spring Boot 4.2 / Spring Framework 7.1; supported on **Spring Boot 3.5.x and 4.x** (Spring Framework 6.2 / 7.x, Jakarta Servlet 6.0+). The Boot 3.5 runtime is verified by the `testBoot3` Gradle task (run automatically after `./gradlew test`), which runs the unit suite against a Spring Boot 3.5 classpath. Spring Boot ≤ 3.4 / `javax.servlet` is not supported.
+- **Spring Boot:** compiled against Spring Boot 4.2 / Spring Framework 7.1; supported on **Spring Boot 3.5.x and 4.x** (Spring Framework 6.2 / 7.x, Jakarta Servlet 6.0+). The Boot 3.5 runtime is verified by the `testBoot3` Gradle task (run automatically after `./gradlew test`), which runs the unit suite against a Spring Boot 3.5 classpath, and in CI also by `testBoot3Oldest`, the same on Spring Boot 3.5.0. Spring Boot ≤ 3.4 / `javax.servlet` is not supported.
 - **Java:** 17+.
 
 ### Dependencies — Spring is provided by your app
@@ -149,7 +149,7 @@ Why `smart` as the default mode (since 0.2.0)? Measured on a small `GET /health`
 | Request shape | Mode | ns/round-trip |
 |---|---|---|
 | Small/bodyless + safe (GET/HEAD/OPTIONS, Content-Length ≤ 1 MiB or provably bodyless) | `DIRECT` (`STREAMING` on a virtual thread) | ~2,200 (~7,700) |
-| Small (≤ 256 KiB Content-Length) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
+| Small (≤ 256 KiB Content-Length, or provably bodyless) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | ~24,100 |
 
 Trade-offs the new default makes on your behalf:
@@ -282,7 +282,8 @@ the cap with HTTP 413.  Bidirectional
 streaming is exempt and remains the path for large or unknown-size uploads.
 
 `vespera.bridge.max-buffered-response-bytes` (default 64 MiB, `0` = unlimited)
-bounds the response bodies the heap-buffered `SYNC` / `ASYNC` paths hold. It is
+bounds the response bodies the heap-buffered `SYNC` / `ASYNC` paths hold, and what
+`DIRECT` holds of a response that does not fit its pooled buffer. It is
 **forwarded to the native buffered-response cap** during context startup (unless
 `vespera.bridge.native.max-buffered-response-bytes`,
 `-Dvespera.limits.maxBufferedResponseBytes` or
@@ -825,7 +826,7 @@ vespera:
 | `Accept: text/event-stream` / `application/x-ndjson` / `application/stream+json` | `STREAMING` (body ≤ 256 KiB) | — |
 | Small/bodyless + safe (GET/HEAD/OPTIONS) | `DIRECT` | ~2,200 |
 | Small/bodyless + safe, on a **virtual thread** | `STREAMING` | ~7,700 |
-| Small (≤ 256 KiB Content-Length) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
+| Small (≤ 256 KiB Content-Length, or provably bodyless) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | ~24,100 |
 
 A response that overflows the pooled buffer is fetched from the native
