@@ -329,8 +329,7 @@ pub fn resolve_app(header: &WireRequestHeader) -> Result<&'static StoredApp, Vec
 }
 
 /// Call `$router` (a `&mut StoredApp`) with `$request`: the router itself,
-/// or (feature `tracing`) the one [`crate::obs::TracedApp::router_mut`] picks —
-/// an `Arc` clone, since that type exposes no `&mut` access to its routers.
+/// or (feature `tracing`) the one [`crate::obs::TracedApp::router_mut`] picks.
 /// A macro like `traced!`, so the variant compiled out of a build
 /// is not a body coverage could count.
 #[cfg(not(feature = "tracing"))]
@@ -388,39 +387,42 @@ thread_local! {
     /// the registered apps — first-wins and append-only, so an entry can
     /// never go stale) and dropped with the thread: one small `Vec` plus a
     /// router pointer per app per caller thread (Java virtual threads share
-    /// their carrier's).
+    /// their carrier's).  A clone is out of it while it is being called.
     static ROUTER_CACHE: RefCell<Vec<(&'static StoredApp, StoredApp)>> =
         const { RefCell::new(Vec::new()) };
 }
 
 /// [`AppRouter::call`] for a registered app: through this thread's cached
-/// clone, or — when the cache is unavailable (borrowed by a re-entrant
-/// dispatch, or already destroyed during thread exit) — a fresh clone.
+/// clone, or — when there is none (first use, a nested dispatch, a cache
+/// already destroyed during thread exit) — a fresh one.
+///
+/// The clone is taken out for the call and put back after it: calling it
+/// inside the cache's closure moved the request and the route future (about
+/// 170 and 260 bytes) through that closure, five copies in all.
 fn call_registered(
     stored: &'static StoredApp,
     request: http::Request<axum::body::Body>,
 ) -> RouteFuture<Infallible> {
-    let mut request = Some(request);
-    let cached = ROUTER_CACHE
+    let mut router = take_cached(stored).unwrap_or_else(|| stored.clone());
+    let future = call_stored!(&mut router, request);
+    let _ = ROUTER_CACHE.try_with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.push((stored, router));
+        }
+    });
+    future
+}
+
+/// Take this thread's clone of `stored` out of the cache.
+fn take_cached(stored: &'static StoredApp) -> Option<StoredApp> {
+    ROUTER_CACHE
         .try_with(|cache| {
             let mut cache = cache.try_borrow_mut().ok()?;
-            let index = cache
-                .iter()
-                .position(|(key, _)| ptr::eq(*key, stored))
-                .unwrap_or_else(|| {
-                    cache.push((stored, stored.clone()));
-                    cache.len() - 1
-                });
-            let (_, router) = cache.get_mut(index)?;
-            Some(call_stored!(router, request.take()?))
+            let index = cache.iter().rposition(|(key, _)| ptr::eq(*key, stored))?;
+            Some(cache.swap_remove(index).1)
         })
         .ok()
-        .flatten();
-    if let Some(future) = cached {
-        return future;
-    }
-    // The cache was not used, so `request` was not taken.
-    call_stored!(&mut stored.clone(), request.unwrap_or_default())
+        .flatten()
 }
 
 #[cfg(test)]

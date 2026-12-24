@@ -1,13 +1,5 @@
 use super::*;
 
-fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build current-thread runtime")
-        .block_on(fut)
-}
-
 #[test]
 fn non_ascii_header_value_maps_latin1_chars_back_to_bytes() {
     let owner = Bytes::from_static("r\u{c3}\u{a9}sum\u{c3}\u{a9}".as_bytes());
@@ -40,26 +32,17 @@ fn header_value_falls_back_to_copy_when_value_is_outside_owner() {
 /// every `request_builder` call site.
 #[test]
 fn malformed_path_returns_error_not_panic() {
-    let result = block_on(async {
-        dispatch_parts(
-            crate::Router::new(),
-            "GET",
-            "bad path with spaces",
-            "",
-            std::iter::empty(),
-            Bytes::new(),
-            None,
-            None,
-        )
-        .await
-    });
-    match result {
-        Err((status, _)) => assert!(
-            (400..500).contains(&status),
-            "expected 4xx for malformed path, got {status}"
-        ),
-        Ok(_) => panic!("malformed path should not produce a successful dispatch"),
-    }
+    let result = build_request_from_bytes(
+        "GET",
+        "bad path with spaces",
+        "",
+        std::iter::empty(),
+        Bytes::new(),
+    );
+    assert!(
+        matches!(result, Err((400, _))),
+        "build_request_from_bytes must reject a malformed path with 400"
+    );
 }
 
 #[test]
@@ -211,15 +194,18 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
 /// the borrowed request-line / header iterators, or a router + request pair
 /// across the router await: the request is built and routed synchronously
 /// first, and only axum's route future is held (in a plain struct, not an
-/// `async` block that would keep a second copy).  Measured on x86_64
+/// `async` block that would keep a second copy).  Neither do they hold the
+/// response's headers and body twice: the tails are `async` blocks, which use
+/// their captured arguments in place, not `async fn`s, which move them into
+/// locals and keep both (rust-lang/rust#62958).  Measured on x86_64
 /// Windows, all features (= `tracing`) / default features, in bytes:
-/// `dispatch_from_bytes_async` 1296 / 568, `dispatch_into_async` 1760 / 792,
-/// `dispatch_into_async_borrowed` 1720 / 776, `dispatch_streaming_async`
-/// 1424 / 648, `dispatch_streaming_with_header_async` 1072 / 456,
-/// `dispatch_bidirectional_streaming` 1936 / 928 (all features before the
-/// per-thread router and the plain route future: 2032, 2144, 2088, 2016,
-/// 1776, 2640).  Each bound leaves ~10% room for dependency growth.  The
-/// futures are only constructed, never polled.
+/// `dispatch_from_bytes_async` 1040 / 440, `dispatch_into_async` 1184 / 520,
+/// `dispatch_into_async_borrowed` 1144 / 504, `dispatch_streaming_async`
+/// 1392 / 632, `dispatch_streaming_with_header_async` 1056 / 448,
+/// `dispatch_bidirectional_streaming` 1872 / 896 (with `async fn` tails:
+/// 1296 / 568, 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).
+/// Each bound leaves ~10% room for dependency growth.  The futures are only
+/// constructed, never polled.
 #[test]
 fn dispatch_futures_do_not_carry_the_parsed_header() {
     use std::ops::ControlFlow;
@@ -238,12 +224,12 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
         (
             "dispatch_from_bytes_async",
             size_of_val(&crate::dispatch_from_bytes_async(Vec::new())),
-            bound(1424, 624),
+            bound(1128, 480),
         ),
         (
             "dispatch_into_async",
             size_of_val(&crate::dispatch_into_async(Vec::new(), &mut out)),
-            bound(1936, 872),
+            bound(1304, 576),
         ),
         (
             "dispatch_into_async_borrowed",
@@ -251,7 +237,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 &borrowed,
                 &mut [0u8; 1024],
             )),
-            bound(1888, 856),
+            bound(1260, 560),
         ),
         (
             "dispatch_streaming_async",
@@ -259,7 +245,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 Vec::new(),
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(1568, 712),
+            bound(1536, 696),
         ),
         (
             "dispatch_streaming_with_header_async",
@@ -268,7 +254,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 |_: &[u8]| {},
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(1184, 504),
+            bound(1168, 496),
         ),
         (
             "dispatch_bidirectional_streaming",
@@ -277,7 +263,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 || crate::RequestChunk::End,
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(2128, 1024),
+            bound(2064, 992),
         ),
     ];
     for (name, size, bound) in sizes {

@@ -8,7 +8,7 @@
 //!   variants (version mismatch / unknown app / invalid HTTP method)
 //! - body-without-content-type defaulting to `application/json`
 //! - triple-occurrence headers exercising the `Multi → Multi` growth
-//!   branch inside `collect_response_parts` (text envelope)
+//!   branch inside `collect_text_response` (text envelope)
 //! - a 422 with two `content-type` headers (the hoist reads the first)
 
 use std::collections::HashMap;
@@ -314,7 +314,7 @@ fn body_without_content_type_defaults_to_json() {
     install_router();
     let runtime = rt();
     // POST a non-empty body but DO NOT set content-type — vespera's
-    // dispatch_parts must inject application/json so the handler sees
+    // The request build must inject application/json so the handler sees
     // a known content-type.
     let wire = encode_wire(1, "POST", "/echo_ct", HashMap::new(), b"{}", Some(APP));
     let resp = dispatch_from_bytes(wire, &runtime);
@@ -472,9 +472,9 @@ fn hoist_validation_errors_handles_multi_content_type_422_response() {
 }
 
 #[test]
-fn collect_response_parts_triple_header_via_text_envelope() {
+fn collect_text_response_triple_header_via_text_envelope() {
     // The text-envelope `dispatch_typed` path also runs
-    // collect_response_parts; this drives the Multi → Multi branch
+    // collect_text_response; this drives the Multi → Multi branch
     // there in addition to the streaming path above.
     install_router();
     let runtime = rt();
