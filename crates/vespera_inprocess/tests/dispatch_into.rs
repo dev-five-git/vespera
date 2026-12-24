@@ -309,7 +309,7 @@ fn borrowed_matches_byte_path_bodyless_with_body_and_422() {
     // The borrowed direct-write path (the JNI dispatchDirect0 entry) must be
     // byte-identical to the owned byte path across: a bodyless GET (zero input
     // copy), a POST with a body (body-only copy), and a 422 (validation_errors
-    // hoisting through the shared finish_direct_write tail).
+    // hoisting through the shared write_response tail).
     install();
     let rt = runtime();
     for (method, path, body) in [

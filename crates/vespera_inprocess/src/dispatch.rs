@@ -17,8 +17,7 @@ use crate::bounded::{
 };
 use crate::config::max_buffered_response_bytes;
 use crate::direct::{
-    DirectWriteResult, ResumableDirectWrite, finish_direct_write, finish_resumable,
-    resumable_from_wire, write_wire_into,
+    DirectWriteResult, ResumableDirectWrite, resumable_from_wire, write_response, write_wire_into,
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
@@ -600,7 +599,7 @@ async fn dispatch_from_bytes_inner(input: Vec<u8>) -> Vec<u8> {
     finish_buffered_wire(status, headers, metadata, body).await
 }
 
-/// Buffered sibling of [`finish_direct_write`]: assemble the full wire
+/// Buffered sibling of [`write_response`]: assemble the full wire
 /// response `Vec` by streaming the response body **frames straight into
 /// the final buffer**, instead of collecting the body into an intermediate
 /// `Bytes` (via `http_body_util::Collected::to_bytes`) and copying it again
@@ -780,14 +779,15 @@ async fn dispatch_into_inner(input: Vec<u8>, out: &mut [u8]) -> DirectWriteResul
     // Shared owned-wire prelude lives in [`dispatch_owned_to_parts`] — same
     // ingress cap / split / parse-validate-resolve / zero-copy URI fast-path
     // as `dispatch_from_bytes_async`.  This caller's tail diverges only in
-    // shape: Ok streams straight into `out` via `finish_direct_write`; Err is
+    // shape: Ok streams straight into `out` via `write_response`; Err is
     // the same wire bytes, written into `out` via `write_wire_into` instead
     // of returned directly.
     let (status, headers, metadata, body) = match dispatch_owned_to_parts(input).await {
         Ok(response) => response,
         Err(wire) => return write_wire_into(out, &wire),
     };
-    finish_direct_write(out, status, headers, metadata, body).await
+    let written = write_response(&mut *out, status, headers, metadata, body, false).await;
+    written.direct(out).await
 }
 
 /// Dispatch a wire request from a **borrowed** input slice, writing the
@@ -825,7 +825,8 @@ async fn dispatch_into_borrowed_inner(input: &[u8], out: &mut [u8]) -> DirectWri
         Ok(response) => response,
         Err(wire) => return write_wire_into(out, &wire),
     };
-    finish_direct_write(out, status, headers, metadata, body).await
+    let written = write_response(&mut *out, status, headers, metadata, body, false).await;
+    written.direct(out).await
 }
 
 /// **Resumable** sibling of [`dispatch_into_async_borrowed`]: identical
@@ -874,7 +875,8 @@ async fn dispatch_into_borrowed_resumable_inner(
         Ok(response) => response,
         Err(wire) => return resumable_from_wire(out, wire),
     };
-    finish_resumable(out, status, headers, metadata, body, true).await
+    let written = write_response(&mut *out, status, headers, metadata, body, true).await;
+    written.resumable(out)
 }
 
 /// Shared prelude of the borrowed direct-write dispatchers: the request

@@ -7,18 +7,21 @@
 //! so none depends on the features the crate is built with.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
+use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use vespera_inprocess::{
-    dispatch_from_bytes, dispatch_streaming_async, dispatch_streaming_with_header_async,
-    error_wire, handler_ran_error_wire, panic_error_wire, register_app,
+    DirectWriteResult, dispatch_from_bytes, dispatch_into_async_borrowed, dispatch_streaming_async,
+    dispatch_streaming_with_header_async, error_wire, handler_ran_error_wire, panic_error_wire,
+    register_app,
 };
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -93,6 +96,13 @@ fn download(disposition: &'static str) -> Response {
     (headers, &FILE[..]).into_response()
 }
 
+/// 24 KiB in three frames; how long it gets is not known before its end.
+async fn frames() -> Body {
+    let frames = FILE.chunks(8 * 1024).take(3);
+    let frames = frames.map(|frame| Ok::<_, Infallible>(Bytes::from_static(frame)));
+    Body::from_stream(futures_util::stream::iter(frames))
+}
+
 /// A validation envelope, with an escape in it.
 fn envelope(status: StatusCode) -> Response {
     let json = HeaderValue::from_static("application/json");
@@ -112,6 +122,7 @@ fn app() -> Router {
             get(|| async { download("attachment; filename=\"2026년 4분기 보고서.pdf\"") }),
         )
         .route("/large", get(|| async { download(&LONG) }))
+        .route("/frames", get(frames))
         .route("/valid", get(|| async { envelope(StatusCode::OK) }))
         .route(
             "/wrong",
@@ -185,6 +196,25 @@ fn wire_headers_cost_what_they_must() {
         runtime.block_on(Box::pin(dispatch))
     });
     assert_eq!((lent.0 + 1, lent.1), (returned.0, returned.1));
+
+    // A direct write that does not fit only counts the response: it keeps no
+    // copy of what `out` already holds.
+    let mut out = vec![0; FILE.len() + 1024];
+    for path in ["/plain", "/frames"] {
+        let wire = get_wire(path, "");
+        let needed = dispatch(&wire).len();
+        let mut into = |room: usize, expected: DirectWriteResult| {
+            cost(|| {
+                let write = dispatch_into_async_borrowed(&wire, &mut out[..room]);
+                assert_eq!(runtime.block_on(write), expected, "{path}");
+            })
+        };
+        let fits = into(needed, DirectWriteResult::Complete(needed));
+        for room in [needed - 1, 1024, 0] {
+            let counted = into(room, DirectWriteResult::Overflow(needed));
+            assert_eq!(counted, fits, "{path} into {room} bytes");
+        }
+    }
 
     // All escaped strings of a request header share one buffer; a header value
     // that is no slice of the input (nor a prebuilt one, as `"Windows"` is)

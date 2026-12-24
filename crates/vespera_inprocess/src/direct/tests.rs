@@ -60,19 +60,36 @@ fn status(wire: &[u8]) -> u64 {
     json["status"].as_u64().unwrap()
 }
 
+/// The resumable direct write of a response with this status.
+async fn finish_resumable(
+    out: &mut [u8],
+    status: u16,
+    headers: http::HeaderMap,
+    body: Body,
+) -> ResumableDirectWrite {
+    let metadata = ResponseMetadata::current();
+    let written = write_response(&mut *out, status, headers, metadata, body, true).await;
+    written.resumable(out)
+}
+
+/// The legacy one.
+async fn finish_direct_write(
+    out: &mut [u8],
+    status: u16,
+    headers: http::HeaderMap,
+    body: Body,
+) -> DirectWriteResult {
+    let metadata = ResponseMetadata::current();
+    let written = write_response(&mut *out, status, headers, metadata, body, false).await;
+    written.direct(out).await
+}
+
 async fn resumable(out: &mut [u8], headers: http::HeaderMap, body: Body) -> ResumableDirectWrite {
-    finish_resumable(out, 200, headers, ResponseMetadata::current(), body, true).await
+    finish_resumable(out, 200, headers, body).await
 }
 
 async fn legacy(out: &mut [u8], body: Body) -> DirectWriteResult {
-    finish_direct_write(
-        out,
-        200,
-        http::HeaderMap::new(),
-        ResponseMetadata::current(),
-        body,
-    )
-    .await
+    finish_direct_write(out, 200, http::HeaderMap::new(), body).await
 }
 
 /// Reference bytes: the buffered wire for the same response.
@@ -207,6 +224,32 @@ async fn event_stream_is_pending_immediately_and_streams() {
     assert_eq!(body, b"data: 1\n\n");
 }
 
+/// A continued write that still does not fit keeps what the response is: an
+/// event stream stays one, the error that replaces a broken one is none.
+#[rstest]
+#[case::still_open(&[S::Data(b"data: 1"), S::Data(b"data: 2")], true)]
+#[case::broken(&[S::Fail], false)]
+#[tokio::test]
+async fn a_continued_event_stream_is_one_until_it_fails(
+    #[case] steps: &[S],
+    #[case] still_a_stream: bool,
+) {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/event-stream"),
+    );
+    let ResumableDirectWrite::Overflow(pending) = resumable(&mut [], headers, script(steps)).await
+    else {
+        panic!("event streams are never buffered");
+    };
+    let mut out = vec![0u8; pending.required_bytes()];
+    let ResumableDirectWrite::Overflow(pending) = pending.write_into(&mut out).await else {
+        panic!("one byte behind the header is too little for either");
+    };
+    assert_eq!(pending.prefers_streaming(), still_a_stream);
+}
+
 /// A `422` that is an event stream never ends, so it must return pending like
 /// any other event stream: the hoist prefetch (which reads until the body ends
 /// or the 64 KiB bound) would wait on it forever.
@@ -228,14 +271,7 @@ async fn an_event_stream_422_skips_the_hoist_prefetch() {
     let mut out = vec![0u8; 4096];
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        finish_resumable(
-            &mut out,
-            422,
-            headers,
-            ResponseMetadata::current(),
-            never_ending,
-            true,
-        ),
+        finish_resumable(&mut out, 422, headers, never_ending),
     )
     .await;
     let Ok(ResumableDirectWrite::Overflow(pending)) = result else {
@@ -291,9 +327,7 @@ async fn materialized_pending_streams_and_writes_without_a_body() {
         &mut tiny,
         422,
         http::HeaderMap::new(),
-        ResponseMetadata::current(),
         Body::from(r#"{"errors":[]}"#),
-        true,
     )
     .await
     else {
@@ -404,7 +438,6 @@ async fn legacy_overflow_of_a_materialised_response_reports_its_size() {
         &mut tiny,
         422,
         http::HeaderMap::new(),
-        ResponseMetadata::current(),
         Body::from(r#"{"errors":[]}"#),
     )
     .await;
@@ -438,13 +471,7 @@ async fn legacy_event_stream_is_refused_without_draining(#[case] content_type: &
     let mut out = vec![0u8; MIN_DIRECT_OUT_BYTES];
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        finish_direct_write(
-            &mut out,
-            200,
-            headers,
-            ResponseMetadata::current(),
-            never_ending,
-        ),
+        finish_direct_write(&mut out, 200, headers, never_ending),
     )
     .await;
     let Ok(DirectWriteResult::Complete(n)) = result else {
@@ -480,13 +507,7 @@ async fn legacy_event_stream_422_is_refused_without_the_prefetch() {
     let mut out = vec![0u8; MIN_DIRECT_OUT_BYTES];
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        finish_direct_write(
-            &mut out,
-            422,
-            headers,
-            ResponseMetadata::current(),
-            never_ending,
-        ),
+        finish_direct_write(&mut out, 422, headers, never_ending),
     )
     .await;
     let Ok(DirectWriteResult::Complete(n)) = result else {
@@ -504,12 +525,11 @@ async fn an_event_stream_that_already_ended_is_written() {
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/event-stream"),
     );
-    let metadata = ResponseMetadata::current;
-    let expected = to_wire_bytes((200, headers.clone(), Bytes::new(), metadata()));
+    let metadata = ResponseMetadata::current();
+    let expected = to_wire_bytes((200, headers.clone(), Bytes::new(), metadata));
 
     let mut out = vec![0u8; MIN_DIRECT_OUT_BYTES];
-    let written =
-        finish_direct_write(&mut out, 200, headers.clone(), metadata(), Body::empty()).await;
+    let written = finish_direct_write(&mut out, 200, headers.clone(), Body::empty()).await;
     assert_eq!(written, DirectWriteResult::Complete(expected.len()));
     assert_eq!(&out[..expected.len()], &expected[..]);
 

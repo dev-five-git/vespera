@@ -322,7 +322,7 @@ fn constant_error_wire(header: &str, status: u16, msg: &str) -> Vec<u8> {
 ///
 /// **Reached only for a small `422`** — from the 422 branch of
 /// `crate::dispatch::finish_buffered_wire` (buffered / direct-write) and of
-/// [`crate::direct::finish_resumable`] (resumable DIRECT): such a response
+/// [`crate::direct::write_response`] (DIRECT): such a response
 /// must materialise the whole wire tail into an intermediate
 /// `Vec` so its JSON body can be inspected and, on a best-effort basis,
 /// any `{"errors": [...]}` payload hoisted into the wire header's

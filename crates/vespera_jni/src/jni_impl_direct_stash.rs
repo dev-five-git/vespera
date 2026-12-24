@@ -156,7 +156,7 @@ type Entry = (Instant, PendingDirectResponse, usize);
 /// [`PendingDirectResponse::held_bytes`] covers only the header and the body
 /// bytes already read.  An exact-length body (a `Full` body, an explicit
 /// `Content-Length`) that cannot fit `out` overflows **before a single frame
-/// is read** (`finish_resumable`'s fast overflow), so a fully materialised
+/// is read** (`write_response`'s fast overflow), so a fully materialised
 /// multi-MiB `Full` body counted as its ~200-byte header: the byte ceiling
 /// then admitted up to `max entries × max_buffered_response_bytes`.  For an
 /// exact-length response the whole remaining size

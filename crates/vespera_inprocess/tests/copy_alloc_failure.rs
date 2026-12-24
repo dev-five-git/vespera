@@ -3,8 +3,8 @@
 //!
 //! - the request body, by the entry points that only borrow the request: `413`,
 //!   like the copies of the JNI and C ABI layers;
-//! - what a direct write has put into `out` when the body turns out not to fit:
-//!   `500`, like the buffered response.
+//! - what a resumable direct write has put into `out` when the body turns out
+//!   not to fit: `500`, like the buffered response.
 //!
 //! Own test binary, with one test: its global allocator refuses one size.
 #![allow(unsafe_code)]
@@ -156,11 +156,10 @@ async fn a_written_prefix_that_cannot_be_kept_is_a_500() {
     out.resize(written, 0);
     let result = dispatch_into_async_borrowed_resumable(&request, &mut out).await;
     assert_eq!(complete(result, &out), refused(written));
+    // The legacy write keeps nothing, so it needs no memory to name the size.
     let result = dispatch_into_async_borrowed(&request, &mut out).await;
-    let DirectWriteResult::Complete(n) = result else {
-        panic!("{result:?}");
-    };
-    assert_eq!(parse(&out[..n]), refused(written));
+    let needed = header_len + 2 * LARGE + 1;
+    assert_eq!(result, DirectWriteResult::Overflow(needed));
 
     // The resumed write: the second frame fits as well, the third does not.
     let written = written + 1;
