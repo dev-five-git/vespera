@@ -296,6 +296,29 @@ fn pointers_are_read_through(
     assert_eq!(schemas_by_name(boxed, path_params, &definitions), plain);
 }
 
+/// A segment below a `flatten` is handed over as a string: an enum of the crate
+/// whose values are strings reads it, a number does not (see
+/// `query::tests::a_flattened_field_read_from_a_string_keeps_its_schema`).
+#[rstest]
+#[case::string_enum("Kind", r##"{"$ref":"#/components/schemas/Kind"}"##)]
+#[case::optional_enum("Option<Kind>", r##"{"$ref":"#/components/schemas/Kind"}"##)]
+#[case::number("u32", r#"{"type":"string"}"#)]
+fn a_flattened_segment_is_read_from_a_string(#[case] ty: &str, #[case] expected: &str) {
+    let key = format!("pub struct Key {{ pub kind: {ty} }}");
+    let definitions = HashMap::from([
+        (
+            "Placed",
+            "pub struct Placed { pub id: u64, #[serde(flatten)] pub key: Key }",
+        ),
+        ("Key", key.as_str()),
+        ("Kind", "pub enum Kind { Draft, Live }"),
+    ]);
+    let handler = "fn f(p: Path<Placed>) {}";
+    let schemas = schemas_by_name(handler, &["id", "kind"], &definitions);
+    assert!(schemas["id"].contains("uint64"), "{schemas:?}");
+    assert_eq!(schemas["kind"], expected);
+}
+
 #[test]
 fn generic_container_and_value_type_read_the_instance_arguments() {
     // `from` names the instance's own arguments: `Key<u64>` reads `(u64, String)`.

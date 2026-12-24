@@ -10,8 +10,8 @@ use vespera_core::{
 
 use super::shared::{
     convert_to_inline_schema, deserialized_instead, deserialized_source, input_rename_all,
-    is_defined_struct, named_struct_fields, nested_struct_definition, newtype_source,
-    serde_field_name, struct_definition_keyed,
+    is_defined_struct, is_read_from_a_string, named_struct_fields, nested_struct_definition,
+    newtype_source, serde_field_name, struct_definition_keyed,
 };
 use crate::{
     parser::{
@@ -115,33 +115,47 @@ pub(super) fn parse_query_extractor(
     let (query_ty, outer_optional) =
         option_inner(strip_type_groups(ty)).map_or((ty, false), |inner| (inner, true));
     let (inner_ty, optional_query) = query_inner(query_ty)?;
-    let optional = outer_optional || optional_query;
-    let inner_ty = &deserialized_source(inner_ty, struct_definitions);
+    enum_parameter(
+        param_name.to_string(),
+        inner_ty,
+        !(outer_optional || optional_query),
+        known_schemas,
+        struct_definitions,
+    )
+    .map(|parameter| vec![parameter])
+}
+
+/// The one parameter of a known `ty` that is not a struct, an enum: which keys
+/// it reads depends on the variant, and with the default `style: form, explode:
+/// true` the properties of an object are keys of the query string.
+fn enum_parameter(
+    name: String,
+    ty: &Type,
+    required: bool,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> Option<Parameter> {
+    let ty = &deserialized_source(ty, struct_definitions);
     // One of the crate's own, also when it is called `Value` or `Date`: a
     // scalar, a sequence or a map documents nothing.
     let shadows = Shadows {
         known_schemas,
         struct_definitions,
     };
-    if !shadows.names_user_type(inner_ty) || is_defined_struct(inner_ty, struct_definitions) {
+    if !shadows.names_user_type(ty) || is_defined_struct(ty, struct_definitions) {
         return None;
     }
-
-    Some(vec![Parameter {
-        name: param_name.to_string(),
+    Some(Parameter {
+        name,
         r#in: ParameterLocation::Query,
-        description: None,
-        required: Some(!optional),
+        required: Some(required),
         schema: Some(parse_type_to_schema_ref(
-            inner_ty,
+            ty,
             known_schemas,
             struct_definitions,
         )),
-        example: None,
-        style: None,
-        explode: None,
         ..Default::default()
-    }])
+    })
 }
 
 /// One `in: query` parameter per deserialized field of a `Query<Struct>`.
@@ -149,14 +163,15 @@ pub(super) fn parse_query_extractor(
 /// Mirrors serde's input-side view of the struct: `#[serde(skip)]` /
 /// `skip_deserializing` fields are never read from the query string, and
 /// `#[serde(flatten)]` fields of a known struct contribute that struct's
-/// fields (all optional when the flattened field is an `Option`). A flattened
-/// non-struct (e.g. a `HashMap` catch-all) has no fixed names and is left out.
+/// fields (all optional when the flattened field is an `Option`), a flattened
+/// enum is one parameter ([`enum_parameter`]) named after its field, and a map
+/// has no fixed names and is left out.
 /// A key may be left out when serde fills it: a `default`, or a type it reads
 /// as an `Option` ([`absent_is_none`], the rule of a struct's `required`).
 /// (serde buffers flattened values as strings, so with `serde_urlencoded`
-/// only string-typed flattened fields deserialize from a query string: a
-/// flattened non-string field is documented as a plain string, without the
-/// `style` / `explode` of an array.)
+/// only flattened fields read from a string deserialize from a query string:
+/// any other one is documented as a plain string, without the `style` /
+/// `explode` of an array.)
 ///
 /// Array fields (`Vec<T>`, sets) are documented as `style: form, explode:
 /// true` — repeated keys (`?tag=a&tag=b`). Note that axum's own `Query` uses
@@ -172,7 +187,7 @@ pub(super) fn parse_query_struct_to_parameters(
     let mut budget = MAX_FLATTEN_NODES;
     collect_query_struct_parameters(
         ty,
-        false,
+        Reached::default(),
         known_schemas,
         struct_definitions,
         &mut visiting,
@@ -191,9 +206,18 @@ const MAX_FLATTEN_DEPTH: usize = 32;
 /// (two fields of depth 32 visit 2^33 instances) before the depth bound helps.
 const MAX_FLATTEN_NODES: usize = 4096;
 
+/// How serde comes to the struct being walked.
+#[derive(Clone, Copy, Default)]
+struct Reached {
+    /// Below a flattened `Option`: every key may be left out.
+    optional: bool,
+    /// Below a `#[serde(flatten)]`, which hands the values over as strings.
+    flattened: bool,
+}
+
 fn collect_query_struct_parameters(
     ty: &Type,
-    force_optional: bool,
+    reached: Reached,
     known_schemas: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
     visiting: &mut Vec<String>,
@@ -229,7 +253,7 @@ fn collect_query_struct_parameters(
     if let Some(source) = &source {
         collect_query_struct_parameters(
             source,
-            force_optional,
+            reached,
             known_schemas,
             struct_definitions,
             visiting,
@@ -244,7 +268,10 @@ fn collect_query_struct_parameters(
     let rename_all = input_rename_all(&struct_item.attrs);
     // Container `#[serde(default)]` fills every missing field from
     // `Default`, so no field of this struct is required in the query string.
-    let container_default = extract_default(&struct_item.attrs).is_some();
+    let own = Reached {
+        optional: reached.optional || extract_default(&struct_item.attrs).is_some(),
+        ..reached
+    };
     let read: Vec<(&syn::Field, SerdeKeys)> = struct_item
         .fields
         .iter()
@@ -258,18 +285,29 @@ fn collect_query_struct_parameters(
         if keys.flatten {
             // serde sees the keys through the pointers around the member.
             let (member, optional) = flattened_member(field, constraints.value_type.as_ref());
-            let first_flattened = parameters.len();
+            let member_reached = Reached {
+                optional: reached.optional || optional,
+                flattened: true,
+            };
+            let mut flattened = Vec::new();
             collect_query_struct_parameters(
                 member,
-                force_optional || optional,
+                member_reached,
                 known_schemas,
                 struct_definitions,
                 visiting,
-                parameters,
+                &mut flattened,
                 budget,
             );
-            string_flattened_parameters(&mut parameters[first_flattened..]);
-            let flattened = parameters.split_off(first_flattened);
+            if flattened.is_empty() {
+                flattened.extend(enum_parameter(
+                    serde_field_name(field, rename_all.as_deref()),
+                    member,
+                    !member_reached.optional,
+                    known_schemas,
+                    struct_definitions,
+                ));
+            }
             parameters.extend(
                 flattened
                     .into_iter()
@@ -277,57 +315,83 @@ fn collect_query_struct_parameters(
             );
             continue;
         }
-
-        // #[serde(default)] fields are optional in request inputs even
-        // when the Rust type is non-Option (B4: request optional). serde fills
-        // an absent key with `None` only when it reads the field itself: a
-        // custom `deserialize_with` / `with` makes the key mandatory
-        // (`missing_field`) unless the field has a `default`.
-        let optional = force_optional
-            || container_default
-            || keys.default.is_some()
-            || (!keys.codec.deserialize
-                && absent_is_none(&field.ty, known_schemas, struct_definitions));
-        let mut field_schema = field_schema_ref(
-            field,
+        parameters.push(own_parameter(
+            serde_field_name(field, rename_all.as_deref()),
+            (field, keys),
             &constraints,
-            SerdeSide::Deserialize,
+            own,
             known_schemas,
             struct_definitions,
-        );
-
-        inline_nested_definition(
-            &mut field_schema,
-            field,
-            &constraints,
-            known_schemas,
-            struct_definitions,
-        );
-        // `#[schema(..)]` / `#[garde(..)]` rules a `Validated<Query<T>>` enforces.
-        apply_field_rules(&mut field_schema, field, &constraints);
-
-        let is_array = matches!(
-            &field_schema,
-            SchemaRef::Inline(schema) if schema.schema_type == Some(SchemaType::Array)
-        );
-        parameters.push(Parameter {
-            name: serde_field_name(field, rename_all.as_deref()),
-            r#in: ParameterLocation::Query,
-            // The field's doc comment documents the parameter.
-            description: extract_doc_comment(&field.attrs),
-            required: Some(!optional),
-            // A `$t:ty` fragment or `(T)` field is the same type.
-            schema: Some(convert_to_inline_schema(
-                field_schema,
-                is_option_type(strip_type_groups(&field.ty)),
-            )),
-            example: None,
-            style: is_array.then_some(ParameterStyle::Form),
-            explode: is_array.then_some(true),
-            ..Default::default()
-        });
+        ));
     }
     visiting.pop();
+}
+
+/// The parameter `name` a field that is not flattened is, in a struct serde
+/// came to as `reached` says.
+fn own_parameter(
+    name: String,
+    (field, keys): (&syn::Field, &SerdeKeys),
+    constraints: &SchemaConstraints,
+    reached: Reached,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> Parameter {
+    // #[serde(default)] fields are optional in request inputs even
+    // when the Rust type is non-Option (B4: request optional). serde fills
+    // an absent key with `None` only when it reads the field itself: a
+    // custom `deserialize_with` / `with` makes the key mandatory
+    // (`missing_field`) unless the field has a `default`.
+    let optional = reached.optional
+        || keys.default.is_some()
+        || (!keys.codec.deserialize
+            && absent_is_none(&field.ty, known_schemas, struct_definitions));
+    let mut field_schema = field_schema_ref(
+        field,
+        constraints,
+        SerdeSide::Deserialize,
+        known_schemas,
+        struct_definitions,
+    );
+    inline_nested_definition(
+        &mut field_schema,
+        field,
+        constraints,
+        known_schemas,
+        struct_definitions,
+    );
+    // `#[schema(..)]` / `#[garde(..)]` rules a `Validated<Query<T>>` enforces.
+    apply_field_rules(&mut field_schema, field, constraints);
+
+    let schema = if reached.flattened
+        && !is_read_from_a_string(
+            &field_schema,
+            field,
+            constraints,
+            known_schemas,
+            struct_definitions,
+        ) {
+        SchemaRef::Inline(Box::new(Schema::string()))
+    } else {
+        // A `$t:ty` fragment or `(T)` field is the same type.
+        convert_to_inline_schema(field_schema, is_option_type(strip_type_groups(&field.ty)))
+    };
+    let is_array = matches!(
+        &schema,
+        SchemaRef::Inline(schema) if schema.schema_type == Some(SchemaType::Array)
+    );
+    Parameter {
+        name,
+        r#in: ParameterLocation::Query,
+        // The field's doc comment documents the parameter.
+        description: extract_doc_comment(&field.attrs),
+        required: Some(!optional),
+        schema: Some(schema),
+        example: None,
+        style: is_array.then_some(ParameterStyle::Form),
+        explode: is_array.then_some(true),
+        ..Default::default()
+    }
 }
 
 /// Inlines the `$ref` of a nested struct field with the field type's own
@@ -363,23 +427,6 @@ fn own_wire_names(read: &[(&syn::Field, SerdeKeys)], rename_all: Option<&str>) -
         }
     }
     names
-}
-
-/// serde hands a flattened struct's values over as strings (see
-/// [`parse_query_struct_to_parameters`]): every parameter that came from a
-/// flattened field and is not a string is documented as one.
-fn string_flattened_parameters(parameters: &mut [Parameter]) {
-    for parameter in parameters {
-        let is_string = matches!(
-            &parameter.schema,
-            Some(SchemaRef::Inline(schema)) if schema.schema_type == Some(SchemaType::String)
-        );
-        if !is_string {
-            parameter.schema = Some(SchemaRef::Inline(Box::new(Schema::string())));
-            parameter.style = None;
-            parameter.explode = None;
-        }
-    }
 }
 
 #[cfg(test)]

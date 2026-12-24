@@ -8,8 +8,8 @@ use vespera_core::{
 };
 
 use super::shared::{
-    MAX_CONVERSION_DEPTH, deserialized_instead, input_rename_all, named_struct_fields,
-    newtype_source, serde_field_name, struct_definition,
+    MAX_CONVERSION_DEPTH, deserialized_instead, input_rename_all, is_read_from_a_string,
+    named_struct_fields, newtype_source, serde_field_name, struct_definition,
 };
 use crate::parser::type_groups::{strip_type_groups, unwrap_option};
 use crate::{
@@ -177,10 +177,19 @@ fn path_parameters_from(
                                 typed_field_schema(field, known_schemas, struct_definitions);
                             // serde buffers a flattened struct's values through
                             // `deserialize_any`, which axum's path deserializer
-                            // answers with a string: only a string field reads it
-                            // back (a number / bool field rejects it, or an `Option`
-                            // flatten silently becomes `None`).
-                            if *flattened && !is_string_schema(&schema) {
+                            // answers with a string: only a field read from one
+                            // reads it back (a number / bool field rejects it, or
+                            // an `Option` flatten silently becomes `None`).
+                            let read = || {
+                                is_read_from_a_string(
+                                    &schema,
+                                    field,
+                                    &extract_schema_constraints(&field.attrs),
+                                    known_schemas,
+                                    struct_definitions,
+                                )
+                            };
+                            if *flattened && !read() {
                                 string_path_schema()
                             } else {
                                 schema

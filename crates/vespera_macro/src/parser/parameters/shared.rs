@@ -1,16 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
 use syn::Type;
-use vespera_core::schema::SchemaRef;
+use vespera_core::schema::{SchemaRef, SchemaType};
 
+use super::path::is_string_schema;
 use crate::{
     parser::schema::{
         SerdeSide, definition_key, extract_field_codec, extract_field_rename_for,
         extract_rename_all_for, extract_serde_skip_flags, extract_transparent, is_primitive_type,
-        nullable_schema_ref, peel, rename_field, schema_attrs::extract_schema_constraints,
+        nullable_schema_ref, parse_enum_to_schema, peel, rename_field,
+        schema_attrs::{SchemaConstraints, extract_schema_constraints},
         single_emitted_field, strip_raw_prefix_owned, substitute_type,
-        wire_override::container_override_type,
+        wire_override::{container_override_type, field_documented_type},
     },
     parser::type_groups::unwrap_option,
     schema_macro::type_utils::is_primitive_like as utils_is_primitive_like,
@@ -300,6 +302,32 @@ pub(super) fn is_defined_struct(ty: &Type, struct_definitions: &HashMap<&str, &s
     definition_key(&type_path.path, |key| struct_definitions.contains_key(key))
         .and_then(|key| struct_definitions.get(key.as_str()))
         .is_some_and(|definition| syn::parse_str::<syn::ItemStruct>(definition).is_ok())
+}
+
+/// Whether serde reads a `field` documented as `schema` from a string: all it is
+/// given below a `#[serde(flatten)]`, which buffers the values of a query string
+/// or a path as the text they are. An enum whose values are strings is, a number
+/// is not.
+pub(super) fn is_read_from_a_string(
+    schema: &SchemaRef,
+    field: &syn::Field,
+    constraints: &SchemaConstraints,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> bool {
+    let string_enum = |ty: Type| {
+        let Type::Path(path) = peel(unwrap_option(peel(&ty))) else {
+            return None;
+        };
+        let key = definition_key(&path.path, |key| struct_definitions.contains_key(key))?;
+        let item = syn::parse_str(struct_definitions.get(key.as_str())?).ok()?;
+        let schema = parse_enum_to_schema(&item, known_schemas, struct_definitions);
+        Some(schema.schema_type == Some(SchemaType::String))
+    };
+    is_string_schema(schema)
+        || field_documented_type(field, constraints, SerdeSide::Deserialize)
+            .and_then(string_enum)
+            .unwrap_or(false)
 }
 
 /// The struct definition a documented field type names, for inlining the
