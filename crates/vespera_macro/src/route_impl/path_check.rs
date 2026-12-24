@@ -103,10 +103,6 @@ pub(super) fn check_with_lookup(
     route_path: Option<&str>,
     lookup: impl Fn(&str) -> Option<syn::ItemStruct>,
 ) -> syn::Result<()> {
-    let params = extract_path_parameters(route_path.unwrap_or(""));
-    let route_path =
-        route_path.map_or_else(|| "without `path`".to_string(), |path| format!("`{path}`"));
-    let route_path = route_path.as_str();
     // A handler type parameter is not the struct of the same name in the
     // module (`fn h<Ids: DeserializeOwned>(Path(p): Path<Ids>)`), so it is
     // never looked up.
@@ -128,7 +124,10 @@ pub(super) fn check_with_lookup(
         let Some(inner) = unwrap_extractor(ty, "Path") else {
             continue;
         };
-        if let Some(message) = mismatch(inner, &params, route_path, &lookup) {
+        let params = extract_path_parameters(route_path.unwrap_or(""));
+        let route_path =
+            route_path.map_or_else(|| "without `path`".to_string(), |path| format!("`{path}`"));
+        if let Some(message) = mismatch(inner, &params, &route_path, &lookup) {
             return Err(syn::Error::new_spanned(ty, message));
         }
     }
@@ -313,11 +312,12 @@ mod tests {
         assert_eq!(indexed(&source, "", "Params"), None);
     }
 
-    /// [`struct_index::struct_in_file`] of `source` written to a file, as tokens.
+    /// [`struct_index::struct_in_file`] of `source` written to a file that
+    /// spells `deny_unknown_fields`, as tokens.
     fn indexed(source: &str, scope: &str, name: &str) -> Option<String> {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("route.rs");
-        std::fs::write(&file, source).unwrap();
+        std::fs::write(&file, format!("{source}\n// deny_unknown_fields")).unwrap();
         crate::schema_macro::file_cache::bump_epoch();
         struct_index::struct_in_file(&file, scope, name)
             .map(|item| quote::quote!(#item).to_string())
@@ -329,6 +329,17 @@ mod tests {
             .unwrap()
             .items;
         assert!(struct_in_module(plain, "", "Params").is_some());
+    }
+
+    /// A file that never spells `deny_unknown_fields` has no struct the check
+    /// can reject, so it is not parsed for one.
+    #[test]
+    fn a_file_without_a_strict_struct_is_not_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("route.rs");
+        std::fs::write(&file, "pub struct Params { id: u32 }").unwrap();
+        crate::schema_macro::file_cache::bump_epoch();
+        assert!(struct_index::struct_in_file(&file, "", "Params").is_none());
     }
 
     #[rstest]

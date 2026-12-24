@@ -309,12 +309,15 @@ fn post_loop_binding(
                 std::option::Option::None => __vespera_default__.#field_ident,
             };
         },
+        // Cold path: the owned name is allocated only for a missing field.
         DefaultKind::None => quote! {
-            let #ident = #ident.ok_or(
-                vespera::multipart::TypedMultipartError::MissingField {
-                    field_name: std::string::String::from(#field_name)
-                }
-            )?;
+            let std::option::Option::Some(#ident) = #ident else {
+                return std::result::Result::Err(
+                    vespera::multipart::TypedMultipartError::MissingField {
+                        field_name: std::string::String::from(#field_name)
+                    }
+                );
+            };
         },
     }
 }

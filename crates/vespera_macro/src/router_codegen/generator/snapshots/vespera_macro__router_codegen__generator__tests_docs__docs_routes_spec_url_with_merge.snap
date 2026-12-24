@@ -6,10 +6,10 @@ fn create_app() {
     {
         const __VESPERA_SPEC: &str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"x\",\"description\":\"</script>\"}}";
         fn __vespera_merged_spec() -> &'static str {
-            static MERGED_SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static MERGED_SPEC: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
             MERGED_SPEC
                 .get_or_init(|| {
-                    let Ok(mut merged) = vespera::serde_json::from_str::<
+                    let ::core::result::Result::Ok(mut merged) = vespera::serde_json::from_str::<
                         vespera::OpenApi,
                     >(__VESPERA_SPEC) else {
                         return __VESPERA_SPEC.to_string();
@@ -17,11 +17,11 @@ fn create_app() {
                     match vespera::serde_json::from_str::<
                         vespera::OpenApi,
                     >(third::ThirdApp::OPENAPI_SPEC) {
-                        Ok(other) => merged.merge(other),
-                        Err(error) => {
-                            eprintln!(
+                        ::core::result::Result::Ok(other) => merged.merge(other),
+                        ::core::result::Result::Err(error) => {
+                            ::std::eprintln!(
                                 "vespera: the OpenAPI document of merged app `{}` does not parse ({error}); its routes are left out of the merged spec",
-                                stringify!(third::ThirdApp),
+                                ::core::stringify!(third::ThirdApp),
                             )
                         }
                     }
@@ -30,12 +30,10 @@ fn create_app() {
                 })
         }
         vespera::VesperaRouter::new(
-            vespera::axum::Router::new()
-                .route(
+            vespera::__router::routes()
+                .get(
                     "/openapi.json",
-                    vespera::axum::routing::get(|
-                        __vespera_request: vespera::axum::extract::Request|
-                    async move {
+                    |__vespera_request: vespera::axum::extract::Request| async move {
                         static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
                         let __vespera_gzip = vespera::__docs::Gzip::Lazy(
                             vespera::__docs::gzip,
@@ -54,9 +52,10 @@ fn create_app() {
                                 || (__vespera_merged_spec()).into(),
                                 __vespera_gzip,
                             )
-                    }),
-                ),
-            vec![third::ThirdApp::router],
+                    },
+                )
+                .into_router(),
+            ::std::vec![third::ThirdApp::router],
         )
     }
 }

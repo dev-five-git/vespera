@@ -17,8 +17,9 @@ use crate::{
     error::{MacroResult, err_call_site},
     file_utils::{file_to_segments, normalize_display_path, normalize_path_key},
     metadata::{CfgRoute, CollectedMetadata, RouteMetadata},
-    route::{doc_summary_and_description, extract_route_info, has_deprecated_attr},
+    route::{conditional_route_info, doc_summary_and_description, has_deprecated_attr},
     route_impl::StoredRouteInfo,
+    schema_macro::cfg_eval::without_and_with_test,
 };
 
 /// The `#![cfg(..)]` predicates of a route file's own inner attributes (none
@@ -375,6 +376,17 @@ fn push_parsed_routes(
         module_cfg,
         &[],
     ));
+    // Recorded like the stored ones (`stored_test_only_routes`): the entry a
+    // test build stored for one must not lend its signature to the production
+    // twin the document describes.
+    let test_only = route_fns.iter().filter(|route_fn| route_fn.test_only);
+    metadata
+        .test_only_routes
+        .extend(test_only.map(|route_fn| crate::metadata::TestOnlyRoute {
+            file_path: file_path.clone(),
+            function_name: route_fn.name.clone(),
+            method: route_fn.route.method.clone(),
+        }));
     // Pre-collect (fn_item, owned RouteInfo) pairs so we can
     //   1. detect the last route up-front (symmetric with fast path),
     //   2. MOVE owned RouteInfo fields (method / error_status / tags /
@@ -388,7 +400,7 @@ fn push_parsed_routes(
         if test_scope::attrs_test_harness(&fn_item.attrs) {
             continue;
         }
-        let Some(route_info) = extract_route_info(&fn_item.attrs) else {
+        let Some(route_info) = conditional_route_info(&fn_item.attrs) else {
             continue;
         };
         let mut cfg = module_cfg.to_vec();
@@ -544,7 +556,7 @@ fn production_route(
                 if fn_item.sig.ident.to_string().trim_start_matches("r#") == name
                     && !test_scope::fn_test_only(&fn_item.attrs) =>
             {
-                let route_info = extract_route_info(&fn_item.attrs)?;
+                let route_info = conditional_route_info(&fn_item.attrs)?;
                 let sig = crate::route_impl::stored_signature_in(
                     &fn_item.sig,
                     Some(file),
@@ -601,37 +613,20 @@ fn own_cfg_is_production(item: &syn::ItemFn) -> bool {
 /// Whether `cfg` (the predicates gating one route, its module chain's and its
 /// own) holds in every build but a test build: each predicate is
 /// production-only (see [`is_production_only`]). An undecided predicate
-/// (`feature = ..`) or a test-only one makes it false.
+/// (`unix`) or a test-only one makes it false.
 fn only_outside_test(cfg: &[String]) -> bool {
     !cfg.is_empty() && cfg.iter().all(|predicate| is_production_only(predicate))
 }
 
-/// Whether the cfg predicate `predicate` holds in every non-test build and
-/// never in a test build: `not(test)`; `all(..)` / `any(..)` over a non-empty
-/// list of such predicates (an `all` is false in a test build when one member
-/// is, an `any` only when every member is, so each member must be
-/// production-only). Anything else (a feature, a bare `test`, an unparsable
-/// predicate) is not.
+/// Whether the cfg predicate `predicate` holds in every production build of
+/// this feature set and not in every test build: `not(test)`, alone or beside
+/// what this build decides (`all(not(test), feature = "on")`,
+/// `not(any(test, feature = "off"))`). A predicate a production build is not
+/// known to satisfy (`unix`, a disabled feature, a bare `test`, an unparsable
+/// one) is not.
 fn is_production_only(predicate: &str) -> bool {
-    syn::parse_str::<syn::Meta>(predicate).is_ok_and(|meta| production_only_meta(&meta))
-}
-
-fn production_only_meta(meta: &syn::Meta) -> bool {
-    let syn::Meta::List(list) = meta else {
-        return false;
-    };
-    if list.path.is_ident("not") {
-        return list
-            .parse_args::<syn::Ident>()
-            .is_ok_and(|ident| ident == "test");
-    }
-    let is_combinator = list.path.is_ident("all") || list.path.is_ident("any");
-    is_combinator
-        && list
-            .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
-            .is_ok_and(|members| !members.is_empty() && members.iter().all(production_only_meta))
+    let [production, test] = without_and_with_test(predicate);
+    production == Some(true) && test != Some(true)
 }
 
 /// The `not(test)`-only routes among `route_fns` (the top-level `#[route]` fns
@@ -975,6 +970,8 @@ mod tests_inline_cfg;
 mod tests_inner_attrs;
 #[cfg(test)]
 mod tests_inner_cfg;
+#[cfg(test)]
+mod tests_mixed_gates;
 #[cfg(test)]
 mod tests_not_test;
 #[cfg(test)]
