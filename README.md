@@ -1402,6 +1402,23 @@ VESPERA_CACHE_VERIFY=content cargo build
 
 and every cache entry is verified by content hash on every build (each route, schema and module file is read once per build; nothing is trusted by metadata). Deleting `target/vespera` resets the cache at any time.
 
+#### Faster builds of your crate
+
+Two settings only your own workspace can make:
+
+- **Edits in a crate of several hundred routes.** A dev build runs macros unoptimised, and most of their time is spent in the parser crates below them. Optimising those makes a build after an edit about 3 seconds faster in a crate of 500 routes (26.6 s to 23.4 s) and 1 second in one of 200, for about 4 seconds more in a clean build:
+
+  ```toml
+  [profile.dev.package]
+  syn = { opt-level = 1 }
+  quote = { opt-level = 1 }
+  proc-macro2 = { opt-level = 1 }
+  serde_derive = { opt-level = 1 }
+  ```
+
+  Optimising `vespera_macro` too, or every macro and build script (`[profile.dev.build-override]`), gains nothing more and adds 40 seconds or more to a clean build.
+- **Clean builds.** The `url` rule of garde brings the ICU4X Unicode tables. `cargo update -p idna_adapter --precise 1.1.0` picks the `unicode-rs` ones instead, a choice the `idna` crate offers: 16 crates and about 2 seconds less.
+
 ### Custom Route Folder
 
 ```rust
