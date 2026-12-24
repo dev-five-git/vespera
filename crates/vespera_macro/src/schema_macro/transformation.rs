@@ -274,7 +274,7 @@ pub fn field_serde_attrs(
             pub(crate) fn #ident<__S: serde::Serializer>(
                 value: &Option<#inner>,
                 serializer: __S,
-            ) -> Result<__S::Ok, __S::Error> {
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
                 match value {
                     Some(inner) => #ser(inner, serializer),
                     None => serializer.serialize_none(),
@@ -291,7 +291,7 @@ pub fn field_serde_attrs(
             #[allow(non_snake_case)]
             pub(crate) fn #ident<'de, __D: serde::Deserializer<'de>>(
                 deserializer: __D,
-            ) -> Result<Option<#inner>, __D::Error> {
+            ) -> ::core::result::Result<Option<#inner>, __D::Error> {
                 #de(deserializer).map(Some)
             }
         });

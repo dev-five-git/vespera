@@ -7,11 +7,11 @@ impl MemoSchema {
     pub async fn from_model(
         __vespera_model: Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
         let user = sea_orm::ModelTrait::find_related(&__vespera_model, user::Entity)
             .one(__vespera_db)
             .await?;
-        Ok(Self {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
             user: user
                 .map(|r| Box::new(MemoSchema_User {

@@ -495,7 +495,9 @@ fn deserialize_items(
         } else {
             quote! {
                 #read
-                Ok(Self(value.map(<#dto_ident as ::core::convert::From<#from_ty>>::from)))
+                ::core::result::Result::Ok(Self(
+                    value.map(<#dto_ident as ::core::convert::From<#from_ty>>::from)
+                ))
             }
         };
         return (body, TokenStream::new());
@@ -534,7 +536,7 @@ fn deserialize_items(
     };
     let body = quote! {
         let proxy = <Option<#proxy_ident> as serde::Deserialize>::deserialize(deserializer)?;
-        Ok(Self(proxy.map(|proxy| #dto_ident {
+        ::core::result::Result::Ok(Self(proxy.map(|proxy| #dto_ident {
             #(#proxy_to_dto),*
         })))
     };
@@ -624,7 +626,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
         #proxy_items
 
         impl<'de> serde::Deserialize<'de> for #wrapper_ident {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {

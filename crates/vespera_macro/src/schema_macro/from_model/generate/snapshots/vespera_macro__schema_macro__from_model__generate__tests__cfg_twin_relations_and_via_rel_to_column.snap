@@ -1,6 +1,5 @@
 ---
 source: crates/vespera_macro/src/schema_macro/from_model/generate/tests.rs
-assertion_line: 571
 expression: pretty(&tokens)
 ---
 #[allow(deprecated)]
@@ -8,7 +7,7 @@ impl UserSchema {
     pub async fn from_model(
         __vespera_model: crate::models::user::Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
         #[cfg(feature = "a")]
         let owner = sea_orm::ModelTrait::find_related(
                 &__vespera_model,
@@ -32,7 +31,7 @@ impl UserSchema {
             )
             .all(__vespera_db)
             .await?;
-        Ok(Self {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
             #[cfg(feature = "a")]
             owner: owner

@@ -10,7 +10,7 @@ expression: rendered
 pub(crate) fn __vespera_Dto_x_ser<__S: serde::Serializer>(
     value: &Option<T>,
     serializer: __S,
-) -> Result<__S::Ok, __S::Error> {
+) -> ::core::result::Result<__S::Ok, __S::Error> {
     match value {
         Some(inner) => codec::as_string::serialize(inner, serializer),
         None => serializer.serialize_none(),
@@ -20,6 +20,6 @@ pub(crate) fn __vespera_Dto_x_ser<__S: serde::Serializer>(
 #[allow(non_snake_case)]
 pub(crate) fn __vespera_Dto_x_de<'de, __D: serde::Deserializer<'de>>(
     deserializer: __D,
-) -> Result<Option<T>, __D::Error> {
+) -> ::core::result::Result<Option<T>, __D::Error> {
     codec::as_string::deserialize(deserializer).map(Some)
 }

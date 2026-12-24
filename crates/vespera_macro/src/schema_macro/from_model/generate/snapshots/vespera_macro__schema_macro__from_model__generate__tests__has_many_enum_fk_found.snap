@@ -7,7 +7,7 @@ impl UserSchema {
     pub async fn from_model(
         __vespera_model: crate::models::user::Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
         let author_comments = sea_orm::QueryFilter::filter(
                 <crate::models::comment::Entity as sea_orm::EntityTrait>::find(),
                 sea_orm::ColumnTrait::eq(
@@ -17,7 +17,7 @@ impl UserSchema {
             )
             .all(__vespera_db)
             .await?;
-        Ok(Self {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
             author_comments: author_comments
                 .into_iter()
