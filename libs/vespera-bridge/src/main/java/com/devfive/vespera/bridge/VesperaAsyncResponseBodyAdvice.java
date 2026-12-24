@@ -33,7 +33,10 @@ import org.springframework.web.servlet.support.RequestContextUtils;
  * <ul>
  *   <li>headers of filters and of Rust go out side by side — Spring 7.1 would
  *       put an entity's headers over the ones a filter set (a session or CSRF
- *       {@code Set-Cookie}, {@code Vary});</li>
+ *       {@code Set-Cookie}, {@code Vary}). Only a default written while the
+ *       request was pending, for want of such a header (Spring Security's
+ *       {@code Cache-Control}), gives way to Rust's, which every other mode
+ *       has sent by then;</li>
  *   <li>a body without a Rust {@code Content-Type} leaves without one —
  *       Spring's content negotiation would otherwise pick a type from the
  *       request's {@code Accept} header (a browser's {@code text/html}), or

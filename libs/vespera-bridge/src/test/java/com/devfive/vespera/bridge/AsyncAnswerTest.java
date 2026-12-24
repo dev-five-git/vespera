@@ -44,7 +44,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
  */
 class AsyncAnswerTest {
 
-    private static byte[] wire(int status, String headers, String body) {
+    static byte[] wire(int status, String headers, String body) {
         byte[] head = ("{\"v\":1,\"status\":" + status + ",\"headers\":" + headers + ",\"metadata\":{}}")
                 .getBytes(StandardCharsets.UTF_8);
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
@@ -53,7 +53,7 @@ class AsyncAnswerTest {
     }
 
     /** The real proxy in {@code ASYNC} mode; {@code answer} is what Rust returns ({@code null}: the call fails). */
-    private static VesperaProxyController proxy(byte[] answer) {
+    static VesperaProxyController proxy(byte[] answer) {
         ProxyNatives natives = new ProxyNatives() {
             @Override
             public byte[] sync(byte[] wire, boolean virtual) {
@@ -125,6 +125,44 @@ class AsyncAnswerTest {
         assertEquals("text/plain", response.getContentType());
         assertEquals(body ? "hello" : "", response.getContentAsString());
         assertEquals(body ? "5" : null, response.getHeader("Content-Length"));
+    }
+
+    /**
+     * What Spring Security's header filter does: once the chain returns it writes its defaults, each only
+     * when the response has no such header. An {@code ASYNC} answer is not there yet at that point.
+     */
+    private static final Filter DEFAULTS = (request, response, chain) -> {
+        HttpServletResponse http = (HttpServletResponse) response;
+        boolean first = request.getDispatcherType() == DispatcherType.REQUEST;
+        if (first) {
+            http.setHeader("X-Policy", "filter");
+        }
+        chain.doFilter(request, response);
+        if (first) {
+            List.of("Cache-Control: no-store", "Pragma: no-cache", "X-Frame-Options: DENY").forEach(line -> {
+                String[] header = line.split(": ");
+                if (!http.containsHeader(header[0])) {
+                    http.setHeader(header[0], header[1]);
+                }
+            });
+            http.addHeader("Set-Cookie", "SESSION=2");
+            http.addHeader("Vary", "Cookie");
+        }
+    };
+
+    @Test
+    void aDefaultWrittenBeforeTheAnswerGivesWayToRusts() throws Exception {
+        MockHttpServletResponse response = call(wire(200, "{\"cache-control\":[\"public\",\"max-age=60\"],"
+                + "\"x-frame-options\":\"SAMEORIGIN\",\"x-policy\":\"rust\",\"set-cookie\":\"theme=dark\","
+                + "\"vary\":\"accept-encoding\"}", "<svg/>"),
+                request(HttpMethod.GET, "/logo.svg"), DEFAULTS, new VesperaAsyncResponseBodyAdvice());
+
+        assertEquals(List.of("public", "max-age=60"), response.getHeaders("Cache-Control"));
+        assertEquals(List.of("SAMEORIGIN"), response.getHeaders("X-Frame-Options"));
+        assertEquals(List.of("no-cache"), response.getHeaders("Pragma"), "Rust sent none");
+        assertEquals(List.of("filter", "rust"), response.getHeaders("X-Policy"), "set before the proxy ran");
+        assertEquals(List.of("SESSION=2", "theme=dark"), response.getHeaders("Set-Cookie"));
+        assertEquals(List.of("Cookie", "accept-encoding"), response.getHeaders("Vary"));
     }
 
     /** Spring answers 406 for these when it has to choose a type itself, after the handler ran. */

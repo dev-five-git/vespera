@@ -81,6 +81,30 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     private static final AtomicReferenceFieldUpdater<ReactiveProxyCall, Subscription> WRITE =
             AtomicReferenceFieldUpdater.newUpdater(ReactiveProxyCall.class, Subscription.class, "write");
 
+    /** Whether {@link Hooks} tells what {@link #propagates} asks: not before reactor-core 3.7.12 (Spring Boot 3.5.7). */
+    private static final boolean TELLS = tells();
+
+    private static boolean tells() {
+        try {
+            Hooks.isAutomaticContextPropagationEnabled();
+            return true;
+        } catch (NoSuchMethodError older) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether Reactor restores the thread-locals of this subscription around the
+     * signal of a foreign thread, so that its operators have to carry the answer.
+     * A Reactor that does not tell may: they carry it as well when it does not.
+     * They carry it only that far: the write is subscribed within their signal
+     * ({@link #subscribeHere}), not returned to them, because an operator drops a
+     * JVM-fatal Error that is thrown in it and nobody would answer.
+     */
+    private static boolean propagates() {
+        return !TELLS || Hooks.isAutomaticContextPropagationEnabled();
+    }
+
     final VesperaReactiveProxyHandler handler;
     final ServerWebExchange exchange;
     final ReactiveProxyResponse out;
@@ -417,16 +441,15 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
             result.cancel(false);
             return null;
         }
-        if (Hooks.isAutomaticContextPropagationEnabled()) {
-            // Only Reactor restores the thread-locals of this subscription around the
-            // signal of a foreign thread: let its operators carry the answer.
+        if (propagates()) {
             Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
             Mono<byte[]> completion = loop != null
                     ? Mono.fromFuture(result.thenApplyAsync(Function.identity(), loop))
                     : Mono.fromFuture(result).publishOn(handler.completionScheduler);
             return completion.flatMap(completed -> {
                 answer = completed;
-                return ProxyExchange.withMdc(px.requestId, this);
+                run();
+                return Mono.never();
             });
         }
         if (result instanceof AsyncDispatch.ListeningFuture listening) {
@@ -460,6 +483,10 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     /** The completed dispatch, on the event loop or the completion scheduler. */
     @Override
     public void run() {
+        if (cancelled()) {
+            // On its way here: the response may be another's by now (a filter's timeout answers it).
+            return;
+        }
         Throwable failed = failure;
         if (failed != null) {
             fail(failed);
@@ -491,12 +518,20 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         subscribeWrite(response, this);
     }
 
-    /** Subscribe {@code response} on the event loop of the connection, at once on that thread. */
+    /**
+     * Subscribe {@code response} on the event loop of the connection, at once on that thread. Not
+     * when the call is cancelled on the way there: subscribing it takes the response from whoever
+     * answers instead (a filter's timeout), even though nothing would be written.
+     */
     private void subscribeWrite(Mono<Void> response, CoreSubscriber<Void> subscriber) {
         Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
         if (loop != null && !ReactorNettyRequest.isCurrentThread(loop)) {
             try {
-                loop.execute(() -> subscribeHere(response, subscriber));
+                loop.execute(() -> {
+                    if (!cancelled()) {
+                        subscribeHere(response, subscriber);
+                    }
+                });
                 return;
             } catch (RejectedExecutionException stopped) {
                 // The server is stopping, the connection with it: what is written fails here.
@@ -520,22 +555,18 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     }
 
     /**
-     * {@link #write} what {@code response} builds, from a streaming thread.
-     * With Reactor's automatic context propagation the thread-locals of this
-     * subscription are restored around it: a foreign future is what Reactor
-     * does that for (and only a subscribed one builds the write).
+     * {@link #write} what {@code response} builds once it is subscribed, from a
+     * streaming thread. With Reactor's automatic context propagation the
+     * thread-locals of this subscription are restored around it: a foreign
+     * future is what Reactor does that for.
      */
     void writeFromStreamingThread(Supplier<Mono<Void>> response) {
-        Mono<Void> built;
-        try {
-            built = Hooks.isAutomaticContextPropagationEnabled()
-                    ? Mono.fromFuture(CompletableFuture.completedFuture(response)).flatMap(Supplier::get)
-                    : response.get();
-        } catch (RuntimeException | Error thrown) {
-            fail(thrown);
-            return;
-        }
-        write(built);
+        Mono<Void> built = Mono.defer(response);
+        write(!propagates() ? built
+                : Mono.fromFuture(CompletableFuture.completedFuture(built)).flatMap(restored -> {
+                    subscribeHere(restored, this);
+                    return Mono.never();
+                }));
     }
 
     @Override

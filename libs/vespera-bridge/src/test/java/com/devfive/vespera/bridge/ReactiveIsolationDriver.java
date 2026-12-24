@@ -4,6 +4,8 @@ import com.devfive.vespera.bridge.ReactiveTestSupport.FakeTransport;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.aot.hint.TypeReference;
@@ -18,10 +20,10 @@ import org.springframework.test.web.reactive.server.WebTestClient;
 import org.springframework.web.reactive.config.EnableWebFlux;
 
 /**
- * Runs inside {@link ReactiveNoServletClasspathTest}'s isolated class loader
- * (no servlet API, no Spring MVC): exercises the reactive proxy's buffered
- * and streaming paths and its autoconfiguration. Must not reference any
- * servlet / Spring MVC type itself.
+ * Runs inside the isolated class loader of {@link ReactiveNoServletClasspathTest}
+ * (no servlet API, no Spring MVC) or {@link ReactiveOlderReactorTest}: exercises
+ * the reactive proxy's buffered and streaming paths and its autoconfiguration.
+ * Must not reference any servlet / Spring MVC type itself.
  */
 public final class ReactiveIsolationDriver implements Callable<String> {
 
@@ -29,8 +31,22 @@ public final class ReactiveIsolationDriver implements Callable<String> {
     @EnableWebFlux
     static class WebFluxConfig {}
 
+    /** Runs this class, as {@code isolated} loads it, on the current thread. */
+    static void runIn(ClassLoader isolated) throws Exception {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(isolated);
+        try {
+            Callable<?> driver = (Callable<?>) Class.forName(ReactiveIsolationDriver.class.getName(), true, isolated)
+                    .getDeclaredConstructor().newInstance();
+            require("ok".equals(driver.call()), "the driver's answer");
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
     @Override
-    public String call() {
+    public String call() throws Exception {
         FakeTransport transport = new FakeTransport();
         VesperaReactiveProxyHandler handler = ReactiveTestSupport.handler(transport,
                 new ReactiveHeaderAppNameResolver("X-Vespera-App", List.of("admin")),
@@ -50,6 +66,13 @@ public final class ReactiveIsolationDriver implements Callable<String> {
         handler.handle(streamed).block(Duration.ofSeconds(5));
         require("data: a\n\ndata: b\n\n".equals(streamed.getResponse().getBodyAsString().block()),
                 "streamed body");
+
+        transport.pending = new CompletableFuture<>();
+        MockServerWebExchange later = MockServerWebExchange.from(MockServerHttpRequest.post("/x").body("hi"));
+        CompletableFuture<Void> answered = handler.handle(later).toFuture();
+        transport.pending.complete(transport.response);
+        answered.get(5, TimeUnit.SECONDS);
+        require("ok".equals(later.getResponse().getBodyAsString().block()), "a body Rust answers later");
 
         AtomicReference<String> failure = new AtomicReference<>();
         new ReactiveWebApplicationContextRunner()
