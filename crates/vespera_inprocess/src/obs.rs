@@ -388,18 +388,18 @@ pub fn stream_outcome(outcome: crate::StreamOutcome) {
 
 /// Run a streaming `tail` inside `span`, the dispatch span of the call that
 /// produced its response, and report its outcome there ([`stream_outcome`]).
-/// A resumable overflow streams its body after that span has closed.
+/// A resumable overflow streams its body after that span has closed.  Pinned
+/// by the caller, `tail` is stored once (see `bounded::Deadline::run`).
 pub async fn in_span(
-    span: Span,
-    tail: impl Future<Output = crate::StreamOutcome>,
+    span: &Span,
+    mut tail: Pin<&mut impl Future<Output = crate::StreamOutcome>>,
 ) -> crate::StreamOutcome {
-    let mut tail = std::pin::pin!(tail);
     // `Span::none()` (a materialised response) or a span no subscriber
     // records: nothing to enter or publish.
     let recording = !span.is_disabled();
     std::future::poll_fn(|cx| {
         let _entered = span.enter();
-        let _current = recording.then(|| DispatchSpanScope::enter(&span));
+        let _current = recording.then(|| DispatchSpanScope::enter(span));
         let Poll::Ready(outcome) = tail.as_mut().poll(cx) else {
             return Poll::Pending;
         };
@@ -472,10 +472,11 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
-        let outcome = runtime.block_on(in_span(Span::none(), async {
+        let tail = std::pin::pin!(async {
             tokio::task::yield_now().await;
             crate::StreamOutcome::Complete
-        }));
+        });
+        let outcome = runtime.block_on(in_span(&Span::none(), tail));
         assert_eq!(outcome, crate::StreamOutcome::Complete);
     }
 

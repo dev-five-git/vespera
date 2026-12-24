@@ -257,32 +257,26 @@ impl PendingDirectResponse {
         H: FnMut(&[u8]),
         F: FnMut(&[u8]) -> ControlFlow<()>,
     {
-        on_header(&self.head[..self.header_len]);
-        #[cfg(feature = "tracing")]
-        let span = self.span.clone();
-        let tail = self.stream_tail(&mut on_chunk);
+        let (header, read) = self.head.split_at(self.header_len);
+        on_header(header);
+        let tail = pin!(async {
+            // The body read so far: the bytes after the header, then the kept
+            // frame (two sink calls at most, each without a copy).
+            for read in [read, &self.tail] {
+                if !read.is_empty() && on_chunk(read).is_break() {
+                    return StreamOutcome::SinkStopped;
+                }
+            }
+            match self.body {
+                Some(body) => stream_body_tail(body, &mut on_chunk, true).await,
+                None => StreamOutcome::Complete,
+            }
+        });
         // The outcome is reported inside the overflowing dispatch's span,
         // as for every streaming mode (`obs::in_span`).
         #[cfg(feature = "tracing")]
-        let tail = crate::obs::in_span(span, tail);
+        let tail = crate::obs::in_span(&self.span, tail);
         tail.await
-    }
-
-    async fn stream_tail<F>(self, on_chunk: &mut F) -> StreamOutcome
-    where
-        F: FnMut(&[u8]) -> ControlFlow<()>,
-    {
-        // The body read so far: the bytes after the header, then the kept
-        // frame (two sink calls at most, each without a copy).
-        for read in [&self.head[self.header_len..], &self.tail[..]] {
-            if !read.is_empty() && on_chunk(read).is_break() {
-                return StreamOutcome::SinkStopped;
-            }
-        }
-        match self.body {
-            Some(body) => stream_body_tail(body, on_chunk, true).await,
-            None => StreamOutcome::Complete,
-        }
     }
 }
 

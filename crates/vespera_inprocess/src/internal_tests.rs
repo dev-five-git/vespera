@@ -199,17 +199,25 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
 /// their captured arguments in place, not `async fn`s, which move them into
 /// locals and keep both (rust-lang/rust#62958).  Measured on x86_64
 /// Windows, all features (= `tracing`) / default features, in bytes:
-/// `dispatch_from_bytes_async` 624 / 440, `dispatch_into_async` 720 / 520,
-/// `dispatch_into_async_borrowed` 688 / 504, `dispatch_streaming_async`
+/// `dispatch_from_bytes_async` 624 / 440, `dispatch_into_async` 704 / 504,
+/// `dispatch_into_async_borrowed` 664 / 480, `dispatch_streaming_async`
 /// 816 / 632, `dispatch_streaming_with_header_async` 632 / 448,
 /// `dispatch_bidirectional_streaming` 1104 / 896 (with `async fn` tails, and
 /// with `obs::instrument` taking the future instead of making it: 1296 / 568,
-/// 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).
+/// 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).  The rest of
+/// a response that did not fit `out`, `PendingDirectResponse::stream`: 544 /
+/// 416 (1280 / 568 with an `async fn` for its body part).
 /// Each bound leaves ~10% room for dependency growth.  The futures are only
 /// constructed, never polled.
 #[test]
 fn dispatch_futures_do_not_carry_the_parsed_header() {
     use std::ops::ControlFlow;
+
+    // `Send`: a host may spawn any of them.
+    fn size(future: &(impl Future + Send)) -> usize {
+        size_of_val(future)
+    }
+
     // `(tracing, default)`: a `tracing` future holds its span and its start.
     let bound = |tracing: usize, default: usize| {
         if cfg!(feature = "tracing") {
@@ -221,28 +229,38 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
 
     let mut out = [0u8; 1024];
     let borrowed = [0u8; 8];
+    let wire = crate::error_wire(500, "kept");
+    let crate::ResumableDirectWrite::Overflow(pending) = crate::resumable_from_wire(&mut [], wire)
+    else {
+        panic!("nothing fits an empty buffer");
+    };
     let sizes = [
         (
             "dispatch_from_bytes_async",
-            size_of_val(&crate::dispatch_from_bytes_async(Vec::new())),
+            size(&crate::dispatch_from_bytes_async(Vec::new())),
             bound(688, 480),
         ),
         (
             "dispatch_into_async",
-            size_of_val(&crate::dispatch_into_async(Vec::new(), &mut out)),
-            bound(792, 576),
+            size(&crate::dispatch_into_async(Vec::new(), &mut out)),
+            bound(776, 556),
         ),
         (
             "dispatch_into_async_borrowed",
-            size_of_val(&crate::dispatch_into_async_borrowed(
+            size(&crate::dispatch_into_async_borrowed(
                 &borrowed,
                 &mut [0u8; 1024],
             )),
-            bound(760, 560),
+            bound(732, 528),
+        ),
+        (
+            "PendingDirectResponse::stream",
+            size(&pending.stream(|_: &[u8]| {}, |_: &[u8]| ControlFlow::Continue(()))),
+            bound(600, 460),
         ),
         (
             "dispatch_streaming_async",
-            size_of_val(&crate::dispatch_streaming_async(
+            size(&crate::dispatch_streaming_async(
                 Vec::new(),
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
@@ -250,7 +268,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
         ),
         (
             "dispatch_streaming_with_header_async",
-            size_of_val(&crate::dispatch_streaming_with_header_async(
+            size(&crate::dispatch_streaming_with_header_async(
                 Vec::new(),
                 |_: &[u8]| {},
                 |_: &[u8]| ControlFlow::Continue(()),
@@ -259,7 +277,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
         ),
         (
             "dispatch_bidirectional_streaming",
-            size_of_val(&crate::dispatch_bidirectional_streaming(
+            size(&crate::dispatch_bidirectional_streaming(
                 Vec::new(),
                 || crate::RequestChunk::End,
                 |_: &[u8]| ControlFlow::Continue(()),
