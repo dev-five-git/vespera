@@ -194,10 +194,13 @@ struct Variant {
 impl Variant {
     fn new(body: Cow<'static, [u8]>, suffix: &str) -> Self {
         let etag = format!("\"{:016x}-{:x}{suffix}\"", fnv1a64(&body), body.len());
+        // Leaked: a variant lives in a `static` document and is never dropped.
+        // A static header value is copied into each response; one that owns
+        // its text is reference counted, which every worker answering a docs
+        // request would do on the same cache line.
         Self {
-            etag: HeaderValue::try_from(etag)
-                .expect("hex digits, a fixed suffix and quotes are a valid header value"),
-            length: HeaderValue::from(body.len()),
+            etag: HeaderValue::from_static(etag.leak()),
+            length: HeaderValue::from_static(body.len().to_string().leak()),
             body,
         }
     }
@@ -649,8 +652,9 @@ fn qvalue<'a>(parameters: impl Iterator<Item = &'a str>) -> Option<u16> {
 
 /// Whether any `If-None-Match` field matches `etag` (RFC 9110 §13.1.2): `*`,
 /// or a listed entity tag whose opaque part equals ours under the weak
-/// comparison (`W/"x"` matches `"x"`). A malformed list matches nothing from
-/// the first malformed element on, so the full document is sent.
+/// comparison (`W/"x"` matches `"x"`). A malformed list (one that holds a `*`
+/// is) matches nothing from the first malformed element on, so the full
+/// document is sent.
 fn if_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     let ours = etag.as_bytes();
     let opaque = &ours[1..ours.len() - 1];
@@ -661,18 +665,15 @@ fn if_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
 }
 
 fn list_matches(mut list: &[u8], opaque: &[u8]) -> bool {
+    if list.trim_ascii() == b"*" {
+        return true;
+    }
     loop {
         let start = list
             .iter()
             .position(|byte| !matches!(byte, b' ' | b'\t' | b','))
             .unwrap_or(list.len());
         list = &list[start..];
-        let Some(&first) = list.first() else {
-            return false;
-        };
-        if first == b'*' {
-            return true;
-        }
         let tag = list.strip_prefix(b"W/").unwrap_or(list);
         let Some(quoted) = tag.strip_prefix(b"\"") else {
             return false;
