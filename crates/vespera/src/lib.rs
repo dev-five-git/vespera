@@ -84,7 +84,7 @@
 //! | `inprocess` | no | `inprocess` — drive a `Router` in-process without a TCP socket |
 //! | `jni` | no | `jni`, `jni_app!` / `jni_apps!` — embed the app in a Java/Spring host |
 //! | `ffi` | no | `ffi_app!` / `ffi_apps!` + the C ABI (`inprocess::ffi`, header `vespera.h`) — embed the app in a C/C++, Go, Python, .NET or Node host |
-//! | `tracing` | no | `tracing` spans/events for in-process / JNI dispatch (`vespera.dispatch` span, error/panic events) cron diagnostics (target `vespera::cron`) instead of `eprintln!`, and multipart temp-file failure sources (target `vespera::multipart`); with `inprocess` / `jni` it also turns on `matched-path` |
+//! | `tracing` | no | `tracing` spans/events for in-process / JNI dispatch (`vespera.dispatch` span, error/panic events) cron diagnostics (target `vespera::cron`) instead of stderr, and multipart temp-file failure sources (target `vespera::multipart`); with `inprocess` / `jni` it also turns on `matched-path` |
 //! | `matched-path` | no | axum's `MatchedPath` extractor (`axum::extract::MatchedPath`); axum then boxes it into every routed request |
 //! | `original-uri` | no | axum's `OriginalUri` extractor (`axum::extract::OriginalUri`); axum then clones the request URI into every request |
 //!
@@ -352,6 +352,19 @@ pub use tower_service;
 #[cfg(feature = "validation")]
 #[doc(hidden)]
 pub mod __validation;
+
+/// Write one diagnostic line to stderr, or drop it when stderr cannot be
+/// written (a supervisor closed its read end).  Not `eprintln!`, which panics
+/// then: that would end a cron job's schedule, or poison a validation regex,
+/// over a message.
+#[cfg(all(
+    not(feature = "tracing"),
+    any(feature = "cron", feature = "validation")
+))]
+fn warn(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "vespera: {message}");
+}
 
 /// Unit-test subscriber for the `tracing` diagnostics (tracing builds only).
 #[cfg(all(test, feature = "tracing"))]

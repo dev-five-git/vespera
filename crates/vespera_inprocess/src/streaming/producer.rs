@@ -5,6 +5,7 @@
 //!
 //! Split out of `streaming.rs` to keep that file within the 1000-line cap.
 
+use std::cell::OnceCell;
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::Ordering;
@@ -281,9 +282,8 @@ where
     /// cannot interleave with the dispatcher's finish + "was it started?"
     /// check ([`BidiShared::finish`]).
     fn start_producer(&mut self, pull: P, permit: Option<SlotPermit>) -> bool {
-        let shared = Arc::clone(&self.shared);
-        let mut slot = shared.lock_slot();
-        if shared.finished() {
+        let mut slot = self.shared.lock_slot();
+        if self.shared.finished() {
             return false;
         }
         // Bounded mpsc (see effective_streaming_channel_capacity) — gives
@@ -292,7 +292,7 @@ where
         // unpolled bodies avoid both pieces of setup.
         // The polling thread now waits on the producer for every chunk: a
         // host thread driving the dispatch spins briefly before it parks
-        // (cleared in `poll_frame` once the channel is done).
+        // (cleared in `poll_frame` once the channel is done, or on drop).
         crate::park::set_spin_waits(true);
         let (tx, rx) = tokio::sync::mpsc::channel::<RequestFrame>(self.capacity);
         self.rx = Some(rx);
@@ -303,6 +303,16 @@ where
             Arc::clone(&self.shared),
         ));
         true
+    }
+}
+
+impl<P> Drop for ChannelBody<P> {
+    /// A handler may drop the body while the producer still feeds it (an upload
+    /// it refuses half-way): this thread no longer waits on the producer then.
+    fn drop(&mut self) {
+        if self.rx.is_some() {
+            crate::park::set_spin_waits(false);
+        }
     }
 }
 
@@ -408,7 +418,9 @@ fn recv_frame(
 
 /// The producer thread's wake-up: its [`Parker`] (registered in the shared
 /// state, so [`BidiShared::finish`] can wake it) and a [`Waker`] over it for
-/// the channel.  Built ONCE per producer, on the producer thread.
+/// the channel.  Built at most ONCE per producer, on the producer thread, by the
+/// first send that finds the channel full: a source slower than the handler (an
+/// upload from a network client) never needs one.
 pub(super) struct ProducerWake {
     parker: Arc<Parker>,
     waker: Waker,
@@ -416,7 +428,7 @@ pub(super) struct ProducerWake {
 
 impl ProducerWake {
     /// A wake-up for the current thread, registered with `shared`.
-    pub(super) fn register(shared: &BidiShared) -> Self {
+    fn register(shared: &BidiShared) -> Self {
         let parker = Arc::new(Parker::new());
         shared.register_producer(&parker);
         let waker = Waker::from(Arc::clone(&parker));
@@ -433,20 +445,23 @@ impl ProducerWake {
 /// thread, the producer slot and the host pull closure, and make every such
 /// dispatch wait out [`REQUEST_PRODUCER_JOIN_GRACE`].
 ///
-/// A wait costs no allocation and no lock beyond the channel's own: the
-/// per-producer waker is reused, and `finish` wakes the registered parker
-/// (see the protocol in `streaming/shared.rs`).
+/// A wait costs no allocation and no lock beyond the channel's own, except the
+/// producer's first one, which sets up `wake`: the per-producer waker is
+/// reused, and `finish` wakes the registered parker (see the protocol in
+/// `streaming/shared.rs`).
 pub(super) fn send_frame(
     tx: &tokio::sync::mpsc::Sender<RequestFrame>,
     frame: RequestFrame,
     shared: &BidiShared,
-    wake: &ProducerWake,
+    wake: &OnceCell<ProducerWake>,
 ) -> bool {
     let frame = match tx.try_send(frame) {
         Ok(()) => return true,
         Err(TrySendError::Closed(_)) => return false,
         Err(TrySendError::Full(frame)) => frame,
     };
+    // Registered before the wait's `finished` check (the finish protocol).
+    let wake = wake.get_or_init(|| ProducerWake::register(shared));
     let mut reserve = pin!(tx.reserve());
     let mut cx = Context::from_waker(&wake.waker);
     // `None`: the dispatch finished first; `Some(Err(_))`: the receiver is
@@ -464,7 +479,7 @@ pub(super) fn send_frame(
 }
 
 fn spawn_request_producer<P>(
-    mut pull: P,
+    pull: P,
     tx: tokio::sync::mpsc::Sender<RequestFrame>,
     permit: Option<SlotPermit>,
     shared: Arc<BidiShared>,
@@ -476,23 +491,7 @@ where
         // Producer slot: released when this blocking task ends — or when the
         // runtime drops it unrun at shutdown.
         let _permit = permit;
-        // Registered once, before the first `finished` check below (see the
-        // finish protocol in `streaming/shared.rs`).
-        let wake = ProducerWake::register(&shared);
-        // Fallback sender for the OUTER panic guard: if any panic escapes
-        // the producer loop below (not just `pull()`, but `Bytes::from`, the
-        // chunk-splitter `while`, or `send_frame`), the catch below
-        // surfaces it as `StreamAbort` so axum sees an errored body — the
-        // same "no silent truncation" discipline the prior per-pull catch
-        // enforced, now extended to the whole loop body.  `mpsc::Sender`'s
-        // `Clone` is a single `Arc` bump paid ONCE per producer spawn (not
-        // per chunk); the outer `tx` still moves into the closure below so
-        // the happy path uses exactly one sender.
-        let tx_fallback = tx.clone();
-        // Borrowed by the loop: every send gives up once the dispatch
-        // finished, see `send_frame`.
-        let state: &BidiShared = &shared;
-        let wake_ref = &wake;
+        let wake = OnceCell::new();
         // ONE outer `catch_unwind` (installed once per producer spawn, not
         // per chunk): a panic ANYWHERE in the loop body — `pull()`,
         // `Bytes::from`, the chunk splitter, `send_frame`, the empty-pull
@@ -500,7 +499,10 @@ where
         // never accepted as a complete request body (a panic unwinding out of
         // the `spawn_blocking` task would otherwise be a silently discarded
         // `JoinError` and a clean end-of-stream).
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Owned by the loop: the host closure is released before the
+            // channel closes.
+            let mut pull = pull;
             // `End` ends the stream; an empty `Data(_)` is skipped (it's not
             // EOF); `Error` forwards a `StreamAbort` so the body errors out
             // instead of ending cleanly.  A failed `send_frame` means the
@@ -515,21 +517,21 @@ where
             let max_chunk = crate::config::streaming_chunk_bytes();
             // A body that outlived the dispatch never reads the host source
             // again (its caller frame may be gone).
-            while !state.finished() {
+            while !shared.finished() {
                 let next = pull();
-                if forward_chunk(next, &tx, state, wake_ref, &mut empty, max_chunk).is_break() {
+                if forward_chunk(next, &tx, &shared, &wake, &mut empty, max_chunk).is_break() {
                     break;
                 }
             }
         }));
         // Any panic that escaped the loop above surfaces here as a
-        // `StreamAbort` on the pre-cloned fallback sender — best-effort,
-        // a no-op if the receiver is already gone.
+        // `StreamAbort` — best-effort, a no-op if the receiver is already
+        // gone.
         if outcome.is_err() {
-            let _ = send_frame(&tx_fallback, Err(StreamAbort), &shared, &wake);
+            let _ = send_frame(&tx, Err(StreamAbort), &shared, &wake);
         }
-        // tx / tx_fallback dropped at end of scope → axum sees end-of-stream
-        // (or the forwarded error above).
+        // axum sees end-of-stream (or the forwarded error above).
+        drop(tx);
     })
 }
 
@@ -540,7 +542,7 @@ fn forward_chunk(
     next: RequestChunk,
     tx: &tokio::sync::mpsc::Sender<RequestFrame>,
     state: &BidiShared,
-    wake: &ProducerWake,
+    wake: &OnceCell<ProducerWake>,
     empty: &mut EmptyPullBackoff,
     max_chunk: usize,
 ) -> std::ops::ControlFlow<()> {

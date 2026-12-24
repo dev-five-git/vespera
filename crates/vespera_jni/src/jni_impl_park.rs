@@ -22,7 +22,7 @@
 //! # Task context of the first poll
 //!
 //! The first poll runs on the Java caller thread with the shared runtime's
-//! context entered (`RuntimeLease::enter_host`, a no-op waker), **outside any Tokio
+//! context entered (`RuntimeLease::poll_host`, a no-op waker), **outside any Tokio
 //! task and outside `block_on`**; only a `Pending` remainder becomes a task.
 //! So, in this mode only, one request can observe two task contexts:
 //!
@@ -43,8 +43,8 @@
 //! (every request runs as one `dispatchAsync` task).  Wrapping the first
 //! poll in a task would cost the cross-thread hand-off this mode removes.
 
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::ptr;
 use std::task::{Context, Poll, Waker};
 
 use futures_util::FutureExt;
@@ -52,17 +52,19 @@ use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::jbyteArray;
 
-use super::async_dispatch::SpawnScope;
+use super::async_dispatch::{SpawnScope, deliver};
 use super::{
-    AsyncCompletion, async_overloaded_wire, clear_pending_exception, guard_byte_array_symbol,
-    panic_wire, read_request_byte_array, runtime, runtime_unavailable_wire,
-    try_acquire_async_permit, wire_byte_array,
+    AsyncCompletion, WireResponse, async_overloaded_wire, caught_panic_wire, dispatch_for_array,
+    guard_byte_array_symbol, pieces_byte_array, read_request_byte_array, runtime,
+    runtime_unavailable_wire, try_acquire_async_permit,
 };
+use crate::daemon_env::GlobalRef;
+use crate::raw_jni::LocalEnv;
 
 /// What the first poll left for the Java caller to do.
 enum PollFirst {
     /// Finished on the calling thread: hand this wire back.
-    Done(Vec<u8>),
+    Done(WireResponse),
     /// Still pending: a Tokio worker completes the `CompletableFuture`.
     Spawned,
 }
@@ -82,92 +84,70 @@ enum PollFirst {
 /// parks on a future nobody else can cancel.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPollFirst0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     future_obj: JObject<'local>,
     request_bytes: JByteArray<'local>,
 ) -> jbyteArray {
-    guard_byte_array_symbol(&mut unowned_env, |env| {
+    guard_byte_array_symbol(&unowned_env, |env, _| {
         // Same contract as `dispatch0`: a null future is rejected before any
         // permit or dispatch, so a spawned remainder never holds a null ref.
         if future_obj.is_null() {
-            let _ = env.throw_new(
+            env.throw_new(
                 jni::jni_str!("java/lang/IllegalArgumentException"),
                 jni::jni_str!("future must not be null"),
             );
-            return Ok(JObject::null());
+            return ptr::null_mut();
         }
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            super::streaming_buffer::drain_graveyard();
-            poll_first(env, &future_obj, &request_bytes)
-        }))
-        .unwrap_or_else(|_| PollFirst::Done(panic_wire()));
-        match outcome {
-            PollFirst::Done(wire) => wire_byte_array(env, &wire),
-            PollFirst::Spawned => Ok(JObject::null()),
+        super::streaming_buffer::drain_graveyard();
+        match poll_first(env, &future_obj, &request_bytes) {
+            PollFirst::Done(response) => pieces_byte_array(env, response.pieces()),
+            PollFirst::Spawned => ptr::null_mut(),
         }
     })
 }
 
 fn poll_first(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     future_obj: &JObject<'_>,
     request_bytes: &JByteArray<'_>,
 ) -> PollFirst {
     let Some(permit) = try_acquire_async_permit() else {
-        return PollFirst::Done(async_overloaded_wire());
+        return PollFirst::Done(async_overloaded_wire().into());
     };
     let input = match read_request_byte_array(env, request_bytes) {
         Ok(input) => input,
-        Err(wire) => return PollFirst::Done(wire),
+        Err(wire) => return PollFirst::Done(wire.into()),
     };
     let Some(runtime) = runtime() else {
-        return PollFirst::Done(runtime_unavailable_wire());
+        return PollFirst::Done(runtime_unavailable_wire().into());
     };
-    let mut dispatch = Box::pin(
-        AssertUnwindSafe(vespera_inprocess::dispatch_from_bytes_async(input)).catch_unwind(),
-    );
+    let mut dispatch = Box::pin(AssertUnwindSafe(dispatch_for_array(input)).catch_unwind());
     // The no-op waker is never relied on: a `Pending` future is spawned, and
     // the task's first poll re-registers every wake-up with the real waker.
-    let first = {
-        let _context = runtime.enter_host();
-        dispatch
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
+    let first = runtime.poll_host(dispatch.as_mut(), &mut Context::from_waker(Waker::noop()));
+    let answer = |done: std::thread::Result<WireResponse>| {
+        done.unwrap_or_else(|payload| caught_panic_wire(payload).into())
     };
-    match first {
-        Poll::Ready(Ok(wire)) => return PollFirst::Done(wire),
-        Poll::Ready(Err(_)) => return PollFirst::Done(panic_wire()),
-        Poll::Pending => {}
+    if let Poll::Ready(done) = first {
+        return PollFirst::Done(answer(done));
     }
 
-    let promoted = env
-        .get_java_vm()
-        .and_then(|jvm| env.new_global_ref(future_obj).map(|future| (jvm, future)));
-    let Ok((jvm, future)) = promoted else {
+    // SAFETY: this native method's own env, left clean by the request
+    // read; `future_obj` is non-null (checked by the symbol).
+    let promoted = unsafe { GlobalRef::new(env, future_obj.as_raw()) };
+    let Some(future) = promoted else {
         // Cannot complete the Java future from a worker: finish here instead
         // (pinned, but correct) rather than failing the request.
-        clear_pending_exception(env);
-        let wire = runtime.block_on(dispatch).unwrap_or_else(|_| panic_wire());
-        return PollFirst::Done(wire);
+        return PollFirst::Done(answer(runtime.block_on(dispatch)));
     };
     // Completes the future exactly once: with the response, or with a `503`
     // if the runtime drops the task first. A panic out of `spawn` leaves the
     // completion to the caller, which answers the panic wire through its
     // return value (see `AsyncCompletion::drop`).
-    let completion = AsyncCompletion {
-        jvm,
-        future: Some(future),
-    };
+    let completion = AsyncCompletion(Some(future));
     let handle = runtime.handle();
     let _spawning = SpawnScope::enter();
-    handle.spawn(async move {
-        // Lease held until the completion so `shutdown_runtime` drains it;
-        // the permit is released just before, as in `dispatchAsync`.
-        let _lease = runtime;
-        let wire = dispatch.await.unwrap_or_else(|_| panic_wire());
-        drop(permit);
-        completion.complete(&wire);
-    });
+    handle.spawn(deliver(dispatch, answer, permit, runtime, completion));
     PollFirst::Spawned
 }

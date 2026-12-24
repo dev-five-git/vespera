@@ -1,6 +1,5 @@
-//! Ready-frame coalescing for the header-first streaming body tail.
+//! The header-first streaming body tail and its ready-frame coalescing.
 
-use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::task::Poll;
@@ -9,13 +8,75 @@ use axum::body::Body;
 use bytes::Bytes;
 use http_body::Body as _;
 
-type NextFrame = Option<Result<http_body::Frame<Bytes>, axum::Error>>;
+use super::StreamOutcome;
 
-/// Poll `body` for its next frame exactly once, without waiting: `Pending`
-/// means the body has nothing ready right now (its waker is registered, so a
-/// following `body.frame().await` resumes normally).
-pub(super) fn poll_frame_now(body: &mut Body) -> impl Future<Output = Poll<NextFrame>> + '_ {
-    std::future::poll_fn(move |cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx)))
+/// Post-header body tail shared by every header-first streaming path and
+/// [`crate::PendingDirectResponse::stream`]: frame-by-frame delivery with
+/// ready-frame coalescing and (with `flush_hints`) an empty-chunk flush hint
+/// before the body waits.  The header was just delivered, so it starts
+/// "unflushed".
+///
+/// Frames that are already available are coalesced into one sink call (fewer
+/// FFI crossings for bodies made of many small frames), and only when the body
+/// actually waits is the batch delivered — followed by a flush hint on the
+/// header-first paths, so a latency-sensitive stream (SSE, chunked progress)
+/// reaches the client now instead of sitting in the host's output buffer.  A
+/// body that never waits (an in-memory payload) is never flushed early, so bulk
+/// throughput is unchanged.  All of it happens inside the poll that found the
+/// body waiting, whose waker the body has: it is polled once per wake-up.
+pub async fn stream_body_tail<F>(
+    mut body: Body,
+    on_chunk: &mut F,
+    flush_hints: bool,
+) -> StreamOutcome
+where
+    F: FnMut(&[u8]) -> ControlFlow<()>,
+{
+    let mut batch = FrameBatch::new(crate::config::streaming_chunk_bytes());
+    // Something (the header, then body bytes) reached the sink since the
+    // last flush hint.
+    let mut unflushed = flush_hints;
+    std::future::poll_fn(move |cx| {
+        while let Poll::Ready(next) = Pin::new(&mut body).poll_frame(cx) {
+            let Some(Ok(frame)) = next else {
+                // The end — or the response body aborted mid-stream after the
+                // header was committed: status/headers can no longer change, so
+                // deliver what was already produced and surface the truncation
+                // so the host can abort the transport instead of sending a
+                // clean terminator over a short body.
+                if batch.deliver(on_chunk).is_break() {
+                    return Poll::Ready(StreamOutcome::SinkStopped);
+                }
+                return Poll::Ready(if next.is_none() {
+                    StreamOutcome::Complete
+                } else {
+                    StreamOutcome::BodyError
+                });
+            };
+            // A non-data frame (trailers) maps to an empty chunk: skipped.
+            let data = frame.into_data().unwrap_or_default();
+            if data.is_empty() {
+                continue;
+            }
+            unflushed = flush_hints;
+            // The chunk sink asked to stop (e.g. the host's output sink
+            // failed).  The header is already committed, so report the
+            // truncation to the caller.
+            if batch.push(data, on_chunk).is_break() {
+                return Poll::Ready(StreamOutcome::SinkStopped);
+            }
+        }
+        // The body waits.
+        if batch.deliver(on_chunk).is_break() {
+            return Poll::Ready(StreamOutcome::SinkStopped);
+        }
+        batch.idle();
+        if std::mem::take(&mut unflushed) && on_chunk(&[]).is_break() {
+            return Poll::Ready(StreamOutcome::SinkStopped);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// Coalesces response frames that are ready back-to-back into one sink call.

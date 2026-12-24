@@ -31,24 +31,23 @@
 //! keeps reachable.  Code that reaches them anyway — reflection with
 //! `setAccessible`, `MethodHandles.privateLookupIn`, a hand-written JNI
 //! `CallStatic*` — already holds a capability equivalent to arbitrary memory
-//! access (`Unsafe`, JNI), so they add nothing for it.  The one path that
-//! needs no such capability is a **split package**: on the class path, any
-//! JAR may define its own class in `com.devfive.vespera.bridge` and call the
-//! package-private natives directly.  The bridge JAR must therefore seal the
-//! package (`Sealed: true` in its manifest; on the module path strong
-//! encapsulation already closes it) — the JVM then refuses a class of that
-//! package from any other code source.  That manifest entry is part of this
-//! contract: without it the boundary is a convention, not an enforcement.
+//! access (`Unsafe`, JNI), so they add nothing for it.  On the class path a
+//! JAR may also define its own class in `com.devfive.vespera.bridge` (a split
+//! package) and call the package-private natives directly.  The bridge JAR is
+//! not sealed against that on purpose (`DirectStash` says why): sealing would
+//! stop neither reflection nor a native library such a JAR brings along.  The
+//! boundary is a convention between trusted code, not an enforcement.
 
 use jni::EnvUnowned;
-use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteBuffer, JClass};
+use jni::strings::JNIStr;
 use jni::sys::{jint, jlong};
 
 use super::{
-    block_on_shared_runtime, clear_pending_exception, discard_panic_payload, panic_wire,
-    runtime_unavailable_wire, streaming_buffer::drain_graveyard,
+    block_on_shared_runtime, discard_panic_payload, panic_wire, runtime_unavailable_wire,
+    streaming_buffer::drain_graveyard,
 };
+use crate::raw_jni::{self, LocalEnv};
 
 // Overflow stash + the resumable / fetch / discard symbols bound to
 // `com.devfive.vespera.bridge.DirectStash` (`stream0` lives in
@@ -114,31 +113,27 @@ fn ranges_overlap(a0: usize, a_len: usize, b0: usize, b_len: usize) -> bool {
 
 /// Address and capacity of a direct `ByteBuffer`: `GetDirectBufferAddress` +
 /// `GetDirectBufferCapacity`, ONE raw JNI call each (the `jni` wrappers add a
-/// pending-exception pre-check to each: 4 calls).  Same errors as those
-/// wrappers: `NullPtr` for a null reference or a `NULL` address (a heap /
-/// non-direct buffer), `JniCall(Unknown)` for capacity `-1`.  Neither query
-/// throws, so the thread stays clean on every path.
+/// pending-exception pre-check to each: 4 calls).  `Err` is the message of
+/// the `RuntimeException` for an unusable buffer: a `NULL` address (a heap /
+/// non-direct buffer) or capacity `-1`.  Neither query throws, so the thread
+/// stays clean on every path.
 ///
-/// Callers run it on a native-method thread before any other JNI call of
-/// that method (or after ones that left the thread clean), which is the
-/// `CLEAN` precondition of [`crate::raw_jni`].
+/// Callers run it with a non-null `buf` on a native-method thread before any
+/// other JNI call of that method (or after ones that left the thread clean),
+/// which is the `CLEAN` precondition of [`crate::raw_jni`].
 fn direct_region(
-    env: &jni::Env<'_>,
+    env: LocalEnv<'_>,
     buf: &JByteBuffer<'_>,
-) -> jni::errors::Result<(*mut u8, usize)> {
-    if buf.is_null() {
-        return Err(jni::errors::Error::NullPtr("direct buffer argument"));
-    }
-    let env_ptr = env.get_raw();
-    let raw = buf.as_raw();
-    // SAFETY: `env_ptr` is the current thread's env, no exception is pending
-    // (see above), and `raw` is the non-null `ByteBuffer` local ref the JVM
-    // passed to the native method.
-    let addr = unsafe { crate::raw_jni::direct_buffer_address(env_ptr, raw) }
-        .ok_or(jni::errors::Error::NullPtr("GetDirectBufferAddress result"))?;
+) -> Result<(*mut u8, usize), &'static JNIStr> {
+    // SAFETY: the current thread's env, no exception is pending (see above),
+    // and `buf` is the non-null `ByteBuffer` local ref the JVM passed to the
+    // native method.
+    let addr = unsafe { raw_jni::direct_buffer_address(env.raw(), buf.as_raw()) }.ok_or(
+        jni::jni_str!("Rust error: Null pointer in GetDirectBufferAddress result"),
+    )?;
     // SAFETY: as above.
-    let cap = unsafe { crate::raw_jni::direct_buffer_capacity(env_ptr, raw) }
-        .ok_or(jni::errors::Error::JniCall(jni::errors::JniError::Unknown))?;
+    let cap = unsafe { raw_jni::direct_buffer_capacity(env.raw(), buf.as_raw()) }
+        .ok_or(jni::jni_str!("Rust error: JNI call failed"))?;
     Ok((addr, cap))
 }
 
@@ -272,7 +267,8 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDir
     in_len: jint,
     out_buf: JByteBuffer<'local>,
 ) -> jint {
-    run_direct_symbol(unowned_env, &in_buf, in_len, &out_buf, |input, out| {
+    let env = LocalEnv::of(&unowned_env);
+    run_direct_symbol(env, &in_buf, in_len, &out_buf, |input, out| {
         if let Some(code) = undersized_out_code(out.len()) {
             return Some(code);
         }
@@ -296,61 +292,70 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDir
 /// slice (see the safety invariants on
 /// [`Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDirect0`]) and
 /// returns the `jint` code, or `None` when the runtime is unavailable.
-fn run_direct_symbol<'local>(
-    mut unowned_env: EnvUnowned<'local>,
-    in_buf: &JByteBuffer<'local>,
+fn run_direct_symbol(
+    env: LocalEnv<'_>,
+    in_buf: &JByteBuffer<'_>,
     in_len: jint,
-    out_buf: &JByteBuffer<'local>,
+    out_buf: &JByteBuffer<'_>,
     dispatch: impl FnOnce(&[u8], &mut [u8]) -> Option<jint>,
 ) -> jint {
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unowned_env
-            .with_env(|env| -> jni::errors::Result<jint> {
-                drain_graveyard();
-                if in_buf.is_null() || out_buf.is_null() {
-                    let _ = env.throw_new(
-                        jni::jni_str!("java/lang/IllegalArgumentException"),
-                        jni::jni_str!("in and out direct buffers must not be null"),
-                    );
-                    return Ok(DIRECT_UNREPRESENTABLE);
-                }
-                // Resolve the OUTPUT buffer FIRST, so any *later* failure
-                // (notably an invalid `in_buf`) can still write a decodable
-                // wire response into it instead of throwing — upholding the
-                // dispatch* family contract that every failure yields a wire
-                // response.  An output-resolution failure (null ⇒ heap buffer,
-                // or JVM trouble) has no buffer to write into, so it propagates
-                // via `?` → the RuntimeException `resolve` maps it to (defense
-                // in depth behind the Java-side isDirect()/isReadOnly() guard).
-                let (out_addr, out_cap) = direct_region(env, out_buf)?;
-                debug_assert!(
-                    !out_addr.is_null(),
-                    "JNI direct output buffer address must be non-null"
-                );
-                // An address-level failure of a non-null `in_buf` (a heap /
-                // non-direct buffer) becomes the `400` wire of
-                // `dispatch_regions`.  GetDirectBufferAddress returns NULL
-                // without raising a Java exception, but clear defensively so
-                // the wire response is delivered with no exception in flight.
-                let input = direct_region(env, in_buf).map_or_else(
-                    |_| {
-                        clear_pending_exception(env);
-                        None
-                    },
-                    |(addr, cap)| Some((addr.cast_const(), cap)),
-                );
-                // SAFETY: both regions were just resolved from direct buffers
-                // pinned by their live `in_buf` / `out_buf` local refs for the
-                // whole call (invariant 1 of `dispatchDirect0`); `out_buf` is
-                // writable by the Java wrapper's `isReadOnly()` guard (SEC-2).
-                Ok(unsafe { dispatch_regions(input, in_len, out_addr, out_cap, dispatch) })
-            })
-            .resolve::<ThrowRuntimeExAndDefault>()
+        drain_graveyard();
+        if in_buf.is_null() || out_buf.is_null() {
+            env.throw_new(
+                jni::jni_str!("java/lang/IllegalArgumentException"),
+                jni::jni_str!("in and out direct buffers must not be null"),
+            );
+            return DIRECT_UNREPRESENTABLE;
+        }
+        // Resolve the OUTPUT buffer FIRST, so any *later* failure
+        // (notably an invalid `in_buf`) can still write a decodable
+        // wire response into it instead of throwing — upholding the
+        // dispatch* family contract that every failure yields a wire
+        // response.  An output-resolution failure (null ⇒ heap buffer,
+        // or JVM trouble) has no buffer to write into, so it throws a
+        // RuntimeException (defense in depth behind the Java-side
+        // isDirect()/isReadOnly() guard).
+        let (out_addr, out_cap) = match direct_region(env, out_buf) {
+            Ok(region) => region,
+            Err(problem) => {
+                env.throw_new(jni::jni_str!("java/lang/RuntimeException"), problem);
+                return DIRECT_UNREPRESENTABLE;
+            }
+        };
+        // An address-level failure of a non-null `in_buf` (a heap /
+        // non-direct buffer) becomes the `400` wire of
+        // `dispatch_regions`.  GetDirectBufferAddress returns NULL
+        // without raising a Java exception, but clear defensively so
+        // the wire response is delivered with no exception in flight.
+        let input = direct_region(env, in_buf).map_or_else(
+            |_| {
+                env.clear_exception();
+                None
+            },
+            |(addr, cap)| Some((addr.cast_const(), cap)),
+        );
+        // SAFETY: both regions were just resolved from direct buffers
+        // pinned by their live `in_buf` / `out_buf` local refs for the
+        // whole call (invariant 1 of `dispatchDirect0`); `out_buf` is
+        // writable by the Java wrapper's `isReadOnly()` guard (SEC-2).
+        unsafe { dispatch_regions(input, in_len, out_addr, out_cap, dispatch) }
     }));
     guarded.unwrap_or_else(|payload| {
         discard_panic_payload(payload);
-        DIRECT_UNREPRESENTABLE
+        throw_dispatch_panic(env)
     })
+}
+
+/// A panic outside the dispatch's own guard: no wire could be written, so it
+/// is reported as an exception (not as `Integer.MIN_VALUE` alone, which reads
+/// as "larger than 2 GiB").
+fn throw_dispatch_panic(env: LocalEnv<'_>) -> jint {
+    env.throw_new(
+        jni::jni_str!("java/lang/RuntimeException"),
+        jni::jni_str!("panic in Rust engine during a DIRECT dispatch"),
+    );
+    DIRECT_UNREPRESENTABLE
 }
 
 /// The JNI-free body of every direct symbol (buffer- and address-taking):
@@ -485,7 +490,7 @@ fn address_region(addr: jlong, len: jint) -> Option<(*mut u8, usize)> {
 /// `RuntimeException` is thrown: the caller releases whatever the dispatch
 /// left behind for a reply that will now never be read (it must not unwind).
 fn run_address_symbol(
-    mut unowned_env: EnvUnowned<'_>,
+    env: LocalEnv<'_>,
     in_addr: jlong,
     in_len: jint,
     out_addr: jlong,
@@ -494,13 +499,10 @@ fn run_address_symbol(
     after_panic: impl FnOnce(),
 ) -> jint {
     let Some((out_ptr, out_len)) = address_region(out_addr, out_cap) else {
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
-            let _ = env.throw_new(
-                jni::jni_str!("java/lang/IllegalArgumentException"),
-                jni::jni_str!("invalid direct out address or capacity"),
-            );
-            Ok(())
-        });
+        env.throw_new(
+            jni::jni_str!("java/lang/IllegalArgumentException"),
+            jni::jni_str!("invalid direct out address or capacity"),
+        );
         return DIRECT_UNREPRESENTABLE;
     };
     // The input region is `in_len` long: the caller proves `in_len <=
@@ -521,21 +523,12 @@ fn run_address_symbol(
         // The dispatch may have stashed its response before the panic: with
         // the handle zeroed below nobody could ever redeem or discard it.
         after_panic();
-        // No wire could be written: report it the way `fetchAt0` does (an
-        // exception, not `Integer.MIN_VALUE` alone, which reads as "larger
-        // than 2 GiB").  The handle area is zeroed first so a caller that
-        // ignored the exception never reads a stale stash token.
+        // The handle area is zeroed first so a caller that ignored the
+        // exception never reads a stale stash token.
         // SAFETY: `min(out_len, STASH_HANDLE_LEN)` bytes of the writable
         // `out` region (points 1–5 above).
         unsafe { std::ptr::write_bytes(out_ptr, 0, out_len.min(stash::STASH_HANDLE_LEN)) };
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
-            let _ = env.throw_new(
-                jni::jni_str!("java/lang/RuntimeException"),
-                jni::jni_str!("panic in Rust engine during a DIRECT dispatch"),
-            );
-            Ok(())
-        });
-        DIRECT_UNREPRESENTABLE
+        throw_dispatch_panic(env)
     })
 }
 
@@ -557,7 +550,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_address0<'loc
     // SAFETY: a native method is entered with no exception pending on the
     // current thread's env (`raw_jni`'s CLEAN precondition), and `buf` is
     // the non-null `ByteBuffer` local ref the JVM passed in.
-    unsafe { crate::raw_jni::direct_buffer_address(unowned_env.as_raw(), buf.as_raw()) }
+    unsafe { raw_jni::direct_buffer_address(unowned_env.as_raw(), buf.as_raw()) }
         .map_or(0, |addr| {
             jlong::try_from(addr.expose_provenance()).unwrap_or(0)
         })

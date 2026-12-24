@@ -66,7 +66,8 @@
 #            (LOOM_MAX_PREEMPTIONS=3) `-p vespera_inprocess --features
 #            runtime`: runtime lease gate vs shutdown drain
 #            (`runtime/gate.rs`) and the async in-flight cap shared by JNI and
-#            the C ABI (`runtime/in_flight.rs`), the host-thread `Parker` (`park.rs`) and the
+#            the C ABI (`runtime/in_flight.rs`), the host-thread `Parker` (`park.rs`), the
+#            cancellation registry (`cancel.rs`) and the
 #            producer finish protocol on the real `BidiShared` (`streaming/shared.rs`). Custom cfg, NOT
 #            `cfg(loom)` — that flips tokio into its own loom build
 #   features per-package feature isolation (`-p`, never `--workspace`: the
@@ -105,7 +106,8 @@
 #   minimal-versions (not a release gate: transitive deps float, so an
 #            upstream release can break it) workspace narrowed to crates/*,
 #            `cargo +nightly-2026-08-29 update -Z direct-minimal-versions`, then
-#            `cargo check --all-features` of the 5 published crates — keeps
+#            `cargo check --all-features` of the 5 published crates and the unit
+#            tests of all but the macro — keeps
 #            direct-dependency lower bounds honest (tokio >= 1.55, what the
 #            manifests ask for and the release the host-thread refusal probe
 #            in `runtime/host.rs` is tested against (`task::try_id` alone

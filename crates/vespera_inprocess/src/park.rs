@@ -124,17 +124,32 @@ impl Parker {
     /// clock is read only once the thread is about to sleep.
     #[cfg(all(any(test, feature = "runtime"), not(all(test, vespera_loom))))]
     pub fn park_timeout(&self, timeout: std::time::Duration) -> bool {
+        self.park_timeout_by(timeout, std::time::Instant::now)
+    }
+
+    /// [`Self::park_timeout`] by the clock `now` (the tests count its reads):
+    /// one read when the first sleep ends with the wake, as it usually does.
+    #[cfg(all(any(test, feature = "runtime"), not(all(test, vespera_loom))))]
+    fn park_timeout_by(
+        &self,
+        timeout: std::time::Duration,
+        now: impl Fn() -> std::time::Instant,
+    ) -> bool {
         if self.notified.swap(false, Ordering::AcqRel) {
             return true;
         }
-        let started = std::time::Instant::now();
-        while let Some(left) = timeout.checked_sub(started.elapsed()) {
+        let started = now();
+        let mut left = timeout;
+        loop {
             thread::park_timeout(left);
             if self.notified.swap(false, Ordering::AcqRel) {
                 return true;
             }
+            let Some(rest) = timeout.checked_sub(now() - started) else {
+                return false;
+            };
+            left = rest;
         }
-        false
     }
 
     /// loom has no timed park: the model waits for the wake.
@@ -270,6 +285,38 @@ mod tests {
         });
         assert!(parker.park_timeout(Duration::from_secs(60)), "late wake");
         waker.join().unwrap();
+    }
+
+    /// The clock is read once when the first sleep ends with the wake, again
+    /// only after a sleep that did not, and never for a wake already there.
+    #[test]
+    fn park_timeout_reads_the_clock_once_when_woken() {
+        const PATIENCE: Duration = Duration::from_secs(60);
+        let parker = Parker::new();
+        let started = std::time::Instant::now();
+        let reads = std::cell::Cell::new(0_u32);
+        // Every look at this clock is a minute after the one before.
+        let clock = || {
+            reads.set(reads.get() + 1);
+            started + PATIENCE * reads.get()
+        };
+        parker.unpark();
+        assert!(parker.park_timeout_by(PATIENCE, clock));
+        assert_eq!(reads.replace(0), 0);
+        // The wake lands between the look at the flag and the sleep.
+        let woken = parker.park_timeout_by(PATIENCE, || {
+            parker.unpark();
+            clock()
+        });
+        assert!(woken);
+        assert_eq!(reads.replace(0), 1);
+        // The OS token alone ends the sleeps: no wake until the time is up.
+        let woken = parker.park_timeout_by(PATIENCE, || {
+            std::thread::current().unpark();
+            clock()
+        });
+        assert!(!woken);
+        assert_eq!(reads.get(), 3, "start, exactly the patience, past it");
     }
 
     /// The spin request is the thread's own.

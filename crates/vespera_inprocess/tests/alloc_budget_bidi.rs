@@ -200,7 +200,7 @@ fn range(
 fn synthetic(uploads: usize, other: impl Fn(usize) -> (usize, usize)) -> Vec<Sample> {
     (0..uploads)
         .map(|i| Sample {
-            host: (20, 1_997),
+            host: (20, 1_933),
             other: other(i),
         })
         .collect()
@@ -388,18 +388,19 @@ fn bidirectional_allocation_budgets() {
 //   it arms a timer (a `Sleep` / timer-wheel entry) — up to
 //   `PRODUCER_HOST.extra` more, only under scheduling pressure.
 // * other — the runtime workers and the producer's blocking thread. The
-//   producer floor is the producer's own work (its parker and the host
-//   chunk it pulls). The extras are the runtime's, never the dispatch's: a
+//   producer floor is the host chunk the producer pulls: it makes its
+//   parker only when it has to wait. The extras are the runtime's: a
 //   worker woken while the host thread waits may allocate a 32-byte
 //   scheduler node, and a producer that found no idle blocking thread
 //   spawns one (`IDLE_BLOCKING_THREADS` makes that rare).
 //
-// Measured 2026-12-21 (Windows, 100 runs x 200 uploads with every core
-// loaded): package host floors 20 / 1997 B (inline) and 25 / 790199 B
-// (producer, 3 chunks pulled inline), other floors 0 and 2 / 262176 B
-// (the 4th chunk); extras seen: host +6 / +719 B, other +2 / +64 B. Workspace
-// host floors (`cargo test --workspace`): 22 / 4101 B and 27 / 792303 B; macOS
-// CI: 23 / 4165 B and 30 / 792623 B, identical in every upload.
+// Measured 2026-12-24 (Windows): package host floors 20 / 1933 B (inline) and
+// 25 / 790135 B (producer, 3 chunks pulled inline), other floors 0 and
+// 1 / 262144 B (the 4th chunk). Workspace host floors: 21 / 1949 B and
+// 26 / 790151 B. The macOS CI figures (23 / 4165 B and 30 / 792623 B, identical
+// in every upload) are older, from when the dispatch future was so large that a
+// debug `block_on` boxed it. Extras seen 2026-12-21 (100 runs x 200
+// uploads with every core loaded): host +6 / +719 B, other +2 / +64 B.
 const fn by_features(package: Bound, workspace: Bound) -> Bound {
     if cfg!(feature = "tracing") {
         workspace
@@ -418,8 +419,8 @@ const fn per_os(windows_linux: (usize, usize), macos: (usize, usize)) -> (usize,
     }
 }
 const INLINE_HOST: Bound = by_features(
-    bound((20, 1_997), (0, 0)),
-    bound(per_os((22, 4_101), (23, 4_165)), (0, 0)),
+    bound((20, 1_933), (0, 0)),
+    bound(per_os((21, 1_949), (23, 4_165)), (0, 0)),
 );
 // The inline worker figure. Round 3 (CI `Rust branch coverage`, run
 // 51048669178, Windows, llvm-cov build) saw one of 200 uploads with 4 allocations
@@ -436,9 +437,9 @@ const INLINE_OTHER: Bound = Bound {
     extra: (8, 2_048),
 };
 const PRODUCER_HOST: Bound = by_features(
-    bound((25, 790_199), (12, 2_048)),
-    bound(per_os((27, 792_303), (30, 792_623)), (12, 2_048)),
+    bound((25, 790_135), (12, 2_048)),
+    bound(per_os((26, 790_151), (30, 792_623)), (12, 2_048)),
 );
-const PRODUCER_OTHER: Bound = bound((2, 262_176), (16, 4_096));
+const PRODUCER_OTHER: Bound = bound((1, 262_144), (16, 4_096));
 /// Idle blocking threads made before the producer case.
 const IDLE_BLOCKING_THREADS: usize = 4;

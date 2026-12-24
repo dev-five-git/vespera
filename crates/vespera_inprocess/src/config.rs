@@ -1,6 +1,7 @@
 //! Process-wide streaming configuration (chunk size, channel
 //! capacity) — resolved once via `OnceLock`: setter > env > default.
 
+use std::io::Write;
 use std::sync::OnceLock;
 
 mod content_type;
@@ -79,15 +80,25 @@ fn parse_config_value(
     raw.map_or(default, |s| {
         s.trim().parse::<usize>().map_or_else(
             |_| {
-                eprintln!(
+                warn(format_args!(
                     "vespera: ignoring invalid {var_name}={s:?} \
                      (expected a non-negative integer); using the default {default}"
-                );
+                ));
                 default
             },
             |v| v.clamp(min, max),
         )
     })
+}
+
+/// Write one line to stderr, or drop it when stderr cannot be written.
+///
+/// Not `eprintln!`, which panics then (a supervisor that closed the read end
+/// of the host's stderr): inside a knob's `OnceLock` initialiser that would
+/// leave the knob unset and fail every dispatch, not just the first.  Every
+/// message of this crate and of `vespera_jni` goes this way.
+pub fn warn(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Look up `var_name` in the process environment and delegate to

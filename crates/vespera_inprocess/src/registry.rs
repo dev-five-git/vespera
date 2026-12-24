@@ -329,8 +329,7 @@ pub fn resolve_app(header: &WireRequestHeader) -> Result<&'static StoredApp, Vec
 }
 
 /// Call `$router` (a `&mut StoredApp`) with `$request`: the router itself,
-/// or (feature `tracing`) the one [`crate::obs::TracedApp::router_mut`] picks —
-/// an `Arc` clone, since that type exposes no `&mut` access to its routers.
+/// or (feature `tracing`) the one [`crate::obs::TracedApp::router_mut`] picks.
 /// A macro like `traced!`, so the variant compiled out of a build
 /// is not a body coverage could count.
 #[cfg(not(feature = "tracing"))]
@@ -388,39 +387,51 @@ thread_local! {
     /// the registered apps — first-wins and append-only, so an entry can
     /// never go stale) and dropped with the thread: one small `Vec` plus a
     /// router pointer per app per caller thread (Java virtual threads share
-    /// their carrier's).
-    static ROUTER_CACHE: RefCell<Vec<(&'static StoredApp, StoredApp)>> =
+    /// their carrier's).  A clone is out of it while it is being called.
+    static ROUTER_CACHE: RefCell<Vec<(&'static StoredApp, Option<StoredApp>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
 /// [`AppRouter::call`] for a registered app: through this thread's cached
-/// clone, or — when the cache is unavailable (borrowed by a re-entrant
-/// dispatch, or already destroyed during thread exit) — a fresh clone.
+/// clone, or — when there is none (first use, a nested dispatch, a cache
+/// already destroyed during thread exit) — a fresh one.
+///
+/// The clone is taken out of its slot for the call and put back after it:
+/// calling it inside the cache's closure moved the request and the route future
+/// (about 170 and 260 bytes) through that closure, five copies in all.  A drop
+/// puts it back, so that nothing is left to do with the returned future.
 fn call_registered(
     stored: &'static StoredApp,
     request: http::Request<axum::body::Body>,
 ) -> RouteFuture<Infallible> {
-    let mut request = Some(request);
-    let cached = ROUTER_CACHE
-        .try_with(|cache| {
-            let mut cache = cache.try_borrow_mut().ok()?;
-            let index = cache
-                .iter()
-                .position(|(key, _)| ptr::eq(*key, stored))
-                .unwrap_or_else(|| {
-                    cache.push((stored, stored.clone()));
-                    cache.len() - 1
-                });
-            let (_, router) = cache.get_mut(index)?;
-            Some(call_stored!(router, request.take()?))
-        })
-        .ok()
-        .flatten();
-    if let Some(future) = cached {
-        return future;
+    let mut cached = Cached(stored, None);
+    cached.swap();
+    let router = cached.1.get_or_insert_with(|| stored.clone());
+    call_stored!(router, request)
+}
+
+/// This thread's clone of a registered app, while it is out of the cache.
+struct Cached(&'static StoredApp, Option<StoredApp>);
+
+impl Cached {
+    /// Exchange what is held here with what the cache holds of the app.
+    #[inline]
+    fn swap(&mut self) {
+        let _ = ROUTER_CACHE.try_with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut() {
+                match cache.iter_mut().find(|(key, _)| ptr::eq(*key, self.0)) {
+                    Some((_, slot)) => std::mem::swap(slot, &mut self.1),
+                    None => cache.push((self.0, self.1.take())),
+                }
+            }
+        });
     }
-    // The cache was not used, so `request` was not taken.
-    call_stored!(&mut stored.clone(), request.unwrap_or_default())
+}
+
+impl Drop for Cached {
+    fn drop(&mut self) {
+        self.swap();
+    }
 }
 
 #[cfg(test)]
@@ -452,23 +463,22 @@ mod tests {
     #[tokio::test]
     async fn registered_app_is_called_through_one_cached_clone_per_thread() {
         let stored = registered("registry_cache_unit");
+        // Whether each slot of the app holds its clone.
         let cached = || {
             ROUTER_CACHE.with(|cache| {
-                cache
-                    .borrow()
-                    .iter()
-                    .filter(|(key, _)| ptr::eq(*key, stored))
-                    .count()
+                let cache = cache.borrow();
+                let slots = cache.iter().filter(|(key, _)| ptr::eq(*key, stored));
+                slots.map(|(_, clone)| clone.is_some()).collect::<Vec<_>>()
             })
         };
-        assert_eq!(cached(), 0);
+        assert_eq!(cached(), [false; 0]);
         for _ in 0..3 {
             assert_eq!(
                 status(AppRouter::Registered(stored).call(get("/"))).await,
                 200
             );
         }
-        assert_eq!(cached(), 1, "one entry, reused");
+        assert_eq!(cached(), [true], "one entry, reused");
     }
 
     #[tokio::test]

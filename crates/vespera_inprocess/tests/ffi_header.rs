@@ -35,6 +35,15 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
+/// MSVC reads a header without a byte order mark in the code page of the
+/// machine: under 949 (Korean), 932 or 936 every character beyond ASCII gave
+/// warning C4819 in the host's build, an error with `/WX`.
+#[test]
+fn the_header_is_ascii() {
+    let beyond = HEADER.lines().find(|line| !line.is_ascii());
+    assert_eq!(beyond, None);
+}
+
 /// Every `;`-terminated declaration (whitespace-normalised) that is not a
 /// preprocessor line.  Only empty pieces and the closing `}` of the
 /// `extern "C"` block are dropped, so any other declaration — whatever its
@@ -482,14 +491,14 @@ fn header_documents_every_synthesised_status_and_the_latin1_mapping() {
             "malformed wire / request 400",
             "unknown app 404",
             "invalid HTTP method 405",
-            "body too large 413",
+            "body too large or not allocatable 413",
             "more than 1024 request headers 431",
             "handler panic 500 with metadata \"panicked\":\"true\"",
             "shared runtime could not be built 500",
             "response over the buffered response cap or not allocatable 500",
             "response body stream error 500",
             "response header too large 500",
-            "text/event-stream answered by vespera_dispatch_into 500",
+            "open text/event-stream in vespera_dispatch_into 500",
             "async in-flight cap 503",
             "async dispatch dropped by shutdown 503",
             "runtime shut down 503",

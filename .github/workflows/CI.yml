@@ -252,10 +252,11 @@ jobs:
 
   # Lower bounds of the PUBLISHED crates' direct dependencies: resolve every
   # direct dependency to the minimum its `Cargo.toml` allows (transitive ones
-  # stay at their newest compatible release) and build. A bound below an API
-  # the code uses (e.g. `tokio::task::try_id`, stable since tokio 1.41) or
-  # below what another dependency needs fails here instead of in a user's
-  # lockfile. The examples are dropped from the workspace first: their own
+  # stay at their newest compatible release), build and run the unit tests. A
+  # bound below an API the code uses (e.g. `tokio::task::try_id`, stable since
+  # tokio 1.41) or below what another dependency needs fails here instead of in
+  # a user's lockfile, and so does code that relies on what a newer release
+  # does (`HeaderValue::from_str` refuses a non-ASCII value only since http 1.6). The examples are dropped from the workspace first: their own
   # loose bounds are not published. NOT a release gate (absent from the
   # changepacks `needs:`): because transitive dependencies float, a new
   # upstream release can break this job without any change in this
@@ -281,6 +282,11 @@ jobs:
           cargo +nightly-2026-08-29 check --all-features
           -p vespera -p vespera_core -p vespera_macro
           -p vespera_inprocess -p vespera_jni
+      # Not the macro's: its snapshots are those of the newest formatter.
+      - name: cargo test (unit tests of what runs in the user's process)
+        run: >-
+          cargo +nightly-2026-08-29 test --all-features --lib --no-fail-fast
+          -p vespera -p vespera_core -p vespera_inprocess -p vespera_jni
 
   # Supply-chain gate: RustSec advisories, license allowlist, banned /
   # duplicate crates and allowed sources — configured in deny.toml.

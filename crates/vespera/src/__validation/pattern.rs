@@ -81,9 +81,7 @@ fn report_uncompilable(message: &str) {
 }
 
 #[cfg(not(feature = "tracing"))]
-fn report_uncompilable(message: &str) {
-    eprintln!("vespera: {message}");
-}
+use crate::warn as report_uncompilable;
 
 /// Compile the regex of a `#[schema(pattern = "...")]` rule (a [`Pattern`] does so
 /// once per distinct text), with the ECMA-262 classes of [`ecma_pattern`].

@@ -30,8 +30,8 @@ use bytes::Bytes;
 use serde_json::json;
 use tokio::runtime::{Builder, Runtime};
 use vespera_inprocess::{
-    DirectWriteResult, dispatch_from_bytes, dispatch_into, dispatch_into_async_borrowed,
-    register_app,
+    DirectWriteResult, RequestEnvelope, dispatch, dispatch_from_bytes, dispatch_into,
+    dispatch_into_async_borrowed, dispatch_owned, dispatch_typed, register_app,
 };
 
 // ── Counting global allocator ────────────────────────────────────────
@@ -87,10 +87,8 @@ async fn whoami(principal: vespera_inprocess::Principal) -> &'static str {
 
 /// Returns a `422` with a JSON `{"errors":[...]}` body so the wire path
 /// exercises the `to_wire_bytes` 422 `validation_errors` hoist plus the
-/// header-capacity estimate. Two realistic errors push the hoisted header
-/// JSON past the `WIRE_HEADER_RESERVE` floor, so a build whose capacity
-/// estimate ignores the hoisted errors reallocates once mid-serialize; the
-/// validation-errors capacity estimate removes that realloc.
+/// response sizing: a build that sizes the response without the hoisted
+/// errors reallocates once mid-serialize.
 async fn validate_fail() -> axum::response::Response {
     use axum::response::IntoResponse;
     (
@@ -124,18 +122,19 @@ async fn json_1k() -> axum::response::Response {
         .into_response()
 }
 
+fn router() -> Router {
+    Router::new()
+        .route("/", get(ping))
+        .route("/ping", get(ping))
+        .route("/echo", post(echo))
+        .route("/validate", post(validate_fail))
+        .route("/json1k", get(json_1k))
+        .route("/whoami", get(whoami))
+}
+
 fn install() {
     static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        register_app(|| {
-            Router::new()
-                .route("/ping", get(ping))
-                .route("/echo", post(echo))
-                .route("/validate", post(validate_fail))
-                .route("/json1k", get(json_1k))
-                .route("/whoami", get(whoami))
-        });
-    });
+    INIT.call_once(|| register_app(router));
 }
 
 fn runtime() -> Runtime {
@@ -257,6 +256,19 @@ const HEADERS_16: &[(&str, &str)] = &[
 /// The first 12 of [`HEADERS_16`], `content-type` included.
 const HEADERS_12: &[(&str, &str)] = HEADERS_16.split_at(12).0;
 
+/// The names of [`HEADERS_16`] as a Go host spells them: `X-Forwarded-For`.
+fn canonical_names() -> Vec<String> {
+    let canonical_case = |name: &str| -> String {
+        name.split_inclusive('-')
+            .map(|part| part[..1].to_ascii_uppercase() + &part[1..])
+            .collect()
+    };
+    HEADERS_16
+        .iter()
+        .map(|(name, _)| canonical_case(name))
+        .collect()
+}
+
 #[test]
 fn allocation_budgets() {
     install();
@@ -371,28 +383,13 @@ fn allocation_budgets() {
         let _ = rt.block_on(dispatch_into_async_borrowed(&wire_json_1k, &mut out));
     });
 
-    // ── Case J: bodyless GET (borrowed) carrying a host `principal` (name,
-    // 3 authorities, 2 attributes): parsed straight into the shared
-    // `Principal` (`Arc`) request extension.
-    let wire_principal = principal_wire("/ping");
-    assert_eq!(borrowed_status(&rt, &wire_principal, &mut out), 200);
-    let with_principal = measure(200, 2000, || {
-        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_principal, &mut out));
-    });
-
-    // ── Case K: Case J's principal, extracted by the handler. The extension
-    // is a shared handle, so the extraction copies no field: K adds only the
-    // `/whoami` route's own difference over J.
-    let wire_whoami = principal_wire("/whoami");
-    assert_eq!(borrowed_status(&rt, &wire_whoami, &mut out), 200);
-    let extracted_principal = measure(200, 2000, || {
-        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_whoami, &mut out));
-    });
+    let mut more = more_cases(&rt, &mut out);
+    more.extend(text_cases(&rt));
 
     // (label, sample, budget). Both totals are gated: allocation OPS
     // (`alloc` + `realloc` calls) and requested BYTES.  Both are
     // deterministic for a given build.
-    let cases = [
+    let mut cases = vec![
         ("A bodyless-GET borrowed", &bodyless, BUDGET_A),
         ("B small-POST borrowed", &small_post, BUDGET_B),
         ("C 16-header-POST borrowed", &headers_post, BUDGET_C),
@@ -402,14 +399,116 @@ fn allocation_budgets() {
         ("G 12-header-POST borrowed", &headers12_post, BUDGET_G),
         ("H 2KiB-echo materialise", &echo_2k, BUDGET_H),
         ("I 12-header-GET 1KiB-JSON borrowed", &json_1k, BUDGET_I),
-        ("J principal-GET borrowed", &with_principal, BUDGET_J),
-        (
-            "K principal-extracting-GET borrowed",
-            &extracted_principal,
-            BUDGET_K,
-        ),
     ];
+    cases.extend(
+        more.iter()
+            .map(|(name, sample, budget)| (*name, sample, *budget)),
+    );
     check(&cases);
+}
+
+/// The request spellings that must cost no more than the plain ones.
+fn more_cases(rt: &Runtime, out: &mut [u8]) -> Vec<(&'static str, Sample, Budget)> {
+    let mut cases = Vec::new();
+    let mut borrowed = |name, wire: &[u8], budget| {
+        assert_eq!(borrowed_status(rt, wire, out), 200, "{name}");
+        let sample = measure(200, 2000, || {
+            let _ = rt.block_on(dispatch_into_async_borrowed(wire, out));
+        });
+        cases.push((name, sample, budget));
+    };
+
+    // ── Case J: bodyless GET carrying a host `principal` (name, 3 authorities,
+    // 2 attributes): parsed straight into the shared `Principal` (`Arc`)
+    // request extension.
+    let principal = principal_wire("/ping");
+    borrowed("J principal-GET borrowed", &principal, BUDGET_J);
+
+    // ── Case K: Case J's principal, extracted by the handler. The extension
+    // is a shared handle, so the extraction copies no field: K adds only the
+    // `/whoami` route's own difference over J.
+    let whoami = principal_wire("/whoami");
+    borrowed("K principal-extracting-GET borrowed", &whoami, BUDGET_K);
+
+    // ── Case L: `/` is the default `Uri`, so nothing is copied to parse it.
+    let root = encode("GET", "/", &[], &[]);
+    borrowed("L bodyless-GET of / borrowed", &root, BUDGET_L);
+
+    // ── Case M: Case C as a Go host sends it (`X-Forwarded-For`): a common
+    // name is known in any case.
+    let names = canonical_names();
+    let headers: Vec<(&str, &str)> = names
+        .iter()
+        .zip(HEADERS_16)
+        .map(|(name, (_, value))| (name.as_str(), *value))
+        .collect();
+    let canonical = encode("POST", "/echo", &headers, br#"{"k":1}"#);
+    borrowed("M canonical-case 16-header-POST", &canonical, BUDGET_C);
+
+    // ── Case N: a value that is not ASCII (the servlet's Latin-1 view of
+    // UTF-8 bytes) is mapped into the one allocation the header keeps.
+    let korean: String = "\u{d64d}\u{ae38}\u{b3d9}, \u{c11c}\u{c6b8}"
+        .bytes()
+        .map(char::from)
+        .collect();
+    let latin1 = encode("GET", "/ping", &[("x-user-name", &korean)], &[]);
+    borrowed("N non-ASCII-header GET borrowed", &latin1, BUDGET_N);
+
+    // ── Case Q: a logged-in user's request as the Java proxy sends it (client
+    // address, scheme, principal). With axum's own entries the extension map
+    // outgrows its first allocation, so it starts with the larger one.
+    if cfg!(feature = "connect-info") {
+        let mut facts = principal_wire("/ping");
+        facts.pop();
+        facts.extend(br#","remote_addr":"203.0.113.7:51234","scheme":"https"}"#);
+        let len = u32::try_from(facts.len() - 4).unwrap();
+        facts[..4].copy_from_slice(&len.to_be_bytes());
+        borrowed("Q host-facts GET borrowed", &facts, BUDGET_Q);
+    }
+    cases
+}
+
+/// The text envelope API.
+fn text_cases(rt: &Runtime) -> Vec<(&'static str, Sample, Budget)> {
+    let mut cases = Vec::new();
+
+    // ── Case O: 16 headers and a separate query. The borrowed envelope's
+    // strings are read, not cloned: only the body is copied.
+    let app = router();
+    let mut envelope = RequestEnvelope {
+        method: "POST".to_owned(),
+        path: "/echo".to_owned(),
+        query: "page=2&limit=10".to_owned(),
+        headers: canonical_names()
+            .into_iter()
+            .zip(HEADERS_16)
+            .map(|(name, (_, value))| (name, (*value).to_owned()))
+            .collect(),
+        body: r#"{"k":1}"#.to_owned(),
+        principal: None,
+    };
+    let typed = || rt.block_on(dispatch_typed(app.clone(), &envelope));
+    assert_eq!(typed().status, 200);
+    let sample = measure(200, 2000, || drop(typed()));
+    cases.push(("O 16-header envelope dispatch_typed", sample, BUDGET_O));
+
+    // ── Case P: Case O with the envelope moved in (cloned for each run:
+    // 1 map, 32 header strings, method, path, query and body).
+    let owned = || rt.block_on(dispatch_owned(app.clone(), envelope.clone()));
+    assert_eq!(owned().status, 200);
+    let sample = measure(200, 2000, || drop(owned()));
+    cases.push(("P 16-header envelope dispatch_owned", sample, BUDGET_P));
+
+    // ── Case R: Case O as text, with a 5 KiB JSON body: the text is written
+    // into one allocation.
+    envelope.body = serde_json::to_string(&vec![json!({"id": 1, "name": "alice"}); 200]).unwrap();
+    let text = || rt.block_on(dispatch(app.clone(), &envelope));
+    let answer: serde_json::Value = serde_json::from_str(&text()).unwrap();
+    assert_eq!(answer["status"], 200);
+    assert_eq!(answer["body"], envelope.body.as_str());
+    let sample = measure(200, 2000, || drop(text()));
+    cases.push(("R 5KiB-JSON envelope dispatch", sample, BUDGET_R));
+    cases
 }
 
 /// Print every case, then assert each against its budget.
@@ -490,13 +589,19 @@ const fn budget(package: (usize, usize), workspace: (usize, usize)) -> Budget {
 // over the package figures). J: the principal is an `Arc` (+1 / +24 over the
 // owned extension); K: extracting it copies nothing.
 const BUDGET_A: Budget = budget((10, 924), (11, 940)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
-const BUDGET_B: Budget = budget((17, 1741), (18, 1757)); // borrowed: +1 body copy over A
-const BUDGET_C: Budget = budget((32, 4565), (33, 4581)); // borrowed: 16 headers (inline, no spill)
-const BUDGET_D: Budget = budget((12, 1197), (13, 1213)); // dispatch_from_bytes: +input clone +response Vec
+const BUDGET_B: Budget = budget((16, 1725), (17, 1741)); // A + body copy and box, header map; the value is prebuilt
+const BUDGET_C: Budget = budget((24, 4461), (25, 4477)); // B with 16 headers (inline, no spill), 8 values of its own
+const BUDGET_D: Budget = budget((12, 1133), (13, 1149)); // dispatch_from_bytes: +input clone +response Vec
 const BUDGET_E: Budget = budget((11, 997), (12, 1013)); // dispatch_into: +input clone, reused out
-const BUDGET_F: Budget = budget((17, 2119), (18, 2135)); // 422 materialise: realloc-free borrowed-string hoist
-const BUDGET_G: Budget = budget((28, 3211), (29, 3227)); // borrowed: 12 headers incl. content-type, exact HeaderMap
-const BUDGET_H: Budget = budget((17, 6128), (18, 6144)); // owned 2 KiB echo, materialised
-const BUDGET_I: Budget = budget((24, 2523), (25, 2539)); // borrowed GET, 12 headers, 1 KiB JSON
+const BUDGET_F: Budget = budget((15, 1547), (16, 1563)); // 422 materialise: the hoist allocates nothing
+const BUDGET_G: Budget = budget((23, 3126), (24, 3142)); // borrowed: 12 headers incl. content-type, exact HeaderMap
+const BUDGET_H: Budget = budget((17, 6066), (18, 6082)); // owned 2 KiB echo, materialised
+const BUDGET_I: Budget = budget((19, 2438), (20, 2454)); // borrowed GET, 12 headers, 1 KiB JSON
 const BUDGET_J: Budget = budget((22, 1709), (23, 1725)); // borrowed GET with a principal
 const BUDGET_K: Budget = budget((22, 2117), (23, 2133)); // J + a handler extracting the principal
+const BUDGET_L: Budget = budget((9, 919), (10, 935)); // A without the path copy
+const BUDGET_N: Budget = budget((14, 1060), (15, 1076)); // A + the header map, one name and one value
+const BUDGET_O: Budget = budget((30, 5168), (31, 5184)); // C + query join and response strings; no envelope clone
+const BUDGET_P: Budget = budget((66, 7264), (67, 7280)); // O + the clone the run itself makes
+const BUDGET_Q: Budget = budget((24, 1889), (25, 1905)); // J + address and scheme, in one map allocation
+const BUDGET_R: Budget = budget((26, 15795), (27, 15811)); // O with a larger body, and the text in one piece

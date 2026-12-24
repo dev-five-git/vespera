@@ -2,38 +2,38 @@
 
 use super::*;
 
-/// Drift tripwire for [`ENVELOPE_SERIALIZATION_FALLBACK`]: the
-/// hand-rendered `500` JSON must stay byte-identical to what the derived
-/// `Serialize` impl emits for the equivalent [`ResponseEnvelope`].
-///
-/// Fails when a serialized field is added, removed, renamed, or reordered
-/// on [`ResponseEnvelope`] or [`ResponseMetadata`] (`envelope.rs`) without
-/// updating the literal in lockstep.
-#[test]
-fn fallback_matches_serde_serialization() {
-    let derived = serde_json::to_string(&ResponseEnvelope {
-        status: 500,
-        headers: BTreeMap::new(),
-        body: "envelope serialization failed".to_owned(),
-        metadata: ResponseMetadata::current(),
-    })
-    .expect("ResponseEnvelope serialization cannot fail");
-
-    let fallback = envelope_serialization_fallback();
-    assert_eq!(derived, fallback);
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&fallback).expect("fallback must remain valid JSON");
-    assert_eq!(parsed["status"].as_u64(), Some(500));
-    assert_eq!(parsed["headers"], serde_json::json!({}));
-    assert_eq!(
-        parsed["body"].as_str(),
-        Some("envelope serialization failed")
-    );
-    assert_eq!(
-        parsed["metadata"]["version"].as_str(),
-        Some(env!("CARGO_PKG_VERSION"))
-    );
+/// [`dispatch`] writes what `serde_json` makes of the typed envelope, whether
+/// the handler answered or this crate did.
+#[tokio::test]
+async fn the_text_dispatch_is_the_typed_one_as_json() {
+    async fn cookies() -> impl axum::response::IntoResponse {
+        let cookies = ["a=1", "b=\"2\""].map(|cookie| (http::header::SET_COOKIE, cookie));
+        (axum::response::AppendHeaders(cookies), r#"{"ok":"é"}"#)
+    }
+    async fn broken() -> Body {
+        Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            std::io::Error::other("boom"),
+        )]))
+    }
+    let router = Router::new()
+        .route("/cookies", axum::routing::get(cookies))
+        .route("/broken", axum::routing::get(broken));
+    for (method, path, status) in [
+        ("GET", "/cookies", 200),
+        ("GET", "/missing", 404),
+        ("GET", "/broken", 500),
+        ("\"\"", "/cookies", 405),
+    ] {
+        let envelope = RequestEnvelope {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            ..RequestEnvelope::default()
+        };
+        let typed = dispatch_typed(router.clone(), &envelope).await;
+        assert_eq!(typed.status, status, "{method} {path}");
+        let text = dispatch(router.clone(), &envelope).await;
+        assert_eq!(text, serde_json::to_string(&typed).unwrap());
+    }
 }
 
 fn request_wire(header: &[u8]) -> Vec<u8> {

@@ -1,11 +1,12 @@
 //! C ABI shutdown: `vespera_shutdown` drains, drops a still-running async
-//! dispatch with a `503` callback, and every later call answers `503` /
+//! dispatch with a `503` callback, ends a synchronous one that waits for a
+//! timer with a `500`, and every later call answers `503` /
 //! `VESPERA_ERR_RUNTIME`.  Own process: shutdown is irreversible.
 #![cfg(feature = "ffi")]
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -17,21 +18,21 @@ use vespera_inprocess::ffi::{
 };
 use vespera_inprocess::runtime::RUNTIME_SHUT_DOWN_MSG;
 
-/// Set by `slow` the moment its handler runs.
-static STARTED: AtomicBool = AtomicBool::new(false);
+/// How many `slow` handlers have started.
+static STARTED: AtomicUsize = AtomicUsize::new(0);
 
 async fn slow() -> &'static str {
-    STARTED.store(true, Ordering::SeqCst);
+    STARTED.fetch_add(1, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(30)).await;
     "late"
 }
 
-/// Waits (bounded) until the handler is running, so the dispatch is really
-/// in flight when shutdown drops it.
-fn wait_started() {
+/// Waits (bounded) until so many handlers are running, so the dispatches are
+/// really in flight when shutdown gives up on them.
+fn wait_started(handlers: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !STARTED.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "the handler never started");
+    while STARTED.load(Ordering::SeqCst) < handlers {
+        assert!(Instant::now() < deadline, "a handler never started");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -75,12 +76,25 @@ fn start_async(req: &[u8]) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
+fn dispatch(req: &[u8]) -> Vec<u8> {
+    let (mut out, mut out_len) = (std::ptr::null_mut(), 0);
+    // SAFETY: a live request; the response is copied and freed once.
+    unsafe {
+        let code = vespera_dispatch(req.as_ptr(), req.len(), &raw mut out, &raw mut out_len);
+        assert_eq!(code, VESPERA_OK);
+        let wire = std::slice::from_raw_parts(out, out_len).to_vec();
+        vespera_free(out, out_len);
+        wire
+    }
+}
+
 #[test]
 fn shutdown_drops_pending_work_and_refuses_new_dispatches() {
     assert_eq!(vespera_init(), VESPERA_OK);
     let slow = request("/slow");
     let pending = start_async(&slow);
-    wait_started();
+    let driven = std::thread::spawn(|| dispatch(&request("/slow")));
+    wait_started(2);
 
     assert_eq!(vespera_shutdown(50), VESPERA_OK);
     let (status, body) = parse(&pending.recv_timeout(Duration::from_secs(10)).unwrap());
@@ -88,26 +102,20 @@ fn shutdown_drops_pending_work_and_refuses_new_dispatches() {
         (status, body.as_slice()),
         (503, ASYNC_DROPPED_MSG.as_bytes())
     );
+    // Its host thread drives this one: it ends with its handler's timer.
+    assert_eq!(parse(&driven.join().unwrap()).0, 500);
 
     assert_eq!(vespera_shutdown(0), VESPERA_ERR_RUNTIME);
     assert_eq!(vespera_init(), VESPERA_ERR_RUNTIME);
 
-    let mut out = std::ptr::null_mut();
-    let mut out_len = 0usize;
+    assert_eq!(
+        parse(&dispatch(&slow)),
+        (503, RUNTIME_SHUT_DOWN_MSG.as_bytes().to_vec())
+    );
     let mut buf = vec![0u8; 4096];
     let mut written = 0usize;
-    // SAFETY: live, disjoint buffers; the response is freed once.
+    // SAFETY: live, disjoint buffers.
     unsafe {
-        assert_eq!(
-            vespera_dispatch(slow.as_ptr(), slow.len(), &raw mut out, &raw mut out_len),
-            VESPERA_OK
-        );
-        let wire = std::slice::from_raw_parts(out, out_len).to_vec();
-        vespera_free(out, out_len);
-        assert_eq!(
-            parse(&wire),
-            (503, RUNTIME_SHUT_DOWN_MSG.as_bytes().to_vec())
-        );
         assert_eq!(
             vespera_dispatch_into(
                 slow.as_ptr(),

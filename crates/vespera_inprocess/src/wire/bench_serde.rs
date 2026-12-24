@@ -8,10 +8,9 @@
 //! - the same-run criterion A/B in `benches/dispatch.rs` (through the
 //!   `crate::bench_support::bench_parse_*` / `bench_write_*` re-exports
 //!   in [`super`]), and
-//! - the round-trip property tests in `wire::tests`
-//!   (`hand_parse_matches_serde_parse`,
-//!    `hand_serialize_matches_serde_serialize`,
-//!    `hand_serialize_matches_serde_for_tiny_header_maps`).
+//! - the round-trip tests in `wire::tests` and `wire::hoist`, the seeded
+//!   differential tests in `wire::tests_oracle` and the `wire_header_parse`
+//!   fuzz target.
 //!
 //! Byte-identical to the retired `serde_json`-only path (locked by
 //! `tests/wire_contract.rs` and the round-trip tests above); DO NOT reach
@@ -19,6 +18,7 @@
 #![cfg(any(test, feature = "bench-support"))]
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,17 +26,95 @@ use crate::envelope::ResponseMetadata;
 
 use super::header_write::{JsonSink, SliceSink};
 use super::{
-    HeaderPairs, MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, STACK_CAP, TOO_MANY_HEADERS_MSG,
-    ValidationErrorItem, WIRE_VERSION, WireRequestHeader, parse_wire_header,
-    write_wire_header_into_slice,
+    MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, STACK_CAP, TOO_MANY_HEADERS_MSG, WIRE_VERSION,
+    WireRequestHeader, parse_wire_header, write_wire_header_into_slice,
 };
+
+/// The `serde` derive the hand parser replaced: the fields of
+/// [`WireRequestHeader`], every string borrowed where possible.
+#[derive(Debug, Deserialize)]
+pub(super) struct SerdeRequestHeader<'a> {
+    #[serde(default)]
+    v: u8,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow)]
+    path: Cow<'a, str>,
+    #[serde(default, borrow)]
+    query: Cow<'a, str>,
+    #[serde(default, borrow, deserialize_with = "de_cow_pairs")]
+    headers: CowPairs<'a>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow")]
+    app: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow")]
+    remote_addr: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow")]
+    scheme: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_opt_principal")]
+    pub(super) principal: Option<crate::Principal>,
+}
+
+/// Every field of a parsed request header, owned: what the two parsers must
+/// agree on (borrowed or decoded makes no difference).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DecodedHeader {
+    v: u8,
+    method: String,
+    path: String,
+    query: String,
+    /// In wire order, repeated names kept.
+    headers: Vec<(String, String)>,
+    app: Option<String>,
+    remote_addr: Option<String>,
+    scheme: Option<String>,
+    /// `(name, authorities, attributes)`: the `Debug` of a [`crate::Principal`]
+    /// redacts the attribute values.
+    principal: Option<(String, Vec<String>, BTreeMap<String, String>)>,
+}
+
+/// The [`DecodedHeader`] of either parsed header.
+macro_rules! decoded_header {
+    ($header:expr, $headers:expr) => {
+        DecodedHeader {
+            v: $header.v,
+            method: $header.method.to_string(),
+            path: $header.path.to_string(),
+            query: $header.query.to_string(),
+            headers: $headers
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            app: $header.app.as_deref().map(str::to_owned),
+            remote_addr: $header.remote_addr.as_deref().map(str::to_owned),
+            scheme: $header.scheme.as_deref().map(str::to_owned),
+            principal: $header.principal.as_ref().map(|principal| {
+                (
+                    principal.name.clone(),
+                    principal.authorities.clone(),
+                    principal.attributes.clone(),
+                )
+            }),
+        }
+    };
+}
+
+impl From<&WireRequestHeader<'_>> for DecodedHeader {
+    fn from(header: &WireRequestHeader<'_>) -> Self {
+        decoded_header!(header, header.headers.iter())
+    }
+}
+
+impl From<&SerdeRequestHeader<'_>> for DecodedHeader {
+    fn from(header: &SerdeRequestHeader<'_>) -> Self {
+        decoded_header!(header, header.headers.iter())
+    }
+}
 
 // ── Borrowed Cow helper for the bench-only serde parse ───────────────
 
 /// `Cow<str>` wrapper whose `Deserialize` impl borrows from the input
 /// when the JSON string carries no escape sequences.  Feeds the serde
 /// A/B twin; production parsing is hand-rolled ([`super::header_read`]).
-pub(super) struct BorrowableCow<'a>(pub(super) Cow<'a, str>);
+struct BorrowableCow<'a>(Cow<'a, str>);
 
 impl<'de> serde::Deserialize<'de> for BorrowableCow<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -67,37 +145,33 @@ impl<'de> serde::Deserialize<'de> for BorrowableCow<'de> {
     }
 }
 
-/// Deserialize a JSON object into a flat list of `(name, value)` pairs
-/// whose strings borrow from the input where possible — the production
-/// [`HeaderPairs`] (inline first) instead of `HashMap` buckets + per-key
-/// hashing.  Rejects more than [`MAX_REQUEST_HEADERS`] pairs like the hand
-/// parser's `read_headers`.  Bench-only (feeds the serde A/B twin).
-pub(super) fn de_cow_pairs<'de, D: serde::Deserializer<'de>>(
+/// Flat list of `(name, value)` pairs whose strings borrow from the input
+/// where possible.
+type CowPairs<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
+
+/// Deserialize a JSON object into a flat list of `(name, value)` pairs.
+/// Rejects more than [`MAX_REQUEST_HEADERS`] pairs like the hand parser's
+/// `read_headers`.  Bench-only (feeds the serde A/B twin).
+fn de_cow_pairs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<HeaderPairs<'de>, D::Error> {
+) -> Result<CowPairs<'de>, D::Error> {
     de_cow_pairs_capped(deserializer, MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG)
 }
 
-/// [`de_cow_pairs`] into any pair collection `C`, with an explicit entry cap
-/// and over-cap message, so the twin rejects exactly the documents the hand
-/// parser rejects for size (request headers and principal attributes carry
-/// separate caps).
-fn de_cow_pairs_capped<'de, D, C>(
+/// [`de_cow_pairs`] with an explicit entry cap and over-cap message, so the
+/// twin rejects exactly the documents the hand parser rejects for size
+/// (request headers and principal attributes carry separate caps).
+fn de_cow_pairs_capped<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
     cap: usize,
     too_many: &'static str,
-) -> Result<C, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    C: Default + Extend<(Cow<'de, str>, Cow<'de, str>)>,
-{
-    struct V<C> {
+) -> Result<CowPairs<'de>, D::Error> {
+    struct V {
         cap: usize,
         too_many: &'static str,
-        out: std::marker::PhantomData<C>,
     }
-    impl<'de, C: Default + Extend<(Cow<'de, str>, Cow<'de, str>)>> serde::de::Visitor<'de> for V<C> {
-        type Value = C;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = CowPairs<'de>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a map of strings")
@@ -107,30 +181,24 @@ where
             self,
             mut access: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut out = C::default();
-            let mut len = 0usize;
+            let mut out = Vec::new();
             while let Some((k, v)) =
                 access.next_entry::<BorrowableCow<'de>, BorrowableCow<'de>>()?
             {
-                if len == self.cap {
+                if out.len() == self.cap {
                     return Err(serde::de::Error::custom(self.too_many));
                 }
-                out.extend(std::iter::once((k.0, v.0)));
-                len += 1;
+                out.push((k.0, v.0));
             }
             Ok(out)
         }
     }
-    deserializer.deserialize_map(V {
-        cap,
-        too_many,
-        out: std::marker::PhantomData,
-    })
+    deserializer.deserialize_map(V { cap, too_many })
 }
 
 /// Deserialize an `Option<Cow>` that borrows from the input where
 /// possible.  Bench-only (feeds the serde A/B twin).
-pub(super) fn de_opt_cow<'de, D: serde::Deserializer<'de>>(
+fn de_opt_cow<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Cow<'de, str>>, D::Error> {
     struct V;
@@ -163,7 +231,7 @@ pub(super) fn de_opt_cow<'de, D: serde::Deserializer<'de>>(
 /// serde twin of `header_read::principal`.  A hand-written map visitor (not
 /// a derive) so a JSON *array* is rejected like the hand parser rejects it
 /// (a derived struct would also accept the sequence form).  Bench-only.
-pub(super) fn de_opt_principal<'de, D: serde::Deserializer<'de>>(
+fn de_opt_principal<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<crate::Principal>, D::Error> {
     // serde_json's `deserialize_option` answers `null` itself and hands
@@ -240,10 +308,6 @@ impl<'de> serde::Deserialize<'de> for PrincipalObject {
 /// [`MAX_PRINCIPAL_ENTRIES`], as a `Deserialize` type (for `next_value`).
 struct CowMap<'a>(CowPairs<'a>);
 
-/// Flat list of borrowed `(key, value)` pairs (the twin's principal
-/// attributes before conversion).
-type CowPairs<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
-
 impl<'de> serde::Deserialize<'de> for CowMap<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         de_cow_pairs_capped(deserializer, MAX_PRINCIPAL_ENTRIES, PRINCIPAL_CAP_MSG).map(CowMap)
@@ -303,6 +367,54 @@ pub(super) struct WireResponseHeader<'a, H: Serialize> {
     /// status; the original body is preserved verbatim regardless.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) validation_errors: Option<Vec<ValidationErrorItem<'a>>>,
+}
+
+/// One entry in the wire header's `validation_errors` array.  Fields are
+/// best-effort: missing values in the source body become `None`.
+#[derive(Debug, Serialize)]
+pub(super) struct ValidationErrorItem<'a> {
+    pub(super) path: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) code: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) message: Option<Cow<'a, str>>,
+}
+
+/// The 422 hoist through a `serde_json::Value` DOM: read the `errors` array,
+/// take `path` / `code` / `message` with `as_str` (a wrong type reads as
+/// absent) and skip an element without a `path` (`Value::get` of a non-object
+/// is `None`).  The reference [`super::hoist::append_validation_errors`] is
+/// tested against; it refuses a body with an out-of-range number, which
+/// production accepts, and otherwise both select the same errors.  `None`
+/// when nothing is hoisted.
+pub(super) fn hoist_validation_errors_value(
+    body: &[u8],
+) -> Option<Vec<ValidationErrorItem<'static>>> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let items: Vec<_> = parsed
+        .get("errors")?
+        .as_array()?
+        .iter()
+        .filter_map(|error| {
+            let field = |key| {
+                let text = error.get(key).and_then(serde_json::Value::as_str)?;
+                Some(Cow::Owned(text.to_owned()))
+            };
+            Some(ValidationErrorItem {
+                path: field("path")?,
+                code: field("code"),
+                message: field("message"),
+            })
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Write `items` as [`super::hoist::append_validation_errors`] does, with
+/// `serde_json`.
+pub(super) fn write_validation_errors(out: &mut Vec<u8>, items: &[ValidationErrorItem<'_>]) {
+    out.extend_from_slice(b",\"validation_errors\":");
+    serde_json::to_writer(out, items).expect("writing to a Vec is infallible");
 }
 
 /// Zero-allocation serializer for response headers: renders an
@@ -424,7 +536,9 @@ pub(super) fn write_wire_header_into_slice_serde(
 /// than `{` is rejected up front (the `principal` twin is map-only too).
 /// With the entry caps above, the twins accept exactly the same
 /// well-formed documents.
-pub(super) fn parse_wire_header_serde(header_json: &[u8]) -> Result<WireRequestHeader<'_>, String> {
+pub(super) fn parse_wire_header_serde(
+    header_json: &[u8],
+) -> Result<SerdeRequestHeader<'_>, String> {
     let first = header_json
         .iter()
         .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
@@ -445,70 +559,65 @@ pub(super) fn parse_wire_header_serde(header_json: &[u8]) -> Result<WireRequestH
 // the full production parse), and returns a plain `usize` so no
 // borrowed/private type leaks into the (hidden) public surface.
 
+/// Sum of every decoded field's byte length — forces materialisation of
+/// each string (UTF-8 validation / escape decode) so neither A/B arm can
+/// be optimised down to a partial parse.  Takes the header by reference;
+/// the owned value is still dropped inside the timed `bench_parse_*` call.
+macro_rules! field_len_sum {
+    ($header:expr) => {{
+        let header = $header;
+        let mut sum = header.method.len()
+            + header.path.len()
+            + header.query.len()
+            + header.app.as_deref().map_or(0, str::len)
+            + header.remote_addr.as_deref().map_or(0, str::len)
+            + header.scheme.as_deref().map_or(0, str::len)
+            + usize::from(header.v);
+        for (name, value) in header.headers.iter() {
+            sum += name.len() + value.len();
+        }
+        if let Some(principal) = &header.principal {
+            sum += principal.name.len();
+            sum += principal.authorities.iter().map(String::len).sum::<usize>();
+            for (key, value) in &principal.attributes {
+                sum += key.len() + value.len();
+            }
+        }
+        sum
+    }};
+}
+
 /// Bench A/B: full hand-rolled request-header parse cost.
 #[doc(hidden)]
 #[must_use]
 pub fn bench_parse_hand(header_json: &[u8]) -> usize {
-    parse_wire_header(header_json).map_or(usize::MAX, |h| header_field_len_sum(&h))
+    parse_wire_header(header_json).map_or(usize::MAX, |h| field_len_sum!(&h))
 }
 
 /// Bench A/B: full `serde_json` request-header parse cost.
 #[doc(hidden)]
 #[must_use]
 pub fn bench_parse_serde(header_json: &[u8]) -> usize {
-    parse_wire_header_serde(header_json).map_or(usize::MAX, |h| header_field_len_sum(&h))
+    parse_wire_header_serde(header_json).map_or(usize::MAX, |h| field_len_sum!(&h))
 }
 
 /// Differential-fuzz view of the hand-rolled parse: the FULL decoded header
-/// as its `Debug` repr (`None` on reject).  `Cow`'s `Debug` prints the
-/// string either way, so borrowed vs owned never differs — field values,
-/// header order / duplicates and the principal all do.  The principal's
-/// attribute map is appended in full: its `Debug` redacts the values, which
-/// the oracle must still compare.  Doc-hidden.
+/// as the `Debug` repr of its [`DecodedHeader`] (`None` on reject), so
+/// borrowed vs owned never differs — field values, header order / duplicates
+/// and the principal (attribute values included) all do.  Doc-hidden.
 #[doc(hidden)]
 #[must_use]
 pub fn bench_parse_hand_repr(header_json: &[u8]) -> Option<String> {
-    parse_wire_header(header_json).ok().map(|h| header_repr(&h))
-}
-
-/// The `Debug` repr of `header` plus its principal's attribute values.
-fn header_repr(header: &WireRequestHeader<'_>) -> String {
-    let attributes = header.principal.as_ref().map(|p| &p.attributes);
-    format!("{header:?} attributes: {attributes:?}")
+    let header = parse_wire_header(header_json).ok()?;
+    Some(format!("{:?}", DecodedHeader::from(&header)))
 }
 
 /// [`bench_parse_hand_repr`] for the `serde_json` twin (same shape).
 #[doc(hidden)]
 #[must_use]
 pub fn bench_parse_serde_repr(header_json: &[u8]) -> Option<String> {
-    parse_wire_header_serde(header_json)
-        .ok()
-        .map(|h| header_repr(&h))
-}
-
-/// Sum of every decoded field's byte length — forces materialisation of
-/// each `Cow` (UTF-8 validation / escape decode) so neither A/B arm can
-/// be optimised down to a partial parse.  Takes the header by reference;
-/// the owned value is still dropped inside the timed `bench_parse_*` call.
-fn header_field_len_sum(header: &WireRequestHeader<'_>) -> usize {
-    let mut acc = header.method.len()
-        + header.path.len()
-        + header.query.len()
-        + header.app.as_deref().map_or(0, str::len)
-        + header.remote_addr.as_deref().map_or(0, str::len)
-        + header.scheme.as_deref().map_or(0, str::len)
-        + usize::from(header.v);
-    for (name, value) in &header.headers {
-        acc += name.len() + value.len();
-    }
-    if let Some(principal) = &header.principal {
-        acc += principal.name.len();
-        acc += principal.authorities.iter().map(String::len).sum::<usize>();
-        for (key, value) in &principal.attributes {
-            acc += key.len() + value.len();
-        }
-    }
-    acc
+    let header = parse_wire_header_serde(header_json).ok()?;
+    Some(format!("{:?}", DecodedHeader::from(&header)))
 }
 
 /// Bench A/B: hand-rolled response-header slice serialize cost.

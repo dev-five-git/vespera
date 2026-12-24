@@ -28,7 +28,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # the shipped JNI cdylib) never compile the serde wire-header scaffolding
 # that exists only to benchmark the hand-rolled production path against.
 # Enable with `cargo bench -p vespera_inprocess --features bench-support`.
-bench-support = []
+bench-support = ["dep:serde_json"]
 # Inserts the optional `remote_addr` wire field as an
 # `axum::extract::ConnectInfo<SocketAddr>` request extension.  The type is
 # gated behind axum's `tokio` feature, which also turns on `tokio/net`;
@@ -68,10 +68,13 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 tower = { version = "0.5.3", features = ["util"] }
+# The pinned field of the `cancellable` future (`cancel.rs`) without `unsafe`;
+# tokio and http-body-util are built with it anyway.
+pin-project-lite = "0.2.19"
 serde = { version = "1.0.230", features = ["derive"] }
-# `raw_value`: `RawValue` captures an unknown 422 value without converting it
-# (wire/hoist.rs `SkippedValue`); no extra dependencies.
-serde_json = { version = "1.0.157", features = ["raw_value"] }
+# Only for the twins of `bench-support` (and the tests, below): the crate reads
+# and writes its JSON itself.
+serde_json = { version = "1.0.157", optional = true }
 # `time`: the optional per-dispatch deadline (`set_dispatch_timeout`) and the
 # bounded request-producer join on the bidirectional streaming paths.
 # `rt-multi-thread`: `tokio::task::block_in_place`, which the bidirectional
@@ -82,7 +85,8 @@ tracing = { version = "0.1.45", default-features = false, features = ["std"], op
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["json", "query", "tokio", "http1"] }
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
+# `test-util`: the paused clock of `tests/deadline_model.rs`.
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 # `FutureExt::catch_unwind` for the `async_spawn_pattern` bench, which
 # A/Bs the vespera_jni `dispatchAsync` spawn-mechanism change (inner
 # `tokio::spawn` vs in-place `catch_unwind`).
@@ -90,6 +94,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Case-table unit tests (the repo-wide convention, already used by
 # vespera_core / vespera_macro).  Test-only: never linked into the cdylib.
 rstest = "0.29"
+serde_json = "1.0.157"
 # Span/event capture for `tests/tracing_instrumentation.rs` (feature
 # `tracing`): a `Registry` + a tiny collecting `Layer`.  Test-only.
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }

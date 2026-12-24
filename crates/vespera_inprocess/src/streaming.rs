@@ -1,29 +1,26 @@
 //! Streaming dispatch variants: response streaming, header-callback
 //! streaming, and bidirectional (request + response) streaming.
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::task::Poll;
 
 use axum::body::Body;
-use http_body_util::BodyExt;
 
 use crate::bounded::{Deadline, Prefetched422, prefetch_422_body, timeout_wire};
 use crate::dispatch::{
-    build_owned_request_with, parse_validate_resolve_app_into, prepare_owned_request,
+    build_owned_request_with, parse_validate_resolve_app_into, route_owned_request,
 };
-use crate::internal::{BODY_STREAM_ERROR_MSG, oneshot_and_split};
+use crate::internal::{BODY_STREAM_ERROR_MSG, Split, SplitResponse, oneshot_and_split};
 use crate::registry::AppRouter;
 use crate::wire::WireRequestHeader;
-use crate::wire::{
-    build_wire_header_bytes, build_wire_header_bytes_hoisting, error_wire, split_wire_borrowed,
-    split_wire_request,
-};
+use crate::wire::hoist::is_event_stream;
+use crate::wire::{error_wire, split_wire_borrowed, split_wire_request, with_wire_header};
 
 mod frame_batch;
-use frame_batch::{FrameBatch, poll_frame_now};
+pub use frame_batch::stream_body_tail;
 mod inline_pull;
 mod outcome;
 pub use outcome::StreamOutcome;
@@ -112,7 +109,7 @@ impl std::error::Error for StreamAbort {}
 ///
 /// `422` responses hoist `validation_errors` into the returned header
 /// exactly like the buffered path (a small 422 body is prefetched first;
-/// an oversized one is streamed unhoisted).
+/// an oversized one and a `text/event-stream` are streamed unhoisted).
 ///
 /// A failure **after** body bytes were already delivered through
 /// `on_chunk` (body error or sink stop) returns a complete `5xx` error
@@ -172,16 +169,12 @@ where
     // (`input` is a complete `Vec`), so it gets the same ingress cap as
     // the buffered entry points.  Only *bidirectional* streaming, which
     // pulls the request body chunk-by-chunk, is exempt.
-    // Owned wire path (zero-copy URI + header values); the request is built
-    // before the router is awaited, so the parsed header is not carried.
-    let (router, request) = match prepare_owned_request(input) {
-        Ok(parts) => parts,
-        Err(wire) => return (wire, StreamOutcome::Complete),
-    };
-    let dispatched = deadline.run(pin!(oneshot_and_split(router, request))).await;
-    let Some((status, headers, metadata, body)) = dispatched else {
-        return (timeout_wire(), StreamOutcome::Complete);
-    };
+    // Owned wire path (zero-copy URI + header values).
+    let (status, headers, metadata, body) =
+        match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return (wire, StreamOutcome::Complete),
+        };
 
     // Reuse the header-first tail with a capturing header sink: the header
     // (with 422 hoisting) is produced once and handed over by value, and a
@@ -196,7 +189,7 @@ where
             metadata,
             body,
             &mut deadline,
-            &mut |h: &mut Vec<u8>| captured = std::mem::take(h),
+            &mut |h: Cow<'_, [u8]>| captured = h.into_owned(),
             &mut |chunk: &[u8]| {
                 delivered = true;
                 on_chunk(chunk)
@@ -218,6 +211,22 @@ where
     }
 }
 
+/// The response parts of a routed request (polled where the prelude wrote its
+/// future), or the wire to answer instead: its refusal, or a clean `504` when
+/// the deadline expires, as no header is committed yet.
+async fn response_in_time(
+    deadline: &mut Deadline,
+    routed: &mut Result<Split, Vec<u8>>,
+) -> Result<SplitResponse, Vec<u8>> {
+    match routed {
+        Ok(response) => deadline
+            .run(Pin::new(response))
+            .await
+            .ok_or_else(timeout_wire),
+        Err(wire) => Err(std::mem::take(wire)),
+    }
+}
+
 /// Report a streaming outcome inside the current dispatch span (feature
 /// `tracing`; see `obs::stream_outcome`) and hand it back.
 fn reported(outcome: StreamOutcome) -> StreamOutcome {
@@ -227,9 +236,9 @@ fn reported(outcome: StreamOutcome) -> StreamOutcome {
 }
 
 /// Adapt a public `on_header(&[u8])` callback to the tail's by-value header
-/// sink (`&mut Vec<u8>`: a capturing sink takes the bytes without a copy).
-fn lend_header<H: FnMut(&[u8])>(mut on_header: H) -> impl FnMut(&mut Vec<u8>) {
-    move |header: &mut Vec<u8>| on_header(header)
+/// sink (a `Cow`: a capturing sink takes owned bytes without a copy).
+fn lend_header<H: FnMut(&[u8])>(mut on_header: H) -> impl FnMut(Cow<'_, [u8]>) {
+    move |header: Cow<'_, [u8]>| on_header(&header)
 }
 
 /// Shared tail of every streaming variant ([`dispatch_streaming_with_header_async`],
@@ -247,7 +256,9 @@ fn lend_header<H: FnMut(&[u8])>(mut on_header: H) -> impl FnMut(&mut Vec<u8>) {
 /// *before* the header is committed, a body error (or an expired deadline)
 /// there cleanly becomes a `500` (`504`) error response with nothing
 /// truncated (delivered as [`Delivery`] selects).  An oversized 422 skips the
-/// hoist and streams like any other status (the already-read prefix first).
+/// hoist and streams like any other status (the already-read prefix first), and
+/// so does a `text/event-stream` one: it is no validation envelope and may
+/// never end, so waiting for its body would withhold the header.
 ///
 /// Every other status: a hoist-free header followed by frame-by-frame body
 /// streaming (so a 1 GiB response is never resident), with a post-commit
@@ -279,10 +290,10 @@ async fn emit_header_then_stream_body<H, F>(
     delivery: Delivery,
 ) -> StreamOutcome
 where
-    H: FnMut(&mut Vec<u8>),
+    H: FnMut(Cow<'_, [u8]>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
-    if status == 422 {
+    if status == 422 && !is_event_stream(&headers) {
         let prefetched = deadline.run(pin!(prefetch_422_body(body))).await;
         match finish_prefetched_422(
             prefetched, &headers, &metadata, delivery, on_header, on_chunk,
@@ -292,11 +303,25 @@ where
         }
     }
 
-    on_header(&mut build_wire_header_bytes(status, &headers, &metadata));
+    emit_header(status, &headers, &metadata, &[], on_header);
     // The header is committed: the dispatch deadline bounds only the time to
     // the first header, never the body (a long download that is still making
     // progress must not be cut off mid-stream).
     stream_body_tail(body, on_chunk, delivery == Delivery::HeaderFirst).await
+}
+
+/// Write the wire header of a response (see [`with_wire_header`]) and hand it to
+/// `on_header`.
+fn emit_header<H: FnMut(Cow<'_, [u8]>)>(
+    status: u16,
+    headers: &http::HeaderMap,
+    metadata: &crate::envelope::ResponseMetadata,
+    body: &[u8],
+    on_header: &mut H,
+) {
+    with_wire_header(status, headers, metadata, body, |header| {
+        on_header(header.map_or_else(Cow::Owned, Cow::Borrowed));
+    });
 }
 
 /// Settle a prefetched `422` body: `Err(outcome)` when the response was
@@ -311,7 +336,7 @@ fn finish_prefetched_422<H, F>(
     on_chunk: &mut F,
 ) -> Result<Body, StreamOutcome>
 where
-    H: FnMut(&mut Vec<u8>),
+    H: FnMut(Cow<'_, [u8]>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     let collected = match prefetched {
@@ -334,9 +359,7 @@ where
         Some(Prefetched422::Small(collected)) => collected,
         Some(Prefetched422::Large(rest)) => return Ok(rest),
     };
-    on_header(&mut build_wire_header_bytes_hoisting(
-        422, headers, metadata, &collected,
-    ));
+    emit_header(422, headers, metadata, &collected, on_header);
     if !collected.is_empty() && on_chunk(&collected).is_break() {
         return Err(StreamOutcome::SinkStopped);
     }
@@ -370,7 +393,7 @@ fn pre_header_error<H, F>(
     wire: Vec<u8>,
 ) -> StreamOutcome
 where
-    H: FnMut(&mut Vec<u8>),
+    H: FnMut(Cow<'_, [u8]>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     reported(deliver_pre_header_error(
@@ -385,101 +408,22 @@ fn deliver_pre_header_error<H, F>(
     delivery: Delivery,
     on_header: &mut H,
     on_chunk: &mut F,
-    mut wire: Vec<u8>,
+    wire: Vec<u8>,
 ) -> StreamOutcome
 where
-    H: FnMut(&mut Vec<u8>),
+    H: FnMut(Cow<'_, [u8]>),
     F: FnMut(&[u8]) -> ControlFlow<()>,
 {
     if delivery == Delivery::Captured {
-        on_header(&mut wire);
+        on_header(wire.into());
         return StreamOutcome::Complete;
     }
-    let body_len = split_wire_borrowed(&wire).map_or(0, |(_, body)| body.len());
-    // Error path only: the short message moves out, the header stays.
-    let body = wire.split_off(wire.len() - body_len);
-    on_header(&mut wire);
-    if !body.is_empty() && on_chunk(&body).is_break() {
+    let body = split_wire_borrowed(&wire).map_or(&[][..], |(_, body)| body);
+    on_header(Cow::Borrowed(&wire[..wire.len() - body.len()]));
+    if !body.is_empty() && on_chunk(body).is_break() {
         return StreamOutcome::SinkStopped;
     }
     StreamOutcome::Complete
-}
-
-/// Post-header body tail shared by every header-first streaming path and
-/// [`crate::PendingDirectResponse::stream`]: frame-by-frame delivery with
-/// ready-frame coalescing and (with `flush_hints`) an empty-chunk flush hint
-/// before the body waits.  The header was just delivered, so it starts
-/// "unflushed".
-pub async fn stream_body_tail<F>(
-    mut body: Body,
-    on_chunk: &mut F,
-    flush_hints: bool,
-) -> StreamOutcome
-where
-    F: FnMut(&[u8]) -> ControlFlow<()>,
-{
-    let mut batch = FrameBatch::new(crate::config::streaming_chunk_bytes());
-    // Something (the header, then body bytes) reached the sink since the
-    // last flush hint.
-    let mut unflushed = flush_hints;
-    loop {
-        // Poll the body ONCE without waiting: frames that are already
-        // available are coalesced into one sink call (fewer FFI crossings for
-        // bodies made of many small frames), and only when the body would
-        // actually wait is the batch delivered — followed by a flush hint on
-        // the header-first paths, so a latency-sensitive stream (SSE, chunked
-        // progress) reaches the client now instead of sitting in the host's
-        // output buffer.  A body that never waits (an in-memory payload) is
-        // never flushed early, so bulk throughput is unchanged.
-        let next = match poll_frame_now(&mut body).await {
-            Poll::Ready(next) => next,
-            Poll::Pending => {
-                if batch.deliver(on_chunk).is_break() {
-                    return StreamOutcome::SinkStopped;
-                }
-                batch.idle();
-                if unflushed {
-                    unflushed = false;
-                    if on_chunk(&[]).is_break() {
-                        return StreamOutcome::SinkStopped;
-                    }
-                }
-                body.frame().await
-            }
-        };
-        let data = match next {
-            None => {
-                return if batch.deliver(on_chunk).is_break() {
-                    StreamOutcome::SinkStopped
-                } else {
-                    StreamOutcome::Complete
-                };
-            }
-            // A non-data frame (trailers) maps to an empty chunk: skipped.
-            Some(Ok(frame)) => frame.into_data().unwrap_or_default(),
-            // The response body aborted mid-stream after the header was
-            // committed: status/headers can no longer change, so deliver what
-            // was already produced and surface the truncation so the host can
-            // abort the transport instead of sending a clean terminator over a
-            // short body.
-            Some(Err(_)) => {
-                return if batch.deliver(on_chunk).is_break() {
-                    StreamOutcome::SinkStopped
-                } else {
-                    StreamOutcome::BodyError
-                };
-            }
-        };
-        if !data.is_empty() {
-            unflushed = flush_hints;
-            // The chunk sink asked to stop (e.g. the host's output sink
-            // failed). The header is already committed, so report the
-            // truncation to the caller.
-            if batch.push(data, on_chunk).is_break() {
-                return StreamOutcome::SinkStopped;
-            }
-        }
-    }
 }
 
 /// **Streaming dispatch with explicit header callback** — emits the
@@ -543,18 +487,12 @@ where
     // The tail hands the header over by value; this public variant lends it.
     let mut on_header = lend_header(on_header);
     // Owned wire path (zero-copy URI + header values, Content-Type
-    // defaulting for a non-empty body); the request is built before the
-    // router is awaited, so the parsed header is not carried.
-    let (router, request) = match prepare_owned_request(input) {
-        Ok(parts) => parts,
-        Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
-    };
-    let Some((status, headers, metadata, body)) =
-        deadline.run(pin!(oneshot_and_split(router, request))).await
-    else {
-        // Deadline expired before the header was committed: a clean 504.
-        return pre_header_error(hf, &mut on_header, &mut on_chunk, timeout_wire());
-    };
+    // defaulting for a non-empty body).
+    let (status, headers, metadata, body) =
+        match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
+        };
 
     reported(
         emit_header_then_stream_body(
@@ -679,7 +617,7 @@ where
         input_header,
         pull_chunk,
         on_chunk,
-        |h: &mut Vec<u8>| header_bytes = std::mem::take(h),
+        |h: Cow<'_, [u8]>| header_bytes = h.into_owned(),
         request_close,
         Delivery::Captured,
     )
@@ -781,7 +719,7 @@ async fn bidirectional_streaming_inner<P, F, H, C>(
 where
     P: FnMut() -> RequestChunk + Send + 'static,
     F: FnMut(&[u8]) -> ControlFlow<()>,
-    H: FnMut(&mut Vec<u8>),
+    H: FnMut(Cow<'_, [u8]>),
     C: FnOnce(),
 {
     traced!("bidirectional", {
@@ -869,16 +807,17 @@ where
     // response-streaming sibling.
     // The parsed header is ours: its principal moves into the request.
     let connection = header.take_connection_info();
+    let mut request = axum::extract::Request::new(body);
     let built = build_owned_request_with(
+        &mut request,
         &header_bytes,
         &header,
-        body,
         default_json_when_absent,
         connection,
     );
     Ok(BidiPrepared {
         router,
-        built,
+        built: built.map(|()| request),
         deadline,
         max_request_body,
         shared,
@@ -896,7 +835,7 @@ async fn bidirectional_streaming_body<P, F, H, C>(
 where
     P: FnMut() -> RequestChunk + Send + 'static,
     F: FnMut(&[u8]) -> ControlFlow<()>,
-    H: FnMut(&mut Vec<u8>),
+    H: FnMut(Cow<'_, [u8]>),
     C: FnOnce(),
 {
     let BidiPrepared {
@@ -988,3 +927,5 @@ where
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_tail;
