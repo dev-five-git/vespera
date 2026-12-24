@@ -12,7 +12,7 @@
 //! slot mutex**, and `finish` sets `finished` and takes the registrations
 //! under that same mutex, then wakes them outside it:
 //!
-//! - the producer thread registers its [`Parker`] once when it starts
+//! - the producer thread registers its [`Parker`] once, before its first wait
 //!   ([`BidiShared::register_producer`]).  A send on a full channel polls
 //!   the channel, re-checks `finished`, then parks; `finish` stores
 //!   `finished` before it unparks.  Either the registration came first (then
@@ -49,7 +49,7 @@ use crate::park::Parker;
 pub(super) struct ProducerSlot {
     /// The spawned producer task, once started.
     pub(super) handle: Option<tokio::task::JoinHandle<()>>,
-    /// The producer thread's wake-up flag, registered when it starts.
+    /// The producer thread's wake-up flag, registered at its first wait.
     parker: Option<Arc<Parker>>,
     /// Waker of a body parked waiting for a producer slot.
     slot_waiter: Option<Waker>,
@@ -115,7 +115,7 @@ impl BidiShared {
         started
     }
 
-    /// Register the producer thread's parker (once, when it starts).  The
+    /// Register the producer thread's parker (once, before it first waits).  The
     /// caller checks [`BidiShared::finished`] afterwards (see the module docs).
     pub(super) fn register_producer(&self, parker: &Arc<Parker>) {
         self.lock_slot().parker = Some(Arc::clone(parker));
