@@ -352,7 +352,7 @@ pub fn process_vespera_macro(
 
         (metadata, embedded, gated_conflicts)
     };
-    let mut export_checks = merged_export_checks(&processed.merge, &merge_specs);
+    let mut export_checks = merged_export_checks(&processed.merge, &mut merge_specs);
     export_checks.extend(gated_conflicts);
     stage("merged_export_checks");
 

@@ -27,7 +27,10 @@
 //!    then `routes::ChildApp` or `crate::ChildApp`). Several other exporters, or
 //!    none, leave the current crate, whose missing file the merge reports when
 //!    it reads the spec (`openapi_io`);
-//! 4. every resolved file that exists is checked against the merged type
+//! 4. every build of that crate publishes to the one file, so the document of
+//!    the build this crate links is taken when it is another one
+//!    ([`linked_copy`]);
+//! 5. every resolved file that exists is checked against the merged type
 //!    (below); a missing one is not checked here (see step 3).
 //!
 //! Every resolved file carries the key `<crate>/<App>`; the parent asserts at
@@ -178,6 +181,8 @@ pub(super) struct ResolvedExport {
     /// The merge path named this crate explicitly (an extern crate's name), so
     /// a missing export is that crate's, not an ambiguity (R46-MR5-L1).
     pub(super) named_crate: bool,
+    /// The file of that crate this build links, when it is an extern crate.
+    pub(super) artifact: Option<PathBuf>,
 }
 
 /// The `use` aliases of one source file.
@@ -354,17 +359,6 @@ pub(super) fn ambiguous_alias_error(
     })
 }
 
-/// `app` as exported by crate `krate`, when that crate published a spec for it.
-fn export_in(vespera_dir: &Path, krate: String, app: &str) -> Option<ResolvedExport> {
-    let spec_file = export_spec_path(vespera_dir, &krate, app);
-    spec_file.is_file().then(|| ResolvedExport {
-        krate,
-        app: app.to_owned(),
-        spec_file,
-        named_crate: false,
-    })
-}
-
 /// Resolve `merge_path` against the call-site `aliases` and the exported
 /// specs under `vespera_dir`.
 pub(super) fn resolve_export(
@@ -390,59 +384,93 @@ pub(super) fn resolve_export(
     }
     let app = segments.last()?.clone();
     let current = current_export_crate();
+    let externs = externs();
+    let export = |krate: &str, linked: Option<&Extern>| ResolvedExport {
+        spec_file: export_spec_path(vespera_dir, krate, &app),
+        krate: krate.to_owned(),
+        app: app.clone(),
+        named_crate: false,
+        artifact: linked.and_then(|linked| linked.artifact.clone()),
+    };
+    // The current crate's own export: a bare name, `crate::` / `self::` /
+    // `super::`, or a local path (a first segment that is not an extern crate).
+    let own = export(&current, None);
     // `crate`, `self` and `super` name the current crate's own path, like a
     // bare name, so they take no crate here.
     let named = segments
         .first()
         .filter(|_| segments.len() > 1)
         .filter(|first| !matches!(first.as_str(), "crate" | "self" | "super"))
-        .cloned();
+        .and_then(|first| externs.iter().find(|one| one.name == *first));
     // A path naming an extern crate is that crate's app. When the extern crate
     // did not export it, the current crate's own export of that name is the
     // answer (a local module of the same name); another crate's export never
     // is (`child::ChildApp` must not read another crate's `ChildApp`). A
     // missing file is reported when the merge reads it.
-    if let Some(krate) = named.and_then(|first| extern_crates().get(&first).cloned()) {
-        let resolved = export_in(vespera_dir, krate.clone(), &app)
-            .or_else(|| export_in(vespera_dir, current.clone(), &app))
-            .unwrap_or_else(|| ResolvedExport {
-                spec_file: export_spec_path(vespera_dir, &krate, &app),
-                krate,
-                app,
+    if let Some(named) = named {
+        let theirs = export(&named.krate, Some(named));
+        if theirs.spec_file.is_file() || !own.spec_file.is_file() {
+            return Some(ResolvedExport {
                 named_crate: true,
+                ..theirs
             });
-        return Some(resolved);
+        }
     }
-    // The current crate's own export: a bare name, `crate::` / `self::` /
-    // `super::`, or a local path (a first segment that is not an extern crate).
-    if let Some(resolved) = export_in(vespera_dir, current.clone(), &app) {
-        return Some(resolved);
+    if own.spec_file.is_file() {
+        return Some(own);
     }
     // Otherwise the only other crate that exported the app (see step 3 above).
     let others: Vec<String> = exporters_of(vespera_dir, &app)
         .into_iter()
         .filter(|krate| *krate != current)
         .collect();
-    let krate = match others.as_slice() {
-        [only] => only.clone(),
-        _ => current,
-    };
-    Some(ResolvedExport {
-        spec_file: export_spec_path(vespera_dir, &krate, &app),
-        krate,
-        app,
-        named_crate: false,
+    Some(match others.as_slice() {
+        [only] => export(only, externs.iter().find(|one| one.krate == *only)),
+        _ => own,
     })
 }
 
-/// The crate names the compiler was given with `--extern` (`name=path`, the
-/// `noprelude:name=path` form, or a bare `name`), so the first segment of a
-/// merge path can be told apart from a local module of the same name. Read
-/// from [`crate::env_access::compiler_args`]; empty when no extern is passed.
-pub(super) fn extern_crates() -> HashMap<String, String> {
+/// The document the linked build of the exporting crate was compiled with, and
+/// the hash of what that build published.
+///
+/// Every build of a crate publishes to one file, and cargo keeps the artifacts
+/// of all of them. After the crate was built once more with other features, a
+/// parent compiled against the first artifact would find the document of the
+/// second. An artifact's own document is the `include_str!` copy that the
+/// dep-info beside it names, by the hash of the published text (see
+/// `process_export_app`). No dep-info (another build system) or no copy: `None`.
+pub(super) fn linked_copy(export: &ResolvedExport) -> Option<(PathBuf, u64)> {
+    let artifact = export.artifact.as_deref()?;
+    let stem = artifact.file_stem()?.to_str()?;
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    let dep_info = std::fs::read_to_string(artifact.with_file_name(format!("{stem}.d"))).ok()?;
+    let start = format!("{}.openapi", export.app);
+    let (at, _) = dep_info
+        .rmatch_indices(&start)
+        .find(|(at, _)| dep_info[..*at].ends_with(['/', '\\']))?;
+    let name = &dep_info[at..];
+    let name = &name[..name.find(".json")?];
+    let hash = u64::from_str_radix(name.rsplit_once('-')?.1, 16).ok()?;
+    let copy = export.spec_file.with_file_name(format!("{name}.json"));
+    copy.is_file().then_some((copy, hash))
+}
+
+/// One `--extern` argument of the compiler.
+struct Extern {
+    /// The name this crate uses for it.
+    name: String,
+    /// The crate its file names, else that name.
+    krate: String,
+    artifact: Option<PathBuf>,
+}
+
+/// The crates the compiler was given with `--extern`: `name=path` or a bare
+/// `name`, options (`priv,noprelude:`) before either. Read from
+/// [`crate::env_access::compiler_args`]; empty when no extern is passed.
+fn externs() -> Vec<Extern> {
     let args = crate::env_access::compiler_args();
     let mut rest = args.iter();
-    let mut crates = HashMap::new();
+    let mut externs = Vec::new();
     while let Some(arg) = rest.next() {
         let spec = match arg.as_str() {
             "--extern" => rest.next().map(String::as_str),
@@ -452,12 +480,24 @@ pub(super) fn extern_crates() -> HashMap<String, String> {
             let (name, path) = spec
                 .split_once('=')
                 .map_or((spec, None), |(name, path)| (name, Some(path)));
-            let name = name.strip_prefix("noprelude:").unwrap_or(name);
-            let krate = path.and_then(rlib_crate).unwrap_or_else(|| name.to_owned());
-            crates.insert(name.to_owned(), krate);
+            let name = name.rsplit(':').next().unwrap_or(name);
+            externs.push(Extern {
+                name: name.to_owned(),
+                krate: path.and_then(rlib_crate).unwrap_or_else(|| name.to_owned()),
+                artifact: path.map(PathBuf::from),
+            });
         }
     }
-    crates
+    externs
+}
+
+/// The [`externs`] by name, so the first segment of a path can be told apart
+/// from a local module of the same name, with the crate each one is.
+pub(super) fn extern_crates() -> HashMap<String, String> {
+    externs()
+        .into_iter()
+        .map(|one| (one.name, one.krate))
+        .collect()
 }
 
 /// The crate an rlib (or rmeta) file names: cargo writes `lib<crate>-<hash>`
@@ -535,7 +575,7 @@ pub(super) fn ambiguous_export_error(
 /// the wrong document.
 pub(super) fn merged_export_checks(
     merge: &[syn::Path],
-    merge_specs: &super::cache::MergeSpecCache,
+    merge_specs: &mut super::cache::MergeSpecCache,
 ) -> Vec<proc_macro2::TokenStream> {
     merge
         .iter()
@@ -562,3 +602,5 @@ pub(super) fn merged_export_checks(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_linked;

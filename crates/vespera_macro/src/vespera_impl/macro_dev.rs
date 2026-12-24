@@ -36,11 +36,16 @@ struct Source {
 }
 
 /// Whether what is named so holds test modules only, or the snapshots they
-/// compare with. Every `mod` item of such a file is `#[cfg(test)]`, so no edit
-/// of it changes what the macro does.
+/// compare with (what the workspace manifest keeps out of the packages). Every
+/// `mod` item of such a file is `#[cfg(test)]`, so no edit of it changes what
+/// the macro does.
 fn is_for_tests(name: &str) -> bool {
     let stem = name.strip_suffix(".rs").unwrap_or(name);
-    stem == "tests" || stem == "snapshots" || stem.starts_with("tests_") || stem.ends_with("_tests")
+    stem == "tests"
+        || stem == "snapshots"
+        || stem.starts_with("tests_")
+        || stem.ends_with("_tests")
+        || stem.contains("_tests_")
 }
 
 /// Add the source files below `dir` to `sources`, their names after `prefix`.

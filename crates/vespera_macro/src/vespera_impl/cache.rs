@@ -237,7 +237,9 @@ pub(super) fn hash_str(s: &str) -> u64 {
 }
 
 pub enum MergeSpecRead {
-    Present(String),
+    /// The text, and the content hash of what the crate's build published: of
+    /// this text, or of the one a copy stands for ([`MergeSpecCache::resolve`]).
+    Present(String, u64),
     Error(String),
 }
 
@@ -263,7 +265,7 @@ pub struct MergeSpecCache {
     aliases: std::cell::OnceCell<super::merge_lookup::UseAliases>,
     reads: HashMap<PathBuf, MergeSpecRead>,
     /// [`Self::resolve`] per merge path (its segments, all it reads).
-    resolved: std::cell::RefCell<HashMap<Vec<String>, Option<super::merge_lookup::ResolvedExport>>>,
+    resolved: HashMap<Vec<String>, Option<super::merge_lookup::ResolvedExport>>,
     /// The deserialized child spec per sidecar (or why it is unusable); the
     /// spec merge takes it out.
     parsed: HashMap<PathBuf, Result<vespera_core::openapi::OpenApi, ChildSpecError>>,
@@ -283,7 +285,7 @@ impl MergeSpecCache {
             call_site: call_site.map(Path::to_path_buf),
             aliases: std::cell::OnceCell::new(),
             reads: HashMap::new(),
-            resolved: std::cell::RefCell::default(),
+            resolved: HashMap::new(),
             parsed: HashMap::new(),
             markers: HashMap::new(),
         }
@@ -294,9 +296,10 @@ impl MergeSpecCache {
             .get_or_init(|| super::merge_lookup::use_aliases(self.call_site.as_deref()))
     }
 
-    /// The export backing `merge_path` (see `merge_lookup::resolve_export`).
+    /// The export backing `merge_path` (see `merge_lookup::resolve_export`), its
+    /// document the one of the build this crate links.
     pub(super) fn resolve(
-        &self,
+        &mut self,
         merge_path: &syn::Path,
     ) -> Option<super::merge_lookup::ResolvedExport> {
         let segments: Vec<String> = merge_path
@@ -304,23 +307,32 @@ impl MergeSpecCache {
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect();
-        if let Some(resolved) = self.resolved.borrow().get(&segments) {
+        if let Some(resolved) = self.resolved.get(&segments) {
             return resolved.clone();
         }
         super::profile::bump(super::profile::Counter::MergeResolve);
-        let resolved = self
+        let mut resolved = self
             .dir
             .as_ref()
             .and_then(|dir| super::merge_lookup::resolve_export(merge_path, self.aliases(), dir));
-        self.resolved
-            .borrow_mut()
-            .insert(segments, resolved.clone());
+        if let Some(export) = &mut resolved
+            && let Some((copy, linked)) = super::merge_lookup::linked_copy(export)
+            && !matches!(self.read(&export.spec_file), MergeSpecRead::Present(_, hash) if *hash == linked)
+        {
+            // It counts as what that build published, so the key of the route
+            // cache does not tell which build published last.
+            if let MergeSpecRead::Present(_, hash) = self.entry(&copy) {
+                *hash = linked;
+            }
+            export.spec_file = copy;
+        }
+        self.resolved.insert(segments, resolved.clone());
         resolved
     }
 
     /// Reject a merge path whose export several crates published (see
     /// `merge_lookup::ambiguous_export_error`), spanned on that path.
-    pub(super) fn check_unambiguous(&self, merge: &[syn::Path]) -> syn::Result<()> {
+    pub(super) fn check_unambiguous(&mut self, merge: &[syn::Path]) -> syn::Result<()> {
         merge.iter().try_for_each(|merge_path| {
             // The alias check needs no directory: it runs even without a
             // `CARGO_MANIFEST_DIR` (R80-M5-L2); only the export check does.
@@ -332,21 +344,24 @@ impl MergeSpecCache {
                     message,
                 ));
             }
+            let resolved = self.resolve(merge_path);
             let Some(dir) = self.dir.as_ref() else {
                 return Ok(());
             };
-            super::merge_lookup::ambiguous_export_error(merge_path, self.resolve(merge_path), dir)
-                .map_or(Ok(()), |message| {
+            super::merge_lookup::ambiguous_export_error(merge_path, resolved, dir).map_or(
+                Ok(()),
+                |message| {
                     Err(syn::Error::new(
                         syn::spanned::Spanned::span(merge_path),
                         message,
                     ))
-                })
+                },
+            )
         })
     }
 
     /// `(export name, spec sidecar)` backing `merge_path`.
-    pub(super) fn spec_file_for(&self, merge_path: &syn::Path) -> Option<(String, PathBuf)> {
+    pub(super) fn spec_file_for(&mut self, merge_path: &syn::Path) -> Option<(String, PathBuf)> {
         self.resolve(merge_path)
             .map(|resolved| (resolved.app, resolved.spec_file))
     }
@@ -360,10 +375,17 @@ impl MergeSpecCache {
     /// OpenAPI JSON on the miss path *and* on every subsequent hit —
     /// which is exactly the cost this cache exists to avoid.
     pub(super) fn read(&mut self, path: &Path) -> &MergeSpecRead {
+        self.entry(path)
+    }
+
+    fn entry(&mut self, path: &Path) -> &mut MergeSpecRead {
         self.reads.entry(path.to_path_buf()).or_insert_with(|| {
             super::profile::bump(super::profile::Counter::FileRead);
             match std::fs::read_to_string(path) {
-                Ok(content) => MergeSpecRead::Present(content),
+                Ok(content) => {
+                    let hash = hash_str(&content);
+                    MergeSpecRead::Present(content, hash)
+                }
                 Err(err) => MergeSpecRead::Error(err.to_string()),
             }
         })
@@ -375,7 +397,7 @@ impl MergeSpecCache {
             return;
         }
         let parsed = match self.read(path) {
-            MergeSpecRead::Present(content) => {
+            MergeSpecRead::Present(content, _) => {
                 super::profile::bump(super::profile::Counter::MergeParse);
                 serde_json::from_str(content)
                     .map_err(|error| ChildSpecError::Parse(error.to_string()))
@@ -412,7 +434,7 @@ impl MergeSpecCache {
         path: &Path,
     ) -> Option<&Option<std::collections::BTreeMap<String, String>>> {
         if !self.markers.contains_key(path) {
-            let MergeSpecRead::Present(content) = self.read(path) else {
+            let MergeSpecRead::Present(content, _) = self.read(path) else {
                 return None;
             };
             let markers = super::merge_lookup::catch_all_markers(content);
@@ -508,7 +530,7 @@ pub(super) fn compute_config_hash_with_merge_cache(
     for merge_path in &processed.merge {
         if let Some((_struct_name, spec_file)) = merge_specs.spec_file_for(merge_path) {
             match merge_specs.read(&spec_file) {
-                MergeSpecRead::Present(content) => content.hash(&mut hasher),
+                MergeSpecRead::Present(_, hash) => hash.hash(&mut hasher),
                 // Absent / unreadable child sidecar → stable marker so the
                 // hashed state still differs from a present spec.
                 MergeSpecRead::Error(_) => "child-spec:absent".hash(&mut hasher),
