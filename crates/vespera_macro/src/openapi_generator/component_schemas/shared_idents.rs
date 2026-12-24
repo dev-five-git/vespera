@@ -411,9 +411,13 @@ impl SharedIdents {
     fn meaning(&self, segments: &[String], module: &[String]) -> Meaning {
         let Some(mut path) = self.in_scope(segments, module) else {
             let here = [module, segments].concat();
-            let written = self.paths.get(&here.join("::"));
-            let written = written.filter(|declared| !declared.twice);
-            return written.map_or(Meaning::Open, |_| Meaning::Declaration(here));
+            let declared = |path: &[String]| self.paths.get(&path.join("::"));
+            let written = match declared(&here) {
+                Some(_) => Some(here),
+                None => self.declared_at(&here),
+            };
+            let written = written.filter(|path| declared(path).is_some_and(|it| !it.twice));
+            return written.map_or(Meaning::Open, Meaning::Declaration);
         };
         let shared = segments.last().is_some_and(|name| self.shares(name));
         let mut seen = HashSet::new();

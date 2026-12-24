@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use super::tests::{Crate, krate};
 use crate::env_access::{COMPILER_ARGS_KEY, test_env};
 use crate::metadata::{CollectedMetadata, StructMetadata};
-use crate::openapi_generator::{shared_ident_key, try_generate_openapi_doc_with_metadata};
+use crate::openapi_generator::{
+    SharedIdents, shared_ident_key, try_generate_openapi_doc_with_metadata,
+};
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::file_cache::bump_epoch;
 
@@ -514,6 +516,46 @@ fn a_type_a_macro_writes_in_the_module_is_meant(#[case] ty: &str, #[case] expect
     );
     let page = &document["components"]["schemas"]["Page"];
     assert_eq!(page["properties"]["items"]["items"], reference("Written"));
+}
+
+/// So it is in a module a `#[path]` loads from another place on disk, by which the type is
+/// registered. Two types of the name in one module tell nothing.
+#[test]
+fn a_type_a_macro_writes_in_a_moved_module_is_meant() {
+    let krate = krate();
+    for (file, text) in [
+        ("odd/one.rs", "rows!(1);\n"),
+        ("odd/two.rs", "rows!(2);\n"),
+        (
+            "team.rs",
+            "#[path = \"odd/one.rs\"]\npub mod one;\n#[path = \"odd/two.rs\"]\npub mod two;\n",
+        ),
+    ] {
+        let file = krate.temp.path().join("src").join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    bump_epoch();
+    let row = |file: &str, schema: &str| {
+        let definition = format!("# [schema (name = \"{schema}\")] pub struct Row {{ a : u8 }}");
+        krate.schema(file, "Row", schema, &definition)
+    };
+    let mut structs = vec![
+        row("src/odd/one.rs", "RowOne"),
+        row("src/odd/two.rs", "RowTwo"),
+    ];
+    let meant = |structs: &[StructMetadata], name: &str| {
+        let shared = SharedIdents::of(structs);
+        let module = ["crate", "team", name].map(str::to_owned);
+        shared.qualify_type("Vec<Row>", &module)
+    };
+    for name in ["one", "two"] {
+        let expected = format!("Vec < crate :: odd :: {name} :: Row >");
+        assert_eq!(meant(&structs, name).unwrap(), Some(expected));
+    }
+    structs.push(row("src/odd/two.rs", "RowThree"));
+    let refused = meant(&structs, "two").unwrap_err();
+    assert!(refused.to_string().contains("ambiguous type `Row`"));
 }
 
 /// Two types of one name in two functions of a module are two types at one path: a use
