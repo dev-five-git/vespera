@@ -10,6 +10,7 @@ import io.swagger.v3.oas.models.Paths;
 import io.swagger.v3.oas.models.tags.Tag;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -17,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -42,7 +44,8 @@ import org.springdoc.core.customizers.OpenApiCustomizer;
  *       app, the app name otherwise) and every {@code $ref} to it rewritten.
  *       "Identical" is decided after those renames: a component that only
  *       matches springdoc's by text but refers to a renamed one is renamed
- *       too.</li>
+ *       too. An {@code operationId} in use is renamed the same way
+ *       ({@link OperationIds}).</li>
  *   <li>A named app's operations gain a required app-selection header
  *       parameter ({@code vespera.bridge.app-header}, single-value enum) so
  *       "Try it out" reaches that app.</li>
@@ -51,6 +54,8 @@ import org.springdoc.core.customizers.OpenApiCustomizer;
  *       explicit {@code security: []} when springdoc's document has a
  *       top-level requirement (public Rust routes stay public); its tags are
  *       added when missing.</li>
+ *   <li>Into a springdoc document of OpenAPI 3.0 the Rust document goes
+ *       {@linkplain OpenApi30 as 3.0}.</li>
  * </ul>
  *
  * <p>Springdoc-only: this class is loaded only when springdoc-openapi is on the
@@ -64,7 +69,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
 
     private static final Logger log = LoggerFactory.getLogger(VesperaOpenApiMerger.class);
 
-    private static final Set<String> OPERATIONS =
+    static final Set<String> OPERATIONS =
             Set.of("get", "put", "post", "delete", "options", "head", "patch", "trace");
 
     /** The {@link Components} maps, by their JSON key. */
@@ -84,13 +89,21 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
     private final List<String> apps;
     private final ProxyPathPatterns patterns;
     private final String appHeader;
+    private final boolean openApi30;
 
     VesperaOpenApiMerger(VesperaOpenApiSource source, List<String> apps, ProxyPathPatterns patterns,
                          String appHeader) {
+        this(source, apps, patterns, appHeader, false);
+    }
+
+    /** @param openApi30 whether springdoc writes its document as OpenAPI 3.0 */
+    VesperaOpenApiMerger(VesperaOpenApiSource source, List<String> apps, ProxyPathPatterns patterns,
+                         String appHeader, boolean openApi30) {
         this.source = Objects.requireNonNull(source, "source");
         this.apps = List.copyOf(apps);
         this.patterns = Objects.requireNonNull(patterns, "patterns");
         this.appHeader = appHeader == null || appHeader.isBlank() ? "X-Vespera-App" : appHeader.trim();
+        this.openApi30 = openApi30;
     }
 
     @Override
@@ -137,9 +150,15 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         if (spec == null) {
             throw new IllegalArgumentException("not a JSON object");
         }
+        if (openApi30) {
+            OpenApi30.convert(spec, KEYWORDS);
+        }
         boolean named = !AppNameResolver.DEFAULT_APP.equals(app);
         String label = named ? app : "vespera";
 
+        Map<String, PathItem> documented = openApi.getPaths();
+        boolean renamedIds = OperationIds.makeUnique(spec, openApi, label,
+                path -> patterns.matchesPath(path) && (documented == null || !documented.containsKey(path)));
         Components existing = openApi.getComponents() == null ? new Components() : openApi.getComponents();
         Map<String, String> refRenames = new HashMap<>();
         Map<String, Object> components = asObject(spec.get("components"));
@@ -157,8 +176,9 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         // write-back). The clash resolution may still have dropped components identical to
         // springdoc's from the tree; read from the original bytes they come back, and the
         // putIfAbsent below drops them again, so the merged result is the same.
-        byte[] merged = refRenames.isEmpty() && !prepared ? json : OpenApiJson.writeUtf8(spec);
-        OpenAPI vespera = SwaggerJson31.read(merged, OpenAPI.class);
+        byte[] merged = refRenames.isEmpty() && !prepared && !renamedIds && !openApi30
+                ? json : OpenApiJson.writeUtf8(spec);
+        OpenAPI vespera = SwaggerJson31.read(openApi30, merged, OpenAPI.class);
         // Everything above only read `openApi`, and every recursive pass is above: a failure
         // there (also a StackOverflowError, see isFatal) leaves springdoc's document as it was.
         if (vespera.getComponents() != null) {
@@ -180,10 +200,6 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         final Map<String, Object> entries;
         final String name;
         final Object existing;
-        /** The component keys ({@link #ref} form) the Rust component's {@code $ref}s point at. */
-        final Set<String> refs = new HashSet<>();
-        /** How many renames had been made when this clash was last compared. */
-        int checkedAt = -1;
         String renamedTo;
 
         Clash(Section section, Map<String, Object> entries, String name, Object existing) {
@@ -191,20 +207,6 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             this.entries = entries;
             this.name = name;
             this.existing = existing;
-            collectRefs(entries.get(name), refs, KEYWORDS);
-        }
-
-        /** Whether a rename made since the last comparison can change its outcome. */
-        boolean needsCheck(List<String> renamed) {
-            if (checkedAt < 0) {
-                return true;
-            }
-            for (int i = checkedAt; i < renamed.size(); i++) {
-                if (refs.contains(renamed.get(i))) {
-                    return true;
-                }
-            }
-            return false;
         }
     }
 
@@ -221,11 +223,11 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      *
      * <p>The comparison reads the Rust component through the renames
      * ({@link #equalAfterRenames}) instead of rewriting a copy, and a component is
-     * compared again only when one of the components it refers to was renamed
-     * since its last comparison: any other comparison would give the same answer.
+     * compared again only when one of the components it refers to is renamed:
+     * any other comparison would give the same answer.
      */
-    private static void resolveNames(Map<String, Object> components, Components existing,
-                                     String label, Map<String, String> refRenames) {
+    private void resolveNames(Map<String, Object> components, Components existing,
+                              String label, Map<String, String> refRenames) {
         List<Clash> clashes = new ArrayList<>();
         for (Section section : SECTIONS) {
             Map<String, ?> current = section.get().apply(existing);
@@ -237,30 +239,32 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
                 Object clash = current.get(name);
                 if (clash != null) {
                     // springdoc's component as swagger's own mapper writes it.
-                    Object tree = OpenApiJson.parse(SwaggerJson31.write(clash));
-                    clashes.add(new Clash(section, entries, name, tree));
+                    Object tree = OpenApiJson.parse(SwaggerJson31.write(openApi30, clash));
+                    clashes.add(new Clash(section, entries, name,
+                            openApi30 ? OpenApi30.component(section.key(), tree) : tree));
                 }
             }
         }
-        // The rename keys in the order they were made (Clash.checkedAt indexes it).
-        List<String> renamed = new ArrayList<>();
-        boolean changed = true;
-        while (changed) {
-            changed = false;
-            for (Clash clash : clashes) {
-                if (clash.renamedTo != null || !clash.needsCheck(renamed)) {
-                    continue;
-                }
-                clash.checkedAt = renamed.size();
-                if (equalAfterRenames(clash.entries.get(clash.name), clash.existing, refRenames)) {
-                    continue; // identical (so far): reuse springdoc's component
-                }
-                clash.renamedTo = freeName(clash, clashes, section(existing, clash.section), label);
-                String from = ref(clash.section.key(), clash.name);
-                refRenames.put(from, ref(clash.section.key(), clash.renamedTo));
-                renamed.add(from);
-                changed = true;
+        // The component keys (ref form) -> the clashes whose component refers to them.
+        Map<String, List<Clash>> users = new HashMap<>();
+        for (Clash clash : clashes) {
+            Set<String> refs = new HashSet<>();
+            collectRefs(clash.entries.get(clash.name), refs, KEYWORDS);
+            for (String ref : refs) {
+                users.computeIfAbsent(ref, key -> new ArrayList<>()).add(clash);
             }
+        }
+        Set<String> given = new HashSet<>();
+        Queue<Clash> unchecked = new ArrayDeque<>(clashes);
+        for (Clash clash; (clash = unchecked.poll()) != null; ) {
+            if (clash.renamedTo != null
+                    || equalAfterRenames(clash.entries.get(clash.name), clash.existing, refRenames)) {
+                continue; // identical (so far): reuse springdoc's component
+            }
+            clash.renamedTo = freeName(clash, given, section(existing, clash.section), label);
+            String from = ref(clash.section.key(), clash.name);
+            refRenames.put(from, ref(clash.section.key(), clash.renamedTo));
+            unchecked.addAll(users.getOrDefault(from, List.of()));
         }
         for (Clash clash : clashes) {
             Object value = clash.entries.remove(clash.name);
@@ -274,25 +278,17 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
         return section.get().apply(components);
     }
 
-    /** {@code <label>_<name>}, suffixed {@code _2}, {@code _3}, ... until no name in the section clashes. */
-    private static String freeName(Clash clash, List<Clash> clashes, Map<String, ?> existing, String label) {
+    /**
+     * {@code <label>_<name>}, suffixed {@code _2}, {@code _3}, ... until no name in the section clashes,
+     * nor one {@code given} to another component ({@link #ref} form).
+     */
+    private static String freeName(Clash clash, Set<String> given, Map<String, ?> existing, String label) {
         String candidate = label + "_" + clash.name;
-        for (int n = 2; isTaken(candidate, clash, clashes, existing); n++) {
+        for (int n = 2; existing.containsKey(candidate) || clash.entries.containsKey(candidate)
+                || !given.add(ref(clash.section.key(), candidate)); n++) {
             candidate = label + "_" + clash.name + "_" + n;
         }
         return candidate;
-    }
-
-    private static boolean isTaken(String candidate, Clash clash, List<Clash> clashes, Map<String, ?> existing) {
-        if (existing.containsKey(candidate) || clash.entries.containsKey(candidate)) {
-            return true;
-        }
-        for (Clash other : clashes) {
-            if (other.section == clash.section && candidate.equals(other.renamedTo)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static String ref(String section, String name) {
@@ -320,7 +316,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
             "encoding");
 
     /** Walk mode: the keys of the object are the keywords of a schema-like object. */
-    private static final int KEYWORDS = 0;
+    static final int KEYWORDS = 0;
     /** Walk mode: the keys are names (a {@link #NAME_MAPS name map}); each value is walked as {@link #KEYWORDS}. */
     private static final int NAMES = 1;
     /** Walk mode: the keys are link names (a {@code links} map); each value is a Link Object ({@link #LINK}). */
@@ -331,15 +327,15 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * constant or a runtime expression) are data: a constant there may be any JSON, also an
      * object with a {@code $ref} member, which is not a Reference Object.
      */
-    private static final int LINK = 3;
+    static final int LINK = 3;
 
     /** Whether the keys of an object walked as {@code mode} are names, not keywords. */
-    private static boolean keysAreNames(int mode) {
+    static boolean keysAreNames(int mode) {
         return mode == NAMES || mode == LINK_NAMES;
     }
 
     /** The mode the value of {@code key} is walked in, {@code key} being in an object walked as {@code mode}. */
-    private static int valueMode(int mode, String key) {
+    static int valueMode(int mode, String key) {
         if (mode == NAMES) {
             return KEYWORDS;
         }
@@ -359,7 +355,7 @@ final class VesperaOpenApiMerger implements OpenApiCustomizer {
      * an array (a JSON Schema list); as an object it is a {@link #NAME_MAPS name map}.
      * In a Link Object ({@link #LINK}) {@code parameters} and {@code requestBody} are data too.
      */
-    private static boolean isDataKeyword(int mode, String key, Object value) {
+    static boolean isDataKeyword(int mode, String key, Object value) {
         if (mode == LINK && ("parameters".equals(key) || "requestBody".equals(key))) {
             return true;
         }

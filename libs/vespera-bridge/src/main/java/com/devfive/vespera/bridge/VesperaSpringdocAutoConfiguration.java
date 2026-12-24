@@ -136,9 +136,11 @@ public class VesperaSpringdocAutoConfiguration {
         @ConditionalOnBoundProperty(name = "springdoc.mode", type = VesperaSpringdocProperties.Mode.class,
                 havingValue = "merge")
         @ConditionalOnMissingBean(name = "vesperaOpenApiCustomizer")
-        OpenApiCustomizer vesperaOpenApiCustomizer(VesperaOpenApiSource source, VesperaBridgeProperties props) {
+        OpenApiCustomizer vesperaOpenApiCustomizer(VesperaOpenApiSource source, VesperaBridgeProperties props,
+                ObjectProvider<SpringDocConfigProperties> springDoc) {
+            SpringDocConfigProperties config = springDoc.getIfAvailable();
             return new VesperaOpenApiMerger(source, documentedApps(props), props.proxyPathPatterns(),
-                    props.getAppHeader());
+                    props.getAppHeader(), config != null && !config.isOpenapi31());
         }
 
         private static List<String> documentedApps(VesperaBridgeProperties props) {
