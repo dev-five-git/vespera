@@ -2,6 +2,7 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongPredicate;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.springframework.web.server.ResponseStatusException;
 
 /** Cancellation wiring of {@link AsyncDispatch} (no native library needed). */
 class AsyncDispatchTest {
@@ -234,7 +237,21 @@ class AsyncDispatchTest {
         assertThrows(UnsatisfiedLinkError.class,
                 () -> AsyncDispatch.dispatch(new CompletableFuture<>(), new byte[4]));
         assertThrows(UnsatisfiedLinkError.class, () -> AsyncDispatch.cancel0(TOKEN));
+        assertThrows(UnsatisfiedLinkError.class, () -> AsyncDispatch.dispatchOnEventLoop(new byte[4]));
         assertThrows(UnsatisfiedLinkError.class,
                 () -> VesperaBridge.dispatchAsync(new CompletableFuture<>(), new byte[4]));
+    }
+
+    /** The WebFlux proxy answers {@code 503}: a library of another release may lack one symbol only. */
+    @Test
+    void aSymbolMissingUnderTheReactiveProxyIsNotInitialized() {
+        for (Executable dispatch : List.<Executable>of(
+                () -> VesperaReactiveProxyHandler.NATIVE.dispatchAsync(new byte[4]),
+                () -> VesperaReactiveProxyHandler.NATIVE.dispatchOnEventLoop(new byte[4]))) {
+            ResponseStatusException refused = assertThrows(ResponseStatusException.class, dispatch);
+            assertEquals(503, refused.getStatusCode().value());
+            assertEquals(ProxyErrors.NOT_INITIALIZED, refused.getReason());
+            assertInstanceOf(UnsatisfiedLinkError.class, refused.getCause());
+        }
     }
 }

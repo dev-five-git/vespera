@@ -44,6 +44,7 @@ import java.util.function.UnaryOperator;
  *     reactive-streaming:         # WebFlux only: pool of streamed (SSE / NDJSON) responses
  *       max-threads: 0            # 0 = 10 x CPUs
  *       max-queued: 100           # beyond threads + queue: 503 for explicit stream Accept
+ *     reactive-poll-first: false  # WebFlux only: run handlers on the event loop up to their first wait
  *     native:                     # Rust-side knobs, applied before the first dispatch
  *       worker-threads: 8
  *       max-blocking-threads: 256
@@ -295,6 +296,14 @@ public class VesperaBridgeProperties {
     private final ReactiveStreaming reactiveStreaming = new ReactiveStreaming();
 
     /**
+     * WebFlux on reactor-netty only: whether the event loop runs the Rust handler of a buffered request
+     * itself up to its first wait, and answers one that never waits without a thread change. Default
+     * {@code false}: every handler runs on a Tokio worker. Leave it off when a handler computes for long or
+     * blocks before its first {@code .await}: it holds up every connection of that event loop meanwhile.
+     */
+    private boolean reactivePollFirst = false;
+
+    /**
      * springdoc-openapi integration ({@code vespera.bridge.springdoc.*}):
      * shows the Rust app's OpenAPI document in the application's Swagger UI.
      * Only active when springdoc is on the classpath.
@@ -481,6 +490,14 @@ public class VesperaBridgeProperties {
 
     public ReactiveStreaming getReactiveStreaming() {
         return reactiveStreaming;
+    }
+
+    public boolean isReactivePollFirst() {
+        return reactivePollFirst;
+    }
+
+    public void setReactivePollFirst(boolean reactivePollFirst) {
+        this.reactivePollFirst = reactivePollFirst;
     }
 
     public VesperaSpringdocProperties getSpringdoc() {

@@ -23,6 +23,7 @@ vespera:
     multipart-passthrough: true          # proxied multipart bodies reach Rust raw
     fast-handler-adapter: true           # skip RequestMappingHandlerAdapter where equivalent
     # container-compression: true        # unset = follows server.compression.enabled
+    reactive-poll-first: false           # WebFlux only, see below
     reactive-streaming:                  # WebFlux only, see below
       max-threads: 0                     # 0 = 10 x available processors
       max-queued: 100
@@ -69,6 +70,7 @@ vespera:
 | `multipart-passthrough` | `true` | A multipart request the proxy serves reaches the Rust `Multipart` / `TypedMultipart` extractor raw, and Spring's `spring.servlet.multipart.*` limits do not apply to it. With `false` Spring parses the body first |
 | `fast-handler-adapter` | `true` | Call the proxy method without Spring's `RequestMappingHandlerAdapter` where the result is provably the same |
 | `container-compression` | follows `server.compression.enabled` | Set `true` when the container compresses on its own (a WAR): large `DIRECT` bodies then skip the write that Tomcat's gzip filter would copy into fresh arrays |
+| `reactive-poll-first` | `false` | WebFlux only: the event loop runs a buffered request's Rust handler itself up to its first wait, see below. Not for handlers that compute for long or block before it |
 | `reactive-streaming.max-threads` / `.max-queued` | `0` (= 10 × CPUs) / `100` | WebFlux only: streamed responses that run / wait; beyond both → `503`, see below |
 | `request-id.enabled` / `.header` | `true` / `X-Request-Id` | Request-id propagation, see below |
 | `library-name` | none | Crate name the autoconfiguration loads with `VesperaBridge.init(...)` when the application has not done it |
@@ -198,6 +200,7 @@ pub async fn me(principal: Principal) -> String { // 401 when anonymous
 Spring WebFlux applications (`spring-boot-starter-webflux`, reactor-netty) get a non-blocking proxy from the same JAR instead of `VesperaProxyController`: `VesperaBridgeReactiveAutoConfiguration` activates only for `REACTIVE` web applications, so an app gets exactly one of the two proxies. WebFlux and Reactor are compile-only dependencies of the bridge. Initialisation is the same (`VesperaBridge.init(...)` or `library-name`).
 
 - Requests go through `dispatchAsync`, so a Netty event loop never blocks. The request body is aggregated (capped by `max-buffered-request-bytes`, `413`); a client disconnect cancels the native task.
+- `vespera.bridge.reactive-poll-first: true` saves the two thread changes this takes: the event loop runs the handler of a buffered request (up to 128 KiB) itself up to its first wait, and only one that waits goes on on a Tokio worker. Leave it off when a handler computes for long or blocks before its first `.await` that waits: it holds up every connection of that event loop, as it would hold up a Tokio worker of a plain axum server.
 - A request whose `Accept` names `text/event-stream`, `application/x-ndjson` or `application/stream+json` (non-zero q) is streamed on a dedicated, bounded `VesperaStreamingExecutor` — one thread per stream:
 
   ```yaml

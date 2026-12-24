@@ -46,7 +46,10 @@ import java.util.function.Consumer;
  *       event loop. When the client disconnects, the Reactor subscription is
  *       cancelled and the dispatch future with it, which aborts the Rust
  *       handler ({@code cancel-on-disconnect}) and frees its
- *       {@code vespera.async.maxInFlight} slot;</li>
+ *       {@code vespera.async.maxInFlight} slot. With
+ *       {@code vespera.bridge.reactive-poll-first} the event loop runs the
+ *       handler itself up to its first wait, and only one that waits goes to a
+ *       Tokio worker;</li>
  *   <li>writes the buffered response (zero-copy view of the wire body),
  *       capped by {@code vespera.bridge.max-buffered-response-bytes}.</li>
  * </ol>
@@ -105,6 +108,14 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         /** Non-blocking dispatch; the future always completes with a wire response. */
         CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest);
 
+        /**
+         * {@link #dispatchAsync} by an event loop that polls the handler once itself: the future is already
+         * complete when that was enough. Only called with {@link #pollFirst}.
+         */
+        default CompletableFuture<byte[]> dispatchOnEventLoop(byte[] wireRequest) {
+            return dispatchAsync(wireRequest);
+        }
+
         /** Blocking response-streaming dispatch with a header-first callback. */
         void dispatchStreaming(byte[] wireRequest, Consumer<byte[]> headerConsumer, OutputStream body)
                 throws IOException;
@@ -122,6 +133,15 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 // The same native dispatch as VesperaBridge.dispatch, with a future that
                 // calls its one listener itself (no whenComplete stage).
                 return AsyncDispatch.dispatchListening(wireRequest);
+            } catch (UnsatisfiedLinkError unlinked) {
+                throw notInitialized(unlinked);
+            }
+        }
+
+        @Override
+        public CompletableFuture<byte[]> dispatchOnEventLoop(byte[] wireRequest) {
+            try {
+                return AsyncDispatch.dispatchOnEventLoop(wireRequest);
             } catch (UnsatisfiedLinkError unlinked) {
                 throw notInitialized(unlinked);
             }
@@ -158,6 +178,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     final Scheduler completionScheduler;
     /** Where the blocking native streaming dispatch runs. */
     private final VesperaStreamingExecutor streamingExecutor;
+    /** Whether the event loop polls the handler of a buffered request first ({@link ReactiveProxyCall#buffered}). */
+    final boolean pollFirst;
 
     /** Handler with the defaults: no principal, 64 MiB buffered caps, no request ids. */
     public VesperaReactiveProxyHandler(ReactiveAppNameResolver appResolver) {
@@ -187,16 +209,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     }
 
     /**
-     * Full constructor (used by the autoconfiguration).
-     *
-     * @param principalResolver       trusted principal forwarded to Rust, or {@code null} for none
-     * @param maxBufferedRequestBytes request body cap ({@code 413}); {@code <= 0} = only the
-     *                                single-array bound (64 MiB for an unknown length)
-     * @param maxBufferedResponseBytes response body cap ({@code 500}); {@code <= 0} = none
-     * @param requestIdHeader         request-id header, or {@code null} to disable request ids
-     * @param observers               notified after every proxied request
-     * @param cors                    who owns CORS, or {@code null} to pass Rust's headers through
-     * @param streamingExecutor       where streamed responses run (the caller closes it)
+     * {@link #VesperaReactiveProxyHandler(ReactiveAppNameResolver, ReactivePrincipalResolver, long, long,
+     * String, List, CorsHandling, VesperaStreamingExecutor, boolean) The full constructor} without
+     * {@code pollFirst}.
      */
     public VesperaReactiveProxyHandler(ReactiveAppNameResolver appResolver,
                                        ReactivePrincipalResolver principalResolver,
@@ -207,7 +222,35 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                                        CorsHandling cors,
                                        VesperaStreamingExecutor streamingExecutor) {
         this(appResolver, principalResolver, maxBufferedRequestBytes, maxBufferedResponseBytes,
-                requestIdHeader, observers, cors, NATIVE, Schedulers.parallel(), streamingExecutor);
+                requestIdHeader, observers, cors, streamingExecutor, false);
+    }
+
+    /**
+     * Full constructor (used by the autoconfiguration).
+     *
+     * @param principalResolver       trusted principal forwarded to Rust, or {@code null} for none
+     * @param maxBufferedRequestBytes request body cap ({@code 413}); {@code <= 0} = only the
+     *                                single-array bound (64 MiB for an unknown length)
+     * @param maxBufferedResponseBytes response body cap ({@code 500}); {@code <= 0} = none
+     * @param requestIdHeader         request-id header, or {@code null} to disable request ids
+     * @param observers               notified after every proxied request
+     * @param cors                    who owns CORS, or {@code null} to pass Rust's headers through
+     * @param streamingExecutor       where streamed responses run (the caller closes it)
+     * @param pollFirst               whether the event loop runs a buffered request's Rust handler itself up
+     *                                to its first wait ({@code vespera.bridge.reactive-poll-first}): only for
+     *                                handlers that neither compute for long nor block before it
+     */
+    public VesperaReactiveProxyHandler(ReactiveAppNameResolver appResolver,
+                                       ReactivePrincipalResolver principalResolver,
+                                       long maxBufferedRequestBytes,
+                                       long maxBufferedResponseBytes,
+                                       String requestIdHeader,
+                                       List<DispatchObserver> observers,
+                                       CorsHandling cors,
+                                       VesperaStreamingExecutor streamingExecutor,
+                                       boolean pollFirst) {
+        this(appResolver, principalResolver, maxBufferedRequestBytes, maxBufferedResponseBytes,
+                requestIdHeader, observers, cors, NATIVE, Schedulers.parallel(), streamingExecutor, pollFirst);
     }
 
     VesperaReactiveProxyHandler(ReactiveAppNameResolver appResolver,
@@ -220,6 +263,21 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                                 Transport transport,
                                 Scheduler completionScheduler,
                                 VesperaStreamingExecutor streamingExecutor) {
+        this(appResolver, principalResolver, maxBufferedRequestBytes, maxBufferedResponseBytes,
+                requestIdHeader, observers, cors, transport, completionScheduler, streamingExecutor, false);
+    }
+
+    VesperaReactiveProxyHandler(ReactiveAppNameResolver appResolver,
+                                ReactivePrincipalResolver principalResolver,
+                                long maxBufferedRequestBytes,
+                                long maxBufferedResponseBytes,
+                                String requestIdHeader,
+                                List<DispatchObserver> observers,
+                                CorsHandling cors,
+                                Transport transport,
+                                Scheduler completionScheduler,
+                                VesperaStreamingExecutor streamingExecutor,
+                                boolean pollFirst) {
         this.appResolver = Objects.requireNonNull(appResolver, "appResolver");
         // none() is a non-capturing lambda: one shared instance.
         this.principalResolver = principalResolver == ReactivePrincipalResolver.none() ? null : principalResolver;
@@ -237,6 +295,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         this.transport = Objects.requireNonNull(transport, "transport");
         this.completionScheduler = Objects.requireNonNull(completionScheduler, "completionScheduler");
         this.streamingExecutor = Objects.requireNonNull(streamingExecutor, "streamingExecutor");
+        this.pollFirst = pollFirst;
     }
 
     @Override

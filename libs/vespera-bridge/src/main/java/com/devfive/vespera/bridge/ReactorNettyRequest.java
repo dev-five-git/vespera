@@ -12,6 +12,8 @@ import java.lang.reflect.Method;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The raw header entries of a request served by reactor-netty, and its connection.
@@ -156,6 +158,19 @@ final class ReactorNettyRequest {
         } catch (Throwable failure) {
             throw unchecked(failure);
         }
+    }
+
+    /**
+     * Run {@code task} on {@code eventLoop} (one of {@link #eventLoop}), whose thread this is, but not
+     * before the loop has looked at its connections again. While it reads input that is right after it. In a
+     * task it is later than {@code execute}: a loop goes on with its tasks, and with those they add, for up
+     * to a second (Netty 4.2) before it reads again, so a client that pipelines requests, each one answered
+     * by a task that starts the next, would keep every other connection waiting that long. A scheduled task
+     * is only taken up when such a run of tasks begins.
+     */
+    static void executeAfterInput(Executor eventLoop, Runnable task) {
+        // Netty's EventLoop is one.
+        ((ScheduledExecutorService) eventLoop).schedule(task, 0, TimeUnit.NANOSECONDS);
     }
 
     /** The way from a native request to the event loop of its connection. */

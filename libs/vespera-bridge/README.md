@@ -189,6 +189,7 @@ vespera:
     fast-handler-adapter: true   # call the proxy method without RequestMappingHandlerAdapter where provably equivalent (exact controller, built-in resolver, no @ModelAttribute advice, default adapter settings)
     # container-compression: true # unset = follows server.compression.enabled; set true when the container compresses on its own (WAR): large DIRECT bodies then skip the direct-ByteBuffer write, which Tomcat's gzip filter would copy chunk by chunk into fresh arrays
     clear-threadlocals-after-request: false # clear per-thread direct buffers after every request (a filter; WAR redeploys)
+    reactive-poll-first: false   # WebFlux: the event loop answers a handler that never waits itself; read "WebFlux" before you turn it on
     max-buffered-request-bytes: 67108864 # default 64 MiB; 0 = no configured cap (unknown-length bodies still bounded at 64 MiB, see below)
     max-buffered-response-bytes: 67108864 # SYNC/ASYNC response cap → 500 (default 64 MiB; 0 = unlimited)
     native:                      # Rust-side knobs, applied before the first dispatch
@@ -464,7 +465,7 @@ SpringApplication.run(ReactiveApplication.class, args);     // spring-boot-start
 | `VesperaReactiveHandlerMapping` | order `LOWEST_PRECEDENCE - 10` | Maps `include-patterns` / `exclude-patterns`. `@Controller`s and `RouterFunction`s win; static resources come after. An `AbstractHandlerMapping`: with `cors=spring` it applies the global CORS mappings of the `WebFluxConfigurer` beans (`addCorsMappings`) to proxied paths. |
 | `VesperaReactivePreflightFilter` | (`cors=rust`) | WebFlux answers CORS preflights inside `DispatcherHandler` without invoking a handler, so this `WebFilter` routes owned-path preflights to Rust. |
 
-**Dispatch.** Buffered requests go through `VesperaBridge.dispatchAsync`, so a Netty event loop never blocks (streamed ones: see **Streaming** below):
+**Dispatch.** Buffered requests go through `VesperaBridge.dispatchAsync`, so a Netty event loop never blocks (streamed ones: see **Streaming** below; without the two thread changes: see **Ready handlers on the event loop**):
 
 - The request body is aggregated, capped by `max-buffered-request-bytes`. A declared or actual excess answers `413`.
 - The response is built and written on the event loop of its connection, whichever thread completed the call (a Tokio worker, a streaming thread, the thread a principal arrived on); on a server other than reactor-netty, on `Schedulers.parallel()`. Never on the Tokio worker. A `DispatchObserver` runs there too, so it must not block. Spring Boot 3 ships reactor-netty 1.2, which can stop reading a kept-alive connection for good when a response is completed on another thread.
@@ -495,6 +496,24 @@ vespera.bridge.reactive-streaming:
 ```
 
 Once `max-threads` streams run and `max-queued` more wait, a further explicitly streaming request is answered `503` with the body `vespera streaming capacity exhausted` before anything is dispatched or committed (observers see `503`, mode `STREAMING`). A client that disconnects while its stream is still queued frees its slot at once and is never dispatched to Rust. Buffered requests never use this pool; an implicitly streamed `GET` that finds it full is served buffered instead. Idle streaming threads time out after 60 s; closing the context stops admitting streams and lets running ones finish. Replace the bean (`@ConditionalOnMissingBean`) to share one executor between several handlers, or pass one to the public `VesperaReactiveProxyHandler` constructor.
+
+**Ready handlers on the event loop (opt-in).** A buffered request changes threads twice: the event loop hands it to a Tokio worker, and the worker hands the answer back. With
+
+```yaml
+vespera.bridge:
+  reactive-poll-first: true   # default false
+```
+
+the event loop runs the Rust handler itself up to its first wait. One that never waits (validation, a lookup in memory, a health check) is answered without a change of thread; one that waits goes on from there on a Tokio worker. On four CPUs under full load that made 14 % more requests per second of a small `GET` and 23 % more of a 1 KiB JSON `POST`, with 12 % and 17 % less CPU time for each. Cancel-on-disconnect, the deadline, the limits, shutdown, panics and observers work as without it.
+
+Leave it off when
+
+- a handler **computes for long or blocks before its first `.await` that waits** (`std::thread::sleep`, a synchronous database driver, `block_in_place`, a contended lock): every connection of that event loop stands still meanwhile, exactly as such a handler holds up a Tokio worker of a plain axum server. Once the handlers a loop ran took 1 ms together, it sends further requests to the workers until it has taken up an answer again, but it cannot interrupt a handler.
+- the event loops are fewer than the CPUs the handlers need (`reactor.netty.ioWorkerCount`): the work of the handlers moves from the Tokio workers to the loops, which then limit the throughput.
+- Rust calls Java code that blocks on Reactor (`Mono.block()`): an event loop refuses that with an `IllegalStateException`.
+- a handler needs a Tokio task around it from its first line (`tokio::task::id()` panics without one): the first poll runs in the runtime (`tokio::spawn`, timers and sockets work) but outside any task, as on virtual threads.
+
+It applies to buffered requests of up to 128 KiB (wire header and body) on reactor-netty. Everything else takes the path it takes without the option: larger requests, streams, a `GET` whose `Accept` may match a stream (`*/*`, see **Streaming**), and a request that another thread completed (a filter that changed schedulers, a principal looked up elsewhere).
 
 **Form bodies read by a `WebFilter`.** `exchange.getFormData()` consumes an `application/x-www-form-urlencoded` body (Spring Security's `CsrfWebFilter` calls it for every unsafe form request), and reactor-netty cannot replay it. When the body comes back empty or short, the proxy rebuilds it from the cached form data (re-encoded in the `Content-Type` charset, else UTF-8) and forwards the matching `Content-Length`. Values are grouped per name (`a=1&b=2&a=3` arrives as `a=1&a=3&b=2`).
 
