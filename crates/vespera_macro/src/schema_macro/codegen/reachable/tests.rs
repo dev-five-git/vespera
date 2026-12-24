@@ -96,19 +96,26 @@ fn store(items: &[syn::Item], file: &Path, storage: &mut HashMap<String, StructM
     }
 }
 
-/// The schema of `asked` as `ty`, resolved among `types`, with what its
-/// conversion leaves behind: materialised instances and the types it gave up on.
+/// The schema of `asked` as `ty`, resolved among `types`, with the types its
+/// conversion gave up on. A type with a recursive generic instance is refused: the
+/// instances count, not what they are called. Nor does the path by which the text of
+/// a type it gave up on names one.
 fn schema_of(asked: &StructMetadata, ty: &syn::Type, types: &CollectedMetadata) -> String {
     let item = syn::parse_str(&asked.definition).unwrap();
     let item = instantiate(item, ty, "schema!").unwrap();
     let every_field = HashSet::new();
     let schema = build_filtered_schema(&item, &every_field, &every_field, types);
-    format!(
-        "{}\n{:?}\n{:?}",
-        serde_json::to_string_pretty(&schema).unwrap(),
-        take_materialized(),
-        take_stopped()
-    )
+    let stopped = take_stopped();
+    let instances = take_materialized().len();
+    if instances > 0 {
+        return format!("{instances} recursive instances\n{stopped:?}");
+    }
+    let schema = serde_json::to_string_pretty(&schema).unwrap();
+    let told = format!("{schema}\n{stopped:?}");
+    let paths = MODULES.iter().rev().map(|(_, _, path)| path);
+    paths.fold(told, |told, path| {
+        told.replace(&format!("{} :: ", path.replace("::", " :: ")), "")
+    })
 }
 
 /// Every type of `storage`, sorted: what a call used to be given.
@@ -529,39 +536,54 @@ fn plan(choices: &mut Choices, count: usize) -> Vec<Planned> {
         .collect()
 }
 
-/// A type expression over `planned`; `parameter`: a `T` is in scope.
-fn type_text(choices: &mut Choices, planned: &[Planned], parameter: bool, depth: usize) -> String {
+/// Where a type expression stands.
+#[derive(Clone, Copy)]
+enum Place {
+    /// In a definition, a `T` in scope or not. Its names are written anyhow: some
+    /// mean nothing in the module, as the name of a type a macro writes.
+    Definition { generic: bool },
+    /// In a call in that one of the [`MODULES`]: each name means its type there. The
+    /// call's own type is named there too, and a name the document refuses leaves the
+    /// whole type as it is written.
+    Call(usize),
+}
+
+/// A type expression over `planned`.
+fn type_text(choices: &mut Choices, planned: &[Planned], place: Place, depth: usize) -> String {
     if depth > 2 || choices.one_in(6) {
         return choices
             .of(&["u8", "String", "bool", "chrono::NaiveDate"])
             .to_string();
     }
-    let inner = |choices: &mut Choices| type_text(choices, planned, parameter, depth + 1);
-    match choices.below(16) {
-        0 => format!("Vec<{}>", inner(choices)),
-        1 => format!("Option<Box<{}>>", inner(choices)),
-        2 => format!("std::collections::HashMap<String, {}>", inner(choices)),
-        3 => format!("({}, {})", inner(choices), inner(choices)),
-        4 => format!("[{}; 2]", inner(choices)),
-        5 => {
+    let inner = |choices: &mut Choices| type_text(choices, planned, place, depth + 1);
+    match (place, choices.below(16)) {
+        (_, 0) => format!("Vec<{}>", inner(choices)),
+        (_, 1) => format!("Option<Box<{}>>", inner(choices)),
+        (_, 2) => format!("std::collections::HashMap<String, {}>", inner(choices)),
+        (_, 3) => format!("({}, {})", inner(choices), inner(choices)),
+        (_, 4) => format!("[{}; 2]", inner(choices)),
+        (Place::Definition { .. }, 5) => {
             let kind = choices.of(&["HasOne", "HasMany", "BelongsTo"]);
             format!(
                 "{kind}<super::{}::Entity>",
                 choices.of(&["user", "c", "a", "b", "memo"])
             )
         }
-        6 => format!(
+        (Place::Definition { .. }, 6) => format!(
             "{}::Schema",
             choices.of(&["user", "crate::b::user", "self::c", "crate"])
         ),
-        7 if parameter => "T".to_string(),
+        (Place::Definition { generic: true }, 7) => "T".to_string(),
         _ => {
             let named = &planned[choices.below(planned.len())];
             let path = MODULES[named.module].2;
             let ident = &named.ident;
-            let path = match choices.below(4) {
-                0 => format!("{path}::{ident}"),
-                1 => format!("super::{}::{ident}", path.rsplit("::").next().unwrap()),
+            let path = match (place, choices.below(4)) {
+                (Place::Call(module), _) if module != named.module => format!("{path}::{ident}"),
+                (_, 0) => format!("{path}::{ident}"),
+                (Place::Definition { .. }, 1) => {
+                    format!("super::{}::{ident}", path.rsplit("::").next().unwrap())
+                }
                 _ => ident.clone(),
             };
             if named.generic {
@@ -577,7 +599,10 @@ fn type_text(choices: &mut Choices, planned: &[Planned], parameter: bool, depth:
 fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> String {
     let own = &planned[index];
     let (ident, parameters) = (&own.ident, if own.generic { "<T>" } else { "" });
-    let ty = |choices: &mut Choices| type_text(choices, planned, own.generic, 0);
+    let place = Place::Definition {
+        generic: own.generic,
+    };
+    let ty = |choices: &mut Choices| type_text(choices, planned, place, 0);
     let mut attrs = String::new();
     if own.name != own.ident {
         write!(attrs, "#[schema(name = \"{}\")] ", own.name).unwrap();
@@ -687,10 +712,20 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
         let all = whole(&storage);
         for planned_type in &planned {
             let asked = &storage[&planned_type.name];
-            let argument = type_text(&mut choices, &planned, false, 0);
+            let argument = type_text(&mut choices, &planned, Place::Call(planned_type.module), 0);
             if asked.definition.contains("enum ") {
                 continue;
             }
+            // The call stands beside the type.
+            let (_, position) = asked
+                .source_identity
+                .as_ref()
+                .unwrap()
+                .split_once('@')
+                .unwrap();
+            let line = position.split_once(':').unwrap().0.parse().unwrap();
+            let _site = test_call_site::expand_at(source_file(asked).unwrap().into(), line);
+            bump_epoch();
             let ty = if planned_type.generic {
                 format!("{}<{argument}>", planned_type.ident)
             } else {
