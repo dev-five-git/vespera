@@ -48,7 +48,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use proc_macro2::{Span, TokenStream};
-use quote::{quote, quote_spanned};
+use quote::quote;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
@@ -574,13 +574,23 @@ impl<'s> Leaves<'s> {
             let types: Vec<syn::Ident> = (0..leaves.len())
                 .map(|index| syn::Ident::new(&format!("T{index}"), Span::call_site()))
                 .collect();
-            let bound = quote_spanned! { *span => ::vespera::Schema };
+            let bound = marker_path(*span);
             let f = syn::Ident::new("__vespera_assert_schema", *span);
             quote! { const fn #f<#(#types),*>() where #(#types: #bound),* {} let _ = #f::<#(#leaves),*>; }
         });
         let first = checks.next()?;
         // The functions share a name, so each further one has a block of its own.
         Some(quote! { const _: () = { #first #({ #checks })* }; })
+    }
+}
+
+/// `::vespera::Schema` at `span`: a path, whose tokens join those around it one by one
+/// (a stream among them is a copy and a join, both the compiler's work).
+fn marker_path(span: Span) -> syn::Path {
+    let segments = ["vespera", "Schema"].map(|name| syn::Ident::new(name, span));
+    syn::Path {
+        leading_colon: Some(syn::Token![::](span)),
+        segments: segments.into_iter().map(syn::PathSegment::from).collect(),
     }
 }
 
