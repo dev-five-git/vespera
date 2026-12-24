@@ -6,7 +6,6 @@ use serde::{
     Deserialize, Serialize,
     de::{Error as DeError, IgnoredAny, MapAccess},
 };
-use std::borrow::Cow;
 
 /// Schema reference or inline schema.
 ///
@@ -85,20 +84,20 @@ impl<'de> serde::de::Visitor<'de> for SchemaRefVisitor {
         // reads refuse one, instead of keeping the last value silently.
         // `$ref` is exempt (keep-latest, see below); unknown and `x-*` keys
         // are ignored whether repeated or not.
-        let mut seen: Vec<SchemaField> = Vec::new();
+        // One bit per keyword already read.
+        let mut seen = 0_u64;
 
-        // The key is read as text and classified by the field visitor, so a
-        // refused duplicate can name the keyword (as the derived reads do).
-        while let Some(name) = access.next_key::<Cow<'de, str>>()? {
-            let key = SchemaFieldVisitor.visit_str::<M::Error>(&name)?;
+        while let Some(key) = access.next_key::<SchemaField>()? {
             if !matches!(
                 key,
                 SchemaField::RefPath | SchemaField::Extension | SchemaField::Unknown
             ) {
-                if seen.contains(&key) {
+                let bit = 1 << key as u32;
+                if seen & bit != 0 {
+                    let name = SchemaField::KEYWORDS[key as usize];
                     return Err(DeError::custom(format_args!("duplicate field `{name}`")));
                 }
-                seen.push(key);
+                seen |= bit;
             }
             match key {
                 // Only the FIRST `$ref`, seen before any inline field, can still
@@ -284,53 +283,76 @@ impl serde::de::Visitor<'_> for ExclusiveBoundVisitor {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SchemaField {
-    RefPath,
-    Type,
-    Format,
-    Title,
-    Description,
-    Default,
-    Example,
-    Examples,
-    Minimum,
-    Maximum,
-    ExclusiveMinimum,
-    ExclusiveMaximum,
-    MultipleOf,
-    MinLength,
-    MaxLength,
-    Pattern,
-    Items,
-    PrefixItems,
-    MinItems,
-    MaxItems,
-    UniqueItems,
-    Properties,
-    Required,
-    AdditionalProperties,
-    MinProperties,
-    MaxProperties,
-    PropertyNames,
-    Enum,
-    AllOf,
-    AnyOf,
-    OneOf,
-    Not,
-    Discriminator,
-    Nullable,
-    ReadOnly,
-    WriteOnly,
-    Deprecated,
-    ExternalDocs,
-    Defs,
-    DynamicAnchor,
-    DynamicRef,
-    /// An `x-*` specification extension: dropped on load, and (unlike a
-    /// keyword) it does not turn a `$ref` object into an inline schema.
-    Extension,
-    Unknown,
+/// Declares [`SchemaField`], one variant per keyword a [`Schema`] is read
+/// from.  `KEYWORDS` holds their names at the variant's own number.
+macro_rules! schema_fields {
+    ($($variant:ident = $keyword:literal,)+) => {
+        #[derive(Clone, Copy)]
+        enum SchemaField {
+            $($variant,)+
+            /// An `x-*` specification extension: dropped on load, and (unlike
+            /// a keyword) it does not turn a `$ref` object into an inline
+            /// schema.
+            Extension,
+            Unknown,
+        }
+
+        impl SchemaField {
+            const KEYWORDS: &[&str] = &[$($keyword),+];
+
+            fn of(name: &str) -> Self {
+                match name {
+                    $($keyword => Self::$variant,)+
+                    _ if name.starts_with("x-") => Self::Extension,
+                    _ => Self::Unknown,
+                }
+            }
+        }
+    };
+}
+
+schema_fields! {
+    RefPath = "$ref",
+    Type = "type",
+    Format = "format",
+    Title = "title",
+    Description = "description",
+    Default = "default",
+    Example = "example",
+    Examples = "examples",
+    Minimum = "minimum",
+    Maximum = "maximum",
+    ExclusiveMinimum = "exclusiveMinimum",
+    ExclusiveMaximum = "exclusiveMaximum",
+    MultipleOf = "multipleOf",
+    MinLength = "minLength",
+    MaxLength = "maxLength",
+    Pattern = "pattern",
+    Items = "items",
+    PrefixItems = "prefixItems",
+    MinItems = "minItems",
+    MaxItems = "maxItems",
+    UniqueItems = "uniqueItems",
+    Properties = "properties",
+    Required = "required",
+    AdditionalProperties = "additionalProperties",
+    MinProperties = "minProperties",
+    MaxProperties = "maxProperties",
+    PropertyNames = "propertyNames",
+    Enum = "enum",
+    AllOf = "allOf",
+    AnyOf = "anyOf",
+    OneOf = "oneOf",
+    Not = "not",
+    Discriminator = "discriminator",
+    Nullable = "nullable",
+    ReadOnly = "readOnly",
+    WriteOnly = "writeOnly",
+    Deprecated = "deprecated",
+    ExternalDocs = "externalDocs",
+    Defs = "$defs",
+    DynamicAnchor = "$dynamicAnchor",
+    DynamicRef = "$dynamicRef",
 }
 
 impl<'de> Deserialize<'de> for SchemaField {
@@ -355,51 +377,7 @@ impl serde::de::Visitor<'_> for SchemaFieldVisitor {
     where
         E: DeError,
     {
-        Ok(match value {
-            "$ref" => SchemaField::RefPath,
-            "type" => SchemaField::Type,
-            "format" => SchemaField::Format,
-            "title" => SchemaField::Title,
-            "description" => SchemaField::Description,
-            "default" => SchemaField::Default,
-            "example" => SchemaField::Example,
-            "examples" => SchemaField::Examples,
-            "minimum" => SchemaField::Minimum,
-            "maximum" => SchemaField::Maximum,
-            "exclusiveMinimum" => SchemaField::ExclusiveMinimum,
-            "exclusiveMaximum" => SchemaField::ExclusiveMaximum,
-            "multipleOf" => SchemaField::MultipleOf,
-            "minLength" => SchemaField::MinLength,
-            "maxLength" => SchemaField::MaxLength,
-            "pattern" => SchemaField::Pattern,
-            "items" => SchemaField::Items,
-            "prefixItems" => SchemaField::PrefixItems,
-            "minItems" => SchemaField::MinItems,
-            "maxItems" => SchemaField::MaxItems,
-            "uniqueItems" => SchemaField::UniqueItems,
-            "properties" => SchemaField::Properties,
-            "required" => SchemaField::Required,
-            "additionalProperties" => SchemaField::AdditionalProperties,
-            "minProperties" => SchemaField::MinProperties,
-            "maxProperties" => SchemaField::MaxProperties,
-            "propertyNames" => SchemaField::PropertyNames,
-            "enum" => SchemaField::Enum,
-            "allOf" => SchemaField::AllOf,
-            "anyOf" => SchemaField::AnyOf,
-            "oneOf" => SchemaField::OneOf,
-            "not" => SchemaField::Not,
-            "discriminator" => SchemaField::Discriminator,
-            "nullable" => SchemaField::Nullable,
-            "readOnly" => SchemaField::ReadOnly,
-            "writeOnly" => SchemaField::WriteOnly,
-            "deprecated" => SchemaField::Deprecated,
-            "externalDocs" => SchemaField::ExternalDocs,
-            "$defs" => SchemaField::Defs,
-            "$dynamicAnchor" => SchemaField::DynamicAnchor,
-            "$dynamicRef" => SchemaField::DynamicRef,
-            _ if value.starts_with("x-") => SchemaField::Extension,
-            _ => SchemaField::Unknown,
-        })
+        Ok(SchemaField::of(value))
     }
 }
 
@@ -428,13 +406,9 @@ where
         SchemaField::RefPath => schema.ref_path = access.next_value()?,
         SchemaField::Type => {
             // `null` is absent (no type, not nullable), like every typed keyword.
-            let (schema_type, next_nullable) = access
-                .next_value::<Option<super::serde_impls::SchemaTypeWire>>()?
-                .map_or(Ok((None, false)), |wire| {
-                    wire.into_schema_type_and_nullable::<M::Error>()
-                })?;
-            schema.schema_type = schema_type;
-            pending.type_nullable = next_nullable;
+            let wire = access.next_value::<Option<super::serde_impls::SchemaTypeWire>>()?;
+            schema.schema_type = wire.map(|wire| wire.schema_type);
+            pending.type_nullable = wire.is_some_and(|wire| wire.nullable);
         }
         SchemaField::Format => schema.format = access.next_value()?,
         SchemaField::Title => schema.title = access.next_value()?,
@@ -521,6 +495,14 @@ pub fn escape_schema_name(name: &str) -> String {
 
 /// [`escape_schema_name`] appended to `out`.
 fn escape_schema_name_into(name: &str, out: &mut String) {
+    // Nearly every name is a Rust identifier: nothing to escape.
+    if name
+        .bytes()
+        .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    {
+        out.push_str(name);
+        return;
+    }
     for byte in name.bytes() {
         match byte {
             b'~' => out.push_str("~0"),
@@ -544,6 +526,9 @@ fn escape_schema_name_into(name: &str, out: &mut String) {
 /// so the result is always a valid `String`.
 #[must_use]
 pub fn unescape_schema_name(segment: &str) -> String {
+    if !segment.bytes().any(|byte| matches!(byte, b'%' | b'~')) {
+        return segment.to_owned();
+    }
     pointer_unescape(&percent_decode(segment.as_bytes()))
 }
 
@@ -636,10 +621,8 @@ pub fn split_schema_ref(ref_path: &str) -> Option<(String, &str)> {
         }
         end += if escaped.is_some() { 3 } else { 1 };
     }
-    Some((
-        pointer_unescape(&percent_decode(&bytes[..end])),
-        &segment[end..],
-    ))
+    // `end` is a char boundary: the end, or an ASCII `/` or `%`.
+    Some((unescape_schema_name(&segment[..end]), &segment[end..]))
 }
 
 impl Reference {
