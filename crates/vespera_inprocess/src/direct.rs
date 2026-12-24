@@ -104,8 +104,8 @@ pub struct PendingDirectResponse {
     body: Option<Body>,
     exact_remaining: Option<u64>,
     prefers_streaming: bool,
-    /// The dispatch span of the overflowing call: [`Self::stream`] runs the
-    /// body tail inside it, possibly long after that span closed.
+    /// The dispatch span of the overflowing call, in which the rest is written
+    /// or streamed, possibly long after that call returned.
     #[cfg(feature = "tracing")]
     span: tracing::Span,
 }
@@ -142,7 +142,7 @@ impl PendingDirectResponse {
             exact_remaining: Some(0),
             prefers_streaming: false,
             #[cfg(feature = "tracing")]
-            span: tracing::Span::none(),
+            span: crate::obs::dispatch_span(),
         }
     }
 
@@ -193,10 +193,20 @@ impl PendingDirectResponse {
     /// body error or no memory for what is to be kept yields a `500` wire
     /// response.
     pub async fn write_into(self, out: &mut [u8]) -> ResumableDirectWrite {
-        let done = Deadline::start()
-            .run(pin!(self.write_into_inner(&mut *out)))
-            .await;
-        done.unwrap_or_else(|| Self::materialized(timeout_wire()).copy_into(out))
+        // What goes wrong here is the answer of the overflowing dispatch.
+        #[cfg(feature = "tracing")]
+        let span = self.span.clone();
+        let done = {
+            let write = pin!(self.write_into_inner(&mut *out));
+            #[cfg(feature = "tracing")]
+            let write = pin!(crate::obs::in_span(&span, write, |_| ()));
+            Deadline::start().run(write).await
+        };
+        done.unwrap_or_else(|| {
+            #[cfg(feature = "tracing")]
+            let _span = crate::obs::reenter(&span);
+            Self::materialized(timeout_wire()).copy_into(out)
+        })
     }
 
     /// Copy the known bytes (header + body read so far) into `out`, or
@@ -260,8 +270,8 @@ impl PendingDirectResponse {
         F: FnMut(&[u8]) -> ControlFlow<()>,
     {
         let (header, read) = self.head.split_at(self.header_len);
-        on_header(header);
         let tail = pin!(async {
+            on_header(header);
             // The body read so far: the bytes after the header, then the kept
             // frame (two sink calls at most, each without a copy).
             for read in [read, &self.tail] {
@@ -277,7 +287,9 @@ impl PendingDirectResponse {
         // The outcome is reported inside the overflowing dispatch's span,
         // as for every streaming mode (`obs::in_span`).
         #[cfg(feature = "tracing")]
-        let tail = crate::obs::in_span(&self.span, tail);
+        let tail = crate::obs::in_span(&self.span, tail, |outcome| {
+            crate::obs::stream_outcome(*outcome);
+        });
         tail.await
     }
 }
@@ -338,7 +350,7 @@ impl Written {
             body: Some(rest.body),
             prefers_streaming: rest.prefers_streaming,
             #[cfg(feature = "tracing")]
-            span: tracing::Span::current(),
+            span: crate::obs::dispatch_span(),
         })
     }
 

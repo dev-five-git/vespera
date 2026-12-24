@@ -181,8 +181,10 @@ mod tests {
     #[case::not_utf8(b"\x89PNG\r\n")]
     #[case::cut_off("한".as_bytes().split_at(2).0)]
     fn is_the_text_of_the_typed_envelope(#[case] body: &'static [u8]) {
+        // Miri takes minutes for a hundred kilobytes.
+        let long = if cfg!(miri) { 9 } else { 1000 };
         for headers in [HeaderMap::new(), some_headers()] {
-            for (status, repeat) in [(200, 1), (404, 100), (999, 1000)] {
+            for (status, repeat) in [(200, 1), (404, long / 9), (999, long)] {
                 let body = body.repeat(repeat);
                 let text = envelope_text(status, &headers, &body).unwrap();
                 let response = (status, headers.clone(), Bytes::from(body));

@@ -368,7 +368,9 @@ mod tests {
     fn a_text_one_byte_off_a_known_one_is_not_it() {
         let names = NAMES.entries.iter().map(|(name, _)| *name);
         let values = VALUES.entries.iter().map(|(value, _)| *value);
-        for known in names.chain(values) {
+        // Miri takes minutes for all of them.
+        let every = if cfg!(miri) { 7 } else { 1 };
+        for known in names.chain(values).step_by(every) {
             for (at, bit) in (0..known.len()).flat_map(|at| [(at, 0x01), (at, 0x20)]) {
                 let mut other = known.as_bytes().to_vec();
                 other[at] ^= bit;
@@ -400,7 +402,8 @@ mod tests {
         ]
         .map(str::to_owned)
         .into();
-        others.extend((0..5000).map(|n| format!("x-{n}")));
+        let more = if cfg!(miri) { 500 } else { 5000 };
+        others.extend((0..more).map(|n| format!("x-{n}")));
         let mut walked = 0;
         for text in &others {
             assert_parsed_like_http(text);

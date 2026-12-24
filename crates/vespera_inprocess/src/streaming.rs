@@ -486,14 +486,16 @@ where
     let hf = Delivery::HeaderFirst;
     // The tail hands the header over by value; this public variant lends it.
     let mut on_header = lend_header(on_header);
-    // Owned wire path (zero-copy URI + header values, Content-Type
-    // defaulting for a non-empty body).
-    let (status, headers, metadata, body) =
-        match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
-            Ok(response) => response,
-            Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
-        };
-
+    // Owned wire path (zero-copy URI + header values, Content-Type defaulting
+    // for a non-empty body). The future of the handler is gone with this
+    // statement: one that ran out of time, and what it holds, is let go before
+    // its `504` is handed to a client that may be slow.
+    let answered = response_in_time(&mut deadline, &mut route_owned_request(input)).await;
+    let refuse = |wire| pre_header_error(hf, &mut on_header, &mut on_chunk, wire);
+    let (status, headers, metadata, body) = match answered.map_err(refuse) {
+        Ok(response) => response,
+        Err(outcome) => return outcome,
+    };
     reported(
         emit_header_then_stream_body(
             status,
@@ -503,7 +505,7 @@ where
             &mut deadline,
             &mut on_header,
             &mut on_chunk,
-            Delivery::HeaderFirst,
+            hf,
         )
         .await,
     )
