@@ -43,6 +43,10 @@ impl SharedIdents {
             pairs.retain(|(path, item, stored)| {
                 let alike = self.as_resolved(item) == self.as_resolved(stored);
                 if !alike {
+                    let documented = self.alike[path].join("::");
+                    let schema = &stored.name;
+                    self.apart
+                        .push(format!("`{path}` (`{documented}` is `{schema}`)"));
                     apart.push(path.clone());
                 }
                 alike
@@ -52,6 +56,20 @@ impl SharedIdents {
                 return;
             }
         }
+    }
+
+    /// The warning for the types written like a documented one that names other types; `None`
+    /// when there is no such type.
+    pub(super) fn apart_warning(&self) -> Option<String> {
+        (!self.apart.is_empty()).then(|| {
+            format!(
+                "warning: vespera: two types share a schema name and are written alike, but name \
+                 different types: {}. The OpenAPI document describes the one in parentheses; \
+                 wherever the other is used it is any value (`{{}}`). Give one of them a name \
+                 of its own: `#[schema(name = ..)]`.",
+                self.apart.join(", ")
+            )
+        })
     }
 
     /// The definition of `meta` with the names it writes resolved, and why one of them

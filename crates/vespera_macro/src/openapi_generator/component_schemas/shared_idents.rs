@@ -81,6 +81,8 @@ pub struct SharedIdents {
     /// The other declarations of such a type, by their crate path, with the path the
     /// documented one is registered under (`alike`).
     alike: HashMap<String, Vec<String>>,
+    /// Those that only read like it, as the warning names them.
+    apart: Vec<String>,
 }
 
 /// A documented type: its schema name, and the source identity it was stored with.
@@ -269,11 +271,16 @@ impl SharedIdents {
         (shared, seen)
     }
 
-    /// What a generation of `metadata` resolves names with ([`Self::of_crate`]).
+    /// What a generation of `metadata` resolves names with ([`Self::of_crate`]), which
+    /// says what it cannot document.
     pub fn of_metadata(metadata: &CollectedMetadata, routes: &[StoredRouteInfo]) -> Self {
         let files = metadata.routes.iter();
         let files = files.map(|route| Path::new(route.file_path.as_str()));
-        Self::of_crate(&metadata.structs, files, routes)
+        let shared = Self::of_crate(&metadata.structs, files, routes);
+        if let Some(warning) = shared.apart_warning() {
+            eprintln!("{warning}");
+        }
+        shared
     }
 
     /// The shared idents among `structs`, the names an import of a documented

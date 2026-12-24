@@ -12,7 +12,7 @@ use super::tests::{Crate, krate};
 use super::tests_ambiguous::Route;
 use crate::env_access::{COMPILER_ARGS_KEY, test_env};
 use crate::metadata::StructMetadata;
-use crate::openapi_generator::shared_ident_key;
+use crate::openapi_generator::{SharedIdents, shared_ident_key};
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_impl::{current_crate_schemas, register_schema};
 use crate::schema_macro::file_cache::bump_epoch;
@@ -260,11 +260,18 @@ fn a_type_two_modules_declare_alike_is_documented(
 }
 
 /// Types naming each other are alike when all of them are; one whose text names another
-/// type in its own module is not the documented one.
+/// type in its own module is not the documented one, and is said to be none.
 #[rstest]
-#[case::each_other("pub struct Row;", json!({ "$ref": "#/components/schemas/Left" }))]
-#[case::another_type("use crate::b::Row;", json!({}))]
-fn alike_is_what_names_the_same_types(#[case] row: &str, #[case] expected: Value) {
+#[case::each_other("pub struct Row;", json!({ "$ref": "#/components/schemas/Left" }), None)]
+#[case::another_type("use crate::b::Row;", json!({}), Some(
+    "`crate::routes::four::Right` (`crate::a::Right` is `Right`), \
+     `crate::routes::four::Left` (`crate::a::Left` is `Left`)"
+))]
+fn alike_is_what_names_the_same_types(
+    #[case] row: &str,
+    #[case] expected: Value,
+    #[case] apart: Option<&str>,
+) {
     let krate = krate();
     let left = "pub struct Left { pub right : Option < Box < Right > > }";
     let right = "pub struct Right { pub left : Option < Box < Left > > , pub row : Row }";
@@ -285,9 +292,21 @@ fn alike_is_what_names_the_same_types(#[case] row: &str, #[case] expected: Value
     let other = "# [schema (name = \"RowOfB\")] pub struct Row { pub b : u32 }";
     structs.push(krate.schema("src/b.rs", "Row", "RowOfB", other));
     let route = Route::new(&four, "async fn four () -> Json < Left >");
-    let document = route.document(&krate, structs).unwrap();
+    let document = route.document(&krate, structs.clone()).unwrap();
     let response = &document["paths"]["/four"]["post"]["responses"]["200"];
     assert_eq!(content(response), &expected, "{document}");
+
+    let file = krate.temp.path().join("src/routes/four.rs");
+    let shared = SharedIdents::of_crate(&structs, [file.as_path()], &[]);
+    let expected = apart.map(|types| {
+        format!(
+            "warning: vespera: two types share a schema name and are written alike, but name \
+             different types: {types}. The OpenAPI document describes the one in parentheses; \
+             wherever the other is used it is any value (`{{}}`). Give one of them a name of its \
+             own: `#[schema(name = ..)]`."
+        )
+    });
+    assert_eq!(shared.apart_warning(), expected);
 }
 
 /// The derive a route file imports (`use vespera::Schema;`) is not the type a
