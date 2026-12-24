@@ -262,7 +262,10 @@ fn content_refs<'a>(
 }
 
 fn optional_schema_refs<'a>(schema: Option<&'a SchemaRef>, out: &mut Vec<Name<'a>>) -> bool {
-    schema.is_none_or(|schema| schema_ref_refs(schema, out))
+    match schema {
+        Some(schema) => schema_ref_refs(schema, out),
+        None => true,
+    }
 }
 
 fn schema_ref_refs<'a>(schema: &'a SchemaRef, out: &mut Vec<Name<'a>>) -> bool {
@@ -276,49 +279,60 @@ fn schema_ref_refs<'a>(schema: &'a SchemaRef, out: &mut Vec<Name<'a>>) -> bool {
 
 /// The `$ref`s of `schema` (see the module docs); `false` when it does not
 /// serialize.
+///
+/// Every node of the document comes by here three times, in a macro that runs
+/// unoptimised, and hardly one has more than two of the members looked at: a
+/// plain test for each costs a fifth of a chain of iterators over them.
 fn schema_refs<'a>(schema: &'a Schema, out: &mut Vec<Name<'a>>) -> bool {
-    let nullable_ref = schema.nullable == Some(true) && schema.ref_path.is_some();
-    let finite = [
-        schema.minimum,
-        schema.maximum,
-        schema.exclusive_minimum,
-        schema.exclusive_maximum,
-        schema.multiple_of,
-    ]
-    .into_iter()
-    .flatten()
-    .all(f64::is_finite);
-    let mut ok =
-        finite && !(nullable_ref && (schema.any_of.is_some() || schema.schema_type.is_some()));
-    out.extend(schema.ref_path.as_deref().and_then(component));
-    let single = [&schema.items, &schema.property_names, &schema.not];
-    for member in single.into_iter().flatten() {
-        ok &= schema_ref_refs(member, out);
+    let finite = |bound: Option<f64>| match bound {
+        Some(bound) => bound.is_finite(),
+        None => true,
+    };
+    let mut ok = finite(schema.minimum)
+        && finite(schema.maximum)
+        && finite(schema.exclusive_minimum)
+        && finite(schema.exclusive_maximum)
+        && finite(schema.multiple_of);
+    if let Some(path) = &schema.ref_path {
+        let wrapped = schema.any_of.is_some() || schema.schema_type.is_some();
+        ok &= !(wrapped && schema.nullable == Some(true));
+        out.extend(component(path));
     }
-    let lists = [
-        &schema.prefix_items,
-        &schema.all_of,
-        &schema.any_of,
-        &schema.one_of,
-    ];
-    for member in lists.into_iter().flatten().flatten() {
-        ok &= schema_ref_refs(member, out);
-    }
-    for member in schema.properties.iter().flat_map(BTreeMap::values) {
-        ok &= schema_ref_refs(member, out);
+    ok &= optional_schema_refs(schema.items.as_ref(), out);
+    ok &= optional_schema_refs(schema.property_names.as_ref(), out);
+    ok &= optional_schema_refs(schema.not.as_ref(), out);
+    ok &= list_refs(schema.prefix_items.as_deref(), out);
+    ok &= list_refs(schema.all_of.as_deref(), out);
+    ok &= list_refs(schema.any_of.as_deref(), out);
+    ok &= list_refs(schema.one_of.as_deref(), out);
+    if let Some(properties) = &schema.properties {
+        for member in properties.values() {
+            ok &= schema_ref_refs(member, out);
+        }
     }
     if let Some(AdditionalProperties::Schema(member)) = &schema.additional_properties {
         ok &= schema_ref_refs(member, out);
     }
-    if let Some(reference) = schema
-        .discriminator
-        .as_ref()
-        .and_then(|discriminator| discriminator.mapping.as_ref()?.get("$ref"))
+    if let Some(discriminator) = &schema.discriminator
+        && let Some(mapping) = &discriminator.mapping
     {
-        out.extend(component(reference));
+        out.extend(mapping.get("$ref").and_then(|path| component(path)));
     }
-    for definition in schema.defs.iter().flat_map(BTreeMap::values) {
-        ok &= schema_refs(definition, out);
+    if let Some(definitions) = &schema.defs {
+        for definition in definitions.values() {
+            ok &= schema_refs(definition, out);
+        }
+    }
+    ok
+}
+
+/// The `$ref`s of the members of a composition.
+fn list_refs<'a>(members: Option<&'a [SchemaRef]>, out: &mut Vec<Name<'a>>) -> bool {
+    let mut ok = true;
+    if let Some(members) = members {
+        for member in members {
+            ok &= schema_ref_refs(member, out);
+        }
     }
     ok
 }
@@ -394,45 +408,53 @@ impl Rename<'_> {
         }
     }
 
-    /// Every place [`schema_refs`] reads.
+    fn optional(&self, schema: Option<&mut SchemaRef>) {
+        if let Some(schema) = schema {
+            self.schema_ref(schema);
+        }
+    }
+
+    fn list(&self, members: Option<&mut [SchemaRef]>) {
+        if let Some(members) = members {
+            for member in members {
+                self.schema_ref(member);
+            }
+        }
+    }
+
+    /// Every place [`schema_refs`] reads, written like it.
     fn schema(&self, schema: &mut Schema) {
-        spell_out_nullable_ref(schema);
-        schema.ref_path.iter_mut().for_each(|path| self.path(path));
-        let single = [
-            &mut schema.items,
-            &mut schema.property_names,
-            &mut schema.not,
-        ];
-        let lists = [
-            &mut schema.prefix_items,
-            &mut schema.all_of,
-            &mut schema.any_of,
-            &mut schema.one_of,
-        ];
-        let properties = schema.properties.iter_mut().flat_map(BTreeMap::values_mut);
-        for member in single
-            .into_iter()
-            .flatten()
-            .chain(lists.into_iter().flatten().flatten())
-            .chain(properties)
-        {
-            self.schema_ref(member);
+        if schema.ref_path.is_some() {
+            spell_out_nullable_ref(schema);
+        }
+        if let Some(path) = &mut schema.ref_path {
+            self.path(path);
+        }
+        self.optional(schema.items.as_mut());
+        self.optional(schema.property_names.as_mut());
+        self.optional(schema.not.as_mut());
+        self.list(schema.prefix_items.as_deref_mut());
+        self.list(schema.all_of.as_deref_mut());
+        self.list(schema.any_of.as_deref_mut());
+        self.list(schema.one_of.as_deref_mut());
+        if let Some(properties) = &mut schema.properties {
+            for member in properties.values_mut() {
+                self.schema_ref(member);
+            }
         }
         if let Some(AdditionalProperties::Schema(member)) = &mut schema.additional_properties {
             self.schema_ref(member);
         }
-        if let Some(mapping) = schema
-            .discriminator
-            .as_mut()
-            .and_then(|discriminator| discriminator.mapping.as_mut())
+        if let Some(discriminator) = &mut schema.discriminator
+            && let Some(mapping) = &mut discriminator.mapping
+            && let Some(path) = mapping.get_mut("$ref")
         {
-            mapping
-                .get_mut("$ref")
-                .into_iter()
-                .for_each(|path| self.path(path));
+            self.path(path);
         }
-        for definition in schema.defs.iter_mut().flat_map(BTreeMap::values_mut) {
-            self.schema(definition);
+        if let Some(definitions) = &mut schema.defs {
+            for definition in definitions.values_mut() {
+                self.schema(definition);
+            }
         }
     }
 
