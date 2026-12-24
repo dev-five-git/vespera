@@ -388,6 +388,13 @@ pub fn stream_outcome(outcome: crate::StreamOutcome) {
     }
 }
 
+/// The span of the dispatch being polled on this thread, for what goes on after
+/// it ([`reenter`]).  Never a span of the host's: `Span::none()` outside a
+/// dispatch, or when no subscriber records it.
+pub fn dispatch_span() -> Span {
+    with_dispatch_span(|span| span.cloned().unwrap_or_else(Span::none))
+}
+
 /// The dispatch span of a call that has returned, entered again and published
 /// ([`with_dispatch_span`]) until this drops.
 pub struct Reentered<'a> {
@@ -399,35 +406,29 @@ pub struct Reentered<'a> {
 /// produced it, but belongs to that call's `span`.
 pub fn reenter(span: &Span) -> Reentered<'_> {
     Reentered {
-        // `Span::none()` (a materialised response) or a span no subscriber
-        // records: nothing to publish.
+        // `Span::none()`: nothing to publish.
         _current: (!span.is_disabled()).then(|| DispatchSpanScope::enter(span)),
         _entered: span.enter(),
     }
 }
 
-/// Run `rest` inside `span` ([`reenter`]); a panic is reported there as in
-/// [`instrument`].  Pinned by the caller, `rest` is stored once (see
-/// `bounded::Deadline::run`).
-pub async fn in_span<T>(span: &Span, mut rest: Pin<&mut impl Future<Output = T>>) -> T {
-    let recording = (!span.is_disabled()).then_some(span);
-    std::future::poll_fn(|cx| {
+/// Run `rest` inside `span` ([`reenter`]) and `report` its answer there; a
+/// panic is reported as in [`instrument`].  Pinned by the caller, `rest` is
+/// stored once (see `bounded::Deadline::run`).
+pub fn in_span<'a, T>(
+    span: &'a Span,
+    mut rest: Pin<&'a mut impl Future<Output = T>>,
+    report: impl Fn(&T),
+) -> impl Future<Output = T> {
+    std::future::poll_fn(move |cx| {
         let _span = reenter(span);
-        PanicGuard(recording).poll(rest.as_mut(), cx)
+        let recording = (!span.is_disabled()).then_some(span);
+        let polled = PanicGuard(recording).poll(rest.as_mut(), cx);
+        if let Poll::Ready(answer) = &polled {
+            report(answer);
+        }
+        polled
     })
-    .await
-}
-
-/// [`in_span`] for a body `tail`, whose outcome is reported there too
-/// ([`stream_outcome`]).
-pub async fn stream_in_span(
-    span: &Span,
-    tail: Pin<&mut impl Future<Output = crate::StreamOutcome>>,
-) -> crate::StreamOutcome {
-    let outcome = in_span(span, tail).await;
-    let _span = reenter(span);
-    stream_outcome(outcome);
-    outcome
 }
 
 #[cfg(test)]
@@ -486,10 +487,10 @@ mod tests {
         captured.0.lock().unwrap().clone()
     }
 
-    /// `stream_in_span` passes a pending tail through (a resumable overflow
-    /// whose body waits) and reports the outcome once it completes.
+    /// `in_span` passes a pending tail through (a resumable overflow whose
+    /// body waits) and reports the outcome once it completes.
     #[test]
-    fn stream_in_span_passes_a_waiting_tail_through() {
+    fn in_span_passes_a_waiting_tail_through() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
@@ -497,8 +498,12 @@ mod tests {
             tokio::task::yield_now().await;
             crate::StreamOutcome::Complete
         });
-        let outcome = runtime.block_on(stream_in_span(&Span::none(), tail));
+        let reported = Cell::new(None);
+        let outcome = runtime.block_on(in_span(&Span::none(), tail, |outcome| {
+            assert_eq!(reported.replace(Some(*outcome)), None, "reported once");
+        }));
         assert_eq!(outcome, crate::StreamOutcome::Complete);
+        assert_eq!(reported.get(), Some(outcome));
     }
 
     #[test]

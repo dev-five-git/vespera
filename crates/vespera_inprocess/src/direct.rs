@@ -104,8 +104,8 @@ pub struct PendingDirectResponse {
     body: Option<Body>,
     exact_remaining: Option<u64>,
     prefers_streaming: bool,
-    /// The dispatch span of the overflowing call: [`Self::stream`] runs the
-    /// body tail inside it, possibly long after that span closed.
+    /// The dispatch span of the overflowing call, in which the rest is written
+    /// or streamed, possibly long after that call returned.
     #[cfg(feature = "tracing")]
     span: tracing::Span,
 }
@@ -142,7 +142,7 @@ impl PendingDirectResponse {
             exact_remaining: Some(0),
             prefers_streaming: false,
             #[cfg(feature = "tracing")]
-            span: tracing::Span::none(),
+            span: crate::obs::dispatch_span(),
         }
     }
 
@@ -199,7 +199,7 @@ impl PendingDirectResponse {
         let done = {
             let write = pin!(self.write_into_inner(&mut *out));
             #[cfg(feature = "tracing")]
-            let write = pin!(crate::obs::in_span(&span, write));
+            let write = pin!(crate::obs::in_span(&span, write, |_| ()));
             Deadline::start().run(write).await
         };
         done.unwrap_or_else(|| {
@@ -285,9 +285,11 @@ impl PendingDirectResponse {
             }
         });
         // The outcome is reported inside the overflowing dispatch's span,
-        // as for every streaming mode (`obs::stream_in_span`).
+        // as for every streaming mode (`obs::in_span`).
         #[cfg(feature = "tracing")]
-        let tail = crate::obs::stream_in_span(&self.span, tail);
+        let tail = crate::obs::in_span(&self.span, tail, |outcome| {
+            crate::obs::stream_outcome(*outcome);
+        });
         tail.await
     }
 }
@@ -348,7 +350,7 @@ impl Written {
             body: Some(rest.body),
             prefers_streaming: rest.prefers_streaming,
             #[cfg(feature = "tracing")]
-            span: tracing::Span::current(),
+            span: crate::obs::dispatch_span(),
         })
     }
 

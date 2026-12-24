@@ -872,6 +872,29 @@ fn a_body_that_panics_after_an_overflow_marks_its_dispatch_span(
     );
 }
 
+/// A response that did not fit goes on in the span of its dispatch or in none:
+/// under a filter that leaves the dispatch span out, the host's own span around
+/// it is not written to.
+#[test]
+fn an_overflow_under_a_disabled_span_never_writes_to_the_host_span() {
+    let _guard = setup();
+    let capture = Capture::default();
+    let subscriber =
+        tracing_subscriber::registry().with(capture.clone().with_filter(LevelFilter::WARN));
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        let host = tracing::warn_span!("host", status = tracing::field::Empty);
+        let _entered = host.enter();
+        let rt = runtime();
+        let pending = overflow(&rt, "/events");
+        rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Break(())))
+    });
+    assert_eq!(outcome, StreamOutcome::SinkStopped);
+    let state = capture.0.lock().unwrap();
+    assert_eq!(state.spans.len(), 1, "{:?}", state.spans);
+    assert!(!state.spans[0].fields.contains_key("status"));
+}
+
 /// Smoke test only: with no subscriber a dispatch still succeeds.  Which
 /// router is handed out without a recording dispatch span is asserted by the
 /// `obs` unit test `router_without_a_dispatch_span_is_the_uninstrumented_one`
