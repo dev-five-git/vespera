@@ -27,6 +27,7 @@ use vespera_core::schema::{AdditionalProperties, Reference, Schema, SchemaRef};
 use super::{
     enum_schema::single_entry_enum, struct_schema::resolve_reference, type_schema::one_level_deeper,
 };
+use crate::vespera_impl::json;
 
 /// Whether `schema` constrains the keys it does not list itself.
 pub(super) fn constrains_unlisted(schema: &Schema) -> bool {
@@ -86,8 +87,7 @@ fn sole_reference(schema: &Schema) -> Option<&Reference> {
         ..schema.clone()
     };
     // `nullable` serializes beside the `allOf` (as an `anyOf` with `null`).
-    (rest.nullable.is_none() && serde_json::to_value(&rest).ok()? == serde_json::json!({}))
-        .then_some(reference)
+    (rest.nullable.is_none() && json::to_string(&rest).ok()? == "{}").then_some(reference)
 }
 
 /// `schema` with `reopen` applied to itself and to every object it embeds

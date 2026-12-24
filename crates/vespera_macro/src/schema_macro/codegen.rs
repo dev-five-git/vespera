@@ -21,7 +21,10 @@ use vespera_core::schema::Schema;
 use super::SchemaInput;
 use super::field_selection::{Refusal, SourceField, resolve_name, select, source_fields};
 use crate::parser::schema::generic_instances::{merge_materialized, take_materialized};
-use crate::{error::err_call_site, metadata::CollectedMetadata, parser::parse_struct_to_schema};
+use crate::{
+    error::err_call_site, metadata::CollectedMetadata, parser::parse_struct_to_schema,
+    vespera_impl::json,
+};
 
 mod reachable;
 #[cfg(test)]
@@ -75,7 +78,7 @@ pub fn generate_filtered_schema(
     );
     // Serialize at compile time; the runtime value is reconstructed from
     // this spec so it cannot diverge from the OpenAPI component schema.
-    let json = serde_json::to_string(&schema).expect("Schema serialization is infallible");
+    let json = json::to_string(&schema).expect("Schema serialization is infallible");
     Ok(quote! {
         vespera::schema::Schema::from_compiled_json(#json)
     })

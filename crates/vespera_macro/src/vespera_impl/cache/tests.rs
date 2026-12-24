@@ -5,6 +5,8 @@ use vespera_core::schema::SecuritySchemeType;
 use super::*;
 use crate::vespera_impl::stamps::path_fingerprint;
 
+vespera_core::record_serde!(VesperaCache);
+
 fn base_processed() -> ProcessedVesperaInput {
     ProcessedVesperaInput {
         folder_name: "routes".to_string(),

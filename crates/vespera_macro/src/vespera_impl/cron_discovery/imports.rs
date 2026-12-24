@@ -50,7 +50,7 @@ use crate::vespera_impl::merge_lookup::extern_crates;
 /// The `use` items of one module that decide what a bare `#[cron]` in it
 /// names (see [`CronImports::foreign`]), and the local names vespera's `cron`
 /// and the vespera crate are bound to in it.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct CronImports {
     /// `use other::cron;`, `use other::{cron};`, `use other::job as cron;`
@@ -115,8 +115,26 @@ pub(super) struct CronImports {
     foreign_crate_aliases: Vec<String>,
 }
 
+vespera_core::record!(CronImports {
+    explicit_foreign: "explicit_foreign" required,
+    conditional_foreign: "conditional_foreign" required,
+    explicit_vespera: "explicit_vespera" required,
+    foreign_glob: "foreign_glob" required,
+    inherited_cron: "inherited_cron" always,
+    inherits_vespera_cron: "inherits_vespera_cron" required,
+    inherited_names: "inherited_names" required,
+    path_globs: "path_globs" required,
+    bound: "bound" required,
+    cron_aliases: "cron_aliases" required,
+    crate_aliases: "crate_aliases" required,
+    cron_renames: "cron_renames" required,
+    crate_renames: "crate_renames" required,
+    module_renames: "module_renames" required,
+    foreign_crate_aliases: "foreign_crate_aliases" required,
+});
+
 /// One `use <root>::cron as <local>;` import.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 struct CronRename {
     /// `<root>`, the first segment of the path (empty without one).
     root: String,
@@ -132,6 +150,14 @@ struct CronRename {
     /// `cron` local name uses it, see [`CronImports::note_explicit_cron_path`]).
     conditional: bool,
 }
+
+vespera_core::record!(CronRename {
+    root: "root" required,
+    local: "local" required,
+    deep: "deep" required,
+    foreign: "foreign" required,
+    conditional: "conditional" required,
+});
 
 /// What the first segment of a `use` path is looked up in: the compiler's
 /// `--extern` crates (`externs`), and, when the compiler gave none (see
@@ -183,7 +209,7 @@ impl NameScope {
 }
 
 /// One single-name `use super::X as Y;` / `use crate::X;` import.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 struct InheritedName {
     /// `X`, the name in the parent or the crate root.
     source: String,
@@ -195,6 +221,13 @@ struct InheritedName {
     /// [`CronImports::conditional_foreign`]); only a `cron` local name uses it.
     conditional: bool,
 }
+
+vespera_core::record!(InheritedName {
+    source: "source" required,
+    local: "local" required,
+    from_root: "from_root" required,
+    conditional: "conditional" required,
+});
 
 /// Records a single-name import of the parent's (or, with `parent_or_root`
 /// `Some(true)`, the crate root's) `source` bound as `local`.
@@ -679,11 +712,16 @@ fn collect(
 /// module's own items see, its private imports included), `public` only the
 /// items visible outside the module (what a glob of it from another module
 /// brings in, see `module_index`).
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 pub(super) struct ModuleImports {
     pub(super) all: CronImports,
     pub(super) public: CronImports,
 }
+
+vespera_core::record!(ModuleImports {
+    all: "all" required,
+    public: "public" required,
+});
 
 /// Whether a `use` item is visible outside its own module, so a glob of the
 /// module from elsewhere brings it in. `pub` and the restricted forms

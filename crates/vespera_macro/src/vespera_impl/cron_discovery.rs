@@ -41,7 +41,7 @@ use crate::schema_macro::file_cache;
 
 use imports::{CronImports, Inherited, in_module_form};
 use module_index::ModuleIndex;
-use summary::{CfgGate, CronAttr, CronJob, ItemSummary, ModuleSummary};
+use summary::{CfgGate, CronAttr, CronItem, CronJob, ItemSummary, ModItem, ModuleSummary};
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
 /// Only a pre-filter: `#[cron ("..")]` is valid Rust too, so the marker is the
@@ -535,12 +535,12 @@ impl ModuleTree {
         };
         for item in &module.items {
             match item {
-                ItemSummary::Mod {
+                ItemSummary::Mod(ModItem {
                     name,
                     gate,
                     path,
                     inline,
-                } => {
+                }) => {
                     let child_path = join_module(scope.module_path, name);
                     let gate = gate.inside(&scope.gate);
                     if let Some(inner) = inline {
@@ -586,7 +586,7 @@ impl ModuleTree {
                         }
                     }
                 }
-                ItemSummary::Cron { name, gate, attrs } => {
+                ItemSummary::Cron(CronItem { name, gate, attrs }) => {
                     if self.indexing {
                         continue;
                     }

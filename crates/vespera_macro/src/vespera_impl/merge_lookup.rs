@@ -90,12 +90,12 @@ pub(super) fn catch_all_templates(routes: &[RouteMetadata]) -> BTreeMap<String, 
 /// of the document would.
 pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String>> {
     struct MarkerVisitor;
-    impl<'de> serde::de::Visitor<'de> for MarkerVisitor {
+    impl<'de> serde_core::de::Visitor<'de> for MarkerVisitor {
         type Value = Option<serde_json::Value>;
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("an OpenAPI document object")
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
+        fn visit_map<A: serde_core::de::MapAccess<'de>>(
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
@@ -104,7 +104,7 @@ pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String
                 if key == CATCH_ALL_KEY {
                     marker = Some(map.next_value()?);
                 } else {
-                    map.next_value::<serde::de::IgnoredAny>()?;
+                    map.next_value::<serde_core::de::IgnoredAny>()?;
                 }
             }
             Ok(marker)
@@ -112,7 +112,8 @@ pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String
     }
     super::profile::bump(super::profile::Counter::MergeParse);
     let mut deserializer = serde_json::Deserializer::from_str(content);
-    let marker = serde::Deserializer::deserialize_map(&mut deserializer, MarkerVisitor).ok()?;
+    let marker =
+        serde_core::Deserializer::deserialize_map(&mut deserializer, MarkerVisitor).ok()?;
     deserializer.end().ok()?;
     // A present but malformed marker reads leniently like an absent one: an
     // empty map would claim that no path-final parameter is a catch-all.

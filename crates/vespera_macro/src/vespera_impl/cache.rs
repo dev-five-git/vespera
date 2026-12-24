@@ -6,7 +6,7 @@ use std::{
 };
 
 use quote::quote;
-use serde::{Deserialize, Serialize};
+use vespera_core::record::from_text;
 use vespera_core::schema::SecurityScheme;
 
 use crate::{
@@ -40,31 +40,26 @@ pub(super) const CACHE_FORMAT: u32 = 5;
 /// stores their content hashes.  Embedding them inline as JSON strings
 /// doubled the cache size via escaping and dominated warm-rebuild
 /// `read_cache` time.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq)]
 pub(super) struct VesperaCache {
     /// On-disk layout version — see [`CACHE_FORMAT`].
-    #[serde(default)]
     pub(super) cache_format: u32,
     /// Macro crate version — invalidates cache when macro code changes
-    #[serde(default)]
     pub(super) macro_version: String,
     /// Macro (+ `vespera_core`) source fingerprint — invalidates the cache
     /// when a macro built from mutable sources (in-repo, git or `path`
     /// dependency) changed; the version alone only changes per release.
     /// `0` for a packaged crates.io macro.  See [`macro_dev::fingerprint`].
-    #[serde(default)]
     pub(super) macro_dev_fingerprint: u64,
     /// Content hash of the same sources ([`macro_dev::content_hash`]), compared
     /// when the metadata fingerprint differs: a CI cache restore or a checkout
     /// resets every mtime, and an unchanged source must stay a hit. `0` in a
     /// header written before it existed (never a match).
-    #[serde(default)]
     pub(super) macro_dev_content: u64,
     /// Route file path → its stamp: the metadata fingerprint
     /// (`file_utils::file_fingerprint`) while that could be trusted, the
     /// content hash that decides otherwise, and the hash of what the document
     /// can show of an edited content (see `stamps`, `crate::trust`).
-    #[serde(default)]
     pub(super) files: HashMap<String, super::stamps::FileStamp>,
     /// Hash of SCHEMA_STORAGE contents
     pub(super) schema_hash: u64,
@@ -73,54 +68,64 @@ pub(super) struct VesperaCache {
     /// Content hash of the compact spec in the embed sidecar file
     /// (content-addressed `vespera_spec-<tag>-<16 hex>.json`, see
     /// `openapi_io::embed_spec_path`).  `None` if docs disabled.
-    #[serde(default)]
     pub(super) spec_json_hash: Option<u64>,
     /// Content hash of the pretty spec in the pretty sidecar file
     /// (content-addressed `openapi_pretty-<tag>-<16 hex>.json`, see
     /// `openapi_io::pretty_sidecar_path`).  `None` if no openapi file
     /// configured.
-    #[serde(default)]
     pub(super) spec_pretty_hash: Option<u64>,
     /// Metadata fingerprint (mtime + len) of the compact spec sidecar.
-    #[serde(default)]
     pub(super) spec_json_fingerprint: Option<u64>,
     /// Metadata fingerprint (mtime + len) of the pretty spec sidecar.
-    #[serde(default)]
     pub(super) spec_pretty_fingerprint: Option<u64>,
     /// Metadata fingerprint (mtime + len) of each `openapi.json` output (keyed by
     /// its resolved path), recorded only while the file held exactly the pretty
     /// spec. A warm hit whose outputs all still match reads neither the pretty
     /// sidecar nor the outputs (see `openapi_io::openapi_outputs_intact`); the
     /// same metadata trust as the sidecar fingerprints. Empty in an older cache.
-    #[serde(default)]
     pub(super) openapi_file_fingerprints: HashMap<String, u64>,
     /// Metadata fingerprint (mtime + len) of an `export_app!`'s
     /// content-addressed include copy, recorded when it was written next to
     /// the sidecar it was cut from: a hit whose sidecar and copy both still
     /// carry their fingerprints reads neither. `None` for `vespera!`.
-    #[serde(default)]
     pub(super) include_fingerprint: Option<u64>,
     /// Content address of the compile-time gzip bundle of the served documents
     /// (`vespera_gzip-<tag>-<16 hex>.bin`, see `docs_gzip`): a hash of every
     /// input of its bytes, recomputed on a hit. `None` without docs routes, for
     /// a merging `vespera!` (compressed at runtime) and for `export_app!`.
-    #[serde(default)]
     pub(super) docs_gzip_key: Option<u64>,
     /// Metadata fingerprint (mtime + len) of that bundle: a hit whose bundle
     /// carries neither it nor the content of [`Self::docs_gzip_hash`] is a
     /// miss (the bundle is rebuilt).
-    #[serde(default)]
     pub(super) docs_gzip_fingerprint: Option<u64>,
     /// Content hash (`crate::trust::content_hash`) of that bundle, compared
     /// when its fingerprint is unknown or no longer its own.
-    #[serde(default)]
     pub(super) docs_gzip_hash: Option<u64>,
     /// What `merge_conflicts` emits for the `#[cfg]`-gated routes that overlap
     /// a merged app's, as token text. The key covers the merged specs, so a hit
     /// emits it again and parses none of them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) gated_conflicts: Vec<String>,
 }
+
+vespera_core::record!(VesperaCache {
+    cache_format: "cache_format" always,
+    macro_version: "macro_version" always,
+    macro_dev_fingerprint: "macro_dev_fingerprint" always,
+    macro_dev_content: "macro_dev_content" always,
+    files: "files" always,
+    schema_hash: "schema_hash" required,
+    config_hash: "config_hash" required,
+    spec_json_hash: "spec_json_hash" always,
+    spec_pretty_hash: "spec_pretty_hash" always,
+    spec_json_fingerprint: "spec_json_fingerprint" always,
+    spec_pretty_fingerprint: "spec_pretty_fingerprint" always,
+    openapi_file_fingerprints: "openapi_file_fingerprints" always,
+    include_fingerprint: "include_fingerprint" always,
+    docs_gzip_key: "docs_gzip_key" always,
+    docs_gzip_fingerprint: "docs_gzip_fingerprint" always,
+    docs_gzip_hash: "docs_gzip_hash" always,
+    gated_conflicts: "gated_conflicts" filled,
+});
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared
 /// against a persisted [`VesperaCache`] by [`VesperaCache::freshness`].
@@ -759,7 +764,7 @@ fn split_cache(content: &str) -> (&str, &str) {
 pub(super) fn read_cache(cache_path: &Path) -> Option<VesperaCache> {
     super::profile::bump(super::profile::Counter::FileRead);
     let content = std::fs::read_to_string(cache_path).ok()?;
-    serde_json::from_str(split_cache(&content).0).ok()
+    from_text(split_cache(&content).0).ok()
 }
 
 /// The cache at `cache_path` when it is fresh for `key`; its metadata is
@@ -782,14 +787,14 @@ pub(super) fn read_cache_for(
     let mut content = String::new();
     reader.read_line(&mut content).map_err(|_| None)?;
     let header_text = content.strip_suffix('\n').unwrap_or(&content);
-    let header: VesperaCache = serde_json::from_str(header_text).map_err(|_| None)?;
+    let header: VesperaCache = from_text(header_text).map_err(|_| None)?;
     let Some(edited) = header.freshness(key) else {
         return Err(Some(Box::new(header)));
     };
     // Same text as `split_cache`: the metadata starts after the header's line.
     let metadata_at = content.len();
     reader.read_to_string(&mut content).map_err(|_| None)?;
-    match serde_json::from_str(&content[metadata_at..]) {
+    match from_text(&content[metadata_at..]) {
         Ok(metadata) => Ok(FreshCache {
             header,
             edited,

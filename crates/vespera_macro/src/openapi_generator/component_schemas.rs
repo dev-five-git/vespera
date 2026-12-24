@@ -25,6 +25,7 @@ use crate::{
         },
     },
     tree_walk::{Node, Reader, walk},
+    vespera_impl::json,
 };
 
 /// The `{Name}Input` request-view names for the documented types a request can
@@ -120,15 +121,8 @@ pub(super) fn without_identical_inputs(
     input_names: &request_view::InputNames,
     schemas: &BTreeMap<String, vespera_core::schema::Schema>,
 ) -> Option<request_view::InputNames> {
-    // Both views serialize through one `Serialize` impl, so equal JSON is
-    // equal text: they are compared as bytes written into two reused buffers
-    // (no JSON value tree per view). A view that does not serialize matches
-    // only another that does not either.
-    let (mut component_json, mut input_json) = (Vec::new(), Vec::new());
-    let serialize = |schema: &vespera_core::schema::Schema, out: &mut Vec<u8>| {
-        out.clear();
-        serde_json::to_writer(&mut *out, schema).is_ok()
-    };
+    // One writer writes both views, so equal JSON is equal text. A view that has
+    // none matches only another that has none either.
     let identical: BTreeSet<&String> = input_names
         .iter()
         .filter(|(component, input)| {
@@ -137,9 +131,7 @@ pub(super) fn without_identical_inputs(
             else {
                 return false;
             };
-            let component_ok = serialize(component, &mut component_json);
-            let input_ok = serialize(input, &mut input_json);
-            component_ok == input_ok && (!component_ok || component_json == input_json)
+            json::same(component, input)
         })
         .map(|(_, input)| input)
         .collect();

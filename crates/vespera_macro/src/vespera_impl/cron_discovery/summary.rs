@@ -8,6 +8,7 @@ use quote::ToTokens;
 use syn::ext::IdentExt;
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
+use vespera_core::record::{Field, Items, Parts, Read, Slot, View, Write};
 
 use crate::cron_impl::{CronArgs, validate_cron_fn};
 use crate::schema_macro::cfg_eval::{Predicate, compiled_out, statically_active, statically_false};
@@ -21,12 +22,17 @@ use super::imports::{ModuleImports, cron_imports, in_module_form};
 /// needs it: `dead` when a predicate is statically false (rustc never compiles
 /// the item), else the predicates still undecided (a statically true one holds
 /// and is dropped). Nested gates combine with [`CfgGate::inside`].
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 pub(super) struct CfgGate {
     pub(super) dead: bool,
     /// Token text of each undecided predicate, outermost first.
     pub(super) predicates: Vec<String>,
 }
+
+vespera_core::record!(CfgGate {
+    dead: "dead" required,
+    predicates: "predicates" required,
+});
 
 impl CfgGate {
     pub(super) fn of(attrs: &[syn::Attribute]) -> Self {
@@ -66,13 +72,15 @@ pub(super) type CronJob = (String, crate::metadata::CronOptions, Vec<String>);
 /// Plain data derived from one parse, kept while the file is unchanged
 /// (`file_cache::derived`): every `vespera!` walks the whole crate,
 /// route-cache hits included.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct FileSummary {
     pub(super) module: ModuleSummary,
 }
 
+vespera_core::record!(FileSummary {
+    module: "module" required,
+});
+
 /// The items of one module (a file or an inline `mod`) and its `use` decisions.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ModuleSummary {
     pub(super) imports: ModuleImports,
     pub(super) items: Vec<ItemSummary>,
@@ -81,34 +89,94 @@ pub(super) struct ModuleSummary {
     pub(super) gate: CfgGate,
 }
 
+vespera_core::record!(ModuleSummary {
+    imports: "imports" required,
+    items: "items" required,
+    gate: "gate" required,
+});
+
 /// One item the walk reads: a `mod` or a function carrying a cron attribute.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum ItemSummary {
-    Mod {
-        /// Unraw name.
-        name: String,
-        /// Its `#[cfg]` gate.
-        gate: CfgGate,
-        /// Its `#[path = "…"]`.
-        path: Option<String>,
-        /// The items of an inline `mod m { .. }`.
-        inline: Option<Box<ModuleSummary>>,
-    },
-    Cron {
-        /// Unraw name.
-        name: String,
-        /// Its `#[cfg]` gate.
-        gate: CfgGate,
-        /// The attributes of the fn that may name vespera's `cron`, in source
-        /// order (see [`cron_attrs`]).
-        attrs: Vec<CronAttr>,
-    },
+    Mod(ModItem),
+    Cron(CronItem),
+}
+
+pub(super) struct ModItem {
+    /// Unraw name.
+    pub(super) name: String,
+    /// Its `#[cfg]` gate.
+    pub(super) gate: CfgGate,
+    /// Its `#[path = "…"]`.
+    pub(super) path: Option<String>,
+    /// The items of an inline `mod m { .. }`.
+    pub(super) inline: Option<Box<ModuleSummary>>,
+}
+
+vespera_core::record!(ModItem {
+    name: "name" required,
+    gate: "gate" required,
+    path: "path" always,
+    inline: "inline" always,
+});
+
+pub(super) struct CronItem {
+    /// Unraw name.
+    pub(super) name: String,
+    /// Its `#[cfg]` gate.
+    pub(super) gate: CfgGate,
+    /// The attributes of the fn that may name vespera's `cron`, in source
+    /// order (see [`cron_attrs`]).
+    pub(super) attrs: Vec<CronAttr>,
+}
+
+vespera_core::record!(CronItem {
+    name: "name" required,
+    gate: "gate" required,
+    attrs: "attrs" required,
+});
+
+/// Kept as a map of one entry, the item under the name of its kind.
+impl Field for ItemSummary {
+    fn blank() -> Self {
+        Self::Cron(CronItem::blank())
+    }
+
+    fn slot(&mut self) -> Slot<'_> {
+        Slot::Map(self)
+    }
+
+    fn view(&self) -> View<'_> {
+        View::Object(self)
+    }
+}
+
+impl Parts for ItemSummary {
+    fn each(&self, write: &mut Write<'_>) -> bool {
+        match self {
+            Self::Mod(item) => write("Mod", item.view()),
+            Self::Cron(item) => write("Cron", item.view()),
+        }
+    }
+}
+
+impl Items for ItemSummary {
+    fn add(&mut self, kind: String, _: bool, read: &mut Read<'_>) -> Result<bool, String> {
+        if kind == "Mod" {
+            *self = Self::Mod(ModItem::blank());
+        }
+        Ok(read(
+            &kind,
+            match self {
+                Self::Mod(item) => item.slot(),
+                Self::Cron(item) => item.slot(),
+            },
+        ))
+    }
 }
 
 /// One attribute of a fn that may be a `#[cron]`, whichever path it is spelled
 /// with: which of them is one depends on the imports of the module the fn is
 /// in, so that is decided at walk time.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CronAttr {
     /// The path the attribute is spelled with (`cron`, `job`, `v::cron`).
     pub(super) segments: Vec<String>,
@@ -116,6 +184,11 @@ pub(super) struct CronAttr {
     /// [`cron_attrs`]).
     pub(super) job: Option<CronJob>,
 }
+
+vespera_core::record!(CronAttr {
+    segments: "segments" required,
+    job: "job" always,
+});
 
 impl CronAttr {
     /// Written bare (`#[cron]`, not `#[vespera::cron]`), or as the module's own
@@ -166,7 +239,7 @@ fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
     let items = items
         .iter()
         .filter_map(|item| match item {
-            syn::Item::Mod(module) => Some(ItemSummary::Mod {
+            syn::Item::Mod(module) => Some(ItemSummary::Mod(ModItem {
                 name: module.ident.unraw().to_string(),
                 gate: CfgGate::of(&module.attrs),
                 path: path_attr(&module.attrs),
@@ -174,7 +247,7 @@ fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
                     .content
                     .as_ref()
                     .map(|(_, inner)| Box::new(summarize(inner, collect_jobs))),
-            }),
+            })),
             syn::Item::Fn(function)
                 if collect_jobs
                     && function
@@ -182,11 +255,11 @@ fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
                         .iter()
                         .any(|attr| !cron_candidates(attr).is_empty()) =>
             {
-                Some(ItemSummary::Cron {
+                Some(ItemSummary::Cron(CronItem {
                     name: function.sig.ident.unraw().to_string(),
                     gate: CfgGate::of(&function.attrs),
                     attrs: cron_attrs(function),
-                })
+                }))
             }
             _ => None,
         })

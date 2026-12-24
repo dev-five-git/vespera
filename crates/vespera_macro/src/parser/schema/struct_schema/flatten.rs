@@ -94,6 +94,7 @@ use super::super::{
     },
 };
 use crate::schema_macro::type_utils::option_inner;
+use crate::vespera_impl::json;
 
 mod combinators;
 mod leaving;
@@ -773,7 +774,7 @@ fn merge(
 /// Whether two schemas document the same JSON (a key both members declare with
 /// one schema keeps it, instead of repeating it in an `allOf`).
 fn same_schema(first: &SchemaRef, second: &SchemaRef) -> bool {
-    serde_json::to_value(first).ok() == serde_json::to_value(second).ok()
+    json::to_value(first) == json::to_value(second)
 }
 
 /// The object of `own` fields with the `flattened` members merged in.

@@ -2,20 +2,22 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use serde::{Deserialize, Serialize};
-
 /// Header parameter declared at the route site via `headers = [...]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderParam {
     pub name: String,
-    #[serde(default)]
     pub required: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
+vespera_core::record!(HeaderParam {
+    name: "name" required,
+    required: "required" always,
+    description: "description" some,
+});
+
 /// Route metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RouteMetadata {
     /// HTTP method
     pub method: String,
@@ -30,45 +32,53 @@ pub struct RouteMetadata {
 
     /// Declared success status (200-299) from the `status` attribute; `Some(200)` and `None`
     /// both produce the 200 response key.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub success_status: Option<u16>,
     /// Additional error status codes from `error_status` attribute
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_status: Option<Vec<u16>>,
     /// Typed error responses from `responses` attribute.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub typed_responses: Option<Vec<(u16, String)>>,
     /// Tags for `OpenAPI` grouping
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     /// Per-route OpenAPI security requirements.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<Vec<vespera_core::schema::SecurityRequirement>>,
     /// Header parameters declared by custom extractors at the route site.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<HeaderParam>,
     /// Explicit OpenAPI operationId override.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     /// OpenAPI operation summary.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Operation-level request example JSON/string.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_example: Option<serde_json::Value>,
     /// Operation-level response example JSON/string.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub response_example: Option<serde_json::Value>,
     /// Whether the OpenAPI operation is deprecated.
-    #[serde(default)]
     pub deprecated: bool,
     /// Description for `OpenAPI` (from route attribute or doc comment)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
+vespera_core::record!(RouteMetadata {
+    method: "method" required,
+    path: "path" required,
+    function_name: "function_name" required,
+    module_path: "module_path" required,
+    file_path: "file_path" required,
+    success_status: "success_status" some,
+    error_status: "error_status" some,
+    typed_responses: "typed_responses" some,
+    tags: "tags" some,
+    security: "security" some,
+    headers: "headers" filled,
+    operation_id: "operation_id" some,
+    summary: "summary" some,
+    request_example: "request_example" some,
+    response_example: "response_example" some,
+    deprecated: "deprecated" always,
+    description: "description" some,
+});
+
 /// Struct metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct StructMetadata {
     /// Struct name
     pub name: String,
@@ -77,16 +87,13 @@ pub struct StructMetadata {
     /// Whether to include in `OpenAPI` spec (components/schemas)
     /// - true: from #[derive(Schema)] - appears in openapi.json (DEFAULT)
     /// - false: from cross-file lookup - only for `schema_type`! source, NOT in openapi.json
-    #[serde(default = "default_include_in_openapi")]
     pub include_in_openapi: bool,
     /// Whether the public component name came from `#[schema(name = "...")]`.
     /// Explicit names are global and opt out of export prefix namespacing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit_schema_name: bool,
     /// Pre-extracted default values for fields with `#[serde(default = "fn_name")]`.
     /// Key: Rust field name, Value: extracted default value.
     /// Populated by `#[derive(Schema)]` to avoid AST re-parsing in `vespera!()`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_defaults: BTreeMap<String, serde_json::Value>,
     /// Stable source identity for proc-macro-server re-expansions.
     ///
@@ -98,29 +105,32 @@ pub struct StructMetadata {
     /// `schema_impl::variants`); the text is compared, not the types it names,
     /// so identical text whose field types resolve differently in their own
     /// modules is not detected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_identity: Option<String>,
     /// The Rust identifier of the type when it differs from [`Self::name`]
     /// (`#[schema(name = "X")] struct Foo` → `Some("Foo")`). Uses of `Foo` in
     /// handler signatures and fields resolve through it to `$ref: X`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_ident: Option<String>,
     /// Where a `macro_rules!` has the name of the type, when it writes that itself
     /// (`crate_layout::name_in_macro`): two types of one name it writes in two modules
     /// have it in common.
-    #[serde(skip)]
     pub name_in_macro: Option<String>,
     /// The hidden `__vespera_garde_*` functions `#[derive(Schema)]` wrote for
     /// the struct's field-level `custom(..)` garde rules
     /// (`schema_macro::garde_paths::rule_fns`): `schema_type!` names them
     /// instead of copying the rules. Empty for an entry no derive wrote.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_fns: Vec<String>,
 }
 
-const fn default_include_in_openapi() -> bool {
-    true
-}
+vespera_core::record!(StructMetadata {
+    name: "name" required,
+    definition: "definition" required,
+    include_in_openapi: "include_in_openapi" always,
+    explicit_schema_name: "explicit_schema_name" set,
+    field_defaults: "field_defaults" filled,
+    source_identity: "source_identity" some,
+    rust_ident: "rust_ident" some,
+    rule_fns: "rule_fns" filled,
+} starts { include_in_openapi: true, } plus { name_in_macro: None, });
 
 impl Default for StructMetadata {
     fn default() -> Self {
@@ -185,7 +195,7 @@ impl StructMetadata {
 /// when `vespera!` ran (expansion order). The macro cannot evaluate the
 /// predicates, so the router mounts the handler under the same `#[cfg(..)]`
 /// and the compiler decides; the OpenAPI document leaves it out.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfgRoute {
     /// `#[cfg(..)]` predicates (token text) that must all hold
     pub cfg: Vec<String>,
@@ -201,12 +211,21 @@ pub struct CfgRoute {
     pub file_path: String,
     /// Whether the handler carries Rust's `#[deprecated]` (its reference
     /// in the router allows the lint)
-    #[serde(default)]
     pub deprecated: bool,
 }
 
+vespera_core::record!(CfgRoute {
+    cfg: "cfg" required,
+    method: "method" required,
+    path: "path" required,
+    module_path: "module_path" required,
+    function_name: "function_name" required,
+    file_path: "file_path" required,
+    deprecated: "deprecated" always,
+});
+
 /// Cron job metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CronMetadata {
     /// Cron expression (e.g., "0 */5 * * * *")
     pub expression: String,
@@ -217,17 +236,24 @@ pub struct CronMetadata {
     /// File path
     pub file_path: String,
     /// Optional `tz = "..."` / `overlap = "..."` attribute arguments
-    #[serde(default)]
     pub options: CronOptions,
     /// `#[cfg(..)]` predicates (token text, all must hold) that gate the
     /// registration: the job of a `cfg_attr(p, cron(..))` the scan cannot
     /// decide. Empty for every other job.
-    #[serde(default)]
     pub cfg: Vec<String>,
 }
 
+vespera_core::record!(CronMetadata {
+    expression: "expression" required,
+    function_name: "function_name" required,
+    module_path: "module_path" required,
+    file_path: "file_path" required,
+    options: "options" always,
+    cfg: "cfg" always,
+});
+
 /// Optional `#[cron("...", tz = "...", overlap = "...")]` arguments.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CronOptions {
     /// IANA time zone the expression is evaluated in (`None` = UTC)
     pub timezone: Option<String>,
@@ -235,22 +261,24 @@ pub struct CronOptions {
     pub skip_overlap: bool,
 }
 
+vespera_core::record!(CronOptions {
+    timezone: "timezone" always,
+    skip_overlap: "skip_overlap" required,
+});
+
 /// Collected metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CollectedMetadata {
     /// Routes
     pub routes: Vec<RouteMetadata>,
     /// Structs
     pub structs: Vec<StructMetadata>,
     /// Cron jobs
-    #[serde(default)]
     pub crons: Vec<CronMetadata>,
     /// `#[cfg(..)]`-gated routes mounted conditionally, never documented
-    #[serde(default)]
     pub cfg_routes: Vec<CfgRoute>,
     /// Entries of `routes` behind a test-only `#[cfg(..)]`: mounted, never
     /// documented (see `collector::test_scope`)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_only_routes: Vec<TestOnlyRoute>,
     /// Documented routes that `routes` does not hold: production twins of stored
     /// test-only routes (same fn name, any method or signature;
@@ -259,13 +287,21 @@ pub struct CollectedMetadata {
     /// mounted, because a test build compiled their fn out; and the
     /// `#[cfg(not(test))]`-only routes read off a file's text (`collector::walked`),
     /// which a build that compiles them in mounts through `cfg_routes`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documented_twins: Vec<RouteMetadata>,
 }
 
+vespera_core::record!(CollectedMetadata {
+    routes: "routes" required,
+    structs: "structs" required,
+    crons: "crons" always,
+    cfg_routes: "cfg_routes" always,
+    test_only_routes: "test_only_routes" filled,
+    documented_twins: "documented_twins" filled,
+});
+
 /// A compiled route (in `CollectedMetadata::routes`) that only exists in
 /// `cfg(test)` builds; identified like `ROUTE_STORAGE` entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestOnlyRoute {
     /// `RouteMetadata::file_path` of the route
     pub file_path: String,
@@ -274,9 +310,14 @@ pub struct TestOnlyRoute {
     /// HTTP method of the route, lowercase. Tells a test-only twin apart from
     /// a production route of the same name in the same build. Empty for
     /// entries recorded without it: those match by name alone.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub method: String,
 }
+
+vespera_core::record!(TestOnlyRoute {
+    file_path: "file_path" required,
+    function_name: "function_name" required,
+    method: "method" filled,
+});
 
 impl TestOnlyRoute {
     /// Whether it is `route`. A test-only twin of another method
@@ -362,6 +403,10 @@ impl CollectedMetadata {
         Ok(())
     }
 }
+
+// The tests build these with `json!` and compare them as JSON trees.
+#[cfg(test)]
+vespera_core::record_serde!(CfgRoute CollectedMetadata RouteMetadata StructMetadata);
 
 #[cfg(test)]
 mod tests {

@@ -23,6 +23,7 @@ use crate::{
     },
     schema_macro::type_utils::{get_type_default as utils_get_type_default, option_inner},
     tree_walk::{Node, Reader, walk},
+    vespera_impl::json,
 };
 
 /// Set the default value on a property schema, if not already set.
@@ -483,7 +484,7 @@ fn exact_integer_literal(literal: &str) -> Option<serde_json::Number> {
 fn untyped_default_value(literal: String) -> serde_json::Value {
     let parsed = parse_default_string_to_json_value(&literal);
     if !matches!(parsed, serde_json::Value::String(_))
-        && serde_json::to_string(&parsed).is_ok_and(|text| text == literal)
+        && json::to_string(&parsed).is_ok_and(|text| text == literal)
     {
         parsed
     } else {

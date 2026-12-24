@@ -37,6 +37,8 @@ use vespera_core::{
     },
 };
 
+use crate::vespera_impl::json;
+
 /// Keys whose value is literal data (an example or a default value), not a
 /// schema: a `$ref` inside one is not a reference.
 pub(super) const LITERAL_DATA_KEYS: [&str; 6] =
@@ -196,9 +198,9 @@ fn operation_refs<'a>(operation: &'a Operation, refs: &mut PathRefs<'a>) -> bool
         ok &= response_refs(response, &mut refs.other);
     }
     if let Some(callbacks) = &operation.callbacks {
-        match serde_json::to_value(callbacks) {
-            Ok(value) => collect_refs_in(&value, true, &mut refs.other),
-            Err(_) => ok = false,
+        match json::to_value(callbacks) {
+            Some(value) => collect_refs_in(&value, true, &mut refs.other),
+            None => ok = false,
         }
     }
     // An operation's own keys are walked as such (no literal-data or `$ref`

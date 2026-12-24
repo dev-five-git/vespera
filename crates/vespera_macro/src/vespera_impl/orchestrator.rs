@@ -436,7 +436,7 @@ fn namespace_and_serialize_export_openapi(
 ) -> syn::Result<(String, String)> {
     let schema_namespace = schema_namespace_from_prefix(prefix);
     namespace_export_schemas(openapi, metadata, &schema_namespace)?;
-    let spec = json::to_string(&*openapi).map_err(|error| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to serialize OpenAPI spec to JSON. Error: {error}. Check that all schema types are serializable.")))?;
+    let spec = json::to_string(openapi).map_err(|error| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to serialize OpenAPI spec to JSON. Error: {error}. Check that all schema types are serializable.")))?;
     // Splicing (not a `Value` round trip) keeps the struct's key order: a
     // serialized `OpenApi` is always a non-empty object, so its `}` is last.
     let templates = json::to_string(&super::merge_lookup::catch_all_templates(&metadata.routes))

@@ -334,7 +334,7 @@ impl Qualify<'_> {
             expansions: self.expansions - 1,
         };
         let ty = alias.given(type_arguments(arguments), |ty| {
-            inner.rewrite(NodeMut::Type(ty))
+            inner.rewrite(NodeMut::Type(ty));
         })?;
         self.expansions = inner.expansions;
         (!inner.open && inner.unresolved.is_none()).then_some(ty)

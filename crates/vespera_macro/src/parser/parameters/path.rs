@@ -22,6 +22,7 @@ use crate::{
         },
     },
     schema_macro::type_utils::{is_map_type as utils_is_map_type, last_path_segment},
+    vespera_impl::json,
 };
 
 /// A required `in: path` parameter.
@@ -371,7 +372,7 @@ pub(in crate::parser) fn is_string_schema(schema: &SchemaRef) -> bool {
 /// `{}`: the unconstrained schema an unknown type falls back to (any value).
 /// A path segment is never any value, so callers keep the string placeholder.
 fn is_any_value_schema(schema: &SchemaRef) -> bool {
-    matches!(schema, SchemaRef::Inline(inline) if serde_json::to_string(inline).is_ok_and(|json| json == "{}"))
+    matches!(schema, SchemaRef::Inline(inline) if json::to_string(&**inline).is_ok_and(|json| json == "{}"))
 }
 
 /// The per-segment type of a `Path<Map<K, V>>` (`V`), `Path<Seq<(K, V)>>`

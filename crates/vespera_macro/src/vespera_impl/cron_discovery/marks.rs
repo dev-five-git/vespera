@@ -20,6 +20,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use vespera_core::record::from_text;
+
 use crate::schema_macro::file_cache::{self, FileFingerprint, Parts};
 
 /// On-disk layout version of the marks record.
@@ -29,12 +31,17 @@ const FORMAT: u32 = 1;
 /// content hash and whether it carries the marker.
 type Mark = (Option<Parts>, u64, bool);
 
-#[derive(serde::Serialize, serde::Deserialize)]
 struct MarksFile {
     format: u32,
     key: u64,
     entries: HashMap<String, Mark>,
 }
+
+vespera_core::record!(MarksFile {
+    format: "format" required,
+    key: "key" required,
+    entries: "entries" required,
+});
 
 /// The record of the crate whose sources are in `src_dir` (its manifest's
 /// target directory, as the summary cache places its own record).
@@ -128,7 +135,7 @@ fn parts_of(fingerprint: Option<FileFingerprint>, content_mode: bool) -> Option<
 fn read_record(path: &Path, key: u64) -> HashMap<String, Mark> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<MarksFile>(&text).ok())
+        .and_then(|text| from_text::<MarksFile>(&text).ok())
         .filter(|file| file.format == FORMAT && file.key == key)
         .map(|file| file.entries)
         .unwrap_or_default()

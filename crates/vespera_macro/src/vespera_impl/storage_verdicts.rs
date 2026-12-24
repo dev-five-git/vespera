@@ -45,6 +45,8 @@
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use vespera_core::record::from_text;
+
 use crate::metadata::StructMetadata;
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::file_cache::{self, FileFingerprint, Parts, PlainDep, profile};
@@ -62,7 +64,6 @@ type FileStamp = (Option<Parts>, Option<u64>);
 /// A file input: its path and stamp (`None`: missing).
 type FileInput = (PathBuf, Option<FileStamp>);
 
-#[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
     format: u32,
     key: u64,
@@ -71,6 +72,15 @@ struct Record {
     dirs: Vec<(PathBuf, u64)>,
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
 }
+
+vespera_core::record!(Record {
+    format: "format" required,
+    key: "key" required,
+    value: "value" required,
+    files: "files" required,
+    dirs: "dirs" required,
+    canonical: "canonical" required,
+});
 
 /// How a record's inputs read now.
 #[derive(Debug, PartialEq, Eq)]
@@ -170,7 +180,7 @@ pub(super) fn storage_verdicts(
     // a check of the key before it would read the text twice for it.
     let stored = std::fs::read_to_string(record_path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Record>(&text).ok())
+        .and_then(|text| from_text::<Record>(&text).ok())
         .filter(|record| record.format == FORMAT && record.key == key);
     if let Some(mut record) = stored {
         let inputs = record.inputs();

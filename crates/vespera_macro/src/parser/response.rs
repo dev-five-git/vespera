@@ -9,6 +9,7 @@ use super::schema::{
 };
 use crate::parser::is_keyword_type::{KeywordType, is_keyword_type, is_keyword_type_by_type_path};
 use crate::parser::type_groups::ungroup_return;
+use crate::vespera_impl::json;
 
 /// Unwrap Json<T> (or Form<T>, which axum also answers with its payload) to
 /// get T. Handles both Json<T> and `vespera::axum::Json`<T> by checking the
@@ -740,14 +741,13 @@ fn merge_error_bodies(
 /// nesting the group would make a repeated body match two branches of the outer
 /// `oneOf`, which then rejects that body (R79-PARSER1-L1).
 fn alternative_schemas(first: SchemaRef, second: SchemaRef) -> SchemaRef {
-    let text = |schema: &SchemaRef| serde_json::to_string(schema).ok();
-    if text(&first) == text(&second) {
+    if json::same(&first, &second) {
         return first;
     }
     match first {
         SchemaRef::Inline(mut group) if is_bare_one_of(&group) => {
             let branches = group.one_of.get_or_insert_with(Vec::new);
-            if !branches.iter().any(|branch| text(branch) == text(&second)) {
+            if !branches.iter().any(|branch| json::same(branch, &second)) {
                 branches.push(second);
             }
             SchemaRef::Inline(group)
@@ -762,7 +762,7 @@ fn alternative_schemas(first: SchemaRef, second: SchemaRef) -> SchemaRef {
 /// Whether `schema` is nothing but a `oneOf` (the shape [`alternative_schemas`]
 /// builds).
 fn is_bare_one_of(schema: &Schema) -> bool {
-    serde_json::to_value(schema).is_ok_and(|value| {
+    json::to_value(schema).is_some_and(|value| {
         value
             .as_object()
             .is_some_and(|map| map.len() == 1 && map.contains_key("oneOf"))

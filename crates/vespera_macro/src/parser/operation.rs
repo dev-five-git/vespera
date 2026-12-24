@@ -6,6 +6,7 @@ use vespera_core::schema::{Reference, Schema, SchemaRef, SchemaType};
 
 use crate::metadata::HeaderParam;
 use crate::schema_macro::type_utils::option_inner;
+use crate::vespera_impl::json;
 
 use super::{
     extractors::{is_validated_type, request_extractor},
@@ -548,7 +549,7 @@ fn merge_validation_envelope(response: &mut Response) {
         };
         existing.schema = match (existing.schema.take(), media.schema) {
             (Some(current), Some(envelope))
-                if serde_json::to_value(&current).ok() != serde_json::to_value(&envelope).ok() =>
+                if json::to_value(&current) != json::to_value(&envelope) =>
             {
                 Some(SchemaRef::Inline(Box::new(Schema {
                     any_of: Some(vec![current, envelope]),
