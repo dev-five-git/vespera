@@ -11,24 +11,29 @@
 //! (tests call it), the OpenAPI document does not describe it.
 //!
 //! An item is test-only when a `#[cfg(..)]` predicate that can only hold
-//! under `cfg(test)` (`test`, `all(.., test, ..)`, `any` of such) gates it,
+//! under `cfg(test)` (`test`, `all(.., test, ..)`, `any` of such; with the
+//! `mock` feature off also `any(test, feature = "mock")`) gates it,
 //! an enclosing scope (inline module, fn / impl / trait / const / static
 //! body, item or statement macro, or a `#[test]` / `#[tokio::test]` fn, which
 //! only `rustc --test` compiles), or a `mod` declaration on the module chain
 //! from the crate root (`src/lib.rs` / `src/main.rs`) to its file, or a
 //! file's own inner `#![cfg(..)]` (it gates the whole file, and every `mod`
 //! a file declares under an inner `#![cfg(..)]` is gated as well).
-//! Predicates over features etc. are not interpreted: every build of one
-//! cargo invocation agrees on them.
+//! A feature counts with the value this build gives it, a platform or a custom
+//! cfg not at all: every build of one cargo invocation agrees on them.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use quote::ToTokens;
 use syn::{Item, punctuated::Punctuated};
 
 use super::module_scope::{cfg_predicates, sibling_rs_file};
-use crate::{metadata::CollectedMetadata, schema_macro::file_cache};
+use crate::{
+    metadata::CollectedMetadata,
+    schema_macro::{cfg_eval::without_and_with_test, file_cache},
+};
 
 pub(super) mod path_tree;
 mod path_variants;
@@ -36,9 +41,15 @@ mod path_variants;
 pub use super::file_facts::{FnDefinition, fn_definitions};
 
 /// Whether the `#[cfg(..)]` predicate `predicate` (token text) can only hold
-/// in a `cfg(test)` build.
+/// in a `cfg(test)` build: by its shape, or because this build's features leave
+/// `test` to decide. One that is false in both builds (a disabled feature)
+/// says nothing about `test`.
 pub fn is_test_only_predicate(predicate: &str) -> bool {
     syn::parse_str::<syn::Meta>(predicate).is_ok_and(|meta| meta_test_only(&meta))
+        || matches!(
+            without_and_with_test(predicate),
+            [Some(false), Some(true) | None]
+        )
 }
 
 fn meta_test_only(meta: &syn::Meta) -> bool {
@@ -90,7 +101,9 @@ fn schema_derive_test_only(attrs: &[syn::Attribute]) -> bool {
             continue;
         };
         let mut parts = parts.iter();
-        let predicate_is_test = parts.next().is_some_and(meta_test_only);
+        let predicate_is_test = parts.next().is_some_and(|predicate| {
+            is_test_only_predicate(&predicate.to_token_stream().to_string())
+        });
         let derives_schema = parts.any(|part| {
             part.path().is_ident("derive") && derive_names_schema(part.require_list().ok())
         });

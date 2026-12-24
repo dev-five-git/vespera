@@ -166,7 +166,11 @@ not matter whether the module is declared before or after `vespera!`. A gate
 the macro cannot evaluate (`unix`, `target_os = ".."`, a custom `--cfg`) is
 left to the compiler: the route is served when it is compiled in, and the
 OpenAPI document leaves it out. `#[cfg(test)]` / `#[cfg(not(test))]` routes
-follow the rules under [Multiple OpenAPI Files](#multiple-openapi-files) instead.
+follow the rules under [Multiple OpenAPI Files](#multiple-openapi-files) instead,
+and so does a gate that mixes `test` with features: with `mock` off,
+`any(test, feature = "mock")` is a test-only gate, and
+`not(any(test, feature = "mock"))` one whose route `cargo build` and
+`cargo test` both document.
 
 ### Route Handlers
 
