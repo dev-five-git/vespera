@@ -26,7 +26,7 @@
 //!   request's `Content-Length` (the next power of two, clamped to
 //!   `[16 KiB, chunk size]`; the chunk size when unknown), so a body that fits
 //!   one chunk is still read in ONE `InputStream.read` and the inline
-//!   small-body fast path (two inline pulls: data + EOF) keeps working.  A
+//!   small-body fast path (which has to see the EOF too) keeps working.  A
 //!   cached array at least that large is reused.
 //! * **shrink**: after [`SHRINK_AFTER_SMALL_DISPATCHES`] consecutive
 //!   dispatches that needed at most half of the cached array, the slot is
@@ -55,9 +55,11 @@ use std::{
     },
 };
 
-use jni::objects::{Global, JByteArray, Weak};
+use jni::sys::jbyteArray;
 
 use super::streaming_chunk_size;
+use crate::daemon_env::{GlobalRef, WeakRef};
+use crate::raw_jni::{self, LocalEnv};
 
 /// Smallest (and initial) per-thread streaming array.
 pub const MIN_STREAMING_BUFFER_BYTES: usize = 16 * 1024;
@@ -91,8 +93,8 @@ thread_local! {
 
 /// Per-thread cache slot whose TLS destructor NEVER touches the JVM.
 ///
-/// Dropping the last `Arc<Global<JByteArray>>` runs jni-rs `Global::drop`,
-/// which attaches the current thread to issue `DeleteGlobalRef`.  Doing that
+/// Dropping the last reference attaches the current thread when it is
+/// not attached, to issue `Delete(Weak)GlobalRef`.  Doing that
 /// from a TLS destructor is unsound territory: the thread is mid-teardown, it
 /// may already have been detached (a JVM thread exiting) and the VM may be
 /// shutting down, and a panic there aborts the process.  So the destructor
@@ -134,7 +136,7 @@ fn bury(array: Retained) {
         }
     }));
     // Push failed (poisoned allocator / unwinding): leak rather than run
-    // `Global::drop` / `Weak::drop` (an attach) inside a TLS destructor.
+    // `GlobalRef::drop` (an attach) inside a TLS destructor.
     if let Some(array) = pending {
         std::mem::forget(array);
     }
@@ -143,8 +145,8 @@ fn bury(array: Retained) {
 /// Release the refs buried by exited threads.  Called at the top of every
 /// dispatch symbol — streaming or not: a thread pool that stopped streaming
 /// must still release what its exited threads buried — i.e. on a
-/// JVM-attached thread inside a JNI call, so `Global::drop` / `Weak::drop`
-/// resolve the env via `GetEnv` without a fresh attach (`DeleteGlobalRef` and
+/// JVM-attached thread inside a JNI call, so `GlobalRef::drop`
+/// resolves the env via `GetEnv` without a fresh attach (`DeleteGlobalRef` and
 /// `DeleteWeakGlobalRef` are exception-safe and create no local reference).
 /// One relaxed atomic load while nothing is buried.
 #[inline]
@@ -162,7 +164,7 @@ fn drain_graveyard_slow() {
     if !GRAVEYARD_PENDING.swap(false, Ordering::Acquire) {
         return;
     }
-    // A panic here (a jni-rs assertion while deleting a ref) must not take
+    // A panic here must not take
     // down the dispatch that happened to run the drain; whatever was not
     // released then is leaked, like a failed burial.
     let _ = std::panic::catch_unwind(|| {
@@ -171,7 +173,9 @@ fn drain_graveyard_slow() {
     });
 }
 
-pub type StreamingChunkBuffer = Arc<Global<JByteArray<'static>>>;
+/// A global reference to a Java `byte[]`, shared by the per-thread cache and
+/// the dispatch using it.
+pub type StreamingChunkBuffer = Arc<GlobalRef>;
 
 /// How the per-thread cache holds its array between dispatches (see
 /// [`retained_strongly`]).
@@ -180,38 +184,60 @@ pub enum Retained {
     /// thread's life (the same global the dispatch uses).
     Strong(StreamingChunkBuffer),
     /// Larger: a weak global reference.  A dispatch holds its own strong
-    /// global for as long as the array is in use, so the collector can only
+    /// reference for as long as the array is in use, so the collector can only
     /// reclaim the array between dispatches.
-    Weak(Weak<JByteArray<'static>>),
+    Weak(WeakRef),
 }
 
-impl Retained {
-    /// A strong global for a dispatch, or `None` when the collector reclaimed
-    /// the weakly held array.
-    fn checkout(&self, env: &jni::Env<'_>) -> jni::errors::Result<Option<StreamingChunkBuffer>> {
-        match self {
-            Self::Strong(array) => Ok(Some(Arc::clone(array))),
-            Self::Weak(weak) => Ok(weak.upgrade_global(env)?.map(Arc::new)),
-        }
-    }
+/// The array of a push checkout.
+pub enum PushArray {
+    /// The cache's strong global (or a throwaway's).
+    Global(StreamingChunkBuffer),
+    /// A weakly cached array: a local reference of the native frame, which is
+    /// where the whole response is written from.
+    Local(jbyteArray),
 }
 
 /// The cache's reference for the local `array` of `size` bytes: for a
 /// strongly retained size `existing` (the dispatch's strong global, when it
 /// has one) or a fresh global, else a weak global.
 pub fn retain_array(
-    env: &jni::Env<'_>,
-    array: &JByteArray<'_>,
+    env: LocalEnv<'_>,
+    array: jbyteArray,
     size: usize,
     existing: Option<&StreamingChunkBuffer>,
 ) -> jni::errors::Result<Retained> {
     if !retained_strongly(size) {
-        return Ok(Retained::Weak(env.new_weak_ref(array)?));
+        // SAFETY: as in `new_global_array`.
+        return unsafe { WeakRef::new(env, array) }
+            .map(Retained::Weak)
+            .ok_or(jni::errors::Error::NullPtr("NewWeakGlobalRef"));
     }
     Ok(Retained::Strong(match existing {
         Some(global) => Arc::clone(global),
-        None => Arc::new(env.new_global_ref(array)?),
+        None => new_global_array(env, array)?,
     }))
+}
+
+/// A global reference to `array` (a non-null local or weak one).
+fn new_global_array(
+    env: LocalEnv<'_>,
+    array: jbyteArray,
+) -> jni::errors::Result<StreamingChunkBuffer> {
+    // SAFETY: the env of the native method running on this thread, with no
+    // exception pending; `array` is a live non-null reference.
+    unsafe { GlobalRef::new(env, array) }
+        .map(Arc::new)
+        .ok_or(jni::errors::Error::NullPtr("NewGlobalRef"))
+}
+
+/// A local `byte[]` of `size` bytes, which lives until the native method
+/// returns.  `Err` leaves the `OutOfMemoryError` pending.
+fn new_local_array(env: LocalEnv<'_>, size: usize) -> jni::errors::Result<jbyteArray> {
+    let size = jni::sys::jsize::try_from(size)
+        .map_err(|_| jni::errors::Error::JniCall(jni::errors::JniError::InvalidArguments))?;
+    // SAFETY: as in `new_global_array`; `size` is not negative.
+    unsafe { raw_jni::new_byte_array(env.raw(), size) }.ok_or(jni::errors::Error::JavaException)
 }
 
 #[derive(Clone, Copy)]
@@ -241,9 +267,9 @@ struct CachedStreamingChunkBuffer {
 }
 
 /// A checked-out streaming array: the array, its length, and the lease
-/// (`None` for a throwaway array, see [`checkout_streaming_chunk_buffer`]).
-pub struct CheckedOutBuffer {
-    pub array: StreamingChunkBuffer,
+/// (`None` for a throwaway array, see [`checkout`]).
+pub struct CheckedOutBuffer<A = StreamingChunkBuffer> {
+    pub array: A,
     pub len: usize,
     pub lease: Option<StreamingChunkBufferLease>,
 }
@@ -257,7 +283,7 @@ pub struct CheckedOutBuffer {
 // cached slot entirely, so pooling recovers on the next dispatch.
 //
 // Discarding is safe against the still-running producer: the in-flight closure
-// holds an `Arc` clone of the cached `Global<JByteArray>`, so dropping the
+// holds an `Arc` clone of the cached `GlobalRef`, so dropping the
 // cache's `Arc` cannot delete the JVM global ref out from under the producer,
 // and the next dispatch installs a brand-new buffer that can never alias the
 // one still in flight.
@@ -356,32 +382,63 @@ pub fn release_pull_lease(
 }
 
 fn new_streaming_chunk_buffer(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     size: usize,
 ) -> jni::errors::Result<StreamingChunkBuffer> {
-    let local = env.new_byte_array(size)?;
-    Ok(Arc::new(env.new_global_ref(&local)?))
+    let local = new_local_array(env, size)?;
+    new_global_array(env, local)
 }
 
 /// A fresh `byte[]` of `size` bytes for the cache: the dispatch's strong
 /// global and the cache's own reference to the same array ([`retain_array`]).
 fn new_cached_buffer(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     size: usize,
 ) -> jni::errors::Result<(StreamingChunkBuffer, Retained)> {
-    let local = env.new_byte_array(size)?;
-    let global = Arc::new(env.new_global_ref(&local)?);
-    let retained = retain_array(env, &local, size, Some(&global))?;
+    let local = new_local_array(env, size)?;
+    let global = new_global_array(env, local)?;
+    let retained = retain_array(env, local, size, Some(&global))?;
     Ok((global, retained))
 }
 
-/// Check out a streaming array of at least `wanted` bytes (clamped to
-/// `[MIN_STREAMING_BUFFER_BYTES, chunk size]`) for `role`.
-pub fn checkout_streaming_chunk_buffer(
-    env: &mut jni::Env<'_>,
-    role: StreamingBufferRole,
+/// Check out a request-pull array of at least `wanted` bytes (see
+/// [`checkout`]): always a global reference, the pull runs on any thread.
+pub fn checkout_pull_buffer(
+    env: LocalEnv<'_>,
     wanted: usize,
 ) -> jni::errors::Result<CheckedOutBuffer> {
+    checkout(
+        env,
+        StreamingBufferRole::Pull,
+        wanted,
+        |array| array,
+        |env, cached| new_global_array(env, cached).ok(),
+    )
+}
+
+/// Check out a response-push array (see [`checkout`]); `LocalPush` grows it.
+pub fn checkout_push_buffer(env: LocalEnv<'_>) -> jni::errors::Result<CheckedOutBuffer<PushArray>> {
+    checkout(
+        env,
+        StreamingBufferRole::Push,
+        MIN_STREAMING_BUFFER_BYTES,
+        PushArray::Global,
+        // SAFETY: as in `new_global_array`.
+        |env, cached| unsafe { raw_jni::new_local_ref(env.raw(), cached) }.map(PushArray::Local),
+    )
+}
+
+/// Check out a streaming array of at least `wanted` bytes (clamped to
+/// `[MIN_STREAMING_BUFFER_BYTES, chunk size]`) for `role`.  `strong` wraps a
+/// global reference; `revive` makes a strong reference from a weakly cached
+/// one (`None`: the collector reclaimed the array).
+fn checkout<A>(
+    env: LocalEnv<'_>,
+    role: StreamingBufferRole,
+    wanted: usize,
+    strong: impl Fn(StreamingChunkBuffer) -> A,
+    revive: impl Fn(LocalEnv<'_>, jbyteArray) -> Option<A>,
+) -> jni::errors::Result<CheckedOutBuffer<A>> {
     drain_graveyard();
     let chunk = streaming_chunk_size();
     let wanted = wanted.clamp(MIN_STREAMING_BUFFER_BYTES.min(chunk), chunk);
@@ -394,7 +451,7 @@ pub fn checkout_streaming_chunk_buffer(
             // may still be in flight.
             Some(cached) if cached.checked_out => {
                 return Ok(CheckedOutBuffer {
-                    array: new_streaming_chunk_buffer(env, wanted)?,
+                    array: strong(new_streaming_chunk_buffer(env, wanted)?),
                     len: wanted,
                     lease: None,
                 });
@@ -407,7 +464,10 @@ pub fn checkout_streaming_chunk_buffer(
                 let reused = if must_replace(cached.size, wanted, chunk) {
                     None
                 } else {
-                    cached.array.checkout(env)?
+                    match &cached.array {
+                        Retained::Strong(array) => Some(strong(Arc::clone(array))),
+                        Retained::Weak(array) => revive(env, array.as_raw()),
+                    }
                 };
                 let array = if let Some(array) = reused {
                     array
@@ -419,7 +479,7 @@ pub fn checkout_streaming_chunk_buffer(
                     cached.array = retained;
                     cached.size = wanted;
                     cached.small_streak = 0;
-                    array
+                    strong(array)
                 };
                 cached.checked_out = true;
                 return Ok(CheckedOutBuffer {
@@ -439,7 +499,7 @@ pub fn checkout_streaming_chunk_buffer(
             small_streak: 0,
         });
         Ok(CheckedOutBuffer {
-            array: dispatch_array,
+            array: strong(dispatch_array),
             len: wanted,
             lease: Some(StreamingChunkBufferLease::new(role)),
         })
@@ -519,7 +579,7 @@ pub struct PullPushBuffers {
     pub pull: CheckedOutBuffer,
     /// The pull size this dispatch asked for (the shrink policy input).
     pub pull_wanted: usize,
-    pub push: CheckedOutBuffer,
+    pub push: CheckedOutBuffer<PushArray>,
 }
 
 /// Check out the pull (sized `pull_wanted`) + push chunk buffers for a
@@ -531,15 +591,11 @@ pub struct PullPushBuffers {
 /// pull lease is released before returning the error so a half-acquired pair
 /// never leaks a leased buffer.
 pub fn checkout_pull_push_buffers(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     pull_wanted: usize,
 ) -> jni::errors::Result<PullPushBuffers> {
-    let pull = checkout_streaming_chunk_buffer(env, StreamingBufferRole::Pull, pull_wanted)?;
-    let push = match checkout_streaming_chunk_buffer(
-        env,
-        StreamingBufferRole::Push,
-        MIN_STREAMING_BUFFER_BYTES,
-    ) {
+    let pull = checkout_pull_buffer(env, pull_wanted)?;
+    let push = match checkout_push_buffer(env) {
         Ok(checked_out) => checked_out,
         Err(err) => {
             mark_streaming_buffer_reusable(pull.lease, pull_wanted, None);

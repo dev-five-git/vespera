@@ -72,7 +72,8 @@ use super::{
     DIRECT_UNREPRESENTABLE, block_on_shared_runtime, direct_complete_code, direct_overflow_code,
     run_address_symbol, undersized_out_code,
 };
-use crate::jni_impl::{guard_void_symbol, panic_wire};
+use crate::jni_impl::{caught_panic_wire, guard_void_symbol};
+use crate::raw_jni::LocalEnv;
 
 /// Bytes of the stash handle written into `out` on overflow.
 pub const STASH_HANDLE_LEN: usize = 9;
@@ -354,7 +355,20 @@ impl Drop for CheckedOut {
     }
 }
 
-/// Drop `value` (stashed responses) inside the shared runtime's context.
+/// Drop stashed responses one by one.  A panicking body `Drop` belongs to
+/// none of the calls that sweep, so it is contained: it would fail another
+/// request, end the sweeper for good, or abort the host when a second one
+/// panics while the first unwinds.
+fn drop_each<T>(responses: impl IntoIterator<Item = T>) {
+    for response in responses {
+        let dropped = std::panic::catch_unwind(AssertUnwindSafe(|| drop(response)));
+        if let Err(payload) = dropped {
+            crate::jni_impl::discard_panic_payload(payload);
+        }
+    }
+}
+
+/// [`drop_each`] inside the shared runtime's context.
 ///
 /// A stashed response owns the handler's body, and a body's `Drop` may need
 /// a Tokio context — a pooled connection returning itself with
@@ -371,16 +385,16 @@ impl Drop for CheckedOut {
 /// The shutdown's own cleanup ([`clear_stash`]) is called inside the
 /// runtime's context, right before the runtime stops; only a drop that comes
 /// after the shutdown on a thread without a context is bare.
-fn drop_in_runtime<T>(value: T) {
+fn drop_in_runtime<T>(responses: impl IntoIterator<Item = T>) {
     if tokio::runtime::Handle::try_current().is_err()
         && vespera_inprocess::runtime::runtime_built()
         && let Some(lease) = crate::jni_impl::runtime()
     {
         let _context = lease.enter();
-        drop(value);
+        drop_each(responses);
         return;
     }
-    drop(value);
+    drop_each(responses);
 }
 
 /// Stash entries taken out under the lock, dropped after it through
@@ -463,7 +477,7 @@ fn arm_sweeper(ttl: Duration) {
             // Inside the sweeper task: the runtime context is entered.
             let mut evicted = Vec::new();
             lock_stash().sweep(Instant::now(), ttl, &mut evicted);
-            drop(evicted);
+            drop_each(evicted);
         }
     }));
 }
@@ -511,17 +525,14 @@ fn check_out_stashed(token: jlong) -> Option<(CheckedOut, PendingDirectResponse)
 /// runtime's context, right before the runtime stops, so a body whose `Drop`
 /// needs Tokio is dropped like in a dispatch (what it spawns is cancelled
 /// with the runtime).  With a runtime that was never built there is no
-/// context — and no stashed response either.  A panic of such a `Drop` is
-/// contained so the shutdown still completes.
+/// context — and no stashed response either.
 pub fn clear_stash() {
     let drained = {
         let mut stash = lock_stash();
         stash.closed = true;
         stash.drain()
     };
-    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| drop_in_runtime(drained))) {
-        crate::jni_impl::discard_panic_payload(payload);
-    }
+    drop_in_runtime(drained.into_values());
 }
 
 /// Empty the stash and reopen it (tests only: several unit tests share the
@@ -633,7 +644,7 @@ fn discard_orphan(stashed: &Cell<u64>) {
     }
     let _ = guard_void_symbol(|| {
         if let Some(pending) = stash_take(token) {
-            drop_in_runtime(pending);
+            drop_in_runtime([pending]);
         }
     });
 }
@@ -658,7 +669,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_dispatchResum
 ) -> jint {
     let stashed = Cell::new(0);
     run_address_symbol(
-        unowned_env,
+        LocalEnv::of(&unowned_env),
         in_addr,
         in_len,
         out_addr,
@@ -706,8 +717,9 @@ fn dispatch_resumable_noting(input: &[u8], out: &mut [u8], stashed: &Cell<u64>) 
         .catch_unwind()
         .await;
         // A handler panic: the panic wire takes the overflow path too.
-        let written = dispatched
-            .unwrap_or_else(|_| vespera_inprocess::resumable_from_wire(out, panic_wire()));
+        let written = dispatched.unwrap_or_else(|payload| {
+            vespera_inprocess::resumable_from_wire(out, caught_panic_wire(payload))
+        });
         match written {
             ResumableDirectWrite::Complete(n) => direct_complete_code(n),
             ResumableDirectWrite::Overflow(pending) => stash_overflow_noting(out, pending, stashed),
@@ -738,7 +750,7 @@ fn dispatch_resumable_noting(input: &[u8], out: &mut [u8], stashed: &Cell<u64>) 
 /// panic outside that guard — throws `RuntimeException`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     token: jlong,
     out_addr: jlong,
@@ -771,17 +783,15 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'loc
                 discard_orphan(&Cell::new(token));
             }
         }
-        code = fetched.unwrap_or_else(|_| write_complete_wire(out, &panic_wire()));
+        code =
+            fetched.unwrap_or_else(|payload| write_complete_wire(out, &caught_panic_wire(payload)));
     });
     // A panic outside the fetch guard, or a panic wire that did not fit.
     if panicked || (fetch_panicked && code == DIRECT_UNREPRESENTABLE) {
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
-            let _ = env.throw_new(
-                jni::jni_str!("java/lang/RuntimeException"),
-                jni::jni_str!("panic in Rust engine while fetching a stashed DIRECT response"),
-            );
-            Ok(())
-        });
+        LocalEnv::of(&unowned_env).throw_new(
+            jni::jni_str!("java/lang/RuntimeException"),
+            jni::jni_str!("panic in Rust engine while fetching a stashed DIRECT response"),
+        );
     }
     code
 }
@@ -865,7 +875,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_discard0<'loc
     // runtime context, like one a dispatch drops.
     let _ = guard_void_symbol(|| {
         if let Some(pending) = take_stashed(token) {
-            drop_in_runtime(pending);
+            drop_in_runtime([pending]);
         }
     });
 }

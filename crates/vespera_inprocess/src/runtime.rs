@@ -845,10 +845,13 @@ fn flush_hooks(handle: &tokio::runtime::Handle) {
     }
 }
 
-/// Drop the payload of a caught panic.  A payload may panic again in its own
-/// `Drop`; that one ends here too (its payload is leaked, or it could go on),
-/// instead of unwinding out of the C ABI, which aborts the process.
-pub(crate) fn discard_panic_payload(payload: Box<dyn Any + Send>) {
+/// Drop the payload of a caught panic.  A payload is whatever the handler gave
+/// `panic_any` and may panic again in its own `Drop`.  The landing pads of the C
+/// ABI and of the JNI symbols drop it outside their `catch_unwind`, where that
+/// panic would leave an `extern` function and abort the process: it ends here
+/// too (its payload is leaked, or it could go on).
+#[doc(hidden)]
+pub fn discard_panic_payload(payload: Box<dyn Any + Send>) {
     if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         std::mem::forget(second);
     }

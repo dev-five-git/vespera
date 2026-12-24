@@ -1,13 +1,13 @@
 use std::cell::Cell;
-use std::sync::Arc;
+use std::ptr;
 
 use jni::EnvUnowned;
-use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jbyteArray, jint};
 
+use crate::raw_jni::{self, LocalEnv};
 use crate::streaming_closures::{
-    DynChunk, DynHeader, LocalEnv, LocalPush, close_on_finish, make_pull_closure,
+    DynChunk, DynHeader, LocalPush, close_on_finish, local_byte_array, make_pull_closure,
 };
 
 // Per-thread reusable Java chunk buffers for the streaming paths live in
@@ -33,25 +33,49 @@ use config::{async_overloaded_wire, try_acquire_async_permit};
 // so a cdylib exporting both serves JVM and C hosts from ONE runtime.
 pub use vespera_inprocess::runtime::{
     DEFAULT_RUNTIME_MAX_BLOCKING_THREADS, RUNTIME_SHUT_DOWN_MSG, RuntimeHook,
-    block_on_shared_runtime, on_shared_runtime, runtime, runtime_max_blocking_threads,
-    runtime_unavailable_wire, runtime_worker_threads, set_runtime_max_blocking_threads,
-    set_runtime_worker_threads, start_runtime_for_hooks,
+    block_on_shared_runtime, discard_panic_payload, on_shared_runtime, runtime,
+    runtime_max_blocking_threads, runtime_unavailable_wire, runtime_worker_threads,
+    set_runtime_max_blocking_threads, set_runtime_worker_threads, start_runtime_for_hooks,
 };
 
 /// Set by [`mark_jni_loaded`]: a JVM (not a C host) loaded this library.
 static JNI_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Mark that the library was loaded by a JVM (`jni_app!` / `jni_apps!` call
-/// this at the top of the generated `JNI_OnLoad`); also marks the host as
-/// loaded for `vespera::cron`
-/// ([`vespera_inprocess::runtime::mark_host_loaded`]).
+/// The `JavaVM` argument of the generated `JNI_OnLoad`.  Only the JVM makes
+/// one, so the pointer is its own.
 #[doc(hidden)]
-pub fn mark_jni_loaded() {
+#[repr(transparent)]
+pub struct LoadingVm(*mut jni::sys::JavaVM);
+
+/// Mark that the library was loaded by `vm`; also marks the host as loaded for
+/// `vespera::cron` ([`vespera_inprocess::runtime::mark_host_loaded`]), and
+/// hands the VM to the `jni` crate: `vespera::jni::JavaVM::singleton()` is what
+/// a handler that calls back into Java has.
+fn mark_jni_loaded(LoadingVm(vm): LoadingVm) {
+    if !vm.is_null() {
+        // SAFETY: the process's `JavaVM`, as the JVM passed it.
+        let _ = unsafe { jni::JavaVM::from_raw(vm) };
+    }
     JNI_LOADED.store(true, std::sync::atomic::Ordering::SeqCst);
     vespera_inprocess::runtime::mark_host_loaded();
 }
 
-/// Whether a JVM loaded this library (see [`mark_jni_loaded`]).
+/// Body of the `JNI_OnLoad` that `jni_app!` / `jni_apps!` generate:
+/// `register` runs the user's factories, and the load fails with `JNI_ERR`
+/// when it returns `false` or panics.
+#[doc(hidden)]
+pub fn on_load(vm: LoadingVm, register: impl FnOnce() -> bool) -> jint {
+    mark_jni_loaded(vm);
+    let mut registered = false;
+    guard_void_symbol(|| registered = register());
+    if registered {
+        jni::sys::JNI_VERSION_1_8
+    } else {
+        jni::sys::JNI_ERR
+    }
+}
+
+/// Whether a JVM loaded this library.
 pub fn jni_loaded() -> bool {
     JNI_LOADED.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -61,59 +85,6 @@ pub fn jni_loaded() -> bool {
 /// DIRECT overflows, which can no longer be redeemed.
 pub fn shutdown_runtime(timeout: std::time::Duration) -> bool {
     vespera_inprocess::runtime::shutdown_runtime_then(timeout, direct_stash::clear_stash)
-}
-
-/// Check-and-clear the pending Java exception, reporting whether one
-/// was pending (and therefore cleared).
-///
-/// This is the check-and-clear helper of the code that holds a `jni::Env`
-/// — the COLD paths: [`clear_pending_exception`] below (setup failures of
-/// the direct-buffer, park, streaming and async symbols, the method-cache
-/// resolution, the local-reference fallbacks `call_header_consumer_local` /
-/// `write_output_local` / `complete_future_local` in
-/// `crate::streaming_closures`).  A policy change made here (logging the
-/// exception before clearing, `exception_describe()` in debug builds)
-/// reaches those.
-///
-/// It is NOT the only site.  The hot callbacks hold a raw `JNIEnv` and go
-/// through [`crate::raw_jni`] instead, whose `CLEAN` invariant clears a
-/// thrown exception right after the one `ExceptionCheck` that follows a Java
-/// upcall ([`crate::raw_jni::take_exception`]): the request pull
-/// (`make_pull_closure`), the response sink (`LocalPush`), the header
-/// callback (`deliver_header_local`), the `InputStream.close()` and the
-/// async completion (`complete_future`).  Three more spots clear directly:
-/// the unwind scrub of `daemon_env::with_cached_daemon_raw_env`, the
-/// by-name fallbacks' `fallback_result` in `streaming_closures.rs`, and the
-/// typed-throw fallback in `jni_impl_support::throw_streaming_abort`.  All
-/// of them must be updated by hand for such a policy change.
-///
-/// The `bool` reports whether an exception was pending, for a caller that
-/// turns it into its own failure value.  `#[inline]` folds it into each
-/// caller.
-#[inline]
-pub fn take_pending_exception(env: &mut jni::Env<'_>) -> bool {
-    if env.exception_check() {
-        env.exception_clear();
-        true
-    } else {
-        false
-    }
-}
-
-/// Clear a pending Java exception (if any) so subsequent JNI calls in
-/// the same `with_env` scope are not issued with an exception in flight.
-///
-/// A failed `GetArrayLength` / region read / `convert_byte_array` (e.g.
-/// a `null` array) can leave a pending exception that would poison the
-/// follow-up calls (`byte_array_from_slice`, `complete_future_local`,
-/// `call_header_consumer`) the dispatch family uses to deliver the wire
-/// error response.  Clearing it keeps those calls well-defined.
-///
-/// Discard-the-answer wrapper over [`take_pending_exception`] for the
-/// majority of call sites that only need the scrub.
-#[inline]
-pub fn clear_pending_exception(env: &mut jni::Env<'_>) {
-    let _ = take_pending_exception(env);
 }
 
 /// Canonical `400` wire response for an invalid JNI input byte array.
@@ -135,49 +106,29 @@ fn invalid_input_array_err(detail: &str) -> Vec<u8> {
     vespera_inprocess::error_wire(400, &format!("invalid input byte array ({detail})"))
 }
 
-/// Hand a wire-format response back to Java as a `byte[]`.
-///
-/// Every byte-array-returning JNI symbol in this file ends (or bails out)
-/// by converting a wire `Vec<u8>` / `&[u8]` into a Java `byte[]` local ref
-/// with the identical `Ok(env.byte_array_from_slice(..)?.into())` shape.
-/// Naming it once keeps the conversion — and the `?`-propagating failure
-/// policy that goes with it — in a single place.
+/// Hand a wire-format response back to Java as a `byte[]`; `null` with the
+/// `OutOfMemoryError` pending when it cannot be allocated, which is what Java
+/// then sees.
 ///
 /// Deliberately NOT merged with [`byte_array_or_empty`]: that helper carries
 /// an extra OOM-of-OOM fallback (scrub the pending exception, hand back an
-/// empty `byte[]`) which only the outer panic landing pads want.  Here a
-/// failed allocation must keep propagating as `Err` so the enclosing guard
-/// applies its own policy.
+/// empty `byte[]`) which only the outer panic landing pads want.
 ///
 /// Two raw JNI calls (`NewByteArray` + `SetByteArrayRegion`, see
-/// [`crate::raw_jni::byte_array_from_slice`]) instead of the six of `jni`'s
-/// `byte_array_from_slice`.  A failed allocation leaves the
-/// `OutOfMemoryError` pending and returns `Err(JavaException)`, exactly like
-/// the `jni` call it replaces, so the enclosing guard's policy is unchanged.
+/// [`raw_jni::byte_array_from_slice`]).
 ///
 /// A wire longer than a Java array can be (`> i32::MAX` bytes: a buffered
-/// response under a `maxBufferedResponseBytes` raised past 2 GiB) is NOT an
-/// `Err` — that surfaced as a thrown `RuntimeException`, the one failure of
-/// the buffered symbols that was not a wire.  It is answered with
-/// [`oversized_response_wire`] instead.
-fn wire_byte_array<'local>(
-    env: &mut jni::Env<'local>,
-    bytes: &[u8],
-) -> jni::errors::Result<JObject<'local>> {
+/// response under a `maxBufferedResponseBytes` raised past 2 GiB) is answered
+/// with [`oversized_response_wire`] instead.
+fn wire_byte_array(env: LocalEnv<'_>, bytes: &[u8]) -> jbyteArray {
     let oversized = oversized_response_wire(bytes.len());
     let bytes = oversized.as_deref().unwrap_or(bytes);
-    // SAFETY: `env` is the current thread's env (a `jni::Env` handed to a
-    // native-method body).  `CLEAN`: every caller reaches this with no
-    // pending exception — the native method was entered clean, and each JNI
-    // interaction before it (the ingress read, the stream setup, the
-    // streaming callbacks, the scrubbing `clear_pending_exception` on the
-    // setup-failure paths) leaves the thread clean.  The returned local ref
-    // is created in the current local frame, which is what `from_raw` ties
-    // to `'local`.
-    unsafe {
-        let array = crate::raw_jni::byte_array_from_slice(env.get_raw(), bytes)?;
-        Ok(JObject::from_raw(env, array))
-    }
+    // SAFETY: `env` is the running native method's.  `CLEAN`: every caller
+    // reaches this with no pending exception — the native method was entered
+    // clean, and each JNI interaction before it (the ingress read, the stream
+    // setup, the streaming callbacks, the scrub on the setup-failure paths)
+    // leaves the thread clean.
+    unsafe { raw_jni::byte_array_from_slice(env.raw(), bytes) }.unwrap_or(ptr::null_mut())
 }
 
 /// The `500` wire answering a response of `len` bytes that cannot be handed
@@ -205,21 +156,14 @@ pub fn oversized_response_wire(len: usize) -> Option<Vec<u8>> {
 /// allocation (typically OOM) cannot become a clean `500` any more, so it is
 /// the documented mid-body abort (`VesperaStreamAbortedException`, an
 /// `IOException`) with the response truncated; the pending allocation error
-/// is cleared first.  Before any byte was delivered the error propagates to
-/// the enclosing guard as before.
-fn tail_wire_array<'local>(
-    env: &mut jni::Env<'local>,
-    bytes: &[u8],
-    delivered: bool,
-) -> jni::errors::Result<JObject<'local>> {
-    match wire_byte_array(env, bytes) {
-        Err(_) if delivered => {
-            clear_pending_exception(env);
-            throw_streaming_abort(env, AbortReason::BodyAborted);
-            Ok(JObject::null())
-        }
-        other => other,
+/// is cleared first.  Before any byte was delivered that error stays pending.
+fn tail_wire_array(env: LocalEnv<'_>, bytes: &[u8], delivered: bool) -> jbyteArray {
+    let array = wire_byte_array(env, bytes);
+    if array.is_null() && delivered {
+        env.clear_exception();
+        throw_streaming_abort(env, AbortReason::BodyAborted);
     }
+    array
 }
 
 /// Canonical `500` wire response for a failed streaming setup, ready to
@@ -234,10 +178,8 @@ fn tail_wire_array<'local>(
 ///
 /// The message is byte-identical to the prior inlined literals, so the
 /// wire `500` body of both streaming symbols is unchanged.
-fn streaming_setup_failed_array<'local>(
-    env: &mut jni::Env<'local>,
-) -> jni::errors::Result<JObject<'local>> {
-    clear_pending_exception(env);
+fn streaming_setup_failed_array(env: LocalEnv<'_>) -> jbyteArray {
+    env.clear_exception();
     wire_byte_array(env, &streaming_setup_failed_wire())
 }
 
@@ -260,24 +202,22 @@ pub fn streaming_setup_failed_wire() -> Vec<u8> {
 ///     cannot be allocated on the Rust side (the fallible reservation fails:
 ///     memory pressure, not a configuration limit).
 ///
-/// On any JNI failure the pending Java exception is cleared first, so
+/// No JNI failure leaves an exception pending, so
 /// the caller can safely make further JNI calls to deliver `Err`.
 pub fn read_request_byte_array(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     request_bytes: &JByteArray<'_>,
 ) -> Result<Vec<u8>, Vec<u8>> {
     if request_bytes.is_null() {
         return Err(invalid_input_array_err("null"));
     }
-    let env_ptr = env.get_raw();
-    let array = request_bytes.as_raw();
     // One raw `GetArrayLength` (the `jni` wrapper adds a pending-exception
-    // pre-check).  SAFETY: `env_ptr` is the current thread's env; `CLEAN`:
+    // pre-check).  SAFETY: the current thread's env; `CLEAN`:
     // every caller runs this before any other JNI call of its native method
-    // (or after ones that left the thread clean); `array` is the non-null
+    // (or after ones that left the thread clean); the array is the non-null
     // `byte[]` local ref the JVM passed in, and `GetArrayLength` cannot throw
     // for a non-null array.
-    let raw_len = unsafe { crate::raw_jni::array_length(env_ptr, array) };
+    let raw_len = unsafe { raw_jni::array_length(env.raw(), request_bytes.as_raw()) };
     // SAFETY: `raw_len` is the array's own length.
     unsafe { read_request_byte_array_sized(env, request_bytes, raw_len) }
 }
@@ -293,14 +233,14 @@ pub fn read_request_byte_array(
 /// uninitialised behind a thrown `ArrayIndexOutOfBoundsException`).  Same
 /// `CLEAN` precondition as [`read_request_byte_array`].
 pub unsafe fn read_request_byte_array_sized(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     request_bytes: &JByteArray<'_>,
     raw_len: jint,
 ) -> Result<Vec<u8>, Vec<u8>> {
     if request_bytes.is_null() {
         return Err(invalid_input_array_err("null"));
     }
-    let env_ptr = env.get_raw();
+    let env_ptr = env.raw();
     let array = request_bytes.as_raw();
     // The length is trusted (see `# Safety`): a release build never asks the
     // JVM for it.  A debug build of the cdylib checks it against the array
@@ -310,7 +250,7 @@ pub unsafe fn read_request_byte_array_sized(
     // contract; `array` is the non-null `byte[]` the JVM passed in.
     debug_assert_eq!(
         raw_len,
-        unsafe { crate::raw_jni::array_length(env_ptr, array) },
+        unsafe { raw_jni::array_length(env_ptr, array) },
         "the Java caller must pass the request array's own length"
     );
     let Ok(len) = usize::try_from(raw_len) else {
@@ -350,11 +290,8 @@ pub unsafe fn read_request_byte_array_sized(
 /// VM promotion, streaming-buffer checkout, future/header setup) —
 /// can never unwind across the `extern "system"` boundary into the JVM.
 ///
-/// Returns whether `body` panicked.  A body that runs through
-/// `EnvUnowned::with_env` must use [`guard_env_void_symbol`] instead: that
-/// call catches the panic itself, so it never reaches this guard.  Matches
-/// the whole-body guard already used by `configureRuntime0` /
-/// `configureStreaming0`.
+/// Returns whether `body` panicked, so the caller's panic fallback (complete
+/// the `CompletableFuture`, call the header consumer) runs.
 pub fn guard_void_symbol(body: impl FnOnce()) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(()) => false,
@@ -365,136 +302,42 @@ pub fn guard_void_symbol(body: impl FnOnce()) -> bool {
     }
 }
 
-/// Drop a caught panic payload so that nothing can unwind out of the drop.
-///
-/// A payload is an arbitrary `Box<dyn Any + Send>` (`std::panic::panic_any`):
-/// its own `Drop` may panic.  Every outer landing pad of a JNI symbol drops
-/// the payload it caught OUTSIDE its `catch_unwind`, so such a second panic
-/// would unwind out of the `extern "system"` function and abort the JVM.  It
-/// is caught here instead; the second payload is leaked rather than dropped
-/// (it could panic again).
-pub fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
-    if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
-        std::mem::forget(second);
-    }
-}
-
-/// Run a **void** JNI symbol's `body` through `EnvUnowned::with_env` under
-/// [`guard_void_symbol`] and report whether it panicked — so the caller's
-/// panic fallback (complete the `CompletableFuture`, call the header
-/// consumer) actually runs.
-///
-/// `with_env` (jni 0.22) wraps its closure in `catch_unwind` itself and
-/// reports a panic as `Outcome::Panic` inside the returned `EnvOutcome`; it
-/// never unwinds into an enclosing `catch_unwind`.  Discarding that outcome
-/// (`let _ = unowned_env.with_env(..)`) therefore hid every panic of the
-/// body and left the fallbacks dead.  An `Err` from `body` is ignored (the
-/// body already delivered its own wire / exception).
-pub fn guard_env_void_symbol<'local>(
-    unowned_env: &mut EnvUnowned<'local>,
-    body: impl FnOnce(&mut jni::Env<'local>) -> jni::errors::Result<()>,
-) -> bool {
-    let mut body_panicked = false;
-    let outer_panicked = guard_void_symbol(|| {
-        // The panic payload is dropped inside the guard: a payload whose
-        // `Drop` panics is caught by it too.
-        body_panicked = matches!(
-            unowned_env.with_env(body).into_outcome(),
-            jni::Outcome::Panic(_)
-        );
-    });
-    outer_panicked || body_panicked
-}
-
 /// `500` wire response for a caught panic; its metadata carries
 /// `"panicked":"true"` so the host can tell it from a handler `500`.
 pub fn panic_wire() -> Vec<u8> {
     vespera_inprocess::panic_error_wire("panic in Rust engine")
 }
 
-pub fn byte_array_or_empty<'local>(
-    env: &mut jni::Env<'local>,
-    bytes: &[u8],
-) -> jni::errors::Result<JObject<'local>> {
-    env.byte_array_from_slice(bytes)
-        .map(Into::into)
-        .or_else(|_| {
-            clear_pending_exception(env);
-            // Last-resort OOM-of-OOM fallback: an empty byte[] signals that wire
-            // framing itself was unavailable, without throwing a Java exception or
-            // returning null from the outer panic landing pad.
-            env.new_byte_array(0).map(Into::into)
-        })
+/// [`panic_wire`] for a panic whose `payload` a handler chose
+/// ([`discard_panic_payload`]).
+pub fn caught_panic_wire(payload: Box<dyn std::any::Any + Send>) -> Vec<u8> {
+    discard_panic_payload(payload);
+    panic_wire()
 }
 
-/// Common outer panic guard for JNI symbols that return `jbyteArray`.
-///
-/// Runs `body` inside a `catch_unwind`-guarded `with_env` +
-/// `resolve::<ThrowRuntimeExAndDefault>` + `into_raw` shape shared by every
-/// byte-array-returning JNI dispatch symbol.  A panic in `body` degrades to
-/// the standard `byte_array_or_empty(env, &panic_wire())` answer
-/// ([`catch_or_panic_byte_array`] inside the `with_env` — `with_env` would
-/// otherwise catch it itself and `ThrowRuntimeExAndDefault` would turn it
-/// into a thrown `RuntimeException` + `null`); an unwind out of the resolve /
-/// into_raw chain is caught by this function's own `catch_unwind`, which
-/// re-runs the `panic_wire` fallback through a second `with_env`.  Either way
-/// a panic never unwinds across the `extern "system"` boundary into the JVM.
-///
-/// The `body` closure receives the promoted `Env` and returns the
-/// `jni::errors::Result<JObject<'local>>` to hand back to Java; centralising
-/// the resolve + into_raw + panic-fallback shape here keeps the outer-panic
-/// policy in exactly one place (same drift-prevention discipline this file
-/// already applies to `panic_wire`, `BODY_STREAM_ERROR_MSG`, and
-/// `invalid_input_array_err`).
-fn guard_byte_array_symbol<'local, F>(unowned_env: &mut EnvUnowned<'local>, body: F) -> jbyteArray
-where
-    F: FnOnce(&mut jni::Env<'local>) -> jni::errors::Result<JObject<'local>>,
-{
-    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unowned_env
-            .with_env(|env| catch_or_panic_byte_array(env, body))
-            .resolve::<ThrowRuntimeExAndDefault>()
-            .into_raw()
-    }));
-    guarded.unwrap_or_else(|payload| {
-        discard_panic_payload(payload);
-        unowned_env
-            .with_env(|env| -> jni::errors::Result<JObject<'local>> {
-                byte_array_or_empty(env, &panic_wire())
-            })
-            .resolve::<ThrowRuntimeExAndDefault>()
-            .into_raw()
-    })
+/// `bytes` as a `byte[]` for a landing pad, whatever exception is pending
+/// (it is cleared).  Last-resort OOM-of-OOM fallback: an empty `byte[]` signals
+/// that wire framing itself was unavailable; when not even that can be
+/// allocated, `null` with the `OutOfMemoryError` pending.
+pub fn byte_array_or_empty(env: LocalEnv<'_>, bytes: &[u8]) -> jbyteArray {
+    env.clear_exception();
+    local_byte_array(env, bytes)
+        // SAFETY: the current thread's env, clean (scrubbed above, and by the
+        // failed allocation).
+        .or_else(|| unsafe { raw_jni::new_byte_array(env.raw(), 0) })
+        .unwrap_or(ptr::null_mut())
 }
 
-/// Common **inner** panic guard of every byte-array-returning symbol (via
-/// [`guard_byte_array_symbol`]).
+/// Common panic guard of every JNI symbol that returns `jbyteArray`.
 ///
-/// Wraps `body` in `catch_unwind(AssertUnwindSafe(..))` so a panic inside the
-/// setup / read / dispatch stage cannot escape the enclosing `with_env`, and
-/// on panic degrades to the standard `byte_array_or_empty(env, &panic_wire())`
-/// fallback.
+/// `body` returns the array to hand back, or `null` with an exception pending
+/// for Java to see.  A panic in it degrades to the standard
+/// `byte_array_or_empty(env, &panic_wire())` answer, itself guarded, so
+/// nothing ever unwinds across the `extern "system"` boundary into the JVM.
 ///
-/// `body` receives the `Env` as an argument (not a capture) so the borrow
-/// checker sees the inner-guard reborrow of `env` end when `catch_unwind`
-/// consumes the closure; the outer `env` is then reused for the fallback
-/// without a double mutable borrow at the call site.
-fn catch_or_panic_byte_array<'local, F>(
-    env: &mut jni::Env<'local>,
-    body: F,
-) -> jni::errors::Result<JObject<'local>>
-where
-    F: FnOnce(&mut jni::Env<'local>) -> jni::errors::Result<JObject<'local>>,
-{
-    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(env)));
-    panic_result.unwrap_or_else(|_| byte_array_or_empty(env, &panic_wire()))
-}
-
-/// Inner panic guard of the two **non-header** streaming symbols
-/// (`dispatchStreaming`, `dispatchFullStreaming`), which return the response
-/// header only after the body went to the Java `OutputStream`.
-///
-/// `body` is handed the `delivered` flag and passes it to the
+/// The two **non-header** streaming symbols (`dispatchStreaming`,
+/// `dispatchFullStreaming`) return the response header only after the body went
+/// to the Java `OutputStream`: they pass the `delivered` flag to the
 /// [`LocalPush`] sink, which sets it as soon as the Java stream accepts any
 /// segment of a response body chunk.  A panic before that is a clean `500`
 /// panic wire (nothing was written); a panic after it would put a `500`
@@ -502,25 +345,26 @@ where
 /// [`VesperaStreamAbortedException`](support::AbortReason::Panicked)
 /// (`IOException`, `panicked()`) instead — the same "mid-body failure →
 /// `IOException`" contract as a body error or a failed write.  A plain
-/// `Cell`: the sink runs on this thread only.
-fn catch_streaming_byte_array<'local, F>(
-    env: &mut jni::Env<'local>,
-    body: F,
-) -> jni::errors::Result<JObject<'local>>
-where
-    F: FnOnce(&mut jni::Env<'local>, &Cell<bool>) -> jni::errors::Result<JObject<'local>>,
-{
+/// `Cell`: the sink runs on this thread only.  Every other symbol leaves it
+/// alone.
+fn guard_byte_array_symbol<'local>(
+    unowned_env: &EnvUnowned<'local>,
+    body: impl FnOnce(LocalEnv<'local>, &Cell<bool>) -> jbyteArray,
+) -> jbyteArray {
+    let env = LocalEnv::of(unowned_env);
     let delivered = Cell::new(false);
-    let panic_result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(env, &delivered)));
-    match panic_result {
-        Ok(response) => response,
-        Err(_) if delivered.get() => {
-            throw_streaming_abort(env, AbortReason::Panicked);
-            Ok(JObject::null())
-        }
-        Err(_) => byte_array_or_empty(env, &panic_wire()),
+    let mut array = ptr::null_mut();
+    if guard_void_symbol(|| array = body(env, &delivered)) {
+        guard_void_symbol(|| {
+            if delivered.get() {
+                env.clear_exception();
+                throw_streaming_abort(env, AbortReason::Panicked);
+            } else {
+                array = byte_array_or_empty(env, &panic_wire());
+            }
+        });
     }
+    array
 }
 
 /// Whether a dispatch that ended `outcome` must throw
@@ -534,8 +378,8 @@ fn stream_aborts(outcome: vespera_inprocess::StreamOutcome, delivered: bool) -> 
 #[path = "jni_impl_support.rs"]
 pub mod support;
 use support::{
-    AbortReason, FullStreamSetup, StreamSetup, setup_full_stream, setup_stream,
-    throw_streaming_abort, track_pull,
+    AbortReason, FullStreamSetup, PullToken, StreamSetup, setup_full_stream, setup_stream,
+    throw_streaming_abort,
 };
 
 /// `com.devfive.vespera.bridge.VesperaBridge.dispatchBytes0(byte[], int) -> byte[]`
@@ -544,14 +388,10 @@ use support::{
 ///
 /// **Synchronous** binary wire-format JNI entry point.  Blocks the
 /// calling thread until the Rust dispatch completes.  The request-array
-/// read AND the dispatch run inside a single `catch_unwind`, so a panic
-/// anywhere in that work (including an allocation failure in the ingress
-/// read) degrades to a valid wire-format `500` response rather than
-/// surfacing as a thrown Java exception.  The request read, the dispatch and
-/// the final byte-array conversion (`wire_byte_array`) all run inside
-/// `guard_byte_array_symbol`'s `catch_unwind`, itself wrapped in the
-/// `with_env`/`resolve` FFI boundary — so a panic can never unwind across
-/// the `extern "system"` boundary into the JVM.
+/// read, the dispatch and the final byte-array conversion
+/// (`wire_byte_array`) all run inside `guard_byte_array_symbol`, so a panic
+/// anywhere in that work degrades to a valid wire-format `500` response rather
+/// than surfacing as a thrown Java exception or unwinding into the JVM.
 ///
 /// The response body is buffered whole, so an endless `text/event-stream`
 /// is never finished by this call: it is bounded only by the buffered
@@ -560,31 +400,25 @@ use support::{
 /// `dispatchStreamingWithHeader`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchBytes0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     request_bytes: JByteArray<'local>,
     request_len: jint,
 ) -> jbyteArray {
-    guard_byte_array_symbol(&mut unowned_env, |env| {
+    guard_byte_array_symbol(&unowned_env, |env, _| {
         // A thread that never streams again still releases what exited
         // streaming threads left behind (one relaxed load when empty).
         streaming_buffer::drain_graveyard();
-        // Read + dispatch under ONE guard: a panic in the ingress read
-        // (e.g. allocation failure for an unbounded request) now also
-        // degrades to a wire `500` instead of a thrown Java exception.
-        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            // SAFETY: the private Java caller passes the array's own
-            // length (`wireRequest.length`).
-            || match unsafe { read_request_byte_array_sized(env, &request_bytes, request_len) } {
-                Ok(input) => {
-                    block_on_shared_runtime(vespera_inprocess::dispatch_from_bytes_async(input))
-                        .unwrap_or_else(runtime_unavailable_wire)
-                }
-                Err(err_wire) => err_wire,
-            },
-        ))
-        .unwrap_or_else(|_| panic_wire());
-
+        // SAFETY: the private Java caller passes the array's own
+        // length (`wireRequest.length`).
+        let input = unsafe { read_request_byte_array_sized(env, &request_bytes, request_len) };
+        let response = match input {
+            Ok(input) => {
+                block_on_shared_runtime(vespera_inprocess::dispatch_from_bytes_async(input))
+                    .unwrap_or_else(runtime_unavailable_wire)
+            }
+            Err(err_wire) => err_wire,
+        };
         wire_byte_array(env, &response)
     })
 }
@@ -633,69 +467,61 @@ use async_dispatch::AsyncCompletion;
 /// already written are truncated and the caller must abort its transport.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStreaming<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     request_bytes: JByteArray<'local>,
     output_stream: JObject<'local>,
 ) -> jbyteArray {
-    guard_byte_array_symbol(&mut unowned_env, |env| {
-        let response = catch_streaming_byte_array(
+    guard_byte_array_symbol(&unowned_env, |env, delivered| {
+        if output_stream.is_null() {
+            return wire_byte_array(
+                env,
+                &vespera_inprocess::error_wire(400, "outputStream must not be null"),
+            );
+        }
+        let input = match read_request_byte_array(env, &request_bytes) {
+            Ok(buf) => buf,
+            Err(err) => return wire_byte_array(env, &err),
+        };
+
+        // Check out the per-thread push chunk buffer (no global ref:
+        // the sink runs on this thread with the local `output_stream`
+        // ref, see `LocalPush`).  On ANY setup failure (rare,
+        // OOM-driven) return a `500` wire response so the Java decoder
+        // is never handed `null` ("every failure is a valid wire
+        // response").
+        let Ok(StreamSetup { push, methods }) = setup_stream(env, &output_stream) else {
+            return streaming_setup_failed_array(env);
+        };
+
+        let mut sink = LocalPush::new(
             env,
-            |env, delivered| -> jni::errors::Result<JObject<'local>> {
-                if output_stream.is_null() {
-                    return wire_byte_array(
-                        env,
-                        &vespera_inprocess::error_wire(400, "outputStream must not be null"),
-                    );
-                }
-                let input = match read_request_byte_array(env, &request_bytes) {
-                    Ok(buf) => buf,
-                    Err(err) => return wire_byte_array(env, &err),
-                };
-
-                // Check out the per-thread push chunk buffer (no global ref:
-                // the sink runs on this thread with the local `output_stream`
-                // ref, see `LocalPush`).  On ANY setup failure (rare,
-                // OOM-driven) return a `500` wire response so the Java decoder
-                // is never handed `null` ("every failure is a valid wire
-                // response").
-                let Ok(StreamSetup { push, methods }) = setup_stream(env, &output_stream) else {
-                    return streaming_setup_failed_array(env);
-                };
-
-                let mut sink = LocalPush::new(
-                    LocalEnv::of(env),
-                    &output_stream,
-                    push.array,
-                    push.len,
-                    methods,
-                    Some(delivered),
-                );
-                // This variant emits no flush hints: every call carries body
-                // bytes.
-                let mut on_chunk = |chunk: &[u8]| sink.push(chunk);
-                let dispatched = block_on_shared_runtime(
-                    vespera_inprocess::dispatch_streaming_with_outcome_async(
-                        input,
-                        &mut on_chunk as DynChunk<'_>,
-                    ),
-                );
-                release_push_lease(push.lease, sink.finish(env));
-                match dispatched {
-                    None => wire_byte_array(env, &runtime_unavailable_wire()),
-                    // The header is the `5xx` error wire when the stream was
-                    // truncated, so a truncation before any byte reached Java
-                    // returns it like every other pre-stream failure.
-                    Some((_, outcome)) if stream_aborts(outcome, delivered.get()) => {
-                        throw_streaming_abort(env, AbortReason::BodyAborted);
-                        Ok(JObject::null())
-                    }
-                    Some((header_bytes, _)) => tail_wire_array(env, &header_bytes, delivered.get()),
-                }
-            },
-        )?;
-
-        Ok(response)
+            &output_stream,
+            push.array,
+            push.len,
+            methods,
+            Some(delivered),
+        );
+        // This variant emits no flush hints: every call carries body
+        // bytes.
+        let mut on_chunk = |chunk: &[u8]| sink.push(chunk);
+        let dispatched =
+            block_on_shared_runtime(vespera_inprocess::dispatch_streaming_with_outcome_async(
+                input,
+                &mut on_chunk as DynChunk<'_>,
+            ));
+        release_push_lease(push.lease, sink.finish());
+        match dispatched {
+            None => wire_byte_array(env, &runtime_unavailable_wire()),
+            // The header is the `5xx` error wire when the stream was
+            // truncated, so a truncation before any byte reached Java
+            // returns it like every other pre-stream failure.
+            Some((_, outcome)) if stream_aborts(outcome, delivered.get()) => {
+                throw_streaming_abort(env, AbortReason::BodyAborted);
+                ptr::null_mut()
+            }
+            Some((header_bytes, _)) => tail_wire_array(env, &header_bytes, delivered.get()),
+        }
     })
 }
 
@@ -734,129 +560,118 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFullStreaming<
     'local,
 >(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     header_bytes: JByteArray<'local>,
     input_stream: JObject<'local>,
     output_stream: JObject<'local>,
 ) -> jbyteArray {
-    guard_byte_array_symbol(&mut unowned_env, |env| {
-        let response = catch_streaming_byte_array(
+    guard_byte_array_symbol(&unowned_env, |env, delivered| {
+        if input_stream.is_null() || output_stream.is_null() {
+            return wire_byte_array(
+                env,
+                &vespera_inprocess::error_wire(
+                    400,
+                    "inputStream and outputStream must not be null",
+                ),
+            );
+        }
+        // Read the header byte[] through the shared ingress contract
+        // (length cap honoured) rather than a raw `convert_byte_array`, so an
+        // oversized header byte[] is rejected before a full Rust-side copy —
+        // parity with the buffered dispatch symbols.
+        let header_input = match read_request_byte_array(env, &header_bytes) {
+            Ok(buf) => buf,
+            Err(err) => return wire_byte_array(env, &err),
+        };
+
+        // Promote the input ref (the only one the off-thread pull
+        // needs) and check out both per-thread chunk
+        // buffers (the pull one sized from the request's
+        // `Content-Length`).  On ANY setup failure (rare, OOM-driven)
+        // return a `500` wire response so the decoder is never handed
+        // `null`.  A half-acquired buffer pair cannot leak a lease (see
+        // `setup_full_stream` / `checkout_pull_push_buffers`).
+        let pull_wanted = pull_buffer_len(&header_input, streaming_chunk_size());
+        let Ok(FullStreamSetup {
+            input_global,
+            buffers,
+            methods,
+        }) = setup_full_stream(env, &input_stream, &output_stream, pull_wanted)
+        else {
+            return streaming_setup_failed_array(env);
+        };
+        let PullPushBuffers {
+            pull,
+            pull_wanted,
+            push,
+        } = buffers;
+
+        // Pull request body chunks from Java InputStream on a tokio
+        // blocking thread.  The liveness token tells whether the
+        // producer was DETACHED (bounded join) while still parked in
+        // `InputStream.read`, in which case the pull array stays in
+        // flight and its lease must not be reused.
+        let pull_token = PullToken::new(&pull.array);
+        let pull_fn = make_pull_closure(input_global, pull.array, pull.len, methods);
+        let mut sink = LocalPush::new(
             env,
-            |env, delivered| -> jni::errors::Result<JObject<'local>> {
-                if input_stream.is_null() || output_stream.is_null() {
-                    return wire_byte_array(
-                        env,
-                        &vespera_inprocess::error_wire(
-                            400,
-                            "inputStream and outputStream must not be null",
-                        ),
-                    );
-                }
-                // Read the header byte[] through the shared ingress contract
-                // (length cap honoured + pending-exception scrub on failure)
-                // rather than a raw `convert_byte_array`, so an oversized header
-                // byte[] is rejected before a full Rust-side copy — parity with
-                // the buffered dispatch symbols.
-                let header_input = match read_request_byte_array(env, &header_bytes) {
-                    Ok(buf) => buf,
-                    Err(err) => return wire_byte_array(env, &err),
-                };
-
-                // Promote the input ref (the only one the off-thread pull
-                // needs), grab the VM, and check out both per-thread chunk
-                // buffers (the pull one sized from the request's
-                // `Content-Length`).  On ANY setup failure (rare, OOM-driven)
-                // return a `500` wire response so the decoder is never handed
-                // `null`.  A half-acquired buffer pair cannot leak a lease (see
-                // `setup_full_stream` / `checkout_pull_push_buffers`).
-                let pull_wanted = pull_buffer_len(&header_input, streaming_chunk_size());
-                let Ok(FullStreamSetup {
-                    input_global,
-                    jvm,
-                    buffers,
-                    methods,
-                }) = setup_full_stream(env, &input_stream, &output_stream, pull_wanted)
-                else {
-                    return streaming_setup_failed_array(env);
-                };
-                let PullPushBuffers {
-                    pull,
-                    pull_wanted,
-                    push,
-                } = buffers;
-
-                // Pull request body chunks from Java InputStream on a tokio
-                // blocking thread.  The liveness token tells whether the
-                // producer was DETACHED (bounded join) while still parked in
-                // `InputStream.read`, in which case the pull array stays in
-                // flight and its lease must not be reused.
-                let (pull_fn, pull_token) = track_pull(make_pull_closure(
-                    jvm,
-                    Arc::new(input_global),
-                    pull.array,
-                    pull.len,
-                    methods,
-                ));
-                let local_env = LocalEnv::of(env);
-                let mut sink = LocalPush::new(
-                    local_env,
-                    &output_stream,
-                    push.array,
-                    push.len,
-                    methods,
-                    Some(delivered),
-                );
-                let input_stream_raw = input_stream.as_raw();
-                let mut captured_header: Vec<u8> = Vec::new();
-                // Push response body chunks to Java OutputStream on the thread
-                // driving the dispatch.  The header-first dispatcher also
-                // sends EMPTY flush hints; this variant returns its header
-                // only afterwards, so a hint is dropped: flushing the caller's
-                // stream (a servlet response) would commit it before the
-                // status is applied, and a hint is no body byte — a failure
-                // after it is still a clean error response.
-                let mut on_chunk = |chunk: &[u8]| {
-                    if chunk.is_empty() {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                    sink.push(chunk)
-                };
-                let mut on_header = |h: &[u8]| captured_header.extend_from_slice(h);
-                let outcome = block_on_shared_runtime(
-                    vespera_inprocess::dispatch_bidirectional_streaming_with_header_closing(
-                        header_input,
-                        pull_fn,
-                        &mut on_chunk as DynChunk<'_>,
-                        &mut on_header as DynHeader<'_>,
-                        // Close the InputStream once the response is fully
-                        // streamed, so a producer parked in a blocking read is
-                        // unblocked and the dispatch cannot hang on a stuck
-                        // upload that never reaches EOF.  A non-`Send`
-                        // `FnOnce` run by the root future on this thread: it
-                        // uses this native frame's local `input_stream` ref.
-                        close_on_finish(local_env, input_stream_raw, methods),
-                    ),
-                );
-                release_pull_lease(pull.lease, pull_wanted, pull_token.producer_dropped());
-                release_push_lease(push.lease, sink.finish(env));
-                match outcome {
-                    None => wire_byte_array(env, &runtime_unavailable_wire()),
-                    Some(vespera_inprocess::StreamOutcome::Complete) => {
-                        tail_wire_array(env, &captured_header, delivered.get())
-                    }
-                    // Failed before any response byte reached Java: a clean
-                    // error response is still possible.
-                    Some(failed) if !delivered.get() => wire_byte_array(env, &failed.error_wire()),
-                    Some(_) => {
-                        throw_streaming_abort(env, AbortReason::BodyAborted);
-                        Ok(JObject::null())
-                    }
-                }
-            },
-        )?;
-
-        Ok(response)
+            &output_stream,
+            push.array,
+            push.len,
+            methods,
+            Some(delivered),
+        );
+        let input_stream_raw = input_stream.as_raw();
+        // The `byte[]` to return, or the header it could not be
+        // allocated for.
+        let mut header = Err(Vec::new());
+        // Push response body chunks to Java OutputStream on the thread
+        // driving the dispatch.  The header-first dispatcher also
+        // sends EMPTY flush hints; this variant returns its header
+        // only afterwards, so a hint is dropped: flushing the caller's
+        // stream (a servlet response) would commit it before the
+        // status is applied, and a hint is no body byte — a failure
+        // after it is still a clean error response.
+        let mut on_chunk = |chunk: &[u8]| {
+            if chunk.is_empty() {
+                return std::ops::ControlFlow::Continue(());
+            }
+            sink.push(chunk)
+        };
+        let mut on_header = |h: &[u8]| {
+            header = local_byte_array(env, h).ok_or_else(|| h.to_vec());
+        };
+        let outcome = block_on_shared_runtime(
+            vespera_inprocess::dispatch_bidirectional_streaming_with_header_closing(
+                header_input,
+                pull_fn,
+                &mut on_chunk as DynChunk<'_>,
+                &mut on_header as DynHeader<'_>,
+                // Close the InputStream once the response is fully
+                // streamed, so a producer parked in a blocking read is
+                // unblocked and the dispatch cannot hang on a stuck
+                // upload that never reaches EOF.  A non-`Send`
+                // `FnOnce` run by the root future on this thread: it
+                // uses this native frame's local `input_stream` ref.
+                close_on_finish(env, input_stream_raw, methods),
+            ),
+        );
+        release_pull_lease(pull.lease, pull_wanted, pull_token.producer_dropped());
+        release_push_lease(push.lease, sink.finish());
+        match outcome {
+            None => wire_byte_array(env, &runtime_unavailable_wire()),
+            Some(vespera_inprocess::StreamOutcome::Complete) => {
+                header.unwrap_or_else(|header| tail_wire_array(env, &header, delivered.get()))
+            }
+            // Failed before any response byte reached Java: a clean
+            // error response is still possible.
+            Some(failed) if !delivered.get() => wire_byte_array(env, &failed.error_wire()),
+            Some(_) => {
+                throw_streaming_abort(env, AbortReason::BodyAborted);
+                ptr::null_mut()
+            }
+        }
     })
 }
 
@@ -875,3 +690,7 @@ mod shared_runtime_tests;
 #[cfg(test)]
 #[path = "jni_impl_shutdown_tests.rs"]
 mod shutdown_tests;
+
+#[cfg(test)]
+#[path = "jni_impl_protocol_tests.rs"]
+mod protocol_tests;
