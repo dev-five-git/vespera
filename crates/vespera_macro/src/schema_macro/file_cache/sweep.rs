@@ -55,13 +55,10 @@ pub fn sweep_if_due(epoch: u64, stable: bool) {
         cache
             .fk_column_lookup
             .retain(|_, by_rel| !by_rel.is_empty());
-        // A content / definition set is kept while its file's fingerprint is.
+        // A content is kept while its file's fingerprint is.
         let fingerprints = &cache.mtime_epoch_cache;
         cache
             .file_contents
-            .retain(|path, _| fingerprints.contains_key(path));
-        cache
-            .struct_definitions
             .retain(|path, _| fingerprints.contains_key(path));
     });
     derived::sweep(oldest);

@@ -239,23 +239,19 @@ thread_local! {
 /// This thread's canonical forms of the current epoch, for a parallel worker
 /// ([`install_canonical`]): it validates the values its caller shares against
 /// them instead of asking the file system again for each.
-pub fn canonical_snapshot() -> Vec<(PathBuf, Option<PathBuf>)> {
+pub fn canonical_snapshot() -> HashMap<PathBuf, Option<PathBuf>> {
     let (epoch, stable) = super::epoch_and_stability();
     CANONICAL.with(|memo| {
         let memo = memo.borrow();
-        let current = (memo.0 == epoch || stable).then_some(&memo.1);
-        current
-            .into_iter()
-            .flatten()
-            .map(|(path, canonical)| (path.clone(), canonical.clone()))
-            .collect()
+        let current = (memo.0 == epoch || stable).then(|| memo.1.clone());
+        current.unwrap_or_default()
     })
 }
 
 /// Seed this (worker) thread's memo with its caller's [`canonical_snapshot`],
 /// in the epoch `epoch` it runs in.
-pub fn install_canonical(epoch: u64, entries: &[(PathBuf, Option<PathBuf>)]) {
-    CANONICAL.with(|memo| *memo.borrow_mut() = (epoch, entries.iter().cloned().collect()));
+pub fn install_canonical(epoch: u64, entries: &HashMap<PathBuf, Option<PathBuf>>) {
+    CANONICAL.with(|memo| *memo.borrow_mut() = (epoch, entries.clone()));
 }
 
 /// [`canonicalize_cached`] without the recording.
@@ -604,7 +600,7 @@ mod tests {
         assert!(plain.contains(&tracked::PlainDep::Canonical(gone.clone(), None)));
 
         let (epoch, snapshot) = (super::super::current_epoch(), canonical_snapshot());
-        assert!(snapshot.contains(&(gone.clone(), None)));
+        assert_eq!(snapshot.get(&gone), Some(&None));
         std::fs::write(&gone, "").unwrap();
         std::thread::scope(|scope| {
             scope

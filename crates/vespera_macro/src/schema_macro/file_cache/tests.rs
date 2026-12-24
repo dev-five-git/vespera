@@ -197,7 +197,6 @@ fn epoch_profile_prints_at_every_bump() {
     let report = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert!(report.contains("\n  retained: "), "{report}");
     assert!(report.contains("\n  retained derived: "), "{report}");
-    assert!(report.contains("\n  retained struct indexes: "), "{report}");
     assert!(
         report.contains("\n[vespera-profile] Process-wide counters"),
         "{report}"
@@ -484,7 +483,7 @@ fn manifest_dir_revalidates_across_epochs() {
 }
 
 #[test]
-fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
+fn raw_cache_helpers_reuse_directory_and_content_entries() {
     let temp_dir = TempDir::new().unwrap();
     let src_dir = temp_dir.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
@@ -501,15 +500,10 @@ fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
         let second_files = ensure_file_list(&mut cache, &src_dir);
         assert!(Arc::ptr_eq(&first_files, &second_files));
 
-        assert_eq!(
-            ensure_struct_definitions(&mut cache, &file),
-            Some(StructDefs::Cached)
-        );
         let first_content = get_file_content_inner(&mut cache, &file).expect("content exists");
         let second_content =
             get_file_content_inner(&mut cache, &file).expect("cached content exists");
         assert!(Arc::ptr_eq(&first_content, &second_content));
-        assert_eq!(cache.struct_definitions[&file].1.len(), 1);
         assert_eq!(
             cache.file_contents[&file].content.as_str(),
             "pub struct Model { pub id: i32 }"
@@ -517,10 +511,10 @@ fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
     });
 }
 
-/// A file without a fingerprint (metadata unavailable) still answers from
-/// its freshly parsed definitions, and a stale cache entry is evicted.
+/// A file without a fingerprint (metadata unavailable) still answers, from the
+/// text it has now.
 #[test]
-fn struct_definitions_without_fingerprint_are_returned_uncached() {
+fn a_struct_of_a_file_without_a_fingerprint_is_found() {
     let temp_dir = TempDir::new().unwrap();
     let file = temp_dir.path().join("model.rs");
     std::fs::write(&file, "pub struct Model { pub id: i32 }").unwrap();
@@ -529,29 +523,13 @@ fn struct_definitions_without_fingerprint_are_returned_uncached() {
         let mut cache = cell.borrow_mut();
         cache.epoch = cache.epoch.wrapping_add(1);
         let epoch = cache.epoch;
-        // A stale entry from an earlier read, then "no fingerprint" this epoch.
-        cache.struct_definitions.insert(
-            file.clone(),
-            (
-                FileFingerprint::stale_for_test(1),
-                HashMap::from([("Stale".to_string(), "struct Stale;".to_string())]),
-            ),
-        );
-        cache.mtime_epoch_cache.insert(file.clone(), (epoch, None));
-        let Some(StructDefs::Uncached(defs)) = ensure_struct_definitions(&mut cache, &file) else {
-            panic!("expected uncached definitions");
-        };
-        assert!(defs["Model"].contains("pub id"));
-        assert!(!cache.struct_definitions.contains_key(&file));
-        assert_eq!(
-            ensure_struct_definitions(&mut cache, &temp_dir.path().join("missing.rs")),
-            None
-        );
         cache.mtime_epoch_cache.insert(file.clone(), (epoch, None));
     });
-    // The public lookup reads the uncached definitions too.
     assert!(get_struct_definition(&file, "Model").is_some_and(|def| def.contains("pub id")));
     assert_eq!(get_struct_definition(&file, "Other"), None);
+    std::fs::write(&file, "pub struct Other { pub name: String }").unwrap();
+    assert!(get_struct_definition(&file, "Other").is_some_and(|def| def.contains("pub name")));
+    assert_eq!(get_struct_definition(&file, "Model"), None);
 }
 
 /// Inside the compiler (`--crate-name` on the command line, not
@@ -587,8 +565,11 @@ fn test_stable_sources_skip_revalidation(#[case] args: &str, #[case] stats: usiz
     bump_epoch();
 }
 
+/// A lookup of a struct by its file parses that struct: the file's one
+/// line-accurate parse says where it is, and it is read once.
 #[test]
-fn readable_file_populates_content_and_all_struct_definition_caches() {
+fn a_struct_is_read_out_of_its_file_once() {
+    let counts = crate::schema_macro::module_scope::definition_counts;
     let temp = tempfile::TempDir::new().unwrap();
     let path = temp.path().join("models.rs");
     std::fs::write(
@@ -597,17 +578,24 @@ fn readable_file_populates_content_and_all_struct_definition_caches() {
     )
     .unwrap();
     bump_epoch();
+    let (before, parses) = (counts(), ast_parse_count());
 
-    let alpha = get_struct_definition(std::hint::black_box(&path), "Alpha")
-        .expect("Alpha must be extracted from the readable file");
-    let beta = get_struct_definition(&path, "Beta")
-        .expect("Beta must be extracted by the same full-file parse");
+    let alpha = get_struct_definition(&path, "Alpha").unwrap();
+    let beta = get_struct_definition(&path, "Beta").unwrap();
+    assert_eq!(get_struct_definition(&path, "Gamma"), None);
 
-    assert!(alpha.contains("id : i32"));
-    assert!(beta.contains("name : String"));
-    FILE_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        assert_eq!(cache.struct_definitions[&path].1.len(), 2);
-        assert!(cache.file_contents[&path].content.contains("struct Alpha"));
-    });
+    assert!(alpha.contains("id : i32") && !alpha.contains("Beta"));
+    assert!(beta.contains("name : String") && !beta.contains("Alpha"));
+    let read = counts();
+    assert_eq!((read.read - before.read, read.hits - before.hits), (2, 0));
+    assert_eq!(read.bytes - before.bytes, alpha.len() + beta.len());
+    for _ in 0..2 {
+        bump_epoch();
+        assert_eq!(get_struct_definition(&path, "Alpha").as_ref(), Some(&alpha));
+    }
+    assert_eq!(
+        (counts().read - before.read, counts().hits - before.hits),
+        (2, 2)
+    );
+    assert_eq!(ast_parse_count(), parses, "the file is not parsed for it");
 }

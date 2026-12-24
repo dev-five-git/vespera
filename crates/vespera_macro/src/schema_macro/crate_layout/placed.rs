@@ -4,7 +4,7 @@
 //! ([`path_key`](super::path_key)), then walks the module tree
 //! ([`declared_module_of`](super::super::module_scope::declared_module_of)). The
 //! document of a 500-route crate asked 5169 times for the modules of its ten
-//! route files, one tenth of the time the expansion took.
+//! route files: 3 % of everything rustc did up to the end of the expansion.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

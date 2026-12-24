@@ -1,7 +1,7 @@
 //! [`CrateLayout`] as a shared handle.
 //!
 //! The layout is part of the key of every path-keyed memo of the crate
-//! (module scopes, struct indexes, rule marks, declared modules, call-site
+//! (module scopes, places of modules, rule marks, declared modules, call-site
 //! modules), and one `schema_type!` call builds a few dozen of those keys.
 //! As a plain struct each key cloned and hashed its paths (a directory and
 //! the root candidates). Cycle 2 round 12: 900 plain DTOs imported by name,

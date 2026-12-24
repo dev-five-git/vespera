@@ -64,13 +64,9 @@ impl<K: Hash + Eq, T: Clone> PerLayout<K, T> {
     }
 
     /// How many entries are held, over every layout.
-    pub fn count(&self) -> usize {
+    #[cfg(test)]
+    fn count(&self) -> usize {
         self.memos.iter().map(|(_, memo)| memo.count()).sum()
-    }
-
-    /// The values held, as computed (unvalidated).
-    pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.memos.iter().flat_map(|(_, memo)| memo.values())
     }
 
     /// The inputs the entry of `key` in `layout` was computed from.
@@ -104,7 +100,7 @@ mod tests {
         assert_eq!(memo.get(None, &key[..]), Some(2));
         assert_eq!(memo.get(Some(&tests), &key[..]), None);
         assert_eq!(memo.get(Some(&src), &key[..1]), None);
-        assert_eq!((memo.count(), memo.values().sum::<u8>()), (2, 3));
+        assert_eq!(memo.count(), 2);
         let inputs = |layout| memo.inputs_of(layout, &key.to_vec());
         assert_eq!(inputs(Some(&src)), Some(Vec::new()));
         assert_eq!(inputs(Some(&tests)), None);

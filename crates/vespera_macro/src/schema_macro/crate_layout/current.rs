@@ -142,7 +142,7 @@ mod tests {
 
     /// Whether `a` and `b` are one handle.
     fn same(a: &CrateLayout, b: &CrateLayout) -> bool {
-        std::ptr::eq::<super::super::handle::Parts>(&**a, &**b)
+        std::ptr::eq(&raw const **a, &raw const **b)
     }
 
     /// The layout memo lives for one invocation, or for the whole process

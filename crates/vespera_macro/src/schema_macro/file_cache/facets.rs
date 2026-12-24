@@ -3,8 +3,9 @@
 //!
 //! Several readers need what only a parse with proc-macro2's fallback forced
 //! reports (inside the compiler every token of re-parsed text carries the call
-//! site's span): the inline `mod` chains and `mod` index of a file
-//! (`module_scope`), its functions for `#[cron]` / `#[route]` placement
+//! site's span): the inline `mod` chains of a file and the index of its modules
+//! (`module_scope`: what the module tree, the scopes and the struct lookups
+//! read), its functions for `#[cron]` / `#[route]` placement
 //! (`cron_impl`), its test-gated items (`collector::test_scope`) and the
 //! handler names several of its modules declare (`route_impl`). A request for
 //! any of them builds every facet from one parse and keeps them together: the
@@ -55,11 +56,11 @@ pub struct Facets {
 }
 
 impl Facets {
-    fn of(file: &syn::File) -> Self {
+    fn of(file: &syn::File, content: &str) -> Self {
         #[cfg(test)]
         PARSES.with(|parses| parses.set(parses.get() + 1));
         Self {
-            lines: Arc::new(FileLines::of(file)),
+            lines: Arc::new(FileLines::of(file, content)),
             fns: Arc::new(FnIndex::of(file)),
             gated: Arc::new(GatedItems::of(file)),
             handlers: Arc::new(AmbiguousHandlers::of(file)),
@@ -118,7 +119,7 @@ pub fn facet<T: Facet>(path: &Path) -> Option<Arc<T>> {
         let version = versions().version(super::absolute(path), content, feature_set());
         // No lock is held while the file is parsed: a thread that needs this
         // version waits for it, one that needs another file does not.
-        Parsed(version.facets().clone())
+        Parsed(version.facets().cloned())
     })?;
     parsed.0.as_ref().map(|facets| Arc::clone(T::of(facets)))
 }
@@ -144,9 +145,11 @@ impl Version {
     }
 
     /// The facets, parsed by the first thread that asks.
-    fn facets(&self) -> &Option<Facets> {
-        self.facets
-            .get_or_init(|| super::with_fallback_parse(&self.content, Facets::of))
+    fn facets(&self) -> Option<&Facets> {
+        let parsed = self.facets.get_or_init(|| {
+            super::with_fallback_parse(&self.content, |file| Facets::of(file, &self.content))
+        });
+        parsed.as_ref()
     }
 }
 

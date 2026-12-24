@@ -17,11 +17,9 @@
 //!   imports.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-use quote::quote;
 
 use super::file_cache;
 
@@ -38,7 +36,10 @@ mod tokens;
 pub use aliases::{AliasTarget, SegmentArgs};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
+use declared::{ModuleIndex, located};
 pub use declared::{declared_module_of, declares_sibling_file};
+#[cfg(test)]
+pub use declared::{module_inputs, module_walks};
 #[cfg(test)]
 pub use file_lines::item_module_chain;
 pub use file_lines::{
@@ -46,44 +47,14 @@ pub use file_lines::{
 };
 use file_lines::{InlineMod, file_lines};
 pub use inline_chain::inline_chain_in;
-use module_items::{extern_crate_import, item_attrs, item_ident};
+use module_items::ModuleNames;
 #[cfg(test)]
-pub use struct_index::{index_builds, struct_in_items};
-pub use struct_index::{module_struct, retained as retained_struct_indexes};
+pub use struct_index::struct_in_items;
+pub use struct_index::{definition_counts, file_struct, module_struct, unique_nested_struct};
 mod visibility;
 pub(in crate::schema_macro) use visibility::{
     Namespace, first_unreadable_segment, path_readable_from, readable_from,
 };
-
-/// Items of one module plus the location state needed to descend further.
-#[derive(Clone)]
-struct Cursor {
-    items: Vec<syn::Item>,
-    /// Directory of the file the items come from.
-    file_dir: PathBuf,
-    /// `lib.rs` / `main.rs` / `mod.rs` / `#[path]`-loaded file.
-    mod_rs: bool,
-    /// File stem of a non-mod-rs file (`b` for `a/b.rs`).
-    stem: String,
-    /// Inline `mod x { .. }` components walked inside the current file.
-    inline: Vec<String>,
-}
-
-fn open_file(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
-    let file = file_cache::get_parsed_file(path)?;
-    let stem = path.file_stem()?.to_string_lossy().into_owned();
-    // A `lib.rs` / `main.rs` below the crate root is an ordinary module
-    // file (rustc reads its children from `<dir>/main/`); the roots are
-    // opened with `force_mod_rs`.
-    let mod_rs = force_mod_rs || stem == "mod";
-    Some(Cursor {
-        items: file.items,
-        file_dir: path.parent()?.to_path_buf(),
-        mod_rs,
-        stem,
-        inline: Vec::new(),
-    })
-}
 
 /// The file a `path = ".."` meta names (`None` for another meta or a value
 /// that is not a string literal).
@@ -134,49 +105,6 @@ fn ident_name(ident: &syn::Ident) -> String {
     crate::parser::strip_raw_prefix_owned(ident.to_string())
 }
 
-/// Step from `cursor` into its child module `segment` (a cfg twin the
-/// compiler drops is skipped: `#[cfg(feature = "pg")] #[path = ..] mod m;`).
-fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
-    let module = cursor.items.iter().find_map(|item| match item {
-        syn::Item::Mod(module)
-            if ident_name(&module.ident) == segment
-                && !super::cfg_eval::compiled_out(&module.attrs) =>
-        {
-            Some(module)
-        }
-        _ => None,
-    })?;
-    let custom_path = path_attr(&module.attrs);
-    if custom_path.is_none() && path_undecided(&module.attrs) {
-        return None;
-    }
-    if let Some((_, items)) = &module.content {
-        let mut inline = cursor.inline.clone();
-        inline.push(custom_path.unwrap_or_else(|| segment.to_string()));
-        return Some(Cursor {
-            items: items.clone(),
-            inline,
-            ..cursor
-        });
-    }
-    let mut base = if cursor.mod_rs {
-        cursor.file_dir.clone()
-    } else {
-        cursor.file_dir.join(&cursor.stem)
-    };
-    base.extend(&cursor.inline);
-    if let Some(custom) = custom_path {
-        let file = if cursor.inline.is_empty() {
-            cursor.file_dir.join(custom)
-        } else {
-            base.join(custom)
-        };
-        return open_file(&file, true);
-    }
-    open_file(&base.join(format!("{segment}.rs")), false)
-        .or_else(|| open_file(&base.join(segment).join("mod.rs"), true))
-}
-
 /// Module segments below the crate root (`crate::a::b` -> `[a, b]`), or
 /// `None` for relative (`self` / `super`) paths and for an external
 /// `::krate::..` path (its leading empty segment, R22-SM3-02: `Path::join`
@@ -218,91 +146,39 @@ pub fn fast_path_is_plain<S: AsRef<str>>(src: &Path, roots: &[PathBuf], segments
 
 /// Whether `file` declares `segment` inline or with `#[path]` (or an undecided
 /// `cfg_attr` path), cfg twins included; `false` for a file that does not
-/// parse. Read off the file's cached `mod` index ([`FileLines::decls`]).
+/// parse. Read off the file's cached index ([`FileLines`]).
 fn redirected(file: &Path, segment: &str) -> bool {
     file_lines(file).is_some_and(|lines| {
-        lines.decls.iter().any(|module| {
+        lines.top.mods.iter().any(|module| {
             module.name == segment
                 && (module.inline.is_some() || module.path.is_some() || module.undecided)
         })
     })
 }
 
-/// The items of the module at `module_path` (`crate::a::b` or `a::b`).
+/// The items of the module at `module_path` (`crate::a::b` or `a::b`): a full
+/// parse of the file it is in, for a caller that reads more of them than the
+/// module's scope ([`module_scope`]) or its structs ([`module_struct`]).
 pub fn module_items(module_path: &[String]) -> Option<Vec<syn::Item>> {
-    let segments = crate_relative(module_path)?;
-    let layout = super::crate_layout::crate_layout()?;
-    let src = &layout.module_dir;
-    // Fast path: the longest prefix that is a module file of its own, then
-    // inline / nested modules below it. Works for trees without a crate root
-    // and costs no root walk for the common `src/a/b.rs` layout. A prefix a
-    // parent declares with `#[path]` / inline is no file of its own.
-    for split in (1..=segments.len()).rev() {
-        if !fast_path_is_plain(src, &layout.roots, &segments[..split]) {
-            continue;
-        }
-        let joined = segments[..split].join("/");
-        let file = open_file(&src.join(format!("{joined}.rs")), false)
-            .or_else(|| open_file(&src.join(&joined).join("mod.rs"), true));
-        if let Some(cursor) = file {
-            if let Some(found) = descend_all(cursor, &segments[split..]) {
-                return Some(found.items);
-            }
-            break;
-        }
-    }
-    layout
-        .roots
-        .iter()
-        .find_map(|root| descend_all(open_file(root, true)?, segments))
-        .map(|cursor| cursor.items)
+    let module = located(module_path)?;
+    let file = file_cache::get_parsed_file(&module.file)?;
+    // The inline modules around it in that file, as the walk that found it went
+    // through them: the first one of each name the build keeps.
+    let inline = &module_path[module_path.len() - module.inline.len()..];
+    inline.iter().try_fold(file.items, |items, name| {
+        let mut modules = items.into_iter().filter_map(|item| match item {
+            syn::Item::Mod(module) if ident_name(&module.ident) == *name => Some(module),
+            _ => None,
+        });
+        let module = modules.find(|module| !super::cfg_eval::compiled_out(&module.attrs))?;
+        module.content.map(|(_, items)| items)
+    })
 }
 
 /// The absolute module (`crate::..`) of `file` in the crate being compiled
 /// (`None` without a crate layout).
 pub fn file_module(file: &Path) -> Option<Vec<String>> {
     Some(super::crate_layout::crate_layout()?.module_path_of(file))
-}
-
-fn descend_all(mut cursor: Cursor, segments: &[String]) -> Option<Cursor> {
-    for segment in segments {
-        cursor = descend(cursor, segment)?;
-    }
-    Some(cursor)
-}
-
-/// The struct `name` defined anywhere in `items` (inline modules included)
-/// when exactly one such struct exists, with the inline module chain.
-/// Structs and inline modules the compiler drops by `#[cfg]` do not count.
-pub fn unique_nested_struct(items: &[syn::Item], name: &str) -> Option<(String, Vec<String>)> {
-    fn walk(
-        items: &[syn::Item],
-        name: &str,
-        chain: &mut Vec<String>,
-        found: &mut Vec<(String, Vec<String>)>,
-    ) {
-        for item in items {
-            match item {
-                syn::Item::Struct(item)
-                    if ident_name(&item.ident) == name
-                        && !super::cfg_eval::compiled_out(&item.attrs) =>
-                {
-                    found.push((quote!(#item).to_string(), chain.clone()));
-                }
-                syn::Item::Mod(module) if !super::cfg_eval::compiled_out(&module.attrs) => {
-                    if let Some((_, inner)) = &module.content {
-                        chain.push(ident_name(&module.ident));
-                        walk(inner, name, chain, found);
-                        chain.pop();
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut found = Vec::new();
-    walk(items, name, &mut Vec::new(), &mut found);
-    if found.len() == 1 { found.pop() } else { None }
 }
 
 /// What a name of a module's value namespace is: an identifier pattern names
@@ -335,9 +211,9 @@ impl ValueKind {
 }
 
 /// The names visible inside one module.
-#[derive(Debug, Default)]
-#[cfg_attr(test, derive(PartialEq))]
 pub struct ModuleScope {
+    /// The module (`crate::..`).
+    path: Vec<String>,
     /// `use` imports: local name -> the normalized path of every import of that
     /// name, in source order. One name may import a struct and a fn (or a
     /// module and a fn), one per namespace (R72-SM4-L1); [`Self::import_in`]
@@ -345,207 +221,42 @@ pub struct ModuleScope {
     /// glob heads read the last import of a name, so a name imported twice
     /// through another import's head keeps the last one (a documented limit).
     pub imports: HashMap<String, Vec<Vec<String>>>,
-    /// Items defined in the module (types, fns, consts, statics, traits, mods).
-    pub locals: HashSet<String>,
-    /// The items a type / module path segment names (every item but the value
-    /// ones below).
-    type_locals: HashSet<String>,
-    /// The items a value path names: `fn` / `const` / `static` (R71-SM3-L1).
-    value_locals: HashSet<String>,
-    /// Normalized bases of `use base::*` imports.
+    /// Normalized bases of `use base::*` imports, in source order.
     pub globs: Vec<Vec<String>>,
-    /// Each glob's readable scope (`visibility.rs`), index-aligned with
-    /// `globs`: a private glob import brings nothing into a module outside
-    /// its scope, so a name re-exported through it is not followed there
-    /// (R87-SM3-B3-L1).
-    glob_read_scopes: Vec<Option<Vec<String>>>,
-    /// Each glob's `#[cfg(..)]` conditions as text, index-aligned with
-    /// `globs`: a glob import written out again elsewhere (`garde_paths`)
-    /// keeps the conditions the compiler reads it under.
-    glob_cfgs: Vec<Vec<String>>,
-    /// Each type / module item's readable scope (`visibility.rs`): `None` for a
-    /// `pub` item. An import keeps its own in `import_read_scopes`.
-    read_scopes: HashMap<String, Option<Vec<String>>>,
-    /// Each import's readable scope, index-aligned with `imports[name]`: a name
-    /// imported in two namespaces (a `pub` fn beside a private struct) reads
-    /// each namespace at its own import's visibility (R98-SM3-L1).
-    import_read_scopes: HashMap<String, Vec<Option<Vec<String>>>>,
-    /// The same for the value namespace (`fn` / `const` / `static`): a name
-    /// there never decides a module or type segment of the same name
-    /// (R69-SM3-L1).
-    value_read_scopes: HashMap<String, Option<Vec<String>>>,
-    /// The module's `type` aliases with a path target (`aliases.rs`).
-    type_aliases: HashMap<String, AliasTarget>,
-    /// The variant names of each enum the module defines (a glob import of
-    /// the enum names them; `garde_paths` reads them from this cached scope).
-    enum_variants: HashMap<String, Vec<String>>,
-    /// What each value-namespace name the module defines is.
-    value_kinds: HashMap<String, ValueKind>,
+    /// What the module's file has of it: its items ([`ModuleNames`]), and what
+    /// each import and glob is read at and under (R87-SM3-B3-L1, R98-SM3-L1).
+    index: Arc<ModuleIndex>,
 }
 
 impl ModuleScope {
-    fn build(items: &[syn::Item], module_path: &[String]) -> Self {
-        let mut scope = Self::default();
-        // Items and imports the compiler drops by `#[cfg]` name nothing.
-        let items: Vec<&syn::Item> = items
-            .iter()
-            .filter(|item| !super::cfg_eval::compiled_out(item_attrs(item)))
-            .collect();
-        scope.type_aliases = aliases::alias_targets(&items);
-        for item in &items {
-            let Some((ident, vis)) = item_ident(item) else {
-                continue;
-            };
-            let name = ident_name(ident);
-            if let Some(kind) = ValueKind::of(item) {
-                scope.value_kinds.insert(name.clone(), kind);
-            }
-            if let syn::Item::Enum(item_enum) = item {
-                let variants = item_enum
-                    .variants
-                    .iter()
-                    .map(|variant| ident_name(&variant.ident))
-                    .collect();
-                scope.enum_variants.insert(name.clone(), variants);
-            }
-            // A `fn` / `const` / `static` lives in the value namespace, apart
-            // from the types and modules a path segment names: its visibility
-            // must not overwrite a same-named `mod` / type entry (R69-SM3-L1).
-            let (read_scopes, names) = if matches!(
-                item,
-                syn::Item::Fn(_) | syn::Item::Const(_) | syn::Item::Static(_)
-            ) {
-                (&mut scope.value_read_scopes, &mut scope.value_locals)
-            } else {
-                (&mut scope.read_scopes, &mut scope.type_locals)
-            };
-            read_scopes.insert(name.clone(), visibility::read_scope(vis, module_path));
-            names.insert(name.clone());
-            scope.locals.insert(name);
+    /// The scope of the module at `module_path`, whose items are in `index`.
+    fn build(index: &Arc<ModuleIndex>, module_path: &[String]) -> Self {
+        let names = &index.names;
+        let mut imports = HashMap::<String, Vec<Vec<String>>>::new();
+        for import in &names.imports {
+            let paths = imports.entry(import.name.clone()).or_default();
+            paths.push(import.path_in(module_path, names));
         }
-        for item in &items {
-            let (added, vis) = match item {
-                syn::Item::Use(item_use) => {
-                    let mut prefix = Vec::new();
-                    if item_use.leading_colon.is_some() {
-                        prefix.push(String::new());
-                    }
-                    // Collect this `use` into an empty map (`collect_use` never
-                    // reads the imports so far), then fold it in: the names it
-                    // newly adds are known without cloning every earlier key.
-                    let earlier = std::mem::take(&mut scope.imports);
-                    let globs_before = scope.globs.len();
-                    scope.collect_use(&item_use.tree, &mut prefix, module_path);
-                    // The globs this `use` added read at its own visibility
-                    // (R87-SM3-B3-L1).
-                    let glob_scope = visibility::read_scope(&item_use.vis, module_path);
-                    let added = scope.globs.len() - globs_before;
-                    scope
-                        .glob_read_scopes
-                        .extend(std::iter::repeat_n(glob_scope, added));
-                    let cfgs: Vec<String> = super::field_attrs::field_cfgs(&item_use.attrs)
-                        .iter()
-                        .map(|cfg| quote!(#cfg).to_string())
-                        .collect();
-                    scope.glob_cfgs.extend(std::iter::repeat_n(cfgs, added));
-                    (
-                        std::mem::replace(&mut scope.imports, earlier),
-                        &item_use.vis,
-                    )
-                }
-                syn::Item::ExternCrate(item_crate) => {
-                    (extern_crate_import(item_crate), &item_crate.vis)
-                }
-                _ => continue,
-            };
-            for (key, paths) in added {
-                // A private import is not nameable from outside its module
-                // either (`crate::models::Status` through `use enums::Status;`).
-                let read_scope = visibility::read_scope(vis, module_path);
-                scope
-                    .import_read_scopes
-                    .entry(key.clone())
-                    .or_default()
-                    .extend(std::iter::repeat_n(read_scope, paths.len()));
-                scope.imports.entry(key).or_default().extend(paths);
-            }
-        }
+        let globs = names.globs.iter();
+        let mut scope = Self {
+            path: module_path.to_vec(),
+            imports,
+            globs: globs.map(|glob| glob.path_in(module_path, names)).collect(),
+            index: Arc::clone(index),
+        };
         scope.reroot_chained_imports();
         scope
     }
 
-    /// Records one import of `name`: a name may be imported more than once, in
-    /// different namespaces (R72-SM4-L1).
-    fn add_import(&mut self, name: String, path: Vec<String>) {
-        self.imports.entry(name).or_default().push(path);
-    }
-
-    fn collect_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, module: &[String]) {
-        match tree {
-            syn::UseTree::Path(path) => {
-                prefix.push(ident_name(&path.ident));
-                self.collect_use(&path.tree, prefix, module);
-                prefix.pop();
-            }
-            syn::UseTree::Name(name) => {
-                let ident = ident_name(&name.ident);
-                if ident == "self" {
-                    if let Some(last) = prefix.last().cloned() {
-                        let path = normalize_use_path(prefix, module, &self.type_locals);
-                        self.add_import(last, path);
-                    }
-                } else {
-                    let path = self.item_path(prefix, ident.clone(), module);
-                    self.add_import(ident, path);
-                }
-            }
-            syn::UseTree::Rename(rename) => {
-                let alias = ident_name(&rename.rename);
-                if alias != "_" {
-                    let ident = ident_name(&rename.ident);
-                    let path = if ident == "self" {
-                        normalize_use_path(prefix, module, &self.type_locals)
-                    } else {
-                        self.item_path(prefix, ident, module)
-                    };
-                    self.add_import(alias, path);
-                }
-            }
-            syn::UseTree::Glob(_) => {
-                self.globs
-                    .push(normalize_use_path(prefix, module, &self.type_locals));
-            }
-            syn::UseTree::Group(group) => {
-                for item in &group.items {
-                    self.collect_use(item, prefix, module);
-                }
-            }
-        }
-    }
-
-    /// The path of the item `name` a `use prefix::name;` of `module` imports.
-    /// Whatever goes on after its first segment, or globs it, names a module or a
-    /// type there: beside `pub async fn uuid()`, `use uuid::Uuid;` is the
-    /// crate's. Only a lone name is imported from every namespace.
-    fn item_path(&self, prefix: &mut Vec<String>, name: String, module: &[String]) -> Vec<String> {
-        let heads = if prefix.is_empty() {
-            &self.locals
-        } else {
-            &self.type_locals
-        };
-        prefix.push(name);
-        let path = normalize_use_path(prefix, module, heads);
-        prefix.pop();
-        path
+    /// The names the module's items define and import, as written.
+    fn names(&self) -> &ModuleNames {
+        &self.index.names
     }
 
     /// Whether this module defines `name` in the namespace `ns` (R71-SM3-L1): a
     /// fn does not stand in for a type of the same name, or the reverse.
     pub(in crate::schema_macro) fn defines(&self, name: &str, ns: Namespace) -> bool {
-        match ns {
-            Namespace::Type => self.type_locals.contains(name),
-            Namespace::Value => self.value_locals.contains(name),
-        }
+        self.names().items(ns).contains_key(name)
     }
 
     /// The crate-wide path of `name`, named in `ns`, when this module (at
@@ -576,7 +287,7 @@ impl ModuleScope {
     /// What the value `name` the module defines is (`None`: it defines no
     /// value of that name).
     pub(in crate::schema_macro) fn value_kind(&self, name: &str) -> Option<ValueKind> {
-        self.value_kinds.get(name).copied()
+        self.names().value_kinds.get(name).copied()
     }
 
     /// The glob imports of this module a name used in `importer` comes
@@ -597,19 +308,22 @@ impl ModuleScope {
     pub(in crate::schema_macro) fn globs_with_cfgs(
         &self,
     ) -> impl Iterator<Item = (&Vec<String>, &[String])> {
-        let cfgs = self.glob_cfgs.iter().map(Vec::as_slice);
-        self.globs.iter().zip(cfgs)
+        let written = self.names().globs.iter();
+        self.globs
+            .iter()
+            .zip(written.map(|glob| glob.cfgs.as_slice()))
     }
 
     /// Whether the module defines an enum `name`.
     pub(in crate::schema_macro) fn is_enum(&self, name: &str) -> bool {
-        self.enum_variants.contains_key(name)
+        self.names().enum_variants.contains_key(name)
     }
 
     /// The variants of the enum `enum_name` the module defines (none when it
     /// defines no such enum).
     pub(in crate::schema_macro) fn variants(&self, enum_name: &str) -> &[String] {
-        self.enum_variants.get(enum_name).map_or(&[], Vec::as_slice)
+        let variants = self.names().enum_variants.get(enum_name);
+        variants.map_or(&[], Vec::as_slice)
     }
 
     /// Whether the module defines the enum `enum_name` with a variant `variant`.
@@ -643,23 +357,6 @@ pub fn relative_base<'a>(path: &'a [String], module: &'a [String]) -> (&'a [Stri
     (&module[..keep.min(module.len())], rest)
 }
 
-/// Re-root a path written inside `module` (absolute `crate::..` segments) so
-/// it resolves from anywhere in the crate. External crate paths stay as
-/// written; a leading `::` is kept as an empty first segment.
-fn normalize_use_path(path: &[String], module: &[String], locals: &HashSet<String>) -> Vec<String> {
-    match path.first().map(String::as_str) {
-        Some("crate" | "") | None => path.to_vec(),
-        Some("self" | "super") => {
-            let (base, rest) = relative_base(path, module);
-            base.iter().chain(rest).cloned().collect()
-        }
-        Some(first) if locals.contains(first) && !module.is_empty() => {
-            module.iter().chain(path).cloned().collect()
-        }
-        Some(_) => path.to_vec(),
-    }
-}
-
 /// Module path (`crate::..`) -> its scope, per crate layout.
 type ScopeCache = file_cache::PerLayout<Vec<String>, Option<Arc<ModuleScope>>>;
 
@@ -679,9 +376,9 @@ type SharedScopeKey = (
 ///
 /// A scope holds only `String`s, so it is kept across macro invocations
 /// while every file its lookup opened — or probed and found missing — is
-/// unchanged (`file_cache::Tracked`, re-checked once per invocation): each
-/// `schema_type!` otherwise re-parsed its source model's file, one more per
-/// relation and one per glob target.
+/// unchanged (`file_cache::Tracked`, re-checked once per invocation). It reads
+/// nothing but the index of the module's file: a glob's target is opened when
+/// a name is resolved through it.
 pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     // Another thread may have built it already (`file_cache::Shared`); the
     // feature set `#[cfg]`s are read with is part of that key.
@@ -700,7 +397,8 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     let shared_key = (layout.cloned(), module_path.to_vec(), features);
     let entry = file_cache::Tracked::compute(|| {
         SHARED.get_or_compute(shared_key, || {
-            module_items(module_path).map(|items| Arc::new(ModuleScope::build(&items, module_path)))
+            let module = located(module_path)?;
+            Some(Arc::new(ModuleScope::build(&module.index, module_path)))
         })
     });
     let scope = entry.peek().clone();
@@ -709,27 +407,6 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
         scopes.insert(layout, module_path.to_vec(), entry);
     });
     scope
-}
-
-/// The scope of the module at `module_path` (`crate::a::b`) built from
-/// `items`, its items, when this thread keeps none for it: [`struct_index`]
-/// parses a module for its struct definitions, and the lookup that asked wants
-/// the module's scope next. `None` when the thread has the scope.
-fn scope_from(module_path: &[String], items: &[syn::Item]) -> Option<Arc<ModuleScope>> {
-    let layout = super::crate_layout::crate_layout();
-    let kept = SCOPES.with(|scopes| scopes.borrow_mut().get(layout.as_ref(), module_path));
-    kept.is_none()
-        .then(|| Arc::new(ModuleScope::build(items, module_path)))
-}
-
-/// Keeps a scope of [`scope_from`], computed from the inputs `deps`.
-fn keep_scope(module_path: &[String], scope: Arc<ModuleScope>, deps: file_cache::Deps) {
-    let layout = super::crate_layout::crate_layout();
-    let entry = file_cache::Tracked::of(Some(scope), deps);
-    SCOPES.with(|scopes| {
-        let mut scopes = scopes.borrow_mut();
-        scopes.insert(layout.as_ref(), module_path.to_vec(), entry);
-    });
 }
 
 /// `module_path` (`crate::a::b` or `a::b`, as [`module_items`] reads both)
@@ -750,7 +427,7 @@ fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [Strin
 /// scope. `None` when the module cannot be found or declares no such alias.
 pub fn type_alias(module: &[String], name: &str) -> Option<AliasTarget> {
     let scope = module_scope(&from_crate_root(module)?)?;
-    scope.type_aliases.get(name).cloned()
+    scope.names().type_aliases.get(name).cloned()
 }
 
 /// What a name written inside a module refers to.
@@ -811,7 +488,7 @@ fn resolve_name_in(segments: &[String], module_path: &[String], ns: Namespace) -
         };
         if let Some(head) = path.first().filter(|head| !is_path_root(head))
             && !scope.imports.contains_key(head)
-            && !scope.type_locals.contains(head)
+            && !scope.defines(head, Namespace::Type)
             && let Some(base) = glob_lookup(&scope, head, module_path, head_ns)
         {
             path = base.into_iter().chain(path.into_iter().skip(1)).collect();
@@ -832,23 +509,19 @@ fn resolve_name_in(segments: &[String], module_path: &[String], ns: Namespace) -
 /// `memo::Status` would be E0603); a local item, or a name the module does
 /// not know, keeps the normalized module path.
 fn relative_path(segments: &[String], module_path: &[String], ns: Namespace) -> Vec<String> {
-    let prefix = segments
-        .iter()
-        .take_while(|s| *s == "self" || *s == "super")
-        .count();
-    let target = normalize_use_path(&segments[..prefix], module_path, &HashSet::new());
-    let Some((name, tail)) = segments[prefix..].split_first() else {
-        return target;
+    let (target, rest) = relative_base(segments, module_path);
+    let Some((name, tail)) = rest.split_first() else {
+        return target.to_vec();
     };
     // Only the last segment is named in `ns`; the ones before it are modules.
     let name_ns = if tail.is_empty() { ns } else { Namespace::Type };
-    module_scope(&target)
+    module_scope(target)
         // A glob import of the target names it too (R30-SM3-L1): `self::X`
         // is the target's own scope, globs included, as `resolve_name` sees it.
         .and_then(|scope| {
             scope
-                .lookup(name, &target, name_ns)
-                .or_else(|| glob_lookup(&scope, name, &target, name_ns))
+                .lookup(name, target, name_ns)
+                .or_else(|| glob_lookup(&scope, name, target, name_ns))
         })
         .unwrap_or_else(|| target.iter().chain([name]).cloned().collect())
         .into_iter()

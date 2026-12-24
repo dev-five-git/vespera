@@ -1,11 +1,10 @@
-//! Cycle 2 round 12: the scope the walk of a struct index gives as a
-//! by-product (`scope_from` / `keep_scope`) is the scope [`module_scope`]
-//! builds: the same names, and the same inputs, so an edit drops both. And an
-//! attribute named like a derive helper on a `mod` is an attribute macro.
+//! A module's scope and its structs are read off one index, found by one walk
+//! of the module tree: both depend on every file that walk read or looked for,
+//! so an edit is seen by both. And an attribute named like a derive helper on a
+//! `mod` is an attribute macro (cycle 2 round 12).
 
 use rstest::rstest;
 
-use super::struct_index::index_inputs;
 use super::tests_round92::segs;
 use super::*;
 use crate::schema_macro::file_cache::{bump_epoch, tracked};
@@ -38,26 +37,15 @@ fn write(dir: &Path, name: &str, text: &str) {
     crate::trust::test_support::backdate(&file);
 }
 
-/// The scope this thread keeps for `module` as stored (not validated), and
-/// the inputs it was computed from.
-fn kept(module: &[String]) -> Option<(Arc<ModuleScope>, Vec<String>)> {
-    let layout = super::super::crate_layout::crate_layout();
-    let layout = layout.as_ref();
-    SCOPES.with(|scopes| {
-        let mut scopes = scopes.borrow_mut();
-        let inputs = scopes.inputs_of(layout, &module.to_vec())?;
-        Some((scopes.get(layout, module)??, inputs))
-    })
+/// What `compute` read: the inputs an enclosing computation has of it.
+fn inputs<T>(compute: impl FnOnce() -> T) -> Vec<String> {
+    tracked(compute).1.describe()
 }
 
-fn forget_scopes() {
-    SCOPES.with(|scopes| *scopes.borrow_mut() = file_cache::PerLayout::new());
-}
-
-/// The six places a module can live in, and the crate root. The scope the
-/// index walk leaves behind equals the one built for the scope alone, field
-/// for field, and both were computed from the same files (read, or looked
-/// for and found missing): the two entries are dropped by the same edits.
+/// The six places a module can live in, and the crate root. Its scope and its
+/// structs have the inputs of the walk to it, each file it read or looked for
+/// and found missing, whichever is asked first, built, served in the same
+/// expansion or confirmed in the next one.
 #[rstest]
 #[case::file(&[("lib.rs", "pub mod models;"), ("models.rs", "CONTENT")], "crate::models")]
 #[case::directory(&[("lib.rs", "pub mod models;"), ("models/mod.rs", "CONTENT")], "crate::models")]
@@ -79,32 +67,40 @@ fn forget_scopes() {
     "crate::models"
 )]
 #[case::the_root(&[("lib.rs", "CONTENT")], "crate")]
-fn the_scope_of_an_index_walk_is_the_scope(#[case] files: &[(&str, &str)], #[case] module: &str) {
+fn the_scope_and_the_structs_have_the_inputs_of_the_walk(
+    #[case] files: &[(&str, &str)],
+    #[case] module: &str,
+    #[values(true, false)] scope_first: bool,
+) {
     let (_dir, _guard) = crate_of(files);
     let module = segs(module);
-    assert!(kept(&module).is_none());
-    // Asked without `crate::`, as a lookup of `models::A` does: the scope and
-    // the index are kept under the absolute path.
-    assert!(module_struct(&module[1..], "A").is_some());
-    let (by_product, walked) = kept(&module).expect("the walk keeps the scope");
-    assert_eq!(index_inputs(&module), Some(walked.clone()));
+    let scope = || inputs(|| assert!(module_scope(&module).is_some()));
+    // Asked without `crate::`, as a lookup of `models::A` does: one module is
+    // one entry.
+    let structs = || inputs(|| assert!(module_struct(&module[1..], "A").is_some()));
+    let walks = module_walks();
+    let first = if scope_first { scope() } else { structs() };
+    let walked = module_inputs(&module).expect("the place is kept");
     assert!(
         walked.iter().any(|input| input.ends_with(".rs true")),
         "{walked:?}"
     );
+    let holds_all = |read: &[String]| walked.iter().all(|input| read.contains(input));
+    assert!(holds_all(&first), "{first:?}");
+    for _ in 0..2 {
+        assert_eq!(scope(), first);
+        assert_eq!(structs(), first);
+        bump_epoch();
+    }
+    assert_eq!(module_walks() - walks, 1);
 
-    forget_scopes();
-    let direct = module_scope(&module).unwrap();
-    assert!(!Arc::ptr_eq(&by_product, &direct), "built again");
-    assert_eq!(*by_product, *direct);
-    let (_, read) = kept(&module).unwrap();
-    assert_eq!(walked, read, "the same inputs");
-    // Not vacuous: the scope holds what the module declares.
-    assert_eq!(direct.imports["Debug"], [segs("std::fmt::Debug")]);
-    assert_eq!(direct.globs.len(), 1);
-    assert!(direct.has_variant("E", "W") && direct.locals.contains("wrapped"));
-    assert_eq!(direct.value_kind("Unit"), Some(ValueKind::UnitStruct));
-    assert!(!direct.locals.contains("Dropped") && direct.type_aliases.contains_key("Alias"));
+    let scope = module_scope(&module).unwrap();
+    assert_eq!(scope.imports["Debug"], [segs("std::fmt::Debug")]);
+    assert_eq!(scope.globs.len(), 1);
+    assert!(scope.has_variant("E", "W") && scope.defines("wrapped", Namespace::Type));
+    assert_eq!(scope.value_kind("Unit"), Some(ValueKind::UnitStruct));
+    assert!(!scope.defines("Dropped", Namespace::Type));
+    assert!(type_alias(&module, "Alias").is_some());
 }
 
 /// The names `crate::models` imports, as this thread's scope has them.
@@ -115,175 +111,53 @@ fn imports() -> Vec<String> {
     names
 }
 
-/// An edit that changes only what the scope holds (an import: the struct is
-/// the same) is seen through the scope the index walk kept, with no lookup
-/// of a struct in between: the scope has the walk's inputs, not an empty
-/// list. Each case is one input of another kind.
+/// Whether the struct `crate::models::A` has the field `field`.
+fn has_field(field: &str) -> bool {
+    let definition = module_struct(&segs("crate::models"), "A").unwrap();
+    definition.contains(&format!("pub {field} : u8"))
+}
+
+/// An edit is seen through the scope and through the structs, whichever is
+/// asked first after it, and not within the expansion that read the files.
+/// Each case is one input of another kind.
 #[rstest]
 // `models.rs` was looked for and found missing.
-#[case::a_file_that_appears(
-    "models/mod.rs",
-    "models.rs",
-    "use std::fmt::Display; pub struct A { pub a: u8 }"
-)]
-#[case::the_declaration(
-    "models.rs",
-    "lib.rs",
-    "pub mod models { use std::fmt::Display; pub struct A { pub a: u8 } }"
-)]
-#[case::a_path_attribute("models.rs", "lib.rs", "#[path = \"models/mod.rs\"] pub mod models;")]
-fn an_edit_drops_the_scope_of_an_index_walk(
+#[case::a_file_that_appears("models/mod.rs", "models.rs", "AFTER")]
+#[case::the_declaration("models.rs", "lib.rs", "pub mod models { AFTER }")]
+#[case::a_path_attribute("models.rs", "lib.rs", "#[path = \"placed.rs\"] pub mod models;")]
+#[case::the_file_itself("models.rs", "models.rs", "AFTER")]
+fn an_edit_is_seen_by_the_scope_and_the_structs(
     #[case] module: &str,
     #[case] edited: &str,
     #[case] text: &str,
+    #[values(true, false)] scope_first: bool,
 ) {
-    let original = "use std::fmt::Debug; pub struct A { pub a: u8 }";
-    let (dir, _guard) = crate_of(&[("lib.rs", "pub mod models;"), (module, original)]);
-    if edited == "lib.rs" {
-        let placed = "use std::fmt::Display; pub struct A { pub a: u8 }";
-        write(dir.path(), "models/mod.rs", placed);
+    const AFTER: &str = "use std::fmt::Display; pub struct A { pub b: u8 }";
+    let before = "use std::fmt::Debug; pub struct A { pub a: u8 }";
+    let files = [
+        ("lib.rs", "pub mod models;"),
+        (module, before),
+        ("placed.rs", AFTER),
+    ];
+    let (dir, _guard) = crate_of(&files);
+    assert!(has_field("a"));
+    assert_eq!(imports(), ["Debug"]);
+    write(dir.path(), edited, &text.replace("AFTER", AFTER));
+    assert!(has_field("a"));
+    assert_eq!(imports(), ["Debug"]);
+    bump_epoch();
+    if scope_first {
+        assert_eq!(imports(), ["Display"]);
     }
-    assert!(module_struct(&segs("crate::models"), "A").is_some());
-    assert_eq!(imports(), ["Debug"]);
-    write(dir.path(), edited, text);
-    // Within the expansion nothing is read again.
-    assert_eq!(imports(), ["Debug"]);
-    bump_epoch();
+    assert!(has_field("b"));
     assert_eq!(imports(), ["Display"]);
 }
 
-/// The same file edited in place (the case above creates files).
+/// A module whose file does not parse has no scope and no structs, and the
+/// absence has the files it was read from: the next expansion finds both once
+/// the file parses.
 #[test]
-fn an_edit_of_the_module_file_drops_both_entries() {
-    let files = [
-        ("lib.rs", "pub mod models;"),
-        (
-            "models.rs",
-            "use std::fmt::Debug; pub struct A { pub a: u8 }",
-        ),
-    ];
-    let (dir, _guard) = crate_of(&files);
-    let module = segs("crate::models");
-    assert!(module_struct(&module, "A").unwrap().contains("pub a : u8"));
-    assert_eq!(imports(), ["Debug"]);
-    write(
-        dir.path(),
-        "models.rs",
-        "use std::fmt::Display; pub struct A { pub b: u8 }",
-    );
-    bump_epoch();
-    // The scope first: nothing else has confirmed the file in this epoch.
-    assert_eq!(imports(), ["Display"]);
-    assert!(module_struct(&module, "A").unwrap().contains("pub b : u8"));
-}
-
-/// The other order: a scope asked for first is the thread's, the index walk
-/// leaves it alone while it is valid, and an edit drops the index and the
-/// scope alike.
-#[test]
-fn a_scope_asked_first_and_the_index_see_the_same_edit() {
-    let files = [
-        ("lib.rs", "pub mod models;"),
-        (
-            "models.rs",
-            "use std::fmt::Debug; pub struct A { pub a: u8 }",
-        ),
-    ];
-    let (dir, _guard) = crate_of(&files);
-    let module = segs("crate::models");
-    let first = module_scope(&module).unwrap();
-    assert!(module_struct(&module, "A").unwrap().contains("pub a : u8"));
-    assert!(Arc::ptr_eq(&first, &kept(&module).unwrap().0), "kept");
-    assert_eq!(index_inputs(&module), Some(kept(&module).unwrap().1));
-
-    write(
-        dir.path(),
-        "models.rs",
-        "use std::fmt::Display; pub struct A { pub b: u8 }",
-    );
-    bump_epoch();
-    assert!(module_struct(&module, "A").unwrap().contains("pub b : u8"));
-    assert_eq!(imports(), ["Display"]);
-}
-
-/// "When the thread keeps none" asks the memo, which confirms an entry of an
-/// earlier expansion against its files: a scope that is there but stale is
-/// built again by the walk, not kept. Read off the stored entry (no
-/// `module_scope` call in between, which would notice by itself).
-#[test]
-fn a_stale_scope_is_built_again_by_the_index_walk() {
-    let files = [
-        ("lib.rs", "pub mod models;"),
-        (
-            "models.rs",
-            "use std::fmt::Debug; pub struct A { pub a: u8 }",
-        ),
-    ];
-    let (dir, _guard) = crate_of(&files);
-    let module = segs("crate::models");
-    let stale = module_scope(&module).unwrap();
-    write(
-        dir.path(),
-        "models.rs",
-        "use std::fmt::Display; pub struct A { pub a: u8 }",
-    );
-    bump_epoch();
-    assert!(module_struct(&module, "A").is_some());
-    let stored = SCOPES.with(|scopes| {
-        let scopes = scopes.borrow();
-        let stored: Vec<_> = scopes.values().flatten().cloned().collect();
-        stored
-    });
-    assert_eq!(stored.len(), 1, "one scope is kept");
-    let stored = &stored[0];
-    assert!(!Arc::ptr_eq(stored, &stale));
-    assert!(stored.imports.contains_key("Display") && !stored.imports.contains_key("Debug"));
-}
-
-/// Inside another tracked computation the walk's inputs reach the frame
-/// around it once (a list without duplicates, the walk's own), whichever of
-/// the two entries is read and whether it is built, served in the same
-/// expansion or confirmed in the next one: what is built on the by-product
-/// scope depends on the module's files like what is built on the index.
-#[test]
-fn both_entries_hand_the_walks_inputs_to_the_computation_around_them() {
-    let files = [
-        ("lib.rs", "pub mod models;"),
-        (
-            "models/mod.rs",
-            "use std::fmt::Debug; pub struct A { pub a: u8 }",
-        ),
-    ];
-    let (_dir, _guard) = crate_of(&files);
-    let module = segs("crate::models");
-    let ((), building) = tracked(|| assert!(module_struct(&module, "A").is_some()));
-    let (_, walked) = kept(&module).unwrap();
-    // `models.rs` (looked for), `models/mod.rs`, and the root that declares it.
-    assert!(walked.len() >= 3, "{walked:?}");
-    assert_eq!(building.describe(), walked);
-
-    let ((), scope_only) = tracked(|| assert!(module_scope(&module).is_some()));
-    assert_eq!(scope_only.describe(), walked);
-    let ((), index_only) = tracked(|| assert!(module_struct(&module, "A").is_some()));
-    assert_eq!(index_only.describe(), walked);
-    let ((), both) = tracked(|| {
-        for _ in 0..3 {
-            assert!(module_struct(&module, "A").is_some());
-            assert!(module_scope(&module).is_some());
-        }
-    });
-    assert_eq!(both.describe(), walked);
-
-    bump_epoch();
-    let ((), confirmed) = tracked(|| assert!(module_scope(&module).is_some()));
-    assert_eq!(confirmed.describe(), walked);
-}
-
-/// A walk that finds no module (here: its file does not parse) keeps no
-/// scope, and the index it keeps is the absence, with the files it read: the
-/// next expansion finds both once the file parses.
-#[test]
-fn a_walk_that_fails_keeps_no_scope() {
+fn a_module_that_does_not_parse_is_found_once_it_does() {
     let files = [
         ("lib.rs", "pub mod models;"),
         ("models.rs", "pub struct A {"),
@@ -291,38 +165,13 @@ fn a_walk_that_fails_keeps_no_scope() {
     let (dir, _guard) = crate_of(&files);
     let module = segs("crate::models");
     assert_eq!(module_struct(&module, "A"), None);
-    assert!(
-        kept(&module).is_none(),
-        "no scope of a module that was not read"
-    );
-    assert!(index_inputs(&module).is_some_and(|inputs| !inputs.is_empty()));
-    assert!(module_scope(&module).is_none());
+    assert!(module_scope(&module).is_none() && module_items(&module).is_none());
+    assert!(module_inputs(&module).is_some_and(|inputs| !inputs.is_empty()));
 
     write(dir.path(), "models.rs", "pub struct A { pub a: u8 }");
     bump_epoch();
-    assert!(module_struct(&module, "A").is_some());
-    assert!(module_scope(&module).is_some_and(|scope| scope.locals.contains("A")));
-}
-
-/// A walk that panics leaves neither entry: both are stored after the walk
-/// returned, and its frame is popped by the unwind (the next computation
-/// records into its own).
-#[test]
-fn a_walk_that_panics_keeps_nothing() {
-    let (_dir, _guard) = crate_of(&[("lib.rs", "pub mod models { pub struct A; }")]);
-    let module = segs("crate::models");
-    let walk = std::panic::catch_unwind(|| {
-        tracked(|| {
-            let items = module_items(&segs("crate::models")).unwrap();
-            let _scope = scope_from(&segs("crate::models"), &items).unwrap();
-            panic!("the walk dies before anything is kept");
-        })
-    });
-    assert!(walk.is_err());
-    assert!(kept(&module).is_none() && index_inputs(&module).is_none());
-    let ((), after) = tracked(|| assert!(module_struct(&module, "A").is_some()));
-    assert_eq!(Some(after.describe()), index_inputs(&module));
-    assert_eq!(kept(&module).unwrap().1, after.describe());
+    assert!(module_struct(&module, "A").is_some() && module_items(&module).is_some());
+    assert!(module_scope(&module).is_some_and(|scope| scope.defines("A", Namespace::Type)));
 }
 
 /// `serde`, `garde`, `schema` and `sea_orm` are helper attributes of a
@@ -358,10 +207,7 @@ fn a_helper_attribute_on_a_module_is_a_macro(#[case] root: &str, #[case] expecte
 }
 
 /// Whether a module stands under an attribute macro is read off the `mod`
-/// index of the files around it: no file is parsed and no scope is built
-/// for the answer (round 11 built the scope of every module on the way, the
-/// crate root's among them, which nothing else asks for: a full parse of the
-/// root file).
+/// index of the files around it: no file is parsed for the answer.
 #[test]
 fn the_modules_around_a_source_are_not_parsed_for_their_attributes() {
     let outer = "#[rewrite] pub mod mid { pub mod models {} } pub mod plain { pub mod models {} } \
@@ -381,5 +227,4 @@ fn the_modules_around_a_source_are_not_parsed_for_their_attributes() {
         "crate::outer::nowhere::models"
     )));
     assert_eq!(file_cache::ast_parse_count(), before);
-    assert!(kept(&segs("crate")).is_none() && kept(&segs("crate::outer")).is_none());
 }

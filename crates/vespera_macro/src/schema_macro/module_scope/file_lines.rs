@@ -1,10 +1,11 @@
 //! Line-accurate plain data of one file (`FileLines`, one of its
 //! `file_cache::facet`s): where each struct / enum and inline `mod` sits, and
-//! the `mod` index the module-tree walks read.
+//! the index of its modules the lookups in the module tree read.
 
 use std::path::Path;
 
-use super::{declared, file_cache, ident_name};
+use super::declared::ModuleIndex;
+use super::{file_cache, ident_name};
 
 /// The inline `mod` chain of the struct / enum `name` in `items`: the one
 /// whose ident starts at `line`, or the only one of that name when
@@ -27,12 +28,8 @@ pub fn item_module_chain(items: &[syn::Item], name: &str, line: usize) -> Vec<St
 /// elsewhere. `None` when `file` cannot be read or parsed.
 pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<Vec<String>> {
     let lines = file_lines(file)?;
-    let found = lines
-        .items
-        .iter()
-        .filter(|(item, ..)| item == name)
-        .map(|(_, at, chain)| (*at, chain.clone()))
-        .collect();
+    let named = lines.named(name).iter();
+    let found = named.map(|(_, at, chain)| (*at, chain.clone())).collect();
     Some(pick_chain(found, line).unwrap_or_else(|| inline_chain_at(file, line)))
 }
 
@@ -42,14 +39,9 @@ pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<
 /// cannot be read or parsed.
 pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<Vec<usize>> {
     let lines = file_lines(file)?;
-    Some(
-        lines
-            .items
-            .iter()
-            .filter(|(item, _, item_chain)| item == name && item_chain == chain)
-            .map(|(_, at, _)| *at)
-            .collect(),
-    )
+    let named = lines.named(name).iter();
+    let in_chain = named.filter(|(.., item_chain)| item_chain == chain);
+    Some(in_chain.map(|(_, at, _)| *at).collect())
 }
 
 /// Line-accurate plain data of one file, read off a parse with
@@ -57,13 +49,16 @@ pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<
 /// re-parsed text carries the call site's span) and kept while the file is
 /// unchanged (one of the file's `file_cache::facet`s).
 pub struct FileLines {
-    /// Every struct / enum (inline modules included, in source order): its
-    /// name, ident line and inline `mod` chain (see [`chain_candidates`]).
+    /// Every struct / enum (inline modules included): its name, ident line and
+    /// inline `mod` chain (see [`chain_candidates`]), by name, those of one
+    /// name in source order. The document asks for one name at a time, once or
+    /// twice for each of the file's items ([`Self::named`]).
     items: Vec<(String, usize, Vec<String>)>,
     /// The inline `mod { .. }` blocks: name, brace line range, children.
     pub(super) mods: Vec<InlineMod>,
-    /// Its `mod` items as the module tree walks read them (`declared.rs`).
-    pub(super) decls: std::sync::Arc<[declared::ModEntry]>,
+    /// The module of the file as the module tree has it, its inline modules
+    /// inside (`declared.rs`).
+    pub(super) top: std::sync::Arc<ModuleIndex>,
     /// The imports it renames (see [`renamed_imports`]).
     renamed: Vec<(String, String)>,
 }
@@ -75,8 +70,18 @@ pub(super) struct InlineMod {
 }
 
 impl FileLines {
-    /// The [`FileLines`] of a file parsed with the fallback forced.
-    pub fn of(parsed: &syn::File) -> Self {
+    /// The structs / enums `name` of the file.
+    fn named(&self, name: &str) -> &[(String, usize, Vec<String>)] {
+        let from = self
+            .items
+            .partition_point(|(item, ..)| item.as_str() < name);
+        let named = &self.items[from..];
+        let count = named.iter().take_while(|(item, ..)| item == name).count();
+        &named[..count]
+    }
+
+    /// The [`FileLines`] of `content` parsed with the fallback forced.
+    pub fn of(parsed: &syn::File, content: &str) -> Self {
         fn mods(items: &[syn::Item]) -> Vec<InlineMod> {
             items
                 .iter()
@@ -96,10 +101,17 @@ impl FileLines {
         }
         let mut renamed = Vec::new();
         collect_renamed(&parsed.items, &mut renamed);
+        let mut items = all_chain_candidates(&parsed.items);
+        items.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        // syn parses what follows the byte order mark and the `#!` line: the
+        // bytes of its spans are counted from there.
+        let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+        let shebang = parsed.shebang.as_ref().map_or(0, String::len);
+        let base = content.len() - text.len() + shebang;
         Self {
-            items: all_chain_candidates(&parsed.items),
+            items,
             mods: mods(&parsed.items),
-            decls: declared::mod_entries(&parsed.items),
+            top: ModuleIndex::of(&parsed.items, base).into(),
             renamed,
         }
     }

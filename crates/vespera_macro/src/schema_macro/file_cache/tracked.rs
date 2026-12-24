@@ -480,11 +480,6 @@ impl<K: std::hash::Hash + Eq, T: Clone> TrackedMemo<K, T> {
         self.entries.get(key).map(|entry| entry.deps.describe())
     }
 
-    /// The values held, as computed (unvalidated): what the memo keeps alive.
-    pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.entries.values().map(Tracked::peek)
-    }
-
     /// Store `entry` for `key`, sweeping stale entries first when due.
     pub fn insert(&mut self, key: K, entry: Tracked<T>) {
         if let Some(oldest) = super::sweep::due(&mut self.swept) {
@@ -512,13 +507,6 @@ impl<T: Clone> Tracked<T> {
     /// Run `compute` tracked.
     pub fn compute(compute: impl FnOnce() -> T) -> Self {
         let (value, deps) = tracked(compute);
-        Self::of(value, deps)
-    }
-
-    /// `value`, computed just now from the inputs `deps`: one [`tracked`]
-    /// computation may give more than one value to keep (a module's struct
-    /// index and its scope come from one parse of its files).
-    pub fn of(value: T, deps: Deps) -> Self {
         Self {
             value,
             deps,

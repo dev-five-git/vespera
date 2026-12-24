@@ -6,7 +6,7 @@ use syn::Type;
 use tempfile::TempDir;
 
 use super::*;
-use crate::schema_macro::file_cache::{bump_epoch, inject_struct_definition_for_test};
+use crate::schema_macro::file_cache::bump_epoch;
 
 #[test]
 fn bare_struct_file_lookup_returns_metadata_and_module_path() {
@@ -252,33 +252,6 @@ fn detailed_lookup_rejects_empty_type_path() {
         find_struct_from_path_detailed(&ty, None),
         Err(LookupError::InvalidTypePath)
     ));
-}
-
-#[test]
-fn bare_lookup_uses_injected_call_site_definition() {
-    // A call-site file that does not itself define the struct: only the
-    // injected cache entry can answer (proc-macro2's fallback has no
-    // `local_file()`, so the real call site is unusable in unit tests).
-    let temp = TempDir::new().unwrap();
-    let file_path = temp.path().join("src").join("models").join("user.rs");
-    std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
-    std::fs::write(&file_path, "pub struct Other;").unwrap();
-    inject_struct_definition_for_test(
-        &file_path,
-        "InjectedCallSiteModel",
-        "pub struct InjectedCallSiteModel { pub id: i32 }",
-    );
-
-    let (metadata, module_path) = find_bare_struct_in_file(
-        &file_path,
-        "InjectedCallSiteModel",
-        &layout_for(temp.path(), None),
-        0,
-    )
-    .expect("injected call-site definition resolves");
-    assert_eq!(metadata.name, "InjectedCallSiteModel");
-    assert!(metadata.definition.contains("pub id"));
-    assert_eq!(module_path, ["crate", "models", "user"]);
 }
 
 /// L17: a `src` component of a path outside the crate's `src` used to root the

@@ -378,9 +378,7 @@ fn find_bare_struct_in_file(
     if let Some(found) = imported_struct(struct_name, &module_path)? {
         return Ok(found);
     }
-    let nested = crate::schema_macro::file_cache::get_parsed_file(file_path).and_then(|file| {
-        crate::schema_macro::module_scope::unique_nested_struct(&file.items, struct_name)
-    });
+    let nested = crate::schema_macro::module_scope::unique_nested_struct(file_path, struct_name);
     let Some((definition, chain)) = nested else {
         return Err(LookupError::BareNotFound {
             struct_name: struct_name.to_string(),

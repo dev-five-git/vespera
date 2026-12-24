@@ -39,16 +39,16 @@ fn every_path(
 
 /// Module `m<index>` of a crate of `count` modules: its globs and structs.
 fn module(globs: impl IntoIterator<Item = String>, structs: &str) -> String {
-    let globs = globs.into_iter();
-    let globs: String = globs.map(|glob| format!("{glob}\n")).collect();
-    format!("{globs}{structs}")
+    let globs: Vec<String> = globs.into_iter().collect();
+    format!("{}\n{structs}", globs.join("\n"))
 }
 
 fn crate_of(modules: &[String]) -> (tempfile::TempDir, impl Drop + use<>) {
     let names: Vec<String> = (0..modules.len()).map(|at| format!("m{at}.rs")).collect();
-    let lib: String = (0..modules.len())
-        .map(|at| format!("pub mod m{at};\n"))
+    let lib: Vec<String> = (0..modules.len())
+        .map(|at| format!("pub mod m{at};"))
         .collect();
+    let lib = lib.join("\n");
     let mut files = vec![("lib.rs", lib.as_str())];
     files.extend(
         names
@@ -83,7 +83,7 @@ fn a_dense_glob_graph_is_searched_once_per_module() {
     // Every module but the first is entered once, and the first once as a
     // glob target of the others.
     assert_eq!(searched.len(), COUNT);
-    let distinct: HashSet<&Vec<String>> = searched.iter().collect();
+    let distinct: std::collections::HashSet<_> = searched.iter().collect();
     assert_eq!(distinct.len(), COUNT);
     assert_eq!(resolve_name(&segs("Missing"), &start), Resolved::Unknown);
 }
@@ -98,7 +98,7 @@ fn a_search_once_per_module_finds_what_every_path_finds() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        state % below
+        usize::try_from(state % below).unwrap()
     };
     let (mut found_some, mut found_none) = (0, 0);
     for _ in 0..200 {
@@ -106,13 +106,13 @@ fn a_search_once_per_module_finds_what_every_path_finds() {
             .map(|at| {
                 let mut globs = Vec::new();
                 for _ in 0..random(4) {
-                    let vis = ["pub ", "", "pub(super) ", "pub(crate) "][random(4) as usize];
+                    let vis = ["pub ", "", "pub(super) ", "pub(crate) "][random(4)];
                     let target = random(5);
                     if target != at {
                         globs.push(format!("{vis}use crate::m{target}::*;"));
                     }
                 }
-                let structs = ["", "", "", "pub struct X;", "struct X;"][random(5) as usize];
+                let structs = ["", "", "", "pub struct X;", "struct X;"][random(5)];
                 module(globs, structs)
             })
             .collect();
