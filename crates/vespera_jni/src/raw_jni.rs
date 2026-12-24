@@ -203,6 +203,32 @@ pub unsafe fn delete_local_ref(env: *mut JNIEnv, obj: jobject) {
     unsafe { (table(env).v1_1.DeleteLocalRef)(env, obj) }
 }
 
+/// `NewGlobalRef`: `None` when the JVM is out of memory, or `obj` is a weak
+/// reference whose object was collected.  It raises no exception either way.
+///
+/// # Safety
+///
+/// Common contract; `obj` is a non-null reference.
+#[inline]
+pub unsafe fn new_global_ref(env: *mut JNIEnv, obj: jobject) -> Option<jobject> {
+    // SAFETY: see the function contract.
+    let global = unsafe { (table(env).v1_1.NewGlobalRef)(env, obj) };
+    (!global.is_null()).then_some(global)
+}
+
+/// `NewLocalRef`: `None` when `obj` is a weak reference whose object was
+/// collected (or the JVM is out of memory).  It raises no exception.
+///
+/// # Safety
+///
+/// Common contract; `obj` is a non-null reference.
+#[inline]
+pub unsafe fn new_local_ref(env: *mut JNIEnv, obj: jobject) -> Option<jobject> {
+    // SAFETY: see the function contract.
+    let local = unsafe { (table(env).v1_2.NewLocalRef)(env, obj) };
+    (!local.is_null()).then_some(local)
+}
+
 /// `DeleteGlobalRef` (cannot throw, exception-safe, creates no local
 /// reference; `NULL` is skipped).
 ///

@@ -121,14 +121,21 @@ fn panic_post_header_action_aborts_once_header_is_committed() {
     );
 }
 
-#[test]
-fn pull_token_reports_whether_the_pull_closure_is_still_alive() {
-    let (mut pull, token) = super::support::track_pull(|| 7u8);
+/// `cached`: the per-thread cache holds the array strongly too (a small one);
+/// it keeps a large one weakly, so the closure's is then the only reference.
+#[rstest::rstest]
+#[case::strongly_cached(true)]
+#[case::weakly_cached(false)]
+fn pull_token_reports_whether_the_pull_closure_is_still_alive(#[case] cached: bool) {
+    let array = std::sync::Arc::new([0u8; 4]);
+    let cache = cached.then(|| std::sync::Arc::clone(&array));
+    let token = super::support::PullToken::new(&array);
+    let pull = move || array.len();
     assert!(
         !token.producer_dropped(),
         "closure alive -> array in flight"
     );
-    assert_eq!(pull(), 7);
+    assert_eq!(pull(), 4);
     let detached = std::thread::spawn(move || {
         let _ = pull();
     });
@@ -137,6 +144,7 @@ fn pull_token_reports_whether_the_pull_closure_is_still_alive() {
         token.producer_dropped(),
         "closure dropped -> lease reusable"
     );
+    drop(cache);
 }
 
 /// Round 31: a header callback that throws while the panic wire is delivered

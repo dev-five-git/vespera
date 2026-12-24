@@ -1,5 +1,4 @@
 use std::cell::Cell;
-use std::sync::Arc;
 
 use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject};
@@ -13,9 +12,9 @@ use crate::jni_impl::{
     },
     streaming_chunk_size, streaming_setup_failed_wire,
     support::{
-        AbortReason, FullStreamSetup, PanicHeaderAction, StreamSetup, header_failure_reason,
-        panic_post_header_action, push_unless_header_failed, setup_full_stream_with_header,
-        setup_stream_with_header, throw_streaming_abort, track_pull,
+        AbortReason, FullStreamSetup, PanicHeaderAction, PullToken, StreamSetup,
+        header_failure_reason, panic_post_header_action, push_unless_header_failed,
+        setup_full_stream_with_header, setup_stream_with_header, throw_streaming_abort,
     },
 };
 use crate::streaming_closures::{
@@ -271,7 +270,7 @@ fn notify_setup_failed(
 /// Build the hot-path `on_header` callback shared by the three header-first
 /// JNI symbols: deliver the wire header through the caller's LOCAL
 /// `Consumer` ref on the native method's own env
-/// ([`deliver_header_local`], 5 raw JNI calls — no global ref, no `GetEnv`,
+/// ([`deliver_header_local`], 4 raw JNI calls — no global ref, no `GetEnv`,
 /// no local frame), then latch the outcome into the `sent` / `failed` /
 /// `notified` flags via [`StreamingFlags::record_header_callback_result`].
 ///
@@ -401,7 +400,6 @@ fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullH
     let pull_wanted = pull_buffer_len(&header_input, streaming_chunk_size());
     let Some(FullStreamSetup {
         input_global,
-        jvm,
         buffers,
         methods,
     }) = setup_full_header_or_notify(
@@ -449,13 +447,8 @@ fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullH
     // The pull closure carries a liveness token: a producer still parked in
     // `InputStream.read` after the bounded join is DETACHED, keeping the pull
     // array in flight, so the pull lease is only reused once it is dropped.
-    let (pull_fn, pull_token) = track_pull(make_pull_closure(
-        jvm,
-        Arc::new(input_global),
-        pull.array,
-        pull.len,
-        methods,
-    ));
+    let pull_token = PullToken::new(&pull.array);
+    let pull_fn = make_pull_closure(input_global, pull.array, pull.len, methods);
     // Push sink, header callback and request close run on THIS thread (the
     // root future `block_on` polls) with this native frame's local refs.
     let local_env = LocalEnv::of(env);
@@ -757,8 +750,8 @@ fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
 /// `com.devfive.vespera.bridge.DirectStash.stream0(long, Consumer<byte[]>, OutputStream) -> void`
 ///
 /// Stream the stashed DIRECT overflow `token` header-first (see
-/// [`stream_stashed_body`]); an unknown token delivers a `500` header, or a
-/// `503` header once the runtime has been shut down (the shutdown clears the
+/// [`stream_stashed_body`]); an unknown token delivers a `500` header with
+/// `"handler_ran":"true"`, also after a runtime shutdown (which clears the
 /// stash, so a token it dropped reads as unknown).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_stream0<'local>(

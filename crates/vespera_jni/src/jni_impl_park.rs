@@ -54,10 +54,11 @@ use jni::sys::jbyteArray;
 
 use super::async_dispatch::SpawnScope;
 use super::{
-    AsyncCompletion, async_overloaded_wire, clear_pending_exception, guard_byte_array_symbol,
-    panic_wire, read_request_byte_array, runtime, runtime_unavailable_wire,
-    try_acquire_async_permit, wire_byte_array,
+    AsyncCompletion, async_overloaded_wire, guard_byte_array_symbol, panic_wire,
+    read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
+    wire_byte_array,
 };
+use crate::daemon_env::GlobalRef;
 
 /// What the first poll left for the Java caller to do.
 enum PollFirst {
@@ -141,13 +142,14 @@ fn poll_first(
         Poll::Pending => {}
     }
 
-    let promoted = env
-        .get_java_vm()
-        .and_then(|jvm| env.new_global_ref(future_obj).map(|future| (jvm, future)));
-    let Ok((jvm, future)) = promoted else {
+    let promoted = env.get_java_vm().ok().and_then(|jvm| {
+        // SAFETY: this native method's own env, left clean by the request
+        // read; `future_obj` is non-null (checked by the symbol).
+        unsafe { GlobalRef::new(env.get_raw(), jvm, future_obj.as_raw()) }
+    });
+    let Some(future) = promoted else {
         // Cannot complete the Java future from a worker: finish here instead
         // (pinned, but correct) rather than failing the request.
-        clear_pending_exception(env);
         let wire = runtime.block_on(dispatch).unwrap_or_else(|_| panic_wire());
         return PollFirst::Done(wire);
     };
@@ -155,10 +157,7 @@ fn poll_first(
     // if the runtime drops the task first. A panic out of `spawn` leaves the
     // completion to the caller, which answers the panic wire through its
     // return value (see `AsyncCompletion::drop`).
-    let completion = AsyncCompletion {
-        jvm,
-        future: Some(future),
-    };
+    let completion = AsyncCompletion(Some(future));
     let handle = runtime.handle();
     let _spawning = SpawnScope::enter();
     handle.spawn(async move {
@@ -167,7 +166,7 @@ fn poll_first(
         let _lease = runtime;
         let wire = dispatch.await.unwrap_or_else(|_| panic_wire());
         drop(permit);
-        completion.complete(&wire);
+        completion.complete(wire).await;
     });
     PollFirst::Spawned
 }

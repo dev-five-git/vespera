@@ -1,5 +1,4 @@
 use std::cell::Cell;
-use std::sync::Arc;
 
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -7,7 +6,8 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jbyteArray, jint};
 
 use crate::streaming_closures::{
-    DynChunk, DynHeader, LocalEnv, LocalPush, close_on_finish, make_pull_closure,
+    DynChunk, DynHeader, LocalEnv, LocalPush, close_on_finish, header_array_local,
+    make_pull_closure,
 };
 
 // Per-thread reusable Java chunk buffers for the streaming paths live in
@@ -70,7 +70,7 @@ pub fn shutdown_runtime(timeout: std::time::Duration) -> bool {
 /// — the COLD paths: [`clear_pending_exception`] below (setup failures of
 /// the direct-buffer, park, streaming and async symbols, the method-cache
 /// resolution, the local-reference fallbacks `call_header_consumer_local` /
-/// `write_output_local` / `complete_future_local` in
+/// `write_output_local` in
 /// `crate::streaming_closures`).  A policy change made here (logging the
 /// exception before clearing, `exception_describe()` in debug builds)
 /// reaches those.
@@ -105,7 +105,7 @@ pub fn take_pending_exception(env: &mut jni::Env<'_>) -> bool {
 ///
 /// A failed `GetArrayLength` / region read / `convert_byte_array` (e.g.
 /// a `null` array) can leave a pending exception that would poison the
-/// follow-up calls (`byte_array_from_slice`, `complete_future_local`,
+/// follow-up calls (`byte_array_from_slice`, `complete_future`,
 /// `call_header_consumer`) the dispatch family uses to deliver the wire
 /// error response.  Clearing it keeps those calls well-defined.
 ///
@@ -427,10 +427,30 @@ pub fn byte_array_or_empty<'local>(
         })
 }
 
+/// `unowned_env.with_env(body).resolve::<ThrowRuntimeExAndDefault>()`, except
+/// that a successful `body` enters the env once: `resolve` builds a second
+/// attach guard (thread-local bookkeeping) whatever the outcome.
+pub fn with_env_or_throw<'local, T: Default>(
+    unowned_env: &mut EnvUnowned<'local>,
+    body: impl FnOnce(&mut jni::Env<'local>) -> jni::errors::Result<T>,
+) -> T {
+    let failure = match unowned_env.with_env(body).into_outcome() {
+        jni::Outcome::Ok(value) => return value,
+        jni::Outcome::Err(error) => Ok(error),
+        jni::Outcome::Panic(payload) => Err(payload),
+    };
+    unowned_env
+        .with_env(|_| match failure {
+            Ok(error) => Err(error),
+            Err(payload) => std::panic::resume_unwind(payload),
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// Common outer panic guard for JNI symbols that return `jbyteArray`.
 ///
-/// Runs `body` inside a `catch_unwind`-guarded `with_env` +
-/// `resolve::<ThrowRuntimeExAndDefault>` + `into_raw` shape shared by every
+/// Runs `body` inside a `catch_unwind`-guarded [`with_env_or_throw`] +
+/// `into_raw` shape shared by every
 /// byte-array-returning JNI dispatch symbol.  A panic in `body` degrades to
 /// the standard `byte_array_or_empty(env, &panic_wire())` answer
 /// ([`catch_or_panic_byte_array`] inside the `with_env` — `with_env` would
@@ -451,10 +471,7 @@ where
     F: FnOnce(&mut jni::Env<'local>) -> jni::errors::Result<JObject<'local>>,
 {
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unowned_env
-            .with_env(|env| catch_or_panic_byte_array(env, body))
-            .resolve::<ThrowRuntimeExAndDefault>()
-            .into_raw()
+        with_env_or_throw(unowned_env, |env| catch_or_panic_byte_array(env, body)).into_raw()
     }));
     guarded.unwrap_or_else(|payload| {
         discard_panic_payload(payload);
@@ -534,8 +551,8 @@ fn stream_aborts(outcome: vespera_inprocess::StreamOutcome, delivered: bool) -> 
 #[path = "jni_impl_support.rs"]
 pub mod support;
 use support::{
-    AbortReason, FullStreamSetup, StreamSetup, setup_full_stream, setup_stream,
-    throw_streaming_abort, track_pull,
+    AbortReason, FullStreamSetup, PullToken, StreamSetup, setup_full_stream, setup_stream,
+    throw_streaming_abort,
 };
 
 /// `com.devfive.vespera.bridge.VesperaBridge.dispatchBytes0(byte[], int) -> byte[]`
@@ -773,7 +790,6 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 let pull_wanted = pull_buffer_len(&header_input, streaming_chunk_size());
                 let Ok(FullStreamSetup {
                     input_global,
-                    jvm,
                     buffers,
                     methods,
                 }) = setup_full_stream(env, &input_stream, &output_stream, pull_wanted)
@@ -791,13 +807,8 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 // producer was DETACHED (bounded join) while still parked in
                 // `InputStream.read`, in which case the pull array stays in
                 // flight and its lease must not be reused.
-                let (pull_fn, pull_token) = track_pull(make_pull_closure(
-                    jvm,
-                    Arc::new(input_global),
-                    pull.array,
-                    pull.len,
-                    methods,
-                ));
+                let pull_token = PullToken::new(&pull.array);
+                let pull_fn = make_pull_closure(input_global, pull.array, pull.len, methods);
                 let local_env = LocalEnv::of(env);
                 let mut sink = LocalPush::new(
                     local_env,
@@ -808,7 +819,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                     Some(delivered),
                 );
                 let input_stream_raw = input_stream.as_raw();
-                let mut captured_header: Vec<u8> = Vec::new();
+                // The `byte[]` to return, or the header it could not be
+                // allocated for.
+                let mut header = Err(Vec::new());
                 // Push response body chunks to Java OutputStream on the thread
                 // driving the dispatch.  The header-first dispatcher also
                 // sends EMPTY flush hints; this variant returns its header
@@ -822,7 +835,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                     }
                     sink.push(chunk)
                 };
-                let mut on_header = |h: &[u8]| captured_header.extend_from_slice(h);
+                let mut on_header = |h: &[u8]| {
+                    header = header_array_local(local_env, h).ok_or_else(|| h.to_vec());
+                };
                 let outcome = block_on_shared_runtime(
                     vespera_inprocess::dispatch_bidirectional_streaming_with_header_closing(
                         header_input,
@@ -842,9 +857,12 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 release_push_lease(push.lease, sink.finish(env));
                 match outcome {
                     None => wire_byte_array(env, &runtime_unavailable_wire()),
-                    Some(vespera_inprocess::StreamOutcome::Complete) => {
-                        tail_wire_array(env, &captured_header, delivered.get())
-                    }
+                    Some(vespera_inprocess::StreamOutcome::Complete) => match header {
+                        // SAFETY: a live local ref of this native frame that
+                        // nothing else uses.
+                        Ok(array) => Ok(unsafe { JObject::from_raw(env, array) }),
+                        Err(header) => tail_wire_array(env, &header, delivered.get()),
+                    },
                     // Failed before any response byte reached Java: a clean
                     // error response is still possible.
                     Some(failed) if !delivered.get() => wire_byte_array(env, &failed.error_wire()),
@@ -875,3 +893,7 @@ mod shared_runtime_tests;
 #[cfg(test)]
 #[path = "jni_impl_shutdown_tests.rs"]
 mod shutdown_tests;
+
+#[cfg(test)]
+#[path = "jni_impl_protocol_tests.rs"]
+mod protocol_tests;

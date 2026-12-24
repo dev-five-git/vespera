@@ -6,17 +6,17 @@
 
 use std::cell::Cell;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{Ordering, fence},
 };
 
-use jni::objects::{Global, JObject};
+use jni::objects::JObject;
 use jni::strings::JNIStr;
 
 use super::streaming_buffer::{
-    CheckedOutBuffer, MIN_STREAMING_BUFFER_BYTES, PullPushBuffers, StreamingBufferRole,
-    checkout_pull_push_buffers, checkout_streaming_chunk_buffer,
+    CheckedOutBuffer, PullPushBuffers, PushArray, checkout_pull_push_buffers, checkout_push_buffer,
 };
+use crate::daemon_env::GlobalRef;
 use crate::streaming_closures::{MethodCache, method_cache};
 
 /// Exception class thrown when a streaming dispatch aborts the Java
@@ -111,55 +111,45 @@ pub const fn typed_throw_succeeded(result: &jni::errors::Result<()>, pending: bo
     pending && matches!(result, Err(jni::errors::Error::JavaException))
 }
 
-/// Liveness token for a request-pull closure handed to the bidirectional
+/// Liveness token of the request-pull closure handed to a bidirectional
 /// dispatch.  The dispatch may DETACH a producer still parked in
 /// `InputStream.read` (bounded join), so after it returns the caller asks
 /// [`PullToken::producer_dropped`] before reusing the pooled pull array.
-pub struct PullToken(Arc<()>);
+///
+/// It watches the closure's own reference to that array (given up at EOF, or
+/// with the closure), so tracking costs no allocation.
+pub struct PullToken<T> {
+    array: Weak<T>,
+    /// References to the array besides the closure's: the per-thread cache's
+    /// (none for an array kept weakly or thrown away), which cannot change
+    /// while the array is checked out.
+    others: usize,
+}
 
-impl PullToken {
-    /// `true` once the wrapped pull closure has been dropped — the producer
+impl<T> PullToken<T> {
+    /// The token for the closure about to take `array`.
+    pub fn new(array: &Arc<T>) -> Self {
+        Self {
+            array: Arc::downgrade(array),
+            others: Arc::strong_count(array) - 1,
+        }
+    }
+
+    /// `true` once the pull closure gave the array up — the producer
     /// finished (or never started) and no Java array is in flight.
     #[must_use]
     pub fn producer_dropped(&self) -> bool {
-        // `Arc::strong_count` loads with `Relaxed`, so reading `1` does not by
-        // itself order the producer's last writes into the pooled array (done
-        // before its closure dropped with a `Release` decrement) before the
-        // caller's reuse. The `Acquire` fence pairs with that decrement.
-        let dropped = Arc::strong_count(&self.0) == 1;
+        // `strong_count` loads with `Relaxed`, so reading the closure's
+        // reference gone does not by itself order the producer's last writes
+        // into the pooled array (done before it gave the array up with a
+        // `Release` decrement) before the caller's reuse. The `Acquire` fence
+        // pairs with that decrement.
+        let dropped = self.array.strong_count() <= self.others;
         if dropped {
             fence(Ordering::Acquire);
         }
         dropped
     }
-}
-
-/// A pull closure bundled with its liveness token.  Called through a
-/// `&mut self` method so the wrapping closure captures the WHOLE struct
-/// (edition-2021 disjoint capture would otherwise capture only `pull` and
-/// drop the token early).
-struct TrackedPull<P> {
-    pull: P,
-    _token: Arc<()>,
-}
-
-impl<P: FnMut() -> T, T> TrackedPull<P> {
-    fn next(&mut self) -> T {
-        (self.pull)()
-    }
-}
-
-/// Wrap `pull` so it carries a [`PullToken`] reference for its lifetime.
-pub fn track_pull<P, T>(pull: P) -> (impl FnMut() -> T + Send + 'static, PullToken)
-where
-    P: FnMut() -> T + Send + 'static,
-{
-    let token = Arc::new(());
-    let mut tracked = TrackedPull {
-        pull,
-        _token: Arc::clone(&token),
-    };
-    (move || tracked.next(), PullToken(token))
 }
 
 /// Gate of the header-first push sinks: once the header callback failed, no
@@ -245,7 +235,7 @@ pub fn panic_post_header_action(header_sent: bool, header_failed: bool) -> Panic
 /// the caller thread with the caller's local `OutputStream` ref (see
 /// `crate::streaming_closures::LocalPush`).
 pub struct StreamSetup {
-    pub push: CheckedOutBuffer,
+    pub push: CheckedOutBuffer<PushArray>,
     pub methods: Option<&'static MethodCache>,
 }
 
@@ -273,12 +263,11 @@ pub fn setup_stream_with_header(
 
 /// What a bidirectional streaming dispatch needs from its setup.  Only the
 /// request pull runs off the caller thread (`spawn_blocking`), so only the
-/// `InputStream` is promoted to a global ref (plus the `JavaVM` for the
+/// `InputStream` is promoted to a global ref (with the `JavaVM` for the
 /// pull's `GetEnv`); the push sink, header callback and post-response close
 /// use the caller's local refs.
 pub struct FullStreamSetup {
-    pub input_global: Global<JObject<'static>>,
-    pub jvm: jni::JavaVM,
+    pub input_global: GlobalRef,
     pub buffers: PullPushBuffers,
     pub methods: Option<&'static MethodCache>,
 }
@@ -314,11 +303,7 @@ pub fn setup_stream(
         return Err(jni::errors::Error::NullPtr("output_stream"));
     }
     let methods = method_cache(env);
-    let push = checkout_streaming_chunk_buffer(
-        env,
-        StreamingBufferRole::Push,
-        MIN_STREAMING_BUFFER_BYTES,
-    )?;
+    let push = checkout_push_buffer(env)?;
     Ok(StreamSetup { push, methods })
 }
 
@@ -341,13 +326,15 @@ pub fn setup_full_stream(
     if output_stream.is_null() {
         return Err(jni::errors::Error::NullPtr("output_stream"));
     }
-    let input_global: Global<JObject<'static>> = env.new_global_ref(input_stream)?;
     let jvm = env.get_java_vm()?;
+    // SAFETY: this native method's own env, left clean by the header read;
+    // `input_stream` is non-null (checked above).
+    let input_global = unsafe { GlobalRef::new(env.get_raw(), jvm, input_stream.as_raw()) }
+        .ok_or(jni::errors::Error::NullPtr("NewGlobalRef"))?;
     let methods = method_cache(env);
     let buffers = checkout_pull_push_buffers(env, pull_wanted)?;
     Ok(FullStreamSetup {
         input_global,
-        jvm,
         buffers,
         methods,
     })

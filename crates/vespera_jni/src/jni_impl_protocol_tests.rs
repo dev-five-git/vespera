@@ -1,0 +1,710 @@
+//! The exported symbols against the strict fake JVM (`crate::fake_jvm`):
+//!
+//! * the exact JNI calls one dispatch of every mode makes;
+//! * every fallible JNI call of every mode failing in turn, alone and with
+//!   the heap exhausted from there on: no call with an exception pending, no
+//!   leaked reference, no truncated `200`, a wire response or a Java
+//!   exception, each of the header callback, `InputStream.close()` and
+//!   `complete()` at most once, and a next dispatch that notices nothing.
+//!
+//! The VM and the method cache are process-wide, so every test runs itself in
+//! a child process.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::fmt::Write as _;
+use std::ptr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::routing::{get, post};
+use jni::sys::{JNIEnv, jbyteArray, jclass, jint, jlong, jobject};
+
+use crate::fake_jvm::{self as jvm, Args, JavaObject};
+
+const APP: &str = "protocol";
+const ABORTED: &str = "com/devfive/vespera/bridge/VesperaStreamAbortedException";
+/// What is thrown when an [`ABORTED`] cannot be created.
+const IO: &str = "java/io/IOException";
+const OOM: &str = "java/lang/OutOfMemoryError";
+
+/// The symbol `$path` with the raw signature the JVM calls it through.
+macro_rules! symbol {
+    ($path:path as ($($arg:ty),*) $(-> $ret:ty)?) => {{
+        type Native = extern "system" fn(*mut JNIEnv, jclass, $($arg),*) $(-> $ret)?;
+        let native = $path as *const c_void;
+        // SAFETY: the `jni` argument wrappers are transparent over the raw
+        // handles, so this is the ABI the JVM itself assumes.
+        unsafe { std::mem::transmute::<*const c_void, Native>(native) }
+    }};
+}
+
+fn in_child(test: &str) -> bool {
+    const CHILD_ENV: &str = "VESPERA_JNI_PROTOCOL_TEST_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        vespera_inprocess::register_app_named(APP, router);
+        return true;
+    }
+    let name = format!("jni_impl::protocol_tests::{test}");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", &name, "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("run the isolated child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated {name} failed:\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+fn big_body() -> Vec<u8> {
+    (0..=u8::MAX).cycle().take(100 * 1024).collect()
+}
+
+/// Three 20 KiB frames: more than the initial push array.
+fn frames_body() -> Vec<u8> {
+    big_body()[..60 * 1024].to_vec()
+}
+
+fn router() -> vespera_inprocess::Router {
+    vespera_inprocess::Router::new()
+        .route("/ok", get(|| async { "ok" }))
+        .route("/big", get(|| async { big_body() }))
+        .route("/echo", post(|body: axum::body::Bytes| async { body }))
+        .route(
+            "/later",
+            get(|| async {
+                tokio::task::yield_now().await;
+                "later"
+            }),
+        )
+        .route(
+            // Every frame is waited for: the header-first modes flush.
+            "/frames",
+            get(|| async {
+                let frames = futures_util::stream::unfold(0, |start| async move {
+                    tokio::task::yield_now().await;
+                    let body = frames_body();
+                    let frame = body.get(start..start + 20 * 1024)?.to_vec();
+                    Some((Ok::<_, std::convert::Infallible>(frame), start + 20 * 1024))
+                });
+                axum::body::Body::from_stream(frames)
+            }),
+        )
+}
+
+fn wire(method: &str, path: &str, headers: &str) -> Vec<u8> {
+    let json = format!(
+        r#"{{"v":1,"method":"{method}","path":"{path}","headers":{{{headers}}},"app":"{APP}"}}"#
+    );
+    let mut wire = u32::try_from(json.len()).unwrap().to_be_bytes().to_vec();
+    wire.extend_from_slice(json.as_bytes());
+    wire
+}
+
+/// The status and body of a wire response.
+fn decode(wire: &[u8]) -> (u16, &[u8]) {
+    let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+    let json = std::str::from_utf8(&wire[4..4 + len]).expect("a JSON header");
+    let at = json.find(r#""status":"#).expect("a status") + 9;
+    let status = json[at..at + 3].parse().expect("a status code");
+    (status, &wire[4 + len..])
+}
+
+// ── the Java objects ────────────────────────────────────────────────────
+
+/// `OutputStream`, `Consumer<byte[]>` and `CompletableFuture<byte[]>`:
+/// records what it was given.
+#[derive(Default)]
+struct Sink {
+    bytes: Mutex<Vec<u8>>,
+    /// The class thrown by every call.
+    throws: Option<&'static str>,
+}
+
+impl Sink {
+    fn bytes(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl JavaObject for Sink {
+    fn call(&self, method: &str, args: &Args) -> Result<jint, &'static str> {
+        if let Some(class) = self.throws {
+            return Err(class);
+        }
+        let data = match method {
+            "write([BII)V" => {
+                let (off, len) = (args.int(1), args.int(2));
+                args.bytes(0)[off..off + len].to_vec()
+            }
+            "write([B)V" | "accept(Ljava/lang/Object;)V" | "complete(Ljava/lang/Object;)Z" => {
+                args.bytes(0)
+            }
+            "flush()V" => Vec::new(),
+            other => panic!("unexpected {other}"),
+        };
+        self.bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(data);
+        Ok(1)
+    }
+}
+
+/// `InputStream`: one entry per `read`, then EOF.
+struct Source(Mutex<VecDeque<Vec<u8>>>);
+
+impl Source {
+    fn of(reads: usize, size: usize) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(vec![vec![b'u'; size]; reads].into())))
+    }
+}
+
+impl JavaObject for Source {
+    fn call(&self, method: &str, args: &Args) -> Result<jint, &'static str> {
+        if method == "close()V" {
+            return Ok(0);
+        }
+        assert_eq!(method, "read([B)I");
+        let next = self.0.lock().expect("reads").pop_front();
+        Ok(next.map_or(-1, |chunk| {
+            args.fill(0, &chunk);
+            jint::try_from(chunk.len()).expect("a small chunk")
+        }))
+    }
+}
+
+// ── one native call per mode ────────────────────────────────────────────
+
+/// What Java observed of one dispatch.
+#[derive(Debug, Default)]
+struct Outcome {
+    /// The returned `byte[]`, or what the header consumer / future got.
+    wire: Option<Vec<u8>>,
+    thrown: Option<String>,
+    /// What the `OutputStream` got, and how often it was written or flushed.
+    body: Vec<u8>,
+    writes: usize,
+    /// Times the header consumer / `complete()` was called.
+    notified: usize,
+    closed: usize,
+}
+
+impl Outcome {
+    fn status(&self) -> Option<u16> {
+        self.wire.as_deref().map(|wire| decode(wire).0)
+    }
+
+    /// The whole response body: the wire's own plus the streamed one.
+    fn whole_body(&self) -> Vec<u8> {
+        let mut body = self
+            .wire
+            .as_deref()
+            .map_or_else(Vec::new, |wire| decode(wire).1.to_vec());
+        body.extend_from_slice(&self.body);
+        body
+    }
+}
+
+fn sync(request: &[u8]) -> Outcome {
+    let native = symbol!(super::Java_com_devfive_vespera_bridge_VesperaBridge_dispatchBytes0
+        as (jbyteArray, jint) -> jbyteArray);
+    let (wire, thrown) = jvm::native_call(|env| {
+        let array = jvm::local_bytes(env, request);
+        let len = jint::try_from(request.len()).unwrap();
+        jvm::contents(native(env, ptr::null_mut(), array, len))
+    });
+    Outcome {
+        wire,
+        thrown,
+        ..Outcome::default()
+    }
+}
+
+/// `dispatchStreaming` / `dispatchStreamingWithHeader`.
+fn streaming(request: &[u8], with_header: bool, sink: Sink) -> Outcome {
+    let sink = Arc::new(sink);
+    let header = Arc::new(Sink::default());
+    let (mut consumer_id, mut out_id) = (0, 0);
+    let (wire, thrown) = jvm::native_call(|env| {
+        let array = jvm::local_bytes(env, request);
+        let (out, id) = jvm::local(env, &sink);
+        out_id = id;
+        if with_header {
+            let native = symbol!(crate::jni_impl_streaming_header::Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStreamingWithHeader
+                as (jbyteArray, jobject, jobject));
+            let (consumer, id) = jvm::local(env, &header);
+            consumer_id = id;
+            native(env, ptr::null_mut(), array, consumer, out);
+            return None;
+        }
+        let native = symbol!(super::Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStreaming
+            as (jbyteArray, jobject) -> jbyteArray);
+        jvm::contents(native(env, ptr::null_mut(), array, out))
+    });
+    let notified = jvm::attempts(consumer_id, "accept(Ljava/lang/Object;)V");
+    Outcome {
+        wire: wire.or_else(|| Some(header.bytes()).filter(|h| !h.is_empty())),
+        thrown,
+        body: sink.bytes(),
+        writes: jvm::attempts(out_id, "write([BII)V") + jvm::attempts(out_id, "flush()V"),
+        notified,
+        ..Outcome::default()
+    }
+}
+
+/// `dispatchFullStreaming` / `dispatchFullStreamingWithHeader`.
+fn bidirectional(request: &[u8], with_header: bool, source: &Arc<Source>) -> Outcome {
+    let sink = Arc::new(Sink::default());
+    let header = Arc::new(Sink::default());
+    let (mut consumer_id, mut source_id) = (0, 0);
+    let (wire, thrown) = jvm::native_call(|env| {
+        let array = jvm::local_bytes(env, request);
+        let (out, _) = jvm::local(env, &sink);
+        let (input, id) = jvm::local(env, source);
+        source_id = id;
+        if with_header {
+            let native = symbol!(crate::jni_impl_streaming_header::Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFullStreamingWithHeader
+                as (jbyteArray, jobject, jobject, jobject));
+            let (consumer, id) = jvm::local(env, &header);
+            consumer_id = id;
+            native(env, ptr::null_mut(), array, consumer, input, out);
+            return None;
+        }
+        let native = symbol!(super::Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFullStreaming
+            as (jbyteArray, jobject, jobject) -> jbyteArray);
+        jvm::contents(native(env, ptr::null_mut(), array, input, out))
+    });
+    wait_until("the input stream is released", || {
+        jvm::pinned(source_id) == 0
+    });
+    Outcome {
+        wire: wire.or_else(|| Some(header.bytes()).filter(|h| !h.is_empty())),
+        thrown,
+        body: sink.bytes(),
+        notified: jvm::attempts(consumer_id, "accept(Ljava/lang/Object;)V"),
+        closed: jvm::attempts(source_id, "close()V"),
+        ..Outcome::default()
+    }
+}
+
+/// `AsyncDispatch.dispatch0` / `dispatchPollFirst0` (`None` = a `null`
+/// request), waiting for the worker.
+fn future(request: Option<&[u8]>, poll_first: bool) -> Outcome {
+    let future = Arc::new(Sink::default());
+    let mut future_id = 0;
+    let (wire, thrown) = jvm::native_call(|env| {
+        let array = request.map_or(ptr::null_mut(), |bytes| jvm::local_bytes(env, bytes));
+        let (completable, id) = jvm::local(env, &future);
+        future_id = id;
+        if poll_first {
+            let native = symbol!(super::park::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPollFirst0
+                as (jobject, jbyteArray) -> jbyteArray);
+            return jvm::contents(native(env, ptr::null_mut(), completable, array));
+        }
+        let native = symbol!(super::async_dispatch::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0
+            as (jobject, jbyteArray) -> jlong);
+        native(env, ptr::null_mut(), completable, array);
+        None
+    });
+    wait_until("the task ends", || {
+        let runtime = super::runtime().expect("the shared runtime");
+        runtime.handle().metrics().num_alive_tasks() == 0
+    });
+    assert_eq!(jvm::pinned(future_id), 0, "a leaked future");
+    Outcome {
+        wire: wire.or_else(|| Some(future.bytes()).filter(|w| !w.is_empty())),
+        thrown,
+        notified: jvm::attempts(future_id, "complete(Ljava/lang/Object;)Z"),
+        ..Outcome::default()
+    }
+}
+
+fn direct(request: &[u8], capacity: usize) -> Outcome {
+    let native = symbol!(super::direct::Java_com_devfive_vespera_bridge_VesperaBridge_dispatchDirect0
+        as (jobject, jint, jobject) -> jint);
+    let mut input = request.to_vec();
+    let mut out = vec![0; capacity];
+    let (written, thrown) = jvm::native_call(|env| {
+        let len = jint::try_from(input.len()).unwrap();
+        let in_buf = jvm::local_direct(env, &mut input);
+        let out_buf = jvm::local_direct(env, &mut out);
+        native(env, ptr::null_mut(), in_buf, len, out_buf)
+    });
+    out.truncate(usize::try_from(written).unwrap_or(0));
+    Outcome {
+        wire: Some(out).filter(|wire| !wire.is_empty()),
+        thrown,
+        ..Outcome::default()
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what}: never");
+        std::thread::yield_now();
+    }
+}
+
+/// One mode with one request, and its healthy answer.
+struct Case<'a> {
+    name: &'static str,
+    dispatch: Box<dyn Fn() -> Outcome + 'a>,
+    status: u16,
+    /// `None`: not checked (a synthesized error body).
+    body: Option<&'a [u8]>,
+}
+
+struct Requests {
+    ok: Vec<u8>,
+    later: Vec<u8>,
+    big: Vec<u8>,
+    frames: Vec<u8>,
+    /// `/echo` of a declared 64-byte / an undeclared body.
+    small: Vec<u8>,
+    large: Vec<u8>,
+    big_body: Vec<u8>,
+    frames_body: Vec<u8>,
+    small_body: Vec<u8>,
+    large_body: Vec<u8>,
+}
+
+impl Requests {
+    fn new() -> Self {
+        Self {
+            ok: wire("GET", "/ok", ""),
+            later: wire("GET", "/later", ""),
+            big: wire("GET", "/big", ""),
+            frames: wire("GET", "/frames", ""),
+            small: wire("POST", "/echo", r#""content-length":"64""#),
+            large: wire("POST", "/echo", ""),
+            big_body: big_body(),
+            frames_body: frames_body(),
+            small_body: vec![b'u'; 64],
+            large_body: vec![b'u'; 6 * 4096],
+        }
+    }
+
+    fn cases(&self) -> Vec<Case<'_>> {
+        fn case<'a>(
+            name: &'static str,
+            body: &'a [u8],
+            dispatch: impl Fn() -> Outcome + 'a,
+        ) -> Case<'a> {
+            Case {
+                name,
+                dispatch: Box::new(dispatch),
+                status: 200,
+                body: Some(body),
+            }
+        }
+        let mut rejected = case("async rejected", b"", || future(None, false));
+        (rejected.status, rejected.body) = (400, None);
+        let stream = |request, header| streaming(request, header, Sink::default());
+        vec![
+            case("sync", b"ok", || sync(&self.ok)),
+            case("direct", b"ok", || direct(&self.ok, 4096)),
+            case("async", b"ok", || future(Some(&self.ok), false)),
+            rejected,
+            case("poll-first ready", b"ok", || future(Some(&self.ok), true)),
+            case("poll-first pending", b"later", || {
+                future(Some(&self.later), true)
+            }),
+            case("streaming", b"ok", move || stream(&self.ok, false)),
+            case("streaming header", b"ok", move || stream(&self.ok, true)),
+            case("streaming 100 KiB", &self.big_body, move || {
+                stream(&self.big, true)
+            }),
+            case("streaming frames", &self.frames_body, move || {
+                stream(&self.frames, true)
+            }),
+            case("bidirectional", &self.small_body, || {
+                bidirectional(&self.small, false, &Source::of(1, 64))
+            }),
+            case("bidirectional header", &self.small_body, || {
+                bidirectional(&self.small, true, &Source::of(1, 64))
+            }),
+            case("bidirectional producer", &self.large_body, || {
+                bidirectional(&self.large, true, &Source::of(6, 4096))
+            }),
+        ]
+    }
+}
+
+impl Case<'_> {
+    /// What is wrong with the answer of a dispatch nothing failed in.
+    fn unhealthy(&self, outcome: &Outcome) -> Option<String> {
+        let answered = outcome.status() == Some(self.status) && outcome.thrown.is_none();
+        let complete = self.body.is_none_or(|body| outcome.whole_body() == body);
+        (!answered || !complete).then(|| {
+            format!(
+                "status {:?}, thrown {:?}, {} body bytes",
+                outcome.status(),
+                outcome.thrown,
+                outcome.whole_body().len()
+            )
+        })
+    }
+}
+
+// ── native threads ──────────────────────────────────────────────────────
+
+/// Run `calls` daemon callbacks on a new native thread and wait for its end.
+fn native_thread(calls: usize) -> Vec<Result<(), jni::errors::Error>> {
+    std::thread::spawn(move || {
+        // SAFETY: the fake VM lives as long as the process.
+        let vm = unsafe { jni::JavaVM::from_raw(jvm::vm()) };
+        let call = |env: *mut JNIEnv| assert!(!env.is_null());
+        (0..calls)
+            .map(|_| crate::daemon_env::with_cached_daemon_raw_env(&vm, call))
+            .collect()
+    })
+    .join()
+    .expect("no panic")
+}
+
+/// A native thread is attached once, by its first callback, and detached when
+/// it exits; a Java thread (attached by the JVM) never is.
+#[test]
+fn a_native_thread_is_attached_once_and_detached_when_it_exits() {
+    if !in_child("a_native_thread_is_attached_once_and_detached_when_it_exits") {
+        return;
+    }
+    let calls = jvm::calls_during(|| assert!(native_thread(3).iter().all(Result::is_ok)));
+    let checks = if cfg!(debug_assertions) {
+        "ExceptionCheck*3 "
+    } else {
+        ""
+    };
+    assert_eq!(
+        calls,
+        format!("AttachCurrentThreadAsDaemon*1 DetachCurrentThread*1 {checks}GetEnv*3")
+    );
+    // A refused attach (the JVM is shutting down) is an error, not a stray
+    // detach later; the next call tries again.
+    jvm::fail_nth(0, 0);
+    let results = native_thread(2);
+    assert_eq!(jvm::take_fault(), Some("AttachCurrentThreadAsDaemon"));
+    assert!(results[0].is_err() && results[1].is_ok(), "{results:?}");
+    let ((), thrown) = jvm::native_call(|_| {
+        // SAFETY: as in `native_thread`.
+        let vm = unsafe { jni::JavaVM::from_raw(jvm::vm()) };
+        crate::daemon_env::with_cached_daemon_raw_env(&vm, |_| ()).expect("a Java thread's env");
+    });
+    assert_eq!(thrown, None);
+    assert_eq!(jvm::attached_daemons(), 0);
+    assert_eq!(jvm::take_violations(), Vec::<String>::new());
+}
+
+/// `DetachCurrentThread` may block until every starting Java thread reached a
+/// safepoint, so an exiting thread must not call it while it holds what a
+/// starting thread needs: the Windows loader lock, which older standard
+/// libraries (Rust 1.88, our MSRV) hold around `thread_local!` destructors.
+/// Stand-in for the safepoint: a detach that waits for a thread started from
+/// inside it.
+#[test]
+fn an_exiting_thread_detaches_where_other_threads_can_start() {
+    if !in_child("an_exiting_thread_detaches_where_other_threads_can_start") {
+        return;
+    }
+    let (report, started) = std::sync::mpsc::channel();
+    jvm::on_detach(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(()));
+        let _ = report.send(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    });
+    assert!(native_thread(1).iter().all(Result::is_ok));
+    assert_eq!(
+        started.recv_timeout(Duration::from_secs(60)),
+        Ok(true),
+        "no thread could start while an exiting one was detaching"
+    );
+}
+
+// ── the budgets ─────────────────────────────────────────────────────────
+
+/// One dispatch once the per-thread arrays fit the traffic.  The debug
+/// assertions of a test build add a `GetArrayLength` per request array and an
+/// `ExceptionCheck` per callback that starts with a `GetEnv`.
+const BUDGETS: &str = "\
+sync: GetArrayLength*1 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*1
+direct: GetDirectBufferAddress*2 GetDirectBufferCapacity*2
+async: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*1
+async rejected: CallBooleanMethodA*1 DeleteLocalRef*1 ExceptionCheck*2 NewByteArray*1 SetByteArrayRegion*1
+poll-first ready: GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*1
+poll-first pending: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*1
+streaming: CallVoidMethodA*1 ExceptionCheck*1 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
+streaming header: CallVoidMethodA*2 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
+streaming 100 KiB: CallVoidMethodA*2 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 NewLocalRef*1 SetByteArrayRegion*2
+streaming frames: CallVoidMethodA*8 ExceptionCheck*8 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*4
+bidirectional: CallIntMethodA*2 CallVoidMethodA*2 DeleteGlobalRef*1 ExceptionCheck*6 GetArrayLength*2 GetByteArrayRegion*2 GetEnv*2 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*2
+bidirectional header: CallIntMethodA*2 CallVoidMethodA*3 DeleteGlobalRef*1 ExceptionCheck*7 GetArrayLength*2 GetByteArrayRegion*2 GetEnv*2 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*2
+bidirectional producer: CallIntMethodA*7 CallVoidMethodA*3 DeleteGlobalRef*2 ExceptionCheck*17 GetArrayLength*2 GetByteArrayRegion*7 GetEnv*7 NewByteArray*1 NewGlobalRef*2 SetByteArrayRegion*2
+";
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "BUDGETS are those of a debug build")]
+fn every_mode_makes_exactly_these_jni_calls() {
+    if !in_child("every_mode_makes_exactly_these_jni_calls") {
+        return;
+    }
+    let mut report = String::new();
+    let requests = Requests::new();
+    for case in requests.cases() {
+        // An array the case before left too large is dropped after 8 dispatches.
+        for _ in 0..12 {
+            assert_eq!(case.unhealthy(&(case.dispatch)()), None, "{}", case.name);
+        }
+        let calls = jvm::calls_during(|| {
+            assert_eq!(case.unhealthy(&(case.dispatch)()), None, "{}", case.name);
+        });
+        // Whether the worker that answers was attached before is up to Tokio.
+        let calls = calls.replace("AttachCurrentThreadAsDaemon*1 ", "");
+        let _ = writeln!(report, "{}: {calls}", case.name);
+    }
+    assert_eq!(jvm::take_violations(), Vec::<String>::new());
+    assert!(report == BUDGETS, "changed budgets:\n{report}");
+}
+
+// ── every JNI failure ───────────────────────────────────────────────────
+
+/// Run `case` once per fallible JNI call it makes, with that call failing
+/// alone, with one allocation more, and with the heap exhausted (for a while
+/// when a worker answers: it waits for memory), and note what broke.
+fn survive_every_fault(case: &Case<'_>, problems: &mut Vec<String>) {
+    let by_worker = matches!(case.name, "async" | "poll-first pending");
+    for more in [0, 1, if by_worker { 6 } else { u32::MAX }] {
+        for n in 0.. {
+            jvm::fail_nth(n, more);
+            let outcome = (case.dispatch)();
+            let hit = jvm::take_fault();
+            let at = format!("{}: call {n} ({hit:?}) + {more} failing", case.name);
+            println!(
+                "{at}: {:?} {:?}, notified {}, closed {}",
+                outcome.status(),
+                outcome.thrown,
+                outcome.notified,
+                outcome.closed
+            );
+            let mut check = |fine: bool, problem: &str| {
+                if !fine {
+                    problems.push(format!("{at}: {problem}: {:?}", outcome.thrown));
+                }
+            };
+            let violations = jvm::take_violations();
+            check(violations.is_empty(), &violations.join(", "));
+            check(jvm::foreign_locals() == 0, "leaked local refs");
+            let (strong, weak) = jvm::pinned_arrays();
+            check(strong + weak <= 2, "leaked arrays");
+            check(outcome.notified <= 1, "notified twice");
+            check(outcome.closed <= 1, "closed twice");
+            // `complete()` threw: Java's own failure, after it was reached.
+            let threw = hit == Some("CallBooleanMethodA");
+            check(
+                outcome.wire.is_some() || outcome.thrown.is_some() || threw,
+                "neither a response nor an exception",
+            );
+            check(
+                matches!(outcome.thrown.as_deref(), None | Some(OOM | ABORTED | IO)),
+                "an undocumented exception",
+            );
+            // A success without an exception is a complete one.
+            check(
+                outcome.status() != Some(200)
+                    || outcome.thrown.is_some()
+                    || case.unhealthy(&outcome).is_none(),
+                "a truncated 200",
+            );
+            let next = case.unhealthy(&(case.dispatch)());
+            check(next.is_none(), &format!("the next dispatch: {next:?}"));
+            if hit.is_none() {
+                break;
+            }
+        }
+    }
+}
+
+fn every_mode_survives_every_jni_failure() {
+    let mut problems = Vec::new();
+    let requests = Requests::new();
+    for case in requests.cases() {
+        survive_every_fault(&case, &mut problems);
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_jni_failure_is_answered() {
+    if in_child("every_jni_failure_is_answered") {
+        every_mode_survives_every_jni_failure();
+    }
+}
+
+/// The same when resolving the method cache failed: every callback looks its
+/// method up by name from then on.
+#[test]
+fn every_jni_failure_is_answered_through_the_by_name_fallbacks() {
+    if !in_child("every_jni_failure_is_answered_through_the_by_name_fallbacks") {
+        return;
+    }
+    let request = wire("GET", "/ok", "");
+    for n in 0.. {
+        jvm::fail_nth(n, 0);
+        let _ = streaming(&request, true, Sink::default());
+        if jvm::take_fault() == Some("GetMethodID") {
+            break;
+        }
+        assert!(n < 100, "the method cache was never resolved");
+    }
+    let _ = jvm::take_violations();
+    every_mode_survives_every_jni_failure();
+}
+
+/// An `OutputStream` that throws (a disconnected client) aborts the response,
+/// and is not written to again.
+#[test]
+fn a_throwing_output_stream_aborts_the_response() {
+    if !in_child("a_throwing_output_stream_aborts_the_response") {
+        return;
+    }
+    let frames = wire("GET", "/frames", "");
+    for with_header in [false, true] {
+        let broken = Sink {
+            throws: Some(IO),
+            ..Sink::default()
+        };
+        let outcome = streaming(&frames, with_header, broken);
+        // Without a header callback nothing was committed yet: a clean `500`.
+        assert_eq!(outcome.thrown.as_deref(), with_header.then_some(ABORTED));
+        assert_eq!(outcome.status(), Some(if with_header { 200 } else { 500 }));
+        assert_eq!(outcome.writes, 1);
+    }
+    assert_eq!(jvm::take_violations(), Vec::<String>::new());
+}
+
+/// An array above 64 KiB is only kept weakly: once the collector took it, the
+/// next dispatch starts over with a new one.
+#[test]
+fn a_collected_array_is_replaced() {
+    if !in_child("a_collected_array_is_replaced") {
+        return;
+    }
+    let requests = Requests::new();
+    let cases = requests.cases();
+    for name in ["streaming 100 KiB", "bidirectional producer"] {
+        let case = cases.iter().find(|case| case.name == name).expect("a case");
+        for _ in 0..3 {
+            assert_eq!(case.unhealthy(&(case.dispatch)()), None, "{name}");
+            jvm::collect_garbage();
+        }
+    }
+    assert_eq!(jvm::take_violations(), Vec::<String>::new());
+}

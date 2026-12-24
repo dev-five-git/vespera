@@ -212,3 +212,8 @@ pub(crate) mod jni_impl_streaming_header;
 // SAFETY SCOPE: streaming callbacks use cached JMethodID calls on raw `JNIEnv`s.
 #[allow(unsafe_code)]
 mod streaming_closures;
+// SAFETY SCOPE: a test-only JVM (the JNI function tables in Rust).
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "tests_fake_jvm.rs"]
+mod fake_jvm;

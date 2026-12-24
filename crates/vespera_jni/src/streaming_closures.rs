@@ -47,15 +47,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use jni::ids::JMethodID;
-use jni::objects::{JByteArray, JClass, JObject};
+use jni::objects::{JClass, JObject};
 use jni::refs::Global;
 use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
 use jni::sys::{JNIEnv, jbyteArray, jint, jobject};
 use jni::{JValue, jni_sig, jni_str};
 
-use crate::daemon_env::with_cached_daemon_raw_env;
-use crate::jni_impl::clear_pending_exception;
+use crate::daemon_env::{GlobalRef, with_cached_daemon_raw_env};
+use crate::jni_impl::{clear_pending_exception, streaming_buffer::StreamingChunkBuffer};
 use crate::raw_jni::{self, Thrown, obj_arg};
 
 // The caller-thread response sink, split out to keep this file under the
@@ -297,11 +297,12 @@ impl<'a> LocalEnv<'a> {
 /// Build the request-body pull closure shared by the two
 /// full-streaming JNI entry points.
 ///
-/// Runs on a Tokio `spawn_blocking` thread (or, for the first two pulls of
-/// a small body, inline on the caller thread), so it keeps `Global`
+/// Runs on a Tokio `spawn_blocking` thread (or, for the first pulls of
+/// a small body, inline on the caller thread), so it keeps global
 /// references and resolves the env per chunk with one `GetEnv`.  Per data
 /// chunk: `GetEnv` + `CallIntMethodA` + one `ExceptionCheck` +
-/// `GetByteArrayRegion` (4 raw JNI calls; the EOF read 3).
+/// `GetByteArrayRegion` (4 raw JNI calls).  The EOF read releases both
+/// references through the env it has.
 ///
 /// The Java-side chunk buffer (`buf`, `buf_len` bytes, sized by the caller
 /// from the request's `Content-Length`, see
@@ -311,9 +312,8 @@ impl<'a> LocalEnv<'a> {
 /// uninitialised spare capacity (no zero fill), and **only the `n` bytes
 /// actually read** are copied.
 pub fn make_pull_closure(
-    jvm: jni::JavaVM,
-    stream: Arc<Global<JObject<'static>>>,
-    buf: Arc<Global<JByteArray<'static>>>,
+    stream: GlobalRef,
+    buf: StreamingChunkBuffer,
     buf_len: usize,
     methods: Option<&'static MethodCache>,
 ) -> impl FnMut() -> vespera_inprocess::RequestChunk + Send + 'static {
@@ -321,10 +321,14 @@ pub fn make_pull_closure(
     let mut consecutive_empty_reads = 0_u32;
     // When the current run of empty reads began (`None` = no run).
     let mut empty_run_started: Option<std::time::Instant> = None;
+    let mut source = Some((stream, buf));
     move || -> RequestChunk {
-        let stream_raw = stream.as_ref().as_raw();
-        let buf_raw: jbyteArray = buf.as_ref().as_raw();
-        let result = with_cached_daemon_raw_env(&jvm, |env| {
+        let Some((stream, buf)) = &source else {
+            return RequestChunk::End;
+        };
+        let vm = stream.vm().clone();
+        let (stream_raw, buf_raw): (jobject, jbyteArray) = (stream.as_raw(), buf.as_raw());
+        let result = with_cached_daemon_raw_env(&vm, |env| {
             // A thrown `read()` (cleared by the helper) aborts the request
             // body: a truncated upload must be rejected, never read as EOF or
             // a chunk.  No `ExceptionDescribe`: a client-aborted upload is
@@ -332,7 +336,7 @@ pub fn make_pull_closure(
             // SAFETY: `env` is this thread's env (from the daemon wrapper),
             // clean on entry (`CLEAN`: every callback on this thread leaves
             // it so); `stream_raw` / `buf_raw` are live global refs (the
-            // closure owns both `Global`s) of an `InputStream` and a `byte[]`.
+            // closure owns both) of an `InputStream` and a `byte[]`.
             let Ok(n) = (unsafe { input_stream_read(env, methods, stream_raw, buf_raw) }) else {
                 return RequestChunk::Error;
             };
@@ -341,8 +345,15 @@ pub fn make_pull_closure(
             // is a contract violation, and treating it as EOF would accept a
             // truncated upload as complete.
             if n == -1 {
-                consecutive_empty_reads = 0;
-                empty_run_started = None;
+                if let Some((stream, buf)) = source.take() {
+                    // SAFETY: `env` as above.
+                    unsafe {
+                        stream.delete(env);
+                        if let Some(buf) = Arc::into_inner(buf) {
+                            buf.delete(env);
+                        }
+                    }
+                }
                 return RequestChunk::End;
             }
             if n < 0 {
@@ -438,30 +449,37 @@ fn fallback_result<T>(env: &mut jni::Env<'_>, result: jni::errors::Result<T>) ->
 
 /// Deliver the response header through the caller's **local** `Consumer`
 /// ref on the native method's env: `NewByteArray` + `SetByteArrayRegion` +
-/// `CallVoidMethodA` + one `ExceptionCheck` + `DeleteLocalRef` (5 raw JNI
-/// calls).  `true` when `accept` returned normally; a failed allocation or a
-/// throwing consumer (both cleared) is `false` — a throwing header consumer
-/// is a FAILURE, so the body is never streamed over a header Java did not
-/// accept.
+/// `CallVoidMethodA` + one `ExceptionCheck` (4 raw JNI calls).  The header
+/// array (a few hundred bytes, one per dispatch) stays a local ref of the
+/// native frame, freed when the native method returns.  `true` when `accept`
+/// returned normally; a failed allocation or a throwing consumer (both
+/// cleared) is `false` — a throwing header consumer is a FAILURE, so the body
+/// is never streamed over a header Java did not accept.
 pub fn deliver_header_local(
     env: LocalEnv<'_>,
     consumer: jobject,
     methods: Option<&'static MethodCache>,
     header: &[u8],
 ) -> bool {
-    let env = env.ptr;
+    let Some(array) = header_array_local(env, header) else {
+        return false;
+    };
     // SAFETY: caller thread inside the native method (`LocalEnv`), clean on
     // entry; `consumer` is the caller's non-null local `Consumer` ref.
+    unsafe { consumer_accept(env.ptr, methods, consumer, array) }.is_ok()
+}
+
+/// `header` as a Java `byte[]`, a local ref of the native frame; `None` when
+/// it could not be allocated (cleared).
+pub fn header_array_local(env: LocalEnv<'_>, header: &[u8]) -> Option<jbyteArray> {
+    // SAFETY: caller thread inside the native method (`LocalEnv`), clean on
+    // entry.
     unsafe {
-        let Ok(array) = raw_jni::byte_array_from_slice(env, header) else {
-            let _ = raw_jni::take_exception(env);
-            return false;
-        };
-        let accepted = consumer_accept(env, methods, consumer, array);
-        // The header array is the only local ref created; free it now rather
-        // than at native return.
-        raw_jni::delete_local_ref(env, array);
-        accepted.is_ok()
+        let array = raw_jni::byte_array_from_slice(env.ptr, header).ok();
+        if array.is_none() {
+            let _ = raw_jni::take_exception(env.ptr);
+        }
+        array
     }
 }
 
@@ -570,8 +588,7 @@ unsafe fn input_stream_close(
 
 /// Run the cold-path scrub → `byte_array_from_slice` → `invoke` → scrub
 /// recipe shared by [`call_header_consumer_local`] and
-/// [`write_output_local`] ([`complete_future_local`] carries its own copy:
-/// it reports whether `complete()` was reached).
+/// [`write_output_local`].
 ///
 /// 1. Scrub any pending exception from the failed JNI call that routed
 ///    us here — `byte_array_from_slice` must NOT be invoked with an
@@ -652,50 +669,14 @@ pub fn write_output_local(
     })
 }
 
-/// Complete a `CompletableFuture` via a **local** reference, for the
-/// cold error / fallback paths of `dispatchAsync` that run on the JNI
-/// entry thread (where the original `future` local ref is still valid).
-///
-/// Uses the checked `call_method` — these paths are rare (oversized
-/// request, JNI conversion failure, VM-promotion / scheduling failure),
-/// so they do not need the cached-`JMethodID` fast path that
-/// [`complete_future`] uses for the per-dispatch hot completion on the
-/// worker thread.
-///
-/// The outcome mirrors [`complete_future`]: `ArrayAllocFailed` means the
-/// payload `byte[]` could not be allocated, so `complete()` never ran and the
-/// caller may retry with a smaller payload; `Invoked` means `complete()` ran
-/// (it resolved the future, found it resolved, or threw) and must not be
-/// repeated.
-pub fn complete_future_local(
-    env: &mut jni::Env<'_>,
-    future: &JObject<'_>,
-    bytes: &[u8],
-) -> CompleteAttempt {
-    clear_pending_exception(env);
-    let attempt =
-        env.byte_array_from_slice(bytes)
-            .map_or(CompleteAttempt::ArrayAllocFailed, |arr| {
-                let arr_obj: JObject = arr.into();
-                let _ = env.call_method(
-                    future,
-                    jni_str!("complete"),
-                    jni_sig!("(Ljava/lang/Object;)Z"),
-                    &[JValue::Object(&arr_obj)],
-                );
-                CompleteAttempt::Invoked
-            });
-    clear_pending_exception(env);
-    attempt
-}
-
 /// Whether a [`complete_future`] attempt actually reached
 /// `CompletableFuture.complete(byte[])` on the Java side.
 ///
 /// `dispatchAsync`'s always-complete fallback needs this distinction:
 /// its retry with a tiny error payload only makes sense when the first
 /// attempt never reached Java (allocating the response `byte[]` failed,
-/// e.g. OOM on a large response). Once `complete()` HAS been invoked,
+/// e.g. OOM on a large response, or the by-name lookup of the method did).
+/// Once `complete()` HAS been invoked,
 /// retrying re-enters the very same Java method — it cannot resolve a
 /// future whose own `complete()` throws, and it breaks the
 /// "`complete()` is invoked at most once per dispatch" contract that
@@ -707,14 +688,15 @@ pub enum CompleteAttempt {
     /// future, found it already resolved, or threw. The caller must NOT
     /// invoke it again.
     Invoked,
-    /// The response `byte[]` could not be allocated, so `complete()` was
-    /// never reached and the future is still unresolved — a retry with a
-    /// smaller payload is worthwhile.
-    ArrayAllocFailed,
+    /// The response `byte[]` could not be allocated (or the method not be
+    /// looked up), so `complete()` was never reached and the future is still
+    /// unresolved — a retry with a smaller payload is worthwhile.
+    NotReached,
 }
 
-/// Call `CompletableFuture.complete(byte[])` from a worker thread (the
-/// `dispatchAsync` completion) and leave the thread clean.
+/// Call `CompletableFuture.complete(byte[])`, from a worker thread (the
+/// `dispatchAsync` completion) or on the JNI entry thread (a dispatch that was
+/// never spawned), and leave the thread clean.
 ///
 /// `NewByteArray` + `SetByteArrayRegion` + `CallBooleanMethodA` + one
 /// `ExceptionCheck` + `DeleteLocalRef` (5 raw JNI calls; plus the
@@ -737,9 +719,9 @@ pub unsafe fn complete_future(env: *mut JNIEnv, future: jobject, bytes: &[u8]) -
         let Ok(array) = raw_jni::byte_array_from_slice(env, bytes) else {
             // OOM (pending, cleared here) or a payload too long for Java.
             let _ = raw_jni::take_exception(env);
-            return CompleteAttempt::ArrayAllocFailed;
+            return CompleteAttempt::NotReached;
         };
-        match method_cache_raw(env) {
+        let attempt = match method_cache_raw(env) {
             Some(cache) => {
                 // Resolved on `java.util.concurrent.CompletableFuture` as
                 // `(Ljava/lang/Object;)Z` (class pinned); one object argument.
@@ -750,6 +732,7 @@ pub unsafe fn complete_future(env: *mut JNIEnv, future: jobject, bytes: &[u8]) -
                     cache.future_complete.raw(),
                     &[obj_arg(array)],
                 );
+                CompleteAttempt::Invoked
             }
             None => with_env_view(env, |env| {
                 let future = JObject::from_raw(env, future);
@@ -760,11 +743,16 @@ pub unsafe fn complete_future(env: *mut JNIEnv, future: jobject, bytes: &[u8]) -
                     jni_sig!("(Ljava/lang/Object;)Z"),
                     &[JValue::Object(&array)],
                 );
-                let _ = fallback_result(env, completed.map(|_| ()));
+                clear_pending_exception(env);
+                match completed {
+                    Ok(_) | Err(jni::errors::Error::JavaException) => CompleteAttempt::Invoked,
+                    // The lookup failed (it never reports `JavaException`).
+                    Err(_) => CompleteAttempt::NotReached,
+                }
             }),
-        }
+        };
         raw_jni::delete_local_ref(env, array);
-        CompleteAttempt::Invoked
+        attempt
     }
 }
 

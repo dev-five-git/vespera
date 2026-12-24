@@ -41,13 +41,12 @@
 //! contract: without it the boundary is a convention, not an enforcement.
 
 use jni::EnvUnowned;
-use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteBuffer, JClass};
 use jni::sys::{jint, jlong};
 
 use super::{
     block_on_shared_runtime, clear_pending_exception, discard_panic_payload, panic_wire,
-    runtime_unavailable_wire, streaming_buffer::drain_graveyard,
+    runtime_unavailable_wire, streaming_buffer::drain_graveyard, with_env_or_throw,
 };
 
 // Overflow stash + the resumable / fetch / discard symbols bound to
@@ -304,48 +303,46 @@ fn run_direct_symbol<'local>(
     dispatch: impl FnOnce(&[u8], &mut [u8]) -> Option<jint>,
 ) -> jint {
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unowned_env
-            .with_env(|env| -> jni::errors::Result<jint> {
-                drain_graveyard();
-                if in_buf.is_null() || out_buf.is_null() {
-                    let _ = env.throw_new(
-                        jni::jni_str!("java/lang/IllegalArgumentException"),
-                        jni::jni_str!("in and out direct buffers must not be null"),
-                    );
-                    return Ok(DIRECT_UNREPRESENTABLE);
-                }
-                // Resolve the OUTPUT buffer FIRST, so any *later* failure
-                // (notably an invalid `in_buf`) can still write a decodable
-                // wire response into it instead of throwing — upholding the
-                // dispatch* family contract that every failure yields a wire
-                // response.  An output-resolution failure (null ⇒ heap buffer,
-                // or JVM trouble) has no buffer to write into, so it propagates
-                // via `?` → the RuntimeException `resolve` maps it to (defense
-                // in depth behind the Java-side isDirect()/isReadOnly() guard).
-                let (out_addr, out_cap) = direct_region(env, out_buf)?;
-                debug_assert!(
-                    !out_addr.is_null(),
-                    "JNI direct output buffer address must be non-null"
+        with_env_or_throw(&mut unowned_env, |env| {
+            drain_graveyard();
+            if in_buf.is_null() || out_buf.is_null() {
+                let _ = env.throw_new(
+                    jni::jni_str!("java/lang/IllegalArgumentException"),
+                    jni::jni_str!("in and out direct buffers must not be null"),
                 );
-                // An address-level failure of a non-null `in_buf` (a heap /
-                // non-direct buffer) becomes the `400` wire of
-                // `dispatch_regions`.  GetDirectBufferAddress returns NULL
-                // without raising a Java exception, but clear defensively so
-                // the wire response is delivered with no exception in flight.
-                let input = direct_region(env, in_buf).map_or_else(
-                    |_| {
-                        clear_pending_exception(env);
-                        None
-                    },
-                    |(addr, cap)| Some((addr.cast_const(), cap)),
-                );
-                // SAFETY: both regions were just resolved from direct buffers
-                // pinned by their live `in_buf` / `out_buf` local refs for the
-                // whole call (invariant 1 of `dispatchDirect0`); `out_buf` is
-                // writable by the Java wrapper's `isReadOnly()` guard (SEC-2).
-                Ok(unsafe { dispatch_regions(input, in_len, out_addr, out_cap, dispatch) })
-            })
-            .resolve::<ThrowRuntimeExAndDefault>()
+                return Ok(DIRECT_UNREPRESENTABLE);
+            }
+            // Resolve the OUTPUT buffer FIRST, so any *later* failure
+            // (notably an invalid `in_buf`) can still write a decodable
+            // wire response into it instead of throwing — upholding the
+            // dispatch* family contract that every failure yields a wire
+            // response.  An output-resolution failure (null ⇒ heap buffer,
+            // or JVM trouble) has no buffer to write into, so it propagates
+            // via `?` → the RuntimeException `resolve` maps it to (defense
+            // in depth behind the Java-side isDirect()/isReadOnly() guard).
+            let (out_addr, out_cap) = direct_region(env, out_buf)?;
+            debug_assert!(
+                !out_addr.is_null(),
+                "JNI direct output buffer address must be non-null"
+            );
+            // An address-level failure of a non-null `in_buf` (a heap /
+            // non-direct buffer) becomes the `400` wire of
+            // `dispatch_regions`.  GetDirectBufferAddress returns NULL
+            // without raising a Java exception, but clear defensively so
+            // the wire response is delivered with no exception in flight.
+            let input = direct_region(env, in_buf).map_or_else(
+                |_| {
+                    clear_pending_exception(env);
+                    None
+                },
+                |(addr, cap)| Some((addr.cast_const(), cap)),
+            );
+            // SAFETY: both regions were just resolved from direct buffers
+            // pinned by their live `in_buf` / `out_buf` local refs for the
+            // whole call (invariant 1 of `dispatchDirect0`); `out_buf` is
+            // writable by the Java wrapper's `isReadOnly()` guard (SEC-2).
+            Ok(unsafe { dispatch_regions(input, in_len, out_addr, out_cap, dispatch) })
+        })
     }));
     guarded.unwrap_or_else(|payload| {
         discard_panic_payload(payload);

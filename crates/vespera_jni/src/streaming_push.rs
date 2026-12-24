@@ -12,7 +12,7 @@ use jni::{JValue, jni_sig, jni_str};
 
 use super::{LocalEnv, MethodCache, fallback_result, with_env_view};
 use crate::jni_impl::clear_pending_exception;
-use crate::jni_impl::streaming_buffer::{Retained, StreamingChunkBuffer, retain_array};
+use crate::jni_impl::streaming_buffer::{PushArray, Retained, StreamingChunkBuffer, retain_array};
 use crate::raw_jni::{self, Thrown, int_arg, obj_arg};
 
 /// The response-body sink shared by every streaming JNI entry point that
@@ -32,7 +32,7 @@ use crate::raw_jni::{self, Thrown, int_arg, obj_arg};
 /// time a frame does not fit, so a large body still crosses JNI in
 /// chunk-sized segments while an SSE stream of small events keeps a 16 KiB
 /// array.  A grown array is a local reference of the native frame; [`Self::finish`]
-/// hands it back to the per-thread pool.
+/// hands it to the per-thread pool.
 ///
 /// `reached` (when given) is set as soon as the sink accepts ANY segment of
 /// a chunk, so the non-header symbols can tell "bytes reached Java" apart
@@ -42,14 +42,16 @@ pub struct LocalPush<'a> {
     env: LocalEnv<'a>,
     stream: jobject,
     methods: Option<&'static MethodCache>,
-    /// The array segments are written through: the pooled one, or `local`.
+    /// The array segments are written through.
     array: jbyteArray,
     array_len: usize,
     /// Keeps the pooled global alive while `array` may point at it.
-    _pooled: StreamingChunkBuffer,
-    /// A grown array (a local ref of the native frame) that replaced the
-    /// pooled one; deleted when superseded, promoted by [`Self::finish`].
-    local: Option<jbyteArray>,
+    _pooled: Option<StreamingChunkBuffer>,
+    /// `array` is a local ref of the native frame (a weakly pooled or a grown
+    /// one): deleted when superseded, else freed with the frame.
+    is_local: bool,
+    /// `array` replaced the checked-out one: [`Self::finish`] pools it.
+    grown: bool,
     chunk_size: usize,
     /// Largest frame this dispatch asked to write (capped at `chunk_size`):
     /// the pool's shrink policy input.
@@ -77,20 +79,24 @@ impl<'a> LocalPush<'a> {
     pub fn new(
         env: LocalEnv<'a>,
         stream: &JObject<'_>,
-        buf: StreamingChunkBuffer,
+        buf: PushArray,
         buf_len: usize,
         methods: Option<&'static MethodCache>,
         reached: Option<&'a Cell<bool>>,
     ) -> Self {
-        let array: jbyteArray = buf.as_ref().as_raw();
+        let (array, pooled) = match buf {
+            PushArray::Global(global) => (global.as_raw(), Some(global)),
+            PushArray::Local(local) => (local, None),
+        };
         Self {
             env,
             stream: stream.as_raw(),
             methods,
             array,
             array_len: buf_len,
-            _pooled: buf,
-            local: None,
+            is_local: pooled.is_none(),
+            _pooled: pooled,
+            grown: false,
             chunk_size: crate::jni_impl::streaming_chunk_size().max(buf_len),
             needed: 0,
             reached,
@@ -171,31 +177,31 @@ impl<'a> LocalPush<'a> {
             let _ = unsafe { raw_jni::take_exception(self.env.ptr) };
             return;
         };
-        if let Some(old) = self.local.replace(array) {
-            // SAFETY: `old` is a local ref this sink created and no longer
-            // uses (nothing else holds it).
-            unsafe { raw_jni::delete_local_ref(self.env.ptr, old) };
+        if self.is_local {
+            // SAFETY: a local ref of this native frame that only this sink
+            // holds, and no longer uses.
+            unsafe { raw_jni::delete_local_ref(self.env.ptr, self.array) };
         }
         self.array = array;
         self.array_len = target;
+        self.is_local = true;
+        self.grown = true;
     }
 
     /// End of the dispatch (it returned normally): promote a grown array to the
-    /// pool's (strong or weak) global ref and free its local ref.
+    /// pool's (strong or weak) global ref.  Its local ref goes with the native
+    /// frame, which ends right after.
     pub fn finish(self, env: &mut jni::Env<'_>) -> PushReport {
-        let grown = self.local.and_then(|local| {
-            // SAFETY: `local` is a live local `byte[]` ref of this native
-            // frame created by `ensure_capacity`; the wrapper does not own it
-            // (no delete on drop), and it is deleted right below.
-            let array = unsafe { JByteArray::from_raw(env, local) };
-            let promoted = retain_array(env, &array, self.array_len, None).ok();
-            if promoted.is_none() {
-                clear_pending_exception(env);
+        let mut grown = None;
+        if self.grown {
+            // SAFETY: a live local `byte[]` ref of this native frame created
+            // by `ensure_capacity`; the wrapper does not own it.
+            let array = unsafe { JByteArray::from_raw(env, self.array) };
+            match retain_array(env, &array, self.array_len, None) {
+                Ok(retained) => grown = Some((retained, self.array_len)),
+                Err(_) => clear_pending_exception(env),
             }
-            // SAFETY: as above; never used again.
-            unsafe { raw_jni::delete_local_ref(env.get_raw(), local) };
-            promoted.map(|retained| (retained, self.array_len))
-        });
+        }
         PushReport {
             needed: self.needed,
             grown,
