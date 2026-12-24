@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletResponseWrapper;
 import org.springframework.http.HttpHeaders;
 import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.context.request.async.DeferredResult;
 
 import java.io.IOException;
 
@@ -79,18 +80,39 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     private ProxyOutputStream stream;
     /** A write / flush failed ({@link #rawResponse} only): the response is unusable. */
     private boolean ioFailed;
-    /**
-     * Values of filter-set {@code Access-Control-*} headers a Rust value
-     * replaced ({@code cors=rust}), restored by {@link #resetProxyOutput()}.
-     * Lazily created.
-     */
-    private Map<String, List<String>> replacedCors;
-    /**
-     * Set once the ASYNC request ended (timeout, error, completion). Guarded by
-     * this wrapper's own monitor (it is created per request by the proxy and
-     * nothing else locks it), against the ASYNC executor's header writes.
-     */
-    private boolean asyncClosed;
+    /** Created by the first use of {@link #rare()}: {@code null} for almost every request. */
+    private Rare rare;
+
+    /** State only an {@code ASYNC} request has, or one whose Rust CORS header replaced a filter's. */
+    private static final class Rare {
+        /**
+         * Values of filter-set {@code Access-Control-*} headers a Rust value
+         * replaced ({@code cors=rust}), restored by {@link #resetProxyOutput()}.
+         * Lazily created.
+         */
+        Map<String, List<String>> replacedCors;
+        /**
+         * Set once the ASYNC request ended (timeout, error, completion). Guarded by
+         * the wrapper's own monitor (it is created per request by the proxy and
+         * nothing else locks it), against the ASYNC executor's header writes.
+         */
+        boolean asyncClosed;
+        /** What answers the ASYNC request. */
+        DeferredResult<?> asyncResult;
+        /** Whether {@link VesperaAsyncResponseBodyAdvice} writes the answer (an {@link AsyncAnswer}). */
+        boolean adviceWrites;
+        /** The {@code Content-Type} the response had before the ASYNC request started. */
+        String filterContentType;
+        /** Written by the async response executor, read by the async dispatch thread. */
+        volatile DeferredValidators deferredValidators;
+    }
+
+    private synchronized Rare rare() {
+        if (rare == null) {
+            rare = new Rare();
+        }
+        return rare;
+    }
 
     /**
      * @param requestIdHeader header carrying the request id, or {@code null} when disabled
@@ -208,10 +230,11 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         if (current == null || current.isEmpty()) {
             return;
         }
-        if (replacedCors == null) {
-            replacedCors = new LinkedHashMap<>();
+        Rare state = rare();
+        if (state.replacedCors == null) {
+            state.replacedCors = new LinkedHashMap<>();
         }
-        replacedCors.putIfAbsent(name, new ArrayList<>(current));
+        state.replacedCors.putIfAbsent(name, new ArrayList<>(current));
     }
 
     private enum CorsAction { ADD, REPLACE, DROP }
@@ -243,21 +266,55 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      */
     record DeferredValidators(Object body, HttpHeaders headers) {}
 
-    /** Written by the async response executor, read by the async dispatch thread. */
-    private volatile DeferredValidators deferredValidators;
-
     void deferValidators(Object body, HttpHeaders validators) {
-        deferredValidators = new DeferredValidators(body, validators);
+        rare().deferredValidators = new DeferredValidators(body, validators);
     }
 
     /** The validators deferred for the entity whose body is {@code body} (identity), or {@code null}. */
     HttpHeaders takeDeferredValidators(Object body) {
-        DeferredValidators deferred = deferredValidators;
+        Rare state = rare;
+        DeferredValidators deferred = state == null ? null : state.deferredValidators;
         if (deferred == null || deferred.body() != body) {
             return null;
         }
-        deferredValidators = null;
+        state.deferredValidators = null;
         return deferred.headers();
+    }
+
+    /**
+     * The request is dispatched {@code ASYNC} (on its own thread, before the
+     * native call); {@code adviceWrites}: {@link VesperaAsyncResponseBodyAdvice}
+     * writes its answer.
+     */
+    void startAsync(boolean adviceWrites) {
+        Rare state = rare();
+        state.adviceWrites = adviceWrites;
+        state.filterContentType = getContentType();
+    }
+
+    /** {@code result} answers this request. */
+    void answeredBy(DeferredResult<?> result) {
+        rare().asyncResult = result;
+    }
+
+    boolean adviceWrites() {
+        return rare != null && rare.adviceWrites;
+    }
+
+    /** The answer the advice writes: the result that won, or {@code null} when Spring's entity is complete. */
+    AsyncAnswer asyncAnswer() {
+        Rare state = rare;
+        return state != null && state.asyncResult != null
+                && state.asyncResult.getResult() instanceof AsyncAnswer answer ? answer : null;
+    }
+
+    String filterContentType() {
+        return rare == null ? null : rare.filterContentType;
+    }
+
+    /** This request's wrapper for the response of its async dispatch. */
+    ProxyServletResponse forDispatch(HttpServletResponse dispatched) {
+        return new ProxyServletResponse(dispatched, requestIdHeader, requestId, cors);
     }
 
     /**
@@ -279,7 +336,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
             return entityHeaders;
         }
         synchronized (this) {
-            if (asyncClosed) {
+            if (rare().asyncClosed) {
                 return entityHeaders;
             }
             boolean[] clash = {false};
@@ -318,7 +375,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
      */
     void closeAsync() {
         synchronized (this) {
-            asyncClosed = true;
+            rare().asyncClosed = true;
         }
     }
 
@@ -436,10 +493,10 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
                 foreign.put(name, values);
             }
         }
-        if (replacedCors != null) {
+        if (rare != null && rare.replacedCors != null) {
             // A filter-set CORS header a Rust value replaced (cors=rust): its
             // Rust value was dropped above, put the filter's back.
-            replacedCors.forEach((name, values) -> {
+            rare.replacedCors.forEach((name, values) -> {
                 if (!containsName(foreign, name)) {
                     foreign.put(name, values);
                 }
@@ -467,7 +524,9 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         writtenNames = null;
         writtenValues = null;
         writtenCount = 0;
-        replacedCors = null;
+        if (rare != null) {
+            rare.replacedCors = null;
+        }
         upstreamRequestId = false;
         if (defaultApplied) {
             applyDefaultRequestId();

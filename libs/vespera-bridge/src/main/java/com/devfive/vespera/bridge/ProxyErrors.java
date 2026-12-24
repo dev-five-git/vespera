@@ -115,9 +115,11 @@ final class ProxyErrors {
 
     /** The same error as a {@link ResponseEntity} (ASYNC completion). */
     static ResponseEntity<byte[]> entity(int status, String message) {
+        byte[] body = bytes(message);
         return ResponseEntity.status(HttpStatusCode.valueOf(status))
                 .contentType(MEDIA_TYPE)
-                .body(bytes(message));
+                .contentLength(body.length)
+                .body(body);
     }
 
     /**

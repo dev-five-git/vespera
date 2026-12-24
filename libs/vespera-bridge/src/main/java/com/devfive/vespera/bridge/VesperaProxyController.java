@@ -96,6 +96,8 @@ public class VesperaProxyController {
     private volatile boolean contextClosing;
     /** {@code Access-Control-*} de-duplication mode, or {@code null} (none). */
     private final CorsHandling cors;
+    /** Whether {@link VesperaAsyncResponseBodyAdvice} runs in the context of the last ASYNC request. */
+    private volatile VesperaAsyncResponseBodyAdvice.Registration asyncAdvice;
 
     /** Body of the proxy's own {@code 404} for an app outside {@code exposed-apps}. */
     static final String UNKNOWN_APP_MSG = "vespera app is not exposed by this proxy";
@@ -546,9 +548,15 @@ public class VesperaProxyController {
             boolean virtualThread) throws IOException {
         switch (mode) {
             case ASYNC:
-                // A body without a Rust Content-Type is written by
-                // VesperaAsyncResponseBodyAdvice (no negotiated type).
+                // The answer is written by VesperaAsyncResponseBodyAdvice.
                 VesperaAsyncResponseBodyAdvice.markProxied(request, response);
+                VesperaAsyncResponseBodyAdvice.Registration known = asyncAdvice;
+                VesperaAsyncResponseBodyAdvice.Registration advice =
+                        VesperaAsyncResponseBodyAdvice.registration(request, known);
+                if (advice != known) {
+                    asyncAdvice = advice;
+                }
+                response.startAsync(advice.everywhere());
                 return dispatchAsyncFlow(wireReq, method, response, exchange);
             case STREAMING:
                 // Status and headers commit through the header callback before
