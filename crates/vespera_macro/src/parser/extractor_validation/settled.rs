@@ -5,15 +5,15 @@
 //! have stored each with the place it is declared at, `#[route]` the signature
 //! of each handler, and the collector knows what a file imports and declares
 //! (`collector::FileScope`), so the words of the signatures are looked up there.
-//! What is not that plain (a handler that is not stored or shares its name, a
-//! type of a route file no derive stored) is left to the parse: a file may be
-//! parsed for nothing, never settled for nothing.
+//! What is not that plain (a handler that is not stored or shares its name with
+//! one of another signature, a type of a route file no derive stored) is left to
+//! the parse: a file may be parsed for nothing, never settled for nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::collector::FileScope;
+use crate::collector::{FileScope, one_signature};
 use crate::metadata::{CollectedMetadata, RouteMetadata, StructMetadata};
 use crate::openapi_generator::{PathKeys, Words, before_return, declared_ident, next_path};
 use crate::route_impl::StoredRouteInfo;
@@ -98,9 +98,10 @@ fn named_types<'a>(
     let module = routes.first()?.module_path.as_str();
     let plain = routes.iter().all(|route| {
         let name = unraw(&route.function_name);
+        let alone = handlers.get(name.as_str()) == Some(&1);
         route.module_path == module
-            && handlers.get(name.as_str()) == Some(&1)
             && signed.contains(&name)
+            && (alone || one_signature(Path::new(file), &name))
     });
     if !plain {
         return None;
@@ -319,6 +320,18 @@ mod tests {
         "#[derive(Schema)] struct Body; struct Other;
         #[cfg(a)] #[route] pub async fn f(Json(b): Json<Body>) {}
         #[cfg(not(a))] #[route] pub async fn f(Json(b): Json<Other>) {}",
+        false
+    )]
+    #[case::twins_written_alike(
+        "#[derive(Schema)] struct Body;
+        #[cfg(a)] #[route] pub async fn f(Json(b): Json<Body>) {}
+        #[cfg(not(a))] #[route] pub async fn f(Json(b): Json<Body>) { drop(b) }",
+        true
+    )]
+    #[case::plain_twins_written_alike(
+        "struct Body;
+        #[cfg(a)] #[route] pub async fn f(Json(b): Json<Body>) {}
+        #[cfg(not(a))] #[route] pub async fn f(Json(b): Json<Body>) { drop(b) }",
         false
     )]
     #[case::imported(

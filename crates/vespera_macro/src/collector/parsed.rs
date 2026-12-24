@@ -56,7 +56,7 @@ pub(super) fn signature_is_read_off<'a>(
 
 /// Whether the handlers of `file` called `name` (unraw), `#[cfg]` twins, are
 /// known to have one signature: the entry of any of them holds it then.
-fn one_signature(file: &Path, name: &str) -> bool {
+pub fn one_signature(file: &Path, name: &str) -> bool {
     let facts = file_facts::of(file);
     let places = facts.as_ref().and_then(|facts| facts.places.as_ref());
     let text = file_cache::get_file_content(file);

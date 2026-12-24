@@ -22,6 +22,7 @@ pub use item_scan::{
     Import, Leaf, Outlined, OutlinedItem, derive_names, document_hash, facet_text, job_file,
     leaves, names_modules, outline, placed, route_file as parse_route_file,
 };
+pub use parsed::one_signature;
 pub use path_scan::{fingerprints_from_scan, scan_route_folder};
 pub use unstored::{documented_off_file, unstored_handlers};
 
