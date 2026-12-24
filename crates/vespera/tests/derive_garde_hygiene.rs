@@ -1,7 +1,8 @@
 //! The `garde::Validate` impl of `#[derive(Schema)]` in a crate that is not kind to it: names
 //! in scope that a pattern or a method call would read, lints the crate forbids, no prelude,
-//! deprecated fields. The impl reads its fields through `self`, spells every path and carries
-//! no lint attribute, so none of these reaches it (each was a compile error or a warning).
+//! deprecated fields, fields the crate reads nowhere. The impl reads every field through
+//! `self`, spells every path and carries no lint attribute, so none of these reaches it (each
+//! was a compile error or a warning).
 #![cfg(feature = "validation")]
 #![forbid(unused_variables, unused_mut, unused_parens)]
 #![deny(warnings)]
@@ -57,8 +58,7 @@ mod columns {
 #[test]
 fn fields_named_like_items_in_scope_are_validated() {
     assert_eq!(columns::columns().4, 3);
-    let accepted = user(1, "a");
-    assert_eq!((accepted.id, report(&accepted)), (1, String::new()));
+    assert_eq!(report(&user(1, "a")), "");
     let refused = columns::User {
         age: Some(17),
         tags: vec![String::new(); 2],
@@ -179,6 +179,49 @@ fn a_deprecated_field_is_validated_without_a_warning() {
     };
     assert_eq!(value.new, "a");
     assert_eq!(report(&value), "old: length is lower than 1\n");
+}
+
+/// Only the impl reads these fields: a rule on one is no reason for a `dead_code` warning
+/// about the others. None of a derive's other impls counts as a read.
+#[derive(Debug, Clone, vespera::Schema)]
+struct Ignored {
+    #[schema(min_length = 1)]
+    name: String,
+    note: Option<String>,
+    #[deprecated]
+    old: Vec<u8>,
+    #[schema(unique_items)]
+    tags: Vec<String>,
+    #[serde(skip)]
+    #[schema(minimum = 1)]
+    cache: u8,
+}
+
+/// Every rule is on a field serde skips: the impl has no check, and reads the fields.
+#[derive(Debug, Clone, vespera::Schema)]
+struct IgnoredWhole {
+    note: Option<String>,
+    #[serde(skip)]
+    #[schema(minimum = 1)]
+    cache: u8,
+}
+
+#[test]
+fn a_field_without_a_check_is_no_dead_code() {
+    #[allow(deprecated)]
+    let ignored = Ignored {
+        name: String::new(),
+        note: None,
+        old: Vec::new(),
+        tags: Vec::new(),
+        cache: 0,
+    };
+    let whole = IgnoredWhole {
+        note: None,
+        cache: 0,
+    };
+    assert_eq!(report(&ignored), "name: length is lower than 1\n");
+    assert_eq!(report(&whole), "");
 }
 
 /// Deprecated types, and types whose fields name one with the lint allowed: the items of the
