@@ -298,14 +298,19 @@ fn find_duplicate_operation_id_reports_both_locations() {
 
 // A route with both a stored signature and its file's AST (the stored one
 // returns `i32`, the file's `String`, so the response schema tells which was
-// read). In a file that declares a test-only route the AST decides: the stored
-// entry may be the test-only twin (R96-MR0-M1). In any other file the stored
+// read). When a test-only route of the file has its name the AST decides: the
+// stored entry may be the test-only twin (R96-MR0-M1). Any other stored
 // signature is the handler's own and is built on a worker, whatever AST the
-// collector kept (a gated handler makes it read the file whole).
+// collector kept (a gated handler, or a test-only one, makes it read the file
+// whole).
 #[rstest]
-#[case::file_with_a_test_only_route(true, "string")]
-#[case::any_other_file(false, "integer")]
-fn route_storage_and_file_ast_of_one_handler(#[case] test_only_file: bool, #[case] expected: &str) {
+#[case::the_twin_of_a_test_only_route(Some("get_users"), "string")]
+#[case::beside_a_test_only_route(Some("only_in_tests"), "integer")]
+#[case::any_other_file(None, "integer")]
+fn route_storage_and_file_ast_of_one_handler(
+    #[case] test_only: Option<&str>,
+    #[case] expected: &str,
+) {
     let route_file_path = "/virtual/users.rs".to_string();
     let route_src = "pub fn get_users() -> String { \"users\".to_string() }";
     let stored_src = "fn get_users () -> i32";
@@ -317,15 +322,12 @@ fn route_storage_and_file_ast_of_one_handler(#[case] test_only_file: bool, #[cas
     metadata
         .routes
         .push(route_meta("GET", "/users", "get_users", &route_file_path));
-    if test_only_file {
-        metadata
-            .test_only_routes
-            .push(crate::metadata::TestOnlyRoute {
-                file_path: route_file_path.clone(),
-                function_name: "only_in_tests".to_string(),
-                method: "get".to_string(),
-            });
-    }
+    let test_only = test_only.map(|name| crate::metadata::TestOnlyRoute {
+        file_path: route_file_path.clone(),
+        function_name: name.to_string(),
+        method: "get".to_string(),
+    });
+    metadata.test_only_routes.extend(test_only);
 
     let route_storage = vec![StoredRouteInfo {
         own_test_only: false,

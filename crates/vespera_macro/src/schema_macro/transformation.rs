@@ -41,7 +41,7 @@ use super::module_scope::{
     Namespace, Resolved, module_scope, path_readable_from, path_tokens, resolve_name,
     resolve_value_name,
 };
-use super::type_utils::{external_globs, is_prelude_name, is_std_resolved};
+use super::type_utils::{external_glob, is_prelude_name, is_std_resolved, several_external_globs};
 use crate::parser::extract_rename_all_for;
 use crate::parser::schema::{SerdeSide, extract_field_rename_for, rename_field};
 
@@ -413,12 +413,8 @@ pub(super) fn glob_supplied(segments: &[String], module_path: &[String]) -> Opti
         return None;
     }
     let scope = module_scope(module_path)?;
-    let mut globs = external_globs(&scope);
-    let glob = globs.next()?;
-    globs
-        .next()
-        .is_none()
-        .then(|| glob.iter().chain(segments).cloned().collect())
+    let glob = external_glob(&scope)?;
+    (!several_external_globs(&scope)).then(|| glob.iter().chain(segments).cloned().collect())
 }
 
 /// `path` resolved in `module_path` (`None` when it has a leading `::` or

@@ -12,7 +12,7 @@ use std::{
 };
 
 /// How many fresh names [`create_temp`] tries when one is already taken.
-const TEMP_ATTEMPTS: u32 = 8;
+pub(super) const TEMP_ATTEMPTS: u32 = 8;
 
 /// Renames [`rename_over`] makes before giving up: a reader that holds the
 /// target open (Windows std opens without `FILE_SHARE_DELETE`) fails a rename
@@ -63,13 +63,22 @@ pub(super) fn process_token() -> u64 {
 /// never truncated, the next one is tried.
 pub(super) fn create_temp(path: &Path, file_name: &str) -> io::Result<(PathBuf, std::fs::File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    create_temp_counted(path, file_name, &COUNTER)
+}
+
+/// [`create_temp`] with the counter its names end in given.
+pub(super) fn create_temp_counted(
+    path: &Path,
+    file_name: &str,
+    counter: &AtomicU64,
+) -> io::Result<(PathBuf, std::fs::File)> {
     let token = process_token();
     let mut last = None;
     for _ in 0..TEMP_ATTEMPTS {
         let temp = path.with_file_name(format!(
             ".{file_name}.{}-{token:016x}-{}.tmp",
             std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            counter.fetch_add(1, Ordering::Relaxed)
         ));
         match std::fs::OpenOptions::new()
             .write(true)

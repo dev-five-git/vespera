@@ -28,6 +28,9 @@ use crate::{
 type FnIndex<'a> = HashMap<String, HashMap<String, Option<&'a syn::ItemFn>>>;
 type StorageFnSigs<'a> = HashMap<(Option<String>, &'a str), Option<&'a str>>;
 
+/// Per route file (normalized path): the handler names of its test-only routes.
+type TestOnlyNames<'a> = HashMap<String, HashSet<&'a str>>;
+
 /// An AST-backed route job: route index, metadata, signature, and the AST of
 /// the file that declares it (for same-file alias lookup).
 type AstJob<'a> = (
@@ -50,9 +53,15 @@ fn expanded_signature<'a>(
     if !crate::parser::needs_alias_expansion(sig) {
         return std::borrow::Cow::Borrowed(sig);
     }
-    let mut expanded = sig.clone();
     let file_path =
         Some(std::path::Path::new(file_path)).filter(|path| !path.as_os_str().is_empty());
+    // Nor one of the names in it: the expansion reads the whole file for each of its
+    // handlers.
+    if file_path.is_some_and(|path| !crate::parser::return_type_may_name_alias(sig, path, src_dir))
+    {
+        return std::borrow::Cow::Borrowed(sig);
+    }
+    let mut expanded = sig.clone();
     // The route's stored signature is already expanded from the handler's own
     // module by `#[route]`; a signature still naming an alias is looked up here.
     if crate::parser::expand_return_type_alias(&mut expanded, file_path, file_ast, src_dir) {
@@ -117,11 +126,12 @@ pub(super) fn build_path_items(
     // and the main-loop AST lookup match regardless of path format — a raw
     // key misses when the `#[route]` span path differs from the collector's
     // `file_cache` key, needlessly re-parsing the signature on a worker.
-    let test_only_files: HashSet<String> = metadata
-        .test_only_routes
-        .iter()
-        .map(|test_only| normalize_path_key(&test_only.file_path, &cwd))
-        .collect();
+    let mut test_only_names = TestOnlyNames::new();
+    for test_only in &metadata.test_only_routes {
+        let file = normalize_path_key(&test_only.file_path, &cwd);
+        let names = test_only_names.entry(file).or_default();
+        names.insert(&test_only.function_name);
+    }
     let fn_index = route_fn_index(file_cache, &cwd);
     let file_by_key: HashMap<String, &syn::File> = file_cache
         .iter()
@@ -132,7 +142,7 @@ pub(super) fn build_path_items(
     // so the expensive `syn::parse_str` + operation build runs on worker
     // threads below; `syn` ASTs are not `Send`, which is also why
     // fn_index-backed routes stay on this thread.
-    let storage_fn_sigs = build_storage_fn_sigs(route_storage, &fn_index, &test_only_files, &cwd);
+    let storage_fn_sigs = build_storage_fn_sigs(route_storage, &fn_index, &test_only_names, &cwd);
 
     // Split routes by signature source. `idx` preserves the original
     // route order so PathItem operations are applied deterministically
@@ -573,35 +583,37 @@ pub fn find_duplicate_operation_id(
 /// The stored signature of each `#[route]` handler, by file and fn name
 /// (`None` for a name stored twice).
 ///
-/// A handler of a file that declares a test-only route (`test_only_files`) is
-/// left to the file's AST when `fn_index` resolves its name: the stored entry
+/// A handler with the name of a test-only route of its file (`test_only_names`) is
+/// left to the file's AST when `fn_index` resolves the name: the stored entry
 /// may be the test-only twin, and the document describes the production one
-/// (R96-MR0-M1). In every other file the stored entry is the fn the AST shows
+/// (R96-MR0-M1). Any other stored entry is the fn the AST shows
 /// under that name, so its signature is used even when the collector kept the
-/// AST (a file with a handler behind a `#[cfg(..)]` the build cannot count on
-/// is read whole): it is alias-expanded already and its operation is built on
-/// a worker. Building those from the AST instead ran every route of such a
-/// file on the calling thread, alias lookup included (500 routes: 66 ms
-/// against 11 ms).
+/// AST (a file with a test-only route, or with a handler behind a `#[cfg(..)]`
+/// the build cannot count on, is read whole): it is alias-expanded already and
+/// its operation is built on a worker. Building those from the AST instead ran
+/// every route of such a file on the calling thread, alias lookup included (500
+/// routes: 66 ms against 11 ms).
 fn build_storage_fn_sigs<'a>(
     route_storage: &'a [StoredRouteInfo],
     fn_index: &FnIndex<'_>,
-    test_only_files: &HashSet<String>,
+    test_only_names: &TestOnlyNames<'_>,
     cwd: &std::path::Path,
 ) -> StorageFnSigs<'a> {
     let mut storage = HashMap::with_capacity(route_storage.len());
     for s in route_storage {
         // Canonicalise the stored path ONCE per route (it allocates + folds
         // path components + display-renders) and reuse it for both the
-        // `already_in_ast` skip check (by reference) and the storage key (by
+        // twin check (by reference) and the storage key (by
         // move) — the prior code ran the full normalization twice per route.
         let norm_fp = s.file_path.as_deref().map(|fp| normalize_path_key(fp, cwd));
-        let already_in_ast = norm_fp
-            .as_ref()
-            .filter(|fp| test_only_files.contains(*fp))
-            .and_then(|fp| fn_index.get(fp))
-            .is_some_and(|fns| fns.get(&s.fn_name).is_some_and(Option::is_some));
-        if already_in_ast {
+        let twin_in_ast = norm_fp.as_ref().is_some_and(|fp| {
+            let names = test_only_names.get(fp);
+            names.is_some_and(|names| names.contains(s.fn_name.as_str()))
+                && fn_index
+                    .get(fp)
+                    .is_some_and(|fns| fns.get(&s.fn_name).is_some_and(Option::is_some))
+        });
+        if twin_in_ast {
             continue;
         }
         let key = (norm_fp, s.fn_name.as_str());

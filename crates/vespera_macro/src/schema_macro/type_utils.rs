@@ -607,9 +607,7 @@ impl TypeResolver<'_> {
         let sea_orm_prelude_name = sea_orm_glob.is_some()
             && segment.arguments.is_none()
             && SEA_ORM_PRELUDE_NAMES.contains(&name.as_str());
-        let several_external_globs = self
-            .scope
-            .is_some_and(|scope| external_globs(scope).count() > 1);
+        let several_external_globs = self.scope.is_some_and(several_external_globs);
         // The chrono names of [`CHRONO_ONLY_NAMES`] have no other meaning a
         // glob could give them, so several chrono-family globs do not make
         // them ambiguous: they keep their chrono alias (R24-SM4-L1). Any other
@@ -850,8 +848,15 @@ pub(super) fn external_globs(scope: &ModuleScope) -> impl Iterator<Item = &Vec<S
     })
 }
 
+/// Whether [`external_globs`] of `scope` import from more than one module: a glob
+/// written twice (`pub use a::*; use a::*;`) supplies one set of names.
+pub(super) fn several_external_globs(scope: &ModuleScope) -> bool {
+    let first = external_glob(scope);
+    external_globs(scope).any(|glob| Some(glob) != first)
+}
+
 /// The first of [`external_globs`].
-fn external_glob(scope: &ModuleScope) -> Option<&Vec<String>> {
+pub(super) fn external_glob(scope: &ModuleScope) -> Option<&Vec<String>> {
     external_globs(scope).next()
 }
 

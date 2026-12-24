@@ -93,9 +93,17 @@ fn sea_orm_glob_does_not_shadow_names_outside_its_prelude(
 
 /// R22-SM4-L1: with two external globs and no other meaning for a name, the
 /// macro does not guess which glob supplies it: a spanned error asks for an
-/// explicit import instead.
-#[test]
-fn name_from_two_external_globs_asks_for_an_explicit_import() {
+/// explicit import instead. One glob written twice supplies it.
+#[rstest]
+#[case::two_modules("use toml::*;\nuse my_domain::*;", None)]
+#[case::one_twice(
+    "pub use my_domain::*;\nuse my_domain::*;",
+    Some("my_domain :: Widget")
+)]
+fn name_from_two_external_globs_asks_for_an_explicit_import(
+    #[case] globs: &str,
+    #[case] expected: Option<&str>,
+) {
     let dir = tempfile::TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(src.join("models")).unwrap();
@@ -103,7 +111,7 @@ fn name_from_two_external_globs_asks_for_an_explicit_import() {
     std::fs::write(src.join("models.rs"), "pub mod two;").unwrap();
     std::fs::write(
         src.join("models").join("two.rs"),
-        "use toml::*;\nuse my_domain::*;\npub struct Holder { pub w: u8 }",
+        format!("{globs}\npub struct Holder {{ pub w: u8 }}"),
     )
     .unwrap();
     let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
@@ -111,10 +119,9 @@ fn name_from_two_external_globs_asks_for_an_explicit_import() {
     let module = ["crate", "models", "two"].map(String::from);
     let ty: syn::Type = syn::parse_str("Widget").unwrap();
     let output = resolve_type_with_params(&ty, &module, &[]).to_string();
-    assert!(
-        output.contains("compile_error") && output.contains("import it explicitly"),
-        "{output}"
-    );
+    let refused = output.contains("compile_error") && output.contains("import it explicitly");
+    assert_eq!(refused, expected.is_none(), "{output}");
+    assert!(expected.is_none_or(|path| output == path), "{output}");
 }
 
 /// R24-SM4-L1: a chrono-only name (`NaiveDate`) stays the chrono alias with two

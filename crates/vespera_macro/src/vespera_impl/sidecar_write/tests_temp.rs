@@ -1,12 +1,15 @@
 //! Sidecar of `sidecar_write.rs`: the temp file names (per-process token,
 //! exclusive creation), the rename retry and the once-per-process sweep.
 
-use std::fs;
+use std::{fs, sync::atomic::AtomicU64};
 
 use rstest::rstest;
 use tempfile::TempDir;
 
-use super::*;
+use super::{
+    temp::{TEMP_ATTEMPTS, create_temp_counted},
+    *,
+};
 
 /// A temp file is created under a name with the process token: the name is
 /// ours (`is_pid_and_counter` sweeps it), and the token is one per process.
@@ -114,25 +117,15 @@ fn a_later_write_does_not_repeat_the_sweep() {
 
 /// When every candidate name is taken, `create_temp` gives up after its
 /// attempts and reports the last `AlreadyExists`, and no temp file is taken
-/// over. The counter is process-wide, so the test takes the next counter
-/// values from a probe and fills a range of names well past the attempts.
+/// over. The counter is the test's own: the process-wide one moves on with every
+/// record another test writes meanwhile.
 #[test]
 fn create_temp_gives_up_when_every_attempted_name_is_taken() {
     let temp = TempDir::new().unwrap();
     let target = temp.path().join("spec.json");
-    let (probe, probe_file) = create_temp(&target, "spec.json").unwrap();
-    let probe_name = probe.file_name().unwrap().to_string_lossy().into_owned();
-    let next: u64 = probe_name
-        .strip_suffix(".tmp")
-        .and_then(|rest| rest.rsplit('-').next())
-        .and_then(|counter| counter.parse::<u64>().ok())
-        .unwrap()
-        + 1;
-    drop(probe_file);
-    fs::remove_file(&probe).unwrap();
     let pid = std::process::id();
     let process_tag = process_token();
-    let taken: Vec<PathBuf> = (next..next + 512)
+    let taken: Vec<PathBuf> = (0..u64::from(TEMP_ATTEMPTS))
         .map(|counter| {
             let name = temp
                 .path()
@@ -142,9 +135,13 @@ fn create_temp_gives_up_when_every_attempted_name_is_taken() {
         })
         .collect();
 
-    let error = create_temp(&target, "spec.json").unwrap_err();
+    let counter = AtomicU64::new(0);
+    let error = create_temp_counted(&target, "spec.json", &counter).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     for name in &taken {
         assert_eq!(fs::read_to_string(name).unwrap(), "held", "{name:?}");
     }
+    // The next name is free.
+    let (name, _file) = create_temp_counted(&target, "spec.json", &counter).unwrap();
+    assert!(!taken.contains(&name), "{name:?}");
 }
