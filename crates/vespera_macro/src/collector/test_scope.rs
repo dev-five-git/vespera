@@ -368,13 +368,13 @@ impl TestScope {
         if self.path_targets.is_none() {
             // Every `#[path]` of the crate's module tree, resolved by the one
             // rustc-rule resolver (`path_tree`), not by a per-file guess.
-            let decls = self
+            let walk = self
                 .src_dir
                 .as_deref()
-                .map(|src_dir| path_tree::path_declarations(src_dir, self.root.as_deref()))
+                .map(|src_dir| path_tree::crate_walk(src_dir, self.root.as_deref()))
                 .unwrap_or_default();
             let mut targets = PathTargets::default();
-            for decl in decls.iter() {
+            for decl in &walk.path_decls {
                 if decl.gated {
                     targets.gated.push(decl.target.clone());
                 } else {
@@ -511,7 +511,7 @@ pub(super) fn same_spelling_key(path: &Path) -> Option<PathBuf> {
 /// `path` made absolute (against the current directory) with `.` / `..`
 /// folded lexically — symlinks are not resolved. `None` when there is no
 /// current directory or a `..` climbs above the root.
-fn lexical(path: &Path) -> Option<PathBuf> {
+pub(super) fn lexical(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
         path.to_path_buf()

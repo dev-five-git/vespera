@@ -13,7 +13,8 @@
 //! hold a type too many, never one too few: the conversion looks a component up
 //! by the last segment of a written path, by the component a
 //! `<module>::Entity` / `<module>::Schema` path stands for ([`conventional`]),
-//! or by the declaration an import renames (`SharedIdents`). The component a
+//! or by the declaration an import renames or the type a `type` alias stands for
+//! (`SharedIdents`). The component a
 //! `#[schema(ref = "..")]` names is referenced as it is, never as its request
 //! view: it needs none for that ([`names_a_view`] is the exception).
 
@@ -29,7 +30,7 @@ use crate::schema_macro::type_utils::{capitalize_first, snake_to_pascal_case};
 
 /// The identifier-like words of a text: runs of ASCII letters, digits and `_`,
 /// and of any character that is not ASCII.
-struct Words<'a>(&'a str);
+pub(super) struct Words<'a>(pub(super) &'a str);
 
 pub(super) const fn is_word(byte: u8) -> bool {
     matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | 0x80..)
@@ -165,6 +166,7 @@ pub(in crate::openapi_generator) fn request_types(
     let mut pending: Vec<&str> = parameters.iter().map(AsRef::as_ref).collect();
     // A shared or renamed ident stands for one of these declarations.
     pending.extend(shared.declarations());
+    let mut aliases = HashSet::new();
     while let Some(text) = pending.pop() {
         let mut reach = |word: &str| {
             for &index in declared.get(word).into_iter().flatten() {
@@ -174,6 +176,7 @@ pub(in crate::openapi_generator) fn request_types(
             }
         };
         let mut previous = "";
+        let mut targets = Vec::new();
         for word in Words(text) {
             if matches!(word, "Entity" | "Schema") {
                 for name in conventional(previous) {
@@ -181,8 +184,14 @@ pub(in crate::openapi_generator) fn request_types(
                 }
             }
             reach(word);
+            // A parameter is read as written: the definitions name no alias any more.
+            let stands_for = shared.alias(word);
+            if !stands_for.is_empty() && aliases.insert(word) {
+                targets.extend(stands_for.iter().map(String::as_str));
+            }
             previous = word;
         }
+        pending.extend(targets);
     }
     reached
 }

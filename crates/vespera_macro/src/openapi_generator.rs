@@ -123,12 +123,12 @@ pub fn generate_openapi_doc_with_metadata(
 /// stored text of the definitions naming one. With them, how the names
 /// resolve: each definition as its own file's imports resolve it, and each
 /// name as the module of each route file resolves it (a handler signature is
-/// resolved there) and as each stored signature of `routes` names it, read
-/// through the file cache, so a tracked computation
-/// records the files that decide; the imports that rename a documented type and
-/// the names an undocumented type goes by too (`SharedIdents::of_crate`) are
-/// resolved the same way. Empty for a crate in which every use of a type name
-/// means the one type documented under it.
+/// resolved there) and as each signature names it, a stored one of `routes` or one
+/// the document reads off its file, read through the file cache, so a tracked
+/// computation records the files that decide; the imports that rename a documented
+/// type, the names an undocumented type goes by too and the `type` aliases
+/// (`SharedIdents::of_crate`) are resolved the same way. Empty for a crate in
+/// which every use of a type name means the one type documented under it.
 pub fn shared_ident_key(
     structs: &[&crate::metadata::StructMetadata],
     route_files: Option<(&[&std::path::Path], &[crate::route_impl::StoredRouteInfo])>,
@@ -155,6 +155,8 @@ pub fn shared_ident_key(
         key.extend(resolutions_in(&shared, &modules));
         let module_of = |file: &std::path::Path| layout.module_path_of(file);
         key.extend(stored_resolutions(&shared, routes, module_of));
+        let unstored = crate::collector::unstored_handlers(files, routes);
+        key.extend(stored_resolutions(&shared, &unstored, module_of));
     }
     key
 }

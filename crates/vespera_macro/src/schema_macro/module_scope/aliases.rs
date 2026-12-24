@@ -5,6 +5,11 @@
 
 use std::collections::HashMap;
 
+use quote::ToTokens;
+
+use super::ident_name;
+use crate::schema_macro::cfg_eval::undecided_cfg;
+
 /// What a type default reads off the last segment of a path: whether it has
 /// generic (or parenthesized) arguments, and the last segment's ident of its
 /// first generic type argument (`Utc` of `DateTime<chrono::Utc>`).
@@ -81,6 +86,67 @@ pub(super) fn alias_targets(items: &[&syn::Item]) -> HashMap<String, AliasTarget
     targets
 }
 
+/// A `type` alias as the document reads it: a use of it is documented as what it
+/// stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Alias {
+    Of(TypeAlias),
+    /// One nothing is written in the place of: a `#[cfg]` the macro cannot decide gates
+    /// it, it takes a constant, or it is a type no document shows (a `dyn Trait`, a `fn`
+    /// pointer).
+    Open,
+}
+
+/// What a `type` alias stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeAlias {
+    /// Its type parameters, each with the text of its default. A lifetime shows in no
+    /// document.
+    pub parameters: Vec<(String, Option<String>)>,
+    /// The text of the type, its names those of the alias's module.
+    pub target: String,
+}
+
+impl Alias {
+    fn read(alias: &syn::ItemType) -> Self {
+        let generics = &alias.generics;
+        let shown = matches!(
+            &*alias.ty,
+            syn::Type::Path(_)
+                | syn::Type::Reference(_)
+                | syn::Type::Slice(_)
+                | syn::Type::Array(_)
+                | syn::Type::Tuple(_)
+                | syn::Type::Paren(_)
+        );
+        if !shown || undecided_cfg(&alias.attrs) || generics.const_params().next().is_some() {
+            return Self::Open;
+        }
+        let text = |ty: &syn::Type| ty.to_token_stream().to_string();
+        let parameters = generics.type_params().map(|parameter| {
+            let default = parameter.default.as_ref().map(|(_, ty)| text(ty));
+            (ident_name(&parameter.ident), default)
+        });
+        Self::Of(TypeAlias {
+            parameters: parameters.collect(),
+            target: text(&alias.ty),
+        })
+    }
+}
+
+/// The aliases of `items` (the module's items the compiler keeps), by their name without a
+/// raw prefix.
+pub(super) fn aliases(items: &[&syn::Item]) -> HashMap<String, Alias> {
+    let mut aliases = HashMap::new();
+    for item in items {
+        if let syn::Item::Type(alias) = item {
+            // Twins no `#[cfg]` tells apart are gated, both of them.
+            aliases.insert(ident_name(&alias.ident), Alias::read(alias));
+        }
+    }
+    aliases
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -134,6 +200,43 @@ mod tests {
         assert!(!targets.contains_key("Raw"));
         assert!(!targets.contains_key("T"));
         assert_eq!(targets.len(), 2);
+    }
+
+    /// What each alias stands for, whatever its shape; one that a `#[cfg]` leaves open, or
+    /// that takes a constant, stands for nothing.
+    #[rstest]
+    #[case::scalar("type A = i64;", &[], Some("i64"))]
+    #[case::shape("type A = (u8, [super::B; 2]);", &[], Some("(u8 , [super :: B ; 2])"))]
+    #[case::raw("type r#A = r#type::B;", &[], Some("r#type :: B"))]
+    #[case::generic("type A<T, E = Error<T>> = Result<T, E>;",
+        &[("T", None), ("E", Some("Error < T >"))], Some("Result < T , E >"))]
+    #[case::lifetime("type A<'a, T> = Cow<'a, T>;", &[("T", None)], Some("Cow < 'a , T >"))]
+    #[case::constant("type A<const N: usize> = [u8; N];", &[], None)]
+    #[case::object("type A = dyn Fn() + Send;", &[], None)]
+    #[case::pointer("type A = fn(u8) -> u8;", &[], None)]
+    #[case::in_a_box("type A = Box<dyn Fn() + Send>;", &[], Some("Box < dyn Fn () + Send >"))]
+    #[case::parenthesized("type A = (u8);", &[], Some("(u8)"))]
+    #[case::gated("#[cfg(feature = \"x\")] type A = u8;", &[], None)]
+    #[case::twins("#[cfg(unix)] type A = u8; #[cfg(not(unix))] type A = u16;", &[], None)]
+    #[case::decided("#[cfg(all())] type A = u8;", &[], Some("u8"))]
+    fn an_alias_is_what_it_stands_for(
+        #[case] text: &str,
+        #[case] parameters: &[(&str, Option<&str>)],
+        #[case] target: Option<&str>,
+    ) {
+        let file = syn::parse_file(text).unwrap();
+        let items: Vec<&syn::Item> = file.items.iter().collect();
+        let expected = target.map_or(Alias::Open, |target| {
+            let parameters = parameters.iter();
+            let owned = |(name, default): &(&str, Option<&str>)| {
+                ((*name).to_owned(), default.map(str::to_owned))
+            };
+            Alias::Of(TypeAlias {
+                parameters: parameters.map(owned).collect(),
+                target: target.to_owned(),
+            })
+        });
+        assert_eq!(aliases(&items), HashMap::from([("A".to_owned(), expected)]));
     }
 
     /// A path target without segments (only built by hand) names no target.

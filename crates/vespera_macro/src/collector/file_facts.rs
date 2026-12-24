@@ -123,6 +123,17 @@ impl FileScope {
         &self.0.names.types
     }
 
+    /// Whether one of the file's own `use` items (none of an inline module) is a glob.
+    pub fn globs(&self) -> bool {
+        self.0.names.globs
+    }
+
+    /// The `#[route]` handlers at the top of the file, by name.
+    pub fn handlers(&self) -> impl Iterator<Item = &str> {
+        let handlers = self.0.route_fns.iter();
+        handlers.map(|handler| handler.name.trim_start_matches("r#"))
+    }
+
     /// The inline modules whose braces hold `line`, outermost first; `None` when
     /// only a parse of the file could tell.
     pub fn modules_at(&self, line: usize) -> Option<Vec<String>> {

@@ -20,7 +20,8 @@
 //! So is a documented name an undocumented type goes by too, another crate's or
 //! one of this crate without a schema (`homonyms`): a use of that type is written
 //! with a leading `::`, which the conversion never looks up by its last segment,
-//! and documented as any value.
+//! and documented as any value. And so is the name of a `type` alias (`aliases`):
+//! it is replaced by the type the alias stands for.
 //!
 //! A use the scope cannot pin down (a macro-made import, a glob of another
 //! crate) stays as written and keeps the lookup by name: `Page` is then the
@@ -41,9 +42,10 @@ use crate::parser::schema::rewrite_attribute_types;
 use crate::parser::{ident_text, is_known_crate, is_known_type_name};
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::module_scope::{
-    Resolved, file_module, resolve_name, segment_ident, type_alias,
+    Alias, Resolved, TypeAlias, alias, file_module, resolve_name, segment_ident, type_alias,
 };
 
+mod aliases;
 mod homonyms;
 
 /// The Rust idents the lookup by name may answer with another type than the one
@@ -62,6 +64,12 @@ pub struct SharedIdents {
     /// schema names those are registered as: nothing is named by such an ident
     /// alone.
     ambiguous: BTreeMap<String, Vec<String>>,
+    /// The names of the `type` aliases the document comes across, each with the
+    /// texts it may stand for.
+    aliases: HashMap<String, Vec<String>>,
+    /// What modules import such a name as, by module and name
+    /// ([`aliases::imported`]).
+    imported: HashMap<Vec<String>, HashMap<String, Vec<String>>>,
 }
 
 /// A documented type: its schema name, and the source identity it was stored with.
@@ -78,6 +86,8 @@ enum Meaning {
     /// A type nothing documents, by its path: another crate's, or one this crate
     /// declares without a schema.
     Undocumented(Vec<String>),
+    /// The `type` alias at this path.
+    Alias(Vec<String>, TypeAlias),
     /// Nothing the scopes pin down.
     Open,
 }
@@ -239,7 +249,9 @@ impl SharedIdents {
     /// files of the documented types and the stored `routes` tell (the
     /// route-cache key reads those files already).
     ///
-    /// The usual crate has neither: it pays one lookup of each file's imports
+    /// With the `type` aliases those texts name ([`aliases`]).
+    ///
+    /// The usual crate has none of them: it pays one lookup of each file's imports
     /// (`collector::FileScope`, off the facts the collector reads of the same
     /// files) and one of each name they and the written paths end in.
     pub fn of_crate<'a>(
@@ -270,9 +282,12 @@ impl SharedIdents {
             .chain(route_files.iter().copied());
         let files: BTreeSet<&Path> = files.collect();
         let scopes = files.into_iter().filter_map(homonyms::Scope::of);
-        let scopes: Vec<homonyms::Scope<'_>> = scopes.collect();
+        let mut scopes: Vec<homonyms::Scope<'_>> = scopes.collect();
 
         let (shared, names) = Self::among(&structs);
+        let aliases = aliases::Aliases::of(&structs, &names, &scopes, &route_files, routes);
+        // The type an alias stands for is written with the names of its own file.
+        scopes.extend(aliases.files().into_iter().filter_map(homonyms::Scope::of));
         let mut renamed = Vec::new();
         for import in scopes.iter().flat_map(homonyms::Scope::imports) {
             if let Some(source) = import.path.last()
@@ -283,11 +298,13 @@ impl SharedIdents {
             }
         }
         let mut shared = shared.with_renames(&structs, renamed);
-        for (name, documented) in homonyms::homonyms(&structs, names, &scopes, &route_files, routes)
-        {
+        let written = (&route_files, routes);
+        for (name, documented) in homonyms::homonyms(&structs, names, &scopes, written, &aliases) {
             shared.idents.insert(name.to_string());
             shared.paths.extend(registered(documented));
         }
+        shared.imported = aliases::imported(&scopes, &aliases.names);
+        shared.aliases = aliases.names;
         shared
     }
 
@@ -350,14 +367,18 @@ impl SharedIdents {
     /// crate::b::Page;` in `api`, or a parent's private import named by
     /// `super::Page`, is what that module means by `Page`. However long the
     /// chain of `use`s, it is followed to its end: a name left unresolved is
-    /// looked up by its ident alone, which may be another module's type. So is
-    /// the path a `type` alias of the name stands for (its arguments are not
-    /// read: `type Page = b::Page<User>;` is the generic `Page`). Two `use`s
-    /// naming each other (which rustc rejects) end at the path seen twice.
+    /// looked up by its ident alone, which may be another module's type. Two
+    /// `use`s naming each other (which rustc rejects) end at the path seen twice.
+    ///
+    /// A `type` alias ends it. One nothing can be written in the place of (a
+    /// `#[cfg]` nobody can decide here, a constant it takes) is a type nobody
+    /// documents, or, when its name is one a documented type has, the path it
+    /// stands for (its arguments are not read).
     fn meaning(&self, segments: &[String], module: &[String]) -> Meaning {
-        let Some(mut path) = in_scope(segments, module) else {
+        let Some(mut path) = self.in_scope(segments, module) else {
             return Meaning::Open;
         };
+        let shared = segments.last().is_some_and(|name| self.shares(name));
         let mut seen = HashSet::new();
         while !self.paths.contains_key(&path.join("::")) {
             if path.first().is_some_and(|root| is_foreign_root(root)) {
@@ -365,7 +386,7 @@ impl SharedIdents {
             }
             let next = path
                 .split_last()
-                .and_then(|(name, owner)| in_scope(std::slice::from_ref(name), owner));
+                .and_then(|(name, owner)| self.in_scope(std::slice::from_ref(name), owner));
             let Some(mut next) = next else {
                 return Meaning::Open;
             };
@@ -374,7 +395,12 @@ impl SharedIdents {
                 if let Some(declaration) = self.declared_at(&path) {
                     return Meaning::Declaration(declaration);
                 }
-                let target = path.split_last().and_then(|(name, owner)| {
+                let declared = path.split_last();
+                let read = declared.and_then(|(name, owner)| alias(owner, name));
+                if let Some(Alias::Of(alias)) = read {
+                    return Meaning::Alias(path, alias);
+                }
+                let target = declared.filter(|_| shared).and_then(|(name, owner)| {
                     let alias = type_alias(owner, name)?;
                     in_scope(&alias.segments, owner)
                 });
@@ -388,6 +414,16 @@ impl SharedIdents {
             }
         }
         Meaning::Declaration(path)
+    }
+
+    /// [`in_scope`], off the imports of the module's file where they tell.
+    fn in_scope(&self, segments: &[String], module: &[String]) -> Option<Vec<String>> {
+        if let [name] = segments
+            && let Some(path) = self.imported.get(module).and_then(|names| names.get(name))
+        {
+            return Some(path.clone());
+        }
+        in_scope(segments, module)
     }
 
     /// The registered path of the documented type the module tree finds at
@@ -434,7 +470,13 @@ impl SharedIdents {
     /// Whether every use of every ident means what the lookup by name finds
     /// (the usual crate): nothing is ever rewritten or refused.
     pub fn is_empty(&self) -> bool {
-        self.idents.is_empty() && self.ambiguous.is_empty()
+        self.idents.is_empty() && self.ambiguous.is_empty() && self.aliases.is_empty()
+    }
+
+    /// The texts a `type` alias called `name` may stand for (none for any other
+    /// name).
+    pub(super) fn alias(&self, name: &str) -> &[String] {
+        self.aliases.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// The crate paths a use of a shared or renamed ident may resolve to.
@@ -442,16 +484,23 @@ impl SharedIdents {
         self.paths.keys().map(String::as_str)
     }
 
-    /// Whether `ident` is one a use of has to be resolved.
-    fn names(&self, ident: &str) -> bool {
+    /// Whether the lookup by name may answer `ident` with another type than the
+    /// one a use means.
+    fn shares(&self, ident: &str) -> bool {
         self.idents.contains(ident) || self.ambiguous.contains_key(ident)
     }
 
-    /// Whether `text` may name such an ident (a substring test: the parse
-    /// decides).
+    /// Whether `ident` is one a use of has to be resolved.
+    fn names(&self, ident: &str) -> bool {
+        self.shares(ident) || self.aliases.contains_key(ident)
+    }
+
+    /// Whether `text` holds the name of such an ident (the parse decides whether it
+    /// names a type there).
     fn may_name(&self, text: &str) -> bool {
-        let mut idents = self.idents.iter().chain(self.ambiguous.keys());
-        idents.any(|ident| text.contains(ident.as_str()))
+        let shared = self.idents.iter().chain(self.ambiguous.keys());
+        let mut names = shared.chain(self.aliases.keys());
+        names.any(|name| aliases::holds(text, name))
     }
 
     /// The error for a use of the ambiguous `ident` that resolves to none of its
@@ -598,6 +647,7 @@ pub fn resolutions_in(shared: &SharedIdents, modules: &[(&Path, Vec<String>)]) -
         let target = match shared.meaning(std::slice::from_ref(ident), module) {
             Meaning::Declaration(path) => path.join("::"),
             Meaning::Undocumented(path) => format!("::{}", path.join("::")),
+            Meaning::Alias(path, alias) => format!("{} = {alias:?}", path.join("::")),
             Meaning::Open => String::new(),
         };
         format!("{}\u{0}{ident}\u{0}{target}", module.join("::"))
@@ -665,11 +715,22 @@ struct Qualify<'a> {
     module: &'a [String],
     /// The item's own type parameters: `T` is no import, whatever its name.
     parameters: HashSet<String>,
+    /// Those around the use of the alias whose type is visited: a name of it that is
+    /// called like one is written by its path.
+    around: HashSet<String>,
     /// The ident of the definition being rewritten.
     own: Option<&'a str>,
     changed: bool,
     /// The first ambiguous ident a use of names none of its declarations.
     unresolved: Option<String>,
+    /// What the path just visited stands for, when it named a `type` alias.
+    target: Option<syn::Type>,
+    /// Whether a name called like one of the parameters `around` has no path.
+    open: bool,
+    /// How many aliases the type visited stands behind, and how many more the use
+    /// around it may be expanded into.
+    depth: usize,
+    expansions: usize,
 }
 
 impl<'a> Qualify<'a> {
@@ -681,9 +742,14 @@ impl<'a> Qualify<'a> {
                 .type_params()
                 .map(|parameter| ident_text(&parameter.ident))
                 .collect(),
+            around: HashSet::new(),
             own: None,
             changed: false,
             unresolved: None,
+            target: None,
+            open: false,
+            depth: 0,
+            expansions: 0,
         }
     }
 
@@ -696,8 +762,13 @@ impl<'a> Qualify<'a> {
     /// The crate path (a module-scoped key of the conversion) of the
     /// declaration the path `segments`, ending in a shared ident, names in the
     /// module. `None` when it is no such declaration, or already written so: a
-    /// bare ambiguous ident nothing resolves is noted as unresolved.
-    fn declaration(&mut self, segments: &[String]) -> Option<Vec<String>> {
+    /// bare ambiguous ident nothing resolves is noted as unresolved, and the type
+    /// an alias given `arguments` stands for as the `target`.
+    fn declaration(
+        &mut self,
+        segments: &[String],
+        arguments: &syn::PathArguments,
+    ) -> Option<Vec<String>> {
         // The item's own type parameter (`T`, `T::Page`) is no import.
         if self.parameters.contains(segments.first()?) {
             return None;
@@ -705,6 +776,16 @@ impl<'a> Qualify<'a> {
         match self.shared.meaning(segments, self.module) {
             Meaning::Declaration(path) => return (path != segments).then_some(path),
             Meaning::Undocumented(path) => return self.shared.undocumented(segments, path),
+            Meaning::Alias(path, alias) => {
+                if self.depth == 0 {
+                    self.expansions = aliases::MAX_EXPANSIONS;
+                }
+                self.target = self.expand(&path[..path.len() - 1], &alias, arguments);
+                if self.target.is_some() {
+                    return None;
+                }
+                return self.shared.undocumented(segments, path);
+            }
             Meaning::Open => {}
         }
         let ident = segments.last()?;
@@ -737,6 +818,15 @@ impl VisitMut for Qualify<'_> {
         });
     }
 
+    /// The type in the place of an alias may be no path.
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        syn::visit_mut::visit_type_mut(self, ty);
+        if let Some(target) = self.target.take() {
+            *ty = target;
+            self.changed = true;
+        }
+    }
+
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
         // The generic arguments first: `Page<Item>` may name two shared idents.
         syn::visit_mut::visit_type_path_mut(self, node);
@@ -744,8 +834,11 @@ impl VisitMut for Qualify<'_> {
         // Only a plain path whose last segment is a shared ident names a
         // declaration: `m::Page<T>`, never `<T as Trait>::Page`,
         // `::krate::Page` or `Wrapper<T>::Page`.
-        let shared = |segment: &syn::PathSegment| self.shared.names(&ident_text(&segment.ident));
-        if !segments.last().is_some_and(shared)
+        let resolved = |segment: &syn::PathSegment| {
+            let name = ident_text(&segment.ident);
+            self.shared.names(&name) || self.around.contains(&name)
+        };
+        if !segments.last().is_some_and(resolved)
             || node.qself.is_some()
             || node.path.leading_colon.is_some()
             || segments
@@ -757,19 +850,25 @@ impl VisitMut for Qualify<'_> {
             return;
         }
         let written: Vec<String> = segments.iter().map(|s| ident_text(&s.ident)).collect();
-        let Some(path) = self.declaration(&written) else {
-            return;
-        };
-        // The generic arguments stay with the type: on the last segment.
         let arguments = segments
             .last_mut()
-            .map(|tail| std::mem::take(&mut tail.arguments));
+            .map(|tail| std::mem::take(&mut tail.arguments))
+            .unwrap_or_default();
+        let named = self.declaration(&written, &arguments);
+        let path = named.or_else(|| self.apart_from_parameters(&written));
+        let Some(path) = path else {
+            if let Some(tail) = segments.last_mut() {
+                tail.arguments = arguments;
+            }
+            return;
+        };
         // An empty first segment is a leading `::`.
         let named = path.iter().filter(|segment| !segment.is_empty());
         *segments = named
             .map(|segment| syn::PathSegment::from(segment_ident(segment)))
             .collect();
-        if let (Some(tail), Some(arguments)) = (segments.last_mut(), arguments) {
+        // The generic arguments stay with the type: on the last segment.
+        if let Some(tail) = segments.last_mut() {
             tail.arguments = arguments;
         }
         if path.first().is_some_and(String::is_empty) {

@@ -92,12 +92,17 @@ fn a_type_nothing_documents_is_any_value(#[case] scope: &str, #[case] ty: &str) 
     assert_eq!(response["items"], json!({}), "{operation}");
 }
 
-/// So is one the route file itself declares, a struct or an alias, and one an
-/// extractor or a bare return type names gives what an unknown type gives there.
+/// So is one the route file itself declares, a struct or an alias of such a type, and
+/// one an extractor or a bare return type names gives what an unknown type gives there.
+/// An alias of a type the document knows is that type.
 #[rstest]
 #[case::declared("pub struct Item { pub own : bool }", "Json < Item >", Some(json!({})))]
 #[case::alias("type Item = other::Row;", "Json < Item >", Some(json!({})))]
-#[case::scalar_alias("type Item = u32;", "Json < Item >", Some(json!({})))]
+#[case::scalar_alias(
+    "type Item = bool;",
+    "Json < Item >",
+    Some(json!({ "type": "boolean" }))
+)]
 #[case::bare("use other::Item;", "Item", None)]
 #[case::generic("use other::Item;", "Json < Item < u8 > >", Some(json!({})))]
 fn a_response_of_such_a_type_is_no_documented_one(
