@@ -8,6 +8,8 @@ use axum::body::Body;
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::BodyExt;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -115,7 +117,7 @@ async fn validation_body_error_commits_a_complete_500_header() {
         ResponseMetadata::current(),
         Body::new(ErrorBody),
         &mut Deadline::disabled(),
-        &mut |bytes| header.extend_from_slice(bytes),
+        &mut |bytes| header.extend_from_slice(&bytes),
         &mut |bytes| {
             chunks.extend_from_slice(bytes);
             ControlFlow::Continue(())
@@ -143,7 +145,7 @@ async fn validation_body_sink_stop_is_reported_after_422_header() {
         ResponseMetadata::current(),
         Body::from(br#"{"errors":[{"path":"name"}]}"#.as_slice()),
         &mut Deadline::disabled(),
-        &mut |bytes| header.extend_from_slice(bytes),
+        &mut |bytes| header.extend_from_slice(&bytes),
         &mut |_bytes| ControlFlow::Break(()),
         Delivery::Captured,
     )
@@ -163,7 +165,7 @@ async fn empty_validation_body_emits_only_a_complete_422_header() {
         ResponseMetadata::current(),
         Body::empty(),
         &mut Deadline::disabled(),
-        &mut |bytes| header.extend_from_slice(bytes),
+        &mut |bytes| header.extend_from_slice(&bytes),
         &mut |_bytes| {
             chunk_calls += 1;
             ControlFlow::Continue(())
@@ -193,7 +195,7 @@ async fn trailers_and_empty_data_frames_are_ignored_before_payload() {
         ResponseMetadata::current(),
         Body::new(SparseFrameBody { index: 0 }),
         &mut Deadline::disabled(),
-        &mut |bytes| header.extend_from_slice(bytes),
+        &mut |bytes| header.extend_from_slice(&bytes),
         &mut |bytes| {
             chunks.extend_from_slice(bytes);
             ControlFlow::Continue(())
@@ -403,6 +405,14 @@ async fn the_body_requests_spinning_waits_while_its_producer_feeds_it() {
     assert!(crate::park::spin_waits(), "the producer was started here");
     assert!(body.frame().await.is_none());
     assert!(!crate::park::spin_waits(), "the channel is done");
+
+    // A handler that gives the upload up drops the body: no chunk is waited
+    // for any more, although the producer never reached the end.
+    let mut body = channel_body(|| crate::RequestChunk::Data(b"more".to_vec()));
+    assert!(matches!(body.frame().await, Some(Ok(_))));
+    assert!(crate::park::spin_waits(), "the producer was started here");
+    drop(body);
+    assert!(!crate::park::spin_waits(), "nobody waits for it now");
 }
 
 /// A header-first pre-header error whose body the sink refuses reports the
@@ -413,7 +423,7 @@ fn pre_header_error_body_sink_stop_is_reported() {
     let mut header = Vec::new();
     let outcome = super::pre_header_error(
         Delivery::HeaderFirst,
-        &mut |bytes: &mut Vec<u8>| header.extend_from_slice(bytes),
+        &mut |bytes: Cow<'_, [u8]>| header.extend_from_slice(&bytes),
         &mut |_: &[u8]| ControlFlow::Break(()),
         wire,
     );
@@ -433,7 +443,7 @@ async fn validation_body_error_sends_its_message_through_chunks() {
         ResponseMetadata::current(),
         Body::new(ErrorBody),
         &mut Deadline::disabled(),
-        &mut |bytes| header.extend_from_slice(bytes),
+        &mut |bytes| header.extend_from_slice(&bytes),
         &mut |bytes| {
             chunks.extend_from_slice(bytes);
             ControlFlow::Continue(())
@@ -704,7 +714,7 @@ async fn scripted(
         ResponseMetadata::current(),
         Body::new(ScriptedBody { steps, next: 0 }),
         &mut Deadline::disabled(),
-        &mut |bytes| header.extend_from_slice(bytes),
+        &mut |bytes| header.extend_from_slice(&bytes),
         &mut |bytes| {
             calls.push(String::from_utf8_lossy(bytes).into_owned());
             if break_at == Some(calls.len()) {
@@ -891,22 +901,21 @@ fn send_frame_waits_for_space_until_the_dispatch_finished(
     #[case] finish: bool,
     #[case] expected: bool,
 ) {
-    use super::producer::{ProducerWake, send_frame};
+    use super::producer::send_frame;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let shared = BidiShared::new(false);
     let (parked_tx, parked_rx) = std::sync::mpsc::channel();
     let sender = {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
-            // The producer thread registers its wake-up once, like
-            // `spawn_request_producer`.
-            let wake = ProducerWake::register(&shared);
+            let wake = OnceCell::new();
             assert!(send_frame(
                 &tx,
                 Ok(Bytes::from_static(b"a")),
                 &shared,
                 &wake
             ));
+            assert!(wake.get().is_none(), "a channel with room needs no wake-up");
             parked_tx.send(()).unwrap();
             let blocked = send_frame(&tx, Ok(Bytes::new()), &shared, &wake);
             let (closed_tx, closed_rx) = tokio::sync::mpsc::channel(1);
@@ -931,10 +940,10 @@ fn send_frame_waits_for_space_until_the_dispatch_finished(
 /// without parking.
 #[test]
 fn send_frame_on_a_full_channel_after_finish_gives_up_at_once() {
-    use super::producer::{ProducerWake, send_frame};
+    use super::producer::send_frame;
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let shared = BidiShared::new(false);
-    let wake = ProducerWake::register(&shared);
+    let wake = OnceCell::new();
     assert!(send_frame(&tx, Ok(Bytes::new()), &shared, &wake));
     shared.finish();
     assert!(!send_frame(&tx, Ok(Bytes::new()), &shared, &wake));
@@ -947,7 +956,7 @@ fn send_frame_on_a_full_channel_after_finish_gives_up_at_once() {
 /// the sender's `finished` check and its park are exercised.
 #[test]
 fn finish_racing_a_blocked_send_never_hangs() {
-    use super::producer::{ProducerWake, send_frame};
+    use super::producer::send_frame;
     // Fewer rounds under Miri, which interprets every thread switch.
     let rounds = if cfg!(miri) { 4 } else { 200 };
     for round in 0..rounds {
@@ -957,7 +966,7 @@ fn finish_racing_a_blocked_send_never_hangs() {
         let sender = {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
-                let wake = ProducerWake::register(&shared);
+                let wake = OnceCell::new();
                 assert!(send_frame(&tx, Ok(Bytes::new()), &shared, &wake));
                 let sent = send_frame(&tx, Ok(Bytes::new()), &shared, &wake);
                 done_tx.send(sent).unwrap();
