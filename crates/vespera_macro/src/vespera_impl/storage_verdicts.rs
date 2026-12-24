@@ -272,7 +272,7 @@ fn record_key(
     let mut hasher = StableHasher::new();
     hasher.write_u32(FORMAT);
     feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
-    hasher.write_u64(super::cache::compute_macro_dev_fingerprint());
+    hasher.write_u64(super::macro_dev::fingerprint());
     feed_path(&mut hasher, folder_path);
     // The scanned route files: which of them the folder declarers leave
     // unloaded decides whether the crate root is walked for the `mod` table.

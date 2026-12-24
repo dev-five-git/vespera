@@ -147,60 +147,6 @@ fn sidecar_matches_falls_back_to_hash_when_fingerprint_differs() {
     assert!(!sidecar_matches(&path, Some(hash_str("corrupt")), Some(1)));
 }
 
-/// A macro-source edit that PRESERVES the mtime (timestamp-preserving
-/// checkout / `cp -p` / build-cache restore) but changes the file size
-/// must still move the macro-dev fingerprint — the mtime-only version
-/// reported an unchanged fingerprint here and served a stale route cache.
-#[test]
-fn macro_source_fingerprint_reacts_to_size_only_change() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let file = dir.path().join("lib.rs");
-    std::fs::write(&file, "fn a() {}").unwrap();
-    let original_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-
-    let before = fingerprint_rs_directory(dir.path());
-
-    // Rewrite with a DIFFERENT length, then restore the original mtime.
-    std::fs::write(&file, "fn a() {} // grew").unwrap();
-    let handle = std::fs::File::options().write(true).open(&file).unwrap();
-    handle.set_modified(original_mtime).unwrap();
-    drop(handle);
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().modified().unwrap(),
-        original_mtime,
-        "test precondition: mtime must be unchanged"
-    );
-
-    assert_ne!(
-        before,
-        fingerprint_rs_directory(dir.path()),
-        "mtime-preserving size change must change the fingerprint"
-    );
-}
-
-/// A byte-identical rewrite that also restores the mtime is a genuine
-/// cache HIT — the size term must not make the fingerprint unstable.
-#[test]
-fn macro_source_fingerprint_is_stable_for_identical_content_and_mtime() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let file = dir.path().join("lib.rs");
-    std::fs::write(&file, "fn a() {}").unwrap();
-    let original_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-
-    let before = fingerprint_rs_directory(dir.path());
-
-    std::fs::write(&file, "fn a() {}").unwrap();
-    let handle = std::fs::File::options().write(true).open(&file).unwrap();
-    handle.set_modified(original_mtime).unwrap();
-    drop(handle);
-
-    assert_eq!(
-        before,
-        fingerprint_rs_directory(dir.path()),
-        "unchanged file must keep its fingerprint"
-    );
-}
-
 #[test]
 fn export_config_hash_is_namespaced_by_app_and_folder() {
     let base = compute_export_config_hash("ThirdApp", "routes", "");
@@ -549,120 +495,6 @@ fn present_merge_sidecar_content_contributes_to_config_hash() {
     assert_ne!(v1, hash_with("child-v2"));
 }
 
-#[test]
-fn macro_source_fingerprint_is_zero_for_an_absent_directory() {
-    let temp = tempfile::TempDir::new().unwrap();
-    assert_eq!(fingerprint_rs_directory(&temp.path().join("absent")), 0);
-}
-
-#[rstest::rstest]
-#[case::macro_source("vespera_macro/src/lib.rs")]
-#[case::core_source("vespera_core/src/openapi.rs")]
-fn macro_dev_fingerprint_tracks_macro_and_core_sources(#[case] edited: &str) {
-    let temp = tempfile::TempDir::new().unwrap();
-    let crates = temp.path().join("crates");
-    for file in ["vespera_macro/src/lib.rs", "vespera_core/src/openapi.rs"] {
-        let path = crates.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "pub fn first() {}").unwrap();
-    }
-    let macro_dir = crates.join("vespera_macro");
-
-    let before = macro_dev_fingerprint_for(&macro_dir);
-    std::fs::write(
-        crates.join(edited),
-        "pub fn first() { let changed = true; }",
-    )
-    .unwrap();
-
-    assert_ne!(
-        before,
-        macro_dev_fingerprint_for(&macro_dir),
-        "editing {edited} must move the digest"
-    );
-}
-
-#[test]
-fn packaged_macro_fingerprint_is_zero() {
-    let temp = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir_all(temp.path().join("src")).unwrap();
-    std::fs::write(temp.path().join("src/lib.rs"), "pub fn f() {}").unwrap();
-    std::fs::write(temp.path().join("Cargo.toml.orig"), "[package]").unwrap();
-    assert_eq!(macro_dev_fingerprint_for(temp.path()), 0);
-}
-
-#[test]
-fn in_repo_macro_fingerprint_covers_its_own_sources() {
-    assert_ne!(compute_macro_dev_fingerprint(), 0);
-    assert_eq!(
-        macro_src_dirs(Path::new(env!("CARGO_MANIFEST_DIR"))).map(|dir| dir.is_dir()),
-        [true, true],
-        "both the macro and the vespera_core sources must be located"
-    );
-}
-
-#[test]
-fn rs_fingerprints_skip_other_extensions_and_survive_nesting() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let nested = temp.path().join("routes");
-    std::fs::create_dir_all(&nested).unwrap();
-    std::fs::write(temp.path().join("lib.rs"), "pub struct App;").unwrap();
-    std::fs::write(temp.path().join("README.md"), "fixture").unwrap();
-    std::fs::write(nested.join("users.rs"), "pub fn list() {}").unwrap();
-
-    let scanned = collect_files_fingerprinted(temp.path(), metadata_fingerprint).unwrap();
-    let rust_only: Vec<_> = scanned
-        .iter()
-        .filter(|(path, _)| path.extension().is_some_and(|e| e == "rs"))
-        .collect();
-
-    assert_eq!(scanned.len(), 3, "the walk must recurse and see every file");
-    assert_eq!(rust_only.len(), 2, "both `.rs` files must be fingerprinted");
-    assert!(
-        rust_only.iter().all(|(_, fingerprint)| *fingerprint != 0),
-        "every `.rs` file must carry a real fingerprint: {rust_only:?}"
-    );
-    let digest = hash_rs_fingerprints(scanned.clone());
-    assert_eq!(
-        digest,
-        hash_rs_fingerprints(
-            scanned
-                .iter()
-                .filter(|(path, _)| !path.ends_with("README.md"))
-                .cloned()
-                .collect()
-        ),
-        "a non-`.rs` file must not take part in the digest"
-    );
-    assert_eq!(
-        digest,
-        hash_rs_fingerprints(
-            scanned
-                .iter()
-                .map(|(path, fingerprint)| {
-                    let fingerprint = if path.ends_with("README.md") {
-                        fingerprint ^ 1
-                    } else {
-                        *fingerprint
-                    };
-                    (path.clone(), fingerprint)
-                })
-                .collect()
-        ),
-        "editing a non-`.rs` file must not move the digest"
-    );
-    assert_ne!(
-        digest,
-        hash_rs_fingerprints(
-            scanned
-                .into_iter()
-                .filter(|(path, _)| !path.ends_with("users.rs"))
-                .collect()
-        ),
-        "dropping a nested `.rs` file must move the digest"
-    );
-}
-
 /// The call-site file is parsed for `use` aliases only once a merge path is
 /// resolved: a `vespera!` without `merge = [..]` never pays that parse.
 #[test]
@@ -880,7 +712,7 @@ fn a_restamped_header_keeps_the_metadata() {
 fn a_macro_fingerprint_change_with_the_same_sources_stays_fresh() {
     let fingerprints = scanned();
     let key = CacheKey {
-        macro_dev_fingerprint: compute_macro_dev_fingerprint(),
+        macro_dev_fingerprint: macro_dev::fingerprint(),
         ..fresh_key(&fingerprints)
     };
     let mut cache = fresh_cache();
@@ -890,7 +722,7 @@ fn a_macro_fingerprint_change_with_the_same_sources_stays_fresh() {
         cache.freshness(&key).is_none(),
         "no recorded content: a miss"
     );
-    cache.macro_dev_content = macro_dev_content_hash();
+    cache.macro_dev_content = macro_dev::content_hash();
     assert!(cache.freshness(&key).is_some(), "the same sources: a hit");
     assert_eq!(
         cache
@@ -898,43 +730,8 @@ fn a_macro_fingerprint_change_with_the_same_sources_stays_fresh() {
             .macro_dev_fingerprint,
         key.macro_dev_fingerprint
     );
-    cache.macro_dev_content = macro_dev_content_hash().wrapping_add(1);
+    cache.macro_dev_content = macro_dev::content_hash().wrapping_add(1);
     assert!(cache.freshness(&key).is_none(), "other sources: a miss");
-}
-
-/// The macro source content hash follows the bytes, not the mtime, and is
-/// location independent (the paths hashed are relative to the source roots).
-#[test]
-fn macro_content_hash_follows_content_not_mtime() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let macro_dir = temp.path().join("macro");
-    std::fs::create_dir_all(macro_dir.join("src")).unwrap();
-    std::fs::create_dir_all(temp.path().join("vespera_core").join("src")).unwrap();
-    let file = macro_dir.join("src").join("lib.rs");
-    std::fs::write(&file, "pub fn a() {}").unwrap();
-    let before = macro_dev_content_for(&macro_dir);
-    assert_ne!(before, 0);
-    crate::trust::test_support::backdate(&file);
-    assert_eq!(
-        macro_dev_content_for(&macro_dir),
-        before,
-        "a restored mtime keeps the hash"
-    );
-    std::fs::write(&file, "pub fn b() {}").unwrap();
-    assert_ne!(macro_dev_content_for(&macro_dir), before);
-}
-
-/// A packaged macro (its `Cargo.toml.orig` is present) hashes as `0`: its
-/// sources are not the ones a header was written from.
-#[test]
-fn packaged_macro_has_no_content_hash() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let macro_dir = temp.path().join("macro");
-    std::fs::create_dir_all(macro_dir.join("src")).unwrap();
-    std::fs::write(macro_dir.join("src").join("lib.rs"), "pub fn a() {}").unwrap();
-    assert_ne!(macro_dev_content_for(&macro_dir), 0);
-    std::fs::write(macro_dir.join("Cargo.toml.orig"), "[package]\n").unwrap();
-    assert_eq!(macro_dev_content_for(&macro_dir), 0);
 }
 
 /// A stale cache returns its header and never reads its metadata line, which

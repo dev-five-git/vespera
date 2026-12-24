@@ -18,13 +18,13 @@ use crate::{
 use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
-        compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, macro_dev_content_hash, read_cache_for, read_fresh_cache,
-        sidecar_matches, storage_hash, write_cache,
+        compute_export_config_hash, get_cache_path, get_export_cache_path, hash_str,
+        read_cache_for, read_fresh_cache, sidecar_matches, storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
     docs_gzip::{DocsGzip, bundle_path, load_docs_gzip, write_docs_gzip},
     invocation::invocation_tag,
+    macro_dev,
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
@@ -179,7 +179,7 @@ pub fn process_vespera_macro(
     stage("config_hash");
 
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
-    let macro_dev_fingerprint = compute_macro_dev_fingerprint();
+    let macro_dev_fingerprint = macro_dev::fingerprint();
     stage("macro_dev_fingerprint");
     // Fold the freshness predicate into the `Option` itself: a stale cache
     // becomes `None`, so the reusable-cache branch below is reachable only
@@ -331,7 +331,7 @@ pub fn process_vespera_macro(
                 cache_format: CACHE_FORMAT,
                 macro_version: macro_version.clone(),
                 macro_dev_fingerprint,
-                macro_dev_content: macro_dev_content_hash(),
+                macro_dev_content: macro_dev::content_hash(),
                 files: file_stamps(&fingerprints),
                 schema_hash,
                 config_hash,
@@ -554,7 +554,7 @@ pub fn process_export_app(
     let config_hash = compute_export_config_hash(&app_name, folder_name, prefix);
     stage("scan + hashes");
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
-    let macro_dev_fingerprint = compute_macro_dev_fingerprint();
+    let macro_dev_fingerprint = macro_dev::fingerprint();
     let cache_key = CacheKey {
         macro_version: &macro_version,
         macro_dev_fingerprint,
@@ -633,7 +633,7 @@ pub fn process_export_app(
                 cache_format: CACHE_FORMAT,
                 macro_version: macro_version.clone(),
                 macro_dev_fingerprint,
-                macro_dev_content: macro_dev_content_hash(),
+                macro_dev_content: macro_dev::content_hash(),
                 files: file_stamps(&fingerprints),
                 schema_hash,
                 config_hash,

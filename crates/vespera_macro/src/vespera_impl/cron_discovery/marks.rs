@@ -53,7 +53,7 @@ fn key() -> u64 {
     let mut hasher = super::super::stable_hash::StableHasher::new();
     hasher.write_u32(FORMAT);
     super::super::stable_hash::feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
-    hasher.write_u64(super::super::cache::compute_macro_dev_fingerprint());
+    hasher.write_u64(super::super::macro_dev::fingerprint());
     hasher.finish()
 }
 

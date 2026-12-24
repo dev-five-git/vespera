@@ -105,7 +105,7 @@ fn cache_key() -> u64 {
     let mut hasher = super::super::stable_hash::StableHasher::new();
     hasher.write_u32(FORMAT);
     feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
-    hasher.write_u64(super::super::cache::compute_macro_dev_fingerprint());
+    hasher.write_u64(super::super::macro_dev::fingerprint());
     hasher.write_u8(u8::from(cfg!(feature = "cron-tz")));
     let args = crate::env_access::compiler_args();
     hasher.write_u8(u8::from(args.iter().any(|arg| arg == "--test")));

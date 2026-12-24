@@ -206,9 +206,9 @@ pub fn file_fingerprint(meta: &std::fs::Metadata) -> u64 {
 
 /// [`file_fingerprint`] without the change stamp: mtime and length alone. For
 /// a fingerprint that no content hash backs (the macro's own sources, see
-/// `vespera_impl::cache::compute_macro_dev_fingerprint`): there a rewrite of
-/// identical bytes with the mtime restored (a CI cache restoring a git
-/// checkout) must stay a hit, and nothing could verify it by content.
+/// `vespera_impl::macro_dev`): there a rewrite of identical bytes with the
+/// mtime restored (a CI cache restoring a git checkout) must stay a hit, and
+/// nothing could verify it by content.
 pub fn metadata_fingerprint(meta: &std::fs::Metadata) -> u64 {
     combine_fingerprint(mtime_fingerprint(meta.modified().ok()), meta.len())
 }
