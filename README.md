@@ -4,7 +4,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/vespera.svg)](https://crates.io/crates/vespera)
 [![Documentation](https://docs.rs/vespera/badge.svg)](https://docs.rs/vespera)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/dev-five-git/vespera/blob/main/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/dev-five-git/vespera/CI.yml?branch=main&label=CI)](https://github.com/dev-five-git/vespera/actions)
 [![Codecov](https://img.shields.io/codecov/c/github/dev-five-git/vespera)](https://codecov.io/gh/dev-five-git/vespera)
 
@@ -501,7 +501,7 @@ derives `garde::Validate` itself (`E0119`).
 
 Under JNI, the same `422` body is **hoisted** into the binary wire header as
 `"validation_errors": [...]` — Java decoders consume validation errors
-without parsing the body. See [`crates/vespera/tests/jni_validation.rs`](./crates/vespera/tests/jni_validation.rs).
+without parsing the body. See [`crates/vespera/tests/jni_validation.rs`](https://github.com/dev-five-git/vespera/blob/main/crates/vespera/tests/jni_validation.rs).
 
 ### Security Schemes
 
@@ -1573,7 +1573,7 @@ feature of the same name:
 vespera = { version = "0.10", features = ["matched-path", "original-uri"] }
 ```
 
-See [`libs/vespera-bridge`](./libs/vespera-bridge/) for the Java library docs and [`examples/rust-jni-demo`](./examples/rust-jni-demo/) for a complete end-to-end demo.
+See [`libs/vespera-bridge`](https://github.com/dev-five-git/vespera/tree/main/libs/vespera-bridge) for the Java library docs and [`examples/rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) for a complete end-to-end demo.
 
 ## C ABI (C/C++, Go, Python, .NET, Node)
 
@@ -1627,7 +1627,7 @@ int main(void) {
 
 The C ABI has no streaming entry point: `vespera_dispatch`, `vespera_dispatch_into` and `vespera_dispatch_async` all wait for the whole response body. An endless `text/event-stream` therefore never returns until the buffered-response cap or the dispatch timeout (`vespera_configure_dispatch_timeout_ms`, off by default) ends it; `vespera_dispatch_async` holds one shared in-flight permit meanwhile, and `vespera_dispatch_into` answers `500` for a `text/event-stream` response without draining it. Stream SSE from a JVM host through a streaming dispatch mode instead.
 
-Request and response use the [binary wire format](./crates/vespera_inprocess/AGENTS.md#binary-wire-format); every HTTP-expressible
+Request and response use the [binary wire format](https://github.com/dev-five-git/vespera/blob/main/crates/vespera_inprocess/AGENTS.md#binary-wire-format); every HTTP-expressible
 failure (malformed wire `400`, unknown app `404`, too large `413`, handler panic `500`, shut down `503`)
 is a normal wire response returning `VESPERA_OK`. Negative codes mean API misuse
 (`VESPERA_ERR_INVALID_ARGUMENT`) or init failures. All functions are thread-safe; panics never unwind
@@ -1637,8 +1637,8 @@ runtime worker, or inline on the calling thread for an early rejection). Runtime
 `VESPERA_ASYNC_MAX_IN_FLIGHT`, ...). The async in-flight cap is one counter shared with JNI `dispatchAsync`.
 A handler that still blocks its worker thread when `vespera_shutdown` times out is abandoned: its async
 callback never runs and its `user_data` is not released. A cdylib may
-use both `jni_apps!` and `ffi_apps!` — [`examples/rust-jni-demo`](./examples/rust-jni-demo/) does, and
-[`ffi/ctypes_demo.py`](./examples/rust-jni-demo/ffi/ctypes_demo.py) drives it from Python (CI runs it
+use both `jni_apps!` and `ffi_apps!` — [`examples/rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) does, and
+[`ffi/ctypes_demo.py`](https://github.com/dev-five-git/vespera/blob/main/examples/rust-jni-demo/ffi/ctypes_demo.py) drives it from Python (CI runs it
 against the release cdylib on Linux, macOS and Windows, calling every `vespera.h` function, and compiles the header as C99 and C++).
 
 ## Project Structure
@@ -1669,10 +1669,10 @@ the generated router, so they double as executable documentation.
 
 | Example | Demonstrates |
 |---------|--------------|
-| [`axum-example`](./examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, and `serve_with_graceful_shutdown` (`main.rs`) |
-| [`third`](./examples/third) | A child app exported with `export_app!` and merged by `axum-example` |
-| [`rust-jni-demo`](./examples/rust-jni-demo) | Embedding in Spring Boot: `jni_apps!` multi-app routing (`_default` + `admin`, one OpenAPI file per app), urlencoded forms, Latin-1 header round-trips, `ConnectInfo` / scheme forwarding, streaming + `text/event-stream` responses, and `.serve(addr)` standalone mode (`main.rs`); the Java side lives in `java/` |
-| [`testkit`](./examples/testkit) | The tiny in-process (`tower::oneshot`) test client the examples' tests use |
+| [`axum-example`](https://github.com/dev-five-git/vespera/tree/main/examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, and `serve_with_graceful_shutdown` (`main.rs`) |
+| [`third`](https://github.com/dev-five-git/vespera/tree/main/examples/third) | A child app exported with `export_app!` and merged by `axum-example` |
+| [`rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) | Embedding in Spring Boot: `jni_apps!` multi-app routing (`_default` + `admin`, one OpenAPI file per app), urlencoded forms, Latin-1 header round-trips, `ConnectInfo` / scheme forwarding, streaming + `text/event-stream` responses, and `.serve(addr)` standalone mode (`main.rs`); the Java side lives in `java/` |
+| [`testkit`](https://github.com/dev-five-git/vespera/tree/main/examples/testkit) | The tiny in-process (`tower::oneshot`) test client the examples' tests use |
 
 ---
 
@@ -1699,7 +1699,7 @@ cargo run
 # → http://localhost:3000/docs
 ```
 
-See [SKILL.md](./SKILL.md) for development guidelines and architecture details.
+See [SKILL.md](https://github.com/dev-five-git/vespera/blob/main/SKILL.md) for development guidelines and architecture details.
 
 ---
 
@@ -1724,7 +1724,7 @@ See [SKILL.md](./SKILL.md) for development guidelines and architecture details.
 
 ## Security
 
-Report vulnerabilities privately — see [SECURITY.md](./SECURITY.md). Releases
+Report vulnerabilities privately — see [SECURITY.md](https://github.com/dev-five-git/vespera/blob/main/SECURITY.md). Releases
 carry signed GitHub build-provenance and CycloneDX SBOM attestations; verify a
 downloaded artifact with:
 
