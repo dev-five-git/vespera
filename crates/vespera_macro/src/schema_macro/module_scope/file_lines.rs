@@ -59,8 +59,6 @@ pub struct FileLines {
     /// The module of the file as the module tree has it, its inline modules
     /// inside (`declared.rs`).
     pub(super) top: std::sync::Arc<ModuleIndex>,
-    /// The imports it renames (see [`renamed_imports`]).
-    renamed: Vec<(String, String)>,
 }
 
 pub(super) struct InlineMod {
@@ -99,8 +97,6 @@ impl FileLines {
                 })
                 .collect()
         }
-        let mut renamed = Vec::new();
-        collect_renamed(&parsed.items, &mut renamed);
         let mut items = all_chain_candidates(&parsed.items);
         items.sort_by(|(a, ..), (b, ..)| a.cmp(b));
         // syn parses what follows the byte order mark and the `#!` line: the
@@ -112,42 +108,8 @@ impl FileLines {
             items,
             mods: mods(&parsed.items),
             top: ModuleIndex::of(&parsed.items, base).into(),
-            renamed,
         }
     }
-}
-
-/// Every `<ident> as <name>` of the `use` items of `items`, inline modules
-/// included, as `(ident, name)`.
-fn collect_renamed(items: &[syn::Item], found: &mut Vec<(String, String)>) {
-    fn of_tree(tree: &syn::UseTree, found: &mut Vec<(String, String)>) {
-        match tree {
-            syn::UseTree::Path(path) => of_tree(&path.tree, found),
-            syn::UseTree::Group(group) => group.items.iter().for_each(|tree| of_tree(tree, found)),
-            syn::UseTree::Rename(rename) => {
-                found.push((ident_name(&rename.ident), ident_name(&rename.rename)));
-            }
-            syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
-        }
-    }
-    for item in items {
-        match item {
-            syn::Item::Use(item) => of_tree(&item.tree, found),
-            syn::Item::Mod(syn::ItemMod {
-                content: Some((_, inner)),
-                ..
-            }) => collect_renamed(inner, found),
-            _ => {}
-        }
-    }
-}
-
-/// The imports `file` renames: `("User", "UserModel")` for `use
-/// crate::models::User as UserModel;`, in any `use` of the file or of its
-/// inline modules. Read off the file's cached [`FileLines`] (the one parse the
-/// file's other facets share); none for a file that cannot be read or parsed.
-pub fn renamed_imports(file: &Path) -> Vec<(String, String)> {
-    file_lines(file).map_or_else(Vec::new, |lines| lines.renamed.clone())
 }
 
 /// `file`'s [`FileLines`]; `None` when it cannot be read or parsed.
@@ -281,39 +243,5 @@ struct BodyItems(Vec<syn::Item>);
 impl<'ast> syn::visit::Visit<'ast> for BodyItems {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         self.0.push(item.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The renamed imports of a file are its `use .. as ..`s, in groups and in
-    /// inline modules; a plain import, a glob and a cast rename nothing, and a
-    /// file that cannot be read has none.
-    #[test]
-    fn renamed_imports_are_read_off_the_use_items() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.rs");
-        std::fs::write(
-            &file,
-            "use m::{User as UserModel, r#Z as r#W, self as me, Plain, glob::*};\n\
-             mod inner { use super::User as U; }\n\
-             fn f(len: usize) -> u64 { len as u64 }\n",
-        )
-        .unwrap();
-        file_cache::bump_epoch();
-        let pair = |source: &str, name: &str| (source.to_owned(), name.to_owned());
-        assert_eq!(
-            renamed_imports(&file),
-            [
-                pair("User", "UserModel"),
-                pair("Z", "W"),
-                pair("self", "me"),
-                pair("User", "U")
-            ]
-        );
-        let missing = renamed_imports(&dir.path().join("missing.rs"));
-        assert_eq!(missing, Vec::<(String, String)>::new());
     }
 }

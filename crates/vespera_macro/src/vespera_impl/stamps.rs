@@ -79,8 +79,14 @@ pub(super) fn fingerprint_holds(path: &Path, recorded: Option<u64>) -> bool {
 }
 
 /// What the route cache keeps per source file: the fingerprint its metadata
-/// had when that could be trusted (`None`: unknown) and its content hash.
-pub(super) type FileStamp = (Option<u64>, u64);
+/// had when that could be trusted (`None`: unknown), its content hash, and the
+/// hash of what the document and the router may read off that content
+/// (`collector::document_hash`).
+pub(super) type FileStamp = (Option<u64>, u64, u64);
+
+/// The route files whose content is no longer the recorded one while nothing
+/// the document may read off it changed, each with the hash of its content now.
+pub(super) type EditedFiles = HashMap<String, u64>;
 
 /// The stamps of the route files of a scan (`scanned`: path → fingerprint as
 /// scanned), their content read through the file cache: the text this
@@ -94,42 +100,64 @@ pub(super) fn file_stamps(scanned: &HashMap<String, u64>) -> HashMap<String, Fil
             // The hash and the racy judgement describe the same read: a text
             // served from the cache was read at its own floor, which may be
             // earlier than this epoch's (the fingerprint is judged by that).
-            let (hash, read_floor) = match file_cache::get_file_content_source(path) {
-                Some((content, source)) => (
+            let source = file_cache::get_file_content_source(path);
+            let (hash, document, read_floor) = if let Some((content, source)) = source {
+                (
                     crate::trust::content_hash(content.as_bytes()),
+                    crate::collector::document_hash(&content),
                     source.map(|(_, floor)| floor),
-                ),
-                None => (crate::trust::file_content_hash(path)?, None),
+                )
+            } else {
+                // No text: any other content is a change.
+                let hash = crate::trust::file_content_hash(path)?;
+                (hash, hash, None)
             };
             let now = file_cache::read_floor();
             let floor = read_floor.map_or(now, |floor| floor.min(now));
             Some((
                 file.clone(),
-                (recordable_if(path, floor, |fp| fp == *fingerprint), hash),
+                (
+                    recordable_if(path, floor, |fp| fp == *fingerprint),
+                    hash,
+                    document,
+                ),
             ))
         })
         .collect()
 }
 
-/// Whether the files of the current scan are the ones `recorded` stamps:
-/// the same set, each with its recorded fingerprint or, failing that, its
-/// recorded content.
-pub(super) fn files_unchanged(
+/// Whether the files of the current scan give the document the ones `recorded`
+/// stamps gave it: the same set, each with its recorded fingerprint or, failing
+/// that, its recorded content, or else a content that differs only in what the
+/// document cannot show (the body of a handler, a comment). `None` when not,
+/// else the files of the last kind.
+pub(super) fn edited_files(
     scanned: &HashMap<String, u64>,
     recorded: &HashMap<String, FileStamp>,
-) -> bool {
+) -> Option<EditedFiles> {
     if scanned.len() != recorded.len() {
-        return false;
+        return None;
     }
-    let content = crate::trust::verify_content();
-    scanned.iter().all(|(file, fingerprint)| {
-        recorded.get(file).is_some_and(|(recorded, hash)| {
-            (!content && *recorded == Some(*fingerprint)) || {
-                note_fallback();
-                crate::trust::file_content_hash(Path::new(file)) == Some(*hash)
+    let by_content = crate::trust::verify_content();
+    let mut edited = EditedFiles::new();
+    for (file, fingerprint) in scanned {
+        let (recorded, hash, document) = recorded.get(file)?;
+        if !by_content && *recorded == Some(*fingerprint) {
+            continue;
+        }
+        note_fallback();
+        // One read: the text compared is the one the new hash is of.
+        let bytes = std::fs::read(file).ok()?;
+        let now = crate::trust::content_hash(&bytes);
+        if now != *hash {
+            let text = std::str::from_utf8(&bytes).ok()?;
+            if crate::collector::document_hash(text) != *document {
+                return None;
             }
-        })
-    })
+            edited.insert(file.clone(), now);
+        }
+    }
+    Some(edited)
 }
 
 #[cfg(test)]
@@ -156,7 +184,8 @@ mod tests {
         assert_eq!(recordable_fingerprint(&temp.path().join("gone")), None);
         let stamps = file_stamps(&scan(&path));
         assert_eq!(stamps[&path.display().to_string()].0, None);
-        assert!(files_unchanged(&scan(&path), &stamps));
+        let unchanged = Some(EditedFiles::new());
+        assert_eq!(edited_files(&scan(&path), &stamps), unchanged);
         assert_eq!(take_fallbacks(), 1, "verified by content");
 
         // Rewritten with the same length and its mtime restored: the stat is
@@ -164,7 +193,7 @@ mod tests {
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, "fn b() {}").unwrap();
         set_mtime(&path, modified);
-        assert!(!files_unchanged(&scan(&path), &stamps));
+        assert_eq!(edited_files(&scan(&path), &stamps), None);
 
         backdate(&path);
         file_cache::bump_epoch();
@@ -174,7 +203,7 @@ mod tests {
             trusted[&path.display().to_string()].0,
             path_fingerprint(&path)
         );
-        assert!(files_unchanged(&scan(&path), &trusted));
+        assert_eq!(edited_files(&scan(&path), &trusted), unchanged);
         assert_eq!(take_fallbacks(), 0, "stat only");
         assert!(fingerprint_holds(&path, path_fingerprint(&path)));
         assert!(!fingerprint_holds(&path, None));
@@ -188,8 +217,43 @@ mod tests {
         let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
         assert!(!fingerprint_holds(&path, path_fingerprint(&path)));
         assert_eq!(recordable_fingerprint(&path), None);
-        assert!(files_unchanged(&scan(&path), &trusted));
+        assert_eq!(edited_files(&scan(&path), &trusted), unchanged);
         assert_eq!(take_fallbacks(), 1);
+    }
+
+    /// An edit of a handler's body is told from one the document shows, by the
+    /// text that is hashed for the new stamp; a file that is no text any more
+    /// is a change.
+    #[test]
+    fn an_edit_the_document_cannot_show_keeps_the_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("users.rs");
+        let name = path.display().to_string();
+        let write = |content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            file_cache::bump_epoch();
+        };
+        write(b"#[route(get)]\npub async fn a() -> u8 { 1 }\n");
+        let stamps = file_stamps(&scan(&path));
+
+        let body = b"#[route(get)]\npub async fn a() -> u8 {\n    // Two.\n    2\n}\n";
+        write(body);
+        assert_eq!(
+            edited_files(&scan(&path), &stamps),
+            Some(HashMap::from([(name, crate::trust::content_hash(body))]))
+        );
+        write(b"#[route(get)]\npub async fn a() -> u16 { 1 }\n");
+        assert_eq!(edited_files(&scan(&path), &stamps), None);
+        write(b"#[route(get)]\npub async fn a() -> u8 { \"\xff\" }\n");
+        assert_eq!(edited_files(&scan(&path), &stamps), None);
+        // Recorded as it is: the same bytes are the same file, others are not.
+        let stamps = file_stamps(&scan(&path));
+        assert_eq!(
+            edited_files(&scan(&path), &stamps),
+            Some(EditedFiles::new())
+        );
+        write(b"#[route(get)]\npub async fn a() -> u8 { \"\xfe\" }\n");
+        assert_eq!(edited_files(&scan(&path), &stamps), None);
     }
 
     /// Another file set, a file without a stamp and an unreadable file are
@@ -201,9 +265,9 @@ mod tests {
         std::fs::write(&path, "fn a() {}").unwrap();
         file_cache::bump_epoch();
         let stamps = file_stamps(&scan(&path));
-        assert!(!files_unchanged(&HashMap::new(), &stamps));
+        assert_eq!(edited_files(&HashMap::new(), &stamps), None);
         let other = HashMap::from([("other.rs".to_string(), 1)]);
-        assert!(!files_unchanged(&other, &stamps));
+        assert_eq!(edited_files(&other, &stamps), None);
         assert!(file_stamps(&other).is_empty(), "unreadable: no stamp");
     }
 }

@@ -416,6 +416,7 @@ pub(super) fn stored_inline_mod_route(
 /// The `#[route]` handlers of one file, read off its `file_facts` (one parse,
 /// kept while the file is unchanged): every `vespera!` asks for each
 /// fast-path file.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct FileRoutes {
     /// Top-level handler names.
     top_level: std::collections::HashSet<String>,

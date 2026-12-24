@@ -48,22 +48,23 @@ use super::{
 /// reads none of them. `pretty` is the pretty spec when the hit read its
 /// sidecar and restored the outputs from it (they are left as recorded
 /// otherwise: nothing compared them).
+///
+/// `restamped` is [`VesperaCache::restamped`]'s header: the outputs of this
+/// invocation are left to do.
 fn restamped_header(
-    header: &VesperaCache,
-    scanned: &HashMap<String, u64>,
+    mut restamped: VesperaCache,
     tag: &str,
     processed: &ProcessedVesperaInput,
     pretty: Option<&str>,
 ) -> VesperaCache {
-    let mut restamped = header.restamped(scanned);
-    if let Some(hash) = header.spec_json_hash {
+    if let Some(hash) = restamped.spec_json_hash {
         restamped.spec_json_fingerprint = recordable_fingerprint(&embed_spec_path(tag, hash));
-        if let (Some(docs), Some(_)) = (DocsGzip::of(processed), header.docs_gzip_key) {
+        if let (Some(docs), Some(_)) = (DocsGzip::of(processed), restamped.docs_gzip_key) {
             restamped.docs_gzip_fingerprint =
                 recordable_fingerprint(&bundle_path(tag, docs.key(hash)));
         }
     }
-    if let (Some(pretty), Some(hash)) = (pretty, header.spec_pretty_hash) {
+    if let (Some(pretty), Some(hash)) = (pretty, restamped.spec_pretty_hash) {
         restamped.spec_pretty_fingerprint = recordable_fingerprint(&pretty_sidecar_path(tag, hash));
         restamped.openapi_file_fingerprints =
             openapi_output_fingerprints(&processed.openapi_file_names, Some(pretty));
@@ -71,13 +72,14 @@ fn restamped_header(
     restamped
 }
 
-/// Fold the macro-invocation-local schema/route storage into a freshly
-/// obtained (cached or scanned) `metadata`, then reject duplicate schema
-/// names.
+/// Fold the macro-invocation-local schema/route storage into a freshly scanned
+/// `metadata`, then reject duplicate routes and schema names.
 ///
-/// The same three steps run on both the cache-hit and cache-miss branch of
-/// both `vespera!` and `export_app!`; `macro_label` is the only difference
-/// (`"vespera!"` vs `"export_app!"`), and it only reaches the error string.
+/// The same steps run on a cache miss of both `vespera!` and `export_app!`;
+/// `macro_label` is the only difference (`"vespera!"` vs `"export_app!"`), and
+/// it only reaches the error string. A hit takes the result off its cache
+/// ([`CollectedMetadata::mounted`]): everything folded in here is part of the
+/// key, and a rejected build writes none.
 fn finalize_metadata(
     metadata: &mut CollectedMetadata,
     schema_storage: &HashMap<String, StructMetadata>,
@@ -180,7 +182,7 @@ pub fn process_vespera_macro(
     // becomes `None`, so the reusable-cache branch below is reachable only
     // through a `Some` pattern. Keeping the validity as a separate `bool`
     // would leave the `Some`-ness unproven to the type system and force an
-    // `unwrap()`.  The clause chain itself lives in `VesperaCache::is_fresh`
+    // `unwrap()`.  The clause chain itself lives in `VesperaCache::freshness`
     // so `export_app!` below cannot drift out of sync with it.
     let cache_key = CacheKey {
         macro_version: &macro_version,
@@ -211,29 +213,18 @@ pub fn process_vespera_macro(
         )?;
         let recorded = (c.docs_gzip_key, c.docs_gzip_fingerprint, c.docs_gzip_hash);
         let gzip = load_docs_gzip(&tag, docs_gzip, c.spec_json_hash, recorded).ok()?;
-        Some((specs, gzip))
+        let conflicts = c.gated_conflicts.iter().map(|text| text.parse());
+        let conflicts = conflicts.collect::<Result<Vec<proc_macro2::TokenStream>, _>>();
+        Some((specs, gzip, conflicts.ok()?))
     });
     stage("validate_sidecar_specs");
 
     let (metadata, embedded, gated_conflicts) = if let (
-        Some((sidecars, gzip_tokens)),
+        Some((sidecars, gzip_tokens, gated_conflicts)),
         Some(cache),
     ) = (sidecars, cached)
     {
-        let mut metadata = cache.metadata;
-        finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
-        stage("cache_branch_metadata_merge");
-        // A cache hit only proves the parent's own sources are unchanged — a
-        // child's routes can still collide with them.  Checked before any
-        // file is written, so a failed build never replaces the spec.
-        let gated_conflicts = check_merge_route_conflicts(
-            &metadata,
-            &doc_routes(processed),
-            &processed.merge,
-            &mut merge_specs,
-        )?;
-        stage("merge_conflicts");
-
+        let metadata = cache.metadata;
         // Ensure openapi.json files exist and are up-to-date from cache
         ensure_openapi_files_from_cache(&processed.openapi_file_names, sidecars.pretty.as_deref())?;
         stage("ensure_openapi_files_from_cache");
@@ -242,7 +233,8 @@ pub fn process_vespera_macro(
         // re-records what it can trust now: the next hit reads none of them.
         let pretty = sidecars.pretty.as_deref();
         if take_fallbacks() > 0 || pretty.is_some() {
-            let restamped = restamped_header(&cache.header, &fingerprints, &tag, processed, pretty);
+            let restamped = cache.header.restamped(&fingerprints, &cache.edited);
+            let restamped = restamped_header(restamped, &tag, processed, pretty);
             cache.text.rewrite(&cache_path, &cache.header, &restamped);
             stage("restamp_cache");
         }
@@ -258,16 +250,15 @@ pub fn process_vespera_macro(
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, &processed.folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("vespera! macro: failed to scan route folder '{}'. Error: {}. Check that all .rs files have valid Rust syntax.", processed.folder_name, e)))?;
         stage("collect_metadata");
 
-        // Serialized before extending (the cache stores file-only structs);
-        // an unserializable one is stored empty, which misses next time.
-        let cache_metadata = serde_json::to_string(&metadata).unwrap_or_default();
         finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
+        // An unserializable one is stored empty, which misses next time.
+        let cache_metadata = serde_json::to_string(&metadata.mounted()).unwrap_or_default();
         stage("metadata merge");
 
         // B2: reject same-file extractor structs that lack `#[derive(Schema)]`
         // before they silently vanish from the generated spec. Runs only here
-        // (cache miss) — a cache hit is byte-identical source that already
-        // passed, so the check would be redundant.
+        // (cache miss) — the source of a cache hit already passed (it differs
+        // at most in what no check reads), so the check would be redundant.
         crate::parser::validate_schema_backed_extractors_with_cache(&metadata, &file_asts)?;
         stage("validate_schema_backed_extractors");
         let gated_conflicts = check_merge_route_conflicts(
@@ -354,6 +345,7 @@ pub fn process_vespera_macro(
                 docs_gzip_key,
                 docs_gzip_fingerprint: docs_gzip_key.and(docs_gzip_fingerprint),
                 docs_gzip_hash: docs_gzip_key.and(docs_gzip_hash),
+                gated_conflicts: gated_conflicts.iter().map(ToString::to_string).collect(),
             },
             &cache_metadata,
         );
@@ -478,17 +470,6 @@ fn export_include_matches(include: &Path, sidecar: &str) -> bool {
     })
 }
 
-fn finish_export_metadata(
-    mut metadata: CollectedMetadata,
-    schema_storage: &HashMap<String, StructMetadata>,
-    route_storage: &[StoredRouteInfo],
-    prefix: &str,
-) -> syn::Result<CollectedMetadata> {
-    finalize_metadata(&mut metadata, schema_storage, route_storage, "export_app!")?;
-    apply_export_prefix(&mut metadata, prefix);
-    Ok(metadata)
-}
-
 /// Process `export_app` macro - extracted for testability
 #[allow(clippy::too_many_lines)]
 pub fn process_export_app(
@@ -598,31 +579,23 @@ pub fn process_export_app(
     });
     stage("read_cache + validate_sidecars");
 
-    // Build a single fully-extended `metadata` per branch — previously the
-    // cache-miss path did extend+merge+check twice (once inside this `else`
-    // for the OpenAPI generation, once again in the outer block below) and
-    // returned the un-extended snapshot, forcing the redundant re-work. Now
-    // each branch returns the already-extended `CollectedMetadata` and the
-    // duplicated outer pass is removed.
     let (metadata, spec_hash) = if let (true, Some(cache)) = (cache_hit, cached) {
         let hash = cache.spec_json_hash.unwrap_or_default();
         // A hit verified by content re-records the fingerprints it can trust
         // now (see `restamped_header`).
         if take_fallbacks() > 0 {
-            let mut restamped = cache.header.restamped(&fingerprints);
+            let mut restamped = cache.header.restamped(&fingerprints, &cache.edited);
             restamped.spec_json_fingerprint = recordable_fingerprint(&spec_file);
             restamped.include_fingerprint =
                 recordable_fingerprint(&content_addressed(&export_dir, &include_stem, hash));
             cache.text.rewrite(&cache_path, &cache.header, &restamped);
         }
-        (
-            finish_export_metadata(cache.metadata, schema_storage, route_storage, prefix)?,
-            hash,
-        )
+        (cache.metadata, hash)
     } else {
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to scan route folder '{folder_name}'. Error: {e}. Check that all .rs files have valid Rust syntax.")))?;
-        let cache_metadata = serde_json::to_string(&metadata).unwrap_or_default();
-        metadata = finish_export_metadata(metadata, schema_storage, route_storage, prefix)?;
+        finalize_metadata(&mut metadata, schema_storage, route_storage, "export_app!")?;
+        apply_export_prefix(&mut metadata, prefix);
+        let cache_metadata = serde_json::to_string(&metadata.mounted()).unwrap_or_default();
 
         // B2: same-file extractor structs without `#[derive(Schema)]` would be
         // silently dropped from the spec — reject them at compile time.
@@ -674,6 +647,7 @@ pub fn process_export_app(
                 docs_gzip_key: None,
                 docs_gzip_fingerprint: None,
                 docs_gzip_hash: None,
+                gated_conflicts: Vec::new(),
             },
             &cache_metadata,
         );
@@ -740,3 +714,6 @@ mod tests_outputs;
 
 #[cfg(test)]
 mod tests_trust;
+
+#[cfg(test)]
+mod tests_edits;

@@ -47,6 +47,7 @@ pub(super) enum Reach {
 
 /// One inline `mod name { .. }` block a `mod` declaration sits in.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Block {
     /// Unique within its file (the blocks are numbered in source order).
     id: usize,
@@ -61,6 +62,7 @@ struct Block {
 
 /// One `mod` declaration of a file.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct ModDecl {
     /// The inline `mod name { .. }` blocks it sits in, outermost first.
     inline: Vec<Block>,
@@ -76,6 +78,7 @@ struct ModDecl {
 /// It names no file, but the files its own `mod`s load are a tree of their
 /// own, walked from it as a [`TreeRoot::Block`].
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PathBlock {
     id: usize,
     gated: bool,
@@ -83,6 +86,7 @@ struct PathBlock {
 
 /// The `mod` declarations of a file.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(in crate::collector) struct ModDecls {
     decls: Vec<ModDecl>,
     path_blocks: Vec<PathBlock>,
@@ -313,41 +317,45 @@ pub(super) struct PathDecl {
 }
 
 /// Every `#[path]` declaration in the module tree of the crate whose sources
-/// are under `src_dir`. The tree is walked from `lib.rs` / `main.rs` with
-/// rustc's directory rules and every `cfg` ignored (a gated declaration is
-/// listed with `gated`). A file no declaration reaches is not compiled, so its
-/// declarations are not listed.
+/// are under `src_dir`. The tree is walked from `lib.rs` / `main.rs` / the
+/// [`super::compiled_root`] `root` with rustc's directory rules and every
+/// `cfg` ignored (a gated declaration is listed with `gated`). A file no
+/// declaration reaches is not compiled, so its declarations are not listed.
 ///
 /// The walk reads every module file of the crate, and each `vespera!`
 /// expansion classifies files through several scopes (the route cache key,
 /// the collector, the documented view): it is kept while none of the files
 /// it read changed (`file_cache::Tracked`, confirmed once per epoch).
-pub(super) fn path_declarations(src_dir: &Path) -> std::rc::Rc<Vec<PathDecl>> {
-    type Memo = file_cache::TrackedMemo<PathBuf, std::rc::Rc<Vec<PathDecl>>>;
+pub(super) fn path_declarations(src_dir: &Path, root: Option<&Path>) -> std::rc::Rc<Vec<PathDecl>> {
+    type Key = (PathBuf, Option<PathBuf>);
+    type Memo = file_cache::TrackedMemo<Key, std::rc::Rc<Vec<PathDecl>>>;
     thread_local! {
         // Swept like every path-keyed cache (`file_cache::sweep`).
         static MEMO: RefCell<Memo> = RefCell::new(Memo::new());
     }
-    if let Some(decls) = MEMO.with(|memo| memo.borrow_mut().get(src_dir)) {
+    let key = (src_dir.to_path_buf(), root.map(Path::to_path_buf));
+    if let Some(decls) = MEMO.with(|memo| memo.borrow_mut().get(&key)) {
         return decls;
     }
-    let entry = file_cache::Tracked::compute(|| std::rc::Rc::new(walk_path_declarations(src_dir)));
+    let walk = || std::rc::Rc::new(walk_path_declarations(src_dir, root));
+    let entry = file_cache::Tracked::compute(walk);
     let decls = std::rc::Rc::clone(entry.peek());
-    MEMO.with(|memo| memo.borrow_mut().insert(src_dir.to_path_buf(), entry));
+    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
     decls
 }
 
 /// [`path_declarations`], walked.
-fn walk_path_declarations(src_dir: &Path) -> Vec<PathDecl> {
+fn walk_path_declarations(src_dir: &Path, root: Option<&Path>) -> Vec<PathDecl> {
     let mut decls = Vec::new();
     // Visited by (file, children_dir), as in `tree_of` (R82-MR1-L1, canonical
     // directories R83-MR1-L1).
     let mut visited = HashSet::new();
-    let mut pending: Vec<Node> = ["lib.rs", "main.rs"]
-        .iter()
-        .map(|root| Node {
-            file: src_dir.join(root),
-            children_dir: src_dir.to_path_buf(),
+    let mut pending: Vec<Node> = [src_dir.join("lib.rs"), src_dir.join("main.rs")]
+        .into_iter()
+        .chain(root.map(Path::to_path_buf))
+        .map(|file| Node {
+            children_dir: file.parent().map(Path::to_path_buf).unwrap_or_default(),
+            file,
         })
         .collect();
     while let Some(Node { file, children_dir }) = pending.pop() {

@@ -123,9 +123,8 @@ impl SharedIdents {
     /// `route_files` counts (the route-cache key reads those files already),
     /// and only one of an ident some documented type declares, or of such a
     /// rename. The usual crate has none: it pays one lookup of each file's
-    /// renames (`module_scope::renamed_imports`, off the parse its other facets
-    /// share: the verdicts and `#[route]` ask for those of the same files) and one
-    /// pass over its struct idents.
+    /// renames (`collector::renamed_imports`, off the facts the collector reads
+    /// of the same files) and one pass over its struct idents.
     pub fn with_renames<'a>(
         mut self,
         structs: impl IntoIterator<Item = &'a StructMetadata>,
@@ -325,12 +324,12 @@ impl SharedIdents {
     }
 }
 
-/// How each shared ident resolves in each of `modules` (the modules of the
-/// route files: a handler signature is resolved in its own), for the
-/// route-cache key. The answer follows the module's imports, a glob's target
-/// included, so it is asked through the file cache: a tracked computation
+/// How each shared ident resolves in each of `modules` (the route files with
+/// their modules: a handler signature is resolved in its own) that may name it,
+/// for the route-cache key. The answer follows the module's imports, a glob's
+/// target included, so it is asked through the file cache: a tracked computation
 /// records every file it read. Empty for a crate without a shared ident.
-pub fn resolutions_in(shared: &SharedIdents, modules: &[Vec<String>]) -> Vec<String> {
+pub fn resolutions_in(shared: &SharedIdents, modules: &[(&Path, Vec<String>)]) -> Vec<String> {
     let mut idents: Vec<&String> = shared.idents.iter().collect();
     idents.sort_unstable();
     let resolution = |module: &[String], ident: &String| {
@@ -339,10 +338,15 @@ pub fn resolutions_in(shared: &SharedIdents, modules: &[Vec<String>]) -> Vec<Str
             .map_or_else(String::new, |path| path.join("::"));
         format!("{}\u{0}{ident}\u{0}{target}", module.join("::"))
     };
-    modules
-        .iter()
-        .flat_map(|module| idents.iter().map(move |ident| resolution(module, ident)))
-        .collect()
+    let mut resolutions = Vec::new();
+    for (file, module) in modules {
+        // The scope of a module is a parse of its file.
+        let named = idents
+            .iter()
+            .filter(|ident| crate::collector::may_name(file, ident));
+        resolutions.extend(named.map(|ident| resolution(module, ident)));
+    }
+    resolutions
 }
 
 /// The stored signature and `responses = [..]` types of each of `routes` that

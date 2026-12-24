@@ -15,6 +15,7 @@ mod openapi_io;
 mod orchestrator;
 mod path_utils;
 mod profile;
+mod route_hash;
 mod route_merge;
 mod schema_merge;
 mod sidecar_write;

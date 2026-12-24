@@ -70,22 +70,23 @@ fn expanded_signature<'a>(
     }
 }
 
-/// The per-file function index of the route fns (see `build_path_items`). A
-/// test-only fn (R96-MR0-M2) and one this build's features compile out are
-/// never the handler of a documented route: the index resolves the production
-/// twin of the name instead of calling it ambiguous.
+/// The per-file function index of the route fns (see `build_path_items`),
+/// without the fns no document describes, so that the twin of one is not
+/// ambiguous: a test-only fn (the document describes its production twin,
+/// R96-MR0-M2) and one whose `cfg` is known to be false. Any other name
+/// declared twice is.
 fn route_fn_index<'a>(
     file_cache: &'a HashMap<String, syn::File>,
     cwd: &std::path::Path,
 ) -> FnIndex<'a> {
-    let documented = |fn_item: &syn::ItemFn| {
+    let described = |fn_item: &syn::ItemFn| {
         !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
             && !crate::schema_macro::cfg_eval::compiled_out(&fn_item.attrs)
     };
     file_cache
         .iter()
         .map(|(path, ast)| {
-            let index = super::defaults::function_index_where(ast, documented);
+            let index = super::defaults::function_index_where(ast, described);
             (normalize_path_key(path, cwd), index)
         })
         .collect()

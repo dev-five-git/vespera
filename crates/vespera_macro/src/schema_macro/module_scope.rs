@@ -33,6 +33,7 @@ mod module_items;
 mod reroot;
 mod struct_index;
 mod tokens;
+pub use crate::collector::renamed_imports;
 pub use aliases::{AliasTarget, SegmentArgs};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
@@ -42,9 +43,7 @@ pub use declared::{declared_module_of, declares_sibling_file};
 pub use declared::{module_inputs, module_walks};
 #[cfg(test)]
 pub use file_lines::item_module_chain;
-pub use file_lines::{
-    FileLines, inline_chain_at, item_lines_in_chain, item_module_chain_cached, renamed_imports,
-};
+pub use file_lines::{FileLines, inline_chain_at, item_lines_in_chain, item_module_chain_cached};
 use file_lines::{InlineMod, file_lines};
 pub use inline_chain::inline_chain_in;
 use module_items::ModuleNames;
