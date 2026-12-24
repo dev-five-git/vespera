@@ -1,12 +1,19 @@
-//! Which fields the default pass looks at, and what it looks up for them.
+//! Which fields the default pass looks at, what it looks up for them, and the
+//! views of a struct with its defaults in place.
 
-use std::{cell::Cell, collections::BTreeMap};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+};
 
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
 use vespera_core::schema::Schema;
 
 use super::*;
+use crate::parser::{
+    extract_default, parse_struct_to_schema, schema::request_view::with_request_view,
+};
 
 /// Every attribute one of the readers takes a default from is looked at; the
 /// other way round the walk may only be spared.
@@ -57,4 +64,93 @@ fn the_source_module_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: 
         &|_| false,
     );
     assert_eq!(asked.get(), lookups);
+}
+
+/// A key has the default of the field serde reads or writes under it: not the
+/// one of a field of that name that this view leaves out, or that is flattened
+/// (its own keys are others).
+#[rstest]
+#[case::read_only_beside_write_only(
+    r#"#[serde(rename = "a", skip_serializing)] i: bool,
+       #[serde(rename = "a", skip_deserializing, default = "make")] o: String"#,
+    (json!({"type": "boolean"}), true),
+    (json!({"type": "string", "default": "stored", "readOnly": true}), true)
+)]
+#[case::optional_write_only(
+    r#"#[serde(rename = "a", skip_serializing, default)] i: bool,
+       #[serde(rename = "a", skip_deserializing)] out: String"#,
+    (json!({"type": "boolean", "default": false}), false),
+    (json!({"type": "string", "readOnly": true}), true)
+)]
+#[case::flattened(
+    r#"#[serde(flatten, default)] a: HashMap<String, u8>, #[serde(rename = "a")] b: bool"#,
+    (json!({"type": "boolean"}), true),
+    (json!({"type": "boolean"}), true)
+)]
+#[case::two_of_one_name(
+    r#"#[serde(rename = "a")] first: bool, #[serde(rename = "a", default)] last: Last"#,
+    (json!({"type": "boolean"}), true),
+    (json!({}), true)
+)]
+fn a_key_has_the_default_of_its_own_field(
+    #[case] fields: &str,
+    #[case] request: (Value, bool),
+    #[case] response: (Value, bool),
+) {
+    let stored = BTreeMap::from([("o".to_string(), json!("stored"))]);
+    let views = views(fields, None, &stored);
+    assert_eq!(views.map(|view| key_of(view, "a")), [request, response]);
+}
+
+/// A key serde fills in is none a request must have, whatever its value is
+/// found to be. A response has it always.
+#[rstest]
+#[case::unknown_value(r#"#[serde(default = "complex")] a: Vec<String>"#, None)]
+#[case::types_default("#[serde(default)] a: Vec<String>", Some(json!([])))]
+#[case::function(r#"#[serde(default = "sort")] a: String"#, Some(json!("asc")))]
+#[case::stored(r#"#[serde(default = "elsewhere")] stored: String"#, Some(json!("s")))]
+fn a_request_may_leave_a_default_out(#[case] field: &str, #[case] default: Option<Value>) {
+    let file = r#"fn complex() -> Vec<String> { compute() }
+        fn sort() -> String { "asc".to_string() }"#;
+    let file: syn::File = syn::parse_str(file).unwrap();
+    let stored = BTreeMap::from([("stored".to_string(), json!("s"))]);
+    let key = if field.contains("stored") {
+        "stored"
+    } else {
+        "a"
+    };
+    let views = views(&format!("name: String, {field}"), Some(&file), &stored);
+    assert_eq!(views[0].required.as_deref(), Some(&["name".to_owned()][..]));
+    let both = ["name", key].map(ToOwned::to_owned);
+    assert_eq!(views[1].required.as_deref(), Some(&both[..]));
+    for view in views {
+        let (schema, _) = key_of(view, key);
+        assert_eq!(schema.get("default"), default.as_ref());
+    }
+}
+
+/// The request and the response view of a struct of these `fields`, with the
+/// defaults of its keys.
+fn views(fields: &str, file: Option<&syn::File>, stored: &BTreeMap<String, Value>) -> [Schema; 2] {
+    let source = format!("#[derive(Serialize)] struct S {{ {fields} }}");
+    let item: syn::ItemStruct = syn::parse_str(&source).unwrap();
+    let known = HashSet::<&str>::new();
+    let definitions = HashMap::<&str, &str>::new();
+    let view = |side| {
+        let mut schema = parse_struct_to_schema(&item, &known, &definitions);
+        process_default_functions_for(&item, file, &mut schema, stored, side, &[]);
+        schema
+    };
+    [
+        with_request_view(|| view(SerdeSide::Deserialize)),
+        view(SerdeSide::Serialize),
+    ]
+}
+
+/// The property `key` of the object `schema` holds, and whether it is required.
+fn key_of(mut schema: Schema, key: &str) -> (Value, bool) {
+    let object = field_bearing_schema_mut(&mut schema).unwrap();
+    let property = serde_json::to_value(&object.properties.as_ref().unwrap()[key]).unwrap();
+    let required = object.required.iter().flatten().any(|name| name == key);
+    (property, required)
 }

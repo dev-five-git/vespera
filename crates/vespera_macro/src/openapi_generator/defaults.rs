@@ -8,15 +8,15 @@
 
 use std::{
     cell::{OnceCell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
 use crate::{
     parser::{
-        extract_default, rename_field,
+        rename_field,
         schema::{
-            SerdeSide, derives_serialize, extract_field_rename_owned, extract_rename_all_for,
+            SerdeKeys, SerdeSide, derives_serialize, extract_rename_all_for,
             extract_serde_rename_all,
         },
         strip_raw_prefix_owned,
@@ -192,6 +192,10 @@ pub fn process_default_functions_for(
 /// source files, so it is asked for only by a field that takes its type's
 /// default (a bare `#[serde(default)]`). A type `documented` claims has no
 /// default a builtin of its name has.
+///
+/// `required` is not its business: a key with a default is none a request
+/// must have, whatever its value is found to be, and the build of the view
+/// leaves it out (`collect_named_fields`).
 pub(super) fn process_default_functions_in<'m>(
     struct_item: &syn::ItemStruct,
     file_ast: Option<&syn::File>,
@@ -208,8 +212,7 @@ pub(super) fn process_default_functions_in<'m>(
     };
     // Only a field with a stored default, or one of whose attributes names
     // `default`, has anything to do below: none of the three priorities fires
-    // for another one, and it stays `required` as it is. Most structs have no
-    // such field at all.
+    // for another one. Most structs have no such field at all.
     let fields: Vec<(&syn::Field, String)> = fields_named
         .named
         .iter()
@@ -241,30 +244,28 @@ pub(super) fn process_default_functions_in<'m>(
 
     // Locate the object schema that actually holds the fields. Flatten structs
     // are `allOf`-shaped: their own (non-flattened) fields live in the first
-    // inline `allOf` member, not a top-level `properties` map — defaults (and
-    // the `required` demotion below) must apply there too.
+    // inline `allOf` member, not a top-level `properties` map — defaults must
+    // apply there too.
     let Some(target) = field_bearing_schema_mut(schema) else {
         return;
     };
 
-    // Every `#[serde(default)]` field is wire-optional: serde accepts payloads
-    // with that key omitted. Requiredness therefore depends on wire presence,
-    // not on whether we could statically extract the default value.
-    let mut serde_default_fields: BTreeSet<String> = BTreeSet::new();
     let function_index = file_ast.map(function_index_by_name);
 
     // Process each field in the struct
     if let Some(properties) = target.properties.as_mut() {
         for (field, rust_field_name) in fields {
-            let field_name = extract_field_rename_owned(&field.attrs, side, owner_serializes)
-                .unwrap_or_else(|| rename_field(&rust_field_name, struct_rename_all.as_deref()));
-
-            // Recorded before the value priorities below, which may `continue`:
-            // the demotion depends on the attribute, not on how the value was found.
-            let serde_default = extract_default(&field.attrs);
-            if serde_default.is_some() {
-                serde_default_fields.insert(field_name.clone());
+            let keys = SerdeKeys::of(&field.attrs);
+            // Not a key of this view. One of its name is another field's: a
+            // `skip_deserializing` field may share its wire name with a
+            // `skip_serializing` one.
+            if keys.flatten || keys.skip.skipped_on(side) {
+                continue;
             }
+            let field_name = keys.field_rename(side, owner_serializes).map_or_else(
+                || rename_field(&rust_field_name, struct_rename_all.as_deref()),
+                ToString::to_string,
+            );
 
             // Priority 0: Pre-extracted defaults from SCHEMA_STORAGE (populated by #[derive(Schema)])
             if let Some(value) = stored_defaults.get(&rust_field_name) {
@@ -284,7 +285,7 @@ pub(super) fn process_default_functions_in<'m>(
             }
 
             // Priority 2: #[serde(default)] / #[serde(default = "fn")]
-            let default_info = match serde_default {
+            let default_info = match keys.default {
                 Some(Some(func_name)) => func_name,
                 Some(None) => {
                     // Simple default (no function): use the type-specific default
@@ -315,20 +316,6 @@ pub(super) fn process_default_functions_in<'m>(
             if let Some(default_value) = resolved {
                 set_property_default(properties, &field_name, default_value);
             }
-        }
-    }
-
-    // Demote every serde-default field from `required` in the REQUEST view:
-    // serde fills an omitted key in on input, however the default value was
-    // obtained. The response view keeps it required: serde writes a
-    // `#[serde(default)]` field on output unless `skip_serializing_if` omits
-    // it (the response `required` is computed in `parser/schema/struct_schema.rs`).
-    if side == SerdeSide::Deserialize && !serde_default_fields.is_empty() {
-        if let Some(required) = target.required.as_mut() {
-            required.retain(|name| !serde_default_fields.contains(name));
-        }
-        if target.required.as_ref().is_some_and(Vec::is_empty) {
-            target.required = None;
         }
     }
 }
