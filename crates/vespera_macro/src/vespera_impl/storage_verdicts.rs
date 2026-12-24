@@ -321,6 +321,10 @@ fn record_key(
     for item in crate::openapi_generator::shared_ident_key(&structs, None) {
         feed_str(&mut hasher, &item);
     }
+    // So is which modules declare a stored type alike (none in the usual crate).
+    for item in crate::schema_impl::variants::all() {
+        feed_opt_str(&mut hasher, item.source_identity.as_deref());
+    }
     hasher.finish()
 }
 

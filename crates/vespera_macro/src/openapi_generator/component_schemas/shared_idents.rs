@@ -23,6 +23,9 @@
 //! and documented as any value. And so is the name of a `type` alias (`aliases`):
 //! it is replaced by the type the alias stands for.
 //!
+//! The documented type itself may be declared more than once, alike in several modules
+//! (`alike`): a use of any of them is a use of it.
+//!
 //! A use the scope cannot pin down (a macro-made import, a glob of another
 //! crate) stays as written and keeps the lookup by name: `Page` is then the
 //! schema of that name. When every `Page` is renamed there is no such schema,
@@ -47,6 +50,7 @@ use crate::schema_macro::module_scope::{
 };
 
 mod aliases;
+mod alike;
 mod homonyms;
 
 pub use homonyms::next_path;
@@ -73,6 +77,9 @@ pub struct SharedIdents {
     /// What modules import such a name as, by module and name
     /// ([`aliases::imported`]).
     imported: HashMap<Vec<String>, HashMap<String, Vec<String>>>,
+    /// The other declarations of such a type, by their crate path, with the path the
+    /// documented one is registered under (`alike`).
+    alike: HashMap<String, Vec<String>>,
 }
 
 /// A documented type: its schema name, and the source identity it was stored with.
@@ -328,6 +335,7 @@ impl SharedIdents {
         }
         shared.imported = aliases::imported(&scopes, &aliases.names);
         shared.aliases = aliases.names;
+        shared.find_alike(&structs);
         shared
     }
 
@@ -457,8 +465,12 @@ impl SharedIdents {
 
     /// The registered path of the documented type the module tree finds at
     /// `path`, when that is another one: the type of a file a `#[path]` loads is
-    /// registered by the file's place on disk.
+    /// registered by the file's place on disk, and of the types several modules
+    /// declare alike one is.
     fn declared_at(&self, path: &[String]) -> Option<Vec<String>> {
+        if let Some(documented) = self.alike.get(&path.join("::")) {
+            return Some(documented.clone());
+        }
         let (name, owner) = path.split_last()?;
         let here = self.paths.iter().filter(|(registered, declared)| {
             registered.rsplit("::").next() == Some(name.as_str())
