@@ -843,10 +843,10 @@ fn a_body_error_of_a_continued_write_is_recorded_on_its_dispatch_span() {
 /// that has returned.
 #[rstest::rstest]
 #[case::written(|rt: &tokio::runtime::Runtime, pending: PendingDirectResponse| {
-    rt.block_on(pending.write_into(&mut [0; 8192]));
+    let _ = rt.block_on(pending.write_into(&mut [0; 8192]));
 })]
 #[case::streamed(|rt: &tokio::runtime::Runtime, pending: PendingDirectResponse| {
-    rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Continue(())));
+    let _ = rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Continue(())));
 })]
 fn a_body_that_panics_after_an_overflow_marks_its_dispatch_span(
     #[case] go_on: fn(&tokio::runtime::Runtime, PendingDirectResponse),
