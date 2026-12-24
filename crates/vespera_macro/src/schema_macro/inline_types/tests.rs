@@ -843,6 +843,27 @@ fn split_rename_all_keeps_both_sides() {
     );
 }
 
+/// serde's `camelCase` panics on a name like `이름`: the inline type writes the key out.
+#[test]
+fn a_name_serde_cannot_put_into_camel_case_is_written_out() {
+    let model_def = "#[serde(rename_all = \"camelCase\")]
+        pub struct Model { pub id: i32, pub 이름: String }";
+    let result = generate_inline_relation_type_no_relations_from_def(
+        &syn::Ident::new("UserSchema", proc_macro2::Span::call_site()),
+        &rel("memos", "HasMany", quote!(super::memo::Schema)),
+        &[],
+        None,
+        model_def,
+    )
+    .expect("plain fields remain");
+    let attrs = result.fields.iter().map(|field| {
+        let attrs = &field.attrs;
+        quote!(#(#attrs)*).to_string()
+    });
+    let pinned = "# [serde (rename (serialize = \"이름\" , deserialize = \"이름\"))]";
+    assert_eq!(attrs.collect::<Vec<_>>(), ["", pinned]);
+}
+
 /// The two colliding relation fields (`user_1` / `user1`) and the inline
 /// types they generate, both named `MemoSchema_User1`.
 fn colliding_relation_pair() -> (

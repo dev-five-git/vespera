@@ -21,7 +21,9 @@ use super::{
     from_model::single_primary_key,
     module_scope::readable_from,
     seaorm::{RelationFieldInfo, convert_type_with_chrono},
-    transformation::{RenameAll, dto_renaming, reroot_serde_paths, unreadable_serde_path},
+    transformation::{
+        RenameAll, camel_case_pin, dto_renaming, reroot_serde_paths, unreadable_serde_path,
+    },
     type_utils::{ModuleTypes, is_seaorm_relation_type, snake_to_pascal_case},
 };
 use crate::parser::extract_skip;
@@ -465,6 +467,10 @@ fn generate_inline_type_core(
                         .map(|tokens| syn::parse_quote!(#tokens)),
                 );
             }
+
+            let name = crate::parser::strip_raw_prefix_owned(field_ident.to_string());
+            let pin = camel_case_pin(&name, &field.attrs, &rename_all);
+            kept_attrs.extend(pin.map(|tokens| syn::parse_quote!(#tokens)));
 
             // Convert SeaORM datetime types to chrono equivalents
             // Use the target model's module path to correctly resolve enum types

@@ -34,8 +34,8 @@ use super::seaorm::{
     primary_key_count,
 };
 use super::transformation::{
-    OptionWrap, build_partial_config, build_rename_map, container_serde_attrs, dto_renaming,
-    extract_doc_attrs, extract_form_data_attrs, field_form_name, field_serde_attrs,
+    OptionWrap, build_partial_config, build_rename_map, camel_case_pin, container_serde_attrs,
+    dto_renaming, extract_doc_attrs, extract_form_data_attrs, field_form_name, field_serde_attrs,
     renamed_field_serde_rename, should_skip_field, should_wrap_in_option,
 };
 use super::type_utils::{
@@ -627,9 +627,16 @@ pub fn generate_schema_type_code(
                 // The JSON key of a renamed field stays the source's: its
                 // explicit serde rename, else rename_all applied to the
                 // SOURCE name (`serde_field_attrs` already dropped `rename`).
-                let rename_attr = new_name.map(|_| {
-                    renamed_field_serde_rename(&field.attrs, &rust_field_name, &rename_all)
-                });
+                let rename_attr = if new_name.is_some() {
+                    let attrs = &field.attrs;
+                    Some(renamed_field_serde_rename(
+                        attrs,
+                        &rust_field_name,
+                        &rename_all,
+                    ))
+                } else {
+                    camel_case_pin(&rust_field_name, &field.attrs, &rename_all)
+                };
 
                 field_tokens.push(quote! {
                     #(#doc_attrs)*
@@ -701,9 +708,11 @@ pub fn generate_schema_type_code(
         // A bare `Vec` part reads "no parts" as `[]` (as a source one does).
         let vec_default = (input.multipart && crate::multipart_impl::is_vec_type(field_ty))
             .then(|| quote! { #[form_data(default)] });
+        let pin = camel_case_pin(field_name, &[], &rename_all).filter(|_| !input.multipart);
         let field = quote! {
             #add_garde_skip
             #vec_default
+            #pin
             pub #field_ident: #field_ty
         };
         metadata_field_tokens.push(registers.then(|| field.clone()));

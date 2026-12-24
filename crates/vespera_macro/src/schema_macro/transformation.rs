@@ -45,6 +45,9 @@ use super::type_utils::{external_glob, is_prelude_name, is_std_resolved, several
 use crate::parser::extract_rename_all_for;
 use crate::parser::schema::{SerdeSide, extract_field_rename_for, rename_field};
 
+mod camel_case;
+pub use camel_case::camel_case_pin;
+
 /// Builds the partial set based on partial mode.
 ///
 /// Returns (`partial_all`, `partial_set`) where:

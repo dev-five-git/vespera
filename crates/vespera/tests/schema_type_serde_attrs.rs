@@ -330,3 +330,39 @@ mod multipart_names {
         assert_eq!(dto.plain, "p");
     }
 }
+
+/// serde lowercases the first byte of a name under `camelCase`, its derive panics where that is
+/// no character: the key of such a field is written out in the DTO.
+#[derive(Serialize, Deserialize, Clone, Schema)]
+pub struct Korean {
+    pub 이름: String,
+    pub 별_명: Option<String>,
+    #[serde(rename = "old")]
+    pub 나이: u8,
+    #[serde(rename(serialize = "city"))]
+    pub 도시: String,
+    pub user_id: i64,
+}
+
+schema_type!(KoreanDto from Korean);
+schema_type!(KoreanPatch from Korean, partial, omit = ["나이", "도시"], add = [("새_값": Option<u8>)]);
+
+#[test]
+fn a_name_serde_cannot_put_into_camel_case_is_the_documented_one() {
+    let sent = json!({ "이름": "a", "별명": "b", "old": 3, "도시": "c", "userId": 4 });
+    let answered = json!({ "이름": "a", "별명": "b", "old": 3, "city": "c", "userId": 4 });
+    let dto: KoreanDto = serde_json::from_value(sent).unwrap();
+    assert_eq!(serde_json::to_value(&dto).unwrap(), answered);
+    let schema = serde_json::to_value(vespera::schema!(KoreanDto)).unwrap();
+    let documented = schema["properties"].as_object().unwrap().keys();
+    assert!(
+        documented.eq(answered.as_object().unwrap().keys()),
+        "{schema}"
+    );
+
+    let patch: KoreanPatch = serde_json::from_value(json!({ "새값": 7 })).unwrap();
+    assert_eq!(
+        (patch.이름, patch.별_명, patch.새_값),
+        (None, None, Some(7))
+    );
+}
