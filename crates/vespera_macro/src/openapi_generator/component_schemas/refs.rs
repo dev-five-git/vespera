@@ -262,10 +262,10 @@ fn content_refs<'a>(
 }
 
 fn optional_schema_refs<'a>(schema: Option<&'a SchemaRef>, out: &mut Vec<Name<'a>>) -> bool {
-    match schema {
-        Some(schema) => schema_ref_refs(schema, out),
-        None => true,
-    }
+    let Some(schema) = schema else {
+        return true;
+    };
+    schema_ref_refs(schema, out)
 }
 
 fn schema_ref_refs<'a>(schema: &'a SchemaRef, out: &mut Vec<Name<'a>>) -> bool {
@@ -284,9 +284,11 @@ fn schema_ref_refs<'a>(schema: &'a SchemaRef, out: &mut Vec<Name<'a>>) -> bool {
 /// unoptimised, and hardly one has more than two of the members looked at: a
 /// plain test for each costs a fifth of a chain of iterators over them.
 fn schema_refs<'a>(schema: &'a Schema, out: &mut Vec<Name<'a>>) -> bool {
-    let finite = |bound: Option<f64>| match bound {
-        Some(bound) => bound.is_finite(),
-        None => true,
+    let finite = |bound: Option<f64>| {
+        let Some(bound) = bound else {
+            return true;
+        };
+        bound.is_finite()
     };
     let mut ok = finite(schema.minimum)
         && finite(schema.maximum)

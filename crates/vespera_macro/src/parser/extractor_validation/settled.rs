@@ -372,25 +372,26 @@ mod tests {
     /// inline module, and a file that cannot be read.
     #[test]
     fn a_handler_that_is_not_plainly_stored_is_parsed() {
+        let none: [&str; 0] = [];
         let source = "#[route] pub async fn f() {} #[route] pub async fn g() {}";
         let mut files = crate_of(&[("own", source)]);
         assert_eq!(files.settled(), ["own"]);
 
         let twin = files.metadata.routes[0].clone();
         files.metadata.documented_twins.push(twin);
-        assert!(files.settled().is_empty());
+        assert_eq!(files.settled(), none);
         files.metadata.documented_twins.clear();
 
         files.metadata.routes[1].module_path = "routes::own::inner".to_owned();
-        assert!(files.settled().is_empty());
+        assert_eq!(files.settled(), none);
         files.metadata.routes[1].module_path = "routes::own".to_owned();
 
         files.stored[1].file_path = None;
-        assert!(files.settled().is_empty());
+        assert_eq!(files.settled(), none);
 
         files.metadata.routes[0].file_path = "nowhere.rs".to_owned();
         files.metadata.routes.truncate(1);
-        assert!(files.settled().is_empty());
+        assert_eq!(files.settled(), none);
         assert_eq!(files.verdicts(), [None, None]);
     }
 }
