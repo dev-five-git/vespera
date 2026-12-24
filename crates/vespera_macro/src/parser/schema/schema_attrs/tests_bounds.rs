@@ -42,7 +42,7 @@ fn the_type_of_a_fragment_and_a_literal_in_parentheses() {
     let Some(SchemaValueType(syn::Type::Path(path))) = constraints.value_type else {
         panic!("a path");
     };
-    assert!(path.path.segments[0].ident == "Vec");
+    assert_eq!(path.path.segments[0].ident, "Vec");
     let number = in_group(quote::quote!((5)));
     let refused = try_extract_schema_constraints(&[parse_quote!(#[schema(minimum = #number)])]);
     let message = refused.unwrap_err().to_string();
