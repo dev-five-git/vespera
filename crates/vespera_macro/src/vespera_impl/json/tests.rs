@@ -53,6 +53,20 @@ const NAMED: Named = Named {
     third: (),
 };
 
+struct Bytes;
+impl Serialize for Bytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(b"\0a")
+    }
+}
+
+struct Displayed;
+impl Serialize for Displayed {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}\n", 1))
+    }
+}
+
 /// Every kind of value serde has.
 #[test]
 fn every_shape() {
@@ -74,20 +88,7 @@ fn every_shape() {
     ]);
     same(&((), [0_u8; 0], BTreeMap::<String, u8>::new()));
 
-    struct Bytes;
-    impl Serialize for Bytes {
-        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            serializer.serialize_bytes(b"\0a")
-        }
-    }
     assert_eq!(same(&Bytes).unwrap(), "[0,97]");
-
-    struct Displayed;
-    impl Serialize for Displayed {
-        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            serializer.collect_str(&format_args!("{}\n", 1))
-        }
-    }
     assert_eq!(same(&Displayed).unwrap(), "\"1\\n\"");
 }
 

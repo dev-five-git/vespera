@@ -77,7 +77,7 @@ fn collect(dir: &Path, prefix: &str, links: &mut Vec<PathBuf>, sources: &mut Vec
             if linked {
                 links.pop();
             }
-        } else if name.ends_with(".rs") {
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
             sources.push(Source {
                 name,
                 fingerprint: metadata_fingerprint(&meta),
