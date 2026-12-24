@@ -41,6 +41,8 @@
 //! Everything else keeps the `regex` crate's meaning:
 //!
 //! * `.` excludes only `\n` (ECMA-262 also excludes `\r`, U+2028, U+2029);
+//! * a `]` written first in a bracketed class (`[]a]`, `[^]a]`) is a member of
+//!   it; ECMA-262 ends the class there (write `[\]a]`);
 //! * `(?i)` folds case by Unicode simple case folding, and under it a `\w`
 //!   inside a bracketed class (`(?i)[\w-]`) also matches `ſ` (U+017F) and the
 //!   Kelvin sign (U+212A), as it does in ECMA-262 only with the `u` flag;

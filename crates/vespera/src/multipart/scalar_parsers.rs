@@ -49,7 +49,7 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for String {
         let limit = limit_bytes.unwrap_or(DEFAULT_STRING_FIELD_LIMIT_BYTES);
         let field_data = read_field_data(field, Some(limit), STRING_INITIAL_CAPACITY_BYTES).await?;
         let super::FieldBytes { field, data } = field_data;
-        Self::from_utf8(data).map_err(|e| wrong_field_type(&field, "String", e))
+        Self::from_utf8(data.into_vec()).map_err(|e| wrong_field_type(&field, "String", e))
     }
 }
 

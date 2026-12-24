@@ -14,6 +14,8 @@ use ::garde::Validate;
 use std::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
+    pin::Pin,
+    task::{Context, Poll, ready},
 };
 
 pub use envelope::validation_error_body;
@@ -286,6 +288,33 @@ where
     }
 }
 
+pin_project_lite::pin_project! {
+    /// An extraction, then `check` on its outcome.
+    ///
+    /// An `async fn` would keep the request twice, as its own argument and in
+    /// the future it awaits, and compile to twice the code, in every handler.
+    /// This adds nothing to the extraction but what `check` captures.
+    struct Checked<F, C> {
+        #[pin]
+        extraction: F,
+        check: C,
+    }
+}
+
+impl<F, C, O> Future for Checked<F, C>
+where
+    F: Future,
+    C: Fn(F::Output) -> O,
+{
+    type Output = O;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+        let this = self.project();
+        let outcome = ready!(this.extraction.poll(cx));
+        Poll::Ready((this.check)(outcome))
+    }
+}
+
 impl<S, T> FromRequest<S> for Validated<T>
 where
     S: Send + Sync,
@@ -294,13 +323,19 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let extracted = T::from_request(req, state)
-            .await
-            .map_err(rejection_response)?;
-        match extracted.payload().validate() {
-            Ok(()) => Ok(Self(extracted)),
-            Err(report) => Err(build_validation_response(&report)),
+    fn from_request(
+        req: Request,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        Checked {
+            extraction: T::from_request(req, state),
+            check: |outcome: Result<T, T::Rejection>| match outcome {
+                Ok(value) => match value.payload().validate() {
+                    Ok(()) => Ok(Self(value)),
+                    Err(report) => Err(build_validation_response(&report)),
+                },
+                Err(rejection) => Err(rejection_response(rejection)),
+            },
         }
     }
 }
@@ -313,13 +348,19 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let extracted = T::from_request_parts(parts, state)
-            .await
-            .map_err(rejection_response)?;
-        match extracted.payload().validate() {
-            Ok(()) => Ok(Self(extracted)),
-            Err(report) => Err(build_validation_response(&report)),
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        Checked {
+            extraction: T::from_request_parts(parts, state),
+            check: |outcome: Result<T, T::Rejection>| match outcome {
+                Ok(value) => match value.payload().validate() {
+                    Ok(()) => Ok(Self(value)),
+                    Err(report) => Err(build_validation_response(&report)),
+                },
+                Err(rejection) => Err(rejection_response(rejection)),
+            },
         }
     }
 }
@@ -333,16 +374,19 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let extracted = T::from_request(req, state)
-            .await
-            .map_err(rejection_response)?;
-        match extracted
-            .payload()
-            .validate_with(state.validation_context())
-        {
-            Ok(()) => Ok(Self::new(extracted)),
-            Err(report) => Err(build_validation_response(&report)),
+    fn from_request(
+        req: Request,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        Checked {
+            extraction: T::from_request(req, state),
+            check: |outcome: Result<T, T::Rejection>| match outcome {
+                Ok(value) => match value.payload().validate_with(state.validation_context()) {
+                    Ok(()) => Ok(Self::new(value)),
+                    Err(report) => Err(build_validation_response(&report)),
+                },
+                Err(rejection) => Err(rejection_response(rejection)),
+            },
         }
     }
 }
@@ -356,16 +400,19 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let extracted = T::from_request_parts(parts, state)
-            .await
-            .map_err(rejection_response)?;
-        match extracted
-            .payload()
-            .validate_with(state.validation_context())
-        {
-            Ok(()) => Ok(Self::new(extracted)),
-            Err(report) => Err(build_validation_response(&report)),
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        Checked {
+            extraction: T::from_request_parts(parts, state),
+            check: |outcome: Result<T, T::Rejection>| match outcome {
+                Ok(value) => match value.payload().validate_with(state.validation_context()) {
+                    Ok(()) => Ok(Self::new(value)),
+                    Err(report) => Err(build_validation_response(&report)),
+                },
+                Err(rejection) => Err(rejection_response(rejection)),
+            },
         }
     }
 }

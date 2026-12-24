@@ -372,14 +372,23 @@ impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         use serde::de::Error as _;
+        use serde_json::map::Entry;
 
         let mut object = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
             let StrictValue(value) = map.next_value()?;
-            if key != "$ref" && object.contains_key(&key) {
-                return Err(A::Error::custom(format!("duplicate field `{key}`")));
+            match object.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+                Entry::Occupied(mut entry) if entry.key() == "$ref" => {
+                    entry.insert(value);
+                }
+                Entry::Occupied(entry) => {
+                    let key = entry.key();
+                    return Err(A::Error::custom(format_args!("duplicate field `{key}`")));
+                }
             }
-            object.insert(key, value);
         }
         Ok(serde_json::Value::Object(object))
     }

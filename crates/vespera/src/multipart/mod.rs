@@ -15,15 +15,17 @@
 //! - [`TryFromMultipartWithState<S>`] — Trait for parsing a full multipart request
 //! - [`TryFromFieldWithState<S>`] — Trait for parsing a single multipart field
 
-use std::cell::RefCell;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, PoisonError};
 
-use axum::extract::multipart::Field;
+use axum::extract::multipart::{Field, MultipartRejection};
 use axum::extract::{FromRequest, Request};
 
+mod aggregate;
 mod eof_guard;
 mod error;
+use aggregate::{Entered, MultipartAggregateState, set_collecting, with_aggregate};
 pub use error::TypedMultipartError;
 // Re-export the truncation helper so sibling modules (`scalar_parsers`, the
 // `tests` sidecar module) keep their existing `super::truncate_reflected_value`
@@ -130,9 +132,9 @@ impl<'a> MeteredField<'a> {
     /// Read the whole field into owned bytes, metering every chunk against the
     /// aggregate cap.
     pub async fn bytes(mut self) -> Result<axum::body::Bytes, TypedMultipartError> {
-        self.bytes_with_limit_inner(None, 0)
+        self.read_whole(None, 0)
             .await
-            .map(axum::body::Bytes::from)
+            .map(|data| axum::body::Bytes::from(data.into_vec()))
     }
 
     /// Read the whole field into owned bytes with a hard per-field limit.
@@ -144,30 +146,100 @@ impl<'a> MeteredField<'a> {
         limit_bytes: usize,
         initial_capacity: usize,
     ) -> Result<axum::body::Bytes, TypedMultipartError> {
-        self.bytes_with_limit_inner(Some(limit_bytes), initial_capacity)
+        self.read_whole(Some(limit_bytes), initial_capacity)
             .await
-            .map(axum::body::Bytes::from)
+            .map(|data| axum::body::Bytes::from(data.into_vec()))
     }
 
-    async fn bytes_with_limit_inner(
+    /// Read the whole field. multer yields a part it has buffered whole as ONE
+    /// chunk (the usual form field): that chunk is handed over as it is, so a
+    /// reader that only parses it allocates nothing. Only a part that arrives
+    /// in several chunks is put together in a buffer of its own.
+    async fn read_whole(
         &mut self,
         limit: Option<usize>,
         initial_capacity: usize,
-    ) -> Result<Vec<u8>, TypedMultipartError> {
+    ) -> Result<WholeField, TypedMultipartError> {
+        let Some(first) = self.chunk_within(limit, 0).await? else {
+            return Ok(WholeField::Chunk(axum::body::Bytes::new()));
+        };
+        // Past its first chunk only a part that was not buffered whole reads on.
+        set_collecting(true);
+        let whole = self.read_on(first, limit, initial_capacity).await;
+        set_collecting(false);
+        whole
+    }
+
+    /// Read what follows the `first` chunk of the field, and put it all together.
+    async fn read_on(
+        &mut self,
+        first: axum::body::Bytes,
+        limit: Option<usize>,
+        initial_capacity: usize,
+    ) -> Result<WholeField, TypedMultipartError> {
+        let Some(second) = self.chunk_within(limit, first.len()).await? else {
+            return Ok(WholeField::Chunk(first));
+        };
         let capacity = limit.map_or(initial_capacity, |limit| initial_capacity.min(limit));
-        let mut acc: Vec<u8> = Vec::with_capacity(capacity);
-        while let Some(chunk) = self.chunk().await? {
-            if let Some(limit) = limit
-                && acc.len().saturating_add(chunk.len()) > limit
-            {
-                return Err(TypedMultipartError::FieldTooLarge {
-                    field_name: self.name().unwrap_or_default().to_string(),
-                    limit_bytes: limit,
-                });
-            }
-            acc.extend_from_slice(&chunk);
+        let mut joined = Vec::with_capacity(capacity.max(first.len() + second.len()));
+        joined.extend_from_slice(&first);
+        joined.extend_from_slice(&second);
+        // Views of multer's read buffer: kept, they would stop it from being reused.
+        drop((first, second));
+        while let Some(chunk) = self.chunk_within(limit, joined.len()).await? {
+            joined.extend_from_slice(&chunk);
         }
-        Ok(acc)
+        Ok(WholeField::Joined(joined))
+    }
+
+    /// The next chunk of a field that already gave `held` bytes, refused
+    /// (before it is copied anywhere) when it takes the field past `limit`.
+    async fn chunk_within(
+        &mut self,
+        limit: Option<usize>,
+        held: usize,
+    ) -> Result<Option<axum::body::Bytes>, TypedMultipartError> {
+        let next = self.chunk().await?;
+        if let (Some(chunk), Some(limit_bytes)) = (&next, limit)
+            && held.saturating_add(chunk.len()) > limit_bytes
+        {
+            return Err(TypedMultipartError::FieldTooLarge {
+                field_name: self.name().unwrap_or_default().to_string(),
+                limit_bytes,
+            });
+        }
+        Ok(next)
+    }
+}
+
+/// The content of a field read whole ([`MeteredField::read_whole`]).
+enum WholeField {
+    /// The one chunk it arrived in: a view of multer's read buffer, which can
+    /// hold the rest of the request too. Parse it or copy it, never keep it.
+    Chunk(axum::body::Bytes),
+    /// Several chunks put together.
+    Joined(Vec<u8>),
+}
+
+impl WholeField {
+    /// The content as a buffer of its own (the copy of a [`Self::Chunk`] is
+    /// exactly as large as the content).
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Chunk(chunk) => chunk.to_vec(),
+            Self::Joined(joined) => joined,
+        }
+    }
+}
+
+impl std::ops::Deref for WholeField {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Chunk(chunk) => chunk,
+            Self::Joined(joined) => joined,
+        }
     }
 }
 
@@ -424,27 +496,6 @@ pub fn set_default_multipart_limits(limits: MultipartLimits) -> MultipartLimits 
     previous
 }
 
-#[derive(Debug)]
-struct MultipartAggregateState {
-    limits: MultipartLimits,
-    total_bytes: usize,
-    fields: usize,
-}
-
-impl MultipartAggregateState {
-    const fn new(limits: MultipartLimits) -> Self {
-        Self {
-            limits,
-            total_bytes: 0,
-            fields: 0,
-        }
-    }
-}
-
-tokio::task_local! {
-    static MULTIPART_AGGREGATE: RefCell<MultipartAggregateState>;
-}
-
 /// Count one multipart PART against the request-wide `max_fields` limit.
 ///
 /// Invoked by the derived `TryFromMultipart` loop **once per wire part** —
@@ -455,20 +506,18 @@ tokio::task_local! {
 /// unknown parts could burn unbounded parser/boundary-scan work without ever
 /// tripping `TooManyFields`.
 pub fn register_multipart_part() -> Result<(), TypedMultipartError> {
-    MULTIPART_AGGREGATE
-        .try_with(|state| {
-            let mut state = state.borrow_mut();
-            state.fields = state.fields.saturating_add(1);
-            if state.fields > state.limits.max_fields {
-                return Err(TypedMultipartError::TooManyFields {
-                    limit_fields: state.limits.max_fields,
-                });
-            }
-            Ok(())
-        })
-        // The derived impl can be unit-tested outside the extractor scope; with
-        // no request aggregate present, counting no-ops rather than failing.
-        .unwrap_or(Ok(()))
+    with_aggregate(|state| {
+        state.fields = state.fields.saturating_add(1);
+        if state.fields > state.limits.max_fields {
+            return Err(TypedMultipartError::TooManyFields {
+                limit_fields: state.limits.max_fields,
+            });
+        }
+        Ok(())
+    })
+    // The derived impl can be unit-tested outside the extractor scope; with
+    // no request aggregate present, counting no-ops rather than failing.
+    .unwrap_or(Ok(()))
 }
 
 /// Count `chunk_len` bytes of one multipart field against the request-wide
@@ -500,19 +549,17 @@ pub fn register_multipart_bytes(
     field_name: &str,
     chunk_len: usize,
 ) -> Result<(), TypedMultipartError> {
-    MULTIPART_AGGREGATE
-        .try_with(|state| {
-            let mut state = state.borrow_mut();
-            state.total_bytes = state.total_bytes.saturating_add(chunk_len);
-            if state.total_bytes > state.limits.max_total_bytes {
-                return Err(TypedMultipartError::RequestTooLarge {
-                    field_name: field_name.to_owned(),
-                    limit_bytes: state.limits.max_total_bytes,
-                });
-            }
-            Ok(())
-        })
-        .unwrap_or(Ok(()))
+    with_aggregate(|state| {
+        state.total_bytes = state.total_bytes.saturating_add(chunk_len);
+        if state.total_bytes > state.limits.max_total_bytes {
+            return Err(TypedMultipartError::RequestTooLarge {
+                field_name: field_name.to_owned(),
+                limit_bytes: state.limits.max_total_bytes,
+            });
+        }
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
 }
 
 /// Axum extractor variant with const aggregate multipart limits.
@@ -544,28 +591,40 @@ impl<T, const MAX_TOTAL_BYTES: usize, const MAX_FIELDS: usize> std::ops::DerefMu
     }
 }
 
-async fn parse_typed_multipart_with_limits<T, S>(
+/// The reader of the request's parts.
+///
+/// The body goes through `EofGuard` (see its module): multer 3.1 rejects
+/// a complete body whose data and end become ready between two polls of
+/// its first-boundary search.
+fn open<S: Send + Sync>(
+    req: Request,
+    state: &S,
+) -> impl Future<Output = Result<axum::extract::Multipart, MultipartRejection>> {
+    let req = req.map(|body| axum::body::Body::new(eof_guard::EofGuard::new(body)));
+    axum::extract::Multipart::from_request(req, state)
+}
+
+/// One typed extraction, its value handed over by `wrap`. Compiled for every
+/// multipart struct: what does not depend on `T` stays out of it.
+async fn extract<T, S, E>(
     req: Request,
     state: &S,
     limits: MultipartLimits,
-) -> Result<T, TypedMultipartError>
+    wrap: fn(T) -> E,
+) -> Result<E, TypedMultipartError>
 where
     T: TryFromMultipartWithState<S>,
     S: Send + Sync + 'static,
 {
-    // The body goes through `EofGuard` (see its module): multer 3.1 rejects
-    // a complete body whose data and end become ready between two polls of
-    // its first-boundary search.
-    let req = req.map(|body| axum::body::Body::new(eof_guard::EofGuard::new(body)));
-    let mut multipart = axum::extract::Multipart::from_request(req, state)
-        .await
-        .map_err(TypedMultipartError::from)?;
-    MULTIPART_AGGREGATE
-        .scope(
-            RefCell::new(MultipartAggregateState::new(limits)),
-            async move { T::try_from_multipart_with_state(&mut multipart, state).await },
-        )
-        .await
+    let mut multipart = open(req, state).await?;
+    let mut aggregate = Some(MultipartAggregateState::new(limits));
+    let mut parsing = pin!(T::try_from_multipart_with_state(&mut multipart, state));
+    std::future::poll_fn(|cx| {
+        let _entered = Entered::new(&mut aggregate);
+        parsing.as_mut().poll(cx)
+    })
+    .await
+    .map(wrap)
 }
 
 impl<T, S> FromRequest<S> for TypedMultipart<T>
@@ -575,10 +634,11 @@ where
 {
     type Rejection = TypedMultipartError;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let value =
-            parse_typed_multipart_with_limits(req, state, default_multipart_limits()).await?;
-        Ok(Self(value))
+    fn from_request(
+        req: Request,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        extract(req, state, default_multipart_limits(), Self)
     }
 }
 
@@ -590,14 +650,12 @@ where
 {
     type Rejection = TypedMultipartError;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let value = parse_typed_multipart_with_limits(
-            req,
-            state,
-            MultipartLimits::new(MAX_TOTAL_BYTES, MAX_FIELDS),
-        )
-        .await?;
-        Ok(Self(value))
+    fn from_request(
+        req: Request,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let limits = MultipartLimits::new(MAX_TOTAL_BYTES, MAX_FIELDS);
+        extract(req, state, limits, Self)
     }
 }
 
@@ -607,26 +665,21 @@ where
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/// Read all bytes from a multipart field into an owned `Vec<u8>`,
-/// enforcing an optional size limit.
-///
-/// Bytes are accumulated chunk-by-chunk directly into the returned
-/// `Vec` — the same buffer `String::from_utf8` later reuses without a
-/// copy.  This deliberately avoids the previous
-/// `field.bytes().await?.to_vec()` on the unlimited path, which built
-/// an owned `Bytes` and then copied it into a *second* allocation,
-/// doubling peak memory for large text/scalar fields.  (Returning
-/// `Bytes` instead would only shift that second copy onto the `String`
-/// parser, so direct `Vec` accumulation is the allocation-minimal
-/// shape for every current caller.)
-///
-/// When a limit is set the cumulative size is checked after each chunk
-/// and an over-limit chunk is rejected *before* it is copied in.
+/// A field and its whole content (the field names itself in an error message).
 struct FieldBytes<'a> {
     field: MeteredField<'a>,
-    data: Vec<u8>,
+    data: WholeField,
 }
 
+/// Read all bytes of a multipart field, enforcing an optional size limit.
+///
+/// A field in one chunk stays the view multer gave: a scalar is parsed from it
+/// without an allocation, and `String` makes the one exact copy it keeps. A
+/// field in several chunks is accumulated chunk by chunk directly into one
+/// `Vec`, which `String::from_utf8` later reuses without a copy.
+///
+/// When a limit is set the cumulative size is checked for each chunk, and an
+/// over-limit chunk is rejected *before* it is copied in.
 async fn read_field_data(
     mut field: MeteredField<'_>,
     limit: Option<usize>,
@@ -634,12 +687,8 @@ async fn read_field_data(
 ) -> Result<FieldBytes<'_>, TypedMultipartError> {
     // Part counting now happens once per part in the derived loop
     // (`register_multipart_part`), so the field parsers no longer count.
-    // Initial capacity is independent from the hard byte limit: tiny scalar
-    // fields keep the 256B cap without preallocating 256B per bool/number.
-    let buf = field
-        .bytes_with_limit_inner(limit, initial_capacity)
-        .await?;
-    Ok(FieldBytes { field, data: buf })
+    let data = field.read_whole(limit, initial_capacity).await?;
+    Ok(FieldBytes { field, data })
 }
 
 /// Default cap for tiny scalar multipart fields when no explicit
@@ -752,13 +801,6 @@ const fn batch_is_full(bytes: usize, chunks: usize) -> bool {
     bytes >= TEMP_FILE_WRITE_BATCH_BYTES || chunks >= TEMP_FILE_WRITE_BATCH_CHUNKS
 }
 
-/// Create a temp file and reopen a second handle to it (both blocking).
-fn create_reopened_temp_file() -> std::io::Result<(tempfile::NamedTempFile, std::fs::File)> {
-    let temp = tempfile::NamedTempFile::new()?;
-    let std_file = temp.reopen()?;
-    Ok((temp, std_file))
-}
-
 /// Write every chunk of `batch` to `file` (blocking), in order.
 ///
 /// One vectored write per batch where the platform has one (`writev` on Unix:
@@ -767,6 +809,10 @@ fn create_reopened_temp_file() -> std::io::Result<(tempfile::NamedTempFile, std:
 /// (Windows files) this is the same sequence of writes as `write_all` per
 /// chunk.
 fn write_batch(file: &mut impl std::io::Write, batch: &[axum::body::Bytes]) -> std::io::Result<()> {
+    // A small upload: one chunk, no list of slices.
+    if let [only] = batch {
+        return file.write_all(only);
+    }
     // Empty chunks are left out: with only those left, a `0` from the writer
     // would be indistinguishable from a writer that accepts nothing.
     let mut slices: Vec<std::io::IoSlice<'_>> = batch
@@ -797,46 +843,77 @@ fn temp_file_error(error: impl ToString) -> TypedMultipartError {
 
 /// A batch write running on the blocking pool; hands the file and the
 /// emptied batch (its capacity kept for reuse) back.
-type BatchWrite = tokio::task::JoinHandle<std::io::Result<(std::fs::File, Vec<axum::body::Bytes>)>>;
+type BatchWrite =
+    tokio::task::JoinHandle<std::io::Result<(tempfile::NamedTempFile, Vec<axum::body::Bytes>)>>;
 
-/// The temp file of one field: idle, or owned by the one batch write in flight
-/// while the next batch is collected.
+/// The temp file of one field: not created before the first batch write, then
+/// owned by the one write in flight while the next batch is collected.
+#[derive(Default)]
 struct TempFileWriter {
-    idle: Option<std::fs::File>,
     in_flight: Option<BatchWrite>,
     /// The emptied vector of the previous batch, reused for the next.
     spare: Vec<axum::body::Bytes>,
 }
 
 impl TempFileWriter {
-    /// The file, once the write in flight (if any) finished.
-    async fn file(&mut self) -> Result<std::fs::File, TypedMultipartError> {
+    /// The file, once the write in flight finished; `None` before the first
+    /// write (and after a failed one, whose task removed the file).
+    async fn file(&mut self) -> Result<Option<tempfile::NamedTempFile>, TypedMultipartError> {
         let Some(write) = self.in_flight.take() else {
-            return Ok(self
-                .idle
-                .take()
-                .expect("no write in flight: the file is idle"));
+            return Ok(None);
         };
         let (file, spare) = write
             .await
             .map_err(temp_file_error)?
             .map_err(temp_file_error)?;
         self.spare = spare;
-        Ok(file)
+        Ok(Some(file))
     }
 
     /// Start writing `batch` (left empty) once the previous write finished.
+    /// The first write creates the file: that is a blocking syscall too, and
+    /// in one task with the write it costs no round trip of its own.
     async fn submit(
         &mut self,
         batch: &mut Vec<axum::body::Bytes>,
     ) -> Result<(), TypedMultipartError> {
-        let mut file = self.file().await?;
+        let file = self.file().await?;
         let mut full = std::mem::replace(batch, std::mem::take(&mut self.spare));
         self.in_flight = Some(tokio::task::spawn_blocking(move || {
+            let mut file = file.map_or_else(tempfile::NamedTempFile::new, Ok)?;
             write_batch(&mut file, &full)?;
             full.clear();
             Ok((file, full))
         }));
+        Ok(())
+    }
+
+    /// Hand every byte of `field` to batch writes; the last one may still be
+    /// in flight on return.
+    async fn spool(
+        &mut self,
+        field: &mut MeteredField<'_>,
+        limit_bytes: usize,
+    ) -> Result<(), TypedMultipartError> {
+        let mut total = 0usize;
+        let mut batch: Vec<axum::body::Bytes> = Vec::new();
+        let mut batch_bytes = 0usize;
+        // `chunk_within` checks the per-field limit and `MeteredField::chunk`
+        // counts the chunk against the request-wide `max_total_bytes` cap,
+        // both before the chunk is kept.
+        while let Some(chunk) = field.chunk_within(Some(limit_bytes), total).await? {
+            total = total.saturating_add(chunk.len());
+            batch_bytes += chunk.len();
+            batch.push(chunk);
+            if batch_is_full(batch_bytes, batch.len()) {
+                self.submit(&mut batch).await?;
+                batch_bytes = 0;
+            }
+        }
+        // A part without a chunk still gets its (empty) file.
+        if !batch.is_empty() || self.in_flight.is_none() {
+            self.submit(&mut batch).await?;
+        }
         Ok(())
     }
 }
@@ -849,71 +926,30 @@ impl<S: Send + Sync> TryFromFieldWithState<S> for tempfile::NamedTempFile {
     ) -> Result<Self, TypedMultipartError> {
         // Part counting happens once per part in the derived loop
         // (`register_multipart_part`); the temp-file parser no longer counts.
-        // Temp-file creation AND reopen() are both blocking syscalls —
-        // run them together on the blocking pool so neither stalls the
-        // async worker.  `NamedTempFile` (not a bare file) is retained so
-        // cleanup-on-drop semantics survive; `temp` keeps ownership of the
-        // path + delete-on-drop guard, the reopened std handle is the one
-        // written.
-        let (temp, file) = tokio::task::spawn_blocking(create_reopened_temp_file)
-            .await
-            .map_err(temp_file_error)?
-            .map_err(temp_file_error)?;
-
+        //
         // multer yields many small chunks: they are held as the `Bytes` it
         // already allocated (by reference, no copy, no up-front buffer) until
         // `TEMP_FILE_WRITE_BATCH_BYTES` (or `TEMP_FILE_WRITE_BATCH_CHUNKS`
         // chunks, whichever comes first) have arrived, then written straight
-        // from them to the std file in ONE blocking-pool round trip.  One batch
+        // from them to the file in ONE blocking-pool round trip.  One batch
         // write is in flight at a time, while the next batch is collected (so
-        // parsing overlaps the disk write).  A small upload costs one write and
-        // no buffer of its own; there is no user-space copy between multer and
-        // the kernel.
+        // parsing overlaps the disk write).  A small upload costs one round
+        // trip, which creates and writes its file, and no buffer of its own;
+        // there is no user-space copy between multer and the kernel.
         //
-        // Errors and cancellation: an early return (or a dropped request
-        // future) drops `temp`, which deletes the file, and detaches a batch
-        // write still in flight: that one blocking task finishes its
-        // `write_all` on the handle it owns (at most one batch, then the
-        // handle closes); the path is already gone (Unix: an unlinked inode
-        // freed on close; Windows: delete-pending until that handle closes),
+        // Cancellation: a dropped request future, or a rejection, detaches the
+        // write in flight.  That one blocking task finishes (at most one batch)
+        // and then drops the `NamedTempFile` it owns, which deletes the file,
         // so nothing is left behind.
         let limit_bytes = limit_bytes.unwrap_or_else(default_temp_file_field_limit_bytes);
-        let mut total = 0usize;
-        let mut writer = TempFileWriter {
-            idle: Some(file),
-            in_flight: None,
-            spare: Vec::new(),
-        };
-        let mut batch: Vec<axum::body::Bytes> = Vec::new();
-        let mut batch_bytes = 0usize;
-        while let Some(chunk) = field.chunk().await? {
-            // `MeteredField::chunk` already counts the chunk against the
-            // request-wide `max_total_bytes` aggregate cap (no double-count).
-            // `saturating_add` (matching `read_field_data`) prevents a
-            // pathological chunk size from wrapping `total` and slipping
-            // past the limit check below, which runs before the chunk is kept.
-            total = total.saturating_add(chunk.len());
-            if total > limit_bytes {
-                return Err(TypedMultipartError::FieldTooLarge {
-                    field_name: field.name().unwrap_or_default().to_string(),
-                    limit_bytes,
-                });
-            }
-            batch_bytes += chunk.len();
-            batch.push(chunk);
-            if batch_is_full(batch_bytes, batch.len()) {
-                writer.submit(&mut batch).await?;
-                batch_bytes = 0;
-            }
-        }
-        if !batch.is_empty() {
-            writer.submit(&mut batch).await?;
-        }
-        // Every byte reached the kernel through `write_all` on an unbuffered
-        // std handle, so `temp` (another handle to the same file) sees it.
-        drop(writer.file().await?);
-
-        Ok(temp)
+        let mut writer = TempFileWriter::default();
+        writer.spool(&mut field, limit_bytes).await?;
+        let file = writer.file().await?;
+        let mut file = file.expect("a spooled field has a file");
+        // Every byte reached the kernel through an unbuffered handle, the one
+        // handed over: only its cursor stands behind them (a seek, no I/O).
+        std::io::Seek::rewind(&mut file).map_err(temp_file_error)?;
+        Ok(file)
     }
 }
 
