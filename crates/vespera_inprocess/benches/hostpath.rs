@@ -32,7 +32,7 @@ use axum::{
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use http_body_util::BodyExt;
-use vespera_inprocess::runtime::{block_on_shared_runtime, runtime};
+use vespera_inprocess::runtime::{block_on_shared_runtime, runtime, try_acquire_async_permit};
 use vespera_inprocess::{
     RequestChunk, cancel, cancellable, dispatch_bidirectional_streaming, dispatch_from_bytes_async,
     dispatch_streaming_with_header_async,
@@ -455,6 +455,11 @@ fn bench_scaling(_c: &mut Criterion) {
         let (token, fut) = cancellable(std::future::ready(()));
         std::hint::black_box(cancel(token));
         drop(fut);
+    });
+    // The slot under the in-flight cap that every async dispatch takes and
+    // gives back.
+    scaling("async_permit", &|| {
+        drop(try_acquire_async_permit().expect("under the cap"));
     });
     // The poll-first host entry's own cost: a lease plus its context guard,
     // against the lease alone.  `lease_and_enter` is the former per-call

@@ -63,7 +63,8 @@
 #            (LOOM_MAX_PREEMPTIONS=3) `-p vespera_inprocess --features
 #            runtime`: runtime lease gate vs shutdown drain
 #            (`runtime/gate.rs`) and the async in-flight cap shared by JNI and
-#            the C ABI (`runtime/in_flight.rs`), the host-thread `Parker` (`park.rs`) and the
+#            the C ABI (`runtime/in_flight.rs`), the host-thread `Parker` (`park.rs`), the
+#            cancellation registry (`cancel.rs`) and the
 #            producer finish protocol on the real `BidiShared` (`streaming/shared.rs`). Custom cfg, NOT
 #            `cfg(loom)` — that flips tokio into its own loom build
 #   features per-package feature isolation (`-p`, never `--workspace`: the

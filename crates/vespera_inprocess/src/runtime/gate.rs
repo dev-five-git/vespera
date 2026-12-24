@@ -20,7 +20,8 @@
 //! on every stripe, stripe 0 first, before the drain reads any of them; a
 //! closed stripe's count only falls (a refused entry's transient `+1` is
 //! backed out at once), so a drain that read 0 on a stripe can never be
-//! contradicted by a later lease on it.  No `SeqCst` store→load ordering
+//! contradicted by a later lease on it, and goes on to the next one
+//! ([`LeaseGate::first_live`]).  No `SeqCst` store→load ordering
 //! across two variables is needed (loom models `SeqCst` accesses only as
 //! `AcqRel`, so a Dekker protocol could not be checked there).
 //!
@@ -45,9 +46,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// leases.
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
-/// Number of count stripes (a power of two).  16 × 128 B = 2 KiB of statics.
+/// Number of count stripes (a power of two).  64 × 128 B = 8 KiB of statics.
+///
+/// Threads get their stripe round-robin, so of the threads that run at one
+/// moment some share a stripe, and those bounce its line on every dispatch:
+/// with 24 of a 200-thread pool on the CPUs, 77 % of them share one of 16
+/// stripes, 23 % one of 64.
 #[cfg(not(all(test, vespera_loom)))]
-pub const STRIPES: usize = 16;
+pub const STRIPES: usize = 64;
 /// The loom models check the protocol on two stripes (dispatchers on
 /// different stripes racing the closer); more only multiplies the state
 /// space with identical interleavings.
@@ -118,8 +124,20 @@ impl LeaseGate {
         self.stripes[0].0.load(Ordering::Acquire) & CLOSED != 0
     }
 
-    /// Live leases (claims included), summed over the stripes.  `Acquire`:
-    /// see [`LeaseGate::exit`].
+    /// The first stripe at or after `from` that still counts a lease;
+    /// [`STRIPES`] when none does.  The drain of a closed gate goes on from
+    /// the stripe returned here: one it saw at zero stays drained (see the
+    /// module docs).  So it need not find ALL of them at zero in one look,
+    /// which the refused dispatches of a busy host (a transient `+1` each)
+    /// could deny it again and again.  `Acquire`: see [`LeaseGate::exit`].
+    pub fn first_live(&self, from: usize) -> usize {
+        (from..STRIPES)
+            .find(|&stripe| self.stripes[stripe].0.load(Ordering::Acquire) & !CLOSED != 0)
+            .unwrap_or(STRIPES)
+    }
+
+    /// Live leases (claims included), summed over the stripes.
+    #[cfg(test)]
     pub fn in_flight(&self) -> usize {
         self.stripes
             .iter()
@@ -161,6 +179,23 @@ mod tests {
         assert!(gate.is_closed(), "draining keeps the flag");
     }
 
+    /// A stripe the drain saw at zero is not looked at again: a refused
+    /// dispatch caught there between its `+1` and its `-1` does not hold the
+    /// drain up.
+    #[test]
+    fn a_drained_stripe_stays_drained() {
+        let gate = LeaseGate::new();
+        assert_eq!(gate.try_enter(2), Some(2));
+        assert!(gate.close());
+        assert_eq!(gate.first_live(0), 2, "one lease left");
+        gate.exit(2);
+        gate.force_enter(1);
+        assert_eq!(gate.in_flight(), 1, "a refusal under way");
+        assert_eq!(gate.first_live(2), STRIPES, "drained all the same");
+        gate.exit(1);
+        assert_eq!(gate.first_live(0), STRIPES);
+    }
+
     #[test]
     fn stripes_sit_on_their_own_cache_lines() {
         assert_eq!(std::mem::align_of::<Stripe>(), 128);
@@ -179,10 +214,13 @@ mod loom_tests {
 
     use super::*;
 
-    /// Wait (yielding to the model scheduler) until no lease is live.
+    /// Wait (yielding to the model scheduler) until no lease is live, stripe
+    /// by stripe like `drain_in_flight`.
     fn drain(gate: &LeaseGate) {
-        while gate.in_flight() != 0 {
+        let mut live = gate.first_live(0);
+        while live != STRIPES {
             thread::yield_now();
+            live = gate.first_live(live);
         }
     }
 

@@ -110,7 +110,7 @@
 #[cfg(feature = "tracing")]
 macro_rules! traced {
     ($mode:expr, $body:block) => {
-        $crate::obs::instrument($mode, async move $body).await
+        $crate::obs::instrument($mode, move || async move $body).await
     };
 }
 #[cfg(not(feature = "tracing"))]

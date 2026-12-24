@@ -68,6 +68,9 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 tower = { version = "0.5.3", features = ["util"] }
+# The pinned field of the `cancellable` future (`cancel.rs`) without `unsafe`;
+# tokio and http-body-util are built with it anyway.
+pin-project-lite = "0.2.19"
 serde = { version = "1.0.230", features = ["derive"] }
 # `raw_value`: `RawValue` captures an unknown 422 value without converting it
 # (wire/hoist.rs `SkippedValue`); no extra dependencies.
