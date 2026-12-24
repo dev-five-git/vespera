@@ -3534,6 +3534,7 @@ dependencies = [
  "http-body",
  "insta",
  "miniz_oxide",
+ "pin-project-lite",
  "regex",
  "rstest",
  "serde",
@@ -3561,11 +3562,13 @@ dependencies = [
  "chrono-tz",
  "croner",
  "insta",
+ "memchr",
  "miniz_oxide",
  "regex",
  "regex-syntax",
  "rstest",
  "serde",
+ "serde_core",
  "serde_json",
 ]
 

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::aggregate::collecting;
 use super::error::MAX_REFLECTED_VALUE_CHARS;
 use super::*;
 use axum::http::StatusCode;
@@ -96,21 +97,16 @@ fn register_multipart_bytes_lets_custom_parsers_enforce_aggregate_cap() {
     // request-wide `max_total_bytes` cap — previously impossible (the counter was
     // private), so a single custom-parsed field could read unboundedly past the
     // configured `MultipartLimits`.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("current-thread runtime");
-    let outcome = rt.block_on(async {
-        let limits = MultipartLimits::new(10, DEFAULT_MULTIPART_MAX_FIELDS);
-        MULTIPART_AGGREGATE
-            .scope(RefCell::new(MultipartAggregateState::new(limits)), async {
-                // Under the cap: two 4-byte chunks accepted (8 <= 10).
-                register_multipart_bytes("custom", 4)?;
-                register_multipart_bytes("custom", 4)?;
-                // Crossing the cap (8 + 4 = 12 > 10) trips RequestTooLarge.
-                register_multipart_bytes("custom", 4)
-            })
-            .await
-    });
+    let limits = MultipartLimits::new(10, DEFAULT_MULTIPART_MAX_FIELDS);
+    let mut aggregate = Some(MultipartAggregateState::new(limits));
+    let outcome = {
+        let _entered = Entered::new(&mut aggregate);
+        // Under the cap: two 4-byte chunks accepted (8 <= 10).
+        register_multipart_bytes("custom", 4)
+            .and_then(|()| register_multipart_bytes("custom", 4))
+            // Crossing the cap (8 + 4 = 12 > 10) trips RequestTooLarge.
+            .and_then(|()| register_multipart_bytes("custom", 4))
+    };
     assert!(
         matches!(
             outcome,
@@ -128,6 +124,40 @@ fn register_multipart_bytes_lets_custom_parsers_enforce_aggregate_cap() {
     assert!(register_multipart_bytes("custom", usize::MAX).is_ok());
 }
 
+/// The aggregate belongs to an extraction, not to the thread that polls it:
+/// extractions polled in turns keep their own counts, one started inside a
+/// field parser of another gives the thread back its count, and a parser that
+/// panics leaves none behind.
+#[test]
+fn an_extraction_keeps_its_own_aggregate() {
+    let limits = MultipartLimits::new(10, 1);
+    let mut first = Some(MultipartAggregateState::new(limits));
+    let mut second = Some(MultipartAggregateState::new(limits));
+    for _ in 0..2 {
+        for aggregate in [&mut first, &mut second] {
+            let _entered = Entered::new(aggregate);
+            register_multipart_bytes("a", 5).expect("ten bytes each");
+        }
+    }
+    {
+        let _outer = Entered::new(&mut first);
+        {
+            let _inner = Entered::new(&mut second);
+            register_multipart_part().expect("the first part of the inner one");
+        }
+        register_multipart_part().expect("the first part of the outer one");
+        register_multipart_part().expect_err("its second");
+    }
+    std::panic::catch_unwind(move || {
+        let _entered = Entered::new(&mut second);
+        set_collecting(true);
+        panic!("a field parser");
+    })
+    .expect_err("panics");
+    assert!(!collecting());
+    register_multipart_bytes("a", usize::MAX).expect("no extraction, no limit");
+}
+
 /// A failed temp-file step is an `Other` error carrying the source text, and
 /// a batch write that fails stops at the failing chunk.
 #[test]
@@ -137,16 +167,15 @@ fn temp_file_write_failures_become_other_errors() {
         TypedMultipartError::Other { source } if source == "disk full"
     ));
     let temp = tempfile::NamedTempFile::new().unwrap();
-    // A read-only handle: every write fails.
+    // A read-only handle: every write fails, of one chunk and of several.
     let mut read_only = std::fs::File::open(temp.path()).unwrap();
-    let batch = [axum::body::Bytes::from_static(b"a")];
-    assert!(write_batch(&mut read_only, &batch).is_err());
+    let batch = [b"a".as_slice(), b"bc"].map(axum::body::Bytes::from_static);
+    for chunks in [&batch[..1], &batch[..]] {
+        let error = write_batch(&mut read_only, chunks).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::WriteZero);
+    }
     let mut writable = temp.reopen().unwrap();
-    write_batch(
-        &mut writable,
-        &[batch[0].clone(), axum::body::Bytes::from_static(b"bc")],
-    )
-    .unwrap();
+    write_batch(&mut writable, &batch).unwrap();
     assert_eq!(std::fs::read(temp.path()).unwrap(), b"abc");
 }
 
@@ -544,6 +573,24 @@ fn reflected_field_name_is_bounded_and_printable(#[case] name: &str, #[case] sho
     assert_eq!(err.to_string(), format!("Unknown field: `{shown}`"));
     let body: serde_json::Value = serde_json::from_slice(&err.error_body()).unwrap();
     assert_eq!(body["errors"][0]["path"], shown);
+}
+
+/// Text without anything to escape is written in one piece, not char by char.
+#[test]
+fn a_usual_name_is_written_in_one_piece() {
+    struct Pieces(Vec<String>);
+    impl std::fmt::Write for Pieces {
+        fn write_str(&mut self, piece: &str) -> std::fmt::Result {
+            self.0.push(piece.to_owned());
+            Ok(())
+        }
+    }
+    let err = TypedMultipartError::UnknownField {
+        field_name: "profile_picture".to_owned(),
+    };
+    let mut written = Pieces(Vec::new());
+    std::fmt::Write::write_fmt(&mut written, format_args!("{err}")).unwrap();
+    assert_eq!(written.0, ["Unknown field: `", "profile_picture", "`"]);
 }
 
 /// `RequestTooLarge` carries the client-chosen name of the part that crossed the
