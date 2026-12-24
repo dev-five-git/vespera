@@ -18,13 +18,13 @@ use crate::{
 use super::{
     cache::{
         CACHE_FORMAT, CacheKey, MergeSpecCache, VesperaCache, compute_config_hash_with_merge_cache,
-        compute_export_config_hash, compute_macro_dev_fingerprint, get_cache_path,
-        get_export_cache_path, hash_str, macro_dev_content_hash, read_cache_for, read_fresh_cache,
-        sidecar_matches, storage_hash, write_cache,
+        compute_export_config_hash, get_cache_path, get_export_cache_path, hash_str,
+        read_cache_for, read_fresh_cache, sidecar_matches, storage_hash, write_cache,
     },
     cron_discovery::discover_cron_jobs,
     docs_gzip::{DocsGzip, bundle_path, load_docs_gzip, write_docs_gzip},
     invocation::invocation_tag,
+    json, macro_dev,
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
@@ -34,7 +34,7 @@ use super::{
     },
     path_utils::{find_folder_path, find_target_dir},
     route_merge::merge_route_storage_data,
-    sidecar_write::{content_addressed, prune_superseded},
+    sidecar_write::content_addressed,
     stamps::{
         file_stamps, fingerprint_holds, note_fallback, recordable_fingerprint, take_fallbacks,
     },
@@ -179,7 +179,7 @@ pub fn process_vespera_macro(
     stage("config_hash");
 
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
-    let macro_dev_fingerprint = compute_macro_dev_fingerprint();
+    let macro_dev_fingerprint = macro_dev::fingerprint();
     stage("macro_dev_fingerprint");
     // Fold the freshness predicate into the `Option` itself: a stale cache
     // becomes `None`, so the reusable-cache branch below is reachable only
@@ -255,7 +255,7 @@ pub fn process_vespera_macro(
 
         finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
         // An unserializable one is stored empty, which misses next time.
-        let cache_metadata = serde_json::to_string(&metadata.mounted()).unwrap_or_default();
+        let cache_metadata = json::to_string(&metadata.mounted()).unwrap_or_default();
         stage("metadata merge");
 
         // B2: reject same-file extractor structs that lack `#[derive(Schema)]`
@@ -335,7 +335,7 @@ pub fn process_vespera_macro(
                 cache_format: CACHE_FORMAT,
                 macro_version: macro_version.clone(),
                 macro_dev_fingerprint,
-                macro_dev_content: macro_dev_content_hash(),
+                macro_dev_content: macro_dev::content_hash(),
                 files: file_stamps(&fingerprints),
                 schema_hash,
                 config_hash,
@@ -356,7 +356,7 @@ pub fn process_vespera_macro(
 
         (metadata, embedded, gated_conflicts)
     };
-    let mut export_checks = merged_export_checks(&processed.merge, &merge_specs);
+    let mut export_checks = merged_export_checks(&processed.merge, &mut merge_specs);
     export_checks.extend(gated_conflicts);
     stage("merged_export_checks");
 
@@ -435,19 +435,16 @@ fn namespace_and_serialize_export_openapi(
 ) -> syn::Result<(String, String)> {
     let schema_namespace = schema_namespace_from_prefix(prefix);
     namespace_export_schemas(openapi, metadata, &schema_namespace)?;
-    let spec = serde_json::to_string(&*openapi).map_err(|error| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to serialize OpenAPI spec to JSON. Error: {error}. Check that all schema types are serializable.")))?;
+    let spec = json::to_string(&*openapi).map_err(|error| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to serialize OpenAPI spec to JSON. Error: {error}. Check that all schema types are serializable.")))?;
     // Splicing (not a `Value` round trip) keeps the struct's key order: a
     // serialized `OpenApi` is always a non-empty object, so its `}` is last.
-    let templates =
-        serde_json::to_string(&super::merge_lookup::catch_all_templates(&metadata.routes))
-            .map_err(|error| {
-                syn::Error::new(
-                    Span::call_site(),
-                    format!(
-                        "export_app! macro: failed to serialize catch-all paths. Error: {error}."
-                    ),
-                )
-            })?;
+    let templates = json::to_string(&super::merge_lookup::catch_all_templates(&metadata.routes))
+        .map_err(|error| {
+            syn::Error::new(
+                Span::call_site(),
+                format!("export_app! macro: failed to serialize catch-all paths. Error: {error}."),
+            )
+        })?;
     let body = spec.strip_suffix('}').unwrap_or(&spec);
     let sidecar = format!(
         "{body},\"{}\":{templates}}}",
@@ -558,7 +555,7 @@ pub fn process_export_app(
     let config_hash = compute_export_config_hash(&app_name, folder_name, prefix);
     stage("scan + hashes");
     let macro_version = env!("CARGO_PKG_VERSION").to_string();
-    let macro_dev_fingerprint = compute_macro_dev_fingerprint();
+    let macro_dev_fingerprint = macro_dev::fingerprint();
     let cache_key = CacheKey {
         macro_version: &macro_version,
         macro_dev_fingerprint,
@@ -598,7 +595,7 @@ pub fn process_export_app(
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to scan route folder '{folder_name}'. Error: {e}. Check that all .rs files have valid Rust syntax.")))?;
         finalize_metadata(&mut metadata, schema_storage, route_storage, "export_app!")?;
         apply_export_prefix(&mut metadata, prefix);
-        let cache_metadata = serde_json::to_string(&metadata.mounted()).unwrap_or_default();
+        let cache_metadata = json::to_string(&metadata.mounted()).unwrap_or_default();
 
         // B2: same-file extractor structs without `#[derive(Schema)]` would be
         // silently dropped from the spec — reject them at compile time.
@@ -632,8 +629,7 @@ pub fn process_export_app(
         let spec_json_fingerprint = super::openapi_io::write_if_changed(&spec_file, &sidecar_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", spec_file.display(), e)))?;
         let hash = hash_str(&sidecar_json);
         let include_file = content_addressed(&export_dir, &include_stem, hash);
-        let include_fingerprint = super::openapi_io::write_sidecar_if_changed(&include_file, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
-        prune_superseded(&include_file, &include_stem);
+        let include_fingerprint = super::openapi_io::write_sidecar(&include_file, &include_stem, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
         let spec_json_hash = Some(hash);
         write_cache(
             &cache_path,
@@ -641,7 +637,7 @@ pub fn process_export_app(
                 cache_format: CACHE_FORMAT,
                 macro_version: macro_version.clone(),
                 macro_dev_fingerprint,
-                macro_dev_content: macro_dev_content_hash(),
+                macro_dev_content: macro_dev::content_hash(),
                 files: file_stamps(&fingerprints),
                 schema_hash,
                 config_hash,

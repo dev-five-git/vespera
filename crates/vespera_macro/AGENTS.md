@@ -123,6 +123,8 @@ Where the macro keeps work between invocations (approximate line counts):
 | `vespera_impl/stamps.rs` | ~270 | Recording / checking the fingerprints of files read with plain `std::fs` (route files, sidecars, `openapi.json`): `recordable_fingerprint` (unknown inside the racy window), `fingerprint_holds`, the fallback counter behind a hit's restamp; `FileStamp` of a route file (fingerprint, content hash, `collector::document_hash`): an edit that changes the content hash and not the last one is a hit (`edited_files`) |
 | `vespera_impl/openapi_io/pretty.rs` | ~70 + tests | `openapi.json` is made from the compact text the router embeds, line breaks and indentation only: the document is serialized ONCE per generation (`spec_serialize` in the profile counts it) |
 | `vespera_impl/tag_gc.rs` | ~240 | Deletes the build files of invocation tags unseen for 30 days |
+| `vespera_impl/json.rs` | ~340 | `to_string`: byte for byte what `serde_json::to_string` writes, in half the time of a macro built without optimisation (one loop per string, one buffer). Whatever an expansion writes as JSON goes through it |
+| `vespera_impl/macro_dev.rs` | ~210 + tests | Which build of the macro wrote a record, beside its version: its sources and those of `vespera_core` without the test files (a `path` dependency), the directory (a git checkout of cargo), nothing (a packaged one) |
 
 `VESPERA_PROFILE=1` prints `vespera!`'s stages and the process-wide counters
 at the end of each `vespera!`; `VESPERA_PROFILE=epoch` prints the counters at
@@ -173,6 +175,16 @@ attribute and adds none, so no case of that function runs, without a warning.
   that fell back to content rewrites its record so the next one is `stat`-only.
   Tests that want the metadata fast path date their files back
   (`trust::test_support::backdate`).
+- A FILE THE GENERATED CODE INCLUDES MUST BE OLDER THAN THE BUILD THAT WRITES IT:
+  cargo takes an `include_str!` input that is newer than the start of the build
+  that read it for a changed one, and compiles the crate, and all that depend on
+  it, once more. `sidecar_write::write_in_stem` gives every content-addressed
+  file a fixed old mtime; a new include target goes through it.
+- EVERY BUILD OF A CRATE WITH `export_app!` PUBLISHES TO THE SAME FILE, while
+  cargo keeps the artifacts of all its builds (features, versions, targets). A
+  parent merges the document of the artifact it links
+  (`merge_lookup::linked_copy`: the dep-info beside the `--extern` file names
+  the copy that artifact was compiled with), not the one published last.
 - THE ROUTE-CACHE KEY HOLDS NO POSITION AND NO HANDLER BODY: an edit that
   shows in neither the document nor the router must stay a cache hit that
   parses nothing (one more line above the types of a file used to re-parse the

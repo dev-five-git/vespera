@@ -53,7 +53,7 @@ fn key() -> u64 {
     let mut hasher = super::super::stable_hash::StableHasher::new();
     hasher.write_u32(FORMAT);
     super::super::stable_hash::feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
-    hasher.write_u64(super::super::cache::compute_macro_dev_fingerprint());
+    hasher.write_u64(super::super::macro_dev::fingerprint());
     hasher.finish()
 }
 
@@ -126,9 +126,9 @@ fn parts_of(fingerprint: Option<FileFingerprint>, content_mode: bool) -> Option<
 /// The record at `path` when it is of `key` and this format; empty otherwise
 /// (a miss reads every file once, then records them).
 fn read_record(path: &Path, key: u64) -> HashMap<String, Mark> {
-    std::fs::read(path)
+    std::fs::read_to_string(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<MarksFile>(&bytes).ok())
+        .and_then(|text| serde_json::from_str::<MarksFile>(&text).ok())
         .filter(|file| file.format == FORMAT && file.key == key)
         .map(|file| file.entries)
         .unwrap_or_default()
@@ -141,7 +141,7 @@ pub(super) fn write_record(path: &Path, key: u64, entries: &HashMap<String, Mark
         key,
         entries: entries.clone(),
     };
-    if let (Ok(json), Some(parent)) = (serde_json::to_string(&file), path.parent()) {
+    if let (Ok(json), Some(parent)) = (super::super::json::to_string(&file), path.parent()) {
         let _ = std::fs::create_dir_all(parent);
         let _ = super::super::sidecar_write::write_atomic(path, json);
     }

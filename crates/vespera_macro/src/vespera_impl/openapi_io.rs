@@ -108,7 +108,7 @@ pub(super) struct GeneratedOpenApi {
 /// downstream compilation), and the one the pretty text is made from.
 fn compact_spec(doc: &vespera_core::openapi::OpenApi) -> MacroResult<String> {
     super::profile::bump(super::profile::Counter::SpecSerialize);
-    serde_json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
+    super::json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
 }
 
 pub(super) struct EmbeddedSpecWrite {
@@ -178,15 +178,17 @@ pub(super) fn write_if_changed(
     Ok(verified_fingerprint(path, content))
 }
 
-/// [`write_if_changed`] of a content-addressed sidecar whose stem is pruned
-/// right after (see `sidecar_write::write_atomic_in_stem`).
-pub(super) fn write_sidecar_if_changed(
+/// [`write_if_changed`] of the content-addressed sidecar `path` of `stem`, whose
+/// superseded files are pruned (see `sidecar_write::write_in_stem`). It has an
+/// old time from the start and its name says what it holds, so its fingerprint
+/// is known at once.
+pub(super) fn write_sidecar(
     path: &Path,
+    stem: &str,
     content: impl AsRef<[u8]>,
 ) -> std::io::Result<Option<u64>> {
-    let content = content.as_ref();
-    super::sidecar_write::write_atomic_in_stem(path, content)?;
-    Ok(verified_fingerprint(path, content))
+    super::sidecar_write::write_in_stem(path, stem, content)?;
+    Ok(recordable_fingerprint(path))
 }
 
 /// Whether the router serves the spec at runtime (docs pages or `spec_url`),
@@ -641,9 +643,9 @@ pub(super) fn write_pretty_sidecar(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let fingerprint = write_sidecar_if_changed(&path, pretty).ok().flatten();
-    super::sidecar_write::prune_superseded(&path, &pretty_stem(tag));
-    fingerprint
+    write_sidecar(&path, &pretty_stem(tag), pretty)
+        .ok()
+        .flatten()
 }
 
 /// Write compact spec JSON to target dir for `include_str!` embedding.
@@ -675,7 +677,7 @@ pub(super) fn write_spec_for_embedding(
             )
         })?;
     }
-    let fingerprint = write_sidecar_if_changed(&spec_file, &json).map_err(|e| {
+    let fingerprint = write_sidecar(&spec_file, &embed_stem(tag), &json).map_err(|e| {
         syn::Error::new(
             Span::call_site(),
             format!(
@@ -685,7 +687,6 @@ pub(super) fn write_spec_for_embedding(
             ),
         )
     })?;
-    super::sidecar_write::prune_superseded(&spec_file, &embed_stem(tag));
     Ok(Some(EmbeddedSpecWrite {
         tokens: embed_tokens(&spec_file),
         fingerprint,

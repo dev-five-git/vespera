@@ -13,7 +13,9 @@
 //!    (FAT stores 2 s ticks, some network mounts 1 s), leaving mtime and length
 //!    as they were. Such a file's metadata is never recorded as trusted: its
 //!    fingerprint is stored as unknown and every later check hashes it, until a
-//!    check finds it old enough and records the fingerprint.
+//!    check finds it old enough and records the fingerprint. The files the
+//!    generated code includes have a fixed old mtime from the start
+//!    (`vespera_impl::sidecar_write`), so any later write of one shows.
 //! 2. **Change time and identity** ([`change_stamp`]). `cp -p`, `rsync -t`,
 //!    `touch -r`, tar and mtime-normalising checkouts restore the mtime, but
 //!    cannot restore the inode's change time (Unix; and they usually replace
