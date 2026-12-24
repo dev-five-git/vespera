@@ -44,7 +44,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
  */
 class AsyncAnswerTest {
 
-    private static byte[] wire(int status, String headers, String body) {
+    static byte[] wire(int status, String headers, String body) {
         byte[] head = ("{\"v\":1,\"status\":" + status + ",\"headers\":" + headers + ",\"metadata\":{}}")
                 .getBytes(StandardCharsets.UTF_8);
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
@@ -53,7 +53,7 @@ class AsyncAnswerTest {
     }
 
     /** The real proxy in {@code ASYNC} mode; {@code answer} is what Rust returns ({@code null}: the call fails). */
-    private static VesperaProxyController proxy(byte[] answer) {
+    static VesperaProxyController proxy(byte[] answer) {
         ProxyNatives natives = new ProxyNatives() {
             @Override
             public byte[] sync(byte[] wire, boolean virtual) {

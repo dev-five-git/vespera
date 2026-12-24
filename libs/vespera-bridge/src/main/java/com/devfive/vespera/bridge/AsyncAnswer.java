@@ -98,6 +98,17 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
         return forSpring;
     }
 
+    /** Rust's {@code Allow}; {@code null} when it sent none. */
+    private String allow() {
+        String allow = null;
+        for (int i = 0, n = head.size(); i < n; i++) {
+            if (head.name(i).equalsIgnoreCase(HttpHeaders.ALLOW)) {
+                allow = allow == null ? head.value(i) : allow + ", " + head.value(i);
+            }
+        }
+        return allow;
+    }
+
     /** Write the answer (its status is set already) as {@code SYNC} does. */
     void writeTo(ProxyServletResponse response) throws IOException {
         response.applyDefaultRequestId();
@@ -106,7 +117,14 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
             ProxyErrors.write(response, status, error);
             return;
         }
+        // Read first: the response takes the arrays of the head over.
+        String allow = method.equals("OPTIONS") ? allow() : null;
         HeaderPolicy.addServletResponseHeaders(response, head);
+        if (allow != null) {
+            // FrameworkServlet.doOptions found none while the dispatch was pending, and
+            // named every method it knows itself. The other modes answer before it looks.
+            response.setHeader(HttpHeaders.ALLOW, allow);
+        }
         int bodyLen = wire.length - bodyOff;
         long contentLength = WireResponseWriter.bufferedContentLength(
                 status, method, bodyLen, head.declaredContentLength());
