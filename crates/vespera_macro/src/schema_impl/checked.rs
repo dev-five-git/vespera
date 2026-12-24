@@ -21,6 +21,30 @@ use crate::parser::schema::{SerdeSide, extract_field_codec, extract_skip};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SerdeKeys(u8);
 
+/// The [`SerdeKeys`] of `attrs`, and whether one of the lists allows the item it stands on to
+/// name what is deprecated (`#[allow(deprecated)]`, `#[expect(deprecated)]`).
+fn read_lists(attrs: &[syn::Attribute]) -> (SerdeKeys, bool) {
+    let mut keys = SerdeKeys::default();
+    let mut allows_deprecated = false;
+    for attr in attrs {
+        if let syn::Meta::List(list) = &attr.meta
+            && let Some(name) = list.path.get_ident()
+        {
+            // As one string: every comparison of an identifier makes it anew.
+            match name.to_string().as_str() {
+                "serde" => keys = keys.union(SerdeKeys::in_list(list.tokens.clone())),
+                "allow" | "expect" => {
+                    allows_deprecated |= list.tokens.clone().into_iter().any(
+                        |tree| matches!(&tree, TokenTree::Ident(lint) if lint == "deprecated"),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    (keys, allows_deprecated)
+}
+
 impl SerdeKeys {
     /// `default`.
     pub const DEFAULT: Self = Self(1);
@@ -35,14 +59,7 @@ impl SerdeKeys {
 
     /// The keys the `#[serde(..)]` lists of `attrs` may name.
     pub fn of(attrs: &[syn::Attribute]) -> Self {
-        attrs
-            .iter()
-            .fold(Self::default(), |keys, attr| match &attr.meta {
-                syn::Meta::List(list) if list.path.is_ident("serde") => {
-                    keys.union(Self::in_list(list.tokens.clone()))
-                }
-                _ => keys,
-            })
+        read_lists(attrs).0
     }
 
     fn in_list(tokens: TokenStream) -> Self {
@@ -86,6 +103,10 @@ pub struct Checked {
     pub container_keys: SerdeKeys,
     /// Whether some field, a tuple or variant field included, may have a serde codec.
     pub has_codec: bool,
+    /// Whether what the derive writes names something deprecated the user may name there: the
+    /// type itself, or the type of a field that allows it (`#[allow(deprecated)]` on the field
+    /// or the container).
+    pub names_deprecated: bool,
 }
 
 impl Checked {
@@ -104,8 +125,9 @@ impl Checked {
                         checked
                             .fields
                             .push(try_extract_schema_constraints(&field.attrs)?);
-                        let keys = SerdeKeys::of(&field.attrs);
+                        let (keys, allows_deprecated) = read_lists(&field.attrs);
                         checked.has_codec |= keys.has(SerdeKeys::CODEC);
+                        checked.names_deprecated |= allows_deprecated;
                         checked.keys.push(keys);
                     }
                 } else {
@@ -118,7 +140,13 @@ impl Checked {
             syn::Data::Union(_) => {}
         }
         checked.container = try_extract_schema_constraints(&input.attrs)?;
-        checked.container_keys = SerdeKeys::of(&input.attrs);
+        let (container_keys, allows_deprecated) = read_lists(&input.attrs);
+        checked.container_keys = container_keys;
+        checked.names_deprecated |= allows_deprecated
+            || input
+                .attrs
+                .iter()
+                .any(|attr| attr.path().is_ident("deprecated"));
         for field in positional {
             try_extract_schema_constraints(&field.attrs)?;
             checked.has_codec |= SerdeKeys::of(&field.attrs).has(SerdeKeys::CODEC);
@@ -326,6 +354,34 @@ mod tests {
     fn a_codec_is_seen_in_every_field(#[case] item: &str, #[case] has_codec: bool) {
         let input: syn::DeriveInput = syn::parse_str(item).unwrap();
         assert_eq!(Checked::read(&input).unwrap().has_codec, has_codec);
+    }
+
+    /// A `deprecated` field or variant is not named by what the derive writes, and a list the
+    /// lint is not in says nothing about it: an `allow` for those would be refused (E0453)
+    /// where the crate forbids the lint.
+    #[rstest]
+    #[case::plain("struct S { a: u8 }", false)]
+    #[case::container("#[deprecated] struct S { a: u8 }", true)]
+    #[case::container_with_a_note("#[deprecated(note = \"n\")] enum E { A }", true)]
+    #[case::container_with_a_value("#[deprecated = \"n\"] struct S(u8);", true)]
+    #[case::allowed_on_the_container("#[allow(dead_code, deprecated)] struct S { a: Old }", true)]
+    #[case::expected_on_the_container("#[expect(deprecated)] struct S { a: Old }", true)]
+    #[case::allowed_on_a_field("struct S { a: u8, #[allow(deprecated)] b: Old }", true)]
+    #[case::expected_on_a_field(
+        "struct S { #[serde(skip)] #[expect(deprecated, reason = \"r\")] a: Old }",
+        true
+    )]
+    #[case::field("struct S { #[deprecated(note = \"n\")] a: u8 }", false)]
+    #[case::variant("enum E { #[deprecated] A }", false)]
+    #[case::another_lint("#[allow(dead_code)] struct S { #[expect(unused)] a: u8 }", false)]
+    #[case::the_word_elsewhere(
+        "/** deprecated */ #[serde(rename(serialize = \"deprecated\"))] struct S { a: u8 }",
+        false
+    )]
+    #[case::denied("#[deny(deprecated)] struct S { a: u8 }", false)]
+    fn a_derive_that_names_something_deprecated(#[case] item: &str, #[case] expected: bool) {
+        let input: syn::DeriveInput = syn::parse_str(item).unwrap();
+        assert_eq!(Checked::read(&input).unwrap().names_deprecated, expected);
     }
 
     #[rstest]

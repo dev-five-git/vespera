@@ -898,3 +898,29 @@ fn empty_schema_name_is_compile_error() {
     };
     assert!(err.to_string().contains("must not be empty"), "{err}");
 }
+
+/// Every item of a derive that names something deprecated allows that, the constant of the
+/// rule functions included. No other derive writes an `allow`: a crate may forbid the lint.
+#[rstest::rstest]
+#[case::nothing_deprecated("struct S { #[garde(custom(f))] a: Old }", 3, 0)]
+#[case::a_field("struct S { #[deprecated] #[garde(custom(f))] a: u8 }", 2, 0)]
+#[case::the_type("#[deprecated] struct S { a: Old }", 1, 1)]
+#[case::the_type_with_a_rule("#[deprecated] struct S { #[garde(custom(f))] a: Old }", 2, 2)]
+#[case::a_type_a_field_allows("struct S { #[allow(deprecated)] #[garde(custom(f))] a: Old }", 2, 2)]
+#[case::refused("#[deprecated] struct S { #[serde(default)] a: Opaque }", 1, 0)]
+fn a_derive_allows_the_deprecated_items_it_names(
+    #[case] item: &str,
+    #[case] items: usize,
+    #[case] allowing: usize,
+) {
+    let (_, tokens) = process_derive_schema(&syn::parse_str(item).unwrap());
+    let text = tokens.to_string();
+    assert_eq!(
+        syn::parse2::<syn::File>(tokens).unwrap().items.len(),
+        items,
+        "{text}"
+    );
+    let allow = "# [allow (deprecated)] const _ : () = {";
+    assert_eq!(text.matches(allow).count(), allowing, "{text}");
+    assert_eq!(text.matches("deprecated").count(), allowing, "{text}");
+}

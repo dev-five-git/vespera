@@ -442,8 +442,11 @@ pub fn derive_schema(input: syn::DeriveInput) -> (Option<StructMetadata>, TokenS
     // would add an E0599 per rule to the error reported here.
     let (rule_fns, rule_fn_names) = rule_fns::emit(&input);
     let (metadata, mut expanded) = match derive_schema_items(input) {
-        Ok((mut metadata, items)) => {
+        Ok((mut metadata, items, names_deprecated)) => {
             metadata.rule_fns = rule_fn_names;
+            if names_deprecated {
+                return (Some(metadata), allowing_deprecated(&items, &rule_fns));
+            }
             (Some(metadata), items)
         }
         Err(error) => (None, error.to_compile_error()),
@@ -453,14 +456,33 @@ pub fn derive_schema(input: syn::DeriveInput) -> (Option<StructMetadata>, TokenS
     (metadata, expanded)
 }
 
+/// The items of a derive that names something deprecated (`Checked::names_deprecated`), without
+/// the lint. They name the type and its fields' types by the user's own tokens, so rustc reports
+/// each as a use of the user's, at the type that is deprecated and at a field that allows it.
+///
+/// `rule_fns` is a constant already: an `impl` inside two of them is what rustc's
+/// `non_local_definitions` reports.
+fn allowing_deprecated(items: &TokenStream, rule_fns: &TokenStream) -> TokenStream {
+    let allow = quote::quote! { #[allow(deprecated)] };
+    let rule_fns = (!rule_fns.is_empty()).then(|| quote::quote! { #allow #rule_fns });
+    quote::quote! {
+        #allow
+        const _: () = { #items };
+        #rule_fns
+    }
+}
+
 /// [`derive_schema`] of a copy of `input`.
 #[cfg(test)]
 pub fn process_derive_schema(input: &syn::DeriveInput) -> (Option<StructMetadata>, TokenStream) {
     derive_schema(input.clone())
 }
 
-/// [`derive_schema`] without the hidden rule functions, the first refusal as an error.
-fn derive_schema_items(mut input: syn::DeriveInput) -> syn::Result<(StructMetadata, TokenStream)> {
+/// [`derive_schema`] without the hidden rule functions, the first refusal as an error; and
+/// whether the items name something deprecated.
+fn derive_schema_items(
+    mut input: syn::DeriveInput,
+) -> syn::Result<(StructMetadata, TokenStream, bool)> {
     // Every `#[schema(..)]` list is parsed once here, and the steps below ask an
     // attribute question only where some list can answer it.
     let checked = Checked::read(&input)?;
@@ -564,7 +586,7 @@ fn derive_schema_items(mut input: syn::DeriveInput) -> syn::Result<(StructMetada
         metadata.include_in_openapi = false;
     }
     metadata.field_defaults = field_defaults;
-    Ok((metadata, expanded))
+    Ok((metadata, expanded, checked.names_deprecated))
 }
 
 /// A named field with a serde default.

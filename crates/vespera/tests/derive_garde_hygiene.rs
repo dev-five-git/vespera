@@ -179,3 +179,87 @@ fn a_deprecated_field_is_validated_without_a_warning() {
     assert_eq!(value.new, "a");
     assert_eq!(report(&value), "old: length is lower than 1\n");
 }
+
+/// Deprecated types, and types whose fields name one with the lint allowed: the items of the
+/// derive name both again, which is no use of the user's.
+mod outdated {
+    /// Read by old clients.
+    #[deprecated(note = "use `Current`")]
+    #[derive(vespera::Schema)]
+    pub struct Old {
+        #[schema(min_length = 1)]
+        pub name: String,
+        pub parent: Option<Box<Old>>,
+    }
+
+    #[deprecated]
+    #[derive(vespera::Schema)]
+    pub struct OldPage<T: Clone>
+    where
+        T: Send,
+    {
+        pub items: Vec<T>,
+    }
+
+    #[deprecated = "use `Current`"]
+    #[derive(vespera::Schema)]
+    pub enum OldKind {
+        A,
+        B,
+    }
+
+    #[derive(vespera::Schema)]
+    pub struct OnTheField {
+        #[allow(deprecated)]
+        pub old: Old,
+        #[expect(deprecated, reason = "read by old clients")]
+        pub kind: OldKind,
+    }
+
+    #[allow(deprecated)]
+    #[derive(vespera::Schema)]
+    pub struct OnTheType {
+        pub old: Vec<Old>,
+        pub kind: Option<OldKind>,
+    }
+
+    /// The function the derive writes for the rule takes the field's type.
+    #[derive(vespera::Schema, garde::Validate)]
+    pub struct Ruled {
+        #[allow(deprecated)]
+        #[garde(custom(known))]
+        pub kind: OldKind,
+    }
+
+    #[allow(deprecated)]
+    fn known<C>(kind: &OldKind, _: &C) -> garde::Result {
+        match kind {
+            OldKind::A => Ok(()),
+            OldKind::B => Err(garde::Error::new("B is gone")),
+        }
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn deprecated_types_are_documented_and_validated_without_a_warning() {
+    let old = |name: &str, parent| outdated::Old {
+        name: name.to_owned(),
+        parent,
+    };
+    let page = outdated::OldPage { items: vec![1, 2] };
+    let field = outdated::OnTheField {
+        old: old("", Some(Box::new(old("a", None)))),
+        kind: outdated::OldKind::A,
+    };
+    let on_type = outdated::OnTheType {
+        old: vec![field.old],
+        kind: Some(field.kind),
+    };
+    assert_eq!(page.items.len(), 2);
+    assert!(on_type.old[0].parent.is_some());
+    assert_eq!(report(&on_type.old[0]), "name: length is lower than 1\n");
+    let ruled = |kind| report(&outdated::Ruled { kind });
+    assert_eq!(on_type.kind.map(ruled).as_deref(), Some(""));
+    assert_eq!(ruled(outdated::OldKind::B), "kind: B is gone\n");
+}
