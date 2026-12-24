@@ -235,7 +235,8 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
 /// 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).  The rest of
 /// a response that did not fit `out`, `PendingDirectResponse::stream`: 544 /
 /// 416 (1280 / 568 with an `async fn` for its body part).
-/// Each bound leaves ~10% room for dependency growth.  The futures are only
+/// Each bound leaves ~10% room for dependency growth, and more with an `http`
+/// before 1.6, whose header map is twice as large.  The futures are only
 /// constructed, never polled.
 #[test]
 fn dispatch_futures_do_not_carry_the_parsed_header() {
@@ -247,12 +248,14 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
     }
 
     // `(tracing, default)`: a `tracing` future holds its span and its start.
+    let older_http = 4 * size_of::<http::HeaderMap>().saturating_sub(48);
     let bound = |tracing: usize, default: usize| {
-        if cfg!(feature = "tracing") {
+        let bound = if cfg!(feature = "tracing") {
             tracing
         } else {
             default
-        }
+        };
+        bound + older_http
     };
 
     let mut out = [0u8; 1024];

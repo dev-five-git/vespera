@@ -106,7 +106,8 @@
 #   minimal-versions (not a release gate: transitive deps float, so an
 #            upstream release can break it) workspace narrowed to crates/*,
 #            `cargo +nightly-2026-08-29 update -Z direct-minimal-versions`, then
-#            `cargo check --all-features` of the 5 published crates — keeps
+#            `cargo check --all-features` of the 5 published crates and the unit
+#            tests of all but the macro — keeps
 #            direct-dependency lower bounds honest (tokio >= 1.55, what the
 #            manifests ask for and the release the host-thread refusal probe
 #            in `runtime/host.rs` is tested against (`task::try_id` alone
